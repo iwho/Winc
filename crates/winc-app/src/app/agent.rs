@@ -37,7 +37,7 @@ const MAX_TRANSCRIPT_BYTES: usize = 8 * 1024 * 1024;
 const ESTIMATED_HEIGHT: f32 = 52.0;
 const MAX_BODY: usize = winc_agent::MAX_PROMPT;
 const MAX_OUTPUT: usize = 24 * 1024;
-const PARKED_PROVIDER_GRACE: Duration = Duration::from_secs(30);
+const PARKED_PROVIDER_GRACE: Duration = Duration::from_secs(600);
 
 pub(crate) const PROCESS_ROW: f32 = 28.0;
 const PROCESS_COLLAPSE: Duration = Duration::from_millis(300);
