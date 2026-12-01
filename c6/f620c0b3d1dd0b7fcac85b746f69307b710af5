@@ -1,0 +1,45 @@
+crates/winc-app/src/view/agent/transcript.rs
+  s_f1ad3d294974db::t_43bc1352df9b1f 31,115,130,154,163
+  s_f1ad3d294974db::t_017231d903cd96 173-179
+crates/winc-app/build.rs
+  s_f1ad3d294974db::t_009cad1790718b 1-2
+  s_f1ad3d294974db::t_979e15b518f489 3-5
+  s_f1ad3d294974db::t_c45ec8f78a5d79 6-25
+crates/winc-app/src/app/agent/tests/transcript.rs
+  s_f1ad3d294974db::t_43bc1352df9b1f 1108
+  s_f1ad3d294974db::t_8a041a6494ec23 1086-1107,1109-1121
+crates/winc-app/src/view/settings.rs
+  s_f1ad3d294974db::t_cb03fa2def46db 616-624
+  s_f1ad3d294974db::t_94e2fc09ed2571 613-615
+  s_f1ad3d294974db::t_d1c27136b76beb 574,611-612
+crates/winc-app/src/view/agent.rs
+  s_f1ad3d294974db::t_4bdccf960295cd 48
+Cargo.lock
+  s_f1ad3d294974db::t_e3d0a296c911f9 3910
+crates/winc-app/Cargo.toml
+  s_f1ad3d294974db::t_2875b5817fcf9f 114-116
+crates/winc-app/src/layout/settings/about.rs
+  s_f1ad3d294974db::t_10287324d5d54a 1,19,28-29,39,44,62-66
+crates/winc-app/src/theme.rs
+  s_f1ad3d294974db::t_9229f45c324d6e 826-827
+crates/winc-i18n/locales/en-US/settings.ftl
+  s_f1ad3d294974db::t_4553a2060ae60a 321
+crates/winc-i18n/locales/zh-CN/settings.ftl
+  s_f1ad3d294974db::t_2b35d1972ecb3d 321
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "c6f620c0b3d1dd0b7fcac85b746f69307b710af5",
+  "prompts": {},
+  "sessions": {
+    "s_f1ad3d294974db": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2318d-6222-78d0-831d-92c3fc394e61",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
