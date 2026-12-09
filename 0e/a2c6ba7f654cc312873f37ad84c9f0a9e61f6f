@@ -1,0 +1,19 @@
+.github/workflows/agent-release.yml
+  s_d703e80fa353e9::t_f3643e392b77a1 88-89
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "0ea2c6ba7f654cc312873f37ad84c9f0a9e61f6f",
+  "prompts": {},
+  "sessions": {
+    "s_d703e80fa353e9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a259ea-c2cb-7ce1-b670-1622aedb8d78",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
