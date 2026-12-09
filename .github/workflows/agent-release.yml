@@ -85,8 +85,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install Rust
-        run: rustup toolchain install --target "$MACOS_TARGET"
+      - name: Install Rust arm64 target
+        run: rustup target add "$MACOS_TARGET"
 
       - uses: Swatinem/rust-cache@v2
 
