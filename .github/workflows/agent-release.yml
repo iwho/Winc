@@ -77,20 +77,23 @@ jobs:
 
   macos-arm64:
     name: macOS arm64
-    runs-on: macos-15
+    # Cross-compile on the Intel runner pool to avoid the hosted arm64 queue.
+    runs-on: macos-15-intel
     timeout-minutes: 45
+    env:
+      MACOS_TARGET: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@v7
 
       - name: Install Rust
-        run: rustup toolchain install
+        run: rustup toolchain install --target "$MACOS_TARGET"
 
       - uses: Swatinem/rust-cache@v2
 
       - name: Compile (auto-updater disabled)
         run: |
           unset WINC_UPDATE_CHANNELS WINC_UPDATE_PUBLIC_KEY
-          cargo build --release --locked -p winc -p winc-pty
+          cargo build --release --locked --target "$MACOS_TARGET" -p winc -p winc-pty
 
       - name: Package tar.gz
         env:
@@ -111,7 +114,10 @@ jobs:
           label="${label#agent-}"
           archive="${RUNNER_TEMP}/Winc-Agent-${label}-macos-arm64.tar.gz"
           mkdir -p "$stage"
-          cp target/release/winc target/release/winc-pty LICENSE NOTICE "$stage/"
+          binary_dir="target/$MACOS_TARGET/release"
+          lipo -verify_arch arm64 "$binary_dir/winc"
+          lipo -verify_arch arm64 "$binary_dir/winc-pty"
+          cp "$binary_dir/winc" "$binary_dir/winc-pty" LICENSE NOTICE "$stage/"
           tar -C "$stage" -czf "$archive" .
           echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
 
