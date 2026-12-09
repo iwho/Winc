@@ -14,7 +14,7 @@
 
 <p align="center">
   <a href="https://github.com/DEEIX-AI/Winc"><img alt="Upstream" src="https://img.shields.io/badge/Upstream-DEEIX--AI%2FWinc-black" /></a>
-  <a href="https://github.com/iwho/Winc/releases/latest"><img alt="Releases" src="https://img.shields.io/badge/Releases-agent--v0.4.0-blue" /></a>
+  <a href="https://github.com/iwho/Winc/releases/latest"><img alt="Releases" src="https://img.shields.io/badge/Releases-agent--v0.4.1-blue" /></a>
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue" /></a>
   <a href="https://github.com/DEEIX-AI/cpui"><img alt="Built with CPUI" src="https://img.shields.io/badge/Built%20with-CPUI-6e40c9" /></a>
   <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-b7410e" />
@@ -80,14 +80,14 @@ While both are Rust-based native editors with ACP support, **Zed** aims to be a 
 
 ### 1. Prebuilt Packages
 
-Download the latest `agent-v0.4.0` builds directly, or browse all files on
+Download the latest `agent-v0.4.1` builds directly, or browse all files on
 [GitHub Releases](https://github.com/iwho/Winc/releases/latest):
 
 | Platform | Download |
 | --- | --- |
-| Windows x64 (portable ZIP) | [Winc-Agent-v0.4.0-windows-x64-portable.zip](https://github.com/iwho/Winc/releases/latest/download/Winc-Agent-v0.4.0-windows-x64-portable.zip) |
-| macOS arm64 | [Winc-Agent-v0.4.0-macos-arm64.tar.gz](https://github.com/iwho/Winc/releases/latest/download/Winc-Agent-v0.4.0-macos-arm64.tar.gz) |
-| Linux x64 | [Winc-Agent-v0.4.0-linux-x64.tar.gz](https://github.com/iwho/Winc/releases/latest/download/Winc-Agent-v0.4.0-linux-x64.tar.gz) |
+| Windows x64 (portable ZIP) | [Winc-Agent-v0.4.1-windows-x64-portable.zip](https://github.com/iwho/Winc/releases/latest/download/Winc-Agent-v0.4.1-windows-x64-portable.zip) |
+| macOS arm64 | [Winc-Agent-v0.4.1-macos-arm64.tar.gz](https://github.com/iwho/Winc/releases/latest/download/Winc-Agent-v0.4.1-macos-arm64.tar.gz) |
+| Linux x64 | [Winc-Agent-v0.4.1-linux-x64.tar.gz](https://github.com/iwho/Winc/releases/latest/download/Winc-Agent-v0.4.1-linux-x64.tar.gz) |
 | Checksums | [SHA256SUMS](https://github.com/iwho/Winc/releases/latest/download/SHA256SUMS) |
 
 > [!NOTE]
