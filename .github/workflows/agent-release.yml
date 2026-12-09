@@ -115,8 +115,8 @@ jobs:
           archive="${RUNNER_TEMP}/Winc-Agent-${label}-macos-arm64.tar.gz"
           mkdir -p "$stage"
           binary_dir="target/$MACOS_TARGET/release"
-          lipo -verify_arch arm64 "$binary_dir/winc"
-          lipo -verify_arch arm64 "$binary_dir/winc-pty"
+          lipo "$binary_dir/winc" -verify_arch arm64
+          lipo "$binary_dir/winc-pty" -verify_arch arm64
           cp "$binary_dir/winc" "$binary_dir/winc-pty" LICENSE NOTICE "$stage/"
           tar -C "$stage" -czf "$archive" .
           echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
