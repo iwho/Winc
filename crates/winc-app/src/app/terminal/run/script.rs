@@ -2,11 +2,11 @@
 //! 流程，输出留在以文件名命名的终端标签里。运行是用户对这个文件明确的操作，不再询问。
 
 use std::borrow::Cow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use winc_config::RunConfig;
 
-use super::{ShellKind, launch_kind};
+use super::{RunEntry, ShellKind, launch_kind, quote};
 use crate::app::App;
 use crate::app::terminal::helper::{Integration, default_shell_applies, launch, os_bytes};
 
@@ -26,8 +26,10 @@ enum Script {
 }
 
 /// 运行 Python 脚本的解释器（见 [`python_for`]）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Python {
+    /// 用户为项目选择的解释器（可执行文件）。
+    Chosen(PathBuf),
     /// 交给 shell 执行的命令：`uv run python`、`poetry run python` 或系统的解释器。
     Command(&'static str),
     /// 项目目录中的虚拟环境：目录名（`.venv` 或 `venv`），以及脚本所在的目录在项目目录之下的
@@ -39,13 +41,26 @@ impl Python {
     /// 返回执行解释器的命令；`kind` 是执行这一行的 shell，`windows` 表示 Windows 上的环境布局。
     ///
     /// 虚拟环境的解释器写成相对于脚本所在目录（运行的工作目录）的路径，只由 `.`、`..` 和固定的
-    /// 目录名组成，不需要按 shell 加引号。
+    /// 目录名组成，不需要按 shell 加引号。选择的解释器写成加了引号的绝对路径；PowerShell 中带
+    /// 引号的路径是字符串，前面要加调用运算符 `&`。
     fn command(self, kind: ShellKind, windows: bool) -> Cow<'static, str> {
         let (name, depth) = match self {
             Python::Command(command) => return command.into(),
+            Python::Chosen(python) => {
+                let quoted = quote(&python.to_string_lossy(), kind);
+                return match kind {
+                    ShellKind::PowerShell if quoted.starts_with('\'') => format!("& {quoted}"),
+                    ShellKind::Nu if quoted.starts_with('"') => format!("^{quoted}"),
+                    _ => quoted,
+                }
+                .into();
+            }
             Python::Venv(name, depth) => (name, depth),
         };
-        let separator = if kind == ShellKind::Posix { "/" } else { "\\" };
+        let separator = match kind {
+            ShellKind::Posix | ShellKind::Fish | ShellKind::Nu => "/",
+            _ => "\\",
+        };
         let up = match depth {
             0 => ".".to_owned(),
             _ => vec![".."; depth].join(separator),
@@ -109,7 +124,7 @@ fn script_command(
         Script::Batch => match kind {
             ShellKind::Cmd => "call",
             // MSYS 的 shell 把 `/C` 当作路径改写，写成 `//C` 才原样传给 `cmd`。
-            ShellKind::Posix => "cmd //C",
+            ShellKind::Posix | ShellKind::Fish => "cmd //C",
             _ => "cmd /C",
         }
         .into(),
@@ -120,7 +135,7 @@ fn script_command(
     })
 }
 
-/// 返回运行脚本 `path` 的配置：名字是文件名，工作目录是脚本所在的目录（在打开的目录 `root` 中
+/// 返回运行脚本 `path` 的配置：名字是文件名，工作目录是脚本所在的目录（在所属的目录 `root` 中
 /// 时写成相对路径）。`system` 是（`windows`，`direct`），见 [`script_kind`]；`python` 只在
 /// `path` 是 Python 脚本时调用。不是能运行的脚本时为 `None`。
 pub(super) fn script_config(
@@ -147,12 +162,21 @@ pub(super) fn script_config(
     })
 }
 
-/// 返回在项目目录 `folder` 中运行 Python 脚本 `path` 的解释器：项目由 uv 或 Poetry 管理时交给
-/// 它们（[`winc_config::python_tool`]），`folder` 中有虚拟环境（`.venv`、`venv`）时使用其中的
-/// 解释器，否则使用系统的解释器（Windows（`windows`）上为 `python`，其他系统上为 `python3`）。
+/// 返回在项目目录 `folder` 中运行 Python 脚本 `path` 的解释器：用户为项目选择过解释器
+/// （`chosen`）时用它；否则项目由 uv 或 Poetry 管理时交给它们（[`winc_config::python_tool`]），
+/// `folder` 中有虚拟环境（`.venv`、`venv`）时使用其中的解释器，再否则使用系统的解释器
+/// （Windows（`windows`）上为 `python`，其他系统上为 `python3`）。
 ///
 /// 检查 `folder` 中几个文件是否存在，耗时与项目规模无关。
-pub(super) fn python_for(path: &Path, folder: &Path, windows: bool) -> Python {
+pub(super) fn python_for(
+    path: &Path,
+    folder: &Path,
+    windows: bool,
+    chosen: Option<&Path>,
+) -> Python {
+    if let Some(python) = chosen {
+        return Python::Chosen(python.to_path_buf());
+    }
     if let Some(tool) = winc_config::python_tool(folder) {
         return Python::Command(tool);
     }
@@ -198,14 +222,21 @@ impl App {
 
     /// 返回在终端中运行文件 `path` 的配置（见 [`script_config`]）；不能运行时为 `None`，条件见
     /// [`App::script_shell`]。读取文件开头的两个字节，Python 脚本另见 [`python_for`]。
-    fn script_run(&self, path: &Path) -> Option<RunConfig> {
+    fn script_run(&self, path: &Path) -> Option<RunEntry> {
         let (kind, root) = self.script_shell(path)?;
         let windows = cfg!(windows);
         let direct = !windows && runs_directly(path);
         let ws = self.editor.workspace.as_ref();
         let folder = ws.and_then(|ws| ws.folder_of(path)).unwrap_or(root);
-        let python = || python_for(path, folder, windows);
-        script_config(path, root, kind, (windows, direct), python)
+        let chosen = self.chosen_python();
+        let python = || python_for(path, folder, windows, chosen.as_deref());
+        let config = script_config(path, folder, kind, (windows, direct), python)?;
+        Some(RunEntry {
+            folder: folder.to_path_buf(),
+            config,
+            plugin: None,
+            detected: false,
+        })
     }
 
     /// 文件树中的文件 `path` 是否列出「在终端中运行」。
@@ -259,7 +290,7 @@ impl App {
 
     /// 在终端中运行脚本 `path`：它开着且有未保存的修改时先保存，保存不了就不运行。
     pub(in crate::app) fn run_script(&mut self, path: &Path) {
-        let Some(config) = self.script_run(path) else {
+        let Some(entry) = self.script_run(path) else {
             return;
         };
         let file = self.editor.document_path(path);
@@ -270,6 +301,6 @@ impl App {
         {
             return;
         }
-        self.start_run(config);
+        self.start_run(entry);
     }
 }

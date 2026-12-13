@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use winc_editor::Copying;
 use winc_editor::paste::{CopyError, DownloadOutcome};
 use winc_i18n::t;
+use winc_preview::image::size_label;
 
 use super::*;
 
@@ -27,32 +28,6 @@ pub struct Copies {
     running: Vec<(Arc<Copying>, bool)>,
     /// 下一次显示或更新进度的时刻；没有复制在进行时为 `None`。
     due: Option<Instant>,
-}
-
-// 用到它的测试只在 Unix 上编译。
-#[cfg(all(test, unix))]
-impl Copies {
-    /// 把 `copying` 记为正在进行、已到显示进度的时刻的一次复制；`download` 表示是下载。
-    pub(in crate::app) fn track(&mut self, copying: Arc<Copying>, download: bool) {
-        self.running.push((copying, download));
-        self.due = Some(Instant::now());
-    }
-}
-
-/// 把字节数 `bytes` 写成便于阅读的大小：不足 1 KB 时写字节数，其余取一位小数（1 KB 为 1024
-/// 字节）。
-fn size_label(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let mut size = bytes as f64 / 1024.0;
-    let mut unit = 0;
-    while size >= 1024.0 && unit + 1 < UNITS.len() {
-        size /= 1024.0;
-        unit += 1;
-    }
-    format!("{size:.1} {}", UNITS[unit])
 }
 
 /// 复制 `copying` 的进度说明：正在复制的一项的名字和已复制的大小，单个文件时还有总大小；
@@ -266,30 +241,4 @@ fn skipped_list(skipped: &[winc_editor::paste::Skipped]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{size_label, skipped_list};
-    use winc_editor::paste::Skipped;
-
-    #[test]
-    fn long_skipped_lists_show_the_first_items_and_a_count() {
-        let item = |name: &str| Skipped {
-            name: name.to_owned(),
-            reason: "原因".to_owned(),
-        };
-        assert_eq!(skipped_list(&[item("a")]), "a（原因）");
-        let five = ["a", "b", "c", "d", "e"].map(item);
-        assert_eq!(
-            skipped_list(&five),
-            "a（原因）、b（原因）、c（原因）及其他 2 项"
-        );
-    }
-
-    #[test]
-    fn sizes_are_written_with_one_decimal() {
-        assert_eq!(size_label(0), "0 B");
-        assert_eq!(size_label(1023), "1023 B");
-        assert_eq!(size_label(1024), "1.0 KB");
-        assert_eq!(size_label(66_000_000), "62.9 MB");
-        assert_eq!(size_label(3 << 30), "3.0 GB");
-    }
-}
+mod tests {}

@@ -56,7 +56,7 @@ pub(super) fn line_read_cap(
     if doc.is_wrapping() || aligned {
         return MAX_LINE_BYTES;
     }
-    let head = (MAX_LINE_CHARS * tab_width.max(2)) as f32 * cell;
+    let head = (MAX_LINE_CHARS * doc.cell_rule(tab_width).max_cell_step()) as f32 * cell;
     if left - origin_x > head {
         return HEAD_PROBE;
     }
@@ -167,6 +167,11 @@ pub(super) fn draw_wrapped_selection(
             };
             let (first_part, first_col, ends) =
                 (window.as_deref()).map_or((0, 0, true), |w| (w.part, w.col, w.ends));
+            // 按窗口读取的长行和截断的行没有内联提示。
+            let gaps = match window.is_none() && !truncated {
+                true => doc.inlay_gaps(line),
+                false => text::Gaps::NONE,
+            };
             let line_start = line_start + first_col;
             let len = chars.len();
             let line_end = line_end(text, line, line_start, len, truncated);
@@ -180,11 +185,17 @@ pub(super) fn draw_wrapped_selection(
                 let last = ends && part + 1 == breaks.rows();
                 // 该段的末尾：最后一段为行尾，其他段到下一段的开头（不含）。
                 let end = if last { line_end } else { b };
+                let rule = doc.cell_rule(tab_width);
                 let x_at = |pos: usize| {
-                    let col = (pos - line_start).min(len);
-                    let span = &chars[r.start..col.max(r.start)];
-                    origin_x
-                        + text::slice_cells(span, breaks.indent_of(part), tab_width) as f32 * cell
+                    let col = (pos - line_start).min(len).max(r.start);
+                    let mut cells = breaks.indent_of(part);
+                    let mut behind = text::Behind::default();
+                    let mut gap = text::GapCursor::new(gaps, r.start);
+                    for (i, &c) in chars[r.start..col].iter().enumerate() {
+                        cells += gap.at(r.start + i);
+                        cells += behind.cells(c, cells, rule);
+                    }
+                    origin_x + cells as f32 * cell
                 };
                 // 最后一段按行尾判断；其他段只检查该段内的字符。
                 let covered = if last {
@@ -226,12 +237,12 @@ pub(super) fn draw_wrapped_selection(
             radius(covers(below, x1 - 1.0)),
             radius(covers(below, x0 + 1.0)),
         ];
-        frame.rect_corners(Rect::new(x0, y, x1 - x0, lh), radii, color, clip);
+        frame.rect_clipped(Rect::new(x0, y, x1 - x0, lh), radii, color, clip);
     }
 }
 
 /// 返回一行中 `x0` 到 `x1` 一段文字的下划线：线宽 1 逻辑像素，距行底 2 逻辑像素。
-fn underline_rect(x0: f32, x1: f32, y: f32, line_height: f32) -> Rect {
+pub(super) fn underline_rect(x0: f32, x1: f32, y: f32, line_height: f32) -> Rect {
     Rect::new(x0, y + line_height - 2.0, x1 - x0, 1.0)
 }
 
@@ -306,9 +317,10 @@ pub(super) fn draw_selection(
 
             let span = (selection.from() <= line_end && selection.to() > line_start).then(|| {
                 let slice = RopeSlice::from(content);
+                let rule = doc.cell_rule(tab_width);
                 if let Some(c) = columns {
                     let to = selection.to().min(line_end) - line_start;
-                    c.layout(slice, tab_width, to, &mut cells, None);
+                    c.layout(slice, rule, to, &mut cells, None);
                 }
                 // 显示整行的超长行：选区可以超出读到的开头部分，按列索引换算。
                 let whole = truncated && doc.shows_whole_line(line);
@@ -317,7 +329,8 @@ pub(super) fn draw_selection(
                     let cells = match columns {
                         Some(_) => cells[col.min(cells.len() - 1)],
                         None if whole => doc.col_to_cell(line, col, tab_width),
-                        None => text::col_to_cell(slice, col, tab_width),
+                        None if truncated => text::col_to_cell(slice, col, rule),
+                        None => text::col_to_cell_gapped(slice, col, rule, doc.inlay_gaps(line)),
                     };
                     // 展开的行可达数百万列，按 `f64` 相加。
                     (f64::from(origin_x) + cells as f64 * f64::from(cell)) as f32
@@ -365,7 +378,7 @@ pub(super) fn draw_selection(
             radius(covers(below, x0 + 1.0)),
         ];
         let rect = Rect::new(x0, row_y(line), x1 - x0, app.fonts.line_height);
-        frame.rect_corners(rect, radii, color, clip);
+        frame.rect_clipped(rect, radii, color, clip);
     }
 }
 
@@ -480,10 +493,17 @@ pub(in crate::view) fn draw_modal_caret(
         }
         CaretShape::Block if app.blink.visible => {
             frame.rect_clipped(block, 1.0, p.caret, clip);
-            if let Some((chars, col)) = under.filter(|&(chars, col)| !chars[col].is_whitespace()) {
-                let font = (Font::mono(app.fonts.code), cell);
-                let at = (x, baseline);
-                draw_grid_cluster(frame, font, at, (chars, col), p.editor_bg, clip);
+            if let Some((chars, col)) = under {
+                let c = chars[col];
+                if app.render_control_characters()
+                    && let Some(label) = text::control_label(c)
+                {
+                    draw_control_label(app, frame, (x, y, width), label, p.editor_bg, clip);
+                } else if !c.is_whitespace() && !c.is_control() {
+                    let font = (Font::mono(app.fonts.code), cell);
+                    let at = (x, baseline);
+                    draw_grid_cluster(frame, font, at, (chars, col), p.editor_bg, clip);
+                }
             }
         }
         CaretShape::Underline | CaretShape::Block => {}

@@ -1,10 +1,13 @@
 //! Markdown 预览中的拖动绘制：把手、插入位置框、浮动卡片，以及拖动对正文绘制的影响。
 
+use std::f32::consts::PI;
 use std::ops::Range;
+
+use cpui_render::{LineCap, StrokeStyle};
 
 use super::*;
 use crate::app::preview::markdown::MarkdownPreview;
-use crate::app::preview::markdown::drag::{self, Element, ItemSlide};
+use crate::app::preview::markdown::drag::{self, Element, GutterHover, InsertSide, ItemSlide};
 
 /// 浮动卡片在内容左右两侧的留白（逻辑像素，取自调参）：略大于纵向留白 [`drag::CARD_PAD_Y`]，
 /// 卡片边缘不贴着文字。
@@ -14,8 +17,8 @@ const CARD_PAD_X: f32 = 8.0;
 const CARD_RADIUS: f32 = 10.0;
 /// 浮动卡片底色的不透明度（取自调参）：卡片下的正文隐约可见，显出卡片浮在正文之上。
 const CARD_ALPHA: f32 = 0.94;
-/// 刚按下时浮层和把手的不透明度（取自调参）：抬起过程中升到 1，原位置的内容不被突然盖住。
-const PRESSED_OPACITY: f32 = 0.55;
+/// 开始拖动时浮层和把手的不透明度（取自调参）：抬起过程中升到 1，原位置的内容不被突然盖住。
+const DRAGGING_OPACITY: f32 = 0.55;
 /// 把手圆点的直径和圆点之间的间距（逻辑像素，取自调参）：两列三行的圆点放进 [`drag::HANDLE`]
 /// 宽、[`drag::HANDLE_HEIGHT`] 高的方块后四周仍有留白。
 const DOT: f32 = 1.8;
@@ -133,23 +136,72 @@ pub(super) fn make_room(numbers: f32, (left, width): (f32, f32), right: f32) -> 
     (left + gutter, (width - overflow).max(1.0).floor())
 }
 
+/// 悬停在拖动把手或插入块按钮上时，在目标块下方铺一层淡色高亮底色。
+pub(super) fn draw_hover_highlight(app: &App, frame: &mut Frame<'_>, area: Rect) {
+    let md = &app.preview.markdown;
+    if md.drag.session.is_some() || !app.cursor_inside() || md.drag.gutter.is_none() {
+        return;
+    }
+    let Some(element) = md.drag.hover else {
+        return;
+    };
+    let Some(rect) = md.element_highlight_rect(app, element) else {
+        return;
+    };
+    const HIGHLIGHT_PAD_X: f32 = 6.0;
+    const HIGHLIGHT_PAD_Y: f32 = 3.0;
+    const HIGHLIGHT_RADIUS: f32 = 6.0;
+    let highlight = Rect::new(
+        rect.x - HIGHLIGHT_PAD_X,
+        rect.y - HIGHLIGHT_PAD_Y,
+        rect.w + HIGHLIGHT_PAD_X * 2.0,
+        rect.h + HIGHLIGHT_PAD_Y * 2.0,
+    );
+    frame.rect_clipped(
+        highlight,
+        HIGHLIGHT_RADIUS,
+        app.palette.accent.alpha(0.11),
+        area,
+    );
+}
+
 /// 绘制指针所指单元的拖动把手，以及拖动中的插入位置框和浮动卡片。
 ///
 /// 把手画在正文左侧的留白中，与单元的第一行对齐（见 [`drag::gutter`]）。插入位置框填在兄弟
 /// 单元让出的空位中（见 [`drag::BlockDrag::slot`]）；放置位置不改变顺序时不画。
 pub(super) fn draw(app: &App, frame: &mut Frame<'_>, area: Rect) {
     let p = &*app.palette;
-    let (mx, my) = app.mouse();
+    let (_, my) = app.mouse();
     let md = &app.preview.markdown;
     let Some(laid) = md.layout.as_ref() else {
         return;
     };
     if md.drag.session.is_none()
         && app.cursor_inside()
-        && let Some(element) = md.element_at(app, mx, my)
+        && let Some(element) = md.drag.hover
         && let Some(rect) = md.handle_rect(app, element)
     {
-        draw_grip(frame, p, rect, rect.contains(mx, my), area);
+        match md.drag.gutter {
+            Some(GutterHover::Insert(side)) => {
+                draw_grip(frame, p, rect, false, area);
+                if drag::can_insert(app, element, side) {
+                    let button = drag::insert_rect_from_handle(rect, side);
+                    draw_insert_plus(frame, p, button, area);
+                }
+            }
+            Some(GutterHover::Handle) => {
+                draw_grip(frame, p, rect, true, area);
+                for side in [InsertSide::Above, InsertSide::Below] {
+                    if drag::can_insert(app, element, side) {
+                        let button = drag::insert_rect_from_handle(rect, side);
+                        draw_insert_dash(frame, p, button, area);
+                    }
+                }
+            }
+            None => {
+                draw_grip(frame, p, rect, false, area);
+            }
+        }
     }
     let Some(drag) = md.drag.session.as_ref() else {
         if let Some(card) = md.drag.drop_card.as_ref() {
@@ -200,7 +252,7 @@ pub(super) fn draw(app: &App, frame: &mut Frame<'_>, area: Rect) {
         drag::HANDLE_HEIGHT,
     );
     frame.with_opacity(
-        PRESSED_OPACITY + (1.0 - PRESSED_OPACITY) * lifted,
+        DRAGGING_OPACITY + (1.0 - DRAGGING_OPACITY) * lifted,
         |frame| {
             draw_drag_card(frame, p, area, md, laid, view);
             draw_grip(frame, p, grip, false, area);
@@ -256,8 +308,9 @@ fn draw_drag_card(
     );
     let origin = (view.left, view.top - view.offset);
     draw_card_items(frame, p, &md.images, &entry.block.items, origin, content);
-    let outline = Stroke::rounded_rect(card, CARD_RADIUS.min(card.h / 2.0));
-    frame.stroke(&outline, OUTLINE, p.accent.alpha(0.45), area);
+    let radius = CARD_RADIUS.min(card.h / 2.0);
+    let style = StrokeStyle::new(OUTLINE);
+    frame.stroke_rounded(card, radius, style, p.accent.alpha(0.45), area);
 }
 
 /// 以 `(left, top)` 为块的左上角绘制浮动卡片中的 `items`，裁剪到 `clip`。
@@ -286,7 +339,7 @@ fn draw_card_items(
                 color,
                 ..
             } => {
-                frame.text(*font, (left + x, top + baseline), text, *color, clip);
+                text.draw(frame, *font, (left + x, top + baseline), *color, clip);
             }
             Item::Fill {
                 rect,
@@ -294,7 +347,7 @@ fn draw_card_items(
                 radius,
             } => frame.rect_clipped(at(rect), *radius, *color, clip),
             Item::Corners { rect, color, radii } => {
-                frame.rect_corners(at(rect), *radii, *color, clip);
+                frame.rect_clipped(at(rect), *radii, *color, clip);
             }
             Item::Path {
                 strokes,
@@ -329,60 +382,20 @@ fn draw_card_items(
     }
 }
 
-/// 沿 `rect` 的圆角边框画一圈虚线，所有线段一次提交。
+/// 沿 `rect` 的圆角边框画一圈虚线。
 ///
-/// 线段两端是圆头，画出的长度扣除线宽，看到的线段和间隔接近 [`DASH`]、[`DASH_GAP`]。
+/// 线段两端是圆头，画出的长度扣除线宽，看到的线段和间隔接近 [`DASH`]、[`DASH_GAP`]；周期按整圈
+/// 放下整数个微调。
 fn dashed_frame(frame: &mut Frame<'_>, rect: Rect, radius: f32, color: Color, clip: Rect) {
     let radius = radius.min(rect.w / 2.0).min(rect.h / 2.0).max(0.0);
-    let sides = Stroke::rounded_rect(rect, radius);
-    let lengths = sides.map(stroke_length);
-    let total: f32 = lengths.iter().sum();
+    let total = 2.0 * (rect.w + rect.h - 4.0 * radius) + 2.0 * PI * radius;
     let period = total / (total / (DASH + DASH_GAP)).round().max(1.0);
     let dash = period * DASH / (DASH + DASH_GAP) - OUTLINE;
-    let mut dashes = Vec::new();
-    // 每条边与各线段重叠的部分各画一段；跨过边与圆角交界的线段分两段画，圆头相接。
-    let mut start = 0.0;
-    for (side, length) in sides.into_iter().zip(lengths) {
-        let end = start + length;
-        let mut at = (start / period).floor() * period;
-        while length > 0.0 && at < end {
-            let (from, to) = (at.max(start), (at + dash).min(end));
-            if to > from {
-                dashes.extend(stroke_part(
-                    side,
-                    (from - start) / length,
-                    (to - start) / length,
-                ));
-            }
-            at += period;
-        }
-        start = end;
-    }
-    frame.stroke(&dashes, OUTLINE, color, clip);
-}
-
-/// 返回直线段或圆弧的长度（逻辑像素）；其他图形返回 0。
-fn stroke_length(stroke: Stroke) -> f32 {
-    match stroke {
-        Stroke::Line(x0, y0, x1, y1) => (x1 - x0).hypot(y1 - y0),
-        Stroke::Arc(_, _, r, from, to) => r * (to - from),
-        _ => 0.0,
-    }
-}
-
-/// 返回直线段或圆弧上从比例 `from` 到 `to`（0 到 1）的一段；其他图形返回 `None`。
-fn stroke_part(stroke: Stroke, from: f32, to: f32) -> Option<Stroke> {
-    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
-    match stroke {
-        Stroke::Line(x0, y0, x1, y1) => Some(Stroke::Line(
-            lerp(x0, x1, from),
-            lerp(y0, y1, from),
-            lerp(x0, x1, to),
-            lerp(y0, y1, to),
-        )),
-        Stroke::Arc(x, y, r, a, b) => Some(Stroke::Arc(x, y, r, lerp(a, b, from), lerp(a, b, to))),
-        _ => None,
-    }
+    let dashes = [dash, period - dash];
+    let style = StrokeStyle::new(OUTLINE)
+        .cap(LineCap::Round)
+        .dash(&dashes, 0.0);
+    frame.stroke_rounded(rect, radius, style, color, clip);
 }
 
 /// 在 `rect` 中绘制拖动把手：两列三行的圆点；指针在把手上时铺一层悬停底色。
@@ -401,6 +414,31 @@ fn draw_grip(frame: &mut Frame<'_>, p: &Palette, rect: Rect, over: bool, clip: R
             frame.rect_clipped(dot, DOT / 2.0, color, clip);
         }
     }
+}
+
+/// 在 `rect` 中绘制未悬停的插入块提示：一条短横线，指针悬停在拖动把手上时显示在把手上下方。
+fn draw_insert_dash(frame: &mut Frame<'_>, p: &Palette, rect: Rect, clip: Rect) {
+    const DASH_W: f32 = 8.0;
+    const DASH_H: f32 = 1.5;
+    let bar = Rect::new(
+        rect.x + (rect.w - DASH_W) / 2.0,
+        rect.y + (rect.h - DASH_H) / 2.0,
+        DASH_W,
+        DASH_H,
+    );
+    frame.rect_clipped(bar, DASH_H / 2.0, p.text_muted.alpha(0.65), clip);
+}
+
+/// 在 `rect` 中绘制悬停状态的插入块图标：水平与竖直交叉的加号。
+fn draw_insert_plus(frame: &mut Frame<'_>, p: &Palette, rect: Rect, clip: Rect) {
+    const ARM: f32 = 4.0;
+    const THICKNESS: f32 = 1.5;
+    let cx = rect.x + rect.w / 2.0;
+    let cy = rect.y + rect.h / 2.0;
+    let horiz = Rect::new(cx - ARM, cy - THICKNESS / 2.0, ARM * 2.0, THICKNESS);
+    let vert = Rect::new(cx - THICKNESS / 2.0, cy - ARM, THICKNESS, ARM * 2.0);
+    frame.rect_clipped(horiz, THICKNESS / 2.0, p.text, clip);
+    frame.rect_clipped(vert, THICKNESS / 2.0, p.text, clip);
 }
 
 /// `item` 是否属于正在拖动的列表项：有原文位置的项按原文范围 `range` 判断；列表记号、勾选框

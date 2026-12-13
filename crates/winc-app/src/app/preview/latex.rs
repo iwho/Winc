@@ -15,6 +15,10 @@ use crate::app::animation::{Clock, LATEX_STATUS_MOTION};
 use crate::app::input::context_menu::{MenuLabel, MenuTarget};
 use crate::app::{App, UserEvent};
 
+mod focus;
+
+pub(crate) use focus::paragraph_lines;
+
 /// 找主文件时向上看的目录层数。
 const ROOT_SEARCH_DEPTH: usize = 3;
 /// 找主文件时读的 `.tex` 文件最大字节数。
@@ -85,12 +89,6 @@ impl LatexBuilds {
         }
     }
 
-    /// 是否有编译正在进行。
-    #[cfg(all(test, target_os = "macos"))]
-    pub(crate) fn running(&self) -> bool {
-        self.builds.values().any(|b| b.running.is_some())
-    }
-
     /// 设置的 TeX 程序改了，丢掉找到的程序。
     pub(crate) fn forget_tool(&mut self) {
         self.generation += 1;
@@ -151,7 +149,7 @@ impl App {
     /// 返回当前标签里能编译成 PDF 的 LaTeX 文档和它的路径。
     fn latex_doc(&self) -> Option<(DocumentId, PathBuf)> {
         let doc = self.editor.active()?;
-        if doc.preview_kind() != Some(PreviewKind::Latex) || !winc_preview::pdf::supported() {
+        if doc.preview_kind() != Some(PreviewKind::Latex) {
             return None;
         }
         let path = doc.path.clone().filter(|p| latex::compiles_here(p))?;
@@ -740,7 +738,7 @@ impl App {
             let text = doc.text();
             let line = line.min(text.line_count().saturating_sub(1));
             let pos = text.line_col_to_pos(line, 0);
-            app.focus = crate::app::Focus::Editor;
+            app.set_focus(crate::app::Focus::Editor);
             app.scroll_to_line(line, 1.0 / 3.0, true);
             app.select(pos, pos);
             app.request_redraw();
@@ -852,7 +850,11 @@ fn candidates(path: &Path, folder: Option<&Path>) -> Vec<(PathBuf, String)> {
     reason = "编译只在本机进行，见 `latex::compiles_here`"
 )]
 fn read_synctex(job: &Job) -> Option<Synctex> {
-    Synctex::read(&std::fs::read(&job.synctex).ok()?, &job.dir)
+    Synctex::read(
+        &std::fs::read(&job.synctex).ok()?,
+        &job.dir,
+        winc_editor::encoding::region(),
+    )
 }
 
 /// 返回错误所在的文件名和行号。

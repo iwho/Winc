@@ -32,7 +32,7 @@ impl CommitState {
             if unresolved > 0 {
                 return Some(t!("git-commit-blocker-conflicts", count = unresolved));
             }
-            if self.message.text().trim().is_empty() && !rebasing {
+            if self.message_unwritten() && !rebasing {
                 return Some(t!("git-commit-message-required").to_owned());
             }
             return None;
@@ -47,18 +47,18 @@ impl CommitState {
             && !status.entries.iter().any(Entry::conflicted)
             && others == 0;
         if nothing && !self.amend && status.operation.is_none() {
-            return Some(t!("git-commit-nothing-checked").to_owned());
+            return Some(t!("git-commit-nothing-staged").to_owned());
         }
-        if self.message.text().trim().is_empty() && !rebasing {
+        if self.message_unwritten() && !rebasing {
             return Some(t!("git-commit-message-required").to_owned());
         }
         None
     }
 
-    /// 把正在写的提交信息记到位置 `root` 名下；什么都没写时清掉记录。
+    /// 把正在写的提交信息记到位置 `root` 名下。什么都没写（只有没改过的模板）时清掉记录。
     pub(in crate::app) fn keep_draft(&mut self, root: PathBuf) {
         let text = self.draft_text();
-        if text.trim().is_empty() {
+        if self.unwritten_text(&text) {
             self.drafts.remove(&root);
         } else {
             self.drafts.insert(root, text);
@@ -140,13 +140,18 @@ impl CommitState {
         let all: HunkIds = (view.keys.iter().zip(&view.hunks))
             .map(|(&key, hunk)| (key, hunk.old.clone()))
             .collect();
+        let indent_heuristic = view.indent_heuristic();
         let mut cached = index.picks.borrow_mut();
-        if let Some((_, picks)) = cached.as_ref().filter(|(of, _)| *of == all) {
+        if let Some((_, _, picks)) = cached
+            .as_ref()
+            .filter(|(of, ih, _)| *of == all && *ih == indent_heuristic)
+        {
             return picks.clone();
         }
         let (head, work) = (view.old.text.to_string(), view.new.text.to_string());
-        let picks = winc_core::diff::staged_picks(&head, text, &work, &view.hunks);
-        *cached = Some((all, picks.clone()));
+        let picks =
+            winc_core::diff::staged_picks(&head, text, &work, indent_heuristic, &view.hunks);
+        *cached = Some((all, indent_heuristic, picks.clone()));
         picks
     }
 
@@ -427,8 +432,8 @@ impl CommitState {
 pub(in crate::app::git) struct IndexText {
     /// 暂存区中的内容；不是 UTF-8 文本时为 `None`，该文件只能按文件暂存。
     text: Option<String>,
-    /// 最近一次算出的暂存状态，以及当时的各段改动。
-    picks: RefCell<Option<(HunkIds, Vec<Pick>)>>,
+    /// 最近一次算出的暂存状态、各段改动与当时的缩进启发式开关。
+    picks: RefCell<Option<(HunkIds, bool, Vec<Pick>)>>,
 }
 
 /// 一份差异中各段改动的键和在上次提交中的行区间：两者都相同时差异没有变化。
@@ -439,7 +444,7 @@ type HunkIds = Vec<(u64, Range<usize>)>;
 pub(crate) enum CommitScope {
     /// 暂存区中 `n` 个文件的内容。
     Staged(usize),
-    /// 没有暂存任何内容：全部已跟踪文件的改动，共 `n` 个文件。
+    /// 没有暂存任何内容：先暂存全部更改（含未跟踪的文件）再提交，共 `n` 个文件。
     All(usize),
     /// 没有可以提交的内容。
     Nothing,
@@ -450,13 +455,26 @@ impl CommitScope {
     pub(crate) fn of(status: &Status) -> CommitScope {
         let plain = || status.entries.iter().filter(|e| !e.conflicted());
         let staged = plain().filter(|e| e.staged.is_some()).count();
-        let tracked = plain().filter(|e| !e.untracked()).count();
-        match (staged, tracked) {
+        match (staged, plain().count()) {
             (0, 0) => CommitScope::Nothing,
-            (0, tracked) => CommitScope::All(tracked),
+            (0, all) => CommitScope::All(all),
             (staged, _) => CommitScope::Staged(staged),
         }
     }
+}
+
+/// 一次提交中「暂存全部更改」进行到哪一步（见 [`CommitScope::All`]）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum StageAll {
+    /// 尚未询问。
+    #[default]
+    Unasked,
+    /// 确认框开着，等待回答。
+    Asking,
+    /// 已在确认框中同意。
+    Agreed,
+    /// 已经暂存过：写入后仍然没有可以提交的内容时不再重复。
+    Done,
 }
 
 /// 文件 `entry` 是否可以按段、按行暂存：冲突中的文件、被删除的文件和目录只能整个暂存。

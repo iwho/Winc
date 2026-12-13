@@ -217,6 +217,7 @@ fn p0_revert_checkpoints_and_turn_file_actions() {
 fn p0_plan_mode_and_review_flows() {
     let base = test_temp_dir("agent-p0-plan-review");
     std::fs::create_dir_all(base.join(".git")).unwrap();
+    std::fs::write(base.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
     let mut app = app_in_dir(&base);
     app.toggle_agent();
     let (provider, commands, _) = RecordingProvider::new();

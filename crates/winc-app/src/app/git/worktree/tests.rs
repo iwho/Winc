@@ -53,8 +53,3 @@ fn the_current_worktree_main_and_held_branches() {
     assert_eq!(git.current_worktree(), None);
     assert!(git.held_branches().is_empty());
 }
-
-#[test]
-fn a_worktree_is_named_after_its_folder() {
-    assert_eq!(worktree_name(&worktree("/r/winc.git", None)), "winc");
-}

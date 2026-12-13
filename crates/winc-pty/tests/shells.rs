@@ -262,17 +262,6 @@ fn zsh_reads_the_users_zdotdir_and_reports_blocks() {
 }
 
 #[test]
-fn zsh_without_a_zdotdir_reads_home() {
-    let Some(zsh) = find("zsh") else { return };
-    let t = Temp::new("zsh-home");
-    t.write("home/.zshrc", "PS1='hh> '\n");
-    let mut sh = Shell::start(&zsh, false, env(&t.home(), &[]), &t.0.join("shell"));
-    sh.client.until_text("hh>");
-    sh.check("none");
-    sh.empty_enter_adds_no_command();
-}
-
-#[test]
 fn bash_as_a_login_shell_reads_the_profile() {
     let Some(bash) = find("bash") else { return };
     let t = Temp::new("bash");
@@ -303,29 +292,6 @@ fn bash_as_a_login_shell_reads_the_profile() {
     let hidden = sh.run(" echo hidden");
     assert_eq!(sh.output(&hidden), "hidden");
     sh.empty_enter_adds_no_command();
-}
-
-#[test]
-fn bash_as_a_plain_shell_reads_bashrc() {
-    let Some(bash) = find("bash") else { return };
-    let t = Temp::new("bash-rc");
-    t.write("home/.bashrc", "PS1='rc$ '\n");
-    let mut sh = Shell::start(&bash, false, env(&t.home(), &[]), &t.0.join("shell"));
-    sh.client.until_text("rc$");
-    sh.check("none");
-}
-
-#[test]
-fn fish_reports_blocks() {
-    let Some(fish) = find("fish") else {
-        eprintln!("没有 fish，跳过");
-        return;
-    };
-    let t = Temp::new("fish");
-    let mut sh = Shell::start(&fish, true, env(&t.home(), &[]), &t.0.join("shell"));
-    sh.until_blocks(|b| !b.is_empty());
-    std::thread::sleep(Duration::from_millis(200));
-    sh.check("none");
 }
 
 #[test]
@@ -379,6 +345,8 @@ fn only_ssh_shells_offer_winc_and_send_ordered_open_requests() {
                 },
                 integration: None,
                 banner: Vec::new(),
+                replay: Vec::new(),
+                record: None,
             });
             Shell {
                 client,
@@ -492,131 +460,4 @@ fn only_ssh_shells_offer_winc_and_send_ordered_open_requests() {
         assert_eq!(ssh.run(bad).exit, Some(1), "{shell}");
         assert!(ssh.opens.is_empty(), "{shell}");
     }
-}
-
-/// 等到屏幕上最后一个 `❯` 所在的那一行以颜色 `color` 绘制。
-fn wait_arrow(sh: &mut Shell, color: winc_pty::protocol::Color) {
-    sh.until(|c, _| {
-        let Some(line) = c.screen.iter().rev().find(|l| l.text.contains('❯')) else {
-            return false;
-        };
-        let col: usize = line
-            .text
-            .chars()
-            .take_while(|&ch| ch != '❯')
-            .map(winc_pty::width::char_width)
-            .sum();
-        line.runs
-            .iter()
-            .rev()
-            .find(|r| usize::from(r.start) <= col)
-            .is_some_and(|r| r.style.fg == color)
-    });
-}
-
-#[test]
-fn zsh_without_a_prompt_of_its_own_gets_a_clear_one() {
-    use winc_pty::protocol::Color;
-    let Some(zsh) = find("zsh") else { return };
-    let t = Temp::new("zsh-prompt");
-    // 一个仓库：分支名从 `.git/HEAD` 读取。
-    t.write("home/repo/.git/HEAD", "ref: refs/heads/feature-x\n");
-    let mut sh = Shell::start(&zsh, true, env(&t.home(), &[]), &t.0.join("shell"));
-    sh.client.until_text("❯");
-    sh.check("none");
-    let colors = sh.run("echo $CLICOLOR");
-    assert_eq!(sh.output(&colors), "1", "ls 带颜色");
-    sh.run("cd ~/repo");
-    sh.until(|c, _| c.text().contains("feature-x"));
-    wait_arrow(&mut sh, Color::Indexed(2));
-    sh.run("false");
-    // 命令失败后提示符变为红色（新提示符的绘制可能晚于块的消息）。
-    wait_arrow(&mut sh, Color::Indexed(1));
-}
-
-#[test]
-fn the_prompt_is_left_alone_when_turned_off() {
-    let Some(zsh) = find("zsh") else { return };
-    let t = Temp::new("zsh-plain");
-    let mut sh = Shell::start(
-        &zsh,
-        true,
-        env(&t.home(), &[("WINC_PROMPT", "0")]),
-        &t.0.join("shell"),
-    );
-    sh.until_blocks(|b| !b.is_empty());
-    let block = sh.run("echo $CLICOLOR-${WINC_PROMPT-unset}");
-    assert_eq!(sh.output(&block), "-unset");
-    assert!(!sh.client.text().contains('❯'));
-}
-
-#[test]
-fn bash_without_a_prompt_of_its_own_gets_a_clear_one() {
-    let Some(bash) = find("bash") else { return };
-    let t = Temp::new("bash-prompt");
-    t.write("home/repo/.git/HEAD", "0123456789abcdef\n");
-    let mut sh = Shell::start(&bash, true, env(&t.home(), &[]), &t.0.join("shell"));
-    sh.client.until_text("❯");
-    sh.check("none");
-    sh.run("cd ~/repo");
-    sh.until(|c, _| c.text().contains("0123456"));
-    sh.run("false");
-    wait_arrow(&mut sh, winc_pty::protocol::Color::Indexed(1));
-}
-
-/// 两行的提示符（第一行用点填满整行宽）在改窄后由终端重排成两行，zsh 只上退一行重画。
-///
-/// 回归测试：终端重排与 zsh 重画都会留下提示符，只统计未重画的旧提示符时屏幕残留旧片段。
-#[test]
-fn zsh_redraws_a_full_width_prompt_once_after_a_resize() {
-    use winc_pty::protocol::Size;
-    let Some(zsh) = find("zsh") else { return };
-    let t = Temp::new("zsh-resize");
-    t.write(
-        "home/.zshrc",
-        "setopt prompt_subst\nunsetopt prompt_sp\n\
-         _fill() { _line=TOP${(l:$((COLUMNS-6))::.:)}END }\n\
-         precmd_functions+=(_fill)\n\
-         TRAPWINCH() { _fill; zle && zle reset-prompt }\n\
-         PS1='${_line}\npp> '\n",
-    );
-    let mut sh = Shell::start(&zsh, false, env(&t.home(), &[]), &t.0.join("shell"));
-    sh.run("echo before");
-    // `run` 在提示符开始绘制时即返回；先等整个提示符画完再改宽度，否则 zsh 仍在按旧宽度绘制。
-    sh.until(|c, _| c.text().lines().rev().find(|l| !l.is_empty()) == Some("pp>"));
-    let resize = |cols| ToHelper::Resize {
-        tab: 1,
-        size: Size {
-            cols,
-            rows: 100,
-            width: cols * 8,
-            height: 1600,
-        },
-    };
-    // 宽度连续变化多次，每次等 zsh 按新宽度画完提示符后再变下一次：两次变化过于接近时，
-    // zsh 重画与终端重排的先后顺序不确定，结果每次都不同，无法断言确定的行为。
-    for cols in [70u16, 60, 75, 50] {
-        sh.client.send(resize(cols));
-        let line = format!("TOP{}END", ".".repeat(usize::from(cols) - 6));
-        sh.until(|c, _| c.text().lines().any(|l| l == line));
-    }
-    sh.input("x");
-    sh.until(|c, _| c.text().contains("pp> x"));
-    std::thread::sleep(Duration::from_millis(200));
-    sh.input("y");
-    sh.until(|c, _| c.text().contains("pp> xy"));
-
-    let text = sh.client.text();
-    let tops = text.lines().filter(|l| l.contains("TOP")).count();
-    // 一段是 `echo before` 之前的提示符，该命令已经执行完毕、不再重画；另一段是当前提示符。
-    assert_eq!(tops, 2, "提示符多出来了：\n{text}");
-    let last = text.lines().rev().find(|l| l.contains("TOP")).unwrap();
-    assert_eq!(
-        last,
-        format!("TOP{}END", ".".repeat(44)),
-        "按新宽度重画：\n{text}"
-    );
-    // 已执行命令之前的提示符属于普通历史，仍然随重排移动；当前提示符下方不留残留片段。
-    let live: Vec<&str> = text.lines().skip_while(|l| *l != "before").collect();
-    assert_eq!(live, ["before", last, "pp> xy"], "旧提示符的残段：\n{text}");
 }

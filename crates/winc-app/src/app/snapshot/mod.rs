@@ -2,7 +2,10 @@
 //!
 //! 子模块按被测功能划分；本模块提供目录样本、离屏渲染、鼠标与键盘操作、截图等辅助函数。
 
+use std::cell::RefCell;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use cpui_render::{Color, Frame, Rect, Renderer, Snapshot};
 use winit::dpi::PhysicalPosition;
@@ -10,33 +13,24 @@ use winit::event::{MouseButton, MouseScrollDelta};
 
 use super::input::context_menu::MenuTarget;
 use super::*;
-use crate::app::StartAction;
-use crate::app::workspace::picker::PickerMotion;
 use crate::layout::{
-    PanelButton, PickerParts, RowAction, Scrollbar, SearchParts, Setting, SettingsPage,
-    SettingsPart, SidebarView, StepperParts, THEME_CHOICES, TREE_NAME_MIN, hscrollbar_thumb,
-    row_actions, scrollbar_thumb, theme_tile,
+    RowAction, Setting, SettingsPage, SettingsPart, SidebarView, StepperParts, THEME_CHOICES,
+    row_actions, theme_tile,
 };
 
 mod agent;
-mod animation;
 mod editor;
 #[cfg(unix)]
 mod git;
 mod git_layout;
-mod git_overflow;
 mod input;
-#[cfg(target_os = "macos")]
-mod memory;
-mod notices;
-mod pictures;
+#[cfg(unix)]
+mod lsp;
 mod preview;
 #[cfg(unix)]
 mod remote;
 mod selected;
 mod settings;
-mod shots;
-mod status;
 mod table;
 #[cfg(unix)]
 mod terminal;
@@ -55,12 +49,35 @@ const SIZE: (f32, f32) = (1280.0, 820.0);
 /// 取 2：Retina 屏的默认缩放倍数，图片与滚动条的像素断言按这个倍数计算。
 const SCALE: f32 = 2.0;
 
+/// 本进程中各测试目录名（[`sample_folder`] 的 `name`）属于哪个测试。
+static FOLDER_OWNERS: std::sync::Mutex<std::collections::BTreeMap<String, String>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// 记下测试目录 `name` 属于当前的测试；已属于另一个测试时 panic。
+///
+/// 两个测试用同一个名字时，并行运行会互相删掉对方的目录，失败只在碰巧同时运行时出现。测试
+/// 线程以测试名命名；只用一个线程运行时测试在主线程上，无法区分，不检查。
+fn claim_folder(name: &str) {
+    let test = std::thread::current().name().unwrap_or("main").to_owned();
+    if test == "main" {
+        return;
+    }
+    let mut owners = FOLDER_OWNERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let owner = owners
+        .entry(name.to_owned())
+        .or_insert_with(|| test.clone());
+    assert_eq!(*owner, test, "测试目录 `{name}` 已被另一个测试使用");
+}
+
 /// 创建测试用的目录并返回其真实路径（macOS 的临时目录 `/var` 是指向 `/private/var` 的链接）。
 ///
 /// 内容固定为一组覆盖常见情形的文件：普通文本、名字很长的文件（文件树里放不下，用于截短与
 /// 悬停展开）、几种按名字识别图标的文件、`src` 子目录，以及含 NUL 字节的 `data.bin`。进程号
 /// 放在上一级目录名中：`name` 对应的目录名会绘制到界面上，不含进程号截图才能逐像素相同。
 fn sample_folder(name: &str) -> PathBuf {
+    claim_folder(name);
     let temp = std::env::temp_dir();
     let dir = winc_config::files::canonicalize(&temp)
         .unwrap_or(temp)
@@ -90,11 +107,6 @@ fn sample_folder(name: &str) -> PathBuf {
     dir
 }
 
-/// 让本测试线程使用 VS Code 方案：测试按的是该方案中的键。
-fn use_vscode_keys() {
-    crate::keymap::install(crate::keymap::Preset::VsCode, &Default::default());
-}
-
 /// 打开 `path`（目录或文件），按给定主题准备好一个画进内存的界面。
 ///
 /// `path` 为文件时，按命令行打开文件的流程先打开其所在目录，再打开该文件。
@@ -117,26 +129,146 @@ pub(super) fn blank_app(dark: bool) -> App {
         auto_save: Some(winc_config::AutoSave::Off),
         ..Config::default()
     };
-    let mut app = App::for_test(Editor::default(), config);
+    let mut cold = None;
+    let mut app = App::for_test_with(Editor::default(), config, |set| {
+        let renderer = Renderer::offscreen_with(SIZE.0, SIZE.1, SCALE, Color::hex(0), set)
+            .unwrap()
+            .with_threads(1);
+        let fonts = renderer.font_system().clone();
+        cold = Some(renderer);
+        fonts
+    });
     app.palette = Arc::clone(&app.themes.list(dark)[0].palette);
-
-    let renderer = offscreen(&app, SIZE, SCALE);
-    app.frame.renderer = Some(renderer);
-    app.measure_fonts();
+    app.frame.renderer = Some(if let Some(mut renderer) = cold {
+        renderer.set_background(app.palette.frame_bg);
+        OffscreenRenderer {
+            renderer: Some(renderer),
+            pooled: true,
+            drawn: false,
+        }
+    } else {
+        offscreen(&app, SIZE, SCALE)
+    });
     // 日志的测试按编辑区模式写：日志是编辑区的标签。Git 面板（默认的面板模式）由
     // `git::panel` 的测试另外检查。配置不改：设置页的测试按全部取默认值检查。
     app.git.panel.docked = false;
+    app.measure_fonts();
     app.relayout();
     app
 }
 
-/// 创建离屏渲染器，逻辑尺寸为 `size`，底色为窗口底色。
+thread_local! {
+    static OFFSCREEN_POOL: RefCell<Vec<Renderer>> = const { RefCell::new(Vec::new()) };
+}
+
+/// 测试渲染器。仅通过 `offscreen` 创建的标准单缓冲渲染器可归还。
+pub(in crate::app) struct OffscreenRenderer {
+    renderer: Option<Renderer>,
+    pooled: bool,
+    drawn: bool,
+}
+
+impl OffscreenRenderer {
+    /// 包装自行创建的渲染器，保留其缓冲区设置。
+    pub(in crate::app) fn unpooled(renderer: Renderer) -> Self {
+        Self {
+            renderer: Some(renderer),
+            pooled: false,
+            drawn: false,
+        }
+    }
+
+    /// 绘制帧并记录是否已替换缓冲中的旧画面。
+    pub(in crate::app) fn draw(&mut self, paint: impl FnMut(&mut Frame<'_>)) -> bool {
+        let drawn = self.deref_mut().draw(paint);
+        self.drawn |= drawn;
+        drawn
+    }
+
+    /// 返回最近一次完成的离屏画面。借出的缓冲在首次绘制前显示空画面。
+    pub(in crate::app) fn snapshot(&self) -> Option<&Snapshot> {
+        static BLANK: LazyLock<Snapshot> = LazyLock::new(|| {
+            let (width, height) = ((SIZE.0 * SCALE) as u32, (SIZE.1 * SCALE) as u32);
+            Snapshot {
+                pixels: vec![0; (width * height) as usize],
+                width,
+                height,
+            }
+        });
+        if self.pooled && !self.drawn {
+            Some(&BLANK)
+        } else {
+            self.deref().snapshot()
+        }
+    }
+}
+
+impl Deref for OffscreenRenderer {
+    type Target = Renderer;
+
+    fn deref(&self) -> &Renderer {
+        self.renderer.as_ref().unwrap()
+    }
+}
+
+impl DerefMut for OffscreenRenderer {
+    fn deref_mut(&mut self) -> &mut Renderer {
+        self.renderer.as_mut().unwrap()
+    }
+}
+
+impl Drop for OffscreenRenderer {
+    fn drop(&mut self) {
+        if self.pooled && !std::thread::panicking() {
+            let mut renderer = self.renderer.take().unwrap();
+            renderer.set_zoom(1.0);
+            if renderer.scale() == SCALE && renderer.logical_size() == SIZE {
+                let _ = OFFSCREEN_POOL.try_with(|pool| {
+                    let mut pool = pool.borrow_mut();
+                    if pool.len() < 2 {
+                        pool.push(renderer);
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// 创建离屏渲染器，逻辑尺寸为 `size`，与应用共用字体。
 ///
-/// 与真实窗口相同，渲染器与 `app` 共用字体；默认的字体设置里没有终端和预览正文的字体组。
-fn offscreen(app: &App, (w, h): (f32, f32), scale: f32) -> Renderer {
-    let mut renderer = Renderer::offscreen(w, h, scale, app.palette.frame_bg).unwrap();
+/// # Panics
+///
+/// 无法创建离屏渲染器时 panic。
+fn offscreen(app: &App, size: (f32, f32), scale: f32) -> OffscreenRenderer {
+    let (w, h) = size;
+    let pooled = size == SIZE && scale == SCALE;
+    let cached = if pooled {
+        OFFSCREEN_POOL.with(|pool| pool.borrow_mut().pop())
+    } else {
+        None
+    };
+    let mut renderer = if let Some(mut renderer) = cached {
+        renderer.set_background(app.palette.frame_bg);
+        renderer.set_zoom(1.0);
+        renderer.set_wallpaper(None);
+        renderer.set_foreground(true);
+        renderer.set_occluded(false);
+        // 清除尚未消费的覆盖和底色声明，强制下一帧重绘整个画面。
+        renderer.cover_next_frame(Rect::new(0.0, 0.0, 0.0, 0.0));
+        renderer.base_next_frame(&[]);
+        renderer.invalidate();
+        renderer
+    } else {
+        Renderer::offscreen(w, h, scale, app.palette.frame_bg)
+            .unwrap()
+            .with_threads(1)
+    };
     renderer.set_font_system(app.frame.fonts.clone());
-    renderer
+    OffscreenRenderer {
+        renderer: Some(renderer),
+        pooled,
+        drawn: false,
+    }
 }
 
 /// 返回文件树中第一个名字以 `prefix` 开头的行的行号（从 0 起）。
@@ -151,44 +283,36 @@ fn row_of(app: &App, prefix: &str) -> usize {
         .unwrap()
 }
 
-/// 将鼠标移到文件树第 `index` 行（从 0 起）的垂直中心，`x` 为横坐标（逻辑像素）。
-fn hover_tree_row(app: &mut App, index: usize, x: f32) {
-    let y = app.layout.tree.y + index as f32 * TREE_ROW + TREE_ROW / 2.0;
-    app.on_mouse_move(x, y);
-}
-
 /// 绘制一帧。
 ///
-/// 第一次绘制会记录各可点击区域的位置，据此重新计算鼠标悬停状态；因此再绘制一次，
-/// 使第二帧带有悬停效果。与 `App::redraw` 相同，绘制前先声明底色矩形。
+/// 首帧确定悬停目标和文件树的横向滚动范围，也可能同步读出 Git 差异的基准。
 pub(super) fn paint(app: &mut App) {
+    let scroll_x = app.panels.tree.scroll_x;
+    let bases = app.git.changes.loaded_head_bases();
+    paint_once(app);
+    let hover = app.hover_at(app.pointer.mouse.0, app.pointer.mouse.1);
+    if hover != app.pointer.hover
+        || scroll_x != app.panels.tree.scroll_x
+        || bases != app.git.changes.loaded_head_bases()
+    {
+        app.pointer.hover = hover;
+        draw(app);
+    }
+}
+
+/// 只绘制一帧，不重新计算悬停：在这一帧开始的动画，画面就是它的第一帧，与机器快慢无关。
+pub(super) fn paint_once(app: &mut App) {
     app.vim_sync();
     app.relayout();
+    draw(app);
+}
+
+/// 声明底色矩形并绘制一帧。
+fn draw(app: &mut App) {
     let mut renderer = app.frame.renderer.take().unwrap();
     app.declare_base(&mut renderer);
     renderer.draw(|frame| view::draw(app, frame));
-    app.pointer.hover = app.hover_at(app.pointer.mouse.0, app.pointer.mouse.1);
-    app.declare_base(&mut renderer);
-    renderer.draw(|frame| view::draw(app, frame));
     app.frame.renderer = Some(renderer);
-}
-
-/// 返回画面上逻辑坐标 `(x, y)` 处的像素。
-fn pixel(app: &App, (x, y): (f32, f32)) -> u32 {
-    let image = app.frame.renderer.as_ref().unwrap().snapshot().unwrap();
-    let (x, y) = ((x * SCALE) as usize, (y * SCALE) as usize);
-    image.pixels[y * image.width as usize + x]
-}
-
-/// 像素是否接近颜色 `c`（每个通道相差不超过 2，容许舍入）。
-fn near(px: u32, c: Color) -> bool {
-    let ch = |shift: u32, v: f32| ((px >> shift) & 0xff).abs_diff((v * 255.0).round() as u32);
-    ch(16, c.r) <= 2 && ch(8, c.g) <= 2 && ch(0, c.b) <= 2
-}
-
-/// 返回光标竖线中心处的点：竖线从 `rect.x` 起宽 2，顶边从行顶下移 1。
-fn caret_point(app: &App, rect: Rect) -> (f32, f32) {
-    (rect.x.round() + 1.0, rect.y + app.fonts.line_height / 2.0)
 }
 
 /// 直接删除 `path`（文件或目录），不移入废纸篓，避免测试在用户的废纸篓中留下内容。
@@ -229,6 +353,9 @@ fn menu_commands(app: &App) -> Vec<(MenuCommand, bool)> {
                 crate::app::input::context_menu::MenuEntry::Submenu(_, items) => {
                     flatten(items, out)
                 }
+                crate::app::input::context_menu::MenuEntry::Grid(commands) => {
+                    out.extend(commands.iter().map(|c| (*c, true)));
+                }
                 crate::app::input::context_menu::MenuEntry::Separator => {}
             }
         }
@@ -266,6 +393,18 @@ pub(super) fn shoot(app: &mut App, name: &str) {
     write_png(&path, renderer.snapshot().unwrap()).unwrap();
     app.frame.renderer = Some(renderer);
     eprintln!("{}", path.display());
+}
+
+/// 绘制一帧；设置了 `WINC_SNAPSHOT_DIR` 时另存为截图 `name`（见 [`shoot`]）。
+///
+/// 供平时运行的测试顺带留图。整窗截图未压缩，调试构建下写一张约需 1 秒（本机实测），没有要求
+/// 时只绘制。
+fn shoot_if_asked(app: &mut App, name: &str) {
+    if std::env::var_os("WINC_SNAPSHOT_DIR").is_some() {
+        shoot(app, name);
+    } else {
+        paint(app);
+    }
 }
 
 /// 创建全局搜索测试用的目录：在 [`sample_folder`] 的基础上，`src/main.rs`、`src/config.rs`、
@@ -306,17 +445,57 @@ fn settings_point(app: &App, part: SettingsPart) -> (f32, f32) {
         SettingsPart::Close => layout.close,
         SettingsPart::SearchField => layout.search,
         SettingsPart::Page(page) => layout.pages.iter().find(|(p, _)| *p == page).unwrap().1,
+        // 取最近一次绘制登记的位置：滚动以后，之前登记的位置可能尚未清除。
         SettingsPart::Reset(s) => {
-            let links = app.hits.reset_links.iter();
-            links.clone().find(|(setting, _)| *setting == s).unwrap().1
+            let mut links = app.hits.reset_links.iter();
+            links.rfind(|(setting, _)| *setting == s).unwrap().1
         }
         SettingsPart::Field(s) | SettingsPart::Switch(s) | SettingsPart::Action(s) => {
-            layout.row(s).unwrap().control
+            let row = layout.row(s).unwrap();
+            if matches!(part, SettingsPart::Action(Setting::Plugin(_))) {
+                row.row
+            } else {
+                row.control
+            }
         }
+        SettingsPart::PluginMenu(index) => match layout.row(Setting::PluginHeader(index)) {
+            Some(row) => crate::layout::plugin_header_menu_rect(row),
+            None => {
+                crate::layout::plugin_row_menu_rect(layout.row(Setting::Plugin(index)).unwrap())
+            }
+        },
+        SettingsPart::PluginSearch => {
+            crate::layout::plugin_search_rect(layout.row(Setting::InstallPlugin).unwrap())
+        }
+        SettingsPart::PluginBack => layout.plugin_back.unwrap(),
+        SettingsPart::PluginDoc(index, kind) => {
+            let row = layout.row(Setting::PluginHeader(index)).unwrap();
+            let docs = &app.settings.listed.plugin_details_page[index].docs;
+            let font = cpui_render::Font::ui(app.fonts.ui);
+            let fonts = app.frame.renderer.as_ref().unwrap().font_system();
+            let right = app.plugin_doc_right(row);
+            let buttons =
+                crate::layout::plugin_doc_buttons(row.row, right, docs, |t| fonts.measure(font, t));
+            buttons.into_iter().find(|(doc, _)| *doc == kind).unwrap().1
+        }
+        SettingsPart::PluginUpdate(index) => {
+            let row = layout.row(Setting::Plugin(index)).unwrap();
+            let font = cpui_render::Font::ui(app.fonts.ui);
+            let fonts = app.frame.renderer.as_ref().unwrap().font_system();
+            app.plugin_update_rect(row, index, |t| fonts.measure(font, t))
+                .unwrap()
+        }
+        SettingsPart::PluginSearchHit(setting) => layout.row(setting).unwrap().row,
+        SettingsPart::Check(s, index) => {
+            crate::layout::plugin_check_rect(layout.row(s).unwrap().control, index)
+        }
+        SettingsPart::CommunityMenu(index) => crate::layout::plugin_menu_rect(
+            layout.row(Setting::CommunityPlugin(index)).unwrap().control,
+        ),
         SettingsPart::Copy(s) | SettingsPart::Link(s) => {
             app.settings_value_area(&layout, s).unwrap()
         }
-        SettingsPart::FontMenu(s) => {
+        SettingsPart::FontMenu(s) | SettingsPart::Browse(s) => {
             crate::layout::font_menu_button(layout.row(s).unwrap().control)
         }
         SettingsPart::Decrease(s) => StepperParts::new(layout.row(s).unwrap().control).minus,
@@ -341,9 +520,9 @@ fn settings_point(app: &App, part: SettingsPart) -> (f32, f32) {
         SettingsPart::Record => app.keys_layout().header.record,
         SettingsPart::Keymap => app.keys_layout().header.value,
         // 取一行左端名称前的空白，右侧的键帽和悬停时的链接不会挡住。
-        SettingsPart::KeyRow(action) => {
+        SettingsPart::KeyRow(id) => {
             let keys = app.keys_layout();
-            let row = keys.rows().find(|(_, row)| row.action == action).unwrap().0;
+            let row = keys.rows().find(|(_, row)| row.id == id).unwrap().0;
             Rect::new(
                 row.x,
                 row.y,
@@ -391,6 +570,19 @@ fn trash_name() -> &'static str {
     } else {
         "回收站"
     }
+}
+
+/// 在 `at` 处双击：第二次按下紧接着第一次，与两次之间过了多久无关。
+///
+/// 第一次单击可能在当前线程上运行 `git` 等外部程序（测试中后台任务就地执行），负载高时耗时
+/// 超过连击的间隔，第二次按下会被当作单击。
+#[cfg(unix)]
+pub(super) fn double_click(app: &mut App, at: (f32, f32)) {
+    click(app, at);
+    if let Some(last) = &mut app.pointer.last_click {
+        last.at = std::time::Instant::now();
+    }
+    click(app, at);
 }
 
 /// 在 `(x, y)` 处按下并释放左键。

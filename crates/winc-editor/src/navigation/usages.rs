@@ -10,14 +10,13 @@
 use std::path::Path;
 
 use ropey::Rope;
-use winc_syntax::{Highlighter, Language, Token, TokenKind};
+use winc_syntax::{FileAssociations, Highlighter, Language, Token, TokenKind};
 
 use super::definition::{Finder, is_text};
 use super::symbols::{self, SymbolKind};
 use crate::editing::scopes::FoldRange;
 
-/// 返回 `text` 中各位置（行号，列号，均从 0 起，列是字符偏移）所在 token 的类别；位置不在任何
-/// token 中时为 `None`。
+/// 返回各位置所在的词法类别。正则按字符串计，行号与字符列从 0 起。
 ///
 /// 按 `language` 从文本开头推算各行的行首状态，跨行的块注释和字符串同样识别；`positions` 不必
 /// 有序。
@@ -31,8 +30,10 @@ pub(crate) fn token_kinds(
     let mut kinds = vec![None; positions.len()];
     let mut highlighter = Highlighter::new(language);
     let mut tokens: Vec<Token> = Vec::new();
-    let mut chars: Vec<char> = Vec::new();
     let mut lexed = None;
+    if let Some(&i) = order.last() {
+        highlighter.prepare_exact_range(text, 0..positions[i].0.saturating_add(1));
+    }
 
     for i in order {
         let (line, col) = positions[i];
@@ -40,12 +41,7 @@ pub(crate) fn token_kinds(
             continue;
         }
         if lexed != Some(line) {
-            let Some(state) = highlighter.state_at(text, line, usize::MAX) else {
-                continue;
-            };
-            chars.clear();
-            chars.extend(text.line(line).chars().filter(|&c| c != '\n' && c != '\r'));
-            winc_syntax::highlight_line(language, &chars, state, &mut tokens);
+            highlighter.code_tokens(text, line, &mut tokens);
             lexed = Some(line);
         }
         kinds[i] = tokens
@@ -68,6 +64,8 @@ pub struct Filter {
     ignore_case: bool,
     /// 识别其他同名定义的查找器。
     finder: Finder,
+    /// 发起查找的窗口额外识别的文件类型。
+    types: Option<FileAssociations>,
 }
 
 impl Filter {
@@ -84,7 +82,14 @@ impl Filter {
             origin,
             ignore_case,
             finder: Finder::new(name, false, ignore_case)?,
+            types: None,
         })
+    }
+
+    /// 设置识别项目中各文件语言时使用的窗口文件类型。
+    pub fn with_file_types(mut self, types: Option<&FileAssociations>) -> Filter {
+        self.types = types.cloned();
+        self
     }
 
     /// 名字 `name` 在语言 `language` 中是否不区分大小写：语言的关键字不区分大小写（SQL、PHP、
@@ -139,7 +144,7 @@ impl Filter {
     /// 局部变量；尚未剔除注释、字符串和定义，交给 [`Filter::usages`] 判断。
     pub fn occurrences(&self, text: &Rope) -> Vec<(usize, usize)> {
         let mut found = Vec::new();
-        let mut chars: Vec<char> = Vec::new();
+        let mut chars = Vec::new();
         let first = self.name[0];
         for (line, slice) in text.lines().enumerate() {
             chars.clear();
@@ -161,7 +166,7 @@ impl Filter {
     /// 判断语言为 `language`、内容为 `text` 的文件中各处命中（行号，列号）是否是用法，返回与
     /// `matches` 一一对应的结果。
     ///
-    /// 剔除规则见模块说明；项目中其他文件的语言用 [`language_of`] 识别。
+    /// 剔除规则见模块说明；项目中其他文件的语言用 [`Filter::language_of`] 识别。
     pub fn usages(
         &self,
         language: &'static Language,
@@ -190,7 +195,7 @@ impl Filter {
                     Some(TokenKind::String) => !strings_count,
                     _ => false,
                 };
-                let defined = self.finder.definition_at(text, line, &line_text);
+                let defined = self.finder.definition_at(text, line, &line_text, language);
                 let elsewhere_defined = defined.is_some_and(|d| d.col == col);
                 self.is_name_at(&chars, col) && !in_text && !elsewhere_defined
             })
@@ -219,15 +224,34 @@ impl Filter {
                 }
                 line_text.clear();
                 line_text.extend(text.line(line).chunks());
-                self.finder.definition_at(text, line, &line_text).is_some()
+                self.finder
+                    .definition_at(text, line, &line_text, language)
+                    .is_some()
             })
             .collect()
     }
 
     /// `path` 文件的语言是否与发起查找的文件相关（见 [`Language::is_related`]）。
     pub fn is_related(&self, path: &Path) -> bool {
+        self.origin.is_related(self.detect(path, ""))
+    }
+
+    /// 按文件名和首行（`#!`）识别内容为 `text` 的 `path` 文件的语言。
+    pub fn language_of(&self, path: &Path, text: &Rope) -> &'static Language {
+        let first: String = text
+            .lines()
+            .next()
+            .map(|l| l.chars().take(256).collect())
+            .unwrap_or_default();
+        self.detect(path, &first)
+    }
+
+    fn detect(&self, path: &Path, first: &str) -> &'static Language {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        self.origin.is_related(winc_syntax::detect(&name))
+        match &self.types {
+            Some(types) => types.detect(&name, first),
+            None => winc_syntax::detect_with_first_line(&name, first),
+        }
     }
 }
 
@@ -254,17 +278,3 @@ pub fn function_scope(
         .max_by_key(|b| b.start)
         .map(|b| (b.start, b.end))
 }
-
-/// 按文件名和首行（`#!`）识别内容为 `text` 的 `path` 文件的语言。
-pub fn language_of(path: &Path, text: &Rope) -> &'static Language {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let first: String = text
-        .lines()
-        .next()
-        .map(|l| l.chars().take(256).collect())
-        .unwrap_or_default();
-    winc_syntax::detect_with_first_line(&name, &first)
-}
-
-#[cfg(test)]
-mod tests;

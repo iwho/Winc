@@ -4,9 +4,13 @@ use super::*;
 use crate::layout::PanelButton;
 
 impl App {
-    /// 返回侧栏顶部切换按钮和搜索面板中的悬停目标；不在这些位置时返回 `None`。
+    /// 返回侧栏顶部切换按钮、搜索面板和大纲（含编辑区右侧的大纲）中的悬停目标；不在这些位置
+    /// 时返回 `None`。
     pub(super) fn panel_hover_at(&self, x: f32, y: f32) -> Option<Hover> {
         let sidebar = self.layout.sidebar;
+        if self.outline_tab_shown() && self.layout.outline.contains(x, y) {
+            return Some(hit(&self.hits.outline, x, y).map_or(Hover::None, Hover::Outline));
+        }
 
         let spilled = self.in_commit_overflow(x, y) || self.in_result_overflow(x, y);
         if sidebar.right() <= 0.0 || !(sidebar.contains(x, y) || spilled) {
@@ -48,16 +52,12 @@ impl App {
         if !in_panel || on_splitter {
             return None;
         }
-        if self.panels.sidebar.view == SidebarView::Search && self.editor.workspace.is_none() {
-            let button = self.hits.search_open_folder;
-            return Some(if button.is_some_and(|rect| rect.contains(x, y)) {
-                Hover::Panel(PanelButton::OpenFolder)
-            } else {
-                Hover::None
-            });
-        }
         if !self.panel_shown() {
             return None;
+        }
+        // 没有打开目录、查找内容为空时结果列表的位置上是「打开目录」按钮。
+        if (self.hits.search_open_folder).is_some_and(|rect| rect.contains(x, y)) {
+            return Some(Hover::Panel(PanelButton::OpenFolder));
         }
 
         let parts = self.panel_parts();
@@ -87,29 +87,80 @@ impl App {
     /// 以外时为滑块长度的一半，使滑块跳到鼠标处。不在滚动条上或内容放得下时返回 `None`。
     ///
     /// 可点击的范围与唤出滚动条的范围相同：滚动区域右边 [`SCROLLBAR_HIT`] 以内。
-    pub(super) fn settings_scrollbar_at(&self, x: f32, y: f32) -> Option<f32> {
-        let (area, max) = self.settings_scroll_area();
-        let thumb = settings_thumb(area, self.settings.scroll, max)?;
+    pub(super) fn settings_scrollbar_at(&self, x: f32, y: f32) -> Option<(Scrollbar, f32)> {
+        let layout = self.settings_layout();
+        let (bar, area, scroll, max) = if layout.nav_body.contains(x, y) {
+            (
+                Scrollbar::SettingsNav,
+                layout.nav_body,
+                layout.nav_scroll,
+                layout.nav_max_scroll,
+            )
+        } else {
+            let (area, max) = self.settings_scroll_area();
+            (Scrollbar::Settings, area, self.settings.scroll, max)
+        };
+        let thumb = settings_thumb(area, scroll, max)?;
         if !area.contains(x, y) || x < area.right() - SCROLLBAR_HIT {
             return None;
         }
-        Some(if (thumb.y..thumb.bottom()).contains(&y) {
+        let grab = if (thumb.y..thumb.bottom()).contains(&y) {
             y - thumb.y
         } else {
             thumb.h / 2.0
-        })
+        };
+        Some((bar, grab))
     }
 
     /// 拖动设置页滚动条的滑块到纵坐标 `y`；`grab` 为按下点相对滑块上沿的距离。
-    pub(super) fn drag_settings_scrollbar(&mut self, y: f32, grab: f32) {
-        let (area, max) = self.settings_scroll_area();
+    pub(super) fn drag_settings_scrollbar(&mut self, bar: Scrollbar, y: f32, grab: f32) {
+        let (area, max) = if bar == Scrollbar::SettingsNav {
+            let layout = self.settings_layout();
+            (layout.nav_body, layout.nav_max_scroll)
+        } else {
+            self.settings_scroll_area()
+        };
         let Some(thumb) = settings_thumb(area, 0.0, max) else {
             return;
         };
         let track = settings_track(area);
-        self.settings.scroll = scroll_for_thumb(track.y, track.h, thumb.h, y, grab, max);
-        self.settings.scrolled_at = Some(Instant::now());
+        let scroll = scroll_for_thumb(track.y, track.h, thumb.h, y, grab, max);
+        if bar == Scrollbar::SettingsNav {
+            self.settings.nav_scroll = scroll;
+        } else {
+            self.settings.scroll = scroll;
+            self.settings.scrolled_at = Some(Instant::now());
+        }
         self.request_redraw();
+    }
+
+    /// 按指针所在的设置控件更新光标形状。
+    pub(super) fn update_settings_cursor(&mut self, x: f32, y: f32) {
+        let part = self.settings_part_at(x, y);
+        self.set_settings_cursor(part);
+    }
+
+    pub(super) fn set_settings_cursor(&mut self, part: Option<SettingsPart>) {
+        let editing = self.settings.editing.as_ref().map(|(s, _)| *s);
+        let icon = match part {
+            Some(SettingsPart::Field(s))
+                if s.control() == SettingControl::Font || editing == Some(s) =>
+            {
+                CursorIcon::Text
+            }
+            Some(
+                SettingsPart::KeySearch | SettingsPart::PluginSearch | SettingsPart::SearchField,
+            ) => CursorIcon::Text,
+            Some(
+                SettingsPart::Link(_)
+                | SettingsPart::PluginBack
+                | SettingsPart::Action(crate::layout::Setting::Plugin(_))
+                | SettingsPart::PluginSearchHit(_)
+                | SettingsPart::Browse(_),
+            ) => CursorIcon::Pointer,
+            _ => CursorIcon::Default,
+        };
+        self.set_cursor_icon(icon);
     }
 
     /// 处理设置浮层打开时的点击。
@@ -124,10 +175,16 @@ impl App {
             self.close_settings();
             return;
         }
-        // 顶部一条的空白处：拖动卡片，正在编辑的输入框保持不变。
+        // 顶部一条的空白处：独立窗口调用系统窗口拖动，浮层卡片拖动卡片，正在编辑的输入框保持不变。
         if part.is_none() && layout.title_strip().contains(x, y) {
-            let grab = (x - layout.card.x, y - layout.card.y);
-            self.pointer.drag = Drag::SettingsCard { grab };
+            if self.is_settings_window() {
+                if let Some(window) = &self.window.handle {
+                    let _ = window.drag_window();
+                }
+            } else {
+                let grab = (x - layout.card.x, y - layout.card.y);
+                self.pointer.drag = Drag::SettingsCard { grab };
+            }
             return;
         }
 
@@ -141,12 +198,15 @@ impl App {
 
         // 鼠标点击之后不再显示键盘选中的底色。
         self.settings.keyboard = false;
+        if self.focus == Focus::PluginSearch && part != Some(SettingsPart::PluginSearch) {
+            self.set_focus(Focus::Settings);
+        }
 
         // 右边缘的滚动条：没有点到控件时按下即抓住滑块。
         if part.is_none()
-            && let Some(grab) = self.settings_scrollbar_at(x, y)
+            && let Some((bar, grab)) = self.settings_scrollbar_at(x, y)
         {
-            self.grab_scrollbar(Scrollbar::Settings, grab);
+            self.grab_scrollbar(bar, grab);
             return;
         }
 
@@ -158,7 +218,7 @@ impl App {
                 self.settings.selected = setting;
                 if editing == Some(setting) {
                     // 已经在编辑这一项时：点击定位光标，拖动选择文字。
-                    self.focus = Focus::Setting;
+                    self.set_focus(Focus::Setting);
                     self.click_field(x, y);
                 } else if setting.control() == SettingControl::Command {
                     self.settings_open_menu(setting);
@@ -167,6 +227,10 @@ impl App {
                 }
             }
             Some(SettingsPart::FontMenu(setting)) => self.settings_open_menu(setting),
+            Some(SettingsPart::Browse(setting)) => {
+                self.settings.selected = setting;
+                self.browse_plugin_setting(setting);
+            }
             Some(SettingsPart::Decrease(setting)) => {
                 self.settings.selected = setting;
                 self.settings_adjust(setting, false);
@@ -191,7 +255,28 @@ impl App {
                 self.settings.selected = setting;
                 self.settings_toggle(setting);
             }
-            Some(SettingsPart::Action(setting)) => self.settings_open_menu(setting),
+            Some(SettingsPart::Check(setting, index)) => {
+                self.settings.selected = setting;
+                self.toggle_plugin_check(setting, index);
+            }
+            Some(SettingsPart::Action(setting)) => {
+                if setting.page() == crate::layout::SettingsPage::Plugins {
+                    self.settings.selected = setting;
+                }
+                self.settings_open_menu(setting);
+            }
+            Some(part @ SettingsPart::PluginMenu(_)) => {
+                self.pointer.settings_plugin_pressed = Some(part);
+            }
+            Some(SettingsPart::PluginBack) => {
+                self.close_plugin_settings();
+            }
+            Some(SettingsPart::PluginDoc(index, kind)) => self.open_plugin_doc_at(index, kind),
+            Some(SettingsPart::PluginUpdate(index)) => self.update_plugin_at(index),
+            Some(SettingsPart::PluginSearchHit(setting)) => {
+                self.open_plugin_search_hit(setting);
+            }
+            Some(SettingsPart::CommunityMenu(index)) => self.open_community_plugin_menu(index),
             Some(SettingsPart::Record) => self.toggle_recording(),
             Some(SettingsPart::Keymap) => self.open_keymap_menu(),
             Some(
@@ -205,13 +290,18 @@ impl App {
             ) => self.click_keys_part(part),
             Some(SettingsPart::KeySearch) => {
                 self.set_recording(false);
-                self.focus = Focus::KeySearch;
+                self.set_focus(Focus::KeySearch);
+                self.click_field(x, y);
+            }
+            Some(SettingsPart::PluginSearch) => {
+                self.settings.selected = crate::layout::Setting::PluginSearch;
+                self.set_focus(Focus::PluginSearch);
                 self.click_field(x, y);
             }
             Some(SettingsPart::SearchField) => {
                 self.settings_leave_field();
                 self.set_recording(false);
-                self.focus = Focus::SettingsSearch;
+                self.set_focus(Focus::SettingsSearch);
                 self.click_field(x, y);
             }
             Some(SettingsPart::Copy(setting)) => self.settings_copy_value(setting),
@@ -225,12 +315,31 @@ impl App {
                     self.settings.selected = row.setting;
                 }
                 if self.focus == Focus::Setting {
-                    self.focus = Focus::Settings;
+                    self.set_focus(Focus::Settings);
                 }
             }
         }
 
         self.request_redraw();
+    }
+
+    /// 指针仍在同一个插件行按钮上时执行该按钮。
+    pub(super) fn release_settings_plugin_button(&mut self) -> bool {
+        let Some(part) = self.pointer.settings_plugin_pressed.take() else {
+            return false;
+        };
+        let (x, y) = self.pointer.mouse;
+        if self.settings.open
+            && !self.overlays.has_dialog()
+            && !self.modal_open()
+            && self.settings_part_at(x, y) == Some(part)
+            && let SettingsPart::PluginMenu(index) = part
+        {
+            self.settings.selected = crate::layout::Setting::PluginActions(index);
+            self.open_plugin_menu(index);
+        }
+        self.request_redraw();
+        true
     }
 
     /// 是否已处理对快速打开面板的点击。
@@ -255,7 +364,7 @@ impl App {
             .iter()
             .find(|(r, _)| r.contains(x, y))
         {
-            self.focus = Focus::Picker;
+            self.set_focus(Focus::Picker);
             self.press_picker_part(part);
             return true;
         }
@@ -263,7 +372,7 @@ impl App {
         let parts = crate::app::workspace::picker::picker_parts(self, rect);
 
         if parts.bar.contains(x, y) {
-            self.focus = Focus::Picker;
+            self.set_focus(Focus::Picker);
             // 位置浮窗的标题行没有输入框：筛选文字直接打字输入。
             if self.overlays.picker.places.is_none() {
                 self.click_field(x, y);
@@ -271,7 +380,7 @@ impl App {
             return true;
         }
 
-        self.focus = Focus::Picker;
+        self.set_focus(Focus::Picker);
 
         if let Some(index) = parts.row_at(y, self.overlays.picker.scroll)
             && index < self.overlays.picker.hits.len()
@@ -299,9 +408,33 @@ impl App {
             && !self.over_result_overflow_row(y)
     }
 
-    /// 是否已处理对侧栏顶部切换按钮或搜索面板的点击。
+    /// 按下大纲中的一处：标题行、箭头、符号行按绘制时记下的位置处理，列表的空白处把焦点交给
+    /// 大纲。
+    fn click_outline(&mut self, x: f32, y: f32) {
+        if let Some(target) = hit(&self.hits.outline, x, y) {
+            // 标题行：松开时（没有拖到辅助栏）才展开或收起，按住拖动可以移到辅助栏。
+            if target == crate::app::OutlineTarget::Header {
+                self.pointer.drag = Drag::AuxTab {
+                    tab: crate::app::AuxTab::Outline,
+                    from: (x, y),
+                    moving: false,
+                };
+                return;
+            }
+            self.press_outline(target);
+        } else if self.outline_list().contains(x, y) {
+            self.set_focus(Focus::Outline);
+        }
+        self.request_redraw();
+    }
+
+    /// 是否已处理对侧栏顶部切换按钮、搜索面板或大纲（含编辑区右侧的大纲）的点击。
     pub(super) fn click_panel(&mut self, x: f32, y: f32) -> bool {
         let sidebar = self.layout.sidebar;
+        if self.outline_tab_shown() && self.layout.outline.contains(x, y) {
+            self.click_outline(x, y);
+            return true;
+        }
 
         let spilled = self.in_commit_overflow(x, y) || self.in_result_overflow(x, y);
         if sidebar.right() <= 0.0 || !(sidebar.contains(x, y) || spilled) {
@@ -327,12 +460,7 @@ impl App {
             if self.panels.sidebar.visible && self.layout.splitter.contains(x, y) {
                 return false;
             }
-            if let Some(target) = hit(&self.hits.outline, x, y) {
-                self.press_outline(target);
-            } else if self.outline_list().contains(x, y) {
-                self.focus = Focus::Outline;
-            }
-            self.request_redraw();
+            self.click_outline(x, y);
             return true;
         }
 
@@ -341,7 +469,7 @@ impl App {
                 return false;
             }
             if let Some(focus) = self.field_at(x, y) {
-                self.focus = focus;
+                self.set_focus(focus);
                 self.click_field(x, y);
             } else if let Some(target) = hit(&self.hits.commit, x, y) {
                 self.press_commit(target);
@@ -368,7 +496,7 @@ impl App {
             }
             _ => {
                 if let Some(focus) = self.field_at(x, y) {
-                    self.focus = focus;
+                    self.set_focus(focus);
                     self.click_field(x, y);
                 }
             }
@@ -407,6 +535,10 @@ impl App {
             .goto_input
             .as_ref()
             .map(|f| (Focus::Prompt, true, f));
+        let tab_rename = self.tabs.rename.as_ref().map(|(_, field)| {
+            let shown = self.tabs.rename_rect.is_some_and(|r| r.contains(x, y));
+            (Focus::TabRename, shown, field)
+        });
         let rename = self.terminal.rename.as_ref().map(|(id, field)| {
             let shown = if let Some(document) = self.terminal.editor_document() {
                 self.editor.active().is_some_and(|doc| doc.id == document)
@@ -429,6 +561,8 @@ impl App {
         });
         let terminal_find =
             (self.terminal.find.as_ref()).map(|f| (Focus::TerminalFind, true, &f.field));
+        let tree_filter = (self.panels.tree.filter.as_ref())
+            .map(|f| (Focus::TreeFilter, self.layout.tree_filter.w > 0.0, f));
         let shown = self.panel_shown();
         let g = &self.panels.global;
         let panel = [
@@ -446,8 +580,10 @@ impl App {
         visible
             .into_iter()
             .chain(prompt)
+            .chain(tab_rename)
             .chain(rename)
             .chain(terminal_find)
+            .chain(tree_filter)
             .chain(panel)
             .find(|(_, shown, f)| *shown && f.view.area.contains(x, y))
             .map(|(focus, ..)| focus)
@@ -483,8 +619,12 @@ impl App {
     /// 不打开文件、不拖动。按在已经多选的一行上时先保留选区，好拖动全部；松开时没有拖动才只选
     /// 这一行。
     pub(super) fn click_tree(&mut self, x: f32, y: f32) {
-        self.focus = Focus::Tree;
-        let (command, shift) = (self.command_held(), self.pointer.modifiers.shift_key());
+        self.set_focus(Focus::Tree);
+        let (command, shift, alt) = (
+            self.command_held(),
+            self.pointer.modifiers.shift_key(),
+            self.pointer.modifiers.alt_key(),
+        );
 
         // 点在最后一行下面的空白处：不选中任何一项，此时新建的内容放在根目录；
         // 双击则在根目录新建文件。
@@ -519,6 +659,15 @@ impl App {
             ws.select_range(index);
             return;
         }
+        if alt
+            && let Some(row) = ws.rows().get(index)
+            && row.kind != winc_editor::EntryKind::Dir
+        {
+            let path = row.path.clone();
+            ws.select(Some(index));
+            self.open_path_beside(&path);
+            return;
+        }
         if !(ws.multi_selected() && ws.is_selected(index)) {
             ws.select_segment(index, segment.as_deref());
         }
@@ -541,7 +690,11 @@ impl App {
         if self.hex_active() {
             return self.hex_press(x, y);
         }
-        self.focus = Focus::Editor;
+        if let Some(hit) = self.swatch_at(x, y) {
+            self.open_color_picker(hit);
+            return;
+        }
+        self.set_focus(Focus::Editor);
         self.ime.preedit.clear();
 
         // 差异、图片、表格这类不显示文本的标签：点击只拿焦点，表格底部的工作表标签例外，点它会换工
@@ -564,6 +717,10 @@ impl App {
         } else {
             self.pointer.modifiers.control_key()
         };
+        // 内联提示：`⌘` 单击转到提示所指的位置，双击把提示写进代码。
+        if !l.gutter.contains(x, y) && self.click_lsp_inlay((x, y), jump, count) {
+            return;
+        }
         if jump && count == 1 && !l.gutter.contains(x, y) {
             self.select(pos, pos);
             // 链接先于名字：不在链接上时转到定义。
@@ -641,7 +798,7 @@ impl App {
 
     /// 在窗口坐标 (`x`, `y`)（逻辑像素）处开始列选择：先在这里放一个光标，拖动时框出一列。
     pub(super) fn start_column_drag(&mut self, x: f32, y: f32) {
-        self.focus = Focus::Editor;
+        self.set_focus(Focus::Editor);
         self.ime.preedit.clear();
         let x = x.max(self.layout.text.x);
         if let Some(anchor) = self.line_cell_at(x, y) {
@@ -656,7 +813,7 @@ impl App {
     /// 在窗口坐标 (`x`, `y`)（逻辑像素）处进行 `⇧⌥` 列选择：单击时从主光标（或上次列选择）框出列，
     /// 拖动时从按下处框出一列。
     pub(super) fn start_column_select(&mut self, x: f32, y: f32) {
-        self.focus = Focus::Editor;
+        self.set_focus(Focus::Editor);
         self.ime.preedit.clear();
         let text_x = x.max(self.layout.text.x);
         let Some(press) = self.line_cell_at(text_x, y) else {

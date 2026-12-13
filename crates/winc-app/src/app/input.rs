@@ -29,8 +29,13 @@ pub(crate) struct Pointer {
     pub(in crate::app) drag: Drag,
     /// 上一次鼠标按下，用于识别连击。
     pub(in crate::app) last_click: Option<Click>,
+    /// 上一次鼠标按下所在的编辑器标签；与 `last_click` 一起识别同一个标签上的双击。
+    pub(in crate::app) pressed_tab: Option<DocumentId>,
     /// 上一次在顶栏空白处的按下，用于识别双击。
     pub(in crate::app) title_click: Option<Click>,
+    /// 这次按下是拆分时双击标签的第二下：按下时的前台窗格和标签。松开左键时取走，没有变成拖动、
+    /// 前台仍是这个窗格且标签仍在其中时切换是否展开前台窗格（见 `App::finish_press`）。
+    pub(in crate::app) expand_tab: Option<(winc_editor::panes::PaneId, DocumentId)>,
     /// 鼠标按下时所在的标签关闭按钮（或中键按下的标签）；松开时仍在同一个标签上才关闭。
     pub(in crate::app) close_pressed: Option<DocumentId>,
     /// 鼠标按下时所在的窗口按钮；松开时仍在同一个按钮上才执行。
@@ -38,6 +43,11 @@ pub(crate) struct Pointer {
     /// 在按下时就关闭或最小化窗口，松开事件会落到下层窗口：下层窗口的标题栏按钮如果正好在
     /// 这个位置（这类按钮通常在松开时触发），就会被误触发。
     pub(in crate::app) control_pressed: Option<WindowControl>,
+    /// 左键按在一个按钮上时按下的位置；按钮的操作留到松开时执行，松开时鼠标仍在同一个按钮上
+    /// 才执行，按住后移出按钮再松开则取消。
+    pub(in crate::app) deferred_press: Option<(f32, f32)>,
+    /// 按下左键时指针所在的插件行按钮。
+    pub(crate) settings_plugin_pressed: Option<SettingsPart>,
     /// 当前的鼠标指针形状。
     pub(in crate::app) cursor_icon: CursorIcon,
     /// 拖选时最近一次因鼠标超出编辑区上下边缘而滚动的时刻，用于按经过的时间计算滚动量
@@ -63,6 +73,13 @@ pub(crate) struct Overlays {
     ///
     /// 打开时覆盖整个窗口，键盘和鼠标事件优先交给对话框处理。
     pub(crate) form_dialog: Option<git::form::FormDialog>,
+    /// 在应用内的面板中选目录期间收起的对话框（新建工作树、克隆的「位置」，见
+    /// `App::browse_local_folders`）：面板关闭时放回。
+    pub(crate) parked_dialog: Option<git::form::FormDialog>,
+    /// 插件运行时输入模态对话框，未打开时为 `None`。
+    pub(crate) plugin_input: Option<plugins::inputs::PluginInputDialog>,
+    /// 在面板中浏览目录期间暂存的插件输入对话框，面板关闭时放回。
+    pub(crate) parked_plugin_input: Option<plugins::inputs::PluginInputDialog>,
     /// 窗口内绘制的提示框（平台没有系统提示框时使用，见 `lifecycle/alert.rs`）。
     pub(crate) alert: Option<lifecycle::alert::InAppAlert>,
     /// 快速打开面板与位置浮窗的状态。
@@ -73,4 +90,15 @@ pub(crate) struct Overlays {
     pub menu_button: Option<MenuButton>,
     /// 悬停提示的计时状态。
     pub tooltip: animation::Tooltip,
+    /// 颜色装饰器的交互式取色器浮窗；未打开时为 `None`。
+    pub(crate) color_picker: Option<super::editor::color_picker::ColorPicker>,
+    /// 本帧编辑区绘制的所有颜色色块命中矩形，供点击与悬停检测。
+    pub(crate) swatch_hits: std::cell::RefCell<Vec<super::editor::color_picker::SwatchHit>>,
+}
+
+impl Overlays {
+    /// 是否打开了任一模态表单对话框。
+    pub(in crate::app) fn has_dialog(&self) -> bool {
+        self.form_dialog.is_some() || self.plugin_input.is_some()
+    }
 }

@@ -541,7 +541,7 @@ impl App {
                 panel.git_repo = None;
                 panel.selected_worktree = None;
                 panel.worktrees.clear();
-                panel.error = Some(t!("agent-remote", name = panel.backend.name()).into());
+                panel.error = Some(t!("agent-remote", name = panel.backend.name()));
                 return;
             }
             if panel.workspace_root.as_ref() != Some(ws_root) {
@@ -580,7 +580,7 @@ impl App {
             .or_else(|| winc_config::config_path().map(|path| path.with_file_name(standalone_dir)));
         let Some(root) = target_root else {
             panel.root = None;
-            panel.error = Some(t!("agent-no-workspace", name = panel.backend.name()).into());
+            panel.error = Some(t!("agent-no-workspace", name = panel.backend.name()));
             return;
         };
         if panel.root.as_ref() != Some(&root) || panel.standalone != standalone {

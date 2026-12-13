@@ -10,7 +10,12 @@ use winc_editor::{Document, Untitled, untitled_id};
 use super::*;
 
 impl App {
-    /// 返回只在打开的文件中搜索时（[`GlobalSearch::open_only`]）的范围：有路径的文档（有未保存
+    /// 是否只在打开的文件中搜索：打开了「包含」右端的开关，或者没有打开目录。
+    pub(crate) fn searches_open_only(&self) -> bool {
+        self.panels.global.open_only || self.editor.workspace.is_none()
+    }
+
+    /// 返回只在打开的文件中搜索时（[`App::searches_open_only`]）的范围：有路径的文档（有未保存
     /// 修改时附带当前内容）和未命名的文档。终端、差异、日志、输出等不是文件内容的标签不在其中。
     ///
     /// 内容共享持有，不复制；耗时与打开的标签数有关。

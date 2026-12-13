@@ -166,6 +166,7 @@ fn worktree_selector_hidden_without_git_and_shown_in_the_top_tabs_with_git() {
     // Folder with .git shows the selector in the top workspace tab row.
     let git_dir = test_temp_dir("agent-with-git-worktree");
     std::fs::create_dir_all(git_dir.join(".git")).unwrap();
+    std::fs::write(git_dir.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
     let mut app = app_in_dir(&git_dir);
     app.toggle_agent();
     let panel = app.agent.as_mut().unwrap();
@@ -211,6 +212,7 @@ fn worktree_selector_hidden_without_git_and_shown_in_the_top_tabs_with_git() {
 fn agent_worktree_selector_switches_the_whole_window() {
     let base = test_temp_dir("agent-wt-switch");
     std::fs::create_dir_all(base.join(".git")).unwrap();
+    std::fs::write(base.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
     let wt_path = base.with_file_name(format!("agent-wt-switch-feat-{}", std::process::id()));
     std::fs::create_dir_all(&wt_path).unwrap();
 

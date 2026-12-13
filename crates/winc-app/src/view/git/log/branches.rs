@@ -8,6 +8,10 @@ use super::*;
 use crate::app::git::log::RowName;
 use crate::app::git::log::{BRANCH_ROW, BranchRow};
 use crate::view::git::commit::draw_count_pill_in;
+use crate::view::git::track::{self, Count};
+
+/// 分支名与其后提交数之间的距离（逻辑像素）。
+const COUNT_GAP: f32 = 8.0;
 
 /// 绘制标题栏最左边显示、隐藏分支面板的按钮：面板显示着时按下的样子。
 pub(super) fn draw_branches_button(
@@ -21,9 +25,9 @@ pub(super) fn draw_branches_button(
     let hovered = app.pointer.hover == Hover::Log(LogTarget::BranchesToggle);
     // 按要切换到的状态画：关闭途中按钮已经弹起，打开途中已经按下。
     let on = app.state.log_branches.unwrap_or(true) && parts.branches.w > 0.0;
-    draw_button(frame, p, button, parts.header, hovered, on);
+    draw_button(frame, p, button, button, hovered, on);
     let ink = if hovered || on { p.text } else { p.text_muted };
-    icons::sidebar(frame, center(button), on, ink, parts.header);
+    icons::sidebar(frame, center(button), on, ink, button);
     hits.push((button, LogTarget::BranchesToggle));
 }
 
@@ -45,14 +49,20 @@ pub(super) fn draw_branches(
         return 0.0;
     }
     let p = &*app.palette;
-    // 右边缘可以左右拖动，悬停或拖动时改为较粗的强调色线条（与列表、详情之间的分隔线相同）。
+    // 右边缘从标题栏顶画到面板底，可左右拖动；悬停或拖动时改为较粗的强调色线条（与列表、
+    // 详情之间的分隔线相同）。
     let resizing = app.log_branches_resizing();
     let edge_hovered = app.pointer.hover == Hover::Log(LogTarget::BranchesEdge);
+    let edge_top = parts.header.y;
+    let edge_h = area.bottom() - edge_top;
     if resizing || edge_hovered {
-        frame.rect(Rect::new(area.right() - 1.5, area.y, 2.0, area.h), p.accent);
+        frame.rect(
+            Rect::new(area.right() - 1.5, edge_top, 2.0, edge_h),
+            p.accent,
+        );
     } else {
         frame.rect(
-            Rect::new(area.right() - 1.0, area.y, 1.0, area.h),
+            Rect::new(area.right() - 1.0, edge_top, 1.0, edge_h),
             p.separator,
         );
     }
@@ -83,18 +93,30 @@ pub(super) fn draw_branches(
         }
         let target = LogTarget::BranchRow(i);
         // 动画期间行在移动，不画悬停、不记命中范围。
-        let hovered = fold.is_none() && idle && app.pointer.hover == Hover::Log(target);
+        let over = |target| fold.is_none() && idle && app.pointer.hover == Hover::Log(target);
+        let pull_hovered = over(LogTarget::PullBranch(i));
+        let hovered = pull_hovered || over(target);
         let named = |name: Option<&String>| name.is_some_and(|n| filter.contains(n));
         let chosen = match row {
-            BranchRow::All => filter.is_empty(),
+            BranchRow::All => filter.is_empty() && view.query.branch_scope == BranchScope::All,
+            BranchRow::LocalAll => {
+                filter.is_empty() && view.query.branch_scope == BranchScope::Local
+            }
+            BranchRow::RemoteAll => {
+                filter.is_empty() && view.query.branch_scope == BranchScope::Remote
+            }
             BranchRow::Branch { index, .. } => named(app.git.branches.get(*index).map(|b| &b.name)),
             BranchRow::Tag(index) => named(app.git.tags.get(*index)),
             _ => false,
         };
+        let pullable = matches!(row, BranchRow::Branch { index, .. }
+            if app.listed_branch_pullable(*index));
         let shown = BranchLine {
             lane: &lane,
             row: band,
             hovered,
+            pullable,
+            pull_hovered,
             color: row_color(p, chosen, false, hovered),
             clip,
             turned: match fold {
@@ -107,8 +129,18 @@ pub(super) fn draw_branches(
             long.push(i);
         }
         if fold.is_none() {
+            let pull = out.pull.map(|button| (button, LogTarget::PullBranch(i)));
+            // 拉取按钮排在整行之前；展开的名字把按钮带出面板时，随伸出的部分先于下面的提交
+            // 判定。
             if let Some(spill) = out.spill.filter(|_| hovered) {
                 spills.push((spill, target));
+                // 按钮可以超出面板右侧，上下仍限于面板之内。
+                spills.extend(pull.map(|(button, target)| {
+                    let rows = Rect::new(button.x, area.y, button.w, area.h);
+                    (button.intersect(rows), target)
+                }));
+            } else {
+                hits.extend(pull.map(|(button, target)| (button.intersect(area), target)));
             }
             hits.push((band.intersect(area), target));
         }
@@ -116,7 +148,12 @@ pub(super) fn draw_branches(
     // 右边缘的命中范围向两侧各扩展 3 逻辑像素，放在命中表最前面，先于各行判定；打开、关闭
     // 途中不能拖动。
     if parts.branches.w >= parts.branches_w {
-        let edge = Rect::new(area.right() - 3.0, area.y, 6.0, area.h);
+        let edge = Rect::new(
+            area.right() - 3.0,
+            parts.header.y,
+            6.0,
+            area.bottom() - parts.header.y,
+        );
         hits.insert(0, (edge, LogTarget::BranchesEdge));
     }
     // 伸到提交列表上面的名字遮住了右边缘和下面的提交，先判定。
@@ -127,12 +164,19 @@ pub(super) fn draw_branches(
     (content - area.h).max(0.0)
 }
 
+/// 分支行尾拉取按钮的宽度（逻辑像素）：与行高相称的方形图标按钮。
+const PULL_W: f32 = 22.0;
+
 /// 分支面板里一行的位置和状态。
 struct BranchLine<'a> {
     lane: &'a Lane<'a>,
     /// 行的范围（底色铺满它）。
     row: Rect,
     hovered: bool,
+    /// 该行的分支能否拉取：悬停时行尾显示拉取按钮。
+    pullable: bool,
+    /// 指针是否在拉取按钮上。
+    pull_hovered: bool,
     /// 行的底色；没有时为 `None`。
     color: Option<Color>,
     /// 能画的范围：展开、收起途中只到已露出的一段。
@@ -141,10 +185,11 @@ struct BranchLine<'a> {
     turned: Option<f32>,
 }
 
-/// 一行画完的结果：名字伸出面板的那一段，名字展开后是否仍写不下。
+/// 一行画完的结果：名字伸出面板的那一段，名字展开后是否仍写不下，以及拉取按钮的范围。
 struct BranchOut {
     spill: Option<Rect>,
     cut: bool,
+    pull: Option<Rect>,
 }
 
 /// 画分支面板的一行 `row`。
@@ -183,17 +228,27 @@ fn draw_branch_row(
         BranchOut {
             spill: None,
             cut: false,
+            pull: None,
         }
     };
     match row {
-        BranchRow::All => {
+        BranchRow::All | BranchRow::LocalAll | BranchRow::RemoteAll => {
             plain(frame, 0);
             let text = arrow_x(x, 0) + 10.0;
-            let title = t!("git-log-all-branches");
+            let title = match row {
+                BranchRow::LocalAll => t!("git-log-local-branches"),
+                BranchRow::RemoteAll => t!("git-log-remote-branches"),
+                _ => t!("git-log-all-branches"),
+            };
             ui_text(frame, app, text, band, title, p.text, line.clip);
+            if matches!(row, BranchRow::RemoteAll) {
+                let divider = Rect::new(band.x + 8.0, band.bottom() - 1.0, band.w - 16.0, 1.0);
+                frame.rect_clipped(divider, 0.0, p.separator, line.clip);
+            }
             BranchOut {
                 spill: None,
                 cut: false,
+                pull: None,
             }
         }
         BranchRow::Locals {
@@ -226,7 +281,7 @@ fn draw_branch_row(
             let icon = arrow_x(x, depth) + 10.0;
             let key = RowName::Ref(format!("{remote}/{path}/"));
             let text = (label.as_str(), None);
-            let out = draw_ref_name(app, frame, line, (key, true, text), (icon, depth));
+            let out = draw_ref_name(app, frame, line, (key, true, text), (icon, depth), &[]);
             chevron(frame, depth, *open);
             icons::folder(
                 frame,
@@ -248,10 +303,15 @@ fn draw_branch_row(
             let branch = app.git.branches.get(*index);
             let key = RowName::Ref(branch.map_or_else(String::new, |b| b.name.clone()));
             let text = (label.as_str(), None);
-            let out = draw_ref_name(app, frame, line, (key, false, text), (icon, depth));
+            // 有上游的本地分支名后跟着和上游差的提交数；远程分支、没有上游的不标。
+            let counts = branch
+                .filter(|b| !b.remote && b.upstream.is_some())
+                .map(|b| track::counts(u32::from(b.ahead), u32::from(b.behind)))
+                .unwrap_or_default();
+            let out = draw_ref_name(app, frame, line, (key, false, text), (icon, depth), &counts);
             let at = (icon + icons::FOLDER_WIDTH / 2.0, cy);
             match branch {
-                Some(b) if b.current => icons::check(frame, at, 9.0, p.text, line.clip),
+                Some(b) if b.current => icons::check(frame, at, 9.0, p.accent, line.clip),
                 Some(b) => {
                     let mark = match b.remote {
                         true => icons::RefMark::Remote,
@@ -267,42 +327,81 @@ fn draw_branch_row(
             let icon = arrow_x(x, 1) + 10.0;
             let tag = app.git.tags.get(*index).map_or("", String::as_str);
             let key = RowName::Ref(format!("refs/tags/{tag}"));
-            let out = draw_ref_name(app, frame, line, (key, false, (tag, None)), (icon, 1));
+            let out = draw_ref_name(app, frame, line, (key, false, (tag, None)), (icon, 1), &[]);
             let at = (icon + icons::FOLDER_WIDTH / 2.0, cy);
             icons::ref_icon(frame, icons::RefMark::Tag, at, p.text_dim, line.clip);
             out
         }
-        BranchRow::Create(_) => BranchOut {
+        BranchRow::Create(_) | BranchRow::CurrentHead(_) => BranchOut {
             spill: None,
             cut: false,
+            pull: None,
         },
     }
 }
 
 /// 画一行的底色、缩进参考线和名字（`key`、是否目录、文字）：图标从 `icon` 开始，在树里的第
 /// `depth` 层。名字放不下时同文件列表在截断处淡出，鼠标停着时展开成全名。
+///
+/// `counts` 是本地分支和上游差的提交数，紧跟在名字后面：先给它留出宽度，行窄时截短的是名字，
+/// 鼠标停着展开全名时也不盖住它。
 fn draw_ref_name(
     app: &App,
     frame: &mut Frame<'_>,
     line: &BranchLine<'_>,
     (key, folder, text): (RowName, bool, (&str, Option<&str>)),
     (icon, depth): (f32, usize),
+    counts: &[Count],
 ) -> BranchOut {
     let band = line.row;
+    let left = icon + LABEL;
+    let counts_w = match counts.is_empty() {
+        true => 0.0,
+        false => COUNT_GAP + track::width(frame, app.fonts.ui_small, counts),
+    };
+    let pull = line.pullable && line.hovered;
+    let reserve = counts_w + if pull { COUNT_GAP + PULL_W } else { 0.0 };
     let label = Label {
         key,
         folder,
         text,
         color: app.palette.text,
-        span: (icon + LABEL, band.right() - ROW_PAD),
+        span: (left, (band.right() - ROW_PAD - reserve).max(left)),
+        query: app.git.log.branch_filter.text(),
     };
-    let laid = lay_label(app, frame, line.lane, (&label, band, line.hovered));
-    let place = (band, depth, laid.end);
+    let edge = line.lane.spill.unwrap_or(band.right() - ROW_PAD);
+    let lane = Lane {
+        spill: (reserve > 0.0)
+            .then(|| (edge - reserve).max(left))
+            .or(line.lane.spill),
+        ..*line.lane
+    };
+    let laid = lay_label(app, frame, &lane, (&label, band, line.hovered));
+    let place = (band, depth, laid.end + reserve);
     let spill = row_base(app, frame, line.lane, place, line.color, line.clip);
-    let clip = label_clip(line.lane, line.clip);
+    let clip = label_clip(&lane, line.clip);
     draw_laid(app, frame, (&label, &laid, band), line.color, clip);
+    let at = (laid.end + COUNT_GAP, band);
+    let clip = label_clip(line.lane, line.clip);
+    track::draw(frame, app, at, counts, clip, |side| {
+        track::ink(&app.palette, side)
+    });
+    // 按钮在行尾；展开的名字超出面板时跟在计数之后。
+    let pull = pull.then(|| {
+        let after = laid.end + counts_w + COUNT_GAP;
+        let x = (band.right() - PULL_W - 2.0).max(after);
+        Rect::new(x, band.y + 2.0, PULL_W, band.h - 4.0)
+    });
+    if let Some(button) = pull {
+        if line.pull_hovered {
+            draw_button(frame, &app.palette, button, clip, true, false);
+        }
+        let center = (button.x + button.w / 2.0, button.y + button.h / 2.0);
+        icons::pull_small(frame, center, app.palette.text_muted, clip);
+    }
     BranchOut {
         spill,
         cut: laid.cut,
+        pull,
     }
 }

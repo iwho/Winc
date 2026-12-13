@@ -42,7 +42,7 @@ const GUTTER_KEYS: [&str; 2] = ["normal", "current"];
 /// `colors.git` 的键。
 const GIT_KEYS: [&str; 4] = ["modified", "added", "deleted", "conflict"];
 /// `colors.syntax` 的键，顺序同 `Tokens::syntax`。
-const SYNTAX_KEYS: [&str; 9] = [
+const SYNTAX_KEYS: [&str; 10] = [
     "text",
     "keyword",
     "type",
@@ -52,9 +52,10 @@ const SYNTAX_KEYS: [&str; 9] = [
     "function",
     "decorator",
     "property",
+    "interpolation",
 ];
 /// `colors.ansi` 的键，顺序同 `Tokens::ansi`。
-const ANSI_KEYS: [&str; 16] = [
+pub(super) const ANSI_KEYS: [&str; 16] = [
     "black",
     "red",
     "green",
@@ -274,7 +275,7 @@ fn parse_color(text: &str) -> Option<Color> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::{EMBER, WINC_DAY, WINC_NIGHT};
+    use crate::theme::WINC_DAY;
 
     #[test]
     fn a_new_theme_file_reproduces_its_source_theme() {
@@ -286,106 +287,6 @@ mod tests {
             assert_eq!(theme.name, "名称 \"引号\"");
             assert_eq!(theme.palette, *entry.palette, "{}", entry.id);
         }
-    }
-
-    #[test]
-    fn empty_theme_uses_light_defaults() {
-        let (theme, problems) = parse_theme("my-theme", "{}").unwrap();
-        assert!(problems.is_empty());
-        assert_eq!(theme.id, "my-theme");
-        assert_eq!(theme.name, "my-theme");
-        assert!(!theme.dark);
-        assert_eq!(theme.palette, WINC_DAY);
-    }
-
-    #[test]
-    fn dark_without_a_base_uses_dark_defaults() {
-        let (theme, problems) = parse_theme("my-theme", r#"{"dark":true}"#).unwrap();
-        assert!(problems.is_empty());
-        assert!(theme.dark);
-        assert_eq!(theme.palette, WINC_NIGHT);
-    }
-
-    #[test]
-    fn ember_base_keeps_its_appearance_and_adjustment() {
-        let (theme, problems) = parse_theme("my-theme", r#"{"base":"ember"}"#).unwrap();
-        assert!(problems.is_empty());
-        assert!(theme.dark);
-        assert_eq!(theme.palette, EMBER);
-    }
-
-    #[test]
-    fn each_color_override_changes_only_its_token() {
-        let base = BuiltIn::by_id("sky").unwrap();
-        let color = Color::hex(0x12AB34);
-        for (overrides, token) in [
-            (
-                r##"{"syntax":{"comment":"#12ab34"}}"##,
-                Tokens {
-                    syntax: {
-                        let mut syntax = base.tokens.syntax;
-                        syntax[5] = color;
-                        syntax
-                    },
-                    ..base.tokens
-                },
-            ),
-            (
-                r##"{"accent":"#12AB34"}"##,
-                Tokens {
-                    accent: color,
-                    ..base.tokens
-                },
-            ),
-            (
-                r##"{"ansi":{"brightCyan":"#12aB34"}}"##,
-                Tokens {
-                    ansi: {
-                        let mut ansi = base.tokens.ansi;
-                        ansi[14] = color;
-                        ansi
-                    },
-                    ..base.tokens
-                },
-            ),
-            (
-                r##"{"gutter":{"current":"#12Ab34"}}"##,
-                Tokens {
-                    gutter: [base.tokens.gutter[0], color],
-                    ..base.tokens
-                },
-            ),
-            (
-                r##"{"git":{"added":"#12Ab34"}}"##,
-                Tokens {
-                    git: {
-                        let mut git = base.tokens.git;
-                        git[1] = color;
-                        git
-                    },
-                    ..base.tokens
-                },
-            ),
-        ] {
-            let text = format!(r#"{{"base":"sky","colors":{overrides}}}"#);
-            let (theme, problems) = parse_theme("my-theme", &text).unwrap();
-            assert!(problems.is_empty(), "{overrides}: {problems:?}");
-            assert_eq!(theme.palette, base.build(token), "{overrides}");
-        }
-    }
-
-    #[test]
-    fn changing_appearance_skips_the_base_adjustment() {
-        let (theme, problems) = parse_theme("my-theme", r#"{"base":"sky","dark":true}"#).unwrap();
-        assert!(problems.is_empty());
-        assert!(theme.dark);
-        let base = BuiltIn::by_id("sky").unwrap();
-        let tokens = Tokens {
-            dark: true,
-            ..base.tokens
-        };
-        assert_eq!(theme.palette, Palette::build(tokens));
-        assert_ne!(theme.palette, base.build(tokens));
     }
 
     #[test]

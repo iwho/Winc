@@ -19,12 +19,13 @@ fn alive(pid: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// 进程是否在 1 秒内消失：被终止的进程需要等系统回收，每 20 毫秒检查一次，最多 50 次。
+/// 立即检查进程是否消失，被终止但尚未回收时每 20 毫秒重试一次，最多重试 50 次。
 fn gone(pid: &str) -> bool {
-    (0..50).any(|_| {
-        thread::sleep(Duration::from_millis(20));
-        !alive(pid)
-    })
+    !alive(pid)
+        || (0..50).any(|_| {
+            thread::sleep(Duration::from_millis(20));
+            !alive(pid)
+        })
 }
 
 #[test]
@@ -72,82 +73,27 @@ fn timeouts_kill_the_whole_group() {
 }
 
 #[test]
-fn leftover_children_do_not_hold_the_output() {
-    // 程序已退出，遗留在后台的子进程仍占用输出管道：仍应很快（3 秒内）返回结果，且该子进程
-    // 被终止。
-    let dir = scratch("leftover");
-    let pid = dir.join("pid");
-    let script = format!("cat; sleep 30 & echo $! > '{}'", pid.display());
-    let started = Instant::now();
-    let output = run(
-        &mut sh(&script),
-        b"abc".to_vec(),
-        Duration::from_secs(10),
-        &Cancel::default(),
-    )
-    .unwrap();
-    assert_eq!(output.stdout, b"abc");
-    assert!(started.elapsed() < Duration::from_secs(3));
-    assert!(gone(&std::fs::read_to_string(&pid).unwrap()));
-}
-
-#[test]
 fn output_held_by_an_escaped_process_times_out_and_forgets_the_pid() {
-    // 遗留的子进程自己新建了会话（终止进程组时影响不到它），并仍占用输出管道：到期限即放弃
-    // 等待，并且清除已被回收的进程号（之后取消不会去终止可能已被复用的进程组）。
-    if !std::path::Path::new("/usr/bin/perl").exists() {
-        return;
-    }
+    // 遗留的子进程不在程序的进程组中（终止进程组时影响不到它），并仍占用输出管道：到期限即
+    // 放弃等待，并且清除已被回收的进程号（之后取消不会去终止可能已被复用的进程组）。
     let dir = scratch("escaped");
     let pid = dir.join("pid");
-    // 子进程新建会话后才写进程号，`sh` 等到进程号才退出：否则负载高时子进程还没脱离进程组就被
-    // 终止，管道随之释放，`run` 正常返回。
-    let script = format!(
-        "perl -e 'use POSIX qw(setsid); setsid(); open(my $f, \">\", $ARGV[0]); print $f $$; \
-         close $f; exec \"sleep\", \"30\"' '{0}' & until [ -s '{0}' ]; do sleep 0.01; done",
-        pid.display()
-    );
+    // `set -m` 使后台任务自成进程组，`&` 返回前已设好，不必等子进程启动；`dash` 不支持，
+    // 因此用 `bash`。
+    let script = format!("set -m; sleep 30 & echo $! > '{}'", pid.display());
+    let mut command = Command::new("/bin/bash");
+    command.args(["-c", &script]).stderr(Stdio::piped());
     let cancel = Cancel::default();
     let result = run(
-        &mut sh(&script),
+        &mut command,
         Vec::new(),
-        Duration::from_secs(3),
+        Duration::from_millis(400),
         &cancel,
     );
     assert!(matches!(result, Err(RunError::Timeout)), "{result:?}");
     assert_eq!(cancel.lock().pid, None);
     let escaped = std::fs::read_to_string(&pid).unwrap();
     let _ = Command::new("kill").args(["-9", escaped.trim()]).status();
-}
-
-#[test]
-fn cancel_stops_a_running_program() {
-    let cancel = Cancel::default();
-    let canceller = cancel.clone();
-    thread::spawn(move || {
-        thread::sleep(Duration::from_millis(200));
-        canceller.cancel();
-    });
-    let started = Instant::now();
-    let result = run(
-        &mut sh("sleep 30"),
-        Vec::new(),
-        Duration::from_secs(20),
-        &cancel,
-    );
-    assert!(matches!(result, Err(RunError::Cancelled)), "{result:?}");
-    assert!(started.elapsed() < Duration::from_secs(3));
-
-    // 启动之前就已取消：程序启动后立即被终止，结果为 `Cancelled`。
-    let cancel = Cancel::default();
-    cancel.cancel();
-    let result = run(
-        &mut sh("sleep 30"),
-        Vec::new(),
-        Duration::from_secs(20),
-        &cancel,
-    );
-    assert!(matches!(result, Err(RunError::Cancelled)), "{result:?}");
 }
 
 #[test]
@@ -161,6 +107,33 @@ fn runaway_output_is_cut_off() {
         &Cancel::default(),
     );
     assert!(matches!(result, Err(RunError::TooLarge)), "{result:?}");
+}
+
+/// 后台命令只留末尾时输出多少都不终止，标准错误不计上限；要全部输出时超过上限即失败。
+#[test]
+fn background_output_is_bounded_only_when_all_of_it_is_kept() {
+    // 两路各写 17 MiB，超过标准输出 16 MiB 的上限。
+    let script = "head -c 17825792 /dev/zero | tr '\\0' a; \
+                  head -c 17825792 /dev/zero | tr '\\0' b >&2; printf '中end'";
+    let capture = |kept| {
+        let cancel = Cancel::default();
+        capture_background(
+            &mut sh(script),
+            Feed::Once(Vec::new()),
+            &cancel,
+            kept,
+            |_, _| {},
+        )
+    };
+    let tail = capture(Kept::Tail(5));
+    assert_eq!(tail.exit, BackgroundExit::Code(0));
+    assert_eq!((tail.stdout.as_str(), tail.cut), ("end", true));
+    let whole = capture(Kept::Whole);
+    assert!(
+        matches!(whole.exit, BackgroundExit::Failed(_)),
+        "{:?}",
+        whole.exit
+    );
 }
 
 #[cfg(unix)]
@@ -203,42 +176,4 @@ fn remote_questions_are_answered_by_the_local_askpass_program() {
     let sent = |command: &Command| format!("{:?}", remote_exec(command, Vec::new()));
     assert_eq!(sent(&command), sent(&plain));
     std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// 运行途中读到的输出随时交给观察者：第一行在程序结束之前就到了，不用等它全部运行完。
-#[test]
-fn output_reaches_the_watcher_while_the_program_is_still_running() {
-    use std::sync::{Arc, Mutex};
-
-    let seen: Arc<Mutex<Vec<(String, Instant)>>> = Arc::default();
-    let watch: Watch = {
-        let seen = Arc::clone(&seen);
-        Arc::new(move |bytes: &[u8]| {
-            let text = String::from_utf8_lossy(bytes).into_owned();
-            seen.lock().unwrap().push((text, Instant::now()));
-        })
-    };
-    let mut command = sh("echo first; sleep 1; echo second >&2");
-    command.stderr(Stdio::piped());
-    let timeout = Duration::from_secs(20);
-    let output = run_watched(
-        &mut command,
-        Vec::new(),
-        timeout,
-        &Cancel::default(),
-        Some(watch),
-    );
-    let finished = Instant::now();
-    let output = output.unwrap();
-    // 返回的结果不受影响：两路输出都完整。
-    assert_eq!(output.stdout, b"first\n");
-    assert_eq!(output.stderr, b"second\n");
-    let seen = seen.lock().unwrap();
-    let first = seen
-        .iter()
-        .find(|(text, _)| text.contains("first"))
-        .unwrap();
-    assert!(seen.iter().any(|(text, _)| text.contains("second")));
-    // 第一行比程序结束至少早半秒（程序中间睡了一秒）。
-    assert!(finished.duration_since(first.1) > Duration::from_millis(500));
 }

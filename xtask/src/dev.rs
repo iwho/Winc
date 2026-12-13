@@ -39,6 +39,7 @@ const LAYERS: &[(&str, &[&str])] = &[
             "winc-editor",
             "winc-emoji",
             "winc-i18n",
+            "winc-lsp",
             "winc-preview",
             "winc-pty",
             "winc-search",
@@ -56,6 +57,8 @@ const LAYERS: &[(&str, &[&str])] = &[
             "winc-config",
             "winc-core",
             "winc-i18n",
+            // 编辑器使用协议位置、诊断和文档同步类型。
+            "winc-lsp",
             "winc-preview",
             "winc-search",
             "winc-syntax",
@@ -73,7 +76,7 @@ const LAYERS: &[(&str, &[&str])] = &[
         ],
     ),
     ("winc-config", &["winc-backend", "winc-i18n", "winc-syntax"]),
-    ("winc-preview", &["winc-backend", "winc-i18n"]),
+    ("winc-preview", &["winc-backend", "winc-core", "winc-i18n"]),
     ("winc-syntax", &["winc-core"]),
     ("winc-vim", &["winc-core"]),
     ("winc-pty", &["winc-emoji", "winc-version"]),
@@ -480,6 +483,3 @@ fn is_executable(path: &Path) -> bool {
     path.extension().is_none()
         && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
-
-#[cfg(test)]
-mod tests;

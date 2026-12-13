@@ -174,7 +174,7 @@ fn agent_entry_tooltip_uses_the_agent_panel_name() {
 
     let tooltip = |app: &mut App| {
         app.on_mouse_move(button.0, button.1);
-        crate::view::tests::tooltip(app).unwrap().1
+        crate::view::tooltip::tooltip_for_test(app).unwrap().1
     };
     let open = winc_i18n::t!("agent-toggle-open").to_owned();
     assert!(tooltip(&mut app).starts_with(&open));
@@ -392,7 +392,7 @@ fn agent_header_panel_controls_show_state_aware_tooltips() {
     };
     let hover = |app: &mut App, rect: Rect| {
         app.on_mouse_move(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
-        crate::view::tests::tooltip(app).unwrap()
+        crate::view::tooltip::tooltip_for_test(app).unwrap()
     };
 
     let maximize = control(&app, &|hit| matches!(hit, Hit::Maximize));
@@ -415,4 +415,15 @@ fn agent_header_panel_controls_show_state_aware_tooltips() {
         hover(&mut app, close),
         (close, winc_i18n::t!("agent-close-sidebar").to_owned())
     );
+}
+
+fn pixel(app: &App, (x, y): (f32, f32)) -> u32 {
+    let image = app.frame.renderer.as_ref().unwrap().snapshot().unwrap();
+    let (x, y) = ((x * SCALE) as usize, (y * SCALE) as usize);
+    image.pixels[y * image.width as usize + x]
+}
+
+fn near(px: u32, c: Color) -> bool {
+    let ch = |shift: u32, v: f32| ((px >> shift) & 0xff).abs_diff((v * 255.0).round() as u32);
+    ch(16, c.r) <= 2 && ch(8, c.g) <= 2 && ch(0, c.b) <= 2
 }

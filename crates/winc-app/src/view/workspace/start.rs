@@ -8,7 +8,7 @@ use cpui_render::{Font, Frame, Rect};
 use winc_i18n::t;
 
 use super::*;
-use crate::app::StartAction;
+use crate::app::{Recent, StartAction};
 
 /// 内容列的宽度（逻辑像素）。
 const WIDTH: f32 = 420.0;
@@ -18,8 +18,8 @@ const ROW: f32 = 32.0;
 const SECTION_TITLE: f32 = 28.0;
 /// 两段之间的空隙（逻辑像素）。
 const GAP: f32 = 20.0;
-/// 「首次设置」的行数：外观、主题、语言和三个模块。
-const SETUP_ROWS: f32 = 6.0;
+/// 「首次设置」的行数：外观、主题、语言和四个模块。
+const SETUP_ROWS: f32 = 8.0;
 /// 「首次设置」中一行的高度（逻辑像素）：比开始操作的行高，容纳分段控件。
 const SETUP_ROW: f32 = 38.0;
 /// 分段控件的高度（逻辑像素），与设置中「模式」的分段控件相同。
@@ -36,7 +36,7 @@ const SPLASH_LOGO: f32 = 96.0;
 const OUTRO_RISE: f32 = 10.0;
 /// 启动动画中内容淡入时自下而上移动的距离（逻辑像素）。
 const SETUP_RISE: f32 = 8.0;
-/// 最近列表最多显示的目录数（个）。
+/// 最近列表最多显示的行数。
 const MAX_SHOWN: usize = 8;
 
 /// 「开始」一段的操作：操作、用于显示快捷键的键位表动作；行上的文字见 [`action_label`]。
@@ -57,9 +57,12 @@ const ACTIONS: &[(StartAction, Action)] = if cfg!(target_os = "macos") {
     ]
 };
 
-/// 返回「开始」一段要显示的操作：[`ACTIONS`]，远程模块开着时加上连接到 SSH 主机。
+/// 返回「开始」一段要显示的操作，包括已开启的可选模块所提供的入口。
 fn actions(app: &App) -> Vec<(StartAction, Action)> {
     let mut actions = ACTIONS.to_vec();
+    if app.git_enabled() {
+        actions.push((StartAction::CloneRepository, Action::GitClone));
+    }
     if app.remote_enabled() {
         actions.push((StartAction::Remote, Action::RemoteConnect));
     }
@@ -72,6 +75,7 @@ fn action_label(action: StartAction) -> &'static str {
         StartAction::Settings => t!("workspace-start-settings"),
         StartAction::NewFile => t!("workspace-start-new-file"),
         StartAction::OpenFolder => t!("workspace-start-open-folder"),
+        StartAction::CloneRepository => t!("workspace-start-clone"),
         StartAction::Remote => t!("workspace-start-remote"),
         _ if cfg!(target_os = "macos") => t!("workspace-start-open"),
         _ => t!("workspace-start-open-file"),
@@ -116,7 +120,6 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>) {
 fn draw_start(app: &mut App, frame: &mut Frame<'_>, rise: f32) {
     let p = &*app.palette;
     let editor = app.layout.editor;
-    let recent = app.state.recent.len().min(MAX_SHOWN);
 
     // 先计算总高度，使整块内容在编辑区内垂直居中，并整体上移 24 逻辑像素
     // （上边距至少 16 逻辑像素）。
@@ -124,6 +127,17 @@ fn draw_start(app: &mut App, frame: &mut Frame<'_>, rise: f32) {
     let title_h = 56.0;
     let actions = actions(app);
     let actions_h = SECTION_TITLE + actions.len() as f32 * ROW;
+    let available = (editor.h - 16.0 - title_h - GAP - actions_h - GAP - SECTION_TITLE) / ROW;
+    let fits = available as usize;
+    let mut limit = fits.min(MAX_SHOWN);
+    // 列不全时末尾加一行「更多…」，打开「打开最近的项目」面板查找其余各项；它占用一行时少列
+    // 一项最近记录。
+    let more = limit > 0 && app.state.recent.len() + app.state.recent_files.len() > limit;
+    if more && limit == fits {
+        limit -= 1;
+    }
+    let rows = recent_rows(&app.state, limit);
+    let recent = rows.len() + usize::from(more);
     let recent_h = if recent > 0 {
         GAP + SECTION_TITLE + recent as f32 * ROW
     } else {
@@ -168,25 +182,61 @@ fn draw_start(app: &mut App, frame: &mut Frame<'_>, rise: f32) {
     }
 
     y += GAP;
+    let clear = t!("workspace-recent-clear");
+    let clear_w = frame.measure(Font::ui(app.fonts.ui_small), clear) + 16.0;
+    let control = Rect::new(x + w - clear_w - 4.0, y, clear_w, SECTION_TITLE);
+    let action = StartAction::ClearRecent;
+    let hovered = app.pointer.hover == Hover::Start(action);
+    draw_button(frame, p, control, editor, hovered, false);
+    ui_text_small(
+        frame,
+        app,
+        control.x + 8.0,
+        control,
+        clear,
+        p.text_muted,
+        editor,
+    );
+    app.hits.start.push((control, action));
     y = section_title(app, frame, t!("workspace-start-section-recent"), x, y, w);
 
-    let parents = crate::app::parents(&app.state.recent);
-    for index in 0..recent {
+    let parents = app.recent_folder_parents();
+    let file_parents = crate::app::parents(&app.state.recent_files);
+    for (entry, index) in rows {
         let row = Rect::new(x, y, w, ROW);
-        let open = StartAction::Recent(index);
-        let forget = StartAction::Forget(index);
+        let (open, forget, parent) = match entry {
+            Recent::Folder(_) => (
+                StartAction::Recent(index),
+                StartAction::Forget(index),
+                &parents[index],
+            ),
+            Recent::File(_) => (
+                StartAction::RecentFile(index),
+                StartAction::ForgetFile(index),
+                &file_parents[index],
+            ),
+        };
         let hovered = matches!(app.pointer.hover, Hover::Start(a) if a == open || a == forget);
         draw_row_bg(app, frame, row, open);
 
-        let folder = app.state.recent[index].clone();
-        let name = app.recent_title(&folder);
-
         let cy = icon_center_y(app, row, app.fonts.ui);
-        if app.recent_group(&folder).is_some() {
-            icons::folders(frame, (row.x + 11.0, cy - 6.0), p.folder, editor);
-        } else {
-            icons::folder(frame, (row.x + 11.0, cy - 6.0), false, p.folder, editor);
-        }
+        let (name, tag) = match entry {
+            Recent::Folder(folder) => {
+                if crate::app::recent_host(folder).is_some() {
+                    icons::server(frame, (row.x + 18.0, cy), p.text_muted, editor);
+                } else if app.recent_group(folder).is_some() {
+                    icons::folders(frame, (row.x + 11.0, cy - 6.0), p.folder, editor);
+                } else {
+                    icons::folder(frame, (row.x + 11.0, cy - 6.0), false, p.folder, editor);
+                }
+                (app.recent_title(folder), app.recent_tag(folder))
+            }
+            Recent::File(file) => {
+                let name = winc_editor::display_name(file).into_owned();
+                draw_file_icon(frame, p, (row.x + 12.0, cy), &name, editor);
+                (name, None)
+            }
+        };
 
         // ✕ 只在悬停时显示，但其位置始终预留，名称和路径不会因 ✕ 出现而移动。
         let close = Rect::new(
@@ -195,10 +245,16 @@ fn draw_start(app: &mut App, frame: &mut Frame<'_>, rise: f32) {
             BUTTON_SMALL,
             BUTTON_SMALL,
         );
+        // 置顶的目录在 ✕ 的位置显示图钉；悬停时换成 ✕。
+        let pinned = matches!(entry, Recent::Folder(folder) if app.state.recent_pinned(folder));
+        if pinned && !hovered {
+            icons::pin(frame, center(close), p.text_dim, editor);
+        }
         // 项目文件名称后加淡色标注，样式同侧栏的「未保存」。
-        let tag = app.recent_tag(&folder);
         let tag_w = tag.map_or(0.0, |tag| 6.0 + frame.measure(Font::ui(app.fonts.ui), tag));
-        let room = (close.x - 8.0 - tag_w - (row.x + 36.0)).max(0.0);
+        let width = close.x - 8.0 - (row.x + 36.0);
+        let parent_w = recent_parent_space(frame, parent, app.fonts.ui_small, width);
+        let room = (width - tag_w - parent_w).max(0.0);
         let name = ellipsize(frame, &name, app.fonts.ui, room);
         let mut end = ui_text(frame, app, row.x + 36.0, row, &name, p.text, editor);
         if let Some(tag) = tag {
@@ -208,9 +264,7 @@ fn draw_start(app: &mut App, frame: &mut Frame<'_>, rise: f32) {
         // 名称之后是淡色的上级目录（用户主目录缩写为 `~`），放不下时截短，同名目录保留区分
         // 彼此的部分（见 `fit_parent`）。
         let room = close.x - 8.0 - (end + 10.0);
-        if let Some(parent) = parents.get(index).filter(|p| !p.text.is_empty())
-            && room > 40.0
-        {
+        if !parent.text.is_empty() && room > 40.0 {
             let parent = fit_parent(frame, parent, app.fonts.ui_small, room);
             ui_text_small(frame, app, end + 10.0, row, &parent, p.text_dim, editor);
         }
@@ -232,6 +286,86 @@ fn draw_start(app: &mut App, frame: &mut Frame<'_>, rise: f32) {
         app.hits.start.push((row, open));
         y += ROW;
     }
+
+    if more {
+        let row = Rect::new(x, y, w, ROW);
+        let action = StartAction::MoreRecent;
+        draw_row_bg(app, frame, row, action);
+        // 放大镜同其他查找入口：面板中可按名称查找全部最近记录。
+        let cy = icon_center_y(app, row, app.fonts.ui);
+        icons::search(frame, (row.x + 18.0, cy), 1.0, p.text_muted, editor);
+        let label = t!("workspace-recent-more");
+        ui_text(frame, app, row.x + 36.0, row, label, p.text_muted, editor);
+        if let Some(key) = keymap::shortcut(Action::OpenRecent) {
+            draw_keycap(app, frame, row.inset(6.0, 0.0), &key, editor);
+        }
+        app.hits.start.push((row, action));
+    }
+}
+
+/// 按打开时间选择最近的行。两类均有记录且能显示两行时，各保留至少一行。
+/// 未记录时间的条目排在末尾，目录在文件之前。
+fn recent_rows(state: &winc_config::State, limit: usize) -> Vec<(Recent<'_>, usize)> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let folders = state.recent.iter().map(|p| Recent::Folder(p)).enumerate();
+    let files = state
+        .recent_files
+        .iter()
+        .map(|p| Recent::File(p))
+        .enumerate();
+    let mut rows: Vec<_> = folders.chain(files).map(|(i, entry)| (entry, i)).collect();
+    rows.sort_by_key(|(entry, _)| {
+        let time = match entry {
+            Recent::Folder(path) => state.recent_opened(path, true),
+            Recent::File(path) => state.recent_opened(path, false),
+        };
+        // 置顶的目录排在最前面，彼此保持列表中的先后（稳定排序）。
+        let pinned = matches!(entry, Recent::Folder(path) if state.recent_pinned(path));
+        (!pinned, std::cmp::Reverse(time.filter(|_| !pinned)))
+    });
+    if limit >= 2 && rows.len() > limit {
+        let folder = matches!(rows[0].0, Recent::Folder(_));
+        let same_kind =
+            |(entry, _): &(Recent<'_>, usize)| matches!(entry, Recent::Folder(_)) == folder;
+        if rows[..limit].iter().all(same_kind)
+            && let Some(other) = rows[limit..].iter().find(|row| !same_kind(row)).copied()
+        {
+            rows[limit - 1] = other;
+        }
+    }
+    rows.truncate(limit);
+    rows
+}
+
+/// 返回最近列表悬停行的位置和完整路径。
+pub(super) fn recent_tooltip(app: &App) -> Option<(Rect, String)> {
+    match app.pointer.hover {
+        Hover::Start(
+            action @ (crate::app::StartAction::Recent(_) | crate::app::StartAction::RecentFile(_)),
+        ) => {
+            let path = match action {
+                crate::app::StartAction::Recent(i) => app.state.recent.get(i)?,
+                crate::app::StartAction::RecentFile(i) => app.state.recent_files.get(i)?,
+                _ => return None,
+            };
+            let rect = app.hits.start.iter().find(|(_, hit)| *hit == action)?.0;
+            Some((rect, winc_editor::display_path(path, None)))
+        }
+        Hover::PickerRow(row) if app.overlays.picker.folders => {
+            let index = *app.overlays.picker.hits.get(row)?;
+            let path = match app.recent_entry(index)? {
+                crate::app::Recent::Folder(path) | crate::app::Recent::File(path) => path,
+            };
+            let parts = crate::app::workspace::picker::picker_parts(app, app.layout.picker);
+            let rect = parts
+                .row(row, crate::layout::drawn_scroll(app.overlays.picker.scroll))
+                .intersect(parts.list);
+            Some((rect, winc_editor::display_path(path, None)))
+        }
+        _ => None,
+    }
 }
 
 /// 返回启动动画进度为 `intro` 时第 `index` 项内容的不透明度和纵向位移（逻辑像素）：淡入途中
@@ -252,9 +386,9 @@ fn draw_setup_page(app: &mut App, frame: &mut Frame<'_>, keys: bool, rise: f32) 
 
 /// 绘制只有「首次设置」的开始页，整体下移 `rise`，并登记各控件的点击区域。
 ///
-/// 自上而下是应用名称、一句说明、六行设置（外观、主题、语言和三个模块）和右对齐的「完成」按钮。
+/// 自上而下是应用名称、一句说明、七行设置（外观、主题、语言和四个模块）和右对齐的「完成」按钮。
 /// 每行左边是图标和名称，右边是一个控件，各控件的右端对齐：外观是分段控件，
-/// 主题和语言是点击后弹出菜单的值，三个模块各是一个开关。启动动画期间先是应用图标在编辑区中央逐层出
+/// 主题和语言是点击后弹出菜单的值，四个模块各是一个开关。启动动画期间先是应用图标在编辑区中央逐层出
 /// 现、停留、淡出，各项随后逐个淡入；内容开始淡入之前各控件不响应点击。
 fn draw_setup(app: &mut App, frame: &mut Frame<'_>, rise: f32) {
     use crate::keymap::Module;
@@ -378,7 +512,21 @@ fn draw_setup(app: &mut App, frame: &mut Frame<'_>, rise: f32) {
         draw_switch(app, frame, row, app.remote_enabled(), Module::Remote);
     });
 
-    let (alpha, rise) = staging(intro, 8);
+    let (row, alpha, icon) = line(app, 6);
+    frame.with_opacity(alpha, |frame| {
+        named(app, frame, row, t!("settings-lsp-module"));
+        icons::language_server(frame, icon, p.text_muted, clip);
+        draw_switch(app, frame, row, app.lsp_enabled(), Module::Lsp);
+    });
+
+    let (row, alpha, icon) = line(app, 7);
+    frame.with_opacity(alpha, |frame| {
+        named(app, frame, row, t!("settings-plugins-module"));
+        icons::modules(frame, icon, p.text_muted, clip);
+        draw_switch(app, frame, row, app.plugins_enabled(), Module::Plugins);
+    });
+
+    let (alpha, rise) = staging(intro, 10);
     let label = t!("workspace-start-setup-next");
     let width = (frame.measure(Font::ui(app.fonts.ui), label) + 32.0).round();
     let top = y + rows + GAP + rise;
@@ -600,6 +748,8 @@ fn draw_switch(
         Module::Git => Setting::GitModule,
         Module::Terminal => Setting::TerminalModule,
         Module::Remote => Setting::RemoteModule,
+        Module::Lsp => Setting::LspModule,
+        Module::Plugins => Setting::PluginsModule,
     };
     // 开启程度：0 为关闭，1 为开启，切换途中从原状态过渡到新状态。
     let end = if on { 1.0 } else { 0.0 };
@@ -634,6 +784,7 @@ fn section_title(app: &App, frame: &mut Frame<'_>, text: &str, x: f32, y: f32, w
 fn draw_row_bg(app: &App, frame: &mut Frame<'_>, row: Rect, action: StartAction) {
     let hovered = match app.pointer.hover {
         Hover::Start(StartAction::Forget(i)) => action == StartAction::Recent(i),
+        Hover::Start(StartAction::ForgetFile(i)) => action == StartAction::RecentFile(i),
         Hover::Start(a) => a == action,
         _ => false,
     };
@@ -659,9 +810,14 @@ fn action_icon(app: &App, frame: &mut Frame<'_>, action: StartAction, row: Rect)
         StartAction::Open | StartAction::OpenFolder => {
             icons::folder(frame, (cx - 7.5, cy - 6.0), true, color, clip);
         }
+        StartAction::CloneRepository => icons::git(frame, (cx, cy), 1.0, color, clip),
         StartAction::Remote => icons::server(frame, (cx, cy), color, clip),
         StartAction::Recent(_)
         | StartAction::Forget(_)
+        | StartAction::RecentFile(_)
+        | StartAction::ForgetFile(_)
+        | StartAction::ClearRecent
+        | StartAction::MoreRecent
         | StartAction::Language
         | StartAction::Appearance(_)
         | StartAction::Theme
@@ -669,6 +825,7 @@ fn action_icon(app: &App, frame: &mut Frame<'_>, action: StartAction, row: Rect)
         | StartAction::SetupNext
         | StartAction::SetupBack
         | StartAction::SetupKeymap(_)
-        | StartAction::FinishSetup => {}
+        | StartAction::FinishSetup
+        | StartAction::Command(_) => {}
     }
 }

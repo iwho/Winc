@@ -16,8 +16,10 @@ pub(crate) enum ScrollTarget {
     Popup,
     /// 对话框打开时只滚动交互式变基的列表，下方的内容不滚动。
     Dialog,
-    /// 设置浮层的分组区；`false` 表示浮层打开而位置不在分组区上，不滚动。
-    Settings(bool),
+    /// 设置浮层的正文。
+    Settings,
+    /// 设置浮层的分类列表。
+    SettingsNav,
     /// 终端查找条；`true` 表示位于输入框上，文字过长时横向滚动输入框。
     TerminalFind(bool),
     /// `⌘P` 面板的列表。
@@ -26,10 +28,16 @@ pub(crate) enum ScrollTarget {
     Tabs,
     /// 提交视图的提交信息框。
     CommitMessage,
+    /// 查找条中有多行文字的输入框：`true` 表示替换输入框，否则是查找输入框。
+    FindField(bool),
     /// 提交视图的更改列表。
     Commit,
     /// 提交视图中提交历史一组的各行。
     CommitHistory,
+    /// 提交视图中工作树一组的各行。
+    CommitWorktrees,
+    /// 提交视图中储藏一组的各行。
+    CommitStashes,
     /// 文件视图底部的大纲列表。
     Outline,
     /// 全局搜索的结果列表。
@@ -73,6 +81,8 @@ impl ScrollTarget {
                 | Self::Tabs
                 | Self::Commit
                 | Self::CommitHistory
+                | Self::CommitWorktrees
+                | Self::CommitStashes
                 | Self::Outline
                 | Self::Results
                 | Self::Tree
@@ -96,8 +106,19 @@ impl App {
         if self.popup().is_some() {
             return ScrollTarget::Popup;
         }
-        if self.overlays.form_dialog.is_some() {
+        if self.overlays.plugin_input.is_some() {
             return ScrollTarget::Dialog;
+        }
+        if self.overlays.form_dialog.is_some() {
+            return if self.picker_chooses_form_base() {
+                if l.picker.contains(x, y) {
+                    ScrollTarget::Picker
+                } else {
+                    ScrollTarget::Blocked
+                }
+            } else {
+                ScrollTarget::Dialog
+            };
         }
         let x = if self.in_merge_pane(x, y) {
             l.text.x
@@ -105,7 +126,14 @@ impl App {
             x
         };
         if self.settings.open {
-            return ScrollTarget::Settings(self.settings_layout().body.contains(x, y));
+            let layout = self.settings_layout();
+            return if layout.nav_body.contains(x, y) {
+                ScrollTarget::SettingsNav
+            } else if layout.body.contains(x, y) {
+                ScrollTarget::Settings
+            } else {
+                ScrollTarget::Blocked
+            };
         }
         if !self.overlays.picker.open
             && self
@@ -131,10 +159,27 @@ impl App {
             |app: &App| app.commit_parts().list.contains(x, y) || app.in_commit_overflow(x, y);
         // 分栏时按鼠标所在的那一栏的标签栏算。
         let group = (self.terminal_group_at(x, y))
-            .and_then(|at| self.terminal_group_cards_in(l.terminal).get(at).copied())
+            .and_then(|at| self.terminal_group_cards().get(at).copied())
             .unwrap_or(l.terminal);
         let terminal_header = group.y + crate::app::terminal::header_height(group);
-        if self.overlays.picker.open && l.picker.contains(x, y) {
+        let on_picker = self.overlays.picker.open && l.picker.contains(x, y);
+        // 查找条浮在编辑区之上，滚轮落在有多行文字的输入框上时滚动输入框。
+        if !on_picker && l.search.contains(x, y) {
+            let replace = match self.field_at(x, y) {
+                Some(Focus::Search) => Some(false),
+                Some(Focus::Replace) => Some(true),
+                _ => None,
+            };
+            let find = &self.bars.find;
+            if let Some(replace) = replace
+                && [&find.input, &find.replace_input][usize::from(replace)]
+                    .text()
+                    .contains('\n')
+            {
+                return ScrollTarget::FindField(replace);
+            }
+        }
+        if on_picker {
             ScrollTarget::Picker
         } else if l.tabs.contains(x, y) {
             ScrollTarget::Tabs
@@ -146,6 +191,14 @@ impl App {
             && (self.history_rows_area()).is_some_and(|rows| rows.contains(x, y))
         {
             ScrollTarget::CommitHistory
+        } else if self.commit_shown()
+            && (self.worktree_rows_area()).is_some_and(|rows| rows.contains(x, y))
+        {
+            ScrollTarget::CommitWorktrees
+        } else if self.commit_shown()
+            && (self.stash_rows_area()).is_some_and(|rows| rows.contains(x, y))
+        {
+            ScrollTarget::CommitStashes
         } else if self.outline_shown() && self.outline_list().contains(x, y) {
             ScrollTarget::Outline
         } else if self.panel_shown() && l.sidebar.contains(x, y) {
@@ -159,7 +212,7 @@ impl App {
         } else if self
             .terminal_tab_list()
             .is_some_and(|list| list.contains(x, y))
-            || (l.terminal.contains(x, y) && y < terminal_header)
+            || (self.terminal_dock_at(x, y).is_some() && y < terminal_header)
         {
             ScrollTarget::TerminalStrip
         } else if self.terminal_contains(x, y) {
@@ -217,17 +270,22 @@ impl App {
         // 竖直滚动同样用于横向排列的标签栏、标签条和输入框。
         let along = if dx.abs() > dy.abs() { dx } else { dy };
         match target {
-            ScrollTarget::Blocked | ScrollTarget::Settings(false) | ScrollTarget::Nothing => {
-                return;
-            }
+            ScrollTarget::Blocked | ScrollTarget::Nothing => return,
             ScrollTarget::Popup => {
                 // 菜单按鼠标位置选择滚动的层级。
                 let mouse = std::mem::replace(&mut self.pointer.mouse, origin);
                 self.popup_wheel(dy);
                 self.pointer.mouse = mouse;
             }
-            ScrollTarget::Dialog => self.rebase_wheel(dy),
-            ScrollTarget::Settings(true) => self.settings_scroll_by(dy),
+            ScrollTarget::Dialog => {
+                if self.overlays.plugin_input.is_some() {
+                    self.wheel_plugin_input(dy);
+                } else {
+                    self.rebase_wheel(dy);
+                }
+            }
+            ScrollTarget::Settings => self.settings_scroll_by(dy),
+            ScrollTarget::SettingsNav => self.settings_nav_scroll_by(dy),
             ScrollTarget::TerminalFind(on_field) => {
                 if let Some(find) = self.terminal.find.as_mut().filter(|_| on_field) {
                     find.field.wheel_scroll(-along);
@@ -239,6 +297,15 @@ impl App {
                 // 上限在绘制时按文字的行数收紧。
                 let view = &mut self.git.commit.message.view;
                 view.scroll = (view.scroll - dy).max(0.0);
+            }
+            ScrollTarget::FindField(replace) => {
+                let find = &mut self.bars.find;
+                let field = if replace {
+                    &mut find.replace_input
+                } else {
+                    &mut find.input
+                };
+                field.view.scroll = (field.view.scroll - dy).max(0.0);
             }
             ScrollTarget::Tree => {
                 self.scroll_pane_by(target, sy);
@@ -274,6 +341,8 @@ impl App {
             ScrollTarget::Picker
             | ScrollTarget::Commit
             | ScrollTarget::CommitHistory
+            | ScrollTarget::CommitWorktrees
+            | ScrollTarget::CommitStashes
             | ScrollTarget::Outline
             | ScrollTarget::Results
             | ScrollTarget::LogDetails
@@ -313,6 +382,8 @@ impl App {
             ScrollTarget::Tabs => Some(self.tabs.scroll),
             ScrollTarget::Commit => Some(self.git.commit.scroll),
             ScrollTarget::CommitHistory => Some(self.git.commit.history.scroll),
+            ScrollTarget::CommitWorktrees => Some(self.git.commit.worktrees.scroll),
+            ScrollTarget::CommitStashes => Some(self.git.commit.stashes.scroll),
             ScrollTarget::Outline => Some(self.panels.outline.scroll),
             ScrollTarget::Results => Some(self.panels.global.scroll),
             ScrollTarget::Tree => Some(self.panels.tree.scroll),
@@ -342,6 +413,8 @@ impl App {
             ScrollTarget::Tabs => self.tabs.max_scroll(),
             ScrollTarget::Commit => self.commit_max_scroll(),
             ScrollTarget::CommitHistory => self.history_max_scroll(),
+            ScrollTarget::CommitWorktrees => self.worktree_max_scroll(),
+            ScrollTarget::CommitStashes => self.stash_max_scroll(),
             ScrollTarget::Outline => self.outline_max_scroll(),
             ScrollTarget::Results => self.results_max_scroll(),
             ScrollTarget::Tree => {
@@ -379,6 +452,8 @@ impl App {
             ScrollTarget::Tabs => self.tabs.scroll = scroll,
             ScrollTarget::Commit => self.git.commit.scroll = scroll,
             ScrollTarget::CommitHistory => self.git.commit.history.scroll = scroll,
+            ScrollTarget::CommitWorktrees => self.git.commit.worktrees.scroll = scroll,
+            ScrollTarget::CommitStashes => self.git.commit.stashes.scroll = scroll,
             ScrollTarget::Outline => self.panels.outline.scroll = scroll,
             ScrollTarget::Results => self.panels.global.scroll = scroll,
             ScrollTarget::Tree => self.panels.tree.scroll = scroll,

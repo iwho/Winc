@@ -143,8 +143,6 @@ pub(crate) struct ChangePopup {
 /// 按（文档版本号、基准、该处改动）缓存，避免每帧重新查找基准、逐词比较和着色。
 pub(crate) struct Preview {
     key: PreviewKey,
-    /// 着色时是否使用了文档在该处改动开头的高亮状态；尚未推算到时从头着色，下一帧重新计算。
-    settled: bool,
     /// 原内容的各行，最多 `PREVIEW_LINES` 行。
     pub lines: Vec<PreviewLine>,
     /// 未显示的行数。
@@ -213,6 +211,14 @@ pub(crate) struct LineChanges {
     saved_results: (Sender<SavedFetched>, Receiver<SavedFetched>),
 }
 
+#[cfg(test)]
+impl LineChanges {
+    /// 返回完成读取的 Git 基准数。
+    pub(in crate::app) fn loaded_head_bases(&self) -> usize {
+        self.bases.len()
+    }
+}
+
 impl Default for LineChanges {
     fn default() -> Self {
         LineChanges {
@@ -237,6 +243,12 @@ impl LineChanges {
     /// 作废所有基准和改动（`HEAD` 变化、仓库更换或模块关闭时）。
     pub(super) fn forget(&mut self) {
         self.bases.clear();
+        self.pending.clear();
+        self.recompute_marks();
+    }
+
+    /// 保留已读基准，作废缓存的改动标记和卡片（差异计算选项变化时）。
+    pub(in crate::app) fn recompute_marks(&mut self) {
         self.pending.clear();
         self.marks.clear();
         self.computing.clear();
@@ -278,13 +290,6 @@ impl LineChanges {
     /// 返回基准对应的 `HEAD` 提交号的前 7 位；不在仓库中或尚无提交时返回 `None`。
     pub(crate) fn short_head(&self) -> Option<&str> {
         self.oid.as_deref().map(|oid| &oid[..oid.len().min(7)])
-    }
-
-    /// 测试用：返回文件 `path` 在 `HEAD` 中的内容（基准）；尚未读取或不显示标记时返回 `None`。
-    /// Git 的界面测试只在 Unix 上运行。
-    #[cfg(all(test, unix))]
-    pub(crate) fn base(&self, path: &std::path::Path) -> Option<&str> {
-        self.bases.get(path)?.as_deref()
     }
 
     /// 返回文档 `doc` 已计算的改动所依据的基准内容；没有改动或基准已作废时返回 `None`。
@@ -332,13 +337,11 @@ impl App {
         else {
             return BaseState::None;
         };
-        if let Some(root) = self.git.root.as_deref()
-            && path.starts_with(root)
-        {
+        if let Some((root, resolved)) = self.repo_of(&path) {
             match self.git.changes.bases.get(&path) {
                 None => {
                     if self.git.changes.pending.insert(path.clone()) {
-                        self.fetch_base(path, doc.encoding);
+                        self.fetch_base(root, path, resolved, doc.encoding);
                     }
                     return BaseState::Pending;
                 }
@@ -399,8 +402,9 @@ impl App {
         };
         self.git.changes.computing.insert(id, revision);
         let sender = self.git.changes.computed.0.clone();
+        let indent_heuristic = self.editor.diff_indent_heuristic;
         self.spawn_then(UserEvent::GitBase, move || {
-            let hunks = compare(&base, &rope);
+            let hunks = compare(&base, &rope, indent_heuristic);
             let _ = sender.send(Computed {
                 id,
                 revision,
@@ -431,7 +435,6 @@ impl App {
         };
         if let Some(preview) = &self.git.changes.preview
             && preview.key == key
-            && preview.settled
         {
             return Some(preview.clone());
         }
@@ -449,15 +452,17 @@ impl App {
                 inline_marks(&Rope::from_str(&old), &Rope::from_str(&new), &local)
             })
             .flatten();
-        // 着色沿用文档在该处改动开头的高亮状态，使块注释、多行字符串中的行颜色正确。
-        let state = self.editor.documents[index].highlight_state(hunk.new.start, 20_000);
-        let settled = state.is_some();
-        let mut state = state.unwrap_or_default();
+        let rows: Vec<_> = hunk.old.clone().take(PREVIEW_LINES).collect();
+        let block_tokens =
+            winc_editor::line_highlight_tokens(&Rope::from_str(&base), language, &rows);
         let mut lines = Vec::new();
-        for (i, line) in old.split_inclusive('\n').take(PREVIEW_LINES).enumerate() {
+        for (i, (line, tokens)) in old
+            .split_inclusive('\n')
+            .take(PREVIEW_LINES)
+            .zip(block_tokens)
+            .enumerate()
+        {
             let line = line.trim_end_matches(['\n', '\r']);
-            let mut tokens = Vec::new();
-            state = winc_syntax::highlight_text(language, line, state, &mut tokens);
             let chars: Vec<char> = line.chars().collect();
             let words = marks
                 .as_ref()
@@ -471,7 +476,6 @@ impl App {
         }
         let preview = Rc::new(Preview {
             key,
-            settled,
             more: hunk.old.len().saturating_sub(lines.len()),
             lines,
         });
@@ -497,7 +501,7 @@ impl App {
         let Some(rope) = doc.text().rope().filter(|_| doc.holds_file_text()) else {
             return;
         };
-        let hunks = compare(&base, rope);
+        let hunks = compare(&base, rope, self.editor.diff_indent_heuristic);
         let marks = Marks {
             revision,
             epoch,
@@ -507,16 +511,19 @@ impl App {
         self.git.changes.marks.insert(id, marks);
     }
 
-    fn fetch_base(&mut self, path: PathBuf, encoding: winc_editor::Encoding) {
-        let Some(root) = self.git.root.clone() else {
-            return;
-        };
+    fn fetch_base(
+        &mut self,
+        root: PathBuf,
+        path: PathBuf,
+        resolved: PathBuf,
+        encoding: winc_editor::Encoding,
+    ) {
         let sender = self.git.changes.results.0.clone();
         let epoch = self.git.changes.epoch;
         self.spawn_git(UserEvent::GitBase, move |tool| {
             let text = tool
                 .ok()
-                .and_then(|git| git.head_content(&root, &path, &Cancel::default()).ok())
+                .and_then(|git| git.head_content(&root, &resolved, &Cancel::default()).ok())
                 .flatten()
                 .filter(|bytes| bytes.len() as u64 <= LARGE_FILE && !looks_binary(bytes))
                 .map(|bytes| Arc::from(decode_known(&bytes, encoding)));
@@ -712,7 +719,7 @@ impl App {
         let pos = doc.text().line_start(line);
         let visible = self.visible_lines() as f64;
         self.git.changes.popup = None;
-        self.focus = crate::app::Focus::Editor;
+        self.set_focus(crate::app::Focus::Editor);
         if let Some(doc) = self.editor.active_mut() {
             let rows = ruler_rows(doc, &h);
             let (top, bottom) = (rows.start as f64, rows.end.max(rows.start + 1) as f64);
@@ -933,8 +940,8 @@ fn current_lines(doc: &winc_editor::Document, hunk: &LineHunk) -> String {
         .unwrap_or_default()
 }
 
-fn compare(base: &str, rope: &Rope) -> Vec<LineHunk> {
-    diff::line_hunks(base, &rope.to_string())
+fn compare(base: &str, rope: &Rope, indent_heuristic: bool) -> Vec<LineHunk> {
+    diff::line_hunks_with(base, &rope.to_string(), indent_heuristic)
 }
 
 /// 将 `doc` 的第 `lines` 行（含换行符）替换为 `inserted`，作为一步可撤销的编辑；光标不变。

@@ -22,8 +22,8 @@ const POLL: Duration = Duration::from_micros(16_667);
 pub enum DropZone {
     /// 文件树中的目录：文件复制进去。
     Tree(PathBuf),
-    /// 终端：输入转义过的路径。
-    Terminal,
+    /// 终端：将转义后的路径输入到指定序号的终端栏。
+    Terminal(usize),
     /// Agent 面板：作为上下文附件或图片附到输入框。
     Agent,
     /// 其他位置：文件在编辑区打开，目录切换为工作区。落在编辑区里时记着落点所在的窗格，
@@ -48,8 +48,8 @@ impl App {
         if self.agent_takes_drop(x, y) {
             return DropZone::Agent;
         }
-        if self.terminal_takes_drop(x, y) {
-            return DropZone::Terminal;
+        if let Some(group) = self.terminal_drop_group(x, y) {
+            return DropZone::Terminal(group);
         }
         let on_tree =
             self.panels.sidebar.view == SidebarView::Files && self.layout.sidebar.right() > 0.0;
@@ -104,11 +104,11 @@ impl App {
         let (x, y) = self.drop_point();
         match self.dragged_in_zone(&paths, copy, x, y) {
             Some(DropZone::Tree(dir)) => self.drop_entries(paths, dir, copy),
-            Some(DropZone::Terminal) => {
+            Some(DropZone::Terminal(group)) => {
                 // 光标的移动事件都发给了发起拖动的窗口，本窗口记着的位置是旧的。
                 self.pointer.mouse = (x, y);
                 for path in &paths {
-                    self.drop_path_on_terminal(path);
+                    self.drop_path_on_terminal(group, path);
                 }
             }
             Some(DropZone::Agent) => {
@@ -126,7 +126,7 @@ impl App {
     fn dragged_in_zone(&self, paths: &[PathBuf], copy: bool, x: f32, y: f32) -> Option<DropZone> {
         match self.drop_zone(x, y) {
             DropZone::Tree(dir) => super::tree_drag::drop_dir(paths, dir, copy).map(DropZone::Tree),
-            DropZone::Terminal => Some(DropZone::Terminal),
+            zone @ DropZone::Terminal(_) => Some(zone),
             DropZone::Agent => Some(DropZone::Agent),
             DropZone::Open(_) => None,
         }
@@ -191,8 +191,8 @@ impl App {
     pub(in crate::app) fn drop_file_at(&mut self, path: &Path, x: f32, y: f32) {
         let into = match self.drop_zone(x, y) {
             DropZone::Tree(dir) => Some(dir),
-            DropZone::Terminal => {
-                self.drop_path_on_terminal(path);
+            DropZone::Terminal(group) => {
+                self.drop_path_on_terminal(group, path);
                 return;
             }
             DropZone::Agent => {
@@ -237,9 +237,10 @@ impl App {
             return;
         }
         ws.reveal(path);
+        let selected = ws.selected;
         self.panels.tree.motion = None;
-        self.focus = Focus::Tree;
-        if let Some(index) = ws.selected {
+        self.set_focus(Focus::Tree);
+        if let Some(index) = selected {
             self.scroll_tree_to(index, false);
         }
         self.relayout();

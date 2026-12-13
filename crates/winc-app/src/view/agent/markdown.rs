@@ -253,7 +253,7 @@ pub(super) fn draw(
                 let moved: Vec<_> = points.iter().map(|&(x, y)| (left + x, top + y)).collect();
                 actions.frame.polygon(&moved, *color, clip);
             }
-            Mark::Link { rect, url } => {
+            Mark::Link { rect, url, .. } => {
                 if let Some(hit) = link_hit(url, true) {
                     controls.push((at(rect).intersect(clip), hit));
                 }
@@ -262,6 +262,7 @@ pub(super) fn draw(
                 rect,
                 text,
                 diagram,
+                ..
             } => {
                 let r = at(rect);
                 let label = t!("agent-copy-code");

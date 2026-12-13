@@ -308,8 +308,11 @@ impl App {
         if index >= self.terminal.tabs.len() {
             return;
         }
-        if !self.terminal.open && !self.terminal_in_editor() {
-            self.set_terminal_open(true);
+        if !self.terminal.group_shown(self.terminal.group_at) && !self.terminal_in_editor() {
+            let dock = self.terminal.group_dock(self.terminal.group_at);
+            self.reveal_terminal_dock(dock);
+            self.set_dock_open(dock, true);
+            self.relayout();
         }
         let tab = &self.terminal.tabs[index];
         let mut field = TextField::default();
@@ -319,7 +322,7 @@ impl App {
         self.terminal.strip.drag = None;
         self.activate_terminal_tab(index);
         self.ime.field_preedit.clear();
-        self.focus = Focus::TerminalRename;
+        self.set_focus(Focus::TerminalRename);
         self.request_redraw();
     }
 
@@ -339,7 +342,7 @@ impl App {
             }
         }
         if self.focus == Focus::TerminalRename {
-            self.focus = Focus::Terminal;
+            self.set_focus(Focus::Terminal);
         }
         self.sync_terminal_editor_titles();
         self.ime.field_preedit.clear();
@@ -584,6 +587,3 @@ impl App {
         self.dragged_terminal_id().is_some() && self.pointer_off_terminal_strip()
     }
 }
-
-#[cfg(test)]
-mod tests;

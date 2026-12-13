@@ -8,7 +8,6 @@ editor-reading-progress = Reading “{ $name }”… { $percent }%
 editor-reading-failed = Couldn’t load “{ $name }”
 editor-open-in-browser = View in Browser
 editor-open-anyway = Open as Text
-editor-open-with-default-app = Open with Default App
 editor-retry = Retry
 editor-welcome-open = Open File or Folder
 editor-welcome-open-file = Open File
@@ -34,9 +33,9 @@ editor-replaced = Replaced { $count ->
         [one] { $count } occurrence
        *[other] { $count } occurrences
     }
-editor-find-large-multiline = Multiline search isn’t supported in large files
+editor-find-large-multiline = Multiline regex search isn’t supported in large files
 editor-replace-all-pending = Search isn’t finished yet; try Replace All again shortly
-editor-replace-all-too-many = More than 10,000 matches; can’t replace all
+editor-replace-all-too-many = More than 1,000,000 matches; can’t replace all
 editor-replace-all-gave-up = The regular expression backtracked too much on some lines, so the results are incomplete; can’t replace all
 editor-replace-too-long = The matched text is too long to replace
 editor-large-no-multi-cursor = The file is too large for multi-cursor search
@@ -49,6 +48,7 @@ editor-word-wrap-on-table = Column-aligned tables can’t be wrapped; turn off �
 editor-word-wrap-on = Word wrap on
 editor-word-wrap-off = Word wrap off
 editor-fold-large = The file is too large to fold
+editor-bracket-guides-large = The file is too large to show bracket pair guides
 editor-large-whole-file = The file is too large for this operation on the whole file
 
 ## Bookmarks, symbols, definitions, and usages.
@@ -56,6 +56,7 @@ editor-large-whole-file = The file is too large for this operation on the whole 
 editor-bookmark-added = Bookmark added
 editor-bookmark-removed = Bookmark removed
 editor-bookmark-none = No bookmarks in this file
+editor-bookmark-none-workspace = No bookmarks in this workspace
 editor-bookmark-cleared = Cleared { $count ->
         [one] { $count } bookmark
        *[other] { $count } bookmarks
@@ -73,6 +74,12 @@ editor-no-link = No link at the cursor
 editor-usages-not-found = No other usages of “{ $name }” found
 editor-definition-at-caret = The cursor is already at the definition of “{ $name }”
 editor-definition-not-found = No definition of “{ $name }” found
+editor-implementation-not-found = No implementation of “{ $name }” found
+editor-declaration-not-found = No declaration of “{ $name }” found
+editor-type-definition-not-found = No type definition of “{ $name }” found
+editor-implementation-unavailable = The language server can’t find implementations
+editor-declaration-unavailable = The language server can’t find declarations
+editor-type-definition-unavailable = The language server can’t find type definitions
 editor-open-folder-first = Open a folder first
 editor-places-definitions-count = { $count ->
         [one] { $count } definition
@@ -82,9 +89,25 @@ editor-places-usages-count = { $count ->
         [one] { $count } usage
        *[other] { $count } usages
     }
+editor-places-implementations-count = { $count ->
+        [one] { $count } implementation
+       *[other] { $count } implementations
+    }
+editor-places-declarations-count = { $count ->
+        [one] { $count } declaration
+       *[other] { $count } declarations
+    }
+editor-places-type-definitions-count = { $count ->
+        [one] { $count } type definition
+       *[other] { $count } type definitions
+    }
 editor-places-bookmarks-count = { $count ->
         [one] { $count } bookmark
        *[other] { $count } bookmarks
+    }
+editor-places-jump-history-count = { $count ->
+        [one] { $count } location
+       *[other] { $count } locations
     }
 editor-places-search-count = { $count ->
         [one] { $count } result
@@ -93,7 +116,17 @@ editor-places-search-count = { $count ->
 editor-places-no-match = No matching locations
 editor-places-usages-suffix = { " " }usages
 editor-places-definitions-suffix = { " " }definitions
+editor-places-implementations-suffix = { " " }implementations
+editor-places-declarations-suffix = { " " }declarations
+editor-places-type-definitions-suffix = { " " }type definitions
+editor-places-definitions = Definitions
+editor-places-implementations = Implementations
+editor-places-declarations = Declarations
+editor-places-type-definitions = Type Definitions
+editor-places-usages = Usages
 editor-places-bookmarks = Bookmarks
+editor-places-jump-history = Jump History
+editor-jump-history-none = No jump history
 
 ## Diff view.
 
@@ -140,6 +173,8 @@ editor-moved-while-saving = The file was moved while it was being saved
 editor-large-cannot-compare = The file is too large to compare
 editor-compare-no-text = This tab has no text to compare
 editor-compare-clipboard-empty = The clipboard has no text
+editor-compare-changed = The files changed after they were compared. The comparison was refreshed.
+editor-compare-copy-edited = The file was edited after the copy. Undo it in the file’s tab.
 editor-compare-clipboard-too-large = The clipboard text is too large to compare
 editor-compare-clipboard-identical = “{ $name }” matches the clipboard
 editor-compare-clipboard-identical-selection = The selection matches the clipboard
@@ -152,7 +187,8 @@ editor-compare-side-clipboard = Clipboard
 editor-compare-side-saved = Saved Version
 editor-compare-side-line = { $name }, line { $line }
 editor-compare-side-lines = { $name }, lines { $first }–{ $last }
-editor-large-utf8-only = The file is too large; it can only be opened as UTF-8
+editor-large-no-unicode-escapes = The file is too large for Unicode escapes
+editor-remote-copy-no-cache = Can’t find a local cache folder; large remote files are copied there before they open
 editor-file-read-only = The file is read-only
 editor-temp-file-failed = Couldn’t create a temporary file
 editor-large-original-truncated = Reading the original file failed or it was truncated; the content is incomplete
@@ -271,7 +307,8 @@ editor-paste-copy-failed = Couldn’t copy “{ $name }”: { $error }
 editor-paste-failed = Couldn’t paste “{ $name }”: { $error }
 editor-paste-image-save-first = Save this file first; the image will be saved in its folder
 editor-paste-image-markdown-only = Images can only be pasted into Markdown files or the file tree
-editor-paste-image-save-failed = Couldn’t save the image: { $error }
+editor-paste-image-save-failed = Couldn’t save the image to “{ $folder }”: { $error }
+editor-paste-link-skipped = The document changed before the paste finished; the files were saved, but no links were inserted
 editor-paste-clipboard-empty = The clipboard is empty
 editor-paste-clipboard-unavailable = Couldn’t write to the system clipboard
 editor-copied-image = Copied image
@@ -285,6 +322,7 @@ hex-offset = Offset
 hex-status-offset = Offset { $offset }
 hex-status-selected = Offset { $offset } · { $count } bytes selected
 hex-copy-too-large = The selection is larger than { $limit }, so it wasn't copied
+hex-copy-failed = Couldn’t read the selected bytes: { $error }
 hex-goto-title = Go to Offset
 hex-goto-placeholder = 0x4E or 78
 hex-goto-total = { $size } in total
@@ -327,3 +365,6 @@ editor-json-too-deep = Couldn’t { $action ->
         [compact] minify
        *[pretty] pretty-print
     } JSON: nesting is deeper than { $depth } levels
+editor-readonly-preview-locked = Editing in the preview is locked
+editor-lock-preview = Lock Editing
+editor-unlock-preview = Enable Editing

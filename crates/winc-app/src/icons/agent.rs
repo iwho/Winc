@@ -44,30 +44,6 @@ pub fn clock(frame: &mut Frame<'_>, (cx, cy): (f32, f32), color: Color, clip: Re
     frame.stroke(&shapes, RING_STROKE, color, clip);
 }
 
-/// Draws a rounded new-conversation frame with a pencil.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn new_conversation(frame: &mut Frame<'_>, (cx, cy): (f32, f32), color: Color, clip: Rect) {
-    let (left, right) = (cx - 6.5, cx + 6.5);
-    let (top, bottom) = (cy - 5.0, cy + 5.0);
-    let radius = 1.75;
-    let outline = [
-        Stroke::Line(left + radius, top, right - radius, top),
-        Stroke::Arc(right - radius, top + radius, radius, -FRAC_PI_2, 0.0),
-        Stroke::Line(right, top + radius, right, bottom - radius),
-        Stroke::Arc(right - radius, bottom - radius, radius, 0.0, FRAC_PI_2),
-        Stroke::Line(right - radius, bottom, left + radius, bottom),
-        Stroke::Arc(left + radius, bottom - radius, radius, FRAC_PI_2, PI),
-        Stroke::Line(left, bottom - radius, left, top + radius),
-        Stroke::Arc(left + radius, top + radius, radius, -PI, -FRAC_PI_2),
-        Stroke::Line(cx - 3.0, cy + 3.0, cx - 2.5, cy + 0.5),
-        Stroke::Line(cx - 2.5, cy + 0.5, cx + 2.0, cy - 4.0),
-        Stroke::Line(cx + 2.0, cy - 4.0, cx + 4.0, cy - 2.0),
-        Stroke::Line(cx + 4.0, cy - 2.0, cx - 0.5, cy + 2.5),
-        Stroke::Line(cx - 0.5, cy + 2.5, cx - 3.0, cy + 3.0),
-    ];
-    frame.stroke(&outline, STROKE, color, clip);
-}
-
 /// Draws a shield with a plus sign.
 pub fn shield_plus(frame: &mut Frame<'_>, (cx, cy): (f32, f32), color: Color, clip: Rect) {
     let edges = [

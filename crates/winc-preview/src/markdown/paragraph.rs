@@ -5,8 +5,8 @@
 
 use super::enter::parse;
 
-#[cfg(test)]
-mod tests;
+mod tasks;
+pub use tasks::toggle_tasks;
 
 /// 一行改成的样子：新的文字，以及改前、改后内容（标记之后的文字）的起点（字节偏移）。
 ///

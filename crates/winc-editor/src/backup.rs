@@ -103,9 +103,8 @@ pub struct Backup {
     pub encoding: Option<Encoding>,
     /// 备份时新输入的换行使用的行尾；缺失时为 `None`，沿用打开文件时识别出的行尾。
     pub line_ending: Option<LineEnding>,
-    /// 备份时经 [`Document::choose_language`] 指定的语言的 id；缺失或不认识时为 `None`，按文件名
-    /// 识别，未命名文档为纯文本。
-    pub language: Option<&'static str>,
+    /// 备份时指定的语言标识。恢复时由窗口查找对应的语言。
+    pub language: Option<Box<str>>,
 }
 
 impl Backups {
@@ -210,7 +209,7 @@ impl Backups {
     ///
     /// 正在预览的 SVG 仍然备份：预览只是暂时只读，内容仍然是用户未保存的修改。
     pub fn wanted(doc: &Document) -> bool {
-        doc.is_dirty() && doc.text_editable() && doc.title.is_none() && doc.text().rope().is_some()
+        doc.was_dirty() && doc.text_editable() && doc.title.is_none() && doc.text().rope().is_some()
     }
 
     /// 取 `doc` 当前内容的快照；`tab` 是文档当前的标签序号（从 0 起）。
@@ -220,11 +219,14 @@ impl Backups {
         if !Backups::wanted(doc) {
             return None;
         }
-        let rope = doc.text().rope()?.clone();
+        // 临时编辑（就地重命名）期间备份开始前的内容，光标换算到其中：临时修改在结束时撤回或另行
+        // 记录。
+        let rope = doc.rope_before_provisional()?;
+        let selection = doc.selection_before_provisional();
 
         let mut fields = vec![
-            ("anchor".to_owned(), number(doc.selection.anchor)),
-            ("head".to_owned(), number(doc.selection.head)),
+            ("anchor".to_owned(), number(selection.anchor)),
+            ("head".to_owned(), number(selection.head)),
             ("tab".to_owned(), number(tab)),
         ];
         if let Some(path) = &doc.path {
@@ -251,8 +253,12 @@ impl Backups {
             LineEnding::Cr => "cr",
         };
         fields.push(("eol".to_owned(), Json::String(eol.to_owned())));
-        if let Some(language) = doc.chosen_language() {
-            fields.push(("language".to_owned(), Json::String(language.id.to_owned())));
+        let language = doc
+            .chosen_language()
+            .map(|language| language.id)
+            .or(doc.restored_language.as_deref());
+        if let Some(id) = language {
+            fields.push(("language".to_owned(), Json::String(id.to_owned())));
         }
         let header = Json::Object(fields.into_iter().collect()).compact();
 
@@ -439,7 +445,7 @@ impl Editor {
     /// 同 [`Editor::restore_backup`]，用已经读好的 `read`，不访问备份和对应的文件。
     pub fn restore_backup_with(&mut self, backup: &Backup, read: BackupRead) -> (usize, bool) {
         let BackupRead { text, file } = read;
-        let index = match (&backup.path, file) {
+        let (index, has_disk_baseline) = match (&backup.path, file) {
             (Some(path), Some((canonical, opened))) => {
                 let index = self.open_tab(path);
                 let doc = &self.documents[index];
@@ -462,47 +468,59 @@ impl Editor {
                 }
                 // 读好之后文件换了位置（规范化的路径变了）时标签仍未读取：就地读。
                 self.load(index);
-                Some(index)
+                (Some(index), true)
             }
             (Some(path), None) => {
                 let id = self.allocate_id();
                 self.documents
                     .push(Document::missing(id, path.clone(), backup.mtime));
-                Some(self.documents.len() - 1)
+                (Some(self.documents.len() - 1), false)
             }
-            (None, _) => None,
+            (None, _) => (None, false),
         };
 
         if let Some(index) = index {
             let doc = &mut self.documents[index];
-            if let Some(conflict) =
+            let restored = if has_disk_baseline {
                 doc.restore_unsaved(&text, backup.mtime, backup.selection, backup.conflict)
-            {
-                restore_format(doc, backup);
+            } else {
+                doc.restore_draft(&text, backup.selection, backup.conflict)
+            };
+            if let Some(conflict) = restored {
+                restore_format(doc, backup, self.file_associations.as_deref());
                 return (index, conflict);
             }
         }
 
         let index = self.new_untitled();
         let doc = &mut self.documents[index];
-        doc.restore_unsaved(&text, None, backup.selection, false);
-        restore_format(doc, backup);
+        doc.restore_draft(&text, backup.selection, false);
+        restore_format(doc, backup, self.file_associations.as_deref());
         (index, false)
     }
 }
 
 /// 把备份记下的编码、行尾和语言设回 `doc`。
 ///
-/// 文档不能按记下的编码保存（大文件只能用 UTF-8）时保留文档自己的编码。
-fn restore_format(doc: &mut Document, backup: &Backup) {
+/// 文档不能按记下的编码保存时保留文档自己的编码。
+fn restore_format(
+    doc: &mut Document,
+    backup: &Backup,
+    associations: Option<&winc_syntax::FileAssociations>,
+) {
     if let Some(encoding) = backup.encoding {
         doc.set_save_encoding(encoding);
     }
     if let Some(line_ending) = backup.line_ending {
         doc.line_ending = line_ending;
     }
-    if let Some(language) = backup.language.and_then(winc_syntax::by_id) {
-        doc.choose_language(language);
+    if let Some(id) = backup.language.as_deref() {
+        let language = associations.map_or_else(|| winc_syntax::by_id(id), |types| types.by_id(id));
+        if let Some(language) = language {
+            doc.choose_window_language(language, associations);
+        } else {
+            doc.restored_language = backup.language.clone();
+        }
     }
 }
 
@@ -562,9 +580,7 @@ fn read_header(file: &Path) -> Option<Backup> {
             Some("cr") => Some(LineEnding::Cr),
             _ => None,
         },
-        language: (header.get("language").and_then(Json::as_str))
-            .and_then(winc_syntax::by_id)
-            .map(|language| language.id),
+        language: header.get("language").and_then(Json::as_str).map(Box::from),
     })
 }
 

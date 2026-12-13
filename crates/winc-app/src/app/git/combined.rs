@@ -14,9 +14,9 @@ use super::diffs::{Target, prepare};
 use super::*;
 use crate::app::animation::{Clock, FOLD_ANIMATION};
 use crate::app::diff::{DIFF_HEADER, DiffTarget};
+use crate::app::diff_parts;
 use crate::app::git::blame::{BlameKey, blame_label};
 use crate::app::git::commit::CommitGroup;
-use crate::app::{DIFF_TEXT_PAD, diff_parts};
 use cpui_render::Rect;
 use winc_core::Selection;
 use winc_editor::diff_view::{LEFT, RIGHT};
@@ -26,6 +26,8 @@ use winit::event::MouseButton;
 mod blame;
 mod commit;
 mod find;
+mod scroll;
+mod selection;
 
 use commit::Arrival;
 pub(crate) use commit::Source;
@@ -35,8 +37,7 @@ use find::FindText;
 /// 同时在后台比较的段数（取自调参）：看得见的段很快出来，又不让许多文件同时读进内存。
 const RUNNING: usize = 2;
 
-/// 段头那一行的高度（逻辑像素），与提交视图的文件行相近。段头上面还有与上一段之间的间隔，
-/// 高一行（见 [`App::combined_gap`]）。
+/// 段头那一行的高度（逻辑像素），与提交视图的文件行相近。上方的间隔见 [`App::combined_gap`]。
 pub(crate) const SECTION_ROW: f32 = 32.0;
 
 /// 跳到一处更改后，它的第一行离视口顶边几行：与差异标签打开时的位置相同。
@@ -80,7 +81,8 @@ pub(crate) struct Section {
 }
 
 /// 文件的大小和修改时间：没变时磁盘上的内容不必重新比较。
-type FileStamp = (u64, Option<winc_backend::fs::Stamp>);
+/// 本机文件的大小和修改时间，用于判断磁盘文件或 `.git/index` 自上次比较以来是否变化。
+pub(super) type FileStamp = (u64, Option<winc_backend::fs::Stamp>);
 
 /// `a` 与 `b` 两侧的内容是否都相同。
 fn same_text(a: &DiffView, b: &DiffView) -> bool {
@@ -88,7 +90,7 @@ fn same_text(a: &DiffView, b: &DiffView) -> bool {
 }
 
 /// 本机文件 `path` 现在的大小和修改时间；远端的文件、取不到时为 `None`（每次都重新比较）。
-fn file_stamp(path: &Path) -> Option<FileStamp> {
+pub(super) fn file_stamp(path: &Path) -> Option<FileStamp> {
     if winc_backend::is_remote(path) {
         return None;
     }
@@ -155,7 +157,7 @@ pub(crate) struct CombinedTab {
     next_id: u32,
     /// 正换进标签的段（见 [`App::with_combined_section`]）。
     pub(crate) inside: Option<usize>,
-    /// 当前段：最近点过的段，按键和编辑的命令交给它；没有时为 `None`。
+    /// 当前段：最近点选或跳转到的段，按键和编辑的命令交给它。
     pub(crate) current: Option<usize>,
     /// 按着鼠标的那一段：松开之前移动、松开都交给它。
     pressed: Option<usize>,
@@ -195,14 +197,6 @@ impl SectionFold {
     }
 }
 
-impl App {
-    /// 测试中直接改「未提交的更改」的状态（例如换掉过渡的时钟）；Git 的测试只在 Unix 上编译。
-    #[cfg(all(test, unix))]
-    pub(crate) fn combined_tab_mut_for_test(&mut self) -> &mut CombinedTab {
-        self.git.combined.as_mut().expect("开着「未提交的更改」")
-    }
-}
-
 impl CombinedTab {
     /// 是否有一段正在折叠、展开：过渡期间逐帧绘制。
     pub(crate) fn folding(&self) -> bool {
@@ -221,6 +215,8 @@ pub(crate) enum CombinedHit {
     OpenDiff(usize),
     /// 工具栏上的「上一处更改」。
     Previous,
+    /// 工具栏上的「折叠所有文件」或「展开所有文件」。
+    FoldFiles,
     /// 工具栏上的「下一处更改」。
     Next,
     /// 工具栏上的「折叠未更改的行」开关，同差异标签。
@@ -299,19 +295,23 @@ impl App {
         CombinedParts { toolbar, body }
     }
 
-    /// 段头上面与上一段之间的间隔（逻辑像素）：一行高，画成一条斜线纹，分开两个文件。
-    pub(crate) fn combined_gap(&self) -> f32 {
-        self.fonts.line_height
+    /// 第 `i` 段的段头上方到上一段的间隔（逻辑像素）：上一段展开时一行高，画成斜线纹；折叠时只留
+    /// 1 逻辑像素的分隔线；过渡中按上一段露出的比例取两者之间。
+    pub(crate) fn combined_gap(&self, i: usize) -> f32 {
+        let open = i
+            .checked_sub(1)
+            .map_or(1.0, |previous| self.combined_section_open(previous));
+        1.0 + (self.fonts.line_height - 1.0) * open
     }
 
     /// 段头的高度（逻辑像素）：上面的间隔和下面的一行。
-    pub(crate) fn combined_header(&self) -> f32 {
-        self.combined_gap() + SECTION_ROW
+    pub(crate) fn combined_header(&self, i: usize) -> f32 {
+        self.combined_gap(i) + SECTION_ROW
     }
 
     /// 段头占几个显示行（可以是小数）。
-    pub(crate) fn combined_header_rows(&self) -> f64 {
-        f64::from(self.combined_header() / self.fonts.line_height)
+    pub(crate) fn combined_header_rows(&self, i: usize) -> f64 {
+        f64::from(self.combined_header(i) / self.fonts.line_height)
     }
 
     /// 各段的起始位置（显示行，含段头上面的间隔），最后一项是总长。第一段没有间隔：它的起始
@@ -319,7 +319,6 @@ impl App {
     ///
     /// 一段正在展开、折叠未更改的内容时，按过渡中还没露出的高度算短，后面的段跟着移动。
     pub(crate) fn combined_starts(&self) -> Vec<f64> {
-        let header = self.combined_header_rows();
         let lh = self.fonts.line_height;
         let moving = self
             .motion
@@ -328,9 +327,10 @@ impl App {
             .and_then(|m| Some((m.section?, m)));
         // 段与段之间才有间隔：第一段的间隔放在滚动范围的顶边之上，看不见。
         let tab_fold = self.combined_tab().and_then(|t| t.fold.as_ref());
-        let mut at = -f64::from(self.combined_gap() / lh);
+        let mut at = -f64::from(self.combined_gap(0) / lh);
         let mut starts = vec![at];
-        for section in self.combined_tab().map_or(&[][..], |t| &t.sections) {
+        let sections = self.combined_tab().map_or(&[][..], |t| &t.sections);
+        for (i, section) in sections.iter().enumerate() {
             let hidden = match (moving, &section.body) {
                 (Some((id, m)), Body::Ready(view)) if id == section.id && view.is_open(m.gap) => {
                     f64::from(m.hidden(lh) / lh)
@@ -341,7 +341,7 @@ impl App {
                 Some(fold) if fold.id == section.id => f64::from(fold.open()),
                 _ => 1.0,
             };
-            at += header + (section.body_rows() - hidden).max(0.0) * open;
+            at += self.combined_header_rows(i) + (section.body_rows() - hidden).max(0.0) * open;
             starts.push(at);
         }
         starts
@@ -349,10 +349,13 @@ impl App {
 
     /// 各段段头那一行的位置（显示行，间隔之下）：跳到某个文件时停在这里，顶边不留间隔。
     pub(crate) fn combined_heads(&self) -> Vec<f64> {
-        let gap = f64::from(self.combined_gap() / self.fonts.line_height);
         let starts = self.combined_starts();
         let count = starts.len().saturating_sub(1);
-        starts[..count].iter().map(|s| s + gap).collect()
+        starts[..count]
+            .iter()
+            .enumerate()
+            .map(|(i, start)| start + f64::from(self.combined_gap(i) / self.fonts.line_height))
+            .collect()
     }
 
     /// 正换进标签的段的编号（见 [`Section::id`]）；没有时为 `None`。
@@ -391,7 +394,7 @@ impl App {
     /// 视口顶边所在那一段（重新排版之前）的段头那一行回到视口顶边。
     fn combined_restore_head(&mut self, anchor: Option<(usize, f64)>) {
         if let Some((i, _)) = anchor {
-            let gap = f64::from(self.combined_gap() / self.fonts.line_height);
+            let gap = f64::from(self.combined_gap(i) / self.fonts.line_height);
             self.combined_restore((i, gap));
         }
     }
@@ -750,7 +753,9 @@ impl App {
     /// 下一段要比较的：看得见的在前；已经有 [`RUNNING`] 段在比较时为 `None`。
     fn next_stale_section(&self) -> Option<usize> {
         let tab = self.combined_tab()?;
-        if tab.sections.iter().filter(|s| s.running).count() >= RUNNING {
+        // 提交的段按批比较，限制同时比较的批数；未提交的更改逐段比较。
+        let running = tab.sections.iter().filter(|s| s.running).count();
+        if self.commit_batches_full() || tab.source.commit().is_none() && running >= RUNNING {
             return None;
         }
         let scroll = self.combined_scroll();
@@ -768,7 +773,7 @@ impl App {
             .combined_tab()
             .is_some_and(|t| t.source.commit().is_some())
         {
-            return self.compare_commit_section(i);
+            return self.compare_commit_batch(i);
         }
         let (Some(root), Some(tab)) = (self.git.root.clone(), self.combined_tab()) else {
             return;
@@ -796,13 +801,23 @@ impl App {
         let revision = snapshot.as_ref().map(|s| s.revision);
         let oid = tab.oid.clone();
         let links = self.editor.folder_links();
+        let indent_heuristic = self.editor.diff_indent_heuristic;
         self.spawn_git(UserEvent::GitCombined, move |tool| {
             // 先取大小和修改时间再读：读的时候文件又变了，下次刷新时仍看得出来。
             let stamp = (kind == DiffKind::Whole && revision.is_none())
                 .then(|| file_stamp(&path))
                 .flatten();
             let view = match &tool {
-                Ok(git) => prepare(git, &root, &path, snapshot, oid.as_deref(), kind, &links),
+                Ok(git) => prepare(
+                    git,
+                    &root,
+                    &path,
+                    snapshot,
+                    oid.as_deref(),
+                    kind,
+                    &links,
+                    indent_heuristic,
+                ),
                 Err(e) => Err(unusable(e)),
             };
             let _ = sender.send(Arrival::Compared(Compared {
@@ -878,6 +893,7 @@ impl App {
                         self.editor.diff_unified,
                         self.editor.diff_collapse,
                     );
+                    self.editor.apply_file_types(&mut view);
                     if let Body::Ready(old) = &section.body {
                         view.inherit(old);
                     }
@@ -891,22 +907,6 @@ impl App {
         }
         self.pump_combined();
         self.request_redraw();
-    }
-
-    /// 滚到 `path` 那一段（比较 `kind` 的那一段，没有时取这个文件的第一段），段头在视口顶边。
-    pub(in crate::app) fn combined_reveal_file(&mut self, path: &Path, kind: DiffKind) {
-        let Some(tab) = self.combined_tab() else {
-            return;
-        };
-        let sections = &tab.sections;
-        let found = (sections
-            .iter()
-            .position(|s| s.path == path && s.kind == kind))
-        .or_else(|| sections.iter().position(|s| s.path == path));
-        if let Some(i) = found {
-            let head = self.combined_heads()[i];
-            self.set_combined_scroll(head);
-        }
     }
 
     /// 折叠或展开第 `i` 段（点段头），带过渡。视口顶边在这一段里时停在它的段头上。
@@ -982,7 +982,18 @@ impl App {
         }
     }
 
-    /// 全部折叠（`fold`）或全部展开（按住 ⌥ 点段头）；停在视口顶边所在那一段的段头上。
+    /// 所有段是否都已折叠；有一段正在过渡时按它将变成的样子算。
+    pub(crate) fn combined_files_folded(&self) -> bool {
+        self.combined_tab().is_some_and(|tab| {
+            tab.sections.iter().all(|section| {
+                (tab.fold.as_ref())
+                    .filter(|fold| fold.id == section.id)
+                    .map_or(section.folded, |fold| fold.folding)
+            })
+        })
+    }
+
+    /// 全部折叠（`fold`）或全部展开；停在视口顶边所在那一段的段头上。
     pub(in crate::app) fn fold_all_combined(&mut self, fold: bool) {
         self.finish_combined_fold(true);
         let anchor = self.combined_anchor();
@@ -1000,10 +1011,14 @@ impl App {
     /// 按设置给各段断行（`editor.wordWrap`），宽度按各段的文字区算；断行变了时视口顶边的内容
     /// 不动。
     fn sync_combined_wrap(&mut self) {
+        if self.editor_covered() {
+            return;
+        }
         let wrap = self.config.word_wrap == Some(true);
         let tab_width = self.editor.active_tab_width();
         let (body, cell) = (self.combined_parts().body, self.metrics.cell);
         let anchor = self.combined_anchor();
+        let controls = self.render_control_characters();
         let Some(tab) = self.git.combined.as_mut() else {
             return;
         };
@@ -1012,9 +1027,9 @@ impl App {
             let Body::Ready(view) = &mut section.body else {
                 continue;
             };
+            view.set_render_controls(controls);
             let parts = diff_parts(body, view, cell, self.diff.split_share);
-            let text_w = parts.panes[LEFT].text.w.min(parts.panes[RIGHT].text.w);
-            let cols = ((text_w - 2.0 * DIFF_TEXT_PAD) / cell).floor().max(1.0) as usize;
+            let cols = parts.wrap_columns(cell);
             changed |= view.set_wrap(wrap.then_some((cols, tab_width)));
         }
         if changed && let Some(anchor) = anchor {
@@ -1030,6 +1045,12 @@ impl App {
             _ => None,
         });
         views.next().is_none_or(|view| view.collapses())
+    }
+
+    /// 是否有比较完的段因文件过大而不自动换行（见 [`DiffView::set_wrap`]）。
+    pub(in crate::app) fn combined_wrap_refused(&self) -> bool {
+        let mut sections = self.combined_tab().into_iter().flat_map(|t| &t.sections);
+        sections.any(|s| matches!(&s.body, Body::Ready(view) if !view.is_wrapping()))
     }
 
     /// 「折叠未更改的内容」变了（工具栏、差异标题栏上的开关和设置是同一项）：各段一起折叠或
@@ -1057,6 +1078,20 @@ impl App {
         for section in &mut tab.sections {
             if let Body::Ready(view) = &mut section.body {
                 view.set_unified(unified);
+            }
+        }
+        self.combined_restore_head(anchor);
+    }
+
+    /// 差异缩进启发式变了（`editor.diffIndentHeuristic`）：各段重新计算，视口顶边所在的段停在原处。
+    pub(in crate::app) fn apply_combined_indent_heuristic(&mut self, on: bool) {
+        let anchor = self.combined_anchor();
+        let Some(tab) = self.git.combined.as_mut() else {
+            return;
+        };
+        for section in &mut tab.sections {
+            if let Body::Ready(view) = &mut section.body {
+                view.set_indent_heuristic(on);
             }
         }
         self.combined_restore_head(anchor);
@@ -1091,7 +1126,7 @@ impl App {
         let Some((i, offset)) = self.combined_anchor() else {
             return;
         };
-        let header = self.combined_header_rows();
+        let header = self.combined_header_rows(i);
         let Some(mut tab) = self.git.combined.take() else {
             return;
         };
@@ -1124,11 +1159,10 @@ impl App {
             return Vec::new();
         };
         let starts = self.combined_starts();
-        let header = self.combined_header_rows();
         let mut out = Vec::new();
         for (i, section) in tab.sections.iter().enumerate() {
             if let (false, Body::Ready(view)) = (section.folded, &section.body) {
-                let base = starts[i] + header;
+                let base = starts[i] + self.combined_header_rows(i);
                 out.extend((0..view.hunks.len()).map(|h| (base + view.hunk_pos(h), i, h)));
             }
         }
@@ -1165,27 +1199,12 @@ impl App {
         };
         // 交给那一段跳：光标、当前标记和高亮与差异标签相同。
         if let Some(tab) = self.git.combined.as_mut() {
-            tab.current = Some(i);
+            tab.select_section(i);
         }
         self.with_combined_section(i, |app| app.go_to_hunk(hunk));
         let scroll = self.combined_scroll();
         if let Some(tab) = self.git.combined.as_mut() {
             tab.focus = Some((pos, scroll));
-        }
-    }
-
-    /// 跳到下一个（`forward`）或上一个文件的段头。
-    pub(in crate::app) fn step_combined_file(&mut self, forward: bool) {
-        let scroll = self.combined_scroll();
-        let heads = self.combined_heads();
-        let target = if forward {
-            heads.iter().copied().find(|&s| s > scroll + 0.01)
-        } else {
-            heads.iter().copied().rev().find(|&s| s < scroll - 0.01)
-        };
-        if let Some(start) = target {
-            self.set_combined_scroll(start);
-            self.glide_scroll(scroll);
         }
     }
 
@@ -1200,7 +1219,7 @@ impl App {
             return;
         }
         self.open_path(&path);
-        self.focus = Focus::Editor;
+        self.set_focus(Focus::Editor);
     }
 
     /// 在单独的差异标签中打开第 `i` 段（段头上的按钮）：可以在那里编辑、按块暂存和逐行追溯。
@@ -1238,7 +1257,7 @@ impl App {
         };
         let body = self.combined_parts().body;
         let lh = self.fonts.line_height;
-        let start = starts[i] + self.combined_header_rows();
+        let start = starts[i] + self.combined_header_rows(i);
         // 这一段的高度按各段的位置算：展开、折叠的过渡中比差异的总行数短。
         let end = starts[i + 1];
         let scroll = self.combined_scroll();
@@ -1386,15 +1405,8 @@ impl App {
             return false;
         };
         if let Some(tab) = self.git.combined.as_mut() {
-            tab.current = Some(i);
+            tab.select_section(i);
             tab.pressed = Some(i);
-            // 别的段里的选区和光标不要了：同一时间只有当前段有选区。
-            for (at, section) in tab.sections.iter_mut().enumerate() {
-                if let (true, Body::Ready(view)) = (at != i, &mut section.body) {
-                    view.read_selection = None;
-                    view.editing = false;
-                }
-            }
         }
         self.with_combined_section(i, |app| app.on_mouse_down(button));
         true
@@ -1452,18 +1464,26 @@ impl App {
     /// 点了标签上的 `hit`。
     pub(in crate::app) fn press_combined(&mut self, hit: CombinedHit) {
         match hit {
-            // 按住 ⌥ 点段头：全部折叠或全部展开，跟着这一段要变成的样子。
-            CombinedHit::Header(i) if self.pointer.modifiers.alt_key() => {
-                self.finish_combined_fold(true);
-                let sections = self.combined_tab().map_or(&[][..], |t| &t.sections[..]);
-                let folded = sections.get(i).is_some_and(|s| s.folded);
-                self.fold_all_combined(!folded);
+            CombinedHit::Header(i) => {
+                if let Some(tab) = self.git.combined.as_mut() {
+                    tab.select_section(i);
+                }
+                self.set_focus(Focus::Editor);
+                if self.pointer.modifiers.alt_key() {
+                    // 按住 ⌥ 点段头：全部折叠或全部展开，跟着这一段要变成的样子。
+                    self.finish_combined_fold(true);
+                    let sections = self.combined_tab().map_or(&[][..], |t| &t.sections[..]);
+                    let folded = sections.get(i).is_some_and(|s| s.folded);
+                    self.fold_all_combined(!folded);
+                } else {
+                    self.toggle_combined_section(i);
+                }
             }
-            CombinedHit::Header(i) => self.toggle_combined_section(i),
             CombinedHit::OpenFile(i) => self.open_combined_file(i),
             CombinedHit::OpenDiff(i) => self.open_combined_diff(i),
             CombinedHit::Previous => self.step_combined_change(false),
             CombinedHit::Next => self.step_combined_change(true),
+            CombinedHit::FoldFiles => self.fold_all_combined(!self.combined_files_folded()),
             CombinedHit::Collapse => self.settings_toggle(crate::layout::Setting::DiffCollapse),
             CombinedHit::Layout => self.settings_toggle(crate::layout::Setting::DiffInline),
             CombinedHit::View => self.toggle_combined_diff(),

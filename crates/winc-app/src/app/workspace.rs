@@ -5,8 +5,8 @@
 //! 监视磁盘变化（`watch`）、打开与保存（`loading`、`files`、`background_save`）、
 //! 标签切换与拖动（`tab_drag`）、按最近使用切换标签页（`tab_switch`）、快速打开（`picker`）、
 //! 最近打开的目录（`recent`）、全局搜索（`global`）、在文件中查找的对话框（`search_dialog`）、
-//! 拖入文件（`file_drop`）和文件树与大纲之间的已打开项目列表（`project_windows`）。文件视图中的
-//! Git 工作区切换及每个 worktree 的编辑现场在 `worktree`。
+//! 排除的条目（`exclude`）、拖入文件（`file_drop`）和文件树与大纲之间的已打开项目列表
+//! （`project_windows`）。文件视图中的 Git 工作区切换及每个 worktree 的编辑现场在 `worktree`。
 
 use super::*;
 
@@ -14,7 +14,9 @@ pub(super) mod background_save;
 pub(super) mod compare;
 mod copy_prompt;
 pub(crate) use copy_prompt::PromptCopyError;
+pub(crate) mod aux_tabs;
 pub(super) mod copying;
+pub(super) mod exclude;
 pub(super) mod file_drop;
 pub(super) mod file_work;
 pub(super) mod files;
@@ -31,12 +33,15 @@ pub(crate) mod project_windows;
 pub(super) mod recent;
 pub(crate) mod search_dialog;
 pub(super) mod session;
+mod startup_view;
 pub(super) mod tab_drag;
 pub(crate) mod tab_names;
 pub(crate) mod tab_switch;
+pub(super) mod tab_windows;
 pub(super) mod tool_fold;
 pub(super) mod tree;
 pub(super) mod tree_drag;
+pub(super) mod tree_filter;
 pub(super) mod tree_label;
 pub(super) mod watch;
 pub(super) mod worktree;
@@ -114,6 +119,8 @@ pub(crate) struct History {
     ///
     /// 快速打开（`⌘P`）未输入查询时先列出这些文件（当前文件除外），回车即可切回上一个文件。
     pub(in crate::app) files: Vec<PathBuf>,
+    /// 尚未写入状态的文件及打开时间。
+    pub(in crate::app) pending_recent: Vec<(PathBuf, u64)>,
     /// 命令面板中最近使用的命令，最近的在前；未输入查询时先列出这些命令。
     pub(in crate::app) commands: Vec<crate::keymap::Action>,
     /// 最近关闭的标签（路径和光标位置），⇧⌘T 按关闭的相反顺序重新打开。

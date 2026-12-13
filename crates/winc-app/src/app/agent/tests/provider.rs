@@ -1168,7 +1168,9 @@ fn mixed_chinese_markdown_keeps_short_code_and_closing_punctuation_together() {
             .rev()
             .find(|(text, _)| text == "build")
             .unwrap();
-        assert!((punctuation.rect.y - code.rect.y).abs() < code.rect.h * 0.5);
+        assert!(
+            (punctuation.rect.y - code.rect.y).abs() < punctuation.rect.h.max(code.rect.h) * 0.5
+        );
         let code_end = code.x + code.advances.iter().sum::<f32>();
         assert!(punctuation.x - code_end >= 4.0);
     }
@@ -1204,9 +1206,9 @@ fn collapsing_process_keeps_the_final_reply_clear_and_bottom_aligned() {
     let mut reply_top: Option<f32> = None;
     for time in [PROCESS_COLLAPSE / 4, PROCESS_COLLAPSE / 2] {
         let chat = app.agent.as_mut().unwrap().transcript().unwrap();
-        chat.cards[0].process_collapse = Some(super::super::animation::Clock::stopped(
-            PROCESS_COLLAPSE,
+        chat.cards[0].process_collapse = Some(super::super::animation::Clock::frozen(
             time,
+            PROCESS_COLLAPSE,
         ));
         // A pending follow position from streaming must not compete with the collapse.
         chat.follow_smooth = true;

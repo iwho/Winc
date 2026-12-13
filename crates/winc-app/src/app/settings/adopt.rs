@@ -37,18 +37,29 @@ impl App {
             old.sticky_scroll != new.sticky_scroll,
         );
         let align = (old.align_columns != new.align_columns).then_some(new.align_columns);
+        let controls = (old.render_control_characters != new.render_control_characters)
+            .then_some(new.render_control_characters);
+        let defaults = old.tab_width != new.tab_width
+            || old.word_wrap != new.word_wrap
+            || old.editor_rulers != new.editor_rulers
+            || old.format_on_save != new.format_on_save;
         let images = old.markdown_remote_images != new.markdown_remote_images;
         let minimap = old.minimap != new.minimap
             || old.line_numbers != new.line_numbers
             || old.status_bar != new.status_bar;
         let compact = old.compact_folders != new.compact_folders;
+        let tree_sort_order = old.tree_sort_order != new.tree_sort_order;
+        let tree_details = old.tree_show_details != new.tree_show_details;
+        let exclude = old.files_exclude != new.files_exclude;
         let diff_layout = old.diff_inline != new.diff_inline;
         let diff_collapse = old.diff_collapse_unchanged != new.diff_collapse_unchanged;
+        let diff_indent = old.diff_indent_heuristic != new.diff_indent_heuristic;
         let staging_view = old.git_staging_area != new.git_staging_area;
         let combined_view = old.git_combined_diff != new.git_combined_diff;
+        let language = old.language != new.language;
         // 窗口字体同步。
-        let glyph_language = old.language != new.language
-            && crate::set_locale(new.language.unwrap_or_default().resolve());
+        let glyph_language =
+            language && crate::set_locale(new.language.unwrap_or_default().resolve());
         let git = old.git_enabled != new.git_enabled;
         let git_program = old.git_path != new.git_path;
         let scan_depth = old.repository_scan_depth != new.repository_scan_depth;
@@ -60,12 +71,32 @@ impl App {
         let title_bar = old.ui_native_title_bar != new.ui_native_title_bar;
         let stop_terminal =
             old.terminal_enabled != new.terminal_enabled && new.terminal_enabled == Some(false);
+        let stop_outputs = old.terminal_restore_output != new.terminal_restore_output
+            && new.terminal_restore_output == Some(false);
+        let stop_problems =
+            old.terminal_mark_errors == Some(true) && new.terminal_mark_errors != Some(true);
         let stop_remote =
             old.remote_enabled != new.remote_enabled && new.remote_enabled != Some(true);
+        let lsp_module = old.lsp_enabled != new.lsp_enabled;
+        let plugins = old.plugins_enabled != new.plugins_enabled
+            || old.plugins_active != new.plugins_active
+            || old.plugins_settings != new.plugins_settings
+            || old.plugins_dev != new.plugins_dev
+            || old.plugins_check_updates != new.plugins_check_updates;
+        let inlays = old.lsp_inlay_hints != new.lsp_inlay_hints;
+        let lsp_servers = old.lsp_servers != new.lsp_servers;
+        let extension_languages = old.extension_languages != new.extension_languages;
+        let terminal_position = old.terminal_right != new.terminal_right;
+        if old.remote_hosts != new.remote_hosts {
+            crate::app::remote::hosts::install(new);
+        }
 
         if fonts || glyph_language {
             // 别的窗口已经用上了这些字体，这里也用得上；万一用不上，留着原来的字体。
             let _ = self.apply_fonts();
+        } else if old.editor_line_height != new.editor_line_height {
+            // 行高只影响度量和排版，不必重新加载字体。
+            self.apply_font_sizes();
         }
         if zoom {
             self.apply_zoom();
@@ -82,11 +113,23 @@ impl App {
         if sticky {
             self.caches.sticky_cache = None;
         }
+        if extension_languages {
+            self.extension_languages_changed();
+        }
+        if defaults {
+            self.refresh_language_defaults();
+        }
         if wrap {
             self.word_wrap_changed();
         }
         if let Some(align) = align {
             self.editor.set_align_columns(align != Some(false));
+        }
+        if let Some(controls) = controls {
+            self.editor.set_render_controls(controls != Some(false));
+            self.caches.sticky_cache = None;
+            self.relayout();
+            self.clamp_scroll();
         }
         if minimap {
             self.relayout();
@@ -94,8 +137,20 @@ impl App {
         if compact {
             self.apply_compact_folders();
         }
+        if tree_sort_order {
+            self.apply_tree_sort_order();
+        }
+        if tree_details {
+            self.apply_tree_details();
+        }
+        if exclude {
+            self.refresh_exclude();
+        }
         if diff_collapse {
             self.apply_diff_collapse();
+        }
+        if diff_indent {
+            self.apply_diff_indent_heuristic();
         }
         if diff_layout {
             self.apply_diff_layout();
@@ -109,7 +164,17 @@ impl App {
         if old.git_log_placement != self.config.git_log_placement {
             self.apply_log_placement(false);
         }
-        winc_editor::proxy::follow_system_proxy(self.config.system_proxy != Some(false));
+        if old.ai_headers != self.config.ai_headers {
+            self.refresh_ai_header_rows();
+        }
+        if old.remote_hosts != self.config.remote_hosts {
+            self.refresh_host_rows();
+        }
+        if old.system_proxy != self.config.system_proxy
+            || old.network_proxy != self.config.network_proxy
+        {
+            winc_editor::proxy::configure(&self.config);
+        }
         if images {
             self.preview.markdown.forget_images();
         }
@@ -131,8 +196,32 @@ impl App {
         if stop_terminal {
             self.stop_terminal();
         }
+        if stop_outputs {
+            self.stop_terminal_outputs();
+        }
+        if stop_problems {
+            self.clear_run_problems();
+        }
         if stop_remote {
             self.stop_remote();
+        }
+        if plugins {
+            self.plugins_config_changed();
+            if self.plugins_enabled() {
+                self.reload_state();
+            }
+        }
+        if lsp_module {
+            self.lsp_module_changed();
+        }
+        if inlays {
+            self.lsp_inlays_changed();
+        }
+        if lsp_servers {
+            self.lsp_servers_changed();
+        }
+        if terminal_position {
+            self.terminal_position_changed();
         }
         // 模块关闭后它的那一页不再列出：设置停在该页时改到「模块」页。
         let page = self.settings.selected.page();
@@ -144,10 +233,30 @@ impl App {
             self.sync_title_bar();
         }
         self.vim_apply_config();
+        if language {
+            self.settings_locale_changed();
+        }
         if self.settings.open {
             self.refresh_changed_settings();
         }
         self.relayout();
         self.request_redraw();
+    }
+
+    /// 界面语言改变后更新设置浮层中预先写好的文字：格式化页和语言服务器页的各行、出错提示，
+    /// 以及含有旧文字的快照。
+    pub(in crate::app) fn settings_locale_changed(&mut self) {
+        if self.plugins_enabled() {
+            self.relocalize_plugins();
+        }
+        if !self.settings.open {
+            return;
+        }
+        self.relocalize_format_rows();
+        self.relocalize_lsp_rows();
+        // 与换页时相同：输入框的出错提示在下次提交时重新写出，无法使用的字体立即按新语言说明。
+        self.settings.error = self.broken_font(self.settings.selected.page());
+        self.settings.cache = None;
+        self.settings.scroll_base = None;
     }
 }

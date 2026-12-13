@@ -25,17 +25,20 @@ mod workspace;
 mod test_util;
 
 pub use document::content::Content;
+pub use document::diagnostics::ProblemLines;
 pub use document::disk::{
     DiskRead, DiskSync, DiskTake, DiskTaken, EncodingRead, EncodingReread, HandedSave, Opened,
     Reread, SaveJob, Saved, saved_text,
 };
 pub use document::encoding::Encoding;
 pub use document::large::LargeText;
+pub use document::lsp::Inlay;
 pub use document::progress::ReadProgress;
+pub use document::swatches::{ColorFormat, SWATCH_CELLS, format_color};
 pub use document::{
-    ByteEdit, COPY_LIMIT, DiskChange, Document, DocumentId, EDIT_LIMIT, LARGE_FILE, OpenError,
-    PictureState, PreviewKind, PreviewMode, Reading, TableState, TableView, Unsupported,
-    line_highlight_states, looks_binary, opens_as_large, size_text,
+    ByteEdit, COPY_LIMIT, DiskChange, Document, DocumentId, EDIT_LIMIT, LARGE_FILE,
+    LanguageDefaults, OpenError, PictureState, PreviewKind, PreviewMode, Reading, TableState,
+    TableView, Unsupported, line_highlight_tokens, looks_binary, opens_as_large, size_text,
 };
 pub use document::{editorconfig, encoding};
 pub use editing::command::Command;
@@ -43,11 +46,14 @@ pub use editing::cursors::MAX_CURSORS;
 pub use editing::folding::{Fold, FoldCommand, Folds, LineWindow, WrapJob, WrapResult};
 pub use editing::long_lines::LineSpan;
 pub use editing::modal::ModalPattern;
-pub use editing::search::{MAX_MATCHES, Search, TextSearch};
-pub use editing::{paste, scopes};
+pub use editing::search::{
+    FIRST_SLICE as FIRST_SEARCH_SLICE, MAX_MATCHES, SLICE as SEARCH_SLICE, Search, TextSearch,
+};
+pub use editing::{paste, scopes, snippet};
 pub use navigation::bookmarks::{BookmarkMap, Bookmarks};
-pub use navigation::{bookmarks, definition, keypath, links, symbols, usages};
+pub use navigation::{bookmarks, definition, goto, keypath, links, symbols, usages};
 pub use tools::{ai, format, host, http, latex, remote_env, shell, wsl};
+pub use winc_search::{DEFAULT_EXCLUDE, rules_for, set_exclude};
 pub use workspace::copying::Copying;
 pub use workspace::picker::{FileIndex, IndexedFile, MAX_RESULTS as PICKER_MAX_RESULTS};
 pub use workspace::project_search::{
@@ -59,8 +65,8 @@ pub use workspace::prompt::{
 };
 pub use workspace::tree::{
     DirEntry, DirFetch, DirFetched, DirListing, DirScan, EXPAND_DIRS, Entry, EntryKind, Expansion,
-    FolderLinks, Workspace, copy_entry, create_at, list_dir, move_at, natural_cmp, rename_at,
-    segment_name,
+    FolderLinks, Listing, Workspace, copy_entry, create_at, list_dir, list_dir_with, move_at,
+    natural_cmp, rename_at, segment_name, sort_entries,
 };
 pub use workspace::watch::{Changes, Watcher};
 
@@ -82,15 +88,19 @@ pub struct Editor {
     all_locked: bool,
     /// CSV、TSV 是否按列对齐显示（见 [`Self::set_align_columns`]）。
     align_columns: bool,
+    /// 是否用标签显示不可见的控制字符（见 [`Self::set_render_controls`]）。
+    render_controls: bool,
     /// 默认的制表符显示宽度（列）。
     ///
-    /// 只作用于未设置制表符宽度的文档；文档可经状态栏或 `.editorconfig` 覆盖，见
-    /// [`Self::active_tab_width`]。
+    /// 只作用于未设置制表符宽度的文档。文档可经状态栏、`.editorconfig` 或语言的编辑器默认值
+    /// 覆盖，见 [`Self::active_tab_width`]。
     pub tab_width: usize,
     /// 新打开的差异是否单栏显示。
     pub diff_unified: bool,
     /// 新打开的差异是否折叠较长的未更改内容。
     pub diff_collapse: bool,
+    /// 新打开的差异是否按缩进启发式切分纯新增/纯删除（`editor.diffIndentHeuristic`）。
+    pub diff_indent_heuristic: bool,
     /// 未打开文件的书签，键为文件的规范路径。
     ///
     /// 打开文件时移入对应文档，关闭标签时从文档取回。无法打开的文件（占位标签）没有文本，
@@ -102,6 +112,9 @@ pub struct Editor {
     /// [`PreviewKind::ALL`] 的顺序；默认为源代码。
     pub preview_defaults: [PreviewMode; PreviewKind::ALL.len()],
     next_id: u64,
+    file_associations: Option<Box<winc_syntax::FileAssociations>>,
+    /// 各语言的编辑器默认值（见 [`Self::set_language_defaults`]）。
+    language_defaults: Option<LanguageDefaults>,
 }
 
 impl Default for Editor {
@@ -113,13 +126,17 @@ impl Default for Editor {
             workspace: None,
             all_locked: false,
             align_columns: true,
+            render_controls: true,
             tab_width: 4,
             diff_unified: false,
             diff_collapse: true,
+            diff_indent_heuristic: true,
             bookmarks: BookmarkMap::new(),
             folds: FoldMap::new(),
             preview_defaults: [PreviewMode::Source; PreviewKind::ALL.len()],
             next_id: 0,
+            file_associations: None,
+            language_defaults: None,
         }
     }
 }
@@ -303,6 +320,9 @@ impl Editor {
             false => Document::from_opened(loaded.id, loaded.path, loaded.opened),
         };
         fresh.keep_chosen(loaded.encoding);
+        if let Some(types) = &self.file_associations {
+            fresh.update_language(Some(types));
+        }
         // 可预览的文件按该类文件最近一次选择的方式显示。
         let kind = fresh.preview_kind();
         let mode = kind.map_or(PreviewMode::Source, |k| self.preview_defaults[k as usize]);
@@ -311,7 +331,7 @@ impl Editor {
         }
         adopt_bookmarks(&mut self.bookmarks, &mut fresh);
         adopt_folds(&mut self.folds, &mut fresh, self.tab_width);
-        replace_document(doc, fresh);
+        replace_document(doc, fresh, self.file_associations.as_deref());
         doc.restore_parked_live();
         Some(index)
     }
@@ -338,7 +358,7 @@ impl Editor {
         } else {
             Document::pending(doc.id, path)
         };
-        replace_document(doc, fresh);
+        replace_document(doc, fresh, self.file_associations.as_deref());
         true
     }
 
@@ -371,7 +391,8 @@ impl Editor {
             self.bookmarks.insert(path.clone(), marks);
         }
         keep_folds(&mut self.folds, &path, doc.folded());
-        self.documents[index].unload_for_cache()
+        let associations = self.file_associations.as_deref();
+        self.documents[index].unload_for_cache(associations)
     }
 
     /// 把第 `index` 个标签换成它的文件的十六进制视图（尚未读取，读取见 [`Editor::begin_load`]），
@@ -387,7 +408,11 @@ impl Editor {
         else {
             return false;
         };
-        replace_document(doc, Document::pending_hex(doc.id, path));
+        replace_document(
+            doc,
+            Document::pending_hex(doc.id, path),
+            self.file_associations.as_deref(),
+        );
         true
     }
 
@@ -402,7 +427,7 @@ impl Editor {
         };
         let mut fresh = Document::pending_as_text(doc.id, path);
         fresh.keep_chosen(Some(encoding));
-        replace_document(doc, fresh);
+        replace_document(doc, fresh, self.file_associations.as_deref());
         true
     }
 
@@ -410,7 +435,7 @@ impl Editor {
     ///
     /// 已存在标题相同且没有对应文件的标签时，替换其内容而不新开标签。返回标签序号（从 0 起）。
     pub fn show_output(&mut self, title: &str, text: &str) -> usize {
-        self.show_readonly(title, |id| Document::output(id, title, text))
+        self.show_readonly(title, None, |id| Document::output(id, title, text))
     }
 
     /// 更新标题为 `title` 的输出标签，不切换标签：`more` 有值时接在末尾（光标和滚动位置不动），
@@ -427,17 +452,85 @@ impl Editor {
             Some(more) => slot.append_output(more),
             None => {
                 let fresh = Document::output(slot.id, title, text);
-                replace_document(slot, fresh);
+                replace_document(slot, fresh, self.file_associations.as_deref());
             }
         }
         true
+    }
+
+    /// 在文档标识为 `id` 的输出标签中显示 `text`，标题改为 `title`，并切换到该标签。`id` 为
+    /// `None` 或这个标签已关闭、已转为可编辑的文档时新建标签。返回标签的文档标识。
+    ///
+    /// 与 [`Editor::show_output`] 不同，不按标题查找标签，同名的输出标签互不影响。
+    pub fn show_output_at(
+        &mut self,
+        id: Option<DocumentId>,
+        title: &str,
+        text: &str,
+    ) -> DocumentId {
+        let existing = id.and_then(|id| self.output_index(id));
+        let index = match existing {
+            Some(index) => {
+                let slot = &mut self.documents[index];
+                let fresh = Document::output(slot.id, title, text);
+                replace_document(slot, fresh, self.file_associations.as_deref());
+                self.bring(index)
+            }
+            None => {
+                let id = self.allocate_id();
+                self.insert_tab(Document::output(id, title, text))
+            }
+        };
+        self.active = Some(index);
+        self.documents[index].id
+    }
+
+    /// 更新文档标识为 `id` 的输出标签，不切换标签：标题改为 `title`，`more` 有值时接在末尾
+    /// （光标和滚动位置不动），否则把内容换成 `text`。没有这个输出标签时不做事，返回是否有。
+    pub fn refresh_output_at(
+        &mut self,
+        id: DocumentId,
+        title: &str,
+        more: Option<&str>,
+        text: &str,
+    ) -> bool {
+        let Some(index) = self.output_index(id) else {
+            return false;
+        };
+        let slot = &mut self.documents[index];
+        match more {
+            Some(more) => {
+                if slot.title.as_deref() != Some(title) {
+                    slot.title = Some(title.to_owned());
+                }
+                slot.append_output(more);
+            }
+            None => {
+                let fresh = Document::output(slot.id, title, text);
+                replace_document(slot, fresh, self.file_associations.as_deref());
+            }
+        }
+        true
+    }
+
+    /// 返回文档标识为 `id` 的输出标签的序号，这个文档不是输出标签时为 `None`。
+    fn output_index(&self, id: DocumentId) -> Option<usize> {
+        self.documents.iter().position(|d| {
+            d.id == id
+                && !d.terminal
+                && d.path.is_none()
+                && d.title.is_some()
+                && d.reading.is_none()
+                && d.diff.is_none()
+                && d.log.is_none()
+        })
     }
 
     /// 在只读的阅读标签中显示 `reading`，标签标题为 `title`，并切换到该标签。
     ///
     /// 已存在标题相同且没有对应文件的标签时，替换其内容而不新开标签。返回标签序号（从 0 起）。
     pub fn show_reading(&mut self, title: &str, reading: Reading) -> usize {
-        self.show_readonly(title, |id| Document::reading(id, title, reading))
+        self.show_readonly(title, None, |id| Document::reading(id, title, reading))
     }
 
     /// 新建终端标签并切换过去，返回标签序号；同名终端仍各占一个标签。
@@ -458,33 +551,34 @@ impl Editor {
         };
         let title = slot.title.clone().unwrap_or_default();
         let fresh = Document::reading(id, &title, reading);
-        replace_document(slot, fresh);
+        replace_document(slot, fresh, self.file_associations.as_deref());
         true
     }
 
     /// 在标签 `slot` 中显示并排差异（替换原有内容）并切换到该标签，返回标签序号（从 0 起）。
     ///
-    /// `slot` 已经关闭或不是差异标签时按 [`Editor::show_diff`] 查找或新建。逐个预览多个文件的
-    /// 改动时只占一个标签。
+    /// `slot` 不可用时按标题查找或新建。查找标签时跳过 `except`。
     pub fn show_diff_in(
         &mut self,
         slot: Option<DocumentId>,
         title: &str,
         mut view: diff_view::DiffView,
+        except: Option<DocumentId>,
     ) -> usize {
         view.set_unified(self.diff_unified);
         view.set_collapse(self.diff_collapse, 0);
-        let index = slot.and_then(|id| {
+        self.apply_file_types(&mut view);
+        let index = slot.filter(|&id| Some(id) != except).and_then(|id| {
             self.documents
                 .iter()
                 .position(|d| d.id == id && d.diff.is_some())
         });
         let Some(index) = index else {
-            return self.show_diff(title, view);
+            return self.show_readonly(title, except, |id| Document::diff(id, title, view));
         };
         let doc = &mut self.documents[index];
         let fresh = Document::diff(doc.id, title, view);
-        replace_document(doc, fresh);
+        replace_document(doc, fresh, self.file_associations.as_deref());
         self.active = Some(index);
         index
     }
@@ -503,14 +597,15 @@ impl Editor {
             .documents
             .iter()
             .position(|d| d.id == id && d.diff.is_some())?;
+        let mut view = view;
+        self.apply_file_types(&mut view);
         let doc = &mut self.documents[index];
         let (scroll, scroll_x) = (doc.scroll_line, doc.scroll_x);
-        let mut view = view;
         if let Some(old) = doc.diff.as_deref() {
             view.inherit(old);
         }
         let fresh = Document::diff(id, title, view);
-        replace_document(doc, fresh);
+        replace_document(doc, fresh, self.file_associations.as_deref());
         doc.scroll_line = scroll;
         doc.scroll_x = scroll_x;
         Some(index)
@@ -519,25 +614,30 @@ impl Editor {
     /// 在只读标签中显示并排差异，标签标题为 `title`，并切换到该标签。
     ///
     /// 已存在标题相同、没有对应文件的标签时，替换为新的差异而不新开标签。返回标签序号（从 0 起）。
-    pub fn show_diff(&mut self, title: &str, mut view: diff_view::DiffView) -> usize {
-        view.set_unified(self.diff_unified);
-        view.set_collapse(self.diff_collapse, 0);
-        self.show_readonly(title, |id| Document::diff(id, title, view))
+    pub fn show_diff(&mut self, title: &str, view: diff_view::DiffView) -> usize {
+        self.show_diff_in(None, title, view, None)
     }
 
     /// 在没有对应文件、标题为 `title` 的标签中显示 `make` 创建的文档并切换到该标签。
     ///
     /// 已有这样的标签时替换内容、保留文档标识，没有时新建。返回标签序号（从 0 起）。
-    fn show_readonly(&mut self, title: &str, make: impl FnOnce(DocumentId) -> Document) -> usize {
-        let existing = self
-            .documents
-            .iter()
-            .position(|d| !d.terminal && d.path.is_none() && d.title.as_deref() == Some(title));
+    fn show_readonly(
+        &mut self,
+        title: &str,
+        except: Option<DocumentId>,
+        make: impl FnOnce(DocumentId) -> Document,
+    ) -> usize {
+        let existing = self.documents.iter().position(|d| {
+            Some(d.id) != except
+                && !d.terminal
+                && d.path.is_none()
+                && d.title.as_deref() == Some(title)
+        });
         let index = match existing {
             Some(index) => {
                 let slot = &mut self.documents[index];
                 let fresh = make(slot.id);
-                replace_document(slot, fresh);
+                replace_document(slot, fresh, self.file_associations.as_deref());
                 self.bring(index)
             }
             None => {
@@ -576,10 +676,26 @@ impl Editor {
         index
     }
 
+    /// 接过另一个窗口交来的文档 `document`（由 [`Self::close_everywhere`] 取出）：重新编号，丢掉
+    /// 它在原窗口各窗格里的视图状态和语言服务器的同步状态，再按 [`Self::insert_document`] 放入。
+    ///
+    /// 文本、未保存的修改、撤销记录、光标和书签随文档保留。
+    pub fn adopt_document(&mut self, mut document: Document) -> usize {
+        document.id = self.allocate_id();
+        document.parked = document::Parked::default();
+        document.detach_all_lsp();
+        self.insert_document(document)
+    }
+
     /// 把新文档作为前台窗格的最后一个标签，沿用窗口的只读状态，返回它的标签序号（从 0 起）。
     fn insert_tab(&mut self, mut document: Document) -> usize {
+        if let Some(types) = &self.file_associations {
+            document.update_language(Some(types));
+        }
         document.set_all_locked(self.all_locked);
         document.set_align_columns(self.align_columns);
+        document.set_render_controls(self.render_controls);
+        document.set_language_defaults(self.language_defaults.clone());
         document.claim_view(self.panes.focused);
         let index = self.panes.shown;
         self.documents.insert(index, document);
@@ -588,6 +704,136 @@ impl Editor {
             *active += 1;
         }
         index
+    }
+
+    /// 换用当前窗口的额外文件类型。返回是否有打开的文档改用其他语言。
+    pub fn set_file_associations(&mut self, types: Option<winc_syntax::FileAssociations>) -> bool {
+        if self.file_associations.as_deref() == types.as_ref() {
+            return false;
+        }
+        self.file_associations = types.map(Box::new);
+        let mut changed = false;
+        for doc in &mut self.documents {
+            changed |= doc.update_language(self.file_associations.as_deref());
+        }
+        changed
+    }
+
+    /// 换用各语言的编辑器默认值表，之后打开的文档也一样。返回是否有打开的文档的默认值改变。
+    ///
+    /// 文档在语言改变时按同一张表重新查找，见 [`Document::editor_defaults`]。
+    pub fn set_language_defaults(&mut self, table: Option<LanguageDefaults>) -> bool {
+        if self.language_defaults.as_deref() == table.as_deref() {
+            return false;
+        }
+        self.language_defaults = table;
+        let mut changed = false;
+        for doc in &mut self.documents {
+            changed |= doc.set_language_defaults(self.language_defaults.clone());
+        }
+        changed
+    }
+
+    /// 当前窗口可以查找的语言。
+    pub fn languages(&self) -> &[&'static winc_syntax::Language] {
+        match self.file_associations.as_deref() {
+            Some(associations) => associations.languages(),
+            None => winc_syntax::languages(),
+        }
+    }
+
+    /// 在当前窗口中按标识或名称查找语言。
+    pub fn find_language(&self, name: &str) -> Option<&'static winc_syntax::Language> {
+        self.file_associations
+            .as_deref()
+            .map_or_else(|| winc_syntax::find(name), |types| types.find(name))
+    }
+
+    /// 返回当前窗口额外识别的文件类型。
+    pub fn file_associations(&self) -> Option<&winc_syntax::FileAssociations> {
+        self.file_associations.as_deref()
+    }
+
+    /// 返回本窗口按 `language` 着色的高亮器，插件语言使用其词法规则。
+    pub fn highlighter(
+        &self,
+        language: &'static winc_syntax::Language,
+    ) -> winc_syntax::Highlighter {
+        document::make_highlighter(language, self.file_associations())
+    }
+
+    /// 按本窗口的文件类型更新差异两侧的语言和词法规则。沿用打开文档语言的一侧不改语言。
+    pub fn apply_file_types(&self, view: &mut diff_view::DiffView) {
+        let Some(types) = self.file_associations() else {
+            return;
+        };
+        let pair = view.file_pair.as_ref().map(|pair| pair.paths[1].as_path());
+        let name = (view.file_path().or(pair))
+            .and_then(file_name)
+            .map(Cow::into_owned);
+        for side in 0..2 {
+            let side = view.side_mut(side);
+            let current = side.highlighter.language();
+            let language = match &name {
+                Some(name) if std::ptr::eq(current, winc_syntax::detect(name)) => {
+                    types.detect(name, "")
+                }
+                _ => current,
+            };
+            if !std::ptr::eq(language, current) || types.registry(language).is_some() {
+                side.highlighter = self.highlighter(language);
+            }
+        }
+    }
+
+    /// 按文件名 `name` 和首行重新识别文档 `id` 的语言，返回识别结果；没有这个文档时只按文件名。
+    pub fn redetect_document_language(
+        &mut self,
+        id: DocumentId,
+        name: &str,
+    ) -> &'static winc_syntax::Language {
+        let types = self.file_associations.as_deref();
+        match self.documents.iter_mut().find(|doc| doc.id == id) {
+            Some(doc) => {
+                doc.reset_detected_language(name, types);
+                doc.highlighter.language()
+            }
+            None => self.detect_language(name),
+        }
+    }
+
+    /// 在当前窗口中按文件名识别语言。
+    pub fn detect_language(&self, name: &str) -> &'static winc_syntax::Language {
+        self.file_associations
+            .as_deref()
+            .map_or_else(|| winc_syntax::detect(name), |types| types.detect(name, ""))
+    }
+
+    /// 将当前文档改用指定的语言，并采用该窗口注册的词法规则。
+    pub fn choose_active_language(&mut self, language: &'static winc_syntax::Language) {
+        if let Some(doc) = self.active.and_then(|index| self.documents.get_mut(index)) {
+            doc.choose_window_language(language, self.file_associations.as_deref());
+        }
+    }
+
+    /// 取消当前文档手选的语言，再按文件名和首行识别。
+    pub fn redetect_active_language(&mut self) -> bool {
+        let Some(doc) = self.active.and_then(|index| self.documents.get_mut(index)) else {
+            return false;
+        };
+        let Some(name) = doc.path.as_deref().and_then(file_name).map(Cow::into_owned) else {
+            return false;
+        };
+        doc.reset_detected_language(&name, self.file_associations.as_deref())
+    }
+
+    /// 重查文件类型。没有窗口级设置时沿用文档当前语言。
+    pub fn refresh_file_association(&mut self, id: DocumentId) {
+        if let Some(types) = &self.file_associations
+            && let Some(doc) = self.documents.iter_mut().find(|doc| doc.id == id)
+        {
+            doc.update_language(Some(types));
+        }
     }
 
     /// 窗口是否把全部文档设为只读。
@@ -613,6 +859,14 @@ impl Editor {
         }
     }
 
+    /// 设置是否用标签显示不可见的控制字符，之后打开的文档也一样；默认显示。
+    pub fn set_render_controls(&mut self, on: bool) {
+        self.render_controls = on;
+        for document in &mut self.documents {
+            document.set_render_controls(on);
+        }
+    }
+
     /// 新建一个未命名的空文档并切换到对应标签，返回标签序号（从 0 起）。
     pub fn new_untitled(&mut self) -> usize {
         let id = self.allocate_id();
@@ -623,25 +877,27 @@ impl Editor {
 
     /// 关闭第 `index` 个标签并返回其文档；`index` 越界时返回 `None`。
     ///
-    /// 关闭活动标签后，活动标签切换到右侧相邻的标签；右侧没有标签时切换到左侧。文档的书签
-    /// 存入 [`Self::bookmarks`]，折叠的块存入 [`Self::folds`]。
+    /// 关闭活动标签后返回打开它的来源标签（见 [`Self::set_tab_opener`]）；没有来源时切换到右侧
+    /// 相邻的标签，右侧没有时切换到左侧。文档的书签存入 [`Self::bookmarks`]，折叠的块存入
+    /// [`Self::folds`]。
     pub fn close(&mut self, index: usize) -> Option<Document> {
         if index >= self.panes.shown {
             return None;
         }
+        let id = self.documents[index].id;
+        let opener = self.panes.take_opener(self.panes.focused, id);
         self.panes.shown -= 1;
         // 其他窗格里还开着：只从前台窗格去掉，文档留着。
-        if self.panes.elsewhere(self.documents[index].id) {
+        let closed = if self.panes.elsewhere(id) {
             let mut document = self.documents.remove(index);
             document.forget_view(self.panes.focused);
             self.documents.push(document);
-            self.after_close(index);
-            return None;
-        }
-
-        let document = self.forget(index);
-        self.after_close(index);
-        Some(document)
+            None
+        } else {
+            Some(self.forget(index))
+        };
+        self.after_close(index, opener);
+        closed
     }
 
     /// 关闭文档 `id`，不管它是哪些窗格的标签。其他窗格因此没有标签时连窗格一起去掉；前台窗格
@@ -679,23 +935,56 @@ impl Editor {
         document
     }
 
-    /// 前台窗格的第 `index` 个标签去掉以后，活动标签换到右侧相邻的，右侧没有时换到左侧。
-    fn after_close(&mut self, index: usize) {
+    /// 前台窗格的第 `index` 个标签去掉以后调整活动标签：去掉的是活动标签时换到来源标签
+    /// `opener`，没有来源时换到右侧相邻的，右侧没有时换到左侧。
+    fn after_close(&mut self, index: usize, opener: Option<DocumentId>) {
         let shown = self.panes.shown;
         self.active = match self.active {
             _ if shown == 0 => None,
             Some(active) if active > index => Some(active - 1),
-            Some(active) if active == index => Some(index.min(shown - 1)),
+            Some(active) if active == index => opener
+                .and_then(|id| self.tabs().iter().position(|d| d.id == id))
+                .or(Some(index.min(shown - 1))),
             other => other,
         };
     }
 
+    /// 前台窗格里固定的标签数；它们排在最左边。
+    pub fn pinned_tabs(&self) -> usize {
+        self.tabs().iter().filter(|doc| doc.is_pinned()).count()
+    }
+
+    /// 固定或取消固定前台窗格的第 `index` 个标签：固定的移到固定标签的末尾，取消固定的移到
+    /// 固定标签之后。
+    pub fn pin_tab(&mut self, index: usize, pinned: bool) {
+        let Some(doc) = self.documents[..self.panes.shown].get_mut(index) else {
+            return;
+        };
+        if doc.is_pinned() == pinned {
+            return;
+        }
+        doc.set_pinned(pinned);
+        // 移动到固定标签的末尾（取消固定时是最后一个固定标签之后）。
+        let to = self.pinned_tabs() - usize::from(pinned);
+        self.move_document(index, to);
+    }
+
     /// 把第 `from` 个标签移动到第 `to` 个的位置，活动标签仍然指向同一个文档。
     ///
+    /// 固定的标签只能在固定的标签之间移动，其余的标签排在它们之后；`to` 越过界线时停在界线上。
     /// `from` 或 `to` 越界，或二者相等时不做任何改动。
     pub fn move_document(&mut self, from: usize, to: usize) {
         let shown = self.panes.shown;
-        if from >= shown || to >= shown || from == to {
+        if from >= shown || to >= shown {
+            return;
+        }
+        let pins = self.pinned_tabs();
+        let to = if self.documents[from].is_pinned() {
+            to.min(pins.saturating_sub(1))
+        } else {
+            to.max(pins)
+        };
+        if from == to {
             return;
         }
 
@@ -896,16 +1185,23 @@ impl LoadJob {
 
     /// 读取文件；耗时与文件大小成正比，在后台线程上调用。
     pub fn run(self) -> LoadedFile {
+        let opened = if self.hex {
+            Document::read_hex(&self.path)
+        } else {
+            Document::read(
+                &self.path,
+                self.as_text,
+                self.encoding,
+                Some(&self.progress),
+            )
+        };
+        self.with_opened(opened)
+    }
+
+    /// 将已读取的文件交给读取任务对应的标签。
+    pub fn with_opened(self, opened: Opened) -> LoadedFile {
         LoadedFile {
-            opened: match self.hex {
-                true => Document::read_hex(&self.path),
-                false => Document::read(
-                    &self.path,
-                    self.as_text,
-                    self.encoding,
-                    Some(&self.progress),
-                ),
-            },
+            opened,
             id: self.id,
             path: self.path,
             encoding: self.encoding,
@@ -941,22 +1237,30 @@ impl LoadedFile {
 /// `fresh` 与 `slot` 使用相同的 `DocumentId`。界面层按（`DocumentId`，`revision`）缓存查找
 /// 结果、粘滞滚动、括号配对和后台解码的图片，因此新文档的 `revision` 必须大于旧文档的，
 /// 否则新内容会命中旧内容的缓存。用户设置的只读、选择的语言、窗口的列对齐设置随标签保留。
-fn replace_document(slot: &mut Document, mut fresh: Document) {
+fn replace_document(
+    slot: &mut Document,
+    mut fresh: Document,
+    associations: Option<&winc_syntax::FileAssociations>,
+) {
     fresh.revision += slot.revision + 1;
     if fresh.path == slot.path {
         fresh.opened_path = slot.opened_path.take();
     }
     if let Some(language) = slot.chosen_language() {
-        fresh.choose_language(language);
+        fresh.choose_window_language(language, associations);
     }
+    fresh.restored_language = slot.restored_language.take();
     if let (Some(old), Some(new)) = (slot.diff.as_deref(), fresh.diff.as_deref_mut()) {
         new.keep_blame(old);
     }
     fresh.set_locked(slot.is_locked());
+    fresh.set_pinned(slot.is_pinned());
     fresh.set_all_locked(slot.all_locked());
     fresh.set_align_columns(slot.aligns_columns());
     fresh.indent_override = slot.indent_override;
     fresh.tab_width_override = slot.tab_width_override;
+    fresh.set_render_controls(slot.render_controls());
+    fresh.set_language_defaults(slot.language_defaults().cloned());
     fresh.adopt_parked(slot);
     *slot = fresh;
 }

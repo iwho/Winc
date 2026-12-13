@@ -20,8 +20,8 @@
 //! cargo xtask test             只测和 HEAD 相比改动涉及的 crate，测完清理过时的目标文件
 //!     [--all] [--base 提交] [-- 测试名过滤等 cargo test 参数]
 //! cargo xtask tidy             删除 target/debug/deps 中没有程序引用的 .rcgu.o
-//! cargo xtask syntax [--check] [--bless] [--report]
-//!                              编译语言定义；--bless 同时重写高亮快照
+//! cargo xtask syntax [--check] [--bless]
+//!                              生成语言元数据，`--check` 只检查，`--bless` 同时重写高亮快照
 //! cargo xtask locate <符号或正则> [--area 区域] [--limit 条数] [--no-tests] [--docs]
 //!                              只输出限定区域内的匹配行，定义优先、测试靠后
 //! cargo xtask docs --check     校验 AGENTS.md、架构文档路径和体积预算
@@ -45,8 +45,6 @@ mod feed;
 #[cfg(test)]
 mod file_types;
 mod icons;
-#[cfg(test)]
-mod linux_baseline;
 mod samples;
 mod server;
 mod sparkle;

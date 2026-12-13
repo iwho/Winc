@@ -57,7 +57,7 @@ preview-svg-missing-text-path = 沿路径排列的文字
 preview-markdown-image-alt = 图片
 preview-markdown-diagram-expand = 展开全部
 preview-markdown-diagram-collapse = 收起
-preview-markdown-code-copied = 已复制代码
+preview-markdown-copied = 已复制
 preview-markdown-link-hint = { $key } 单击打开
 preview-markdown-heading-not-found = 未在文档中找到此标题
 preview-markdown-toc-pin = 钉住标题列表
@@ -67,6 +67,8 @@ preview-markdown-link-open-failed = 无法打开链接：{ $error }
 preview-markdown-cache-folder-invalid = 缓存目录无效
 preview-markdown-download-failed = 下载失败
 preview-markdown-drop-restructures = 无法移到这里：会改变文档的结构
+preview-markdown-insert-above = 在上方插入块
+preview-markdown-insert-below = 在下方插入块
 
 ## Markdown 表格工具栏
 
@@ -85,11 +87,22 @@ preview-table-no-sheets = 工作簿中无可显示的工作表
 preview-table-empty = 此工作表为空
 preview-table-truncated = 表格过大，仅显示前一部分
 preview-table-sheet = 工作表 { $number }
+preview-table-sort-asc = 升序排列
+preview-table-sort-desc = 降序排列
+preview-table-filter-placeholder = 搜索值…
+preview-table-filter-select-all = 全选
+preview-table-filter-reset = 重置
+preview-table-filter-blanks = (空白)
+preview-table-filter-empty = 无匹配项
+preview-table-filter-truncated = 仅列出前 { $limit } 个唯一值
+preview-table-filter-summary = 显示 { $shown } / { $total } 行
+preview-table-filter-clear-all = 清除筛选
 
 ## 在浏览器中打开
 preview-browser-open = 在浏览器中打开
 preview-browser-unsaved = 已在浏览器中打开；浏览器显示上次保存的内容，不含未保存的修改
 preview-browser-failed = 无法打开浏览器：{ $error }
+preview-browser-none = 未设置默认浏览器
 
 ## Word 文档预览
 
@@ -113,7 +126,7 @@ preview-epub-chapter-damaged = 无法读取「{ $name }」：文件已损坏
 
 ## PDF 预览
 
-preview-pdf-unsupported = 当前系统不支持预览 PDF
+preview-pdf-needs-poppler = 安装 poppler-utils 后才能预览 PDF
 preview-pdf-invalid = 不是有效的 PDF 文件
 preview-pdf-zoom = PDF 缩放 { $zoom }%
 preview-pdf-page = 第 { $page } / { $total } 页
@@ -143,6 +156,9 @@ latex-rc-run = 运行项目中的 latexmkrc…
 preview-slash-heading-1 = 一级标题
 preview-slash-heading-2 = 二级标题
 preview-slash-heading-3 = 三级标题
+preview-slash-heading-4 = 四级标题
+preview-slash-heading-5 = 五级标题
+preview-slash-heading-6 = 六级标题
 preview-slash-bullet = 无序列表
 preview-slash-ordered = 有序列表
 preview-slash-task = 任务列表

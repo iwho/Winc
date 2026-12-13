@@ -6,6 +6,7 @@
 //! 按键仍作为快捷键派发。
 
 use std::cell::{Cell, RefCell};
+use std::sync::{Arc, Weak};
 
 use objc2::runtime::Bool;
 use winit::event::{ElementState, KeyEvent};
@@ -13,6 +14,8 @@ use winit::keyboard::Key;
 
 use super::files::rust_string;
 use super::*;
+use crate::app::UserEvent;
+use crate::winc::WindowProxy;
 
 type InsertText = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, NSRange);
 type KeyDown = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject);
@@ -29,6 +32,8 @@ struct Originals {
 static ORIGINALS: OnceLock<Option<Originals>> = OnceLock::new();
 
 thread_local! {
+    /// 内容视图地址对应的事件代理及窗口的弱引用。
+    static WINDOWS: RefCell<Vec<(usize, Weak<Window>, WindowProxy)>> = const { RefCell::new(Vec::new()) };
     /// 当前按键中输入法直接提交、尚未用于按键事件的文字。
     static INSERTED: RefCell<Option<String>> = const { RefCell::new(None) };
     /// 正在处理的按键的修饰键标志；不在按键过程中时为 `None`。
@@ -43,9 +48,17 @@ const SHORTCUT_FLAGS: usize = 1 << 18 | 1 << 20;
 /// 替换窗口内容视图类的 `keyDown:`、`insertText:replacementRange:` 和 `doCommandBySelector:`。
 ///
 /// 只替换一次；必须在窗口接收按键之前调用。
-pub fn hook_text_input(window: &Window) {
+pub fn hook_text_input(window: &Arc<Window>, proxy: WindowProxy) {
     if let Some(view) = ns_view(window) {
         install(view.class());
+        WINDOWS.with_borrow_mut(|windows| {
+            windows.retain(|(_, window, _)| window.strong_count() != 0);
+            windows.push((
+                std::ptr::from_ref(view) as usize,
+                Arc::downgrade(window),
+                proxy,
+            ));
+        });
     }
 }
 
@@ -131,10 +144,23 @@ extern "C-unwind" fn insert_text(
         INSERTED.with_borrow_mut(|slot| *slot = string.clone());
     }
     (originals().insert_text)(this, cmd, text, range);
-    let commits = marked && string.is_some_and(|s| !s.starts_with(char::is_control));
-    if commits && in_key {
+    let Some(text) = string.filter(|text| !text.is_empty() && !text.starts_with(char::is_control))
+    else {
+        return;
+    };
+    // 字符面板在按键过程外插入未标记的文字，原实现不会为这类文字派发提交事件。
+    if !marked && !in_key {
+        WINDOWS.with_borrow(|windows| {
+            if let Some((_, _, proxy)) = windows.iter().find(|(address, window, _)| {
+                *address == this as usize && window.strong_count() != 0
+            }) {
+                let _ = proxy.send_event(UserEvent::NativeText(text));
+            }
+        });
+    }
+    if marked && in_key {
         COMMITTED.set(true);
-    } else if commits {
+    } else if marked {
         // SAFETY: `this` 是有效的内容视图，`unmarkText` 是 `NSTextInputClient` 的方法。
         unsafe {
             let _: () = msg_send![this, unmarkText];

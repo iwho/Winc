@@ -200,7 +200,7 @@ impl AgentFrameCompat for Frame<'_> {
     }
 
     fn rect_corners_compat(&mut self, rect: Rect, color: Color, radii: [f32; 4], clip: Rect) {
-        self.rect_corners(rect, radii, color, clip);
+        self.rect_clipped(rect, radii, color, clip);
     }
 }
 

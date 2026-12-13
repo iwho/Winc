@@ -38,6 +38,8 @@ pub enum PanelButton {
     Tool(PanelTool),
     /// 展开或收起替换输入。
     Expand,
+    /// 搜索历史下拉列表。
+    History,
     /// 区分大小写。
     Case,
     /// 全字匹配。
@@ -48,6 +50,8 @@ pub enum PanelButton {
     Ignored,
     /// 只在打开的文件中搜索。
     OpenOnly,
+    /// 应用「包含」里的文件掩码或暂时不应用。
+    Mask,
     /// 全部替换。
     ReplaceAll,
     /// 结果统计行右端的「过滤」按钮：展开或收起「包含」「排除」两个输入。
@@ -96,6 +100,8 @@ pub struct PanelParts {
     pub tools: [(Rect, PanelTool); PanelTool::ALL.len()],
     /// 查找输入框左端的「展开替换」箭头。
     pub expand: Rect,
+    /// 查找输入框左端的「搜索历史」按钮。
+    pub history: Rect,
     /// 查找输入框。
     pub query: Rect,
     /// 查找输入框内的「区分大小写」开关。
@@ -112,10 +118,12 @@ pub struct PanelParts {
     pub replace_band: Rect,
     /// 替换输入框内的「全部替换」按钮，和查找输入框里的「过滤」按钮对齐；收起替换时尺寸为 0。
     pub replace_all: Rect,
-    /// 「排除」输入框内的「也搜索被忽略的文件」开关；收起时尺寸为 0。
+    /// 「排除」输入框内的「也搜索被忽略的文件」开关；收起或没有打开目录时宽度为 0。
     pub ignored_toggle: Rect,
-    /// 「包含」输入框内的「仅在打开的文件中搜索」开关；收起时尺寸为 0。
+    /// 「包含」输入框内的「仅在打开的文件中搜索」开关；收起或没有打开目录时宽度为 0。
     pub open_toggle: Rect,
+    /// 「包含」输入框内的「应用文件掩码」开关，在 `open_toggle` 左边；收起时尺寸为 0。
+    pub mask_toggle: Rect,
     /// 查找输入框最右端的「过滤」按钮：展开或收起「包含」「排除」。
     pub details: Rect,
     /// 「包含」输入框；收起时尺寸为 0。
@@ -136,13 +144,15 @@ impl PanelParts {
     /// `panel` 为侧栏中顶栏以下的区域；`replace_shown` 为替换行展开的比例（0 为收起，1 为完全
     /// 展开），`details_shown` 为「包含」「排除」两行展开的比例；`summary` 表示结果统计行是否有
     /// 内容。展开途中各行只占比例对应的高度，下方的行随之移动；输入框尺寸不变，从上一行下方滑出。
-    /// `heights` 是查找、替换输入框的高度，文字折成多行时大于 [`PANEL_FIELD`]。
+    /// `heights` 是查找、替换输入框的高度，文字折成多行时大于 [`PANEL_FIELD`]。`folder` 为
+    /// `false`（没有打开目录）时「包含」「排除」里没有开关：只能搜打开的文件。
     pub fn new(
         panel: Rect,
         replace_shown: f32,
         details_shown: f32,
         summary: bool,
         heights: (f32, f32),
+        folder: bool,
     ) -> PanelParts {
         let header = Rect::new(panel.x, panel.y, panel.w, SIDEBAR_HEADER);
         let right = header.right() - 8.0;
@@ -161,6 +171,12 @@ impl PanelParts {
             left + inset,
             y + (heights.0 - PANEL_TOGGLE_H) / 2.0,
             20.0,
+            PANEL_TOGGLE_H,
+        );
+        let history = Rect::new(
+            expand.right() + 1.0,
+            y + inset,
+            PANEL_TOGGLE_H,
             PANEL_TOGGLE_H,
         );
         // 开关、「过滤」在输入框内靠右，从右往左排：都是正方形，彼此相隔 `BUTTON_GAP`。
@@ -197,17 +213,26 @@ impl PanelParts {
             Default::default()
         };
 
-        let (include, exclude, details_band, (open_toggle, ignored_toggle)) = if details_shown > 0.0
-        {
-            let (area, shift) = band(&mut y, details_shown, 2.0 * row);
-            let include = Rect::new(left, area.y + shift + PANEL_GAP, width, PANEL_FIELD);
-            let exclude = Rect::new(left, include.bottom() + PANEL_GAP, width, PANEL_FIELD);
-            let open = toggle(include.right() - inset, include.y);
-            let ignored = toggle(exclude.right() - inset, exclude.y);
-            (include, exclude, area, (open, ignored))
-        } else {
-            Default::default()
-        };
+        let (include, exclude, details_band, (open_toggle, ignored_toggle, mask_toggle)) =
+            if details_shown > 0.0 {
+                let (area, shift) = band(&mut y, details_shown, 2.0 * row);
+                let include = Rect::new(left, area.y + shift + PANEL_GAP, width, PANEL_FIELD);
+                let exclude = Rect::new(left, include.bottom() + PANEL_GAP, width, PANEL_FIELD);
+                let (mut open, mut ignored) = (
+                    toggle(include.right() - inset, include.y),
+                    toggle(exclude.right() - inset, exclude.y),
+                );
+                if !folder {
+                    // 留在原处、宽度为 0：输入框的文字区域照常以它的左边缘为界。
+                    (open.x, open.w, ignored.x, ignored.w) =
+                        (open.right(), 0.0, ignored.right(), 0.0);
+                }
+                let gap = if folder { BUTTON_GAP } else { 0.0 };
+                let mask = toggle(open.x - gap, include.y);
+                (include, exclude, area, (open, ignored, mask))
+            } else {
+                Default::default()
+            };
 
         // 统计行高 24 像素（与文件树一行同高）；没有内容时不占地方，结果列表紧接在输入框下方。
         let summary = if summary {
@@ -226,12 +251,14 @@ impl PanelParts {
             header,
             tools,
             expand,
+            history,
             query,
             case_toggle,
             word_toggle,
             regex_toggle,
             ignored_toggle,
             open_toggle,
+            mask_toggle,
             replace,
             replace_all,
             replace_band,
@@ -250,11 +277,13 @@ impl PanelParts {
     pub fn button_at(&self, x: f32, y: f32, replace_open: bool) -> Option<PanelButton> {
         [
             (self.expand, PanelButton::Expand),
+            (self.history, PanelButton::History),
             (self.case_toggle, PanelButton::Case),
             (self.word_toggle, PanelButton::Word),
             (self.regex_toggle, PanelButton::Regex),
             (self.ignored_toggle, PanelButton::Ignored),
             (self.open_toggle, PanelButton::OpenOnly),
+            (self.mask_toggle, PanelButton::Mask),
             (self.details, PanelButton::Details),
         ]
         .into_iter()
@@ -262,6 +291,17 @@ impl PanelParts {
         .chain(replace_open.then_some((self.replace_all, PanelButton::ReplaceAll)))
         .find(|(r, _)| r.contains(x, y))
         .map(|(_, b)| b)
+    }
+
+    /// 返回查找输入框中放文字的区域：左侧让出展开替换箭头与搜索历史按钮，右侧让出开关。
+    pub fn query_text_area(&self) -> Rect {
+        let x = self.history.right() + 4.0;
+        Rect::new(
+            x,
+            self.query.y,
+            (self.case_toggle.x - 4.0 - x).max(0.0),
+            self.query.h,
+        )
     }
 
     /// 返回输入框中放文字的区域：从 `PANEL_LEFT` 处的左对齐线开始（左侧让出展开替换的箭头），

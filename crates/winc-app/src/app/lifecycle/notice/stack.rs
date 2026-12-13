@@ -1,9 +1,9 @@
 //! 右上角的提示栈：同时显示的提示、各自的期限、来源和出现与消失的过渡。
 //!
 //! 新提示排在最上面。带来源（[`NoticeKey`]）的提示同一来源只有一条，更新时原地替换文字；
-//! 没有来源的提示与已显示的某条种类、文字和按钮均相同时只延长那一条的期限。同时显示的提示超过
-//! [`MAX_SHOWN`] 条时，最早的一条有期限的提示提前收起。没有来源的提示记入历史；警告和出错
-//! 未经查看即收起时记为错过。时刻和动画时钟由调用方传入。
+//! 没有来源的提示与已显示的某条种类、文字、说明和按钮均相同时只延长那一条的期限。同时显示的
+//! 提示超过 [`MAX_SHOWN`] 条时，最早的一条有期限的提示提前收起。没有来源的提示记入历史；警告
+//! 和出错未经查看即收起时记为错过。时刻和动画时钟由调用方传入。
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -13,8 +13,8 @@ use crate::app::animation::Clock;
 
 /// 同时显示的提示最多的条数（3 条）。
 ///
-/// 取自调参：每条高 36 逻辑像素，3 条连同间距约占 130 逻辑像素，不遮住编辑区上部的大半；
-/// 常驻的提示（正在进行的事情）不计入上限，不被提前收起。
+/// 取自调参：每条高 36 逻辑像素（带说明的加高一行），3 条连同间距约占 130 至 180 逻辑像素，
+/// 不遮住编辑区上部的大半；常驻的提示（正在进行的事情）不计入上限，不被提前收起。
 pub(super) const MAX_SHOWN: usize = 3;
 
 /// 历史中保留的提示最多的条数（50 条）：只保留本窗口最近的提示，更早的移除。
@@ -49,6 +49,8 @@ pub struct Notice {
     pub kind: NoticeKind,
     /// 提示的消息。
     pub text: String,
+    /// 消息下方以次要文字显示的说明；没有说明时为 `None`。
+    pub detail: Option<String>,
     /// 提示条上的按钮。
     pub action: Option<NoticeAction>,
     /// 到期收起的时刻；常驻的提示为 `None`。
@@ -81,6 +83,8 @@ pub(in crate::app) struct Posted {
     pub kind: NoticeKind,
     /// 提示的消息。
     pub text: String,
+    /// 消息下方的说明。
+    pub detail: Option<String>,
     /// 提示条上的按钮。
     pub action: Option<NoticeAction>,
     /// 显示的时长；常驻的提示为 `None`。
@@ -134,6 +138,7 @@ impl Notices {
                         card.key.is_none()
                             && card.kind == posted.kind
                             && card.text == posted.text
+                            && card.detail == posted.detail
                             && card.action == posted.action
                     }
                 }
@@ -142,6 +147,7 @@ impl Notices {
         if let Some(card) = self.cards.iter_mut().find(same) {
             card.kind = posted.kind;
             card.text = posted.text;
+            card.detail = posted.detail;
             card.action = posted.action;
             card.until = until;
             return card.id;
@@ -164,6 +170,7 @@ impl Notices {
                 key: posted.key,
                 kind: posted.kind,
                 text: posted.text,
+                detail: posted.detail,
                 action: posted.action,
                 until,
                 entering: enter,
@@ -220,6 +227,22 @@ impl Notices {
     pub(in crate::app) fn dismiss(&mut self, key: NoticeKey, clock: Option<Clock>) -> bool {
         let index = (self.cards.iter()).position(|card| card.key == Some(key) && card.live());
         index.inspect(|&index| self.leave(index, clock)).is_some()
+    }
+
+    /// 收起按钮为 `action` 的各条提示，`clock` 为淡出的时钟，返回是否有提示收起。
+    pub(in crate::app) fn dismiss_action(
+        &mut self,
+        action: &NoticeAction,
+        clock: Option<Clock>,
+    ) -> bool {
+        let mut changed = false;
+        while let Some(index) =
+            (self.cards.iter()).position(|card| card.live() && card.action.as_ref() == Some(action))
+        {
+            self.leave(index, clock);
+            changed = true;
+        }
+        changed
     }
 
     /// 收起到期的提示，`clock` 为淡出的时钟；返回是否有提示收起。
@@ -305,13 +328,9 @@ impl Notices {
 #[cfg(test)]
 impl Notices {
     /// 立即移除全部提示。
+    #[cfg(unix)]
     pub(crate) fn clear(&mut self) {
         self.cards.clear();
-    }
-
-    /// 返回编号为 `id`、正在显示的提示。
-    pub(crate) fn get(&self, id: u64) -> Option<&Notice> {
-        self.cards.iter().find(|card| card.id == id && card.live())
     }
 
     /// 返回最新一条正在显示的提示。
@@ -330,6 +349,7 @@ impl Notices {
     }
 
     /// 返回最新一条正在显示的提示的按钮。
+    #[cfg(all(test, unix))]
     pub(crate) fn action(&self) -> Option<&NoticeAction> {
         self.top().and_then(|card| card.action.as_ref())
     }
@@ -345,6 +365,3 @@ impl Notices {
         Some(self.cards.remove(index).text)
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -18,11 +18,26 @@ pub(super) fn draw_sticky(app: &mut App, frame: &mut Frame<'_>, index: usize) {
 
     let layout = app.layout;
     let text_rect = layout.text;
-    // 固定行覆盖到编辑区右边缘，阴影同样横贯整个宽度；滚动条之后绘制在固定行之上。
-    let area = Rect::new(layout.editor.x, text_rect.y, layout.editor.w, text_rect.h);
-    let states: Vec<Option<LineState>> = rows
+    // 固定行覆盖到缩略图左边（没有缩略图时到编辑区右边缘），阴影同样只横贯这段宽度，不压在
+    // 缩略图上；滚动条之后绘制在固定行之上。
+    let right = if layout.minimap.w > 0.0 {
+        layout.minimap.x
+    } else {
+        layout.editor.right()
+    };
+    let area = Rect::new(
+        layout.editor.x,
+        text_rect.y,
+        right - layout.editor.x,
+        text_rect.h,
+    );
+    let row_tokens: Vec<Vec<_>> = rows
         .iter()
-        .map(|row| app.editor.documents[index].highlight_state(row.line, HIGHLIGHT_BUDGET))
+        .map(|row| {
+            let mut tokens = Vec::new();
+            app.editor.documents[index].highlight_tokens(row.line, &mut tokens);
+            tokens
+        })
         .collect();
 
     let app = &*app;
@@ -30,12 +45,13 @@ pub(super) fn draw_sticky(app: &mut App, frame: &mut Frame<'_>, index: usize) {
     let doc = &app.editor.documents[index];
     let text = doc.text();
     let tab_width = doc.tab_width(app.editor.tab_width);
-    let language = doc.highlighter.language();
     let origin_x = text_rect.x + app.text_pad() - doc.scroll_x;
     let gutter = Rect::new(layout.gutter.x, area.y, layout.gutter.w, area.h);
     let clip = Rect::new(text_rect.x, area.y, text_rect.w, area.h);
     let mut chars: Vec<char> = Vec::with_capacity(256);
-    let mut tokens = Vec::with_capacity(32);
+    let mut bracket_colors: Vec<(usize, Color)> = Vec::new();
+    let colorize_brackets =
+        app.bracket_pair_colorization() && area::supports_bracket_colorization(doc);
 
     let hovered = |row: &StickyRow| app.pointer.hover == Hover::Sticky(row.depth);
     draw_pinned_shadow(app, frame, area, &rows);
@@ -60,15 +76,24 @@ pub(super) fn draw_sticky(app: &mut App, frame: &mut Frame<'_>, index: usize) {
                 .chars()
                 .take(MAX_LINE_CHARS),
         );
-        // 尚未推算到该行的高亮状态时按普通文本绘制，推算完成后的下一帧显示语法着色。
-        match states[i] {
-            Some(state) => {
-                winc_syntax::highlight_line(language, &chars, state, &mut tokens);
-            }
-            None => tokens.clear(),
+        let tokens = &row_tokens[i];
+        bracket_colors.clear();
+        if colorize_brackets {
+            area::collect_bracket_colors(doc, p, row.line, 0, chars.len(), &mut bracket_colors);
         }
-        draw_glyphs(
-            app, frame, &chars, &tokens, origin_x, baseline, tab_width, clip,
+        let style = LineStyle {
+            tokens,
+            faded: &[],
+            brackets: &bracket_colors,
+        };
+        draw_faded_glyphs(
+            app,
+            frame,
+            &chars,
+            style,
+            (origin_x, baseline),
+            (tab_width, text::Gaps::NONE),
+            clip,
         );
     });
 }

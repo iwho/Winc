@@ -194,10 +194,10 @@ impl ProjectSearch {
     /// 附带当前内容；`untitled` 是未命名的文档，按内存中的内容搜索。
     ///
     /// 有路径的文件按「包含」「排除」过滤（[`Filter::admits`]），不看是否被忽略；未命名的文档
-    /// 没有路径，只在「包含」为空时搜索。
+    /// 没有路径，只在「包含」为空时搜索。没有打开目录时 `root` 为 `None`，结果都以完整路径显示。
     pub fn start_in_open(
         &mut self,
-        root: &Path,
+        root: Option<&Path>,
         query: &Query,
         files: Vec<(PathBuf, Option<Rope>)>,
         untitled: Vec<Untitled>,
@@ -208,6 +208,7 @@ impl ProjectSearch {
             .collect();
         let paths = files.into_iter().map(|(path, _)| path).collect();
         let mode = Mode::Open(paths, untitled);
+        let root = root.unwrap_or(Path::new(""));
         self.begin(root, query, dirty, Arc::new(wake), mode);
     }
 

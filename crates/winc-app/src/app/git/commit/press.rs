@@ -17,6 +17,7 @@ impl App {
                 | CommitTarget::DirCheck(_)
                 | CommitTarget::DirStage(..)
                 | CommitTarget::DirRevert(_)
+                | CommitTarget::StashDropAll
                 | CommitTarget::Stash(_)
                 | CommitTarget::StashFile(_)
                 | CommitTarget::StashApply(_)
@@ -33,6 +34,7 @@ impl App {
         match target {
             CommitTarget::History(target) => self.press_history(target),
             CommitTarget::Stashes
+            | CommitTarget::StashDropAll
             | CommitTarget::Stash(_)
             | CommitTarget::StashFile(_)
             | CommitTarget::StashApply(_)
@@ -66,7 +68,7 @@ impl App {
             CommitTarget::OtherDir(row) => self.toggle_other_dir(row),
             CommitTarget::OtherFold(repo) => self.toggle_other_fold(Some(repo), None),
             CommitTarget::CurrentFold => self.toggle_other_fold(None, None),
-            CommitTarget::CurrentRepository => self.focus = Focus::CommitList,
+            CommitTarget::CurrentRepository => self.set_focus(Focus::CommitList),
             CommitTarget::QuietRepositories => self.toggle_quiet_repositories(),
             CommitTarget::CurrentCheck => {
                 let entries = self.git.status.iter().flat_map(|s| &s.entries);
@@ -107,6 +109,7 @@ impl App {
                 self.git.commit.refreshed = Some(Instant::now());
                 self.git_refresh();
             }
+            CommitTarget::CollapseAll => self.set_all_commit_collapsed(true),
             CommitTarget::More => {
                 let tools = self.commit_parts().tools;
                 let more = tools.iter().find(|(_, t)| *t == CommitTarget::More);
@@ -187,11 +190,11 @@ impl App {
             CommitTarget::GroupRevert(group) => self.ask_rollback(group),
             // ⌘ 单击目录把它下面的文件加入或移出选区，⇧ 单击选到它：只改选区，不收起展开。
             CommitTarget::Dir(row) if self.command_held() => {
-                self.focus = Focus::CommitList;
+                self.set_focus(Focus::CommitList);
                 self.toggle_commit_dir_selected(row);
             }
             CommitTarget::Dir(row) if self.pointer.modifiers.shift_key() => {
-                self.focus = Focus::CommitList;
+                self.set_focus(Focus::CommitList);
                 self.select_commit_rows(row);
             }
             // `⌥` 单击目录：递归收起或展开。
@@ -215,10 +218,11 @@ impl App {
             }
             CommitTarget::Check(i) => self.toggle_commit_check(i),
             CommitTarget::File(i) => {
-                let Some(path) = self.commit_entry(i).map(|e| e.path.clone()) else {
+                let Some(entry) = self.commit_entry(i) else {
                     return;
                 };
-                self.focus = Focus::CommitList;
+                let (path, conflicted) = (entry.path.clone(), entry.conflicted());
+                self.set_focus(Focus::CommitList);
                 let (x, y) = self.pointer.mouse;
                 let row = self.commit_file_row_at(y, i);
                 // ⌘ 单击加选或取消，⇧ 单击选到这一行：只改选区，不换预览。
@@ -238,11 +242,18 @@ impl App {
                 }
                 // 双击打开文件本身，单击选中并预览差异。同一个文件在两组各有一行时，记下点的是
                 // 哪一行：预览按它所在的组比较，之后用键盘也从这一行移动。
+                let preview = conflicted && self.config.git_combined_diff != Some(true);
                 if self.click_count(x, y) >= 2 && self.may_be_file(&path) {
+                    if preview {
+                        self.cancel_conflict_preview(&path);
+                    }
                     self.open_path(&path);
-                    self.focus = Focus::Editor;
+                    self.set_focus(Focus::Editor);
                 } else {
                     self.set_commit_cursor(&path, row);
+                    if preview {
+                        self.remember_conflict_preview(path.clone());
+                    }
                     self.select_commit_file(path);
                 }
             }
@@ -263,7 +274,7 @@ impl App {
                 };
                 if self.may_be_file(&path) {
                     self.open_path(&path);
-                    self.focus = Focus::Editor;
+                    self.set_focus(Focus::Editor);
                 } else {
                     self.flash(t!("git-commit-open-deleted"));
                 }
@@ -311,10 +322,11 @@ impl App {
         self.request_redraw();
     }
 
-    /// 处理贮藏列表中的目标：展开、查看、应用和菜单。
+    /// 处理贮藏列表中的目标：展开、查看、应用、批量删除和菜单。
     fn press_commit_stash(&mut self, target: CommitTarget) {
         match target {
             CommitTarget::Stashes => self.toggle_stashes(),
+            CommitTarget::StashDropAll => self.confirm_drop_all_stashes(),
             CommitTarget::Stash(i) => self.show_stash(i),
             CommitTarget::StashFile(at) => self.open_peek_file(at),
             CommitTarget::StashApply(i) => {

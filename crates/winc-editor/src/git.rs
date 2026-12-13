@@ -9,8 +9,11 @@ pub mod log;
 pub mod merge;
 pub mod recent;
 
+mod blame;
 mod branch;
 mod commit;
+mod contents;
+mod ignore_rules;
 mod output;
 mod parse;
 mod pathspec;
@@ -18,20 +21,34 @@ mod pending;
 mod rebase;
 mod remote;
 mod sync;
+mod web;
 
+pub use blame::{Blame, BlameCommit, BlameFile, BlameOrigin, BlamePatch, BlamePreview};
 pub use branch::BranchDeleted;
 pub use commit::RecentHistory;
+pub use contents::VersionContent;
+pub use ignore_rules::{IgnoreFile, add_ignore_rule};
 pub use output::{on_output, output_since, output_snapshot, output_text};
 pub use pending::{FilePatch, PatchLimits, PendingPatch};
 pub use rebase::{RebaseAction, RebaseCommit, RebasePlan, RebaseStep, rebase_todo};
-pub use remote::{Remote, TagTarget, repository_dir_name};
+pub use remote::{
+    CloneProgress, PluginTrees, Remote, TagTarget, repository_dir_name, valid_dir_name,
+};
 pub use sync::{Carried, MINIMUM_VERSION, Outgoing, Synced};
+pub use web::{Forge, WebRepo};
 mod discover;
-pub use discover::{find_repositories, find_root, nested_repositories, scan_repositories};
+pub use discover::{
+    are_repositories, find_repositories, find_root, is_repository, nested_repositories,
+    scan_repositories,
+};
 mod history;
+mod hosts;
+pub use hosts::{address_host, remote_host, remote_hosts};
+mod identity;
 mod line_counts;
-pub use line_counts::LineCounts;
+pub use line_counts::{LineCounts, UntrackedLines};
 mod locate;
+mod msys;
 pub use locate::runs_here;
 mod trust;
 mod worktree;
@@ -48,6 +65,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use winc_core::graph::Link;
 use winc_core::hash::Fnv;
 
 use crate::tools::shell::Shell;
@@ -62,7 +80,7 @@ pub(crate) const STATUS_TIMEOUT: Duration = Duration::from_secs(30);
 /// 本机时区的换算由 `git` 完成（`format-local`），不需要读取时区数据库。
 const LOG_DATE: &str = "--date=format-local:%Y-%m-%d %H:%M";
 /// 日志中单个提交的输出格式，由 [`parse_log`] 解析。
-const LOG_FORMAT: &str = "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%ad%x1f%D%x1f%s%x1e";
+const LOG_FORMAT: &str = "--format=%H%x1f%P%x1f%aN%x1f%aE%x1f%at%x1f%ad%x1f%D%x1f%s%x1e";
 /// 取文件内容最长的运行时间（10 秒）。
 ///
 /// 读取大仓库里的对象通常在毫秒级；超过该时间视为 `git` 失去响应。
@@ -113,8 +131,6 @@ pub struct LastCommit {
 /// 提交时的选项，见 [`Git::commit_with`]。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CommitOptions {
-    /// 把全部已跟踪文件的改动一并提交（`git commit --all`）；提交失败时暂存区保持原状。
-    pub all: bool,
     /// 修改上一次提交；暂存区没有改动时只改提交信息。
     pub amend: bool,
     /// 在提交信息末尾附加提交者的签署行（`--signoff`）。
@@ -170,6 +186,9 @@ pub struct Commit {
     pub refs: Vec<Ref>,
     /// 说明的第一行。
     pub subject: String,
+    /// 日志只列出部分提交时提交图向下的连线（见 [`winc_core::graph::links`]）；`parents` 始终
+    /// 是提交自身的父提交。
+    pub links: Option<Box<[Link]>>,
 }
 
 /// 指着一个提交的引用。
@@ -230,30 +249,16 @@ impl Stash {
     }
 }
 
-/// 逐行追溯（`git blame`）的结果：每一行最后一次由哪次提交改动。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Blame {
-    /// 出现过的提交，按第一次出现的顺序。
-    pub commits: Vec<BlameCommit>,
-    /// 每一行（从 0 起）是 `commits` 里的第几个。
-    pub lines: Vec<u32>,
-}
-
-/// 逐行追溯里的一次提交。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BlameCommit {
-    /// 完整的提交号；尚未提交的行全是 0。
-    pub oid: String,
-    /// 作者的名字。
-    pub author: String,
-    /// 作者写下这次提交的时间（Unix 秒）。
-    pub time: i64,
-    /// 作者所在时区与 UTC 的差（秒），东八区是 28800。
-    pub offset: i64,
-    /// 说明的第一行。
-    pub summary: String,
-    /// 这些行还没有提交（在当前工作区里改过、尚未提交的行）。
-    pub uncommitted: bool,
+/// 日志按分支筛选时的范围：全部分支、仅本地分支或仅远程分支。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BranchScope {
+    /// 全部本地分支、远程分支与标签（不含储藏）。
+    #[default]
+    All,
+    /// 仅本地分支（`--branches`）。
+    Local,
+    /// 仅远程分支（`--remotes`）。
+    Remote,
 }
 
 /// 日志的筛选条件。
@@ -263,8 +268,10 @@ pub struct BlameCommit {
 pub struct LogQuery {
     /// 说明里含有这段文字（不分大小写，按字面找，不是正则）。
     pub text: String,
-    /// 只看这些分支（本地或远程，如 `origin/main`）能走到的提交；空着是全部分支。
+    /// 只看这些分支（本地或远程，如 `origin/main`）能走到的提交，为空时按 `branch_scope` 决定范围。
     pub branches: Vec<String>,
+    /// 未指定具体分支时按全部分支、仅本地分支或仅远程分支筛选。
+    pub branch_scope: BranchScope,
     /// 作者名字或邮箱里含有其中任一段文字（不分大小写，按字面找）；空着是全部作者。
     pub authors: Vec<String>,
     /// 只看改过该文件的提交（文件历史），越过改名继续往前查找。
@@ -283,15 +290,14 @@ pub struct LogQuery {
 }
 
 impl LogQuery {
-    /// 是否因为按说明、作者或文件筛选而画不出提交图。
-    ///
-    /// 这些条件下结果里的父提交大多不在列表里，提交图连不起来；只按分支筛选时提交仍然相连，
-    /// 可以画图；按路径筛选时父提交按路径改写（[`Self::rewrites_parents`]），同样可以画图。
+    /// 是否画不出提交图：文件历史，或指定了固定排在最前面的提交。
     pub fn graphless(&self) -> bool {
-        !self.text.trim().is_empty()
-            || !self.authors.is_empty()
-            || self.path.is_some()
-            || self.pin.is_some()
+        self.path.is_some() || self.pin.is_some()
+    }
+
+    /// 是否按说明或作者筛选：列出的提交之间有省略，提交图按 [`Commit::links`] 连接。
+    pub fn skips_commits(&self) -> bool {
+        !self.text.trim().is_empty() || !self.authors.is_empty()
     }
 
     /// 是否按路径筛选、父提交按路径改写（`--parents`）：每个提交的父提交是它往下最近一个也改过
@@ -306,6 +312,7 @@ impl LogQuery {
     pub fn filtered(&self) -> bool {
         !self.text.trim().is_empty()
             || !self.branches.is_empty()
+            || self.branch_scope != BranchScope::All
             || !self.authors.is_empty()
             || self.pin.is_some()
             || self.since_days.is_some()
@@ -646,6 +653,8 @@ impl std::fmt::Display for Unavailable {
 pub struct Git {
     /// `git` 可执行文件的路径。
     program: PathBuf,
+    /// `git` 是否依赖 MSYS2 运行时：依赖时要关掉运行时对参数的展开。
+    msys: bool,
     /// 本机是否有可用的 `git`；为否时只有发行版中的仓库可用（发行版内的 `git`）。
     local: bool,
     /// 用户 shell 的环境：`git` 命令都在这个环境里运行。
@@ -654,6 +663,17 @@ pub struct Git {
     trust: Arc<Mutex<Trust>>,
     /// 处理输入请求的 askpass 程序，见 [`Git::with_askpass`]。
     askpass: Option<Askpass>,
+    /// 远端的仓库没有提交者身份时是否借用本机的，见 [`Git::borrow_identity`]。各个副本共用。
+    identity: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// 运行中的 `git` 命令接受的控制（见 [`Git::run_controlled`]）。
+#[derive(Default)]
+struct Control {
+    /// 取消运行：终止进程组。
+    cancel: Cancel,
+    /// 运行途中读到的输出另外交给它；在远端运行的命令结束后才取回输出，途中不调用。
+    watch: Option<process::Watch>,
 }
 
 /// askpass 程序作为凭据助手运行时的第一个参数，其后是 `git` 给出的动作。
@@ -984,6 +1004,19 @@ impl Git {
         timeout: Duration,
         prepare: impl FnOnce(&mut Command),
     ) -> Result<String, String> {
+        self.run_controlled(root, args, input, timeout, prepare, Control::default())
+    }
+
+    /// 和 [`Git::run_prepared`] 相同，运行中按 `control` 取消或读取输出。
+    fn run_controlled<S: AsRef<OsStr>>(
+        &self,
+        root: &Path,
+        args: &[S],
+        input: Vec<u8>,
+        timeout: Duration,
+        prepare: impl FnOnce(&mut Command),
+        control: Control,
+    ) -> Result<String, String> {
         let mut command = self.command(root);
         self.ask_through(root, &mut command);
         // 本机的 `git`（不是远端主机和 WSL 里的）在联网的命令上跟随系统的代理设置；暂存、提交
@@ -998,10 +1031,16 @@ impl Git {
         let live = output::begin(root, args);
         let watch: process::Watch = {
             let live = Arc::clone(&live);
-            Arc::new(move |bytes: &[u8]| output::feed(&live, bytes))
+            let extra = control.watch;
+            Arc::new(move |bytes: &[u8]| {
+                output::feed(&live, bytes);
+                if let Some(extra) = &extra {
+                    extra(bytes);
+                }
+            })
         };
-        let cancel = Cancel::default();
-        match process::run_watched(&mut command, input, timeout, &cancel, Some(watch)) {
+        let cancel = &control.cancel;
+        match process::run_watched(&mut command, input, timeout, cancel, Some(watch)) {
             Ok(output) => {
                 let mut text = output.stderr;
                 text.extend_from_slice(&output.stdout);
@@ -1066,11 +1105,14 @@ impl Git {
             args.extend(self.push_target(root, &Cancel::default()));
             return self.operate(root, &args);
         }
-        let remote = self.publish_target(root)?;
+        let remote = self.publish_target(root, None)?;
         self.publish(root, &remote)
     }
 
     /// 发布当前分支：推到远程 `remote` 上同名的分支，并设为上游（`push -u`）。
+    ///
+    /// `remote` 配置了对应当前分支的推送的引用（`remote.<名字>.push`，例如代码评审的
+    /// `refs/for/<分支>`）时按它推送，不设上游（见 [`Git::push_destination`]）。
     ///
     /// # Errors
     ///
@@ -1082,6 +1124,10 @@ impl Git {
         if remote.starts_with('-') {
             return Err(winc_i18n::t!("git-push-no-remote").to_owned());
         }
+        if let Some(target) = self.configured_push(root, remote, None, &Cancel::default()) {
+            let spec = format!("HEAD:{target}");
+            return self.operate(root, &["push", "--end-of-options", remote, &spec]);
+        }
         self.operate(
             root,
             &["push", "--set-upstream", "--end-of-options", remote, "HEAD"],
@@ -1090,6 +1136,9 @@ impl Git {
 
     /// 把 `head`（`HEAD` 或一个提交号）推送到远程 `remote` 的分支 `branch`；`tags` 为真时一并
     /// 推送全部标签，`track` 为真时把它设为上游。
+    ///
+    /// `branch` 以 `refs/` 开头时是完整的引用名，按原样推送：代码评审服务以推到
+    /// `refs/for/<目标分支>` 表示提交评审。
     ///
     /// # Errors
     ///
@@ -1105,7 +1154,10 @@ impl Git {
         if remote.starts_with('-') || branch.starts_with('-') {
             return Err(winc_i18n::t!("git-push-no-remote").to_owned());
         }
-        let spec = format!("{head}:refs/heads/{branch}");
+        let spec = match branch.starts_with("refs/") {
+            true => format!("{head}:{branch}"),
+            false => format!("{head}:refs/heads/{branch}"),
+        };
         let mut args = vec!["push"];
         if tags {
             args.push("--tags");
@@ -1117,26 +1169,33 @@ impl Git {
         self.operate(root, &args)
     }
 
-    /// 返回发布当前分支（第一次推送）时使用的远程：优先取分支和仓库配置的推送目标，其次是
-    /// `origin`，都没有时取第一个；跳过以 `-` 开头的远程名。
+    /// 返回发布分支 `branch`（`None` 时是当前分支）时使用的远程：优先取分支和仓库配置的推送
+    /// 目标，其次是 `origin`，都没有时取第一个；跳过以 `-` 开头的远程名。
     ///
     /// # Errors
     ///
     /// 没有可用的远程或 `git` 运行失败时返回原因。
-    pub fn publish_target(&self, root: &Path) -> Result<String, String> {
+    pub fn publish_target(&self, root: &Path, branch: Option<&str>) -> Result<String, String> {
         let remotes = self.remotes(root, &Cancel::default())?;
         let usable: Vec<&String> = remotes.iter().filter(|r| !r.starts_with('-')).collect();
-        let preferred = self.preferred_remote(root);
+        if usable.is_empty() {
+            return Err(winc_i18n::t!("git-push-no-remote").to_owned());
+        }
+        if let [only] = usable.as_slice() {
+            return Ok((*only).clone());
+        }
+        let preferred = self.preferred_remote(root, branch);
         publish_remote(&usable, &preferred)
             .cloned()
             .ok_or_else(|| winc_i18n::t!("git-push-no-remote").to_owned())
     }
 
-    /// 当前分支配置的推送目标，优先的在前，顺序和 `git push` 选择远程时相同；上游已不存在的分支
-    /// 仍然留着 `branch.<名字>.remote`。
-    fn preferred_remote(&self, root: &Path) -> Vec<String> {
+    /// 分支 `branch`（`None` 时是当前分支）配置的推送目标，优先的在前，顺序和 `git push` 选择
+    /// 远程时相同；上游已不存在的分支仍然留着 `branch.<名字>.remote`。
+    fn preferred_remote(&self, root: &Path, branch: Option<&str>) -> Vec<String> {
         let cancel = Cancel::default();
-        let branch = self.current_branch(root, &cancel).unwrap_or_default();
+        let branch = (branch.map(str::to_owned))
+            .unwrap_or_else(|| self.current_branch(root, &cancel).unwrap_or_default());
         [
             format!("branch.{branch}.pushRemote"),
             "remote.pushDefault".to_owned(),
@@ -1186,16 +1245,22 @@ impl Git {
     /// 在返回的命令上另行设置。
     pub(super) fn at(&self, root: &Path) -> Command {
         // 远端主机上的仓库：以仓库为工作目录运行远端的 `git`，按名字在远端的 `PATH` 中查找
-        // （本机 `git` 的路径和本机 shell 的环境在远端没有意义）。命令经 `process::run` 在该
-        // 目录所在的主机上运行。
+        // （本机 `git` 的路径和本机 shell 的环境在远端没有意义），带上用户为那台主机设置的
+        // 变量。命令经 `process::run` 在该目录所在的主机上运行。
         if winc_backend::is_remote(root) {
             let mut command = Command::new("git");
-            command.current_dir(root);
+            command
+                .current_dir(root)
+                .envs(crate::remote_env::tool_env(root, false));
             return command;
         }
         let mut command = match crate::wsl::locate_here(root) {
             None => {
                 let mut command = self.shell.command(&self.program);
+                // 只对本机依赖 MSYS2 运行时的 `git` 关掉参数展开，原因见 `msys` 模块。
+                if self.msys {
+                    msys::set_options(&mut command);
+                }
                 command.arg("-C").arg(root);
                 command
             }
@@ -1269,6 +1334,8 @@ pub struct LogStream {
     pinned: Option<Box<Commit>>,
     /// 排在最前面的提交号；说明同样匹配时 `git log` 会再次输出该提交，读取时跳过。
     skip: Option<String>,
+    /// 按说明或作者筛选时各提交在提交图中向下的连线；没有时不改写。
+    links: HashMap<String, Box<[Link]>>,
 }
 
 impl LogStream {
@@ -1305,6 +1372,15 @@ impl LogStream {
         Ok(commits)
     }
 
+    /// 取出按提交号找到的提交，不等 `git log` 的输出即可显示。
+    ///
+    /// 取出后 [`LogStream::next`] 不再把它排在第一批的最前面，`git log` 再次输出它时跳过。
+    pub fn take_pinned(&mut self) -> Option<Commit> {
+        let pinned = self.pinned.take()?;
+        self.skip = Some(pinned.oid.clone());
+        Some(*pinned)
+    }
+
     fn read(&mut self, max: usize) -> Result<Vec<Commit>, String> {
         let (bytes, _) = self
             .stream
@@ -1313,7 +1389,11 @@ impl LogStream {
                 process::StreamError::Run(e) => describe(&e),
                 process::StreamError::Exited(stderr) => failure(&stderr),
             })?;
-        Ok(parse_log(&String::from_utf8_lossy(&bytes)))
+        let mut commits = parse_log(&String::from_utf8_lossy(&bytes));
+        for commit in &mut commits {
+            commit.links = self.links.remove(&commit.oid);
+        }
+        Ok(commits)
     }
 }
 

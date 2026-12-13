@@ -1,6 +1,18 @@
 ## Menu bar and Dock menu
 
+menu-edit = Edit
+menu-emoji-symbols = Emoji & Symbols
 menu-settings = Settings…
+menu-about = About { $name }
+menu-services = Services
+menu-hide = Hide { $name }
+menu-hide-others = Hide Others
+menu-show-all = Show All
+menu-quit = Quit { $name }
+menu-file = File
+menu-find = Find
+menu-view = View
+menu-help = Help
 menu-install-command = Install winc Command…
 menu-release-notes = Release Notes
 menu-check-updates = Check for Updates
@@ -26,6 +38,8 @@ menu-image-original-size = Original Size
 menu-paste-plain = Paste as Plain Text
 menu-open-image = Open Image in New Tab
 menu-copy-image = Copy Image
+menu-copy-link-text = Copy Link Text
+menu-copy-link-url = Copy Link URL
 menu-open-recent-in-new-window = Open “{ $name }” in New Window
 menu-copied-path = Copied path
 menu-copied-relative-path = Copied relative path
@@ -48,6 +62,7 @@ menu-copy-reference-unsaved = The file hasn’t been saved and has no path
 menu-tool-auto-format-desc = Uses the project’s configured tool first, then an installed one
 menu-tool-auto-fix-desc = Uses only the project’s configured fix tool
 menu-tool-not-installed = { $name } (Not Installed)
+menu-tool-status-unknown = { $name } (Installation Status Unknown)
 
 ## Commit menu in the log
 
@@ -58,8 +73,6 @@ menu-log-reset-branch = Reset “{ $branch }” to This Commit
 menu-log-reset-soft-desc = Keep all changes staged
 menu-log-reset-mixed-desc = Keep changes in the working tree, unstaged
 menu-log-reset-hard-desc = Discard all uncommitted changes
-menu-form-base-current-branch = { $branch } (Current Branch)
-menu-form-base-current-commit = Current Commit
 
 ## Branch menu
 
@@ -74,11 +87,12 @@ menu-git-abort-desc = Restore the state from before the operation started
 menu-git-skip = Skip This Commit
 menu-git-skip-desc = Discard this commit’s changes and continue with the rest
 menu-git-push-ahead = { $count ->
-        [one] { $count } commit → { $upstream }
-       *[other] { $count } commits → { $upstream }
+        [one] { $count } commit → { $target }
+       *[other] { $count } commits → { $target }
     }
-menu-git-push-up-to-date = To { $upstream }, nothing to push
+menu-git-push-up-to-date = To { $target }, nothing to push
 menu-git-push-set-upstream = Push “{ $branch }” and set it as upstream
+menu-git-push-publish-to = Push “{ $branch }” to { $target }
 menu-git-pull-behind = { $count ->
         [one] { $count } commit ← { $upstream }
        *[other] { $count } commits ← { $upstream }
@@ -96,6 +110,7 @@ menu-rename-group = Rename Project…
 menu-open-group = Open Project
 menu-save-project = Save Project…
 menu-close-project = Close Project
+menu-open-in-new-window = Open in New Window
 menu-open-in-terminal = Open in Terminal
 menu-run-in-terminal = Run in Terminal
 menu-close-tabs-right = Close Tabs to the Right
@@ -106,10 +121,15 @@ menu-compare = Compare
 menu-compare-with-clipboard = Compare with Clipboard
 menu-compare-selection-with-clipboard = Compare Selection with Clipboard
 menu-compare-with-saved = Compare with Saved Version
+menu-compare-with-branch = Compare with Branch…
+menu-compare-with-tab = Compare with “{ $name }”
+menu-compare-with-active-tab = Compare with Current Tab
+menu-compare-with-other-tab = Compare with Other Tab
 menu-download = Download…
 menu-reveal-in-tree = Reveal in File Tree
 menu-tree-collapse-all = Collapse All Folders
 menu-tree-locate = Reveal Active File
+menu-tree-filter = Filter by Name
 menu-reveal-source = Show in Source
 menu-filter-no-match = No matches
 menu-text-width = Text Width
@@ -122,6 +142,8 @@ menu-terminal-clear = Clear Terminal
 menu-terminal-maximize = Maximize Panel
 menu-terminal-move-right = Move to New Group Right
 menu-terminal-move-down = Move to New Group Below
+menu-terminal-move-to-right-panel = Move to Right Panel
+menu-terminal-move-to-bottom-panel = Move to Bottom Panel
 menu-terminal-close = Close Terminal
 menu-terminal-copy-command = Copy Command
 menu-terminal-copy-output = Copy Output
@@ -154,18 +176,22 @@ menu-log-tag = Tag “{ $name }”
 menu-log-branch = Branch “{ $name }”
 menu-log-branches = Branches
 menu-log-tags = Tags
+menu-log-copy = Copy
+menu-log-edit-history = Edit History
+menu-log-navigate = Go To
+menu-log-show-refs = Show All Refs…
 menu-git-roll-back = Roll Back
 menu-git-stash-files = Stash…
 menu-git-ignore = Add to .gitignore
+menu-git-exclude = Add to .git/info/exclude
 menu-git-ignore-file = This File
+menu-git-ignore-directory = This Folder
 menu-git-ignore-extension = All Files with This Extension
 menu-git-ignore-folder = Containing Folder
 menu-git-roll-back-change = Roll Back This Change
 menu-git-file-history = Show File History
 menu-git-blame = Blame
 menu-git-stash = Stash Changes…
-menu-git-local-branches = Local Branches
-menu-git-remote-branches = Remote Branches
 menu-log-checkout = Check Out Commit
 menu-log-new-worktree = Check Out This Commit in New Worktree
 menu-log-cherry-pick = Cherry-Pick onto Current Branch
@@ -179,6 +205,9 @@ menu-log-interactive-rebase = Interactively Rebase from Here…
 menu-log-reword = Edit Commit Message…
 menu-log-fixup = Fixup…
 menu-log-squash-into = Squash Into…
+menu-log-squash-commits = Squash Commits…
+menu-log-squash-count = Squash { $count } Commits…
+menu-log-compare-commits = Compare These Commits
 menu-log-drop-commit = Drop Commit…
 menu-log-undo-commit = Undo Commit…
 menu-log-push-up-to = Push All up to Here…
@@ -200,6 +229,7 @@ menu-log-last-day = Last 24 Hours
 menu-log-last-days = Last { $count } Days
 menu-log-last-year = Last Year
 menu-log-author-me = Me
+menu-log-column-refs = Branches Column
 menu-log-column-author = Author
 menu-log-column-date = Date
 menu-log-column-hash = Hash
@@ -215,6 +245,7 @@ menu-commit-sort-name = Sort by Name
 menu-commit-sort-status = Sort by Status
 menu-commit-view = View and Sort
 menu-commit-discard-all = Discard All Changes…
+menu-commit-discard-checked = Discard Checked Changes…
 menu-commit-check-all = Check All
 menu-commit-uncheck-all = Uncheck All
 menu-commit-commits = Commit
@@ -246,6 +277,7 @@ menu-set-read-only-all = Set All Read-Only
 menu-clear-read-only-all = Clear Read-Only for All
 menu-shortcut-change = Change Shortcut…
 menu-edit-theme = Edit Theme
+menu-delete-theme = Delete Theme…
 menu-shortcut-add = Add Shortcut…
 menu-shortcut-remove = Remove Shortcut
 menu-shortcuts-reset-all = Reset All Shortcuts to Default
@@ -253,3 +285,31 @@ menu-shortcut-reset = Reset to Default
 
 menu-hex-copy-text = Copy as Text
 menu-hex-go-to = Go to Offset…
+
+menu-clear-recent = Clear Recent…
+menu-remove-from-recent = Remove from Recent
+menu-recent-rename = Rename…
+menu-pin-tab = Pin Tab
+menu-unpin-tab = Unpin Tab
+menu-recent-pin = Pin to Top
+menu-recent-unpin = Unpin
+
+menu-customize-snippet = Customize Snippet
+menu-customize-snippet-project = Customize in Project
+## Block handle menu
+
+menu-md-block-copy = Copy
+menu-md-block-cut = Cut
+menu-md-block-paste = Paste
+menu-md-block-delete = Delete
+menu-md-block-move-up = Move Up
+menu-md-block-move-down = Move Down
+menu-md-block-insert-above = Insert Block Above
+menu-md-block-insert-below = Insert Block Below
+menu-md-block-paragraph = Paragraph
+menu-md-block-callout = Convert to Callout
+menu-md-block-callout-note = Note
+menu-md-block-callout-tip = Tip
+menu-md-block-callout-important = Important
+menu-md-block-callout-warning = Warning
+menu-md-block-callout-caution = Caution

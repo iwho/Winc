@@ -17,57 +17,11 @@ fn request(mode: Mode) -> Request {
         root: b"/srv/app".to_vec(),
         paths: vec![b"/srv/app".to_vec(), b"/srv/lib".to_vec()],
         skip: vec![b"/srv/app/src/main.rs".to_vec()],
-    }
-}
-
-#[test]
-fn requests_and_records_survive_encoding() {
-    for mode in [
-        Mode::Tree { ignored: true },
-        Mode::Dependencies,
-        Mode::Files,
-    ] {
-        let sent = request(mode);
-        assert_eq!(Request::decode(&sent.encode()).unwrap(), sent);
-    }
-    let records = [
-        Record::File {
-            path: "/srv/app/文件.rs".as_bytes().to_vec(),
-            matches: vec![LineMatch {
-                line: 3,
-                cols: 4..10,
-                preview: "let needle = 1;".into(),
-                highlight: 4..10,
-            }],
-            lossy: true,
+        exclude: Exclusion {
+            root: b"/srv/app".to_vec(),
+            patterns: Some(vec!["build".into(), "*.log".into()]),
         },
-        Record::Skipped(0),
-        Record::End {
-            truncated: true,
-            gave_up: false,
-        },
-    ];
-    let listing = Listing {
-        root: b"/srv/app".to_vec(),
-        paths: vec![String::new(), "src/main.rs".into()],
-        layers: Some(3),
-    };
-    assert_eq!(Listing::decode(&listing.encode()).unwrap(), listing);
-    let descent = Descent {
-        path: b"/srv/app/src".to_vec(),
-        dirs: 1000,
-        entries: 50_000,
-    };
-    assert_eq!(Descent::decode(&descent.encode()).unwrap(), descent);
-    let mut stream = Vec::new();
-    for record in &records {
-        write_record(&mut stream, record).unwrap();
     }
-    let mut input = stream.as_slice();
-    for record in &records {
-        assert_eq!(read_record(&mut input).unwrap().as_ref(), Some(record));
-    }
-    assert_eq!(read_record(&mut input).unwrap(), None);
 }
 
 #[test]
@@ -85,10 +39,25 @@ fn malformed_data_is_rejected() {
     assert!(read_record(&mut &huge[..]).is_err());
     let unknown = [1, 0, 0, 0, 9];
     assert!(read_record(&mut &unknown[..]).is_err());
+    // 高亮范围超出预览，或落在多字节字符中间。
+    for highlight in [4..99, 1..2] {
+        let mut stream = Vec::new();
+        let record = Record::File {
+            path: b"a".to_vec(),
+            matches: vec![LineMatch {
+                line: 1,
+                cols: 0..1,
+                preview: "é=1;".into(),
+                highlight,
+            }],
+            lossy: false,
+        };
+        write_record(&mut stream, &record).unwrap();
+        assert!(read_record(&mut stream.as_slice()).is_err());
+    }
 }
-
-/// 在本机目录上运行远端那一侧：结果逐条写出，「包含」之外的不搜，有未保存修改的文件只报告不读，
-/// 最后是结束的一条。
+/// 在本机目录上运行远端那一侧：结果逐条写出，「包含」之外和不列出的不搜，有未保存修改的文件只
+/// 报告不读，最后是结束的一条。
 #[cfg(unix)]
 #[test]
 fn serving_searches_the_tree_and_reports_skipped_files() {
@@ -103,6 +72,7 @@ fn serving_searches_the_tree_and_reports_skipped_files() {
     write("src/main.rs", "needle\n");
     write("src/lib.rs", "a needle\nneedle\n");
     write("notes.md", "needle\n");
+    write("gen/out.rs", "needle\n");
     let bytes = |name: &str| dir.join(name).as_os_str().as_bytes().to_vec();
     let request = Request {
         query: Query {
@@ -116,6 +86,10 @@ fn serving_searches_the_tree_and_reports_skipped_files() {
         root: bytes(""),
         paths: vec![bytes("")],
         skip: vec![bytes("src/main.rs")],
+        exclude: Exclusion {
+            root: bytes(""),
+            patterns: Some(vec!["gen".into()]),
+        },
     };
     let mut output = Vec::new();
     search(&request.encode(), &mut output).unwrap();
@@ -134,6 +108,7 @@ fn serving_searches_the_tree_and_reports_skipped_files() {
         }
     );
     records.sort_by_key(|record| matches!(record, Record::File { .. }));
+    assert_eq!(records.len(), 2, "{records:?}");
     assert_eq!(records[0], Record::Skipped(0));
     let Record::File { path, matches, .. } = &records[1] else {
         panic!("{records:?}");

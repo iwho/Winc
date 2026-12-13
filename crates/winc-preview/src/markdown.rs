@@ -71,6 +71,8 @@ pub struct Markdown {
     has_toc: bool,
     /// 是否已通过 [`Markdown::with_blank_lines`] 插入块间空行段落。
     blank_lines: bool,
+    /// 解析选项，局部重解析沿用。
+    options: Options,
 }
 
 /// 文字与原文的对照：文字中的字节偏移对应原文中的哪个字节偏移。
@@ -386,6 +388,9 @@ pub struct Inline {
     pub runs: Vec<Run>,
     /// 链接地址，[`Style::link`] 从 1 起指向这里。
     pub links: Vec<String>,
+    /// 链接标题（Markdown 的 `[text](url "title")` 或 HTML 的 `title` 属性），与 `links` 同序；
+    /// 全部链接均无标题时为空，不分配额外内存。
+    pub link_titles: Vec<Option<String>>,
     /// 图片，按在文字里出现的先后。
     pub images: Vec<Image>,
     /// 段落、标题的对齐：外面包着 `<p align="center">`、`<div align="center">` 这类 HTML 时
@@ -409,6 +414,7 @@ impl Hash for Inline {
         self.text.hash(state);
         self.runs.hash(state);
         self.links.hash(state);
+        self.link_titles.hash(state);
         self.images.hash(state);
         self.align.hash(state);
         self.map.hash(state);
@@ -475,6 +481,8 @@ pub struct Image {
     pub url: String,
     /// 替代文字：图片无法显示时显示的文字。
     pub alt: String,
+    /// 图片标题（Markdown 的 `![alt](url "title")` 或 HTML 的 `title` 属性），悬停时提示。
+    pub title: Option<String>,
     /// 写明的宽度：HTML 的 `width`、`style="width: …"`，或替代文字末尾的 `|300`。
     pub width: Option<Length>,
     /// 写明的高度（像素）：HTML 的 `height`、`style="height: …"`，或替代文字末尾的 `|300x200`。
@@ -563,10 +571,16 @@ impl Inline {
     }
 }
 
-/// 解析 `text`。
+/// 解析 `text`，软换行显示为换行。
 pub fn parse(text: &str) -> Markdown {
+    parse_with(text, SoftBreaks::Lines)
+}
+
+/// 解析 `text`，按 `options` 显示；只给出软换行的显示方式时也可以直接传 [`SoftBreaks`]。
+pub fn parse_with(text: &str, options: impl Into<Options>) -> Markdown {
     let mut builder = Builder {
         source: text,
+        options: options.into(),
         ..Builder::default()
     };
     let input = emphasis::Input::new(text);
@@ -598,9 +612,10 @@ pub fn parse(text: &str) -> Markdown {
         {
             builder.start_at = block_start;
         }
+        let is_task_marker = matches!(event, Event::TaskListMarker(_));
         (builder.start, builder.cursor, builder.end) = (block_start, range.start, range.end);
         builder.event(event);
-        if builder.inline.is_some() {
+        if builder.inline.is_some() && !is_task_marker {
             let leaf = builder.leaf.get_or_insert(block_start..range.end);
             *leaf = leaf.start.min(block_start)..leaf.end.max(range.end);
         }
@@ -646,6 +661,8 @@ struct Builder<'s> {
     end: usize,
     /// 最近一个软换行在原文中的位置：换成的换行或空格对应这里。
     soft_at: usize,
+    /// 解析选项。
+    options: Options,
     /// 正在收集的代码块与原文的对照。
     code_map: SourceMap,
     root: Vec<Block>,
@@ -759,7 +776,8 @@ impl Builder<'_> {
         }
         let style = self.style();
         let soft_at = self.soft_at;
-        let lines = matches!(self.inline, Some((Leaf::Paragraph | Leaf::Loose, _)));
+        let lines = self.options.soft_breaks == SoftBreaks::Lines
+            && matches!(self.inline, Some((Leaf::Paragraph | Leaf::Loose, _)));
         let inline = self.inline();
         let joined =
             inline.text.chars().next_back().is_some_and(is_cjk) && next.is_some_and(is_cjk);
@@ -831,32 +849,6 @@ impl Builder<'_> {
         if !self.in_html {
             self.leaves.pop();
         }
-    }
-
-    /// 只有记号的列表项（`- `、`1. `、`- [ ] `）中放一个空段落，位于记号所在行的末尾；返回该项
-    /// 是否为记号之后没有空格的空项（见 [`Item::bare`]）。
-    ///
-    /// 可编辑的预览中光标需要落在某个叶子块里：回车续出的新项在输入文字之前是空项，没有这个
-    /// 空段落时光标只能归到下一项，该项改为显示原文，新项和下一项的原文混在一起。
-    fn empty_item(&mut self) -> bool {
-        let Some(Container::Item(task, blocks)) = self.stack.last() else {
-            return false;
-        };
-        if !blocks.is_empty() || self.in_html {
-            return false;
-        }
-        let task = task.is_some();
-        let item = &self.source[self.start..self.end.max(self.start)];
-        let line = item.find('\n').unwrap_or(item.len());
-        let text = item[..line].trim_end_matches('\r');
-        let at = self.start + text.len();
-        let marker = text.trim_start();
-        if !task && !marker.is_empty() && !marker.ends_with([' ', '\t']) {
-            self.literal(at - marker.len()..at);
-            return true;
-        }
-        self.anchor(at);
-        false
     }
 
     /// 在当前容器中放一个空段落，原文位置为 `at`：没有内容的列表项、引用中光标据此定位。
@@ -1002,7 +994,7 @@ impl Builder<'_> {
                 };
                 // 编号是跳到脚注的链接；脚注末尾的 ↩ 跳回来（见 [`Builder::finish`]）。
                 self.resolve_soft(Some('['));
-                self.start_link(format!("#fn-{n}"));
+                self.start_link(format!("#fn-{n}"), None);
                 self.text(&format!("[{n}]"), Style::NOTE);
                 self.styles.pop();
             }
@@ -1022,6 +1014,9 @@ impl Builder<'_> {
                 if let Some(Container::Item(task, _)) = self.stack.last_mut() {
                     *task = Some((checked, self.start));
                 }
+                // 松散任务列表会先产生包含 `[ ]` 的段落事件，重置叶子范围，使其与紧凑列表一致
+                // 从任务正文开始，避免实时编辑时重复显示 `[ ]`。
+                self.leaf = None;
             }
         }
     }
@@ -1052,10 +1047,8 @@ impl Builder<'_> {
             Tag::CodeBlock(kind) => {
                 self.finish_inline();
                 let lang = match kind {
-                    CodeBlockKind::Fenced(info) => info
-                        .split(|c: char| c.is_whitespace() || c == ',' || c == '{')
-                        .next()
-                        .unwrap_or_default()
+                    CodeBlockKind::Fenced(info) => winc_core::text::fence::language_in_info(&info)
+                        .map_or("", |range| &info[range])
                         .to_owned(),
                     CodeBlockKind::Indented => String::new(),
                 };
@@ -1103,11 +1096,18 @@ impl Builder<'_> {
             Tag::Link {
                 link_type,
                 dest_url,
+                title,
                 ..
-            } => self.start_link(link_url(link_type, &dest_url)),
-            Tag::Image { dest_url, .. } => {
+            } => {
+                let title = (!title.is_empty()).then(|| title.to_string());
+                self.start_link(link_url(link_type, &dest_url), title);
+            }
+            Tag::Image {
+                dest_url, title, ..
+            } => {
                 self.image = Some(Image {
                     url: dest_url.to_string(),
+                    title: (!title.is_empty()).then(|| title.to_string()),
                     ..Image::default()
                 });
             }
@@ -1152,17 +1152,20 @@ impl Builder<'_> {
                     }
                     // front matter 是简单的「键: 值」时显示成一张表。
                     let table = std::mem::take(&mut self.front)
-                        .then(|| front::table(&text))
+                        .then(|| front::table(&text, self.options.front_vertical))
                         .flatten();
                     let block = match table {
                         Some(table) => table,
                         // 语言为 math 的围栏代码块是单独成行的公式。
                         None if lang.eq_ignore_ascii_case("math") => Block::Math(text, self.start),
-                        None => Block::Code {
-                            lang,
-                            text,
-                            map: std::mem::take(&mut self.code_map),
-                        },
+                        None => {
+                            let mut map = std::mem::take(&mut self.code_map);
+                            // 空围栏代码块没有代码行，仍记下围栏起点以便定位其后的空行与光标。
+                            if map.is_empty() && !self.in_html {
+                                map.push(0, self.start, 0);
+                            }
+                            Block::Code { lang, text, map }
+                        }
                     };
                     self.push_block(block);
                 }
@@ -1237,9 +1240,14 @@ impl Builder<'_> {
         }
     }
 
-    fn start_link(&mut self, url: String) {
+    pub(super) fn start_link(&mut self, url: String, title: Option<String>) {
         let inline = self.inline();
         inline.links.push(url);
+        if let Some(title) = title.filter(|t| !t.is_empty()) {
+            let i = inline.links.len() - 1;
+            inline.link_titles.resize(i + 1, None);
+            inline.link_titles[i] = Some(title);
+        }
         let link = u16::try_from(inline.links.len()).unwrap_or(u16::MAX);
         self.push_style(0, Some(link));
     }
@@ -1315,12 +1323,7 @@ impl Builder<'_> {
             .root
             .iter()
             .zip(&self.ranges)
-            .map(|(block, range)| {
-                let mut hasher = DefaultHasher::new();
-                block.hash(&mut hasher);
-                source.get(range.clone()).hash(&mut hasher);
-                hasher.finish()
-            })
+            .map(|(block, range)| block_hash(block, source.get(range.clone())))
             .collect();
         // 按起点排好，去掉落在前一个里面的（HTML 块里写的 Markdown 段落）。
         self.leaves
@@ -1344,6 +1347,7 @@ impl Builder<'_> {
             has_link_defs: incremental::has_link_ref_defs(source),
             has_toc,
             blank_lines: false,
+            options: self.options,
         }
     }
 
@@ -1359,6 +1363,15 @@ impl Builder<'_> {
         };
         self.end(tag);
     }
+}
+
+/// 计算顶层块及其对应原文的哈希：只改了标记（列表记号、缩进）时内容不变，块里记下的
+/// 原文位置却变了，因此将原文一并计入。
+pub(super) fn block_hash(block: &Block, source: Option<&str>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    block.hash(&mut hasher);
+    source.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// 给标题生成锚点的规则：转成小写，空格换成 `-`，去掉其他标点（保留 `-`、`_`）。
@@ -1460,22 +1473,25 @@ pub mod from_html;
 mod front;
 mod html;
 mod incremental;
+mod item;
 mod list;
 mod mark;
+mod parse_options;
 mod shrink;
 pub mod syntax;
+mod table_math;
 mod toc;
 pub(crate) use html::named_entity;
 use syntax::{link_url, options};
 pub mod math;
 pub mod mermaid;
+pub mod numbers;
 pub mod paragraph;
 pub mod resize;
 mod sections;
 pub use list::{ListItems, OrderedList, split_list_items};
+pub use parse_options::{Options, SoftBreaks};
 pub use sections::Section;
-#[cfg(test)]
-mod corpus;
 pub mod reveal;
 #[cfg(test)]
 mod tests;

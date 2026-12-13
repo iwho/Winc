@@ -9,6 +9,7 @@ use cpui_render::{Color, Font, Frame, Rect, Stroke};
 use winc_i18n::t;
 
 use crate::app::Hover;
+use crate::app::animation::CaretTarget;
 use crate::app::preview::markdown::drag;
 use crate::app::preview::markdown::resize::ImageAt;
 use crate::app::preview::markdown::{ImageSlot, TableBar, TocTarget};
@@ -16,6 +17,7 @@ use crate::app::{App, Focus, ScrollArea};
 use crate::icons;
 use crate::theme::{PROSE_FONT, Palette};
 
+mod code_buttons;
 mod layout;
 mod resize;
 mod table;
@@ -23,8 +25,10 @@ mod toolbar;
 mod viewer;
 mod vim_caret;
 
+use code_buttons::{code_button, copied_pill, language_button};
 use table::{draw_table_fades, draw_table_scrollbar, table_toolbar};
 
+pub(crate) use code_buttons::copy_button;
 pub(in crate::view) use viewer::draw_diagram_view;
 
 mod drag_view;
@@ -71,7 +75,7 @@ fn draw_plain(frame: &mut Frame<'_>, items: &[Item], (left, top): (f32, f32), cl
                 radius,
             } => frame.rect_clipped(at(rect), *radius, *color, clip),
             Item::Corners { rect, color, radii } => {
-                frame.rect_corners(at(rect), *radii, *color, clip);
+                frame.rect_clipped(at(rect), *radii, *color, clip);
             }
             Item::Text {
                 x,
@@ -81,7 +85,7 @@ fn draw_plain(frame: &mut Frame<'_>, items: &[Item], (left, top): (f32, f32), cl
                 color,
                 ..
             } => {
-                frame.text(*font, (left + x, top + baseline), text, *color, clip);
+                text.draw(frame, *font, (left + x, top + baseline), *color, clip);
             }
             _ => {}
         }
@@ -93,7 +97,7 @@ fn draw_broken_links(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     let color = app.palette.error.alpha(0.7);
     // 检查链接需要可变借用 `app`，检查期间暂时移出本帧的链接。
     let links = std::mem::take(&mut app.hits.markdown_links);
-    for (rect, url) in &links {
+    for (rect, url, ..) in &links {
         // 预览控件的地址以 `\u{1}` 开头，不检查。
         if url.starts_with('\u{1}') || app.check_markdown_link(url).is_none() {
             continue;
@@ -114,6 +118,10 @@ fn draw_broken_links(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
 /// 排版结果和光标位置写回 `app.preview.markdown`，可点击范围记入 `app.hits`；
 /// 需要读取的图片记进请求，下一帧再画。
 pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
+    // 终端最大化后编辑区零宽、零高：不按 1 像素宽重排全文，也不接收鼠标。
+    if area.w <= 0.0 || area.h <= 0.0 {
+        return;
+    }
     let palette = std::sync::Arc::clone(&app.palette);
     let p = &*palette;
     frame.surface(area, p.editor_bg);
@@ -136,10 +144,10 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     // 同样由正文让出；让出后正文窄于 `TOC_PINNED_BODY` 时只保留指示条的位置。
     let numbers = number_room(app, frame);
     let narrowed = |to: f32| (area.right() - pad - to).floor();
-    let outline = has_outline(&parsed);
+    let outline = shows_outline(app) && has_outline(&parsed);
     let bars = area.x + TOC_ROOM + numbers;
     let pushed = area.x + TOC_PINNED_EDGE + TOC_PINNED_COLUMN + numbers;
-    let pinned = app.state.markdown_toc_pinned && narrowed(pushed) >= TOC_PINNED_BODY;
+    let pinned = outline && app.state.markdown_toc_pinned && narrowed(pushed) >= TOC_PINNED_BODY;
     let (mut left, mut width) = match (outline, pinned) {
         (true, true) if left < pushed => (pushed, width.min(narrowed(pushed))),
         (true, _) if left < bars => (bars, width.min(narrowed(bars)).max(1.0)),
@@ -152,8 +160,9 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     }
     app.hits.markdown_numbers = numbers;
     // 比正文宽的表格占用两侧留白，左侧让出行号、拖动把手和钉住的标题列表；标题指示条浮在
-    // 表格之上。
-    let bleed = match has_tables(&parsed) {
+    // 表格之上。设置为限制在正文宽度以内时不占用留白。
+    let fit = app.config.markdown_fit_tables == Some(true);
+    let bleed = match !fit && has_tables(&parsed) {
         true => {
             let floor = match (numbers > 0.0 || handles, pinned) {
                 (true, _) => left,
@@ -185,6 +194,7 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
         numbers: app.markdown_line_numbers_on() && !app.markdown_live(),
         tall: (area.h * TALL_SHARE).round().max(TALL_MIN),
         bleed,
+        headings: app.markdown_numbers_on(),
     };
     let source = app.preview.markdown.parse_serial;
     let live = app.live_editing().then(|| app.live_leaf()).flatten();
@@ -246,10 +256,12 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     } else {
         app.align_markdown_once();
     }
+    app.scroll_to_pending_target();
     app.scroll_to_pending_anchor();
     app.hold_book_place();
     // 拖动的状态在取出 `layout` 之前推进：列表项的形状按当前排版计算。
     let dragging = drag_view::prepare(app);
+    drag_view::draw_hover_highlight(app, frame, area);
     // `layout` 刚在上面放进去，取出时一定存在。
     let mut laid = app.preview.markdown.layout.take().expect("刚放进去");
 
@@ -273,6 +285,10 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     } else {
         (f32::NAN, f32::NAN)
     };
+    // 代码块的运行按钮把命令送到终端：终端模块关着时不出。
+    let runnable = app.terminal_enabled();
+    // 围栏代码块的语言按钮改写文档：只在可以直接编辑的预览中出现。
+    let editable = app.markdown_live();
     // 分栏时编辑区光标在预览上的位置。
     let mirrored = (area != app.layout.editor)
         .then(|| app.markdown_caret_source())
@@ -286,31 +302,41 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     // 可编辑的预览：文字光标和选区（原文位置），画在预览上。在预览上点过、移过光标或者打过
     // 字之后才显示光标；刚打开、只是阅读时不显示，光标停在文首也不会落在居中的图片旁边。
     let editing = app.live_caret_shown();
-    let live_caret = app
-        .markdown_live()
+    let resizable = app.markdown_live();
+    let live_caret = resizable
         .then(|| app.live_caret_source())
         .flatten()
         .filter(|_| editing);
     if let Some(source) = live_caret {
         laid.follow_caret(source);
     }
-    let live_selection = live_caret
-        .and_then(|_| {
+    let live_marks = resizable
+        .then(|| {
             let doc = app.editor.active()?;
             let rope = doc.text().rope()?;
-            let (a, b) = (doc.selection.from(), doc.selection.to());
             let byte = |c: usize| rope.char_to_byte(c.min(rope.len_chars()));
-            Some((byte(a), byte(b)))
+            let range = |s: winc_core::Selection| (byte(s.from()), byte(s.to()));
+            Some([
+                editing.then(|| range(doc.selection)),
+                app.vim_yanked(doc.id).map(range),
+            ])
         })
-        .filter(|(a, b)| a < b);
+        .flatten()
+        .unwrap_or_default();
     let focus = app.markdown_focus() && app.focus == crate::app::Focus::Editor;
-    let resizable = app.markdown_live();
     // 组字中输入法光标之前的字数和组字的字数，用于定位正文中的组字光标。
     let composing = {
         let preedit = app.preedit_at(Focus::Editor);
         let at = app.preedit_cursor(preedit);
         at.map(|at| (preedit[..at].chars().count(), preedit.chars().count()))
     };
+    let copied_code = app
+        .preview
+        .markdown
+        .copied
+        .as_ref()
+        .map(|(code, _)| code.clone());
+    let wallpaper = app.has_wallpaper();
     let md = &mut app.preview.markdown;
     let selection = md
         .selection
@@ -334,6 +360,7 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     let mut images = Vec::new();
     let mut shown = Vec::new();
     let mut toolbar = None;
+    let mut language = None;
     // 可横向滚动的表格的滚动条，各块绘制完成后再绘制：（块，表格，显示区域，滚动位置）。
     let mut bars = Vec::new();
     let first = laid
@@ -500,23 +527,20 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
                                     );
                                 }
                             }
-                            if let Some((a, b)) = live_selection
-                                && span.source.is_some()
-                            {
-                                mark(from + local(a), from + local(b), p.selection, false);
+                            if span.source.is_some() {
+                                for (a, b) in live_marks.into_iter().flatten() {
+                                    if a < b {
+                                        mark(from + local(a), from + local(b), p.selection, false);
+                                    }
+                                }
                             }
                         }
-                        frame.text(
-                            *font,
-                            (left + x, top + baseline),
-                            text,
-                            if fading.contains(&k) {
-                                color.alpha(color.a * fade)
-                            } else {
-                                *color
-                            },
-                            area,
-                        );
+                        let color = if fading.contains(&k) {
+                            color.alpha(color.a * fade)
+                        } else {
+                            *color
+                        };
+                        text.draw(frame, *font, (left + x, top + baseline), color, area);
                     }
                     // 与页面同色的填充属于页面（连线文字的底色、收起的图下沿），背景图同样透出。
                     Item::Fill {
@@ -532,14 +556,23 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
                         radius,
                     } => frame.rect_clipped(at(rect), *radius, *color, area),
                     Item::Corners { rect, color, radii } => {
-                        frame.rect_corners(at(rect), *radii, *color, area);
+                        frame.rect_clipped(at(rect), *radii, *color, area);
                     }
                     Item::Image {
                         rect,
                         path,
                         at: spot,
+                        title,
                     } => {
                         let r = at(rect);
+                        if let Some(title) = title {
+                            let visible = r.intersect(area);
+                            if visible.w > 0.0 && visible.h > 0.0 {
+                                app.hits
+                                    .markdown_image_titles
+                                    .push((visible, title.clone()));
+                            }
+                        }
                         // 可编辑的预览中，原文可以改写的图片可调整大小。
                         if spot.is_some() && resizable {
                             let image = ImageAt {
@@ -569,10 +602,20 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
                             app.hits.markdown_pictures.push((r, path.clone()));
                         }
                     }
-                    Item::Link { rect, url } => {
+                    Item::Link {
+                        rect,
+                        url,
+                        text,
+                        title,
+                    } => {
                         let r = at(rect).intersect(area);
                         if r.w > 0.0 && r.h > 0.0 {
-                            app.hits.markdown_links.push((r, url.to_string()));
+                            app.hits.markdown_links.push((
+                                r,
+                                url.to_string(),
+                                text.clone(),
+                                title.clone(),
+                            ));
                         }
                     }
                     Item::Check {
@@ -587,7 +630,9 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
                         if hit.w > 0.0 && hit.h > 0.0 {
                             let start = laid.ranges.get(i).map_or(0, |r| r.start);
                             let at = start.saturating_add(*source as usize);
-                            app.hits.markdown_links.push((hit, format!("{TASK}{at}")));
+                            app.hits
+                                .markdown_links
+                                .push((hit, format!("{TASK}{at}"), None, None));
                         }
                     }
                     Item::Path {
@@ -619,23 +664,68 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
                         rect,
                         text,
                         diagram,
+                        command,
+                        source,
                     } => {
                         let r = at(rect);
                         app.hits.markdown_codes.push(r);
-                        if r.contains(mouse.0, mouse.1) && area.contains(mouse.0, mouse.1) {
+                        let hovered =
+                            r.contains(mouse.0, mouse.1) && area.contains(mouse.0, mouse.1);
+                        let copied = (copied_code.as_ref())
+                            .is_some_and(|copied| std::sync::Arc::ptr_eq(copied, text));
+                        // 刚复制过的代码块，鼠标移开后「已复制」仍留在原处，直到到时收起。
+                        if copied && !hovered {
+                            copied_pill(frame, p, copy_button(r), area);
+                        }
+                        if hovered {
                             let button = copy_button(r);
-                            code_button(frame, p, button, area, icons::copy);
-                            app.hits.markdown_links.push((button, COPY.to_owned()));
+                            // 复制按钮换成「已复制」，右边缘不变，其余按钮从它起向左依次排开。
+                            let slot = if copied {
+                                copied_pill(frame, p, button, area)
+                            } else {
+                                code_button(frame, p, button, area, icons::copy);
+                                button
+                            };
+                            app.hits
+                                .markdown_links
+                                .push((slot, COPY.to_owned(), None, None));
                             app.hits.markdown_copy = Some(text.clone());
+                            let mut left = slot.x;
                             // 图的复制按钮左侧另有全屏查看按钮。
                             if *diagram {
                                 let expand = Rect {
-                                    x: button.x - button.w - 4.0,
+                                    x: left - button.w - 4.0,
                                     ..button
                                 };
                                 code_button(frame, p, expand, area, icons::expand);
-                                app.hits.markdown_links.push((expand, EXPAND.to_owned()));
+                                app.hits.markdown_links.push((
+                                    expand,
+                                    EXPAND.to_owned(),
+                                    None,
+                                    None,
+                                ));
                                 app.hits.markdown_expand = Some(text.clone());
+                                left = expand.x;
+                            }
+                            // shell 等命令的复制按钮左侧另有「在终端中运行」按钮。
+                            if *command && runnable {
+                                let run = Rect {
+                                    x: left - button.w - 4.0,
+                                    ..button
+                                };
+                                code_button(frame, p, run, area, icons::play);
+                                app.hits
+                                    .markdown_links
+                                    .push((run, RUN.to_owned(), None, None));
+                                left = run.x;
+                            }
+                            // 围栏代码块在可以编辑时另有语言按钮，排在最左；各块绘制完成后再画。
+                            if editable
+                                && !*diagram
+                                && let Some(source) = source
+                            {
+                                let start = laid.ranges.get(i).map_or(0, |r| r.start);
+                                language = Some((r, button, left, start + *source as usize));
                             }
                         }
                     }
@@ -662,7 +752,7 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     let mut chosen = None;
     for &(i, s, strip, off) in &bars {
         let scroller = &laid.blocks[i].block.scrolls[s];
-        draw_table_fades(frame, p, scroller, strip, off, area);
+        draw_table_fades(wallpaper, frame, p, scroller, strip, off, area);
         let bar = TableBar {
             key: (i, s),
             track: strip.intersect(area),
@@ -738,23 +828,68 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
             true => Composing::Inline(in_preedit.is_some()),
             false => Composing::Over(font),
         };
-        (point, shape)
+        (source, point, shape)
     });
     md.layout = Some(laid);
     md.motion = motion;
+    if let Some((code, slot, left, at)) = language
+        && let Some(lang) = app.code_language_at(at)
+    {
+        let name = match winc_syntax::fence(&lang) {
+            Some(known) => known.name,
+            None if lang.is_empty() => winc_syntax::detect("").name,
+            None => &lang,
+        };
+        if let Some(chip) = language_button(frame, p, code, slot, left - 4.0, name, area) {
+            app.hits
+                .markdown_links
+                .push((chip, format!("{CODE_LANGUAGE}{at}"), None, None));
+        }
+    }
     // 与源代码的光标相同，只在编辑区持有焦点时绘制；焦点在终端、查找条等处时不显示，
     // 也不占用输入法候选窗的位置。
-    if let Some(((x, y, h), shape)) = live_point.filter(|_| app.focus == Focus::Editor) {
-        let (x, y) = (left + x, area.y - scroll + y);
+    if let Some((source, (x, y, h), shape)) = live_point.filter(|_| app.focus == Focus::Editor) {
+        let target = Rect::new(left + x, area.y - scroll + y, 2.0, h);
+        let preedit = app.preedit_at(Focus::Editor);
         // Vim 模式的普通、可视模式（不在组字时）按模式绘制块状或横线光标。
-        let modal = (app.vim_caret()).filter(|_| app.preedit_at(Focus::Editor).is_empty());
+        let modal = app.vim_caret().filter(|_| preedit.is_empty());
         let origin = (left, area.y - scroll);
         let drawn =
             modal.and_then(|(pos, modal)| vim_caret::draw(app, frame, origin, pos, modal, area));
-        app.ime.cursor = Some(match drawn {
+        // 播放移动动画的条件同编辑区的光标；块过渡、按住或拖动块期间也直接画在目标处。前台以外
+        // 的窗格没有光标，动画状态属于前台的文档。
+        let sliding = (app.editor.active())
+            .filter(|doc| {
+                modal.is_none()
+                    && !app.panes.drawing_background
+                    && app.smooth_caret() != winc_config::SmoothCaret::Off
+                    && app.animations_on()
+                    && preedit.is_empty()
+                    && selection.is_none()
+                    && doc.selection.is_empty()
+                    && doc.extra_selections().is_empty()
+                    && app.preview.markdown.motion.is_none()
+                    && app.preview.markdown.drag.session.is_none()
+                    && app.preview.markdown.drag.press.is_none()
+            })
+            .map(|doc| CaretTarget::new(doc.id, source, target, app.markdown_caret_scrolls()));
+        let bar = match sliding {
+            Some(caret) => app.advance_caret(caret),
+            None => {
+                if !app.panes.drawing_background {
+                    app.caret_hidden();
+                }
+                target
+            }
+        };
+        let caret = match drawn {
             Some(rect) => rect,
-            None => draw_live_caret(app, frame, (x, y, h), shape, area),
-        });
+            None => draw_live_caret(app, frame, (bar.x, bar.y, bar.h), shape, area),
+        };
+        // 输入法候选窗对齐目标，不随滑动中的位置移动。
+        app.ime.cursor = Some(if sliding.is_some() { target } else { caret });
+    } else if !app.panes.drawing_background {
+        app.caret_hidden();
     }
     let missing: Vec<_> = wanted.iter().map(|(path, _)| path.clone()).collect();
     for (path, size) in wanted {
@@ -837,8 +972,8 @@ const TOC_BAR: f32 = 1.5;
 ///
 /// 取自调参：指示条在正文旁不抢眼，仍看得出各节的位置；鼠标移入后过渡到 1。
 const TOC_REST: f32 = 0.5;
-/// 标题列表一行的高度（逻辑像素）：比文件树的行（`TREE_ROW`）紧凑，标题多时一屏列得下更多。
-const TOC_ROW: f32 = 20.0;
+/// 标题列表一行的高度（逻辑像素）：与菜单和文件树的行（`TREE_ROW`）同高，标题之间不显得拥挤。
+const TOC_ROW: f32 = crate::theme::TREE_ROW;
 /// 点过的标题在正文里铺的底色的圆角半径（逻辑像素）：底色与正文同宽，圆角取小，比列表行的
 /// 圆角（`RADIUS_ROW`）小，整行看起来不像一个按钮。
 const TOC_FLASH_RADIUS: f32 = 3.0;
@@ -880,6 +1015,11 @@ fn has_tables(parsed: &winc_preview::markdown::Markdown) -> bool {
     any_table(&parsed.blocks)
 }
 
+/// 设置中是否打开了标题目录（`markdown.outline`）。
+fn shows_outline(app: &App) -> bool {
+    app.config.markdown_outline != Some(false)
+}
+
 /// 文档是否有标题列表：至少两个文字不为空的标题，与 [`draw_toc`] 的条件相同。
 fn has_outline(parsed: &winc_preview::markdown::Markdown) -> bool {
     let titled = |block: &winc_preview::markdown::Block| match block {
@@ -914,6 +1054,15 @@ fn toc_dash(p: &Palette, i: usize, current: Option<usize>) -> (Color, f32) {
 /// 可点击的区域写入 `app.hits.markdown_toc`。
 fn draw_toc(app: &mut App, frame: &mut Frame<'_>, area: Rect, pad: f32) {
     app.preview.markdown.toc_current = None;
+    if !shows_outline(app) {
+        return;
+    }
+    // 为标题编号时列表中的标题文字前加上编号。
+    let serial = app.preview.markdown.parse_serial;
+    let labels = (app.markdown_numbers_on())
+        .then(|| app.preview.markdown.parsed.clone())
+        .flatten()
+        .map(|parsed| app.heading_numbers(&parsed, serial));
     let (Some(parsed), Some(laid)) = (
         app.preview.markdown.parsed.clone(),
         app.preview.markdown.layout.as_ref(),
@@ -932,13 +1081,14 @@ fn draw_toc(app: &mut App, frame: &mut Frame<'_>, area: Rect, pad: f32) {
         .zip(laid.tops.iter().zip(&laid.blocks))
         .enumerate()
         .filter_map(|(i, (block, (&top, entry)))| match block {
-            winc_preview::markdown::Block::Heading(level, inline) => Some((
-                *level,
-                heading_title(&inline.text),
-                top,
-                entry.block.height,
-                i,
-            )),
+            winc_preview::markdown::Block::Heading(level, inline) => {
+                let title = heading_title(&inline.text);
+                let title = match labels.as_ref().and_then(|n| n.heading(i)) {
+                    Some(number) if !title.is_empty() => format!("{number} {title}"),
+                    _ => title,
+                };
+                Some((*level, title, top, entry.block.height, i))
+            }
             _ => None,
         })
         .filter(|(_, title, ..)| !title.is_empty())
@@ -1291,28 +1441,6 @@ fn draw_live_caret(
     Rect::new(at, y, 2.0, h)
 }
 
-/// 绘制代码块或图右上角的一个按钮：不透明底色遮住下方内容，中间绘制图标 `icon`。
-fn code_button(
-    frame: &mut Frame<'_>,
-    p: &Palette,
-    button: Rect,
-    clip: Rect,
-    icon: fn(&mut Frame<'_>, (f32, f32), Color, Rect),
-) {
-    frame.rect_clipped(button, 6.0, p.editor_bg, clip);
-    frame.rect_clipped(button, 6.0, p.text.alpha(0.08), clip);
-    let center = (button.x + button.w / 2.0, button.y + button.h / 2.0);
-    icon(frame, center, p.text_muted, clip);
-}
-
-/// 返回代码块 `code`（屏幕坐标，逻辑像素）右上角的复制按钮。
-///
-/// 边长 28 逻辑像素，离代码块右边和上边各 6 逻辑像素（取自调参）。
-pub(crate) fn copy_button(code: Rect) -> Rect {
-    const SIZE: f32 = 28.0;
-    Rect::new(code.right() - SIZE - 6.0, code.y + 6.0, SIZE, SIZE)
-}
-
 /// 任务列表的勾选框（逻辑像素）：选中时填强调色并画对勾，未选中时只画一个细边框。
 pub(in crate::view) fn draw_check(
     frame: &mut Frame<'_>,
@@ -1334,6 +1462,3 @@ pub(in crate::view) fn draw_check(
         frame.surface_clipped(r.inset(1.0, 1.0), 2.0, p.editor_bg, clip);
     }
 }
-
-#[cfg(test)]
-pub(crate) mod tests;

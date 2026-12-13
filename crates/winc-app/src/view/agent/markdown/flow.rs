@@ -226,17 +226,16 @@ impl ChatTypeset<'_, '_> {
         let line_h = (size * 1.5).round();
         let metrics = self.frame.metrics_compat(AgentFont::Mono, size);
         let room = (width - CODE_PAD_X * 2.0).max(size);
-        let language = winc_syntax::find(lang);
-        let mut state = language.map_or(winc_syntax::LineState::Normal, |l| l.start_state());
+        let language = winc_syntax::fence(lang);
+        let tokens = language.map_or_else(Vec::new, |l| winc_syntax::highlight_block(l, text));
         let bg_at = out.len();
         let mut top = y + CODE_HEADER + CODE_PAD_Y;
         let mut first_baseline = None;
 
-        for line in text.split('\n') {
+        for (n, line) in text.split('\n').enumerate() {
             let flow = self.code_line(
                 line,
-                language,
-                &mut state,
+                tokens.get(n).map_or(&[][..], Vec::as_slice),
                 x + CODE_PAD_X,
                 top,
                 room,
@@ -297,6 +296,8 @@ impl ChatTypeset<'_, '_> {
             rect,
             text: text.into(),
             diagram: false,
+            command: false,
+            source: None,
         });
 
         Flow {
@@ -309,8 +310,7 @@ impl ChatTypeset<'_, '_> {
     fn code_line(
         &mut self,
         line: &str,
-        language: Option<&'static winc_syntax::Language>,
-        state: &mut winc_syntax::LineState,
+        tokens: &[winc_syntax::Token],
         x: f32,
         y: f32,
         room: f32,
@@ -326,14 +326,10 @@ impl ChatTypeset<'_, '_> {
             .collect();
         let text_color = self.style.text;
         let mut colors = vec![text_color; chars.len()];
-        if let Some(language) = language.filter(|_| chars.len() <= winc_syntax::MAX_LINE_CHARS) {
-            let mut tokens = Vec::new();
-            *state = winc_syntax::highlight_line(language, &chars, *state, &mut tokens);
-            for token in &tokens {
-                let color = self.app.palette.token(token.kind);
-                for c in &mut colors[token.start.min(chars.len())..token.end.min(chars.len())] {
-                    *c = color;
-                }
+        for token in tokens {
+            let color = self.app.palette.token(token.kind);
+            for c in &mut colors[token.start.min(chars.len())..token.end.min(chars.len())] {
+                *c = color;
             }
         }
         let baseline_at = |top: f32| y + top + (line_h - ascent - descent) / 2.0 + ascent;
@@ -780,6 +776,7 @@ impl ChatTypeset<'_, '_> {
             tall: 360.0,
             repeat: 0,
             toggles: HashMap::new(),
+            heading_number: None,
         };
         let sub_env = Env {
             color: env.color,
@@ -1203,6 +1200,8 @@ impl ChatTypeset<'_, '_> {
                 out.push(Mark::Link {
                     rect: Rect::new(start, top, (end - start).max(1.0), height),
                     url: url.as_str().into(),
+                    text: None,
+                    title: None,
                 });
             }
             i = j;

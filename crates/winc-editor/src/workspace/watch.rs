@@ -16,8 +16,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use notify::event::EventKind;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 
-use crate::workspace::tree::HIDDEN;
-
 /// 一批变化最多记录的路径数（个）。
 ///
 /// 超过该数量时不再逐个记录，改为重新扫描整个目录（切换分支、`npm install` 等一次改动成千上万个
@@ -33,11 +31,19 @@ pub struct Changes {
     ///
     /// 为 `true` 时 `paths` 不完整（此后的路径不再记录），调用方应当整个重新扫描，不依赖 `paths`。
     pub rescan: bool,
-    /// 某个 `.git` 里的 `HEAD`、`index`、`packed-refs` 或 `refs/` 是否变了：提交、暂存、
-    /// 切换分支等操作，Git 模块据此刷新。
+    /// 某个 `.git` 本身，或其中的 `HEAD`、`index`、`packed-refs`、`config`、`refs/` 是否变了：
+    /// 提交、暂存、切换分支、改动远程以及新建、删除仓库等操作，Git 模块据此刷新或重新查找仓库。
     ///
     /// 这些路径不在 `paths` 里。
     pub git: bool,
+    /// 某个 `.git` 本身是否变了（新建、删除仓库）；为 `true` 时 `git` 同样为 `true`。
+    ///
+    /// 只有这类变化和 `rescan` 会使打开的目录中的仓库增加或减少，其余的 `git` 变化只涉及已有
+    /// 仓库的状态。
+    pub repository: bool,
+    /// `.git/config` 或 `.git` 本身是否变了：远程列表、推送/变基配置、提交模板等低频元数据
+    /// 仅在此类变化或首次刷新时重新读取。
+    pub git_config: bool,
 }
 
 impl Changes {
@@ -49,13 +55,20 @@ impl Changes {
 
 #[derive(Default)]
 struct Pending {
+    track_root_entries: bool,
+    root_entries_changed: bool,
     paths: HashSet<PathBuf>,
     rescan: bool,
     git: bool,
+    repository: bool,
+    git_config: bool,
     /// 是否超出了系统允许的监视数量且尚未告知用户。
     limit: bool,
     /// 在打开的目录之外另外监视的公共 Git 目录。
     git_dir: Option<PathBuf>,
+    /// 当前工作树自己的 Git 目录（主工作树为 `<repo>/.git`，附属工作树为
+    /// `<repo>/.git/worktrees/<name>`）；用于过滤同仓库其他工作树的 `index`/`HEAD` 噪音。
+    own_git_dir: Option<PathBuf>,
     /// 收集到第一条变化后是否已唤醒过界面线程；在 [`Watcher::take`] 取走之前不再重复唤醒。
     woken: bool,
 }
@@ -65,8 +78,19 @@ impl Pending {
     fn add_paths(&mut self, base: &Path, paths: impl IntoIterator<Item = PathBuf>) {
         // 已经要重新扫描时不再记录路径（反正用不上），只看 `.git` 是否变化。
         for path in paths {
-            if git_state(&path) {
+            if self.track_root_entries && (path == base || path.parent() == Some(base)) {
+                self.root_entries_changed = true;
+            }
+            // 另外监视的公共 Git 目录不一定以 `.git` 结尾（子模块），其中的 `config` 同样算。
+            let outside_config = (self.git_dir.as_deref())
+                .is_some_and(|dir| path.parent() == Some(dir) && path.ends_with("config"));
+            if outside_config {
                 self.git = true;
+                self.git_config = true;
+            } else if let Some(is_config) = git_state(&path, self.own_git_dir.as_deref()) {
+                self.git = true;
+                self.git_config |= is_config;
+                self.repository |= path.file_name() == Some(std::ffi::OsStr::new(".git"));
             } else if (self.git_dir.as_ref()).is_some_and(|dir| path.starts_with(dir)) {
                 // 公共 Git 目录里的其他文件不是打开的目录里的东西。
             } else if !self.rescan && !hidden(base, &path) {
@@ -81,7 +105,12 @@ impl Pending {
 
     /// 是否该唤醒界面线程：有内容且这一批还没有唤醒过；返回 `true` 时记为已唤醒。
     fn wake_due(&mut self) -> bool {
-        let due = !self.woken && (self.rescan || self.git || self.limit || !self.paths.is_empty());
+        let due = !self.woken
+            && (self.rescan
+                || self.git
+                || self.limit
+                || self.root_entries_changed
+                || !self.paths.is_empty());
         self.woken |= due;
         due
     }
@@ -292,56 +321,124 @@ impl Watcher {
         }
     }
 
+    /// 记录当前工作树自己的 Git 目录（见 `Pending::own_git_dir`），避免同仓库其他工作树的
+    /// 频繁暂存/状态写入触发当前窗口的 Git 刷新风暴。
+    ///
+    /// 对本机路径先做规范化（`canonicalize`），确保在 macOS `/var` → `/private/var` 或符号链接
+    /// 目录下也能与系统监视器上报的路径精确匹配。
+    pub fn set_own_git_dir(&self, dir: Option<&Path>) {
+        let next = dir.map(|d| {
+            if winc_backend::is_remote(d) {
+                d.to_path_buf()
+            } else {
+                winc_config::files::canonicalize(d).unwrap_or_else(|_| d.to_path_buf())
+            }
+        });
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if pending.own_git_dir != next {
+            pending.own_git_dir = next;
+        }
+    }
+
     /// 返回被监视的根目录。
     pub fn root(&self) -> &Path {
         &self.root
     }
 
+    /// 记录根目录直接子项的变化，也包括排除规则隐藏的项。
+    pub fn track_root_entries(&self, enabled: bool) {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        pending.track_root_entries = enabled;
+        if !enabled {
+            pending.root_entries_changed = false;
+        }
+    }
+
     /// 取走并清空累积的变化，其中的 `paths` 已排序。
     pub fn take(&self) -> Changes {
+        self.take_with_root_entries().0
+    }
+
+    /// 同时返回完整的根目录列表是否需要更新。
+    pub fn take_with_root_entries(&self) -> (Changes, bool) {
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         let mut paths: Vec<PathBuf> = pending.paths.drain().collect();
         paths.sort();
         let rescan = std::mem::take(&mut pending.rescan);
         let git = std::mem::take(&mut pending.git);
+        let repository = std::mem::take(&mut pending.repository);
+        let git_config = std::mem::take(&mut pending.git_config);
+        let root_entries_changed = std::mem::take(&mut pending.root_entries_changed);
         pending.woken = false;
-        Changes { paths, rescan, git }
+        (
+            Changes {
+                paths,
+                rescan,
+                git,
+                repository,
+                git_config,
+            },
+            root_entries_changed,
+        )
     }
 }
 
 /// `path` 是不是某个 `.git` 目录（打开的目录里可能有多个仓库）里记录仓库状态的文件：`HEAD`、
-/// `index`、`packed-refs`、`refs/` 下的文件，以及 `worktrees/<名字>/` 下各工作树自己的 `HEAD`、
-/// `index`。
+/// `index`、`packed-refs`、`config`、`refs/` 下的文件，以及当前工作树自己的 `HEAD`、`index`，
+/// 或者是 `.git` 本身。返回 `Some(is_config)`，`is_config` 表示是否为 `.git/config` 或 `.git`
+/// 本身的变化。
 ///
-/// `index.lock` 这类临时文件不算，操作完成时正式的文件会再变一次。
-fn git_state(path: &Path) -> bool {
-    let Some(git_dir) = path.ancestors().find(|dir| dir.ends_with(".git")) else {
-        return false;
-    };
-    let Ok(relative) = path.strip_prefix(git_dir) else {
-        return false;
-    };
+/// 已知 `own_git_dir` 时，同一共享 `.git` 下属于**其他工作树**的 `worktrees/<other>/index`
+/// 以及（当前为附属工作树时）主工作树的 `index` 直接忽略，防止多 Agent 并发操作多个工作树时
+/// 触发无意义的全量刷新风暴；各工作树的 `HEAD` 仍保留，以便及时更新分支占用状态。
+fn git_state(path: &Path, own_git_dir: Option<&Path>) -> Option<bool> {
+    // `.git` 本身也是隐藏路径，在这里认出才不会被调用方的 `hidden` 丢弃。
+    if path.file_name() == Some(std::ffi::OsStr::new(".git")) {
+        return Some(true);
+    }
+    let git_dir = path.ancestors().find(|dir| dir.ends_with(".git"))?;
+    let relative = path.strip_prefix(git_dir).ok()?;
+    let own_in_same_repo = own_git_dir.filter(|own| own.starts_with(git_dir));
     let mut parts = relative.components().map(|c| c.as_os_str());
     match parts.next().and_then(|c| c.to_str()) {
-        Some("HEAD" | "index" | "packed-refs") => parts.next().is_none(),
+        Some("config") if parts.next().is_none() => Some(true),
+        Some("packed-refs") if parts.next().is_none() => Some(false),
+        Some("HEAD") if parts.next().is_none() => Some(false),
+        Some("index") if parts.next().is_none() => {
+            // 当前处于附属工作树时，主工作树自己的 `index` 暂存变化不影响当前工作树。
+            if let Some(own) = own_in_same_repo
+                && own != git_dir
+            {
+                return None;
+            }
+            Some(false)
+        }
         Some("worktrees") => {
             let file = parts.nth(1).and_then(|c| c.to_str());
-            matches!(file, Some("HEAD" | "index")) && parts.next().is_none()
+            if !matches!(file, Some("HEAD" | "index")) || parts.next().is_some() {
+                return None;
+            }
+            // 同仓库其他工作树的 `index` 高频暂存/状态写入不影响当前工作树；保留 `HEAD` 以便
+            // 及时同步各工作树占用的分支（`held_branches`）。
+            if file == Some("index")
+                && let Some(own) = own_in_same_repo
+                && path.parent() != Some(own)
+            {
+                return None;
+            }
+            Some(false)
         }
-        Some("refs") => !relative.to_string_lossy().ends_with(".lock"),
-        _ => false,
+        Some("refs") => (!relative.to_string_lossy().ends_with(".lock")).then_some(false),
+        _ => None,
     }
 }
 
-/// `path` 是否位于文件树、⌘P 和全局搜索都忽略的目录中（如 `.git`，见 `HIDDEN`）。
+/// `path` 是否位于文件树、⌘P 和全局搜索都排除的条目中（如 `.git`，见
+/// [`winc_search::rules_for`]）。
 ///
 /// 版本库操作会在这些目录中一次改动大量文件，因此在收集阶段直接丢弃。
 fn hidden(root: &Path, path: &Path) -> bool {
-    path.strip_prefix(root).is_ok_and(|relative| {
-        relative
-            .components()
-            .any(|c| HIDDEN.contains(&c.as_os_str().to_string_lossy().as_ref()))
-    })
+    path.starts_with(root) && winc_search::rules_for(path).1.excludes_any(root, path)
 }
 
 #[cfg(test)]

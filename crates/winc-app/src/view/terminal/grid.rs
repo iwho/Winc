@@ -1,7 +1,6 @@
 //! 网格的绘制：终端颜色换算、按样式分段绘制一行、光标、输入法组字。
 
 use super::*;
-use cpui_render::Stroke;
 use winc_pty::width::{char_width, is_emoji_tail};
 
 use crate::view::shaped::{self, SHAPED_RUN};
@@ -416,7 +415,7 @@ fn draw_block_element(frame: &mut Frame<'_>, c: char, at: Rect, color: Color, cl
 
 /// 在 `x0..x1`（逻辑像素）、上沿为 `y` 处绘制样式为 `underline` 的下划线，线宽 1 逻辑像素。
 ///
-/// 点线每 2 像素一点；虚线画 3 像素、空 2 像素；波浪线是周期 4 像素、高 2 像素的折线。
+/// 点线每 2 像素一点，虚线画 3 像素、空 2 像素，波浪线见 [`draw_curly_underline`]。
 fn draw_underline(
     frame: &mut Frame<'_>,
     underline: Underline,
@@ -446,20 +445,7 @@ fn draw_underline(
         }
         Underline::Dotted => steps(2.0).for_each(|x| line(frame, x, x + 1.0, y)),
         Underline::Dashed => steps(5.0).for_each(|x| line(frame, x, x + 3.0, y)),
-        Underline::Curly => {
-            let wave: Vec<Stroke> = steps(2.0)
-                .map(|x| {
-                    let up = ((x - x0) / 2.0).round() as i64 % 2 == 0;
-                    let (a, b) = if up {
-                        (y + 1.5, y - 0.5)
-                    } else {
-                        (y - 0.5, y + 1.5)
-                    };
-                    Stroke::Line(x, a, (x + 2.0).min(x1), b)
-                })
-                .collect();
-            frame.stroke(&wave, 1.0, color, clip);
-        }
+        Underline::Curly => draw_curly_underline(frame, (x0, x1), y, color, clip),
     }
 }
 

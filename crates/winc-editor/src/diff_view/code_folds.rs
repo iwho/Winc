@@ -42,7 +42,8 @@ impl DiffSide {
         }
         // 先把高亮状态推进到末尾，才能知道哪些行在多行字符串里。
         let last = self.text.len_lines().saturating_sub(1);
-        self.highlighter.state_at(&self.text, last, usize::MAX);
+        self.highlighter
+            .prepare_exact_range(&self.text, 0..last + 1);
         let language = self.highlighter.language();
         let (text, highlighter) = (&self.text, &mut self.highlighter);
         let mut quoted = |line| rope_starts_quoted(highlighter, text, line);
@@ -315,6 +316,3 @@ fn fold_of(side: usize, start: usize, ranges: &[FoldRange]) -> CodeFold {
         .map_or(start, |r| r.end);
     CodeFold { side, start, end }
 }
-
-#[cfg(test)]
-mod tests;

@@ -60,13 +60,3 @@ impl App {
         self.clock(SIDEBAR_ANIMATION)
     }
 }
-
-#[cfg(test)]
-impl App {
-    /// 把正在进行的窗格过渡停在开始后 `at` 的位置（截图用）。
-    pub(crate) fn freeze_pane_motion(&mut self, at: std::time::Duration) {
-        if let Some(motion) = &mut self.panes.motion {
-            motion.clock = Clock::frozen(at, SIDEBAR_ANIMATION);
-        }
-    }
-}

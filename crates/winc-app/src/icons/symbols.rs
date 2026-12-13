@@ -44,3 +44,8 @@ pub fn symbol(
     let center = (x + FILE_WIDTH / 2.0, y + 7.5);
     draw(frame, icon, center, SYMBOL, STROKE, color, clip);
 }
+
+/// 在代码操作可用的行上绘制灯泡，尺寸与大纲符号一致。
+pub fn quick_fix(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rect) {
+    draw(frame, Icon::Lightbulb, center, SYMBOL, STROKE, color, clip);
+}

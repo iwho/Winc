@@ -1,4 +1,5 @@
 //! 提交视图底部的储藏：一组可以收起的行，每条储藏一行。
+//! 删除全部储藏时按确认当时的提交号处理。
 //!
 //! 一组贴在改动列表下面，展开、收起时往上拉开、往下收回，改动列表随之变矮（`TREE_ANIMATION`）。
 //!
@@ -9,6 +10,7 @@
 use winc_editor::git::Stash;
 
 use super::*;
+use crate::app::git::log::LogConfirmed;
 use peek::PeekFiles;
 
 /// 储藏一组展开时最多占几行（行），连同「还有 N 条」：再多会把上面的改动列表挤得太矮。
@@ -32,10 +34,39 @@ pub(crate) enum StashLine {
 pub(crate) const STASH_GAP: f32 = SIDEBAR_LIST_GAP / 2.0;
 
 impl App {
-    /// 储藏一组展开时直接列出的储藏：最多 [`STASH_ROWS`] 行；再多时留出最后一行写「还有 N 条」。
+    /// 确认后仅删除当前仓库此时列出的储藏。
+    pub(in crate::app) fn confirm_drop_all_stashes(&mut self) {
+        if self.git.stashes.is_empty() || self.git.branch.running.is_some() {
+            return;
+        }
+        let Some(root) = self.git.root.clone() else {
+            return;
+        };
+        let oids: Vec<_> = self
+            .git
+            .stashes
+            .iter()
+            .map(|stash| stash.oid.clone())
+            .collect();
+        let count = oids.len();
+        self.show_confirm(
+            &t!("git-stash-drop-all-confirm", count = count),
+            t!("git-stash-drop-all-confirm-detail"),
+            t!("git-stash-drop-confirm-button"),
+            move |ok| {
+                ok.then(|| {
+                    let confirmed = Box::new((root.clone(), oids.clone()));
+                    UserEvent::GitLogConfirmed(LogConfirmed::DropStashes(confirmed))
+                })
+            },
+        );
+    }
+
+    /// 储藏一组展开时直接列出的储藏：自动高度时最多 [`STASH_ROWS`] 行（再多时留出最后一行写
+    /// 「还有 N 条」）；手动调整高度后列出全部储藏并在组内滚动。
     pub(crate) fn shown_stashes(&self) -> &[Stash] {
         let stashes = self.git.stashes.as_slice();
-        if stashes.len() > STASH_ROWS {
+        if self.git.commit.stashes.custom_height.is_none() && stashes.len() > STASH_ROWS {
             &stashes[..STASH_ROWS - 1]
         } else {
             stashes
@@ -77,6 +108,8 @@ impl App {
     pub(crate) fn track_stash_height(&mut self) {
         let (settled, clock) = (self.stash_settled_height(), self.section_clock());
         self.git.commit.stashes.track(settled, clock);
+        let max_scroll = self.stash_max_scroll();
+        self.git.commit.stashes.scroll = self.git.commit.stashes.scroll.clamp(0.0, max_scroll);
     }
 
     /// 返回储藏一组的高度（逻辑像素），过渡中按时钟插值；没有储藏时为 0。
@@ -85,21 +118,42 @@ impl App {
     }
 
     /// 储藏一组不在过渡中时的高度（逻辑像素），见 [`App::stash_section_height`]。
-    fn stash_settled_height(&self) -> f32 {
+    pub(super) fn stash_settled_height(&self) -> f32 {
         if self.git.stashes.is_empty() {
             return 0.0;
         }
         if self.git.commit.stashes.open {
-            DRAWER_CLOSED + self.stash_open_rows() as f32 * COMMIT_ROW
+            self.git
+                .commit
+                .stashes
+                .custom_height
+                .unwrap_or_else(|| DRAWER_CLOSED + self.stash_open_rows() as f32 * COMMIT_ROW)
         } else {
             DRAWER_CLOSED
         }
     }
 
+    /// 返回储藏一组展开时标题下方可滚动的行区域；收起或未显示时为 `None`。
+    pub(crate) fn stash_rows_area(&self) -> Option<Rect> {
+        if !self.git.commit.stashes.open {
+            return None;
+        }
+        drawer_rows_area(self.commit_parts().stashes?)
+    }
+
+    /// 返回储藏一组的最大竖直滚动距离（逻辑像素）。
+    pub(crate) fn stash_max_scroll(&self) -> f32 {
+        let Some(rows) = self.stash_rows_area() else {
+            return 0.0;
+        };
+        (self.stash_open_rows() as f32 * COMMIT_ROW - rows.h).max(0.0)
+    }
+
     /// 返回储藏一组标题上箭头的角度比例，见 [`Drawer::chevron`]。
     pub(crate) fn stash_chevron(&self) -> f32 {
-        let span = self.stash_open_rows() as f32 * COMMIT_ROW;
-        (self.git.commit.stashes).chevron(self.stash_settled_height(), span)
+        let settled = self.stash_settled_height();
+        let span = (settled - DRAWER_CLOSED).max(0.0);
+        (self.git.commit.stashes).chevron(settled, span)
     }
 
     /// 点击储藏一组的标题：收起或展开，从现在的高度过渡过去。

@@ -63,7 +63,7 @@ impl App {
             return Vec::new();
         };
         let card = self.terminal_whole_card();
-        let column = self.terminal_right();
+        let column = self.terminal_group_right();
         let cards = pane_cards(card, &tab.pane_shares(), column);
         let header = header_height(card);
         (cards.windows(2))
@@ -80,7 +80,7 @@ impl App {
         if !self.terminal_shown_at(x, y) {
             return None;
         }
-        let column = self.terminal_right();
+        let column = self.terminal_group_right();
         self.terminal_pane_dividers().iter().position(|line| {
             let grip = match column {
                 false => Rect::new(line.x - GRIP, line.y, line.w + 2.0 * GRIP, line.h),
@@ -108,7 +108,7 @@ impl App {
         if index + 1 >= shares.len() {
             return;
         }
-        let (card, column) = (self.terminal_whole_card(), self.terminal_right());
+        let (card, column) = (self.terminal_whole_card(), self.terminal_group_right());
         let cards = pane_cards(card, &shares, column);
         let (start, end, at) = match column {
             false => (cards[index].x, cards[index + 1].right(), x),
@@ -165,7 +165,7 @@ impl App {
         }
         let tab = self.terminal.tab().filter(|t| t.pane_count() > 1)?;
         let card = self.terminal_whole_card();
-        let cards = pane_cards(card, &tab.pane_shares(), self.terminal_right());
+        let cards = pane_cards(card, &tab.pane_shares(), self.terminal_group_right());
         let inside = |c: &Rect| {
             let header = header_height(*c);
             let body = Rect::new(c.x, c.y + header, c.w, c.h - header);
@@ -215,7 +215,7 @@ impl App {
         self.blur_terminal_tab();
         self.rotate_terminal_pane(index, at);
         self.terminal.focus_sent = false;
-        self.focus = Focus::Terminal;
+        self.set_focus(Focus::Terminal);
         self.relayout();
         self.request_redraw();
     }
@@ -229,7 +229,7 @@ impl App {
             self.activate_terminal_tab(index);
         }
         self.focus_terminal_pane(at);
-        self.focus = Focus::Terminal;
+        self.set_focus(Focus::Terminal);
         self.request_redraw();
     }
 
@@ -246,14 +246,18 @@ impl App {
         self.confirm_terminal_close(pane.id, busy, false);
     }
 
-    /// 点在当前标签里不在前台的终端上：把它换到前台；返回是否换了。
-    pub(in crate::app) fn focus_terminal_pane_at(&mut self, x: f32, y: f32) -> bool {
-        match self.terminal_pane_at(x, y) {
-            Some(at) => {
-                self.focus_terminal_pane(at);
-                true
-            }
-            None => false,
+    /// 点在当前标签里不在前台的终端上时那个终端的位置；按在分隔线上是调整大小，不换。
+    pub(in crate::app) fn terminal_pane_to_focus(&self, x: f32, y: f32) -> Option<usize> {
+        if self.terminal_split_at(x, y).is_some() {
+            return None;
+        }
+        self.terminal_pane_at(x, y)
+    }
+
+    /// 点在当前标签里不在前台的终端上：把它换到前台。
+    pub(in crate::app) fn focus_terminal_pane_at(&mut self, x: f32, y: f32) {
+        if let Some(at) = self.terminal_pane_to_focus(x, y) {
+            self.focus_terminal_pane(at);
         }
     }
 

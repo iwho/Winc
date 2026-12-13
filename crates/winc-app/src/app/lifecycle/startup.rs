@@ -17,11 +17,16 @@ impl App {
     ) -> Self {
         // 启动时打开的目录在界面创建之前读入，此处补充设置文件树的显示方式。
         let compact = config.compact_folders != Some(false);
+        let sort_order = config.tree_sort_order.unwrap_or_default();
+        let details = config.tree_show_details == Some(true);
         let staging = config.git_staging_area == Some(true);
         let docked =
             config.git_log_placement.unwrap_or_default() == winc_config::LogPlacement::Panel;
+        let mut needs_rescan = false;
         if let Some(ws) = &mut editor.workspace {
             ws.set_compact(compact);
+            needs_rescan = ws.set_sort_order(sort_order);
+            needs_rescan |= ws.set_details(details);
         }
         // 启动时恢复的标签同样计入最近打开的文件，当前标签排在最前。
         let recent_files = {
@@ -40,21 +45,21 @@ impl App {
         };
         let font_system = fonts;
         let fonts = ViewFonts::of(&config);
-        let metrics = crate::app::lifecycle::TextMetrics::of(&font_system, &fonts);
+        let metrics = crate::app::lifecycle::TextMetrics::of(&font_system, &fonts, 1.0);
         let panel_visible = editor.workspace.is_some();
         // 主题以配置为准；配置中没有时参考环境变量 `WINC_THEME`（见 `forced_theme`）。
         let theme_choice = config.theme.unwrap_or(ThemeChoice::Auto);
         let dark = forced_theme(&theme_choice) != Some(Theme::Light);
         let slot = super::appearance::configured_theme_slot(&config, &themes, dark);
         let palette = Arc::clone(&themes.list(dark)[slot].palette);
-        let vim = (config.vim_enabled == Some(true)).then(Box::default);
 
-        Self {
+        let mut app = Self {
             editor,
             terminal: terminal::TerminalPanel::default(),
             agent: None,
             agent_worktrees: agent::WorktreeChannel::default(),
             run: terminal::run::RunConfigs::default(),
+            remote_projects: Default::default(),
             store: crate::app::settings::Store {
                 saved_config: config.clone(),
                 config_path: None,
@@ -63,13 +68,18 @@ impl App {
                 config_rev: 0,
             },
             config,
+            plugins: None,
+            plugin_command_runs: Default::default(),
+            plugin_secrets: Default::default(),
             theme_choice,
             state: State::default(),
+            lsp: Default::default(),
             backup: backup::BackupState::default(),
             opened_terminal: None,
             one_off: Default::default(),
             palette,
             themes,
+            themes_edited_at: None,
             fonts,
             metrics,
             focus: Focus::Editor,
@@ -81,9 +91,13 @@ impl App {
                 mouse: (0.0, 0.0),
                 drag: Drag::None,
                 last_click: None,
+                pressed_tab: None,
                 title_click: None,
+                expand_tab: None,
                 close_pressed: None,
                 control_pressed: None,
+                deferred_press: None,
+                settings_plugin_pressed: None,
                 cursor_icon: CursorIcon::Default,
                 drag_scrolled_at: None,
                 text_drag_doc: None,
@@ -103,10 +117,9 @@ impl App {
                 sticky_cache: None,
                 wraps: Arc::default(),
                 compares: Default::default(),
-                line_tokens: Default::default(),
-                minimap_rows: Default::default(),
+                minimap: Default::default(),
                 max_scroll_x: None,
-                line_widths: ((winc_editor::DocumentId(0), 0, 0), Default::default()),
+                line_widths: ((winc_editor::DocumentId(0), 0, 0, 0), Default::default()),
                 ruler_cache: None,
                 highlight_pending: false,
                 brace_cache: None,
@@ -170,22 +183,29 @@ impl App {
             },
             overlays: crate::app::input::Overlays {
                 form_dialog: None,
+                parked_dialog: None,
+                plugin_input: None,
+                parked_plugin_input: None,
                 alert: None,
                 picker: Default::default(),
                 context_menu: None,
                 menu_button: None,
                 tooltip: Default::default(),
+                color_picker: None,
+                swatch_hits: Default::default(),
             },
             text_content_w: 0.0,
             preview_tab: None,
             startup_file: None,
             clipboard: Default::default(),
-            vim,
+            snippet: None,
+            vim: None,
             bars: crate::app::editor::InputBars {
                 search: Search::default(),
                 find: Default::default(),
                 goto_input: None,
                 prompt_kind: PromptKind::GoTo,
+                goto_origin: None,
             },
             word_highlights: Vec::new(),
             search_dialog: Default::default(),
@@ -209,6 +229,7 @@ impl App {
                 ordered: None,
             },
             history: crate::app::workspace::History {
+                pending_recent: Vec::new(),
                 files: recent_files,
                 commands: Vec::new(),
                 closed: Vec::new(),
@@ -219,6 +240,7 @@ impl App {
             settings: SettingsState::default(),
             format: FormatState::new(formatter()),
             http: Default::default(),
+            hex_copy: Default::default(),
             git: {
                 let mut git = git::GitState::default();
                 git.commit.set_compact(compact);
@@ -255,10 +277,21 @@ impl App {
             opening: crate::app::lifecycle::Opening {
                 cascade: None,
                 fullscreen: false,
+                terminal: false,
                 #[cfg(all(unix, not(target_os = "macos")))]
                 activation: None,
+                #[cfg(all(unix, not(target_os = "macos")))]
+                handoff: None,
             },
+        };
+        if app.config.vim_enabled == Some(true) {
+            app.vim_apply_config();
         }
+        if needs_rescan {
+            app.rescan_tree(|_| {});
+        }
+        app.prepare_remote_servers(true);
+        app
     }
 
     /// 注册 macOS 的系统回调：菜单栏的「设置…」「更新日志」、右键菜单和目录菜单的选中项、`⌘Q`
@@ -322,6 +355,11 @@ impl App {
             let menu = proxy.clone();
             crate::macos::on_menu_command(move |tag| {
                 let _ = menu.send_event(UserEvent::MenuCommand(tag));
+            });
+            // 菜单栏的命令菜单在应用层处理完事件后建立（见 `App::sync_command_menus`）。
+            let commands = proxy.clone();
+            crate::macos::on_command_menus(move |tag| {
+                let _ = commands.send_event(UserEvent::CommandMenu(tag));
             });
             let folder = proxy.clone();
             crate::macos::on_folder_menu(status::breadcrumb::macos_folder_items, move |path| {
@@ -388,17 +426,57 @@ fn formatter() -> winc_editor::format::Formatter {
 }
 
 #[cfg(test)]
+thread_local! {
+    // 字体系统只能在创建它的线程中使用。
+    static DEFAULT_SET: FontSet = font_set(&Config::default());
+    static DEFAULT_FONTS: std::cell::OnceCell<FontSystem> = const { std::cell::OnceCell::new() };
+}
+
+/// 当前字体系统是否由测试共用。
+#[cfg(test)]
+pub(super) fn is_cached_test_font(fonts: &FontSystem) -> bool {
+    DEFAULT_FONTS.with(|slot| slot.get().is_some_and(|f| f.revision() == fonts.revision()))
+}
+
+#[cfg(test)]
 impl App {
-    /// 创建测试用的应用状态：没有事件循环，字体按 `config` 加载。
+    /// 创建测试用的应用状态，没有事件循环，字体按 `config` 加载。
+    ///
+    /// # Panics
+    ///
+    /// 找不到可用字体时 panic。
     pub(crate) fn for_test(editor: Editor, config: Config) -> Self {
-        let fonts = FontSystem::new(&font_set(&config)).unwrap();
+        Self::for_test_with(editor, config, |set| FontSystem::new(set).unwrap())
+    }
+
+    /// 创建测试应用，若尚无可复用的默认字体，由 `load` 加载。
+    ///
+    /// # Panics
+    ///
+    /// `load` 无法加载字体时可以 panic。
+    pub(in crate::app) fn for_test_with(
+        editor: Editor,
+        config: Config,
+        load: impl FnOnce(&FontSet) -> FontSystem,
+    ) -> Self {
+        use std::sync::LazyLock;
+
+        static BUILT_IN_THEMES: LazyLock<Arc<Themes>> =
+            LazyLock::new(|| Arc::new(Themes::built_in()));
+
+        let set = font_set(&config);
+        let fonts = if DEFAULT_SET.with(|default| set == *default) {
+            DEFAULT_FONTS.with(|slot| slot.get_or_init(|| load(&set)).clone())
+        } else {
+            load(&set)
+        };
         Self::new(
             editor,
             None,
             Bench::from_env(),
             config,
             fonts,
-            Arc::new(Themes::built_in()),
+            Arc::clone(&BUILT_IN_THEMES),
         )
     }
 }

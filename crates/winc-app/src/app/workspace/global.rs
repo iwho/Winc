@@ -22,9 +22,11 @@ use crate::app::animation::Presence;
 use crate::app::input::context_menu::MenuCommand;
 use crate::layout::{PanelButton, PanelParts, PanelTool, RowAction, SidebarView};
 
+mod motion;
 mod open;
 mod tree;
 
+pub use motion::ResultMotion;
 pub(crate) use tree::{ResultLayout, ResultTree};
 
 /// 搜索条件变化之后到开始搜索之间的等待时间。
@@ -34,40 +36,6 @@ pub const SEARCH_DELAY: Duration = Duration::from_millis(300);
 
 /// 用方向键浏览结果时打开匹配的防抖间隔。
 pub const BROWSE_DELAY: Duration = Duration::from_millis(75);
-
-/// 结果列表中一个目录或文件折叠、展开的动画，实现方式与改动列表的 `CommitMotion` 相同。
-#[derive(Debug)]
-pub struct ResultMotion {
-    /// 动画期间绘制的结果行：展开时为展开后的行，折叠时为折叠前的行。
-    pub rows: Vec<ResultRow>,
-    /// 正在折叠或展开的目录、文件行在 `rows` 中的下标。
-    pub parent: usize,
-    /// 露出或收回的行数。
-    pub count: usize,
-    /// 是否为展开；`false` 表示折叠。
-    pub expanding: bool,
-    /// 本次动画的时钟。
-    pub(in crate::app) clock: Clock,
-}
-
-impl ResultMotion {
-    /// 返回匹配行在 `rows` 中的下标范围 `[起, 止)`。
-    pub fn block(&self) -> (usize, usize) {
-        (self.parent + 1, self.parent + 1 + self.count)
-    }
-
-    /// 返回尚未露出的行的总高度（逻辑像素），其下方的行按该距离上移。
-    pub fn hidden(&self) -> f32 {
-        let eased = self.clock.progress();
-        let reveal = if self.expanding { eased } else { 1.0 - eased };
-        (1.0 - reveal) * self.count as f32 * TREE_ROW
-    }
-
-    /// 返回文件行箭头的旋转比例：0 朝右（折叠），1 朝下（展开）。
-    pub fn turned(&self) -> f32 {
-        1.0 - self.hidden() / (self.count as f32 * TREE_ROW)
-    }
-}
 
 /// 结果列表中的一行：目录（以树形显示时），文件，或文件中的一处匹配。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +112,8 @@ pub struct GlobalSearch {
     pub include_ignored: bool,
     /// 是否只在打开的文件（包括未命名的文档）中搜索，见 `App::open_search_documents`。
     pub open_only: bool,
+    /// 「包含」里的文件掩码是否暂不应用：输入框里的文字保留，再打开即恢复。
+    pub mask_off: bool,
     /// 查找、替换输入框的文字折成的行数。
     pub field_lines: (usize, usize),
     /// 输入框高度的过渡：开始时查找、替换输入框的高度和时钟；不在过渡时为 `None`。
@@ -229,6 +199,11 @@ impl GlobalSearch {
         (height(self.field_lines.0), height(self.field_lines.1))
     }
 
+    /// 「包含」里有文件掩码且正在应用。
+    pub fn mask_applied(&self) -> bool {
+        !self.mask_off && !self.include.text().is_empty()
+    }
+
     /// 返回由输入框和选项组成的当前搜索条件。
     pub fn current_query(&self) -> Query {
         Query {
@@ -237,7 +212,11 @@ impl GlobalSearch {
             whole_word: self.whole_word,
             regex: self.regex,
             include_ignored: self.include_ignored,
-            include: self.include.text().to_owned(),
+            include: if self.mask_off {
+                String::new()
+            } else {
+                self.include.text().to_owned()
+            },
             exclude: self.exclude.text().to_owned(),
             required: String::new(),
         }
@@ -388,6 +367,7 @@ impl App {
             details,
             summary,
             g.field_heights(),
+            self.editor.workspace.is_some(),
         )
     }
 
@@ -435,11 +415,9 @@ impl App {
             && g.engine.error().is_none()
     }
 
-    /// 搜索控件是否正在显示：已打开目录，且侧栏正在显示搜索视图。
+    /// 搜索控件是否正在显示：侧栏正在显示搜索视图。
     pub(crate) fn panel_shown(&self) -> bool {
-        self.editor.workspace.is_some()
-            && self.panels.sidebar.view == SidebarView::Search
-            && self.layout.sidebar.right() > 0.0
+        self.panels.sidebar.view == SidebarView::Search && self.layout.sidebar.right() > 0.0
     }
 
     /// 把侧栏切换到视图 `view`（文件树或搜索）。
@@ -477,7 +455,7 @@ impl App {
             self.set_sidebar(true);
         }
 
-        self.focus = Focus::Tree;
+        self.set_focus(Focus::Tree);
         self.request_redraw();
     }
 
@@ -485,7 +463,7 @@ impl App {
     ///
     /// 焦点在编辑区、有合适的选区（没有选区时为光标所在的词）时，用它作为查找内容（见
     /// [`Self::files_search_seed`]）。`replace` 为 `true` 时同时展开替换行；此时如果已有查找内容，
-    /// 焦点放进替换输入框。没有打开目录时搜索面板显示打开目录的提示，焦点不动。
+    /// 焦点放进替换输入框。没有打开目录时只在打开的文件中搜索。
     pub(in crate::app) fn open_global_search(&mut self, replace: bool) {
         let seed = self.files_search_seed();
         self.show_global_search(replace, seed);
@@ -496,18 +474,18 @@ impl App {
     /// 点击侧栏的搜索按钮时不预填：只是切到这一页。
     pub(in crate::app) fn show_global_search(&mut self, replace: bool, seed: Option<String>) {
         self.set_sidebar_view(SidebarView::Search);
+        self.sync_search_history_fields();
 
         if !self.panels.sidebar.visible {
             self.set_sidebar(true);
-        }
-        if self.editor.workspace.is_none() {
-            return;
         }
 
         if let Some(seed) = seed
             && seed != self.panels.global.query.text()
         {
             self.panels.global.query.remember();
+            let q = self.panels.global.query.text().to_owned();
+            self.record_search_history(&q);
             self.panels.global.query.set_text(&seed);
             self.global_changed(true);
         } else {
@@ -518,12 +496,13 @@ impl App {
             self.panels.global.replace_open = true;
         }
 
-        self.focus = if replace && !self.panels.global.query.text().is_empty() {
+        let focus = if replace && !self.panels.global.query.text().is_empty() {
             self.panels.global.replace.select_all();
             Focus::GlobalReplace
         } else {
             Focus::GlobalQuery
         };
+        self.set_focus(focus);
         self.ime.field_preedit.clear();
         self.relayout();
         self.reset_blink();
@@ -544,13 +523,11 @@ impl App {
         self.request_redraw();
     }
 
-    /// 按输入框中的条件从头搜索整个目录。
+    /// 按输入框中的条件从头搜索整个目录，或只搜打开的文件（见 [`Self::searches_open_only`]）。
     pub(in crate::app) fn run_global_search(&mut self) {
         self.panels.global.due = None;
 
-        let Some(root) = self.editor.root().map(Path::to_path_buf) else {
-            return;
-        };
+        let root = self.editor.root().map(Path::to_path_buf);
         let query = self.panels.global.current_query();
 
         // 有未保存修改的文档按内存中的内容搜索。
@@ -564,11 +541,11 @@ impl App {
         };
 
         (self.panels.global.engine).set_extra_folders(self.extra_folders());
-        if self.panels.global.open_only {
+        if self.searches_open_only() {
             let (files, untitled) = self.open_search_documents();
             let engine = &mut self.panels.global.engine;
-            engine.start_in_open(&root, &query, files, untitled, wake);
-        } else {
+            engine.start_in_open(root.as_deref(), &query, files, untitled, wake);
+        } else if let Some(root) = root {
             self.panels.global.engine.start(&root, &query, dirty, wake);
         }
         self.panels.global.scroll = 0.0;
@@ -677,7 +654,11 @@ impl App {
 
         match button {
             PanelButton::OpenFolder => self.pick_search_folder(),
-            _ if self.editor.workspace.is_none() => return,
+            // 没有打开目录时这些按钮不显示或置灰：只能搜打开的文件，也没有对话框的范围。
+            PanelButton::Ignored
+            | PanelButton::OpenOnly
+            | PanelButton::Tool(PanelTool::OpenDialog)
+                if self.editor.workspace.is_none() => {}
             PanelButton::Tool(PanelTool::Refresh) => self.run_global_search(),
             PanelButton::Tool(PanelTool::Clear) => {
                 g.engine.clear();
@@ -687,19 +668,21 @@ impl App {
                 g.selected = None;
                 g.scroll = 0.0;
                 g.due = None;
-                self.focus = Focus::GlobalQuery;
+                self.set_focus(Focus::GlobalQuery);
             }
             PanelButton::Tool(PanelTool::OpenDialog) => self.open_search_dialog_from_panel(),
             PanelButton::Tool(PanelTool::Layout) => self.toggle_search_tree(),
             PanelButton::Tool(PanelTool::CollapseAll) => self.toggle_all_results(),
             PanelButton::Expand => {
                 g.replace_open = !g.replace_open;
-                self.focus = if g.replace_open {
+                let focus = if g.replace_open {
                     Focus::GlobalReplace
                 } else {
                     Focus::GlobalQuery
                 };
+                self.set_focus(focus);
             }
+            PanelButton::History => self.open_search_history(true),
             PanelButton::Case => {
                 g.case_sensitive = !g.case_sensitive;
                 self.global_changed(true);
@@ -720,11 +703,15 @@ impl App {
                 g.open_only = !g.open_only;
                 self.global_changed(true);
             }
+            PanelButton::Mask => {
+                g.mask_off = !g.mask_off;
+                self.global_changed(true);
+            }
             PanelButton::Details => {
                 g.details_open = !g.details_open;
 
                 if g.details_open {
-                    self.focus = Focus::GlobalInclude;
+                    self.set_focus(Focus::GlobalInclude);
                 }
             }
             PanelButton::ReplaceAll => self.ask_replace_all(),
@@ -857,6 +844,7 @@ impl App {
             }
         }
         if closed.is_empty() {
+            self.sync_lsp_documents();
             self.finish_replace_all(tally, expected);
             return;
         }
@@ -1117,7 +1105,7 @@ impl App {
     /// 处理对第 `index` 个结果行的单击：目录、文件行折叠或展开（按住 ⌥ 时目录里的各级一起），
     /// 匹配行打开文件并选中该处。
     pub(in crate::app) fn click_result(&mut self, index: usize, double: bool) {
-        self.focus = Focus::Results;
+        self.set_focus(Focus::Results);
         self.panels.global.select_row(index);
 
         match self.panels.global.rows().get(index) {
@@ -1133,7 +1121,8 @@ impl App {
         self.request_redraw();
     }
 
-    /// 打开第 `index` 个结果行所在的文件；是匹配行时选中该处并滚动到中间。
+    /// 打开第 `index` 个结果行所在的文件；是匹配行时选中该处（见 [`App::select_target`]）并滚动
+    /// 到中间。
     ///
     /// `focus_editor` 为 `false` 时焦点留在结果列表。`keep` 为 `false` 且启用了预览标签时在预览
     /// 标签中打开：逐条查看结果时复用同一个标签；双击、回车和菜单命令在普通标签中打开。
@@ -1165,7 +1154,7 @@ impl App {
                 let len = text.line_len(line);
                 // 跨行匹配的结尾超出所在行，因此结尾位置不按行长截断。
                 let end = (start + cols.end).min(text.end_pos());
-                app.select(start + cols.start.min(len), end);
+                app.select_target(start + cols.start.min(len), end);
             }
         };
         if untitled_id(&path).is_some() {
@@ -1176,11 +1165,12 @@ impl App {
             self.preview_path_then(&path, then);
         }
 
-        self.focus = if focus_editor {
+        let focus = if focus_editor {
             Focus::Editor
         } else {
             Focus::Results
         };
+        self.set_focus(focus);
         self.request_redraw();
     }
 
@@ -1279,7 +1269,7 @@ impl App {
             return;
         };
         self.ime.field_preedit.clear();
-        self.focus = focus;
+        self.set_focus(focus);
         if focus == Focus::Results && self.panels.global.selected_row().is_none() {
             let rows = self.panels.global.rows();
             let first = rows.iter().position(|r| matches!(r, ResultRow::Match(..)));
@@ -1345,7 +1335,7 @@ impl App {
 
         let focus = self.focus;
         self.next_result(backwards);
-        self.focus = focus;
+        self.set_focus(focus);
     }
 
     /// 处理替换输入框中的 `↩`：选中的是一处匹配时替换它并跳到下一处；没有选中匹配时只选中下一处，
@@ -1378,7 +1368,7 @@ impl App {
             _ => self.next_result(false),
         }
 
-        self.focus = focus;
+        self.set_focus(focus);
     }
 
     /// 执行结果行菜单里的命令 `command`：作用于文件 `path` 的文件行（`m` 为 `None`），或其中
@@ -1478,7 +1468,7 @@ impl App {
         let at = fields.iter().position(|&f| f == self.focus).unwrap_or(0);
         let n = fields.len() as isize;
         let next = (at as isize + if backwards { -1 } else { 1 }).rem_euclid(n);
-        self.focus = fields[next as usize];
+        self.set_focus(fields[next as usize]);
 
         if self.focus == Focus::Results && self.panels.global.selected.is_none() {
             self.panels.global.select_row(0);

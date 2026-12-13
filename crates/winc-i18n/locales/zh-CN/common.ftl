@@ -1,11 +1,13 @@
 ## 多个领域共用的文案：通用按钮和选项。
 
+common-button-mnemonic = { $title }({ $key })
 common-cancel = 取消
 common-dont-ask = 不再询问
 common-open = 打开
 common-save = 保存
 common-save-as-label = 存储为：
 common-list-separator = 、
+common-open-with-default-app = 用默认应用打开
 common-reveal-in-finder = 在访达中显示
 common-reveal-in-folder = { $platform ->
     [windows] 在文件资源管理器中显示
@@ -63,6 +65,9 @@ common-dialog-branch-name = 分支名称
 common-dialog-copy-ignored = 复制被忽略的文件
 common-dialog-open-in-new-window = 在新窗口中打开
 common-dialog-checkout-after-create = 创建后签出
+common-dialog-track-remote = 跟踪所选远程分支
+common-dialog-upstream-hint = 上游：{$upstream}
+common-dialog-no-upstream-hint = 不设置上游
 common-dialog-creating = 正在创建…
 
 ## 移到「应用程序」文件夹
@@ -86,4 +91,5 @@ net-certificate = 无法验证服务器的证书
 net-timeout = 连接超时
 net-network = 连不上服务器
 net-server = 服务器返回了错误
+net-rate-limited = 请求过于频繁，请稍后再试
 net-invalid = 收到的内容无效

@@ -14,6 +14,8 @@ use super::preview::PreviewView;
 pub(super) struct View {
     /// 制表符的宽度（显示列）。
     pub(super) tab_width: usize,
+    /// 括号和引号的自动配对设置。
+    pub(super) auto_pairs: winc_config::AutoPairs,
     /// 翻页时移动的行数。
     pub(super) page: usize,
     /// 窗口中完整显示的文本行。
@@ -185,8 +187,12 @@ impl Host for DocHost<'_> {
             Input::Outdent => Command::Outdent,
             Input::IndentLine => Command::IndentLines,
         };
-        self.doc
-            .execute(command, self.view.page, self.view.tab_width);
+        self.doc.execute_with_auto_pairs(
+            command,
+            self.view.page,
+            self.view.tab_width,
+            self.view.auto_pairs,
+        );
     }
 
     fn open_line(&mut self, at: usize) {

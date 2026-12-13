@@ -119,7 +119,7 @@ impl App {
     }
 
     pub(in crate::app) fn focus_project_window(&self, key: WindowKey) {
-        self.link.shared.request(Request::Focus(key));
+        self.link.shared.request(Request::Focus(key, None));
     }
 
     pub(in crate::app) fn scroll_project_windows(&mut self, delta: f32) {

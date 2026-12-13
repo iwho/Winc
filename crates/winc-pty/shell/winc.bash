@@ -9,7 +9,9 @@ _winc_python_root=$PWD
 _winc_python_script=${BASH_SOURCE[0]%/*}/../python.sh
 # `WINC_PYTHON=0` 时不加载启动目录中的 Python 环境：用户没有允许这个目录。
 _winc_python=${WINC_PYTHON-1}
-builtin unset WINC_PROMPT WINC_PYTHON
+# 用户为项目选择的环境的目录；为空时找启动目录中的环境。
+_winc_python_env=${WINC_PYTHON_ENV-}
+builtin unset WINC_PROMPT WINC_PYTHON WINC_PYTHON_ENV
 # 命令行报告附带的随机数，保存在未导出的变量中，供 OSC 133 验证。
 _winc_nonce=${WINC_NONCE-}
 _winc_remote_open=${WINC_REMOTE_OPEN-}
@@ -133,7 +135,7 @@ if [[ -z $_winc_hooked ]]; then
       fi
     fi
     _winc_urlencode "$PWD"
-    builtin printf '\e]7;file://%s%s\a\e]133;A;signed=1\a' "$HOSTNAME" "$_winc_reply"
+    builtin printf '\e]7;file://%s%s\a\e]133;A;redraw=last;signed=1\a' "$HOSTNAME" "$_winc_reply"
     case $PS1 in
       *'\[\e]133;B\a\]'*) ;;
       *) PS1=$PS1'\[\e]133;B\a\]' ;;

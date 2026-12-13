@@ -14,7 +14,7 @@ mod ignore;
 mod reformat;
 mod strip;
 pub(in crate::app) use actions::COMMITTED_SHOWN;
-pub(crate) use actions::{PUSH_PREVIEW, PushIntent, RollbackTo, SyncState};
+pub(crate) use actions::{PUSH_PREVIEW, PushIntent, PushSource, RollbackTo, SyncState};
 pub(crate) use compose::{AUTHOR_COMMITS, OWN_MESSAGES};
 pub use ignore::IgnoreKind;
 mod history;
@@ -30,7 +30,7 @@ use stash::STASH_GAP;
 pub(crate) use stash::StashLine;
 pub(crate) use strip::ActionStrip;
 mod drawer;
-pub(crate) use drawer::{DRAWER_CLOSED, DRAWER_TOP, Drawer};
+pub(crate) use drawer::*;
 mod worktrees;
 pub(crate) use worktrees::WorktreeLine;
 mod into;
@@ -416,6 +416,8 @@ pub(crate) struct CommitShift {
 pub(crate) struct CommitMotion {
     /// 动画期间画的各行：展开时是展开以后的，收起时是收起之前的。
     pub rows: Rc<CommitRows>,
+    /// 开始动画时的 [`App::commit_rows_version`]：`rows` 引用当时仓库状态中的下标。
+    pub version: (u64, u64),
     /// 展开或收起的组、目录在 `rows` 里的下标。
     pub parent: usize,
     /// 露出或收回的行数。
@@ -478,6 +480,8 @@ pub enum CommitTarget {
     Log,
     /// 标题行的「刷新」：重新读取状态和分支，读取期间图标旋转。
     Refresh,
+    /// 标题行的「全部折叠」：折叠所有展开的仓库、分组和目录。
+    CollapseAll,
     /// 标题行的「⋯」：弹出同步、储藏、远程仓库和显示方式的菜单。
     More,
     /// 与提交按钮并排的「提交并推送…」：确认后提交并推送。
@@ -539,6 +543,8 @@ pub enum CommitTarget {
     History(HistoryTarget),
     /// 储藏一组的标题：收起或展开。
     Stashes,
+    /// 删除储藏组中的全部条目。
+    StashDropAll,
     /// 第几条储藏（`GitState::stashes` 的下标）那一行：在预览标签里看它的改动。
     Stash(usize),
     /// 正在查看的储藏下面列出的一个文件（`PeekView::files` 的下标）：在预览标签里看它。
@@ -655,8 +661,8 @@ impl CommitSort {
 pub(crate) struct CommitParts {
     /// 标题行（左边是项目和分支的上下文栏，右端是工具按钮）。
     pub header: Rect,
-    /// 标题行右端的「Git 日志」「刷新」「⋯」三个按钮。
-    pub tools: [(Rect, CommitTarget); 3],
+    /// 标题行右端的「Git 日志」「刷新」「全部折叠」「⋯」四个按钮。
+    pub tools: [(Rect, CommitTarget); 4],
     /// 合并、变基等操作暂停时改动列表上方的说明条及其右端的「中止」按钮。
     ///
     /// 没有进行中的操作时为 `None`。
@@ -711,23 +717,24 @@ enum Outcome {
     Last(Option<LastCommit>, PathBuf),
     /// 撤销上一次提交完成：成功或失败的原因、撤销的提交、在哪个仓库里撤销的。
     Undone(Result<(), String>, LastCommit, PathBuf),
-    /// 回滚完成：回滚的文件数，或者失败的原因；在哪个仓库里回滚的。
-    RolledBack(Result<usize, String>, PathBuf),
+    /// 回滚完成：回滚的文件数，或者失败的原因；在哪个仓库里回滚的；其中只放弃了勾上的改动的
+    /// 文件，成功后取消勾选。
+    RolledBack(Result<usize, String>, PathBuf, Vec<PathBuf>),
     /// 取回了一条储藏或一个提交改动的文件：请求序号（`peek_request`）、提交号、名字。
     PeekFiles(u64, String, String, peek::PeekFiles),
     /// 写入暂存区的一步操作完成，或者失败的原因；在哪个仓库里进行的。
     Staged(Result<(), String>, PathBuf),
     /// 提交前检查完了新增的内容：其中 TODO、FIXME 的处数，在哪个仓库里检查的。
     TodoChecked(usize, PathBuf),
-    /// 提交前的格式化做完了：改动了几个文件、几个没能格式化，在哪个仓库里进行的。
-    Reformatted(usize, usize, PathBuf),
+    /// 提交前的修复和格式化做完了：改动了几个文件、几个没能整理，做了哪几步，在哪个仓库里进行的。
+    Reformatted(usize, usize, Vec<winc_editor::format::Task>, PathBuf),
     /// 写入其他仓库暂存区的一步操作完成，或者失败的原因。
     OtherStaged(Result<(), String>),
     /// 读到了文件在暂存区中的内容：仓库、文件、发出读取时暂存区的版本、内容（不是文本时为
     /// `None`）。
     IndexText(PathBuf, PathBuf, u64, Option<String>),
-    /// 生成提交信息的结果：生成的编号，以及生成的信息或失败的原因。
-    Generated(u64, Result<String, String>),
+    /// 生成的编号和结果。失败时带有原因，以及是否提示证书设置。
+    Generated(u64, Result<String, (String, bool)>),
     /// 提交历史读取完成。
     History(history::HistoryOutcome),
     /// 准备好了储藏或提交里一个文件的差异：请求序号、标签的标题，或者失败的原因。
@@ -862,6 +869,8 @@ pub(crate) struct CommitState {
     index_version: u64,
     /// 这次合并（拣选、还原）的提交信息草稿已经填进去过了：用户清空以后不再填。
     pub(super) prefilled: bool,
+    /// 当前仓库的提交信息模板（`commit.template`）。
+    template: compose::Template,
     /// 收起的组（下标是 `CommitGroup as usize`）。
     collapsed: [bool; CommitGroup::COUNT],
     /// 平铺显示（不按目录排成树）：每个文件一行，名字后面淡色写所在目录。默认平铺；用标题行的
@@ -936,6 +945,8 @@ pub(crate) struct CommitState {
     pub(crate) peek_request: u64,
     /// 正在询问新增的 TODO 要不要仍然提交：这次提交在等回答。
     todo_asked: bool,
+    /// 这次提交暂存全部更改的进度。
+    stage_all: StageAll,
     /// 用模型生成提交信息的进度。
     pub(crate) generating: generate::Generating,
     /// 提交成功以后继续推送（「提交并推送」）。
@@ -953,17 +964,19 @@ pub(crate) struct CommitState {
 }
 
 impl CommitState {
-    /// 放弃「提交以后推送」：这次提交没有开始，或没有成功。
+    /// 放弃「提交以后推送」和暂存全部的进度：这次提交没有开始，或没有成功。
     ///
     /// 推送的意图只属于发起它的那一次提交；留到之后，下一次普通的提交会不经确认就推送。
     pub(super) fn drop_push_intent(&mut self) {
         self.push_after = false;
         self.sync_after = false;
+        self.stage_all = StageAll::Unasked;
     }
 
     /// 是否有一次提交在进行或在等待：后台正在提交或检查、在等暂存写完，或在等用户回答。
     pub(super) fn pending(&self) -> bool {
-        self.busy || self.commit_queued || self.todo_asked
+        let asking = self.todo_asked || self.stage_all == StageAll::Asking;
+        self.busy || self.commit_queued || asking
     }
 
     /// 是否这次提交成功以后继续推送；只有在真实仓库里提交的测试用到，这些测试只在 Unix 上编译。
@@ -1000,6 +1013,7 @@ impl CommitState {
     /// 清掉选中的文件和多选（换目录时）。
     pub(crate) fn clear_selection(&mut self) {
         self.selected = None;
+        self.other_selected = None;
         self.marked.clear();
         self.anchor = None;
         self.cursor = None;
@@ -1047,6 +1061,7 @@ impl Default for CommitState {
             index: HashMap::new(),
             index_version: 0,
             prefilled: false,
+            template: compose::Template::default(),
             collapsed: [false; CommitGroup::COUNT],
             flat: true,
             sort: CommitSort::Path,
@@ -1079,6 +1094,7 @@ impl Default for CommitState {
             peek_preview: None,
             peek_request: 0,
             todo_asked: false,
+            stage_all: StageAll::default(),
             generating: Default::default(),
             push_after: false,
             sync_after: false,
@@ -1241,7 +1257,7 @@ impl App {
     /// 进到看不见的输入框。
     pub(in crate::app) fn settle_commit_focus(&mut self) {
         if self.focus == Focus::CommitMessage && !self.commit_compose_shown() {
-            self.focus = Focus::CommitList;
+            self.set_focus(Focus::CommitList);
         }
     }
 
@@ -1434,7 +1450,7 @@ impl App {
         }
         self.set_sidebar_view(crate::layout::SidebarView::Commit);
         self.git_refresh();
-        self.focus = self.commit_view_focus();
+        self.set_focus(self.commit_view_focus());
         self.request_redraw();
     }
 }

@@ -4,14 +4,34 @@
 //! 项目里的迹象自动选择），[`Formatter`] 在后台线程里运行该命令，[`Job`] 携带一次运行所需的
 //! 全部输入。工具不支持时返回 [`FormatError`]，不会修改文档。
 
-mod command;
+pub(super) mod command;
+mod discover;
 mod fragment;
 mod install;
+pub mod json;
+mod place;
+mod required;
+mod temp;
 mod tools;
 
 pub use crate::tools::shell::Cancel;
+pub use discover::{Listed, Places};
 pub use install::{guide as install_guide, knows as knows_how_to_install};
+pub use place::ToolPlace;
+pub use required::ProgramDirs;
+pub(crate) use tools::find_in_bins;
 pub use tools::{Auto, PRESETS, Preset, Survey, presets, presets_for};
+
+/// 把可以任选其一的工具名写成一句话中的并列项：最后两个之间写「或」，其余用顿号（英文逗号）。
+pub fn tool_list(names: &[&str]) -> String {
+    match names {
+        [rest @ .., last] if !rest.is_empty() => {
+            let rest = rest.join(t!("format-tool-list-comma"));
+            format!("{rest}{}{last}", t!("format-tool-list-separator"))
+        }
+        _ => names.concat(),
+    }
+}
 
 use std::borrow::Cow;
 use std::ffi::OsString;
@@ -28,6 +48,7 @@ use winc_i18n::t;
 use winc_syntax::Language;
 
 use crate::document::content::Content;
+use crate::document::large::LargeText;
 use crate::tools::shell::process::{self, MAX_OUTPUT, RunError};
 use crate::tools::shell::{Shell, is_executable};
 use crate::{Document, display_name};
@@ -167,6 +188,8 @@ pub enum Program {
 /// 确定计划要逐级检查项目中的文件，与运行一样在后台线程上进行。
 #[derive(Debug, Clone)]
 pub struct Plan {
+    /// Windows 插件工具按完整文件名查找。
+    exact_program: bool,
     /// 拆分后的命令参数，占位符尚未替换；第一个是程序。
     args: Vec<String>,
     /// 只格式化这一区段；为 `None` 时处理整个文件。
@@ -223,10 +246,28 @@ impl Plan {
         Survey::default().plan(task, language, file, root, configured)
     }
 
+    /// 为插件指定的命令创建计划。
+    ///
+    /// `bins` 是插件指定的存放程序的目录，为 `None` 时查看默认的目录。
+    ///
+    /// # Errors
+    ///
+    /// 命令无法解析或不适用于文档时返回错误。
+    pub fn for_plugin(
+        task: Task,
+        language: &Language,
+        file: &Path,
+        root: Option<&Path>,
+        command: &str,
+        bins: Option<&[String]>,
+    ) -> Result<Plan, FormatError> {
+        Survey::default().plan_plugin(task, language, file, root, command, bins)
+    }
+
     /// 用 `command` 创建格式化 `file` 的计划。
     ///
-    /// 命令中的程序只写了名字时，给出 `survey` 则先在项目中查找（见 `tools::find_in_project`），
-    /// 否则在 `PATH` 中查找。
+    /// 命令中的程序只写了名字时，给出 `survey` 则通过 [`tools::find_in_project_mode`] 先在项目中
+    /// 查找，否则在 `PATH` 中查找。
     ///
     /// # Errors
     ///
@@ -237,27 +278,32 @@ impl Plan {
         file: &Path,
         root: Option<&Path>,
         survey: Option<&mut Survey>,
+        origin: Origin<'_>,
     ) -> Result<Plan, FormatError> {
+        let (plugin, bins) = match origin {
+            Origin::Settings => (false, None),
+            Origin::Plugin(bins) => (true, bins),
+        };
         let dir = file.parent().unwrap_or(Path::new("/"));
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let args = command::split(command, home.as_deref()).map_err(FormatError::Failed)?;
-        let Some(name) = args.first() else {
+        let home = command_home(command, file);
+        let mut args = command::split(command, home.as_deref()).map_err(FormatError::Failed)?;
+        let Some(name) = args.first_mut().filter(|name| !name.is_empty()) else {
             return Err(FormatError::Failed(t!("format-command-empty").to_owned()));
         };
-        let program = if name.contains('/') {
-            let path = PathBuf::from(name);
-            if path.is_absolute() {
-                Program::Path(path)
-            } else {
-                let base = root.unwrap_or(dir);
-                Program::Project {
-                    path: base.join(path),
-                    folder: base.to_path_buf(),
-                    searchable: false,
-                }
-            }
+        let place = ToolPlace::of(file);
+        let exact_program = plugin && place.plugin_windows();
+        if exact_program {
+            *name = winc_config::plugin::windows_program(name).into_owned();
+        }
+        let program = if name.contains(['/', '\\']) {
+            place.command_path(name, root.unwrap_or(dir), exact_program)
         } else {
-            match survey.and_then(|survey| tools::find_in_project(survey, name, dir)) {
+            None
+        };
+        let program = program.unwrap_or_else(|| {
+            match survey.and_then(|survey| {
+                tools::find_in_project_mode(survey, name, dir, exact_program, bins)
+            }) {
                 Some((path, folder)) => Program::Project {
                     path,
                     folder,
@@ -265,9 +311,10 @@ impl Plan {
                 },
                 None => Program::Search(name.clone()),
             }
-        };
+        });
 
         Ok(Plan {
+            exact_program,
             args,
             range: None,
             program,
@@ -280,10 +327,20 @@ impl Plan {
         })
     }
 
+    /// 是否按 Windows 插件规则查找程序。
+    pub fn exact_program(&self) -> bool {
+        self.exact_program
+    }
+
     /// 是否要等到运行前才能确定工具：项目里看不出用什么工具，需要看装了哪个
     /// （见 [`Formatter::resolve`]）。
     pub fn is_guess(&self) -> bool {
         !self.guesses.is_empty()
+    }
+
+    /// 返回自动选择需要按 `PATH` 查找的候选程序。
+    pub fn guess_programs(&self) -> impl Iterator<Item = &str> {
+        self.guesses.iter().map(|preset| preset.program())
     }
 
     /// 按顺序选出第一个已安装的预设，返回确定后的计划。
@@ -302,16 +359,27 @@ impl Plan {
                 // 预设的命令都是预先写好的，一定能拆分。使用系统中安装的程序，不去项目里找
                 // （项目自带的程序运行前必须先询问用户）。
                 let auto = Some((preset.name, None));
-                let mut plan =
-                    Plan::with_command(preset.command, auto, &self.file, None, None).ok()?;
-                plan.range = self.range.clone();
+                let mut plan = Plan::with_command(
+                    preset.command,
+                    auto,
+                    &self.file,
+                    None,
+                    None,
+                    Origin::Settings,
+                )
+                .ok()?;
                 plan.language = self.language;
                 plan.task = self.task;
+                if let Some(range) = &self.range
+                    && let Err(e) = plan.restrict(range)
+                {
+                    return Some(Err(e));
+                }
                 return Some(Ok(plan));
             }
         }
         let names: Vec<&str> = self.guesses.iter().map(|p| p.name).collect();
-        let (language, names) = (self.language, names.join(t!("format-tool-list-separator")));
+        let (language, names) = (self.language, tool_list(&names));
         Some(Err(FormatError::NoTool {
             message: t!(
                 "format-no-formatter-installed",
@@ -346,16 +414,19 @@ impl Plan {
     ///
     /// # Errors
     ///
-    /// 自动选择的工具没有区段参数、命令读磁盘上的文件，或命令的输出不是修好的全文时返回
+    /// 自动选择的工具没有区段参数、命令处理整个文件（读磁盘上的文件或用临时文件），或命令的
+    /// 输出不是修好的全文时返回
     /// [`FormatError::Unavailable`]。
     pub fn restrict(&mut self, range: &FormatRange) -> Result<(), FormatError> {
         if !self.is_guess()
             && let Err(unsupported) = self.range_args()
         {
-            if self.auto.is_some() || self.args.iter().any(|a| a == ESLINT_DRY_RUN) {
+            if (self.auto.is_some() && self.language != "Markdown")
+                || self.args.iter().any(|a| a == ESLINT_DRY_RUN)
+            {
                 return Err(unsupported);
             }
-            if passes_file(&self.args) {
+            if passes_file(&self.args) || uses_temp_file(&self.args) {
                 let tool = self.tool();
                 let message = t!("format-range-reads-file", tool = tool.as_ref());
                 return Err(FormatError::Unavailable(message));
@@ -374,6 +445,14 @@ impl Plan {
     /// 返回只格式化一部分时加在命令末尾的参数；工具不支持时返回原因。
     fn range_args(&self) -> Result<&'static [&'static str], FormatError> {
         let tool = self.tool();
+        // Prettier 的 `--range-start`/`--range-end` 不支持 Markdown（返回原文不变），
+        // 交由调用方按片段切出所选内容格式化。
+        if tool == "prettier" && self.language == "Markdown" {
+            return Err(FormatError::Unavailable(t!(
+                "format-no-range",
+                tool = tool.as_ref()
+            )));
+        }
         tools::range_args(&tool, &self.args)
             .ok_or_else(|| FormatError::Unavailable(t!("format-no-range", tool = tool.as_ref())))
     }
@@ -414,6 +493,38 @@ impl Survey {
         root: Option<&Path>,
         configured: Option<&str>,
     ) -> Result<Plan, FormatError> {
+        self.plan_mode(task, language, file, root, configured, Origin::Settings)
+    }
+
+    /// 选择插件指定的工具，共用本次项目文件查询。
+    ///
+    /// `bins` 是插件指定的存放程序的目录，为 `None` 时查看默认的目录。
+    ///
+    /// # Errors
+    ///
+    /// 命令无法解析或不适用于文档时返回错误。
+    pub fn plan_plugin(
+        &mut self,
+        task: Task,
+        language: &Language,
+        file: &Path,
+        root: Option<&Path>,
+        command: &str,
+        bins: Option<&[String]>,
+    ) -> Result<Plan, FormatError> {
+        let origin = Origin::Plugin(bins);
+        self.plan_mode(task, language, file, root, Some(command), origin)
+    }
+
+    fn plan_mode(
+        &mut self,
+        task: Task,
+        language: &Language,
+        file: &Path,
+        root: Option<&Path>,
+        configured: Option<&str>,
+        origin: Origin<'_>,
+    ) -> Result<Plan, FormatError> {
         if language.id == "text" {
             return Err(FormatError::Unavailable(
                 t!("format-unknown-language").to_owned(),
@@ -421,6 +532,12 @@ impl Survey {
         }
         let dir = file.parent().unwrap_or(Path::new("/"));
         let (command, auto, guesses) = match configured {
+            // 设置中停用了这种语言的工具：与无法执行一样，保存时不提示。
+            Some(winc_config::NO_TOOL) => {
+                let (language, task) = (language.name, task.key());
+                let message = t!("format-tool-turned-off", language = language, task = task);
+                return Err(FormatError::Unavailable(message));
+            }
             Some(command) => (command, None, Vec::new()),
             None => match tools::detect(self, task, language.id, dir) {
                 Detected::Preset(preset, reason) => {
@@ -432,7 +549,7 @@ impl Survey {
                 }
                 Detected::NoSign(presets) => {
                     let names: Vec<&str> = presets.iter().map(|p| p.name).collect();
-                    let names = names.join(t!("format-tool-list-separator"));
+                    let names = tool_list(&names);
                     let language = language.name;
                     let message = t!(
                         "format-no-fixer-configured",
@@ -450,7 +567,7 @@ impl Survey {
         };
         // 运行前才确定工具时，使用系统中安装的程序，不在项目中查找（见 `Plan::settle`）。
         let survey = guesses.is_empty().then_some(self);
-        let mut plan = Plan::with_command(command, auto, file, root, survey)?;
+        let mut plan = Plan::with_command(command, auto, file, root, survey, origin)?;
         plan.language = language.name;
         plan.task = task;
         plan.guesses = guesses;
@@ -458,10 +575,40 @@ impl Survey {
     }
 }
 
+/// 命令的来源。
+#[derive(Debug, Clone, Copy)]
+enum Origin<'a> {
+    /// 用户设置或预设。
+    Settings,
+    /// 插件，附带插件指定的存放程序的目录。
+    Plugin(Option<&'a [String]>),
+}
+
+/// 返回展开命令 `command` 中开头的 `~/` 所用的主目录：文件 `file` 在远端主机上时是那台主机上
+/// 用户的主目录（那台主机上的写法），否则是本机的 `HOME`。
+///
+/// 远端的主目录只在命令中有 `~` 时查询，第一次要等远端应答。不允许等待的线程上、Windows 主机
+/// 上或问不出来时返回 `None`，`~` 原样保留。
+fn command_home(command: &str, file: &Path) -> Option<PathBuf> {
+    if !winc_backend::is_remote(file) {
+        return std::env::var_os("HOME").map(PathBuf::from);
+    }
+    if !command.contains('~') || !winc_backend::remote::may_block() {
+        return None;
+    }
+    let home = winc_backend::locate(&crate::remote_env::home_dir(file)?)?;
+    String::from_utf8(home.path).ok().map(PathBuf::from)
+}
+
 /// 拆分后的命令 `args` 是否把 `{file}` 当成要处理的文件，见 [`Plan::reads_file_from_disk`]。
 fn passes_file(args: &[String]) -> bool {
     args.windows(2)
         .any(|pair| pair[1] == command::FILE && !pair[0].starts_with('-'))
+}
+
+/// 拆分后的命令 `args` 是否用了 `{temp-file}`：工具改写临时文件，结果从中读回。
+fn uses_temp_file(args: &[String]) -> bool {
+    args.iter().any(|arg| arg.contains(command::TEMP_FILE))
 }
 
 /// 只格式化文件的一部分时送进工具的区段。
@@ -540,6 +687,28 @@ pub struct Job {
     pub timeout: Duration,
 }
 
+/// 一次大文件流式格式化任务：原文流式喂给外部工具，输出流式落盘并重新建索引。
+pub struct LargeJob {
+    /// 要运行的命令计划。
+    pub plan: Plan,
+    /// 送去格式化的大文件副本。
+    pub text: LargeText,
+    /// 文档的换行风格，工具输出的换行符统一转换为它。
+    pub line_ending: LineEnding,
+    /// 允许工具运行的最长时间，超时后连同子进程一起终止。
+    pub timeout: Duration,
+}
+
+/// 大文件流式格式化的结果。
+pub struct LargeFormatted {
+    /// 格式化并重建索引后的新 [`LargeText`]（保留原文件版本信息供保存前冲突检查）。
+    pub text: LargeText,
+    /// 格式化后的总行数。
+    pub lines: u64,
+    /// 使用的工具名。
+    pub tool: String,
+}
+
 /// 格式化的结果。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Formatted {
@@ -562,10 +731,8 @@ struct Shared {
     shell: Shell,
     /// 已通过 xcrun 查询过的程序及其结果，每个程序只查询一次。
     xcrun: Mutex<Vec<(String, Option<PathBuf>)>>,
-    /// 在 WSL 发行版中查找程序的最近一次结果：（发行版，程序名，路径）。
-    ///
-    /// 设置页不等待查询（[`Formatter::peek`]），由这里回答；格式化时每次重新查找并更新。
-    wsl: Mutex<Vec<(String, String, Option<PathBuf>)>>,
+    /// 本轮在 WSL 发行版和远端主机上查找程序的结果，见 [`place`]。
+    places: Mutex<place::Probes>,
 }
 
 impl Default for Formatter {
@@ -584,7 +751,7 @@ impl Formatter {
         Formatter(Arc::new(Shared {
             shell,
             xcrun: Mutex::new(Vec::new()),
-            wsl: Mutex::new(Vec::new()),
+            places: Mutex::default(),
         }))
     }
 
@@ -622,15 +789,8 @@ impl Formatter {
         });
     }
 
-    /// 返回 `program` 是否已安装；不知道时返回 `None`。
-    ///
-    /// [`Program::Search`] 按 `PATH` 的清单判断（见 [`Shell::peek`]），不逐个目录探测，不运行
-    /// 别的程序，也不等待，可以在界面线程上调用；尚未取到用户 shell 的 `PATH`，或需要先通过
-    /// xcrun 查询才能确定的，都算不知道。其余程序要检查文件，应在后台线程调用。
-    pub fn installed(&self, program: &Program) -> Option<bool> {
-        let Program::Search(name) = program else {
-            return Some(self.locate(program).is_some());
-        };
+    /// 按本机的 `PATH` 清单和已记录的 xcrun 结果判断，不知道时返回 `None`。
+    pub fn has(&self, name: &str) -> Option<bool> {
         if self.0.shell.peek(name)?.is_some() {
             return Some(true);
         }
@@ -640,102 +800,69 @@ impl Formatter {
         self.xcrun_asked(name).map(|found| found.is_some())
     }
 
-    /// 返回程序 `name` 是否已安装（在 `PATH` 里找）；不知道时返回 `None`，见
-    /// [`Formatter::installed`]。
-    pub fn has(&self, name: &str) -> Option<bool> {
-        self.installed(&Program::Search(name.to_owned()))
-    }
-
     /// 为看不出用哪个工具的项目确定第一个已安装的工具，其他计划原样返回，需在后台线程调用。
     ///
     /// # Errors
-    /// 候选工具一个都没有安装时返回 [`FormatError::NoTool`]。
     ///
-    /// # Panics
-    /// `Plan::settle` 在回调始终返回 `Some` 时必定返回 `Some`，因此这里的 `expect` 不会触发。
+    /// 无法确认候选工具是否安装或候选工具均未安装时返回错误。
     pub fn resolve(&self, plan: &Plan) -> Result<Plan, FormatError> {
-        let found = |name: &str| {
-            let program = Program::Search(name.to_owned());
-            Some(self.locate_for(&plan.file, &program).is_some())
+        if !plan.is_guess() {
+            return Ok(plan.clone());
+        }
+        let place = ToolPlace::of(&plan.file);
+        let settled = if place == ToolPlace::Local {
+            plan.settle(|name| self.find_for(&place, name).map(|path| path.is_some()))
+        } else {
+            // 一次查完全部候选：发行版和远端主机上每次查找都要启动进程或等应答。
+            let names: Vec<String> = plan.guess_programs().map(str::to_owned).collect();
+            let found = self.find_all(&place, &names);
+            plan.settle(|name| {
+                let i = names.iter().position(|known| known == name)?;
+                Some(found.as_ref()?[i].is_some())
+            })
         };
-        plan.settle(found).expect("每个程序都问到了")
+        settled.ok_or_else(unknown_tool_status)?
     }
 
-    /// 与 [`Formatter::resolve`] 相同，但不等待：还不知道装了哪个时返回 `None`（设置页使用）。
+    /// 按计划所在位置已有的查询结果确定工具，无法确定时返回 `None`。
     pub fn peek(&self, plan: &Plan) -> Option<Result<Plan, FormatError>> {
-        // 查询发行版要启动进程，这里不等待：回答此前查到的结果，没有查过时为 `None`，由调用方
-        // 在后台线程上调用 [`Formatter::resolve`] 之后再问。
-        if let Some(place) = crate::wsl::locate_here(&plan.file) {
-            return plan.settle(|name| self.wsl_asked(&place.distro, name).map(|p| p.is_some()));
-        }
-        plan.settle(|name| self.has(name))
+        let place = ToolPlace::of(&plan.file);
+        plan.settle(|name| self.has_at(&place, name))
     }
 
-    /// 返回此前在发行版 `distro` 中查找程序 `name` 的结果；没有查过时返回 `None`。
-    fn wsl_asked(&self, distro: &str, name: &str) -> Option<Option<PathBuf>> {
-        let asked = self.0.wsl.lock().unwrap_or_else(PoisonError::into_inner);
-        let found = asked.iter().find(|(d, n, _)| d == distro && n == name);
-        found.map(|(_, _, path)| path.clone())
+    /// 检查按完整文件名查找的插件程序，需在后台线程调用。
+    pub fn exact_installed(&self, plan: &Plan) -> Option<bool> {
+        self.locate_for(plan).map(|path| path.is_some())
     }
 
-    /// 记下在发行版 `distro` 中查找程序 `name` 的结果。
-    fn wsl_found(&self, distro: &str, name: &str, path: Option<&Path>) {
-        let mut asked = self.0.wsl.lock().unwrap_or_else(PoisonError::into_inner);
-        asked.retain(|(d, n, _)| !(d == distro && n == name));
-        asked.push((
-            distro.to_owned(),
-            name.to_owned(),
-            path.map(Path::to_path_buf),
-        ));
-    }
-
-    /// 丢弃在发行版中查到的结果：之后的 [`Formatter::peek`] 重新等待查询，新安装的工具得以
-    /// 发现。
-    pub fn forget_wsl(&self) {
-        let mut asked = self.0.wsl.lock().unwrap_or_else(PoisonError::into_inner);
-        asked.clear();
-    }
-
-    /// 返回要运行的程序所在的路径；找不到时返回 `None`。
-    ///
-    /// 在 `PATH` 里找时需要先取到环境，第一次调用会等待。
-    pub fn locate(&self, program: &Program) -> Option<PathBuf> {
-        match program {
-            Program::Project { path, .. } | Program::Path(path) => {
-                is_executable(path).then(|| path.clone())
-            }
-            Program::Search(name) => self.in_path(name).or_else(|| self.xcrun(name)),
-        }
-    }
-
-    /// 返回格式化 `file` 时要运行的程序：`file` 位于 WSL 发行版中时在发行版内查找，返回发行版内的
-    /// 路径；位于远端主机上时在那台主机上查找，返回那里的路径；其余情况同 [`Formatter::locate`]。
-    fn locate_for(&self, file: &Path, program: &Program) -> Option<PathBuf> {
-        if let Some(at) = winc_backend::locate(file) {
-            return match program {
-                // 命令里写的绝对路径是那台主机上的路径。
-                Program::Project { path, .. } | Program::Path(path) => {
-                    let native = winc_backend::native_lossy(path).into_owned();
-                    let on_host = winc_backend::virtual_path(&at.target, native.as_bytes());
-                    is_executable(&on_host).then(|| PathBuf::from(native))
-                }
-                Program::Search(name) => crate::remote_env::find_program(file, name),
-            };
-        }
-        let Some(place) = crate::wsl::locate_here(file) else {
-            return self.locate(program);
+    /// 检查计划中以路径指定的程序是否可用，需在后台线程调用。
+    pub fn path_installed(&self, plan: &Plan) -> Option<bool> {
+        let (Program::Project { path, .. } | Program::Path(path)) = &plan.program else {
+            return None;
         };
-        match program {
-            Program::Project { path, .. } | Program::Path(path) => is_executable(path)
-                .then(|| crate::wsl::locate_here(path))
-                .flatten()
-                .map(|program| PathBuf::from(program.path)),
-            Program::Search(name) => {
-                let path = crate::wsl::login_path(&place.distro);
-                let found = crate::wsl::find_program(&place.distro, path.as_deref(), name);
-                self.wsl_found(&place.distro, name, found.as_deref());
-                found
+        ToolPlace::of(&plan.file)
+            .locate_path(&plan.file, path)
+            .map(|path| path.is_some())
+    }
+
+    /// 在格式化文件的系统中查找程序，返回该系统上的路径。无法查询时返回 `None`。
+    fn locate_for(&self, plan: &Plan) -> Option<Option<PathBuf>> {
+        let place = ToolPlace::of(&plan.file);
+        match &plan.program {
+            Program::Project { path, .. } | Program::Path(path) => {
+                place.locate_path(&plan.file, path)
             }
+            Program::Search(name) if plan.exact_program => match place {
+                ToolPlace::Local => Some(self.0.shell.find_exact(name)),
+                ToolPlace::Remote(target) => crate::remote_env::find_programs_mode(
+                    &target,
+                    std::slice::from_ref(name),
+                    true,
+                )?
+                .pop(),
+                ToolPlace::Wsl(_) => self.find_for(&place, name),
+            },
+            Program::Search(name) => self.find_for(&place, name),
         }
     }
 
@@ -763,6 +890,85 @@ impl Formatter {
         path
     }
 
+    /// 定位计划要运行的程序；找不到时返回带预设提示的 [`FormatError`]。
+    fn locate_program(&self, plan: &Plan, tool: &str) -> Result<PathBuf, FormatError> {
+        self.locate_for(plan)
+            .ok_or_else(unknown_tool_status)?
+            .ok_or_else(|| {
+                let message = match &plan.auto {
+                    Some((preset, Some(reason))) => {
+                        let (preset, reason) = (*preset, reason.as_str());
+                        t!(
+                            "format-preset-tool-not-found",
+                            preset = preset,
+                            reason = reason,
+                            tool = tool
+                        )
+                    }
+                    _ => t!("format-tool-not-found", tool = tool),
+                };
+                match &plan.program {
+                    Program::Search(name) => FormatError::missing(message, name),
+                    _ => FormatError::missing(message, ""),
+                }
+            })
+    }
+
+    /// 展开命令参数并构造本机/WSL/远端可执行命令。
+    fn build_command(
+        &self,
+        plan: &Plan,
+        program: &Path,
+        file: &Path,
+        temp: Option<&Path>,
+        range_args: &[String],
+        place: Option<&crate::wsl::Location>,
+    ) -> (std::process::Command, Vec<OsString>) {
+        let remote = winc_backend::is_remote(&plan.file);
+        let dir = plan.file.parent().unwrap_or(Path::new("/"));
+        let edition = plan
+            .args
+            .iter()
+            .any(|arg| arg.contains(command::RUST_EDITION))
+            .then(|| tools::rust_edition(dir))
+            .flatten();
+        let args: Vec<_> = plan.args[1..]
+            .iter()
+            .chain(range_args)
+            .map(|arg| command::expand(arg, file, temp, edition.as_deref()))
+            .collect();
+        let cwd = dir
+            .ancestors()
+            .find(|d| winc_backend::fs::is_dir(d))
+            .unwrap_or(Path::new("/"));
+
+        let mut command = match place.zip(crate::wsl::locate_here(cwd)) {
+            Some((place, cwd)) => {
+                let mut command = self.0.shell.command(Path::new("wsl.exe"));
+                let path = crate::wsl::login_path(&place.distro);
+                crate::wsl::enter_login(&mut command, &place.distro, &cwd.path, path.as_deref());
+                command.env("WSLENV", crate::wsl::FORMAT_ENV).arg(program);
+                command
+            }
+            None if remote => {
+                let mut command = std::process::Command::new(program);
+                command.current_dir(cwd);
+                command.envs(crate::remote_env::tool_env(cwd, true));
+                command
+            }
+            None => {
+                let mut command = self.0.shell.command(program);
+                command.current_dir(cwd);
+                command
+            }
+        };
+        command
+            .args(&args)
+            .env("WINC_FILE", file)
+            .stderr(Stdio::piped());
+        (command, args)
+    }
+
     /// 运行格式化工具，检查并整理输出，算出逐行的修改。
     ///
     /// 会阻塞到工具结束、超时或被取消，应在后台线程调用。
@@ -779,24 +985,7 @@ impl Formatter {
             }
             _ => Vec::new(),
         };
-        let program = self.locate_for(&plan.file, &plan.program).ok_or_else(|| {
-            let message = match &plan.auto {
-                Some((preset, Some(reason))) => {
-                    let (preset, reason, tool) = (*preset, reason.as_str(), tool.as_str());
-                    t!(
-                        "format-preset-tool-not-found",
-                        preset = preset,
-                        reason = reason,
-                        tool = tool
-                    )
-                }
-                _ => t!("format-tool-not-found", tool = tool.as_str()),
-            };
-            match &plan.program {
-                Program::Search(name) => FormatError::missing(message, name),
-                _ => FormatError::missing(message, ""),
-            }
-        })?;
+        let program = self.locate_program(plan, &tool)?;
 
         // 发行版内的工具只接受发行版内的路径，远端主机上的工具只接受那台主机上的路径。
         let remote = winc_backend::is_remote(&plan.file);
@@ -806,54 +995,6 @@ impl Formatter {
             None if remote => PathBuf::from(winc_backend::native_lossy(&plan.file).into_owned()),
             None => plan.file.clone(),
         };
-        let dir = plan.file.parent().unwrap_or(Path::new("/"));
-        let edition = plan
-            .args
-            .iter()
-            .any(|arg| arg.contains(command::RUST_EDITION))
-            .then(|| tools::rust_edition(dir))
-            .flatten();
-        let args: Vec<_> = plan.args[1..]
-            .iter()
-            .chain(&range_args)
-            .map(|arg| command::expand(arg, &file, edition.as_deref()))
-            .collect();
-        // 工作目录取文件所在的目录（工具从这里向上查找配置）；该目录已被删除时取向上第一个
-        // 仍存在的目录。
-        let cwd = dir
-            .ancestors()
-            .find(|d| winc_backend::fs::is_dir(d))
-            .unwrap_or(Path::new("/"));
-
-        let mut command = match place.zip(crate::wsl::locate_here(cwd)) {
-            Some((place, cwd)) => {
-                let mut command = self.0.shell.command(Path::new("wsl.exe"));
-                let path = crate::wsl::login_path(&place.distro);
-                crate::wsl::enter_login(&mut command, &place.distro, &cwd.path, path.as_deref());
-                command.env("WSLENV", crate::wsl::FORMAT_ENV).arg(&program);
-                command
-            }
-            // 远端的工具在那台主机上运行（工作目录在远端时由 `process::run` 交给远端）：不带
-            // 本机的环境，`PATH` 用那台主机上登录 shell 的，工具由此找到它依赖的程序。
-            None if remote => {
-                let mut command = std::process::Command::new(&program);
-                command.current_dir(cwd);
-                if let Some(path) = crate::remote_env::login_path(cwd) {
-                    command.env("PATH", path);
-                }
-                command
-            }
-            None => {
-                let mut command = self.0.shell.command(&program);
-                command.current_dir(cwd);
-                command
-            }
-        };
-        command
-            .args(&args)
-            .env("WINC_FILE", &file)
-            .stderr(Stdio::piped());
-
         // 工具收到的内容统一为 LF，使只用 CR 换行的旧文件不会被当作一整行；输出再转换回文件
         // 原有的换行符。`old` 留着和输出比较；送去格式化的输入直接移交给写标准输入的线程。
         let old = job.text.to_string();
@@ -865,84 +1006,71 @@ impl Formatter {
             Some(fragment) => (fragment.sent.clone(), Some(unified)),
             None => (unified.into_owned(), None),
         };
-        let input = input.into_bytes();
-        let output = match process::run(&mut command, input, job.timeout, cancel) {
-            Ok(output) => output,
-            Err(RunError::Spawn(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-                let message = t!("format-tool-not-found", tool = tool.as_str());
-                return Err(FormatError::missing(message, &tool));
-            }
-            Err(RunError::Spawn(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                return Err(FormatError::Failed(t!(
-                    "format-no-permission",
-                    tool = tool.as_str()
-                )));
-            }
-            Err(RunError::Spawn(e)) => {
-                let (tool, error) = (tool.as_str(), e.to_string());
-                return Err(FormatError::Failed(t!(
-                    "format-spawn-failed",
-                    tool = tool,
-                    error = error
-                )));
-            }
-            Err(RunError::Timeout) => {
-                let (tool, count) = (tool.as_str(), job.timeout.as_secs_f32().round() as u64);
-                return Err(FormatError::Failed(t!(
-                    "format-timeout",
-                    tool = tool,
-                    count = count
-                )));
-            }
-            Err(RunError::TooLarge) => {
-                let (tool, size) = (tool.as_str(), MAX_OUTPUT >> 20);
-                let message = t!("format-output-too-large", tool = tool, size = size);
+
+        // 用临时文件的命令把内容交给文件而不是标准输入，结果也从文件读回；只有本机的文件能这样
+        // 处理。
+        let temp = if uses_temp_file(&plan.args) {
+            if remote || place.is_some() {
+                let message = t!("format-temp-file-local-only", tool = tool.as_str());
                 return Err(FormatError::Failed(message));
             }
-            Err(RunError::Cancelled) => return Err(FormatError::Cancelled),
+            let created = temp::TempFile::create(&plan.file, &input);
+            Some(created.map_err(|e| temp_file_failed(&e))?)
+        } else {
+            None
         };
+        // 读磁盘文件的命令可能直接改写那个文件，并只在标准输出里打印提示。运行前记下文件内容，
+        // 运行后比较。
+        let on_disk = (passes_file(&plan.args) && !remote && place.is_none())
+            .then(|| winc_backend::fs::read(&plan.file).ok())
+            .flatten();
+        let (mut command, args) = self.build_command(
+            plan,
+            &program,
+            &file,
+            temp.as_ref().map(temp::TempFile::path),
+            &range_args,
+            place.as_ref(),
+        );
+
+        let input = if temp.is_some() {
+            Vec::new()
+        } else {
+            input.into_bytes()
+        };
+        let output = process::run(&mut command, input, job.timeout, cancel)
+            .map_err(|e| map_run_error(e, &tool, job.timeout))?;
+
+        if on_disk.is_some_and(|before| winc_backend::fs::read(&plan.file).ok() != Some(before)) {
+            return Err(FormatError::Failed(t!(
+                "format-tool-edited-file",
+                tool = tool.as_str()
+            )));
+        }
 
         let stderr = String::from_utf8_lossy(&output.stderr);
         let name = display_name(&plan.file);
-        let transcript = || {
-            let status = match output.status.code() {
-                Some(code) => t!("format-exit-code", code = code),
-                None => t!("format-killed-by-signal").to_owned(),
-            };
-            let command = std::iter::once(tool.as_str().into())
-                .chain(args.iter().map(|a| a.to_string_lossy()))
-                .map(|a| {
-                    if a.contains(' ') {
-                        format!("'{a}'").into()
-                    } else {
-                        a
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
-            let note = t!("format-transcript-note", status = status);
-            format!("$ {command} < {name}\n{note}\n\n{stderr}")
-        };
+        let transcript = || build_transcript(&tool, &args, &name, output.status, &stderr);
         // ESLint 不直接输出修复后的内容，见 `eslint_output`。仍有无法自动修复的问题时退出码是 1，
         // 不算失败。按参数 `--fix-dry-run` 识别，而不是按程序名：项目里的路径是
         // `node_modules/.bin/eslint`，Windows 上是 `eslint.cmd`，用户也可能在外面套一层 `npx`。
         let eslint = plan.args.iter().any(|a| a == ESLINT_DRY_RUN);
         let finished = output.status.success() || (eslint && output.status.code() == Some(1));
         if !finished {
-            for line in stderr.lines() {
-                eprintln!("winc: {tool}: {line}");
-            }
-            let message =
-                summary(&stderr, &tool, &name).unwrap_or_else(|| match output.status.code() {
-                    Some(code) => t!("format-tool-error", tool = tool.as_str(), code = code),
-                    None => t!("format-tool-exited", tool = tool.as_str()),
-                });
-            return Err(FormatError::Tool {
-                message,
-                output: transcript(),
-            });
+            return Err(tool_failed(
+                &tool,
+                &name,
+                output.status,
+                &stderr,
+                transcript(),
+            ));
         }
-        if output.stdout.is_empty() && !old.is_empty() {
+        // 用临时文件的命令在标准输出里只打印处理情况，结果在临时文件里。
+        let stdout = match &temp {
+            Some(temp) => temp.read().map_err(|e| temp_file_failed(&e))?,
+            None => output.stdout,
+        };
+        if stdout.is_empty() && !old.is_empty() {
             let message = t!("format-no-output", tool = tool.as_str());
             return Err(if stderr.trim().is_empty() {
                 FormatError::Failed(message)
@@ -953,7 +1081,7 @@ impl Formatter {
                 }
             });
         }
-        let Ok(formatted) = String::from_utf8(output.stdout) else {
+        let Ok(formatted) = String::from_utf8(stdout) else {
             let message = t!("format-output-not-utf8", tool = tool.as_str());
             return Err(FormatError::Failed(message));
         };
@@ -979,6 +1107,464 @@ impl Formatter {
             tool,
         })
     }
+
+    /// 以流式 I/O 运行外部格式化工具处理大文件（> 16 MiB），不把全文载入内存，也不受 64 MiB
+    /// `MAX_OUTPUT` 缓冲上限约束。
+    ///
+    /// 原文通过 [`LargeText::write_to`] 边读边写进子进程标准输入（或同目录临时文件），子进程
+    /// 标准输出边校验 UTF-8、去 BOM、统一换行符，边落盘到缓存目录匿名临时文件，结束后并行
+    /// 建索引为新的 [`LargeText`]。
+    ///
+    /// # Errors
+    ///
+    /// 远端大文件、ESLint 报告模式、找不到程序、工具出错/超时/取消或输出不是合法 UTF-8 时
+    /// 返回 [`FormatError`]。
+    pub fn run_large(
+        &self,
+        job: LargeJob,
+        cancel: &Cancel,
+    ) -> Result<Option<LargeFormatted>, FormatError> {
+        use std::io::{Read, Write};
+
+        let plan = &self.resolve(&job.plan)?;
+        let tool = plan.tool().into_owned();
+        if plan.args.iter().any(|a| a == ESLINT_DRY_RUN) {
+            return Err(FormatError::Unavailable(
+                t!("format-file-too-large").to_owned(),
+            ));
+        }
+        let remote = winc_backend::is_remote(&plan.file);
+        if remote {
+            return Err(FormatError::Unavailable(
+                t!("format-file-too-large").to_owned(),
+            ));
+        }
+
+        let program = self.locate_program(plan, &tool)?;
+
+        let place = crate::wsl::locate_here(&plan.file);
+        let file = match &place {
+            Some(place) => PathBuf::from(&place.path),
+            None => plan.file.clone(),
+        };
+        let temp = if uses_temp_file(&plan.args) {
+            if place.is_some() {
+                let message = t!("format-temp-file-local-only", tool = tool.as_str());
+                return Err(FormatError::Failed(message));
+            }
+            let created = temp::TempFile::create_with(&plan.file, |f| {
+                let mut writer = std::io::BufWriter::with_capacity(128 << 10, f);
+                job.text.write_to(&mut writer)?;
+                writer.flush()
+            });
+            Some(created.map_err(|e| temp_file_failed(&e))?)
+        } else {
+            None
+        };
+
+        let (mut command, args) = self.build_command(
+            plan,
+            &program,
+            &file,
+            temp.as_ref().map(temp::TempFile::path),
+            &[],
+            place.as_ref(),
+        );
+
+        let stdin_writer: Option<process::StdinWriter> = if temp.is_some() {
+            None
+        } else {
+            let input_text = job
+                .text
+                .try_clone()
+                .map_err(|e| FormatError::Failed(e.to_string()))?;
+            Some(Box::new(move |stdin| {
+                let mut writer = std::io::BufWriter::with_capacity(128 << 10, stdin);
+                let _ = input_text.write_to(&mut writer);
+                let _ = writer.flush();
+            }))
+        };
+
+        let max_output = job.text.total_bytes().saturating_mul(4).max(256 << 20);
+        let scratch =
+            LargeText::open_formatted_scratch().map_err(|e| FormatError::Failed(e.to_string()))?;
+        let norm = Arc::new(Mutex::new(Some(NormalizeWriter::new(
+            scratch,
+            job.line_ending,
+            max_output,
+        ))));
+        let sink_norm = Arc::clone(&norm);
+        let use_temp = temp.is_some();
+        let stdout_sink: process::StdoutSink = if use_temp {
+            Box::new(|_| Ok(()))
+        } else {
+            Box::new(move |chunk| {
+                let mut guard = sink_norm.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(writer) = guard.as_mut() {
+                    writer.push(chunk)?;
+                }
+                Ok(())
+            })
+        };
+
+        let (status, stderr_bytes) =
+            process::run_streaming(&mut command, stdin_writer, stdout_sink, job.timeout, cancel)
+                .map_err(|e| match e {
+                    RunError::TooLarge => FormatError::Failed(t!(
+                        "format-output-too-large",
+                        tool = tool.as_str(),
+                        size = max_output >> 20
+                    )),
+                    other => map_run_error(other, &tool, job.timeout),
+                })?;
+
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        let name = display_name(&plan.file);
+        let transcript = || build_transcript(&tool, &args, &name, status, &stderr);
+
+        if !status.success() {
+            return Err(tool_failed(&tool, &name, status, &stderr, transcript()));
+        }
+
+        let mut writer = norm
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| FormatError::Failed(t!("format-no-output", tool = tool.as_str())))?;
+
+        if let Some(temp) = &temp {
+            let mut reader = temp.open().map_err(|e| temp_file_failed(&e))?;
+            let mut buf = vec![0u8; 128 << 10];
+            loop {
+                let n = reader.read(&mut buf).map_err(|e| temp_file_failed(&e))?;
+                if n == 0 {
+                    break;
+                }
+                writer.push(&buf[..n]).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::FileTooLarge {
+                        FormatError::Failed(t!(
+                            "format-output-too-large",
+                            tool = tool.as_str(),
+                            size = max_output >> 20
+                        ))
+                    } else {
+                        FormatError::Failed(e.to_string())
+                    }
+                })?;
+            }
+        }
+
+        let (out, bytes, lines, not_utf8) = writer
+            .finish()
+            .map_err(|e| FormatError::Failed(e.to_string()))?;
+
+        if not_utf8 {
+            return Err(FormatError::Failed(t!(
+                "format-output-not-utf8",
+                tool = tool.as_str()
+            )));
+        }
+        if bytes == 0 {
+            let message = t!("format-no-output", tool = tool.as_str());
+            return Err(if stderr.trim().is_empty() {
+                FormatError::Failed(message)
+            } else {
+                FormatError::Tool {
+                    message,
+                    output: transcript(),
+                }
+            });
+        }
+        if job.text.original_changed() {
+            return Err(FormatError::Failed(
+                t!("editor-original-changed").to_owned(),
+            ));
+        }
+
+        let mut out = out;
+        if bytes == job.text.total_bytes() {
+            out.flush()
+                .map_err(|e| FormatError::Failed(e.to_string()))?;
+            let mut file = out
+                .into_inner()
+                .map_err(|e| FormatError::Failed(e.into_error().to_string()))?;
+            if job
+                .text
+                .equals_file(&mut file)
+                .map_err(|e| FormatError::Failed(e.to_string()))?
+            {
+                return Ok(None);
+            }
+            out = std::io::BufWriter::with_capacity(128 << 10, file);
+        }
+
+        let formatted = job
+            .text
+            .finish_formatted(out)
+            .map_err(|e| FormatError::Failed(e.to_string()))?;
+        Ok(Some(LargeFormatted {
+            text: formatted,
+            lines,
+            tool,
+        }))
+    }
+}
+
+/// 把底层进程运行错误转换为面向用户的 [`FormatError`]。
+fn map_run_error(err: RunError, tool: &str, timeout: Duration) -> FormatError {
+    match err {
+        RunError::Spawn(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let message = t!("format-tool-not-found", tool = tool);
+            FormatError::missing(message, tool)
+        }
+        RunError::Spawn(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            FormatError::Failed(t!("format-no-permission", tool = tool))
+        }
+        RunError::Spawn(e) => {
+            let error = e.to_string();
+            FormatError::Failed(t!("format-spawn-failed", tool = tool, error = error))
+        }
+        RunError::Timeout => {
+            let count = timeout.as_secs_f32().round() as u64;
+            FormatError::Failed(t!("format-timeout", tool = tool, count = count))
+        }
+        RunError::TooLarge => {
+            let size = MAX_OUTPUT >> 20;
+            FormatError::Failed(t!("format-output-too-large", tool = tool, size = size))
+        }
+        RunError::Cancelled => FormatError::Cancelled,
+    }
+}
+
+/// 构造外部工具非零退出时的 [`FormatError::Tool`] 并输出标准错误到日志。
+fn tool_failed(
+    tool: &str,
+    name: &str,
+    status: std::process::ExitStatus,
+    stderr: &str,
+    output: String,
+) -> FormatError {
+    for line in stderr.lines() {
+        eprintln!("winc: {tool}: {line}");
+    }
+    let message = summary(stderr, tool, name).unwrap_or_else(|| match status.code() {
+        Some(code) => t!("format-tool-error", tool = tool, code = code),
+        None => t!("format-tool-exited", tool = tool),
+    });
+    FormatError::Tool { message, output }
+}
+
+/// 拼装外部工具的完整错误记录，供「查看输出」面板展示。
+fn build_transcript(
+    tool: &str,
+    args: &[OsString],
+    name: &str,
+    status: std::process::ExitStatus,
+    stderr: &str,
+) -> String {
+    let status = match status.code() {
+        Some(code) => t!("format-exit-code", code = code),
+        None => t!("format-killed-by-signal").to_owned(),
+    };
+    let command = std::iter::once(Cow::Borrowed(tool))
+        .chain(args.iter().map(|a| a.to_string_lossy()))
+        .map(|a| {
+            if a.contains(' ') {
+                format!("'{a}'").into()
+            } else {
+                a
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let note = t!("format-transcript-note", status = status);
+    format!("$ {command} < {name}\n{note}\n\n{stderr}")
+}
+
+/// 流式规范化外部工具输出：跳过开头可选 UTF-8 BOM、跨块校验 UTF-8、统一换行符并统计行数。
+struct NormalizeWriter<W: std::io::Write> {
+    out: W,
+    target: &'static [u8],
+    max_bytes: u64,
+    bom_pos: u8,
+    utf8_tail: [u8; 4],
+    utf8_tail_len: usize,
+    pending_cr: bool,
+    not_utf8: bool,
+    bytes: u64,
+    lines: u64,
+}
+
+impl<W: std::io::Write> NormalizeWriter<W> {
+    fn new(out: W, ending: LineEnding, max_bytes: u64) -> Self {
+        Self {
+            out,
+            target: ending.as_str().as_bytes(),
+            max_bytes,
+            bom_pos: 0,
+            utf8_tail: [0; 4],
+            utf8_tail_len: 0,
+            pending_cr: false,
+            not_utf8: false,
+            bytes: 0,
+            lines: 0,
+        }
+    }
+
+    fn push(&mut self, mut chunk: &[u8]) -> std::io::Result<()> {
+        if self.not_utf8 || chunk.is_empty() {
+            return Ok(());
+        }
+        if self.bom_pos < 3 {
+            const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+            while !chunk.is_empty() && (self.bom_pos as usize) < 3 {
+                if chunk[0] == BOM[self.bom_pos as usize] {
+                    self.bom_pos += 1;
+                    chunk = &chunk[1..];
+                } else {
+                    let prefix = &BOM[..self.bom_pos as usize];
+                    self.bom_pos = 3;
+                    if !prefix.is_empty() {
+                        self.push_utf8(prefix)?;
+                    }
+                    break;
+                }
+            }
+            if chunk.is_empty() {
+                return Ok(());
+            }
+        }
+        self.push_utf8(chunk)
+    }
+
+    fn push_utf8(&mut self, chunk: &[u8]) -> std::io::Result<()> {
+        let mut slice = chunk;
+        if self.utf8_tail_len > 0 {
+            let mut combined = [0u8; 8];
+            combined[..self.utf8_tail_len].copy_from_slice(&self.utf8_tail[..self.utf8_tail_len]);
+            let take = slice.len().min(4);
+            combined[self.utf8_tail_len..self.utf8_tail_len + take].copy_from_slice(&slice[..take]);
+            let total = self.utf8_tail_len + take;
+            let complete = crate::document::large::complete_prefix(&combined[..total]);
+            if complete == 0 {
+                if total >= 4 {
+                    self.not_utf8 = true;
+                    return Ok(());
+                }
+                self.utf8_tail[..total].copy_from_slice(&combined[..total]);
+                self.utf8_tail_len = total;
+                return Ok(());
+            }
+            if std::str::from_utf8(&combined[..complete]).is_err() {
+                self.not_utf8 = true;
+                return Ok(());
+            }
+            self.write_normalized(&combined[..complete])?;
+            let consumed_from_slice = complete.saturating_sub(self.utf8_tail_len);
+            self.utf8_tail_len = 0;
+            slice = &slice[consumed_from_slice..];
+        }
+
+        let complete = crate::document::large::complete_prefix(slice);
+        let head = &slice[..complete];
+        let tail = &slice[complete..];
+        if !head.is_empty() {
+            if std::str::from_utf8(head).is_err() {
+                self.not_utf8 = true;
+                return Ok(());
+            }
+            self.write_normalized(head)?;
+        }
+        if !tail.is_empty() {
+            if tail.len() >= 4 {
+                self.not_utf8 = true;
+                return Ok(());
+            }
+            self.utf8_tail[..tail.len()].copy_from_slice(tail);
+            self.utf8_tail_len = tail.len();
+        }
+        Ok(())
+    }
+
+    fn write_normalized(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let mut start = 0;
+        for (i, &b) in bytes.iter().enumerate() {
+            if self.pending_cr {
+                self.pending_cr = false;
+                if b == b'\n' {
+                    self.emit_newline()?;
+                    start = i + 1;
+                    continue;
+                }
+                self.emit_newline()?;
+            }
+            if b == b'\r' {
+                if i > start {
+                    self.emit_raw(&bytes[start..i])?;
+                }
+                self.pending_cr = true;
+                start = i + 1;
+            } else if b == b'\n' {
+                if i > start {
+                    self.emit_raw(&bytes[start..i])?;
+                }
+                self.emit_newline()?;
+                start = i + 1;
+            }
+        }
+        if start < bytes.len() {
+            self.emit_raw(&bytes[start..])?;
+        }
+        Ok(())
+    }
+
+    fn emit_raw(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let next = self.bytes.saturating_add(bytes.len() as u64);
+        if next > self.max_bytes {
+            return Err(std::io::Error::from(std::io::ErrorKind::FileTooLarge));
+        }
+        self.out.write_all(bytes)?;
+        self.bytes = next;
+        Ok(())
+    }
+
+    fn emit_newline(&mut self) -> std::io::Result<()> {
+        let next = self.bytes.saturating_add(self.target.len() as u64);
+        if next > self.max_bytes {
+            return Err(std::io::Error::from(std::io::ErrorKind::FileTooLarge));
+        }
+        self.out.write_all(self.target)?;
+        self.bytes = next;
+        self.lines += 1;
+        Ok(())
+    }
+
+    fn finish(mut self) -> std::io::Result<(W, u64, u64, bool)> {
+        if self.bom_pos > 0 && self.bom_pos < 3 {
+            self.not_utf8 = true;
+        }
+        if self.utf8_tail_len > 0 {
+            self.not_utf8 = true;
+        }
+        if !self.not_utf8 && self.pending_cr {
+            self.emit_newline()?;
+        }
+        if self.bytes > 0 {
+            self.lines = self.lines.max(1);
+        }
+        Ok((self.out, self.bytes, self.lines, self.not_utf8))
+    }
+}
+
+/// 创建或读取临时文件失败的错误。
+fn temp_file_failed(error: &std::io::Error) -> FormatError {
+    let error = error.to_string();
+    FormatError::Failed(t!("format-temp-file-failed", error = error))
+}
+
+/// 无法确认工具是否安装时的错误：查询失败不等于没有安装。
+fn unknown_tool_status() -> FormatError {
+    FormatError::Failed(t!("format-tool-status-unknown").to_owned())
 }
 
 /// 解析 `ESLint` 的 `--fix-dry-run --format json` 输出：修复过的内容在 `output` 字段里，
@@ -1132,6 +1718,65 @@ impl Document {
             Content::Rope(rope) => Ok(rope.clone()),
             Content::Large(_) => Err(t!("format-file-too-large").to_owned()),
         }
+    }
+
+    /// 当前大文件是否允许仅因「超长行」只读而被内置流式格式化器改写。
+    fn large_format_allowed(&self) -> bool {
+        self.is_overlong_large_only() || self.readonly_reason().is_none()
+    }
+
+    /// 是否支持流式格式化当前大文档（含仅因超长行只读打开的单行大文件）。
+    pub fn can_format_large(&self) -> bool {
+        matches!(&self.text, Content::Large(large) if large.is_utf8())
+            && self.large_format_allowed()
+    }
+
+    /// 返回要交给内置流式格式化器的大文件内容（深拷贝文件句柄和片段表）。
+    ///
+    /// 允许仅因「存在超长行」而只读打开的 UTF-8 大文件（如单行压缩 JSON）直接格式化，格式化
+    /// 换行后自动恢复可编辑；其他只读原因（用户锁定、二进制、非 UTF-8 等）仍拒绝。
+    ///
+    /// # Errors
+    ///
+    /// 文档不可格式化、不是 UTF-8 大文件或复制文件句柄失败时返回原因。
+    pub fn large_format_source(&self) -> Result<LargeText, String> {
+        if !self.large_format_allowed()
+            && let Some(reason) = self.readonly_reason()
+        {
+            return Err(reason.to_owned());
+        }
+        match &self.text {
+            Content::Large(large) if large.is_utf8() => {
+                large.try_clone().map_err(|e| e.to_string())
+            }
+            Content::Large(_) => Err(t!("editor-readonly-not-utf8").to_owned()),
+            Content::Rope(_) => Err(t!("format-file-too-large").to_owned()),
+        }
+    }
+
+    /// 用流式格式化产生的新 [`LargeText`] 替换当前大文件内容，并标记为未保存。
+    ///
+    /// 文档版本号与发起格式化时的 `expected_revision` 不一致、或期间被锁定为只读时不做改动，
+    /// 返回 `false`。替换后按新内容重算只读状态（超长行拆开后自动恢复可编辑）。
+    pub fn apply_formatted_large(
+        &mut self,
+        expected_revision: u64,
+        formatted: LargeText,
+        line_ending: LineEnding,
+    ) -> bool {
+        if self.revision != expected_revision || self.is_user_locked() {
+            return false;
+        }
+        let readonly = formatted.has_overlong_lines() || !formatted.is_utf8();
+        self.replace_text(Content::Large(Box::new(formatted)), line_ending);
+        self.readonly = readonly;
+        self.history.clear();
+        self.forget_replaced();
+        self.history.mark_unsaved();
+        self.selection = Selection::point(0);
+        self.goal_cell = None;
+        self.after_change(0);
+        true
     }
 
     /// 用格式化的结果替换内容：算一次修改，⌘Z 一次还原；选区跟随原来的文字移动，并重新检测缩进。

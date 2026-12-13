@@ -109,6 +109,8 @@ pub(in crate::app) struct TouchState {
     /// 未结束的接触点，由设备与编号共同标识。
     contacts: Vec<(DeviceId, u64)>,
     gesture: Option<Gesture>,
+    /// 正在进行的双指捏合；任一手指抬起即结束。
+    pinch: Option<Pinch>,
     /// 最近一次收到触摸事件的时刻。
     pub(in crate::app) last_event: Option<Instant>,
     /// 是否正在把一次点按作为鼠标点击发出；为真时连击判定按 [`TAP_SLOP`] 放宽位置偏差。
@@ -118,9 +120,43 @@ pub(in crate::app) struct TouchState {
     pub(in crate::app) window_input: Option<crate::windows::WindowInput>,
 }
 
+/// 两个手指的捏合：记下两个接触点的位置，随移动换算相对缩放。
+struct Pinch {
+    points: [((DeviceId, u64), Point); 2],
+}
+
+impl Pinch {
+    /// 两个手指之间的距离。
+    fn spread(&self) -> f32 {
+        let [(_, a), (_, b)] = self.points;
+        (a.0 - b.0).hypot(a.1 - b.1)
+    }
+
+    /// 接触点 `key` 移到 `point`：两指距离变化时返回捏合。
+    fn moved(&mut self, key: (DeviceId, u64), point: Point) -> Option<Action> {
+        let before = self.spread();
+        for (contact, at) in &mut self.points {
+            if *contact == key {
+                *at = point;
+            }
+        }
+        let after = self.spread();
+        let [(_, a), (_, b)] = self.points;
+        (before > 0.0 && after != before).then(|| Action::Pinch {
+            center: ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0),
+            delta: after / before - 1.0,
+        })
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum Action {
     Tap(Point),
+    /// 双指捏合：两指连线的中点，以及两指距离的相对变化（放大为正）。
+    Pinch {
+        center: Point,
+        delta: f32,
+    },
     Context(Point),
     Scroll {
         origin: Point,
@@ -159,6 +195,14 @@ impl TouchState {
             }
             self.contacts.push(key);
             if self.contacts.len() > 1 {
+                // 第二个手指落下时，第一个手指仍在手势中（没有交给系统的窗口操作）才开始捏合。
+                self.pinch = (self.contacts.len() == 2)
+                    .then_some(self.gesture.as_ref())
+                    .flatten()
+                    .filter(|gesture| gesture.mode != Mode::Held)
+                    .map(|gesture| Pinch {
+                        points: [(self.contacts[0], gesture.last), (key, point)],
+                    });
                 return self.cancel_gesture();
             }
             self.gesture = Some(Gesture {
@@ -176,6 +220,15 @@ impl TouchState {
         }
         if matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
             self.contacts.retain(|&contact| contact != key);
+        }
+        if let Some(pinch) = &mut self.pinch
+            && pinch.points.iter().any(|&(contact, _)| contact == key)
+        {
+            if matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+                self.pinch = None;
+                return None;
+            }
+            return pinch.moved(key, point);
         }
         if touch.phase == TouchPhase::Cancelled {
             return self.cancel_gesture();
@@ -252,7 +305,11 @@ impl TouchState {
 impl App {
     /// 处理一个触摸事件：坐标换算为逻辑像素后识别手势，转换为鼠标点击、滚动或拖动。
     pub(in crate::app) fn on_touch(&mut self, touch: Touch) {
-        let scale = self.frame.renderer.as_ref().map_or(1.0, Renderer::scale);
+        let scale = self
+            .frame
+            .renderer
+            .as_ref()
+            .map_or(1.0, |renderer| renderer.scale());
         let point = (
             touch.location.x as f32 / scale,
             touch.location.y as f32 / scale,
@@ -317,14 +374,16 @@ impl App {
     }
 
     fn start_touch_window(&mut self, (x, y): Point, operation: WindowTouch) {
+        // 开启设置时双击标签区的空白处新建未命名文件，全屏时同样可用。
+        let double = operation == WindowTouch::Move && self.title_bar_pressed(x, y);
+        if double && self.title_bar_new_file(x, y) {
+            return;
+        }
         // 全屏的窗口不能移动、改变大小，也不响应顶栏的双击。
         if self.window.fullscreen {
             return;
         }
-        if operation == WindowTouch::Move
-            && self.title_bar_pressed(x, y)
-            && self.title_bar_zooms_at(x)
-        {
+        if double && self.title_bar_zooms_at(x) {
             self.title_bar_double_click();
             return;
         }
@@ -356,6 +415,7 @@ impl App {
             self.apply_touch(action);
         }
         self.touch.contacts.clear();
+        self.touch.pinch = None;
         if active {
             self.pointer.last_click = None;
             self.pointer.cursor_inside = false;
@@ -374,6 +434,13 @@ impl App {
                 self.on_mouse_up(MouseButton::Left);
                 self.touch.tapping = false;
             }
+            Action::Pinch {
+                center: (x, y),
+                delta,
+            } => {
+                self.on_mouse_move(x, y);
+                self.pinch(delta);
+            }
             Action::Context((x, y)) => {
                 self.pointer.last_click = None;
                 self.on_mouse_move(x, y);
@@ -385,7 +452,11 @@ impl App {
                 // 始终滚动落指处的区域：手指越过侧栏、终端等区域的边界时不切换滚动对象。
                 let mouse = self.pointer.mouse;
                 self.pointer.mouse = origin;
-                let scale = self.frame.renderer.as_ref().map_or(1.0, Renderer::scale);
+                let scale = self
+                    .frame
+                    .renderer
+                    .as_ref()
+                    .map_or(1.0, |renderer| renderer.scale());
                 self.on_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
                     f64::from(delta.0 * scale),
                     f64::from(delta.1 * scale),

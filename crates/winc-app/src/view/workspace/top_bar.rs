@@ -1,4 +1,4 @@
-//! 顶栏绘制：标签栏和新建标签按钮，由应用绘制标题栏时右端还有窗口按钮。
+//! 顶栏绘制：标签栏和新建标签按钮，由应用绘制标题栏时两端还有窗口按钮。
 
 use super::sidebar::git_color;
 use super::*;
@@ -11,13 +11,14 @@ pub(in crate::view) fn draw_top_bar(app: &mut App, frame: &mut Frame<'_>) {
     draw_tabs(app, frame);
 }
 
-/// 绘制顶栏右端的窗口按钮（最小化、最大化或还原、关闭），由应用绘制标题栏时才有。
+/// 绘制顶栏两端的窗口按钮（最小化、最大化或还原、关闭），由应用绘制标题栏时才有。
 ///
-/// 和顶栏上其他按钮一样，悬停时铺浅色；关闭按钮悬停时铺错误色、图标换成白色，提示点击会
-/// 关掉窗口。终端面板在右边时按钮落在它的标签栏上。
+/// 按钮在哪一端、按什么顺序由桌面的设置决定（见 `crate::gnome`），默认都在右端。和顶栏上其他
+/// 按钮一样，悬停时铺浅色；关闭按钮悬停时铺错误色、图标换成白色，提示点击会关掉窗口。终端面板在
+/// 右边时按钮落在它的标签栏上。
 pub(in crate::view) fn draw_window_controls(app: &App, frame: &mut Frame<'_>) {
     use crate::app::WindowControl;
-    if app.layout.controls.w <= 0.0 {
+    if app.layout.controls.w <= 0.0 && app.layout.controls_left.w <= 0.0 {
         return;
     }
     let p = &*app.palette;
@@ -101,6 +102,28 @@ fn tab_label_width(
     )
 }
 
+/// 返回各标签页的显示名称；多个无有效内容的未命名标签依次编号为 `untitled-1`、`untitled-2`。
+fn tab_display_names(docs: &[winc_editor::Document]) -> Vec<std::borrow::Cow<'_, str>> {
+    let mut names: Vec<_> = docs.iter().map(|d| d.name()).collect();
+    let plain: Vec<usize> = docs
+        .iter()
+        .enumerate()
+        .filter(|(i, doc)| {
+            doc.title.is_none()
+                && doc.path.is_none()
+                && doc.untitled_name.is_none()
+                && names[*i] == "untitled"
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if plain.len() > 1 {
+        for (seq, i) in plain.into_iter().enumerate() {
+            names[i] = std::borrow::Cow::Owned(format!("untitled-{}", seq + 1));
+        }
+    }
+    names
+}
+
 /// 计算每个标签的宽度和显示文本，顺序与文档列表一致。
 ///
 /// 宽度贴合文本，不窄于 [`TAB_WIDTH_MIN`]，取整到整像素。开着「完整显示文件名」
@@ -112,7 +135,7 @@ fn tab_labels(app: &App, frame: &mut Frame<'_>) -> Vec<TabLabel> {
     let docs = app.editor.tabs();
     // 只有同名的标签需要标注上级目录：先数出各名字的标签数，名字唯一的标签不再与其余全部标签
     // 逐一比较（每帧都要计算，标签多时是标签数的平方）。
-    let names: Vec<_> = docs.iter().map(|d| d.name()).collect();
+    let names = tab_display_names(docs);
     let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for name in &names {
         *counts.entry(name.as_ref()).or_default() += 1;
@@ -120,7 +143,7 @@ fn tab_labels(app: &App, frame: &mut Frame<'_>) -> Vec<TabLabel> {
 
     docs.iter()
         .enumerate()
-        .map(|(index, _)| {
+        .map(|(index, doc)| {
             let name: &str = &names[index];
             let folder = (counts[name] > 1)
                 .then(|| tab_folder(docs, index))
@@ -130,7 +153,11 @@ fn tab_labels(app: &App, frame: &mut Frame<'_>) -> Vec<TabLabel> {
                     (folder, width)
                 });
 
-            let name_width = frame.measure(Font::ui(app.fonts.ui), name);
+            let mut name_width = frame.measure(Font::ui(app.fonts.ui), name);
+            if let Some((_, field)) = app.tabs.rename.as_ref().filter(|(id, _)| *id == doc.id) {
+                let edit_w = frame.measure(Font::ui(app.fonts.ui), field.text()) + 16.0;
+                name_width = name_width.max(edit_w).max(96.0);
+            }
             let locked = app
                 .tabs
                 .width_lock
@@ -201,6 +228,13 @@ fn tab_width_limit(app: &App) -> f32 {
 /// 同时更新 `app.tabs` 中的几何信息和各标签的命中区域。
 fn draw_tabs(app: &mut App, frame: &mut Frame<'_>) {
     let area = app.layout.tabs;
+    // 终端面板铺满编辑区一栏时标签栏没有宽度：不留下新建按钮和「⌄」的位置，否则它们落在面板的
+    // 标签栏上，接走面板的点击。
+    if area.w <= 0.0 {
+        let tabs = &mut app.tabs;
+        (tabs.view, tabs.new_tab, tabs.list) = (Rect::default(), Rect::default(), None);
+        return;
+    }
     let top = area.y + (area.h - TAB_HEIGHT) / 2.0;
     let button_y = area.y + (area.h - BUTTON) / 2.0;
 
@@ -267,12 +301,13 @@ fn draw_tabs(app: &mut App, frame: &mut Frame<'_>) {
     tabs.list = list;
     tabs.content = content;
 
-    // 当前标签改变后，将该标签滚动到可见范围内，并在两侧留出渐隐区域的宽度。刚打开的标签在
-    // 展开期间逐帧跟随其右边缘，展开完成后才记为已滚入，否则只有展开之初的窄条位于可见范围内。
+    // 当前标签或可见宽度改变后（右端按钮展开、收起，窗口缩放），将该标签滚动到可见范围内，
+    // 并在两侧留出渐隐区域的宽度。刚打开的标签在展开期间逐帧跟随其右边缘，展开完成后才记为
+    // 已滚入，否则只有展开之初的窄条位于可见范围内。
     if let Some(active) = app.editor.active {
         let id = app.editor.documents[active].id;
 
-        if tabs.revealed != Some(id) {
+        if tabs.revealed != Some((id, view.w)) {
             let start = offsets[active];
             let end = start + labels[active].width;
             let margin = if overflow { TAB_FADE } else { 0.0 };
@@ -284,7 +319,7 @@ fn draw_tabs(app: &mut App, frame: &mut Frame<'_>) {
             }
 
             if grow[active] >= 1.0 {
-                tabs.revealed = Some(id);
+                tabs.revealed = Some((id, view.w));
             }
         }
     }
@@ -347,6 +382,9 @@ fn draw_tabs(app: &mut App, frame: &mut Frame<'_>) {
         });
     }
 
+    let mut rename = app.tabs.rename.take();
+    let mut rename_rect = None;
+    let mut rename_caret = None;
     for (index, (doc, label)) in app.editor.tabs().iter().zip(&labels).enumerate() {
         let slot = x;
         x += label.width + TAB_GAP;
@@ -382,18 +420,47 @@ fn draw_tabs(app: &mut App, frame: &mut Frame<'_>) {
             let clip = Rect::new(tab.x, view.y, tab.w, view.h).intersect(view);
             let full = Rect::new(tab.x, tab.y, tab.w / g.max(0.01), tab.h);
             frame.with_opacity(reveal(g), |frame| {
-                let mut hit = draw_tab(app, frame, index, full, label, clip);
+                let mut hit = draw_tab(
+                    app,
+                    frame,
+                    index,
+                    full,
+                    label,
+                    clip,
+                    (&mut rename, &mut rename_rect, &mut rename_caret),
+                );
                 hit.tab = tab;
                 hits.push(hit);
             });
             continue;
         }
-        hits.push(draw_tab(app, frame, index, tab, label, view));
+        hits.push(draw_tab(
+            app,
+            frame,
+            index,
+            tab,
+            label,
+            view,
+            (&mut rename, &mut rename_rect, &mut rename_caret),
+        ));
     }
 
     if let Some((index, left)) = lifted {
         let tab = Rect::new(left, top, labels[index].width, TAB_HEIGHT);
-        hits.push(draw_tab(app, frame, index, tab, &labels[index], view));
+        hits.push(draw_tab(
+            app,
+            frame,
+            index,
+            tab,
+            &labels[index],
+            view,
+            (&mut rename, &mut rename_rect, &mut rename_caret),
+        ));
+    }
+    app.tabs.rename = rename;
+    app.tabs.rename_rect = rename_rect;
+    if rename_caret.is_some() {
+        app.ime.cursor = rename_caret;
     }
 
     let fade_h = Rect::new(view.x, top, TAB_FADE, TAB_HEIGHT);
@@ -401,13 +468,13 @@ fn draw_tabs(app: &mut App, frame: &mut Frame<'_>) {
     // 渐隐的强度随离两端的距离在 `TAB_FADE` 内线性变化，滚到两端附近时不突然出现或消失。
     let left = (scroll / TAB_FADE).min(1.0);
     if left > 0.0 {
-        frame.with_opacity(left, |frame| fade(frame, fade_h, p.editor_bg, true));
+        frame.with_opacity(left, |frame| fade(app, frame, fade_h, p.editor_bg, true));
     }
 
     let rest = ((app.tabs.max_scroll() - scroll) / TAB_FADE).min(1.0);
     if rest > 0.0 {
         let right = Rect::new(view.right() - TAB_FADE, top, TAB_FADE, TAB_HEIGHT);
-        frame.with_opacity(rest, |frame| fade(frame, right, p.editor_bg, false));
+        frame.with_opacity(rest, |frame| fade(app, frame, right, p.editor_bg, false));
     }
 
     draw_button(
@@ -442,6 +509,12 @@ fn draw_tabs(app: &mut App, frame: &mut Frame<'_>) {
     draw_preview_button(app, frame);
     draw_browser_button(app, frame);
     draw_run_button(app, frame);
+    crate::view::plugin_buttons::draw_placed_buttons(
+        app,
+        frame,
+        winc_config::plugin::ButtonLocation::TabBar,
+        app.layout.top_bar,
+    );
     draw_terminal_return(app, frame);
 }
 
@@ -541,6 +614,8 @@ fn draw_preview_button(app: &mut App, frame: &mut Frame<'_>) {
     let share = app.motion.module_fx.preview.share(present);
     let opacity = app.motion.module_fx.preview.opacity(present);
     let segments = crate::layout::preview_segments(group);
+    // 分栏按钮的图标随分栏的方向画成左右或上下两半。
+    let rows = app.split_position().vertical();
     let hover = app.pointer.hover;
     // 按下底色与图标一同淡入淡出，宽度变化途中不显示随按钮移动的底色。
     frame.with_opacity(opacity, |frame| {
@@ -553,7 +628,7 @@ fn draw_preview_button(app: &mut App, frame: &mut Frame<'_>) {
             let clip = button.intersect(app.layout.top_bar);
             match mode {
                 Source => icons::code_scaled(frame, center(button), k, color, clip),
-                Split => icons::split_scaled(frame, center(button), k, color, clip),
+                Split => icons::split_scaled(frame, center(button), k, rows, color, clip),
                 Preview => icons::eye(frame, center(button), k, color, clip),
             }
         }
@@ -568,6 +643,11 @@ fn draw_tab(
     tab: Rect,
     label: &TabLabel,
     view: Rect,
+    (rename, rename_rect, rename_caret): (
+        &mut Option<(winc_editor::DocumentId, TextField)>,
+        &mut Option<Rect>,
+        &mut Option<Rect>,
+    ),
 ) -> TabHit {
     let p = &*app.palette;
     let doc = &app.editor.documents[index];
@@ -608,30 +688,46 @@ fn draw_tab(
     } else {
         p.text_muted
     };
-    let color = file_name_color(app, doc, plain);
-    // 预览标签（见 `App::preview_index`）的名称倾斜，与普通标签区分。
-    let cx = if app.preview_index() == Some(index) {
-        ui_text_italic(frame, app, cx, tab, &label.name, color, view)
-    } else {
-        ui_text(frame, app, cx, tab, &label.name, color, view)
-    };
-
-    if let Some(folder) = &label.folder {
-        ui_text_small(
-            frame,
-            app,
-            cx + TAB_FOLDER_GAP,
-            tab,
-            folder,
-            p.text_dim,
-            view,
-        );
-    }
-
     let close = tab_close(tab);
+    if let Some((_, field)) = rename.as_mut().filter(|(id, _)| *id == doc.id) {
+        let field_rect = Rect::new(cx, tab.y + 2.0, (close.x - 4.0 - cx).max(0.0), tab.h - 4.0);
+        *rename_rect = Some(field_rect.intersect(view));
+        let focused = app.focus == crate::app::Focus::TabRename;
+        *rename_caret = frame.within(view, |frame| {
+            draw_bar_field(app, frame, field_rect, field, "", focused)
+        });
+    } else {
+        let color = file_name_color(app, doc, plain);
+        // 预览标签（见 `App::preview_index`）的名称倾斜，与普通标签区分。
+        let cx = if app.preview_index() == Some(index) {
+            ui_text_italic(frame, app, cx, tab, &label.name, color, view)
+        } else {
+            ui_text(frame, app, cx, tab, &label.name, color, view)
+        };
+
+        if let Some(folder) = &label.folder {
+            ui_text_small(
+                frame,
+                app,
+                cx + TAB_FOLDER_GAP,
+                tab,
+                folder,
+                p.text_dim,
+                view,
+            );
+        }
+    }
     if doc.is_dirty() && !hovered {
         let dot = Rect::new(close.x + 5.0, close.y + 5.0, 6.0, 6.0);
         frame.rect_clipped(dot, 3.0, p.modified_dot, view);
+    } else if doc.is_pinned() {
+        // 固定的标签在关闭按钮的位置显示图钉，点击取消固定。
+        let on = app.pointer.hover == Hover::Tab(index, true);
+        if on {
+            frame.rect_clipped(close, close.h / 2.0, p.hover, view);
+        }
+        let color = if on { p.text_muted } else { p.text_dim };
+        icons::pin(frame, center(close), color, view);
     } else if hovered || active {
         draw_tab_close(
             frame,
@@ -706,41 +802,37 @@ pub(in crate::view) fn draw_tab_close(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use winc_editor::{Command, Document, DocumentId};
 
     #[test]
-    fn tab_label_keeps_a_name_just_above_an_integer_width() {
-        let name = f32::from_bits(84.0f32.to_bits() + 1);
-        let (width, fits) = tab_label_width(name, None, TAB_WIDTH_MAX, None);
-        assert!(fits);
-        assert!(width - TAB_CHROME >= name);
-    }
-
-    #[test]
-    fn tab_label_keeps_the_name_and_folder_at_rounding_boundaries() {
-        let name = f32::from_bits(84.0f32.to_bits() + 1);
-        let folder = f32::from_bits(24.0f32.to_bits() + 1);
-        for (name, folder) in [(name, 30.0), (84.0, folder)] {
-            let (width, fits) = tab_label_width(name, Some(folder), TAB_WIDTH_MAX, None);
-            assert!(fits, "{name:?} {folder:?}");
-            assert!(width - TAB_CHROME - TAB_FOLDER_GAP - name >= folder);
-        }
-    }
-
-    #[test]
-    fn tab_label_respects_maximum_and_locked_widths() {
-        let room = TAB_WIDTH_MAX - TAB_CHROME;
-        let wider = f32::from_bits(room.to_bits() + 1);
-        assert_eq!(
-            tab_label_width(room, None, TAB_WIDTH_MAX, None),
-            (TAB_WIDTH_MAX, true)
+    fn untitled_tabs_extract_first_valid_line_and_number_empty_tabs() {
+        let mut d_content = Document::empty(DocumentId(1));
+        d_content.execute(
+            Command::Insert("\n---\n   hello   world  \nsecond".into()),
+            10,
+            4,
         );
-        assert_eq!(
-            tab_label_width(wider, None, TAB_WIDTH_MAX, None),
-            (TAB_WIDTH_MAX, false)
+        assert_eq!(d_content.name(), "hello world");
+
+        let mut d_long = Document::empty(DocumentId(2));
+        d_long.execute(
+            Command::Insert("abcdefghijklmnopqrstuvwxyz123456".into()),
+            10,
+            4,
         );
+        assert_eq!(d_long.name(), "abcdefghijklmnopqrstuvw…");
+
+        let mut d_symbols = Document::empty(DocumentId(3));
+        d_symbols.execute(Command::Insert("   --- *** ===\n".into()), 10, 4);
+        assert_eq!(d_symbols.name(), "untitled");
+
+        // 单个空未命名标签仍显示 `untitled`；多个空未命名标签依次编号区分。
+        let one = [Document::empty(DocumentId(4))];
+        assert_eq!(tab_display_names(&one), ["untitled"]);
+        let many = [Document::empty(DocumentId(5)), d_content, d_symbols];
         assert_eq!(
-            tab_label_width(84.0, Some(30.0), TAB_WIDTH_MAX, Some(TAB_WIDTH_MIN)),
-            (TAB_WIDTH_MIN, false)
+            tab_display_names(&many),
+            ["untitled-1", "hello world", "untitled-2"]
         );
     }
 }

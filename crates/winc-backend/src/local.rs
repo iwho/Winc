@@ -1,4 +1,5 @@
-//! 只作用于本机文件的基础操作：原子替换用的临时文件、落盘和改名。
+//! 只作用于本机文件的基础操作：原子替换用的临时文件、落盘和改名，以及关闭后删除的临时文件和
+//! 按偏移写入。
 //!
 //! 参数是本机路径和已打开的本机文件，不接受虚拟路径；[`fs::save`](crate::fs::save) 的本机实现
 //! 和只访问本机的调用方（配置、备份）使用。
@@ -7,8 +8,6 @@
 mod tests;
 
 mod desktop;
-#[cfg(test)]
-pub(crate) use desktop::TEST_DESKTOP;
 pub(crate) use desktop::is_desktop;
 
 use std::borrow::Cow;
@@ -91,6 +90,77 @@ pub(crate) fn delete_on_close(path: &Path) {
     let _ = path;
 }
 
+/// 在 `dir` 中新建一个只有本进程使用的临时文件，以读写方式打开并返回。
+///
+/// 文件在最后一个句柄关闭时由系统删除，进程异常退出也不会留下：Unix 上新建后立即删除目录项，
+/// 已打开的句柄仍可读写；Windows 上带 `FILE_FLAG_DELETE_ON_CLOSE` 打开。`dir` 不存在时先建立。
+///
+/// # Errors
+///
+/// 无法建立目录、新建文件或删除目录项时返回对应的错误。
+pub fn scratch_file(dir: &Path) -> std::io::Result<std::fs::File> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    /// 本进程内新建的序号，同一纳秒内新建多个时名字也不同。
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    std::fs::create_dir_all(dir)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!(".winc-{}-{stamp}-{serial}", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        /// `GENERIC_READ | GENERIC_WRITE | DELETE`：关闭后删除要求有删除权限。
+        const ACCESS: u32 = 0x8000_0000 | 0x4000_0000 | 0x0001_0000;
+        /// `FILE_FLAG_DELETE_ON_CLOSE`。
+        const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        /// 允许别人读、写、删除（`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`）。
+        const SHARE_ALL: u32 = 0x7;
+        options
+            .access_mode(ACCESS)
+            .share_mode(SHARE_ALL)
+            .custom_flags(DELETE_ON_CLOSE);
+    }
+    let file = options.open(&path)?;
+    #[cfg(unix)]
+    std::fs::remove_file(&path)?;
+    Ok(file)
+}
+
+/// 把 `buf` 整个写到 `file` 中字节偏移 `offset` 处，不依赖文件当前的读写位置：同一文件的其他
+/// 句柄同时按偏移读取时，写入的位置不受影响。Windows 上写入后读写位置随之移动。
+///
+/// # Errors
+///
+/// 与系统的按偏移写入（Unix 的 `pwrite`，Windows 的 `seek_write`）相同。
+pub fn write_at(file: &std::fs::File, mut offset: u64, mut buf: &[u8]) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        #[cfg(unix)]
+        let written = std::os::unix::fs::FileExt::write_at(file, buf, offset);
+        #[cfg(windows)]
+        let written = std::os::windows::fs::FileExt::seek_write(file, buf, offset);
+        match written {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                buf = &buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// 在 `dir` 里为名为 `name` 的文件新建原子写入用的临时文件，返回路径和打开的文件。
 ///
 /// 临时文件名带随机后缀，以 `create_new` 只新建、不跟随符号链接：目录别人也能写时，对方预先放
@@ -144,21 +214,42 @@ pub fn create_temporary(
 ///
 /// macOS 上标准库的 `sync_all` 使用 `F_FULLFSYNC`，要等磁盘控制器清空写缓存，外置磁盘和网络卷上
 /// 明显更慢，因此改用只保证写入顺序的 `F_BARRIERFSYNC`：断电后磁盘上是完整的旧文件或新文件。
+/// SMB 等网络卷不支持这两个命令时改用 `fsync`。
 ///
 /// # Errors
 ///
-/// `sync_all` 失败时返回对应的 `io::Error`。
+/// 同步失败（不支持完整同步的卷除外）时返回对应的 `io::Error`。
 #[cfg(target_vendor = "apple")]
-// 本函数只有对 `libc::fcntl` 的一次调用需要 `unsafe`，因此只在此处放开 `unsafe_code`。
+// 本函数只有对 `libc::fcntl` 和 `libc::fsync` 的调用需要 `unsafe`，因此只在此处放开 `unsafe_code`。
 #[allow(unsafe_code)]
 pub fn sync_file(file: &std::fs::File) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
     // SAFETY: 参数是 `file` 持有的有效文件描述符和整数命令，不涉及指针；`file` 在调用期间被借用，
     // 描述符不会被关闭。调用失败时只返回 -1。
-    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } == 0 {
+    if unsafe { libc::fcntl(fd, libc::F_BARRIERFSYNC) } == 0 {
         return Ok(());
     }
-    file.sync_all()
+    sync_fallback(file.sync_all(), || {
+        // SAFETY: 同上，`fsync` 只接收有效的文件描述符，失败时返回 -1 并设置 `errno`。
+        match unsafe { libc::fsync(fd) } {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    })
+}
+
+/// `full` 是 `sync_all`（`F_FULLFSYNC`）的结果：文件系统不支持它（`ENOTSUP`）时改用 `fsync`；
+/// 其他错误（如 `EIO`）照常返回。
+#[cfg(target_vendor = "apple")]
+fn sync_fallback(
+    full: std::io::Result<()>,
+    fsync: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match full {
+        Err(e) if e.raw_os_error() == Some(libc::ENOTSUP) => fsync(),
+        other => other,
+    }
 }
 
 /// 把文件内容写入磁盘，保证其后的 `rename` 不会先于文件内容持久化。

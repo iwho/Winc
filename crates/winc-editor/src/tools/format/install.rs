@@ -85,6 +85,13 @@ const INSTALLS: &[Install] = &[
         package: Some(Package::Node("@biomejs/biome")),
     },
     Install {
+        program: "oxfmt",
+        ways: &[way("npm", "npm install --global oxfmt")],
+        note: None,
+        url: "https://oxc.rs/docs/guide/usage/formatter.html",
+        package: Some(Package::Node("oxfmt")),
+    },
+    Install {
         program: "eslint",
         ways: &[way("npm", "npm init @eslint/config@latest")],
         note: Some(|| t!("format-install-note-eslint")),
@@ -171,6 +178,13 @@ const INSTALLS: &[Install] = &[
         ways: &[way("brew", "brew install google-java-format")],
         note: None,
         url: "https://github.com/google/google-java-format",
+        package: None,
+    },
+    Install {
+        program: "fantomas",
+        ways: &[way("dotnet", "dotnet tool install -g fantomas")],
+        note: None,
+        url: "https://fsprojects.github.io/fantomas/docs/end-users/GettingStarted.html",
         package: None,
     },
     Install {

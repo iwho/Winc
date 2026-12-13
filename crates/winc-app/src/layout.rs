@@ -16,14 +16,14 @@ use crate::theme::*;
 
 mod dialog;
 mod overlays;
+mod plugin_input;
 mod settings;
-#[cfg(test)]
-mod tests;
 mod workspace;
 mod wrap;
 
 pub use dialog::*;
 pub use overlays::*;
+pub use plugin_input::*;
 pub use settings::*;
 pub use workspace::panel::*;
 pub use workspace::sidebar::*;
@@ -47,17 +47,23 @@ pub struct Layout {
     pub project_windows: Rect,
     /// 文件视图底部的大纲：标题行连同展开时的符号列表；不在文件视图时为空。
     pub outline: Rect,
+    /// 文件树上方的过滤框；关着时为空。
+    pub tree_filter: Rect,
     /// 侧栏和编辑区之间可拖动的分隔条。
     pub splitter: Rect,
     /// 侧栏开关按钮：固定在红绿灯右侧，侧栏展开、收起时都不动。
     pub sidebar_button: Rect,
     /// 编辑区卡片顶部的顶栏。
     pub top_bar: Rect,
-    /// 顶栏右端的窗口按钮（最小化、最大化、关闭），由应用绘制标题栏时才有，否则为空矩形；由
+    /// 顶栏左端的窗口按钮：跟随桌面设置放在左边时才有（见 `crate::gnome`），否则为空矩形；由
     /// `App::relayout` 放置。
+    pub controls_left: Rect,
+    /// 顶栏右端的窗口按钮，由应用绘制标题栏时才有，否则为空矩形；由 `App::relayout` 放置。
     pub controls: Rect,
     /// 顶栏中放置标签和新建按钮的区域。
     pub tabs: Rect,
+    /// 前台窗格标签栏下方的插件工具栏，没有可见按钮时高度为 0。
+    pub plugin_toolbar: Rect,
     /// 标签栏右端切换「源代码 / 分栏 / 预览」的三个按钮（仅 SVG 等可预览的文件有，见
     /// [`preview_segments`]）；没有时为空矩形，由 `App::relayout` 放置。
     pub preview: Rect,
@@ -81,8 +87,12 @@ pub struct Layout {
     pub text: Rect,
     /// 编辑区右侧的缩略图；没有显示时宽度为 0。
     pub minimap: Rect,
+    /// 缩略图中一行的高度（逻辑像素）：[`MINIMAP_ROW`] 向下取整到整物理像素，至少两个物理像素。
+    pub minimap_row_height: f32,
     /// 悬浮在编辑区右上角的查找条，展开替换时为两行高；关闭时尺寸为 0。
     pub search: Rect,
+    /// 查找条第一行（查找输入框所在的一行）的高度，随查找文字的行数增高，关闭时为 0。
+    pub search_find_h: f32,
     /// 快速打开面板（⌘P）：输入框加结果列表；关闭时尺寸为 0。
     pub picker: Rect,
     /// 窗口底部的状态栏。
@@ -94,6 +104,10 @@ pub struct Layout {
     pub terminal: Rect,
     /// 编辑区和终端面板之间的间距：面板在下方时上下拖动调整高度，在右侧时左右拖动调整宽度。
     pub terminal_divider: Rect,
+    /// 默认位置另一侧的终端面板卡片，关闭时尺寸为 0。
+    pub other_terminal: Rect,
+    /// 编辑区和另一侧终端面板之间的间距，拖动时调整该面板尺寸。
+    pub other_terminal_divider: Rect,
     /// 编辑区一栏（顶栏那一行连同下面的编辑区），终端面板最大化时铺满这一栏；面板关闭时尺寸
     /// 为 0。
     pub column: Rect,
@@ -109,20 +123,21 @@ impl Layout {
     /// - `width`、`height`：窗口的逻辑大小。
     /// - `panel_width`：侧栏完全展开时的宽度。
     /// - `shown`：侧栏露出的比例，0 为隐藏，1 为完全展开，动画中介于两者之间。
-    /// - `search_rows`：查找条的行数，0 为关闭，1 为只有查找，2 为查找加替换。
-    /// - `picker_rows`：快速打开面板的结果行数，0 为关闭。
+    /// - `search_rows`：查找条两行的高度（查找一行，替换一行），关闭时都为 0，不展开替换时
+    ///   第二项为 0。
     /// - `gutter_width`：行号栏的宽度。
     /// - `status_height`：窗口底部留给状态栏的高度。
+    /// - `left_end`：应用在顶栏左端绘制的窗口按钮的右端，左端没有按钮时为 0。
     #[allow(clippy::too_many_arguments)]
     pub fn compute(
         width: f32,
         height: f32,
         panel_width: f32,
         shown: f32,
-        search_rows: usize,
-        picker_rows: usize,
+        search_rows: (f32, f32),
         gutter_width: f32,
         status_height: f32,
+        left_end: f32,
     ) -> Layout {
         let window = Rect::new(0.0, 0.0, width, height);
         let status = Rect::new(0.0, height - status_height, width, status_height);
@@ -130,8 +145,10 @@ impl Layout {
 
         // 取整：拖动分隔条时宽度来自鼠标位置，可能是小数。`visible_w` 已取整；若 `full_w` 不取整，
         // 两者的小数差会计入侧栏起点，拖动时整个侧栏随鼠标左右抖动。
+        let min_w = min_panel_width(left_end);
         let full_w = panel_width
-            .min((width - 320.0).max(MIN_PANEL_WIDTH))
+            .max(min_w)
+            .min((width - 320.0).max(min_w))
             .round();
         let visible_w = (full_w * shown.clamp(0.0, 1.0)).round();
         let side_x = visible_w - full_w;
@@ -166,7 +183,7 @@ impl Layout {
         // 侧栏展开时开关右边是视图切换图标（`view_tabs`）。
         let button_y = m + (TOP_BAR - BUTTON) / 2.0;
         let sidebar_button = Rect::new(
-            first_button_x(icons::SIDEBAR_WIDTH),
+            first_button_x(icons::SIDEBAR_WIDTH, left_end),
             button_y,
             BUTTON,
             BUTTON,
@@ -189,24 +206,14 @@ impl Layout {
             editor.h,
         );
 
-        let search = if search_rows > 0 {
+        let search = if search_rows.0 > 0.0 {
             let w = SEARCH_WIDTH.min(editor.w - 48.0).max(0.0);
             Rect::new(
                 editor.right() - SCROLLBAR_HIT - 8.0 - w,
                 editor.y + 8.0,
                 w,
-                search_rows as f32 * BAR_HEIGHT,
+                search_rows.0 + search_rows.1,
             )
-        } else {
-            Rect::default()
-        };
-
-        let picker = if picker_rows > 0 {
-            // 面板宽度以编辑区为基准，左右合计留出 48 像素（与查找条相同）；窄窗口下随编辑区收窄。
-            let w = PICKER_WIDTH.min(editor.w - 48.0).max(0.0);
-            let h = BAR_HEIGHT + picker_rows as f32 * PICKER_ROW + 2.0 * PICKER_PAD;
-            let x = (editor.x + (editor.w - w) / 2.0).round();
-            Rect::new(x, editor.y + 8.0, w, h)
         } else {
             Rect::default()
         };
@@ -218,11 +225,14 @@ impl Layout {
             tree,
             project_windows: Rect::default(),
             outline: Rect::default(),
+            tree_filter: Rect::default(),
             splitter,
             sidebar_button,
             top_bar,
             controls: Rect::default(),
+            controls_left: Rect::default(),
             tabs,
+            plugin_toolbar: Rect::default(),
             preview: Rect::default(),
             browser: Rect::default(),
             run_file: Rect::default(),
@@ -233,15 +243,55 @@ impl Layout {
             gutter,
             text,
             minimap: Rect::default(),
+            minimap_row_height: MINIMAP_ROW,
             search,
-            picker,
+            search_find_h: search_rows.0,
+            picker: Rect::default(),
             status,
             terminal: Rect::default(),
             terminal_divider: Rect::default(),
+            other_terminal: Rect::default(),
+            other_terminal_divider: Rect::default(),
             column: Rect::default(),
             git_panel: Rect::default(),
             git_divider: Rect::default(),
         }
+    }
+
+    /// 在前台窗格的编辑区上沿留出插件工具栏，保持编辑区下沿不变。
+    pub(crate) fn reserve_plugin_toolbar(&mut self) {
+        let editor = self.editor;
+        let h = PLUGIN_TOOLBAR_HEIGHT.min(editor.h);
+        if h <= 0.0 || editor.w <= 0.0 {
+            return;
+        }
+        self.plugin_toolbar = Rect::new(editor.x, editor.y, editor.w, h);
+        for content in [&mut self.editor, &mut self.gutter, &mut self.text] {
+            content.y += h;
+            content.h -= h;
+        }
+        if self.search.h > 0.0 {
+            self.search.y += h;
+        }
+    }
+
+    /// 将快速打开面板放在窗口中央，`top` 为上方栏位的下沿。
+    pub(crate) fn place_picker(&mut self, rows: usize, top: f32) {
+        let window = self.window;
+        let w = PICKER_WIDTH.min(window.w - 48.0).max(0.0);
+        let h = BAR_HEIGHT + rows as f32 * PICKER_ROW + 2.0 * PICKER_PAD;
+        let x = (window.x + (window.w - w) / 2.0).round();
+        self.picker = Rect::new(x, top + 8.0, w, h);
+    }
+
+    /// 返回查找条中各部件的位置（见 [`SearchParts`]）。
+    pub fn search_parts(&self) -> SearchParts {
+        SearchParts::new(self.search, self.search_find_h)
+    }
+
+    /// 返回缩略图容纳的显示行数，包含底部部分可见的一行。
+    pub fn minimap_visible_rows(&self) -> usize {
+        (self.minimap.h / self.minimap_row_height).ceil() as usize
     }
 }
 
@@ -360,7 +410,7 @@ pub fn scrollbar_thumb(track: Rect, scroll: f32, content: f32) -> Option<Rect> {
 /// 也不超出滚动条的可点击区域（[`SCROLLBAR_HIT`]）。
 pub const GIT_LANE: (f32, f32) = (11.0, 3.0);
 
-/// 概览标尺中查找结果、选中文字出现位置与书签一列标记的参数（离轨道右边的距离，宽度），
+/// 概览标尺中诊断、查找结果、选中文字出现位置与书签一列标记的参数（离轨道右边的距离，宽度），
 /// 逻辑像素。
 ///
 /// 宽度与 [`GIT_LANE`] 相同，居中于滑块所在的一列；该列绘制为圆头，
@@ -393,6 +443,11 @@ impl Ruler {
             clip: track,
             total: total.max(1),
         }
+    }
+
+    /// 轨道上 1 逻辑像素对应的显示行数，向上取整，至少为 1。
+    pub fn rows_per_pixel(&self) -> usize {
+        (self.total as f32 / self.height.max(1.0)).ceil().max(1.0) as usize
     }
 
     /// 第 `row` 个显示行的上沿在轨道上的位置。
@@ -493,6 +548,10 @@ pub enum Scrollbar {
     TreeHorizontal,
     /// 全局搜索结果列表的竖直滚动条。
     Panel,
+    /// 快速打开面板、位置浮窗等选择面板的结果列表的竖直滚动条。
+    Picker,
+    /// 「在文件中查找」对话框或底部「搜索」标签中结果列表的竖直滚动条。
+    SearchResults,
     /// 提交视图改动列表的竖直滚动条。
     Commit,
     /// 文件视图底部大纲符号列表的竖直滚动条。
@@ -522,6 +581,8 @@ pub enum Scrollbar {
     TableHorizontal,
     /// 设置页（含快捷键列表）的竖直滚动条。
     Settings,
+    /// 设置浮层的分类列表滚动条。
+    SettingsNav,
 }
 
 /// 返回缩略图最上方显示的行：`total` 行超出 `shown` 行时，随滚动位置 `scroll`（最大为 `max`）

@@ -15,9 +15,11 @@ use winc_core::text::{self, MAX_LINE_CHARS};
 use winc_core::wrap::Breaks;
 use winc_syntax::{Highlighter, Language};
 
-use crate::document::{STICKY_HIGHLIGHT_BUDGET, rope_starts_quoted};
+use crate::document::rope_starts_quoted;
 use crate::editing::folding::line_breaks;
 use crate::editing::scopes::{self, FoldRange, Scope, ScopeMemo};
+
+mod layout;
 
 /// 改动前后各自保留的未改动行数（行）。
 ///
@@ -122,9 +124,7 @@ impl DiffSide {
     ) -> (Vec<Scope>, bool) {
         // 判断块是否在字符串中，需要 `rows` 及其下方 `SCAN_DOWN` 行的高亮状态，先推算到那里。
         let last = rows.last().copied().unwrap_or(0) + scopes::SCAN_DOWN;
-        let settled = (self.highlighter)
-            .state_at(&self.text, last, STICKY_HIGHLIGHT_BUDGET)
-            .is_some();
+        let settled = (self.highlighter).prepare(&self.text, last);
         let language = self.highlighter.language();
         let (text, highlighter) = (&self.text, &mut self.highlighter);
         let mut quoted = |line| rope_starts_quoted(highlighter, text, line);
@@ -207,6 +207,21 @@ pub fn marks_cover_line(chars: &[char], marks: &[Range<usize>]) -> bool {
     true
 }
 
+/// 返回改动 `mark` 在行 `chars` 中实际绘制的字符区间；没有可绘制的部分时返回 `None`。
+///
+/// 改动含非空白字符时去掉首尾的空白，底色只衬在文字下面，不拖着相邻的空白；只含空白的改动
+/// （新增、删除了空格或缩进）原样绘制，否则这类改动没有任何标记。区间超出行尾的部分截去。
+pub fn mark_span(chars: &[char], mark: &Range<usize>) -> Option<Range<usize>> {
+    let end = mark.end.min(chars.len());
+    let text = chars.get(mark.start..end)?;
+    let first = text.iter().position(|c| !c.is_whitespace());
+    let last = text.iter().rposition(|c| !c.is_whitespace());
+    match first.zip(last) {
+        Some((first, last)) => Some(mark.start + first..mark.start + last + 1),
+        None => (!text.is_empty()).then_some(mark.start..end),
+    }
+}
+
 /// 一段改动中两侧逐行的逐词标记：`old[i]` 是该段改动左侧第 `i` 行中改动的字符区间。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InlineMarks {
@@ -229,16 +244,22 @@ pub struct Compared {
     hunks: Vec<LineHunk>,
     inline: Vec<Option<InlineMarks>>,
     keys: Vec<u64>,
+    indent_heuristic: bool,
 }
 
 impl Compared {
-    /// 比较 `old` 和 `new`。
+    /// 比较 `old` 和 `new`（默认启用缩进启发式）。
+    pub fn new(old: &Rope, new: &Rope) -> Compared {
+        Self::new_with(old, new, true)
+    }
+
+    /// 比较 `old` 和 `new`，`indent_heuristic` 为真时按缩进启发式切分纯新增/纯删除。
     ///
     /// 按块提交用的 key 直接由比较时切分的行计算（切分方式同 `diff::pick_changes`），不必把每段
     /// 改动的每一行另行复制为 `String`。
-    pub fn new(old: &Rope, new: &Rope) -> Compared {
+    pub fn new_with(old: &Rope, new: &Rope, indent_heuristic: bool) -> Compared {
         let (a, b) = (old.to_string(), new.to_string());
-        let hunks = diff::line_hunks(&a, &b);
+        let hunks = diff::line_hunks_with(&a, &b, indent_heuristic);
         let inline = hunks.iter().map(|h| inline_marks(old, new, h)).collect();
         let (la, lb) = (diff::lines(&a), diff::lines(&b));
         let keys = hunks
@@ -254,7 +275,13 @@ impl Compared {
             hunks,
             inline,
             keys,
+            indent_heuristic,
         }
+    }
+
+    /// 返回计算该结果时使用的缩进启发式开关。
+    pub fn indent_heuristic(&self) -> bool {
+        self.indent_heuristic
     }
 }
 
@@ -262,7 +289,7 @@ impl Compared {
 ///
 /// 从差异中取出后单独持有：绘制时需要同时修改差异两侧的着色状态。
 #[derive(Debug, Clone)]
-pub struct UnifiedMap(Vec<(f64, [f64; 2])>);
+pub struct UnifiedMap(Arc<[(f64, [f64; 2])]>);
 
 impl UnifiedMap {
     /// 返回第 `side` 侧显示行 `row` 对应的滚动位置。
@@ -308,6 +335,15 @@ pub struct ReadSelection {
     pub range: (usize, usize),
 }
 
+/// 两个文件的比较来源。版本包含文档标识，关闭再打开时也能判断内容是否需要更新。
+#[derive(Debug)]
+pub struct FilePair {
+    /// 左侧和右侧对应的文档路径。
+    pub paths: [PathBuf; 2],
+    /// 两侧当前显示内容的文档标识和版本，尚未关联文档时为 `None`。
+    pub versions: [Option<(crate::DocumentId, u64)>; 2],
+}
+
 /// 并排差异视图。
 #[derive(Debug)]
 pub struct DiffView {
@@ -315,6 +351,8 @@ pub struct DiffView {
     pub old: DiffSide,
     /// 右侧：改动后的内容。
     pub new: DiffSide,
+    /// 文件比较的两侧来源。
+    pub file_pair: Option<FilePair>,
     /// 各段改动，按位置排列。
     pub hunks: Vec<LineHunk>,
     /// 每段改动的逐词标记，下标同 `hunks`；纯新增、纯删除、超过 `INLINE_LIMIT` 的改动为 `None`。
@@ -329,17 +367,22 @@ pub struct DiffView {
     ///
     /// 界面在该显示行上绘制收起标记。
     pub open_folds: Vec<(usize, usize)>,
-    /// 滚动位置的分段点：每段改动的开头和结尾各一个，（滚动位置，[左侧显示行，右侧显示行]），
-    /// 见 [`DiffView::row_at`]。
-    knots: Vec<(f64, [f64; 2])>,
+    /// 滚动位置的分段点：（滚动位置，[左侧显示行，右侧显示行]）。改动的两端和两侧断行数
+    /// 不同的未改动行各有分段点，见 [`DiffView::row_at`]。绘制时共享此表，避免逐帧复制。
+    knots: Arc<[(f64, [f64; 2])]>,
+    /// 各段改动的起始分段点在 `knots` 中的下标，结束点紧随其后。
+    hunk_knots: Vec<usize>,
     /// 是否折叠长段未改动的内容。
     collapse: bool,
+    /// 是否按缩进启发式切分纯新增/纯删除（`editor.diffIndentHeuristic`）。
+    indent_heuristic: bool,
     /// 是否单栏显示：未改动的行只显示一次，每段改动先排左侧的行，再排右侧的行。
     unified: bool,
-    /// 自动换行的（断行宽度，Tab 宽度），单位是显示列；不换行时为 `None`。
-    ///
-    /// 两侧使用同一宽度：未改动的行两侧断行结果相同、行数相等，滚动位置的换算依赖这一点。
-    wrap: Option<(usize, usize)>,
+    /// 自动换行的（[左侧断行宽度，右侧断行宽度]，Tab 宽度），单位是显示列。
+    /// 单栏时两侧使用较小宽度；不换行时为 `None`。
+    wrap: Option<([usize; 2], usize)>,
+    /// 是否用标签显示不可见的控制字符。
+    render_controls: bool,
     /// 最近一次跳转到的改动序号，以及跳转后的滚动位置。
     ///
     /// 滚动位置未变时，「上一处」「下一处」和当前序号按该记录计算：最后几段改动无法滚动到顶部
@@ -356,10 +399,10 @@ pub struct DiffView {
     ///
     /// 用「»」还原一段改动后，还原的行不再有改动，不应立即被折叠，也不应因此展开整段内容。
     pinned: Option<Range<usize>>,
-    /// 已计算的最长一行的显示宽度缓存：（Tab 宽度，显示列数）。
+    /// 已计算的最长一行的显示宽度缓存：（列宽规则，显示列数）。
     ///
     /// 内容不变时，滚动无需每次重新扫描全文。
-    widest: std::cell::Cell<Option<(usize, usize)>>,
+    widest: std::cell::Cell<Option<(text::CellRule, usize)>>,
     /// 右侧内容所取自的文档版本号（[`crate::Document::revision`]）；右侧是磁盘内容时为
     /// `None`。
     ///
@@ -377,9 +420,7 @@ pub struct DiffView {
     ///
     /// 按块提交时据此找到提交视图中的文件。
     pub repo_path: Option<PathBuf>,
-    /// 历史版本差异对应的文件路径，仅用于显示（见 [`DiffView::file_path`]）。
-    ///
-    /// 历史版本不能按块提交，因此不写入 [`DiffView::repo_path`]。
+    /// 只读快照对应的文件路径，例如历史版本或与自身比较的文件（见 [`DiffView::file_path`]）。
     pub snapshot_path: Option<PathBuf>,
     /// 标题栏上方的提交说明条：差异来自日志里的提交时有。
     pub banner: Option<DiffBanner>,
@@ -411,24 +452,34 @@ impl DiffView {
     ///
     /// 长段未改动的内容默认折叠。
     pub fn new(old: DiffSide, new: DiffSide) -> DiffView {
+        Self::new_with(old, new, true)
+    }
+
+    /// 同 [`DiffView::new`]，按 `indent_heuristic` 决定是否启用缩进启发式。
+    pub fn new_with(old: DiffSide, new: DiffSide, indent_heuristic: bool) -> DiffView {
         let Compared {
             hunks,
             inline,
             keys,
-        } = Compared::new(&old.text, &new.text);
+            ..
+        } = Compared::new_with(&old.text, &new.text, indent_heuristic);
         let mut view = DiffView {
             old,
             new,
+            file_pair: None,
             hunks,
             inline,
             rows: [Vec::new(), Vec::new()],
             hunk_rows: [Vec::new(), Vec::new()],
             fold_rows: Vec::new(),
             open_folds: Vec::new(),
-            knots: Vec::new(),
+            knots: Arc::from([]),
+            hunk_knots: Vec::new(),
             collapse: true,
+            indent_heuristic,
             unified: false,
             wrap: None,
+            render_controls: true,
             focus: None,
             expanded: Vec::new(),
             code_folds: Vec::new(),
@@ -455,12 +506,30 @@ impl DiffView {
     ///
     /// 改动的段数不变时，已展开的折叠保持展开。
     pub fn set_new_text(&mut self, text: Rope) {
-        let compared = Compared::new(&self.old.text, &text);
+        let compared = Compared::new_with(&self.old.text, &text, self.indent_heuristic);
         self.apply(text, compared);
     }
 
     /// 把右侧替换为 `text`；`compared` 是在后台针对同一份 `text` 计算的比较结果。
     pub fn apply(&mut self, text: Rope, compared: Compared) {
+        self.replace_new(text);
+        self.take_compared(compared);
+    }
+
+    /// 替换两侧中给出的一侧或两侧（`None` 的一侧不变）；`compared` 是在后台针对替换后的
+    /// 两侧计算的比较结果。
+    pub fn apply_sides(&mut self, old: Option<Rope>, new: Option<Rope>, compared: Compared) {
+        if let Some(old) = old {
+            self.replace_old(old);
+        }
+        if let Some(new) = new {
+            self.replace_new(new);
+        }
+        self.take_compared(compared);
+    }
+
+    /// 把右侧的文本换成 `text`，更新高亮、折叠和固定显示的行，不重新比较。
+    fn replace_new(&mut self, text: Rope) {
         let first = first_difference(&self.new.text, &text);
         self.new.highlighter.invalidate_from(first);
         self.new.sticky_memo.edited(self.new.revision, first);
@@ -481,12 +550,32 @@ impl DiffView {
         self.new.text = text;
         // 右侧已替换为编辑器中的内容，文件必然存在，即使内容为空。
         self.new.missing = false;
-        self.take_compared(compared);
     }
 
     /// 把左侧替换为 `text` 并重新比较：左侧是暂存区的差异在暂存一段之后使用。
     pub fn set_old_text(&mut self, text: Rope) {
-        let compared = Compared::new(&text, &self.new.text);
+        let compared = Compared::new_with(&text, &self.new.text, self.indent_heuristic);
+        self.replace_old(text);
+        self.take_compared(compared);
+    }
+
+    /// 切换缩进启发式并按新开关重新比较两侧；开关未变时不做任何事。
+    pub fn set_indent_heuristic(&mut self, on: bool) {
+        if self.indent_heuristic == on {
+            return;
+        }
+        self.indent_heuristic = on;
+        let compared = Compared::new_with(&self.old.text, &self.new.text, on);
+        self.take_compared(compared);
+    }
+
+    /// 返回当前视图使用的缩进启发式开关。
+    pub fn indent_heuristic(&self) -> bool {
+        self.indent_heuristic
+    }
+
+    /// 把左侧的文本换成 `text`，更新高亮和折叠，不重新比较。
+    fn replace_old(&mut self, text: Rope) {
         let first = first_difference(&self.old.text, &text);
         self.old.highlighter.invalidate_from(first);
         self.old.sticky_memo.edited(self.old.revision, first);
@@ -496,7 +585,6 @@ impl DiffView {
         self.follow_code_edit(LEFT, first, delta);
         self.old.text = text;
         self.old.missing = false;
-        self.take_compared(compared);
     }
 
     /// 采用一侧替换后的比较结果 `compared`：改动的段数变化时，已展开的折叠和聚焦的改动作废。
@@ -528,6 +616,7 @@ impl DiffView {
         self.collapse = old.collapse;
         self.unified = old.unified;
         self.wrap = old.wrap;
+        self.render_controls = old.render_controls;
         self.keep_blame(old);
         if old.hunks.len() == self.hunks.len() {
             self.expanded = old.expanded.clone();
@@ -542,10 +631,33 @@ impl DiffView {
         self.blamed = [LEFT, RIGHT].map(|s| on && self.side(s).blame.is_some());
     }
 
-    /// 设置自动换行：`wrap` 是（断行宽度，Tab 宽度），单位是显示列，`None` 表示不换行。
+    /// 是否用标签显示不可见的控制字符。
+    pub fn render_controls(&self) -> bool {
+        self.render_controls
+    }
+
+    /// 返回按 `tab_width` 与当前控制字符显示开关构成的列宽规则。
+    pub fn cell_rule(&self, tab_width: usize) -> text::CellRule {
+        text::CellRule::new(tab_width, self.render_controls)
+    }
+
+    /// 设置是否用标签显示不可见的控制字符；开启自动换行时重新计算各行分段。
+    pub fn set_render_controls(&mut self, on: bool) {
+        if self.render_controls == on {
+            return;
+        }
+        self.render_controls = on;
+        self.widest.set(None);
+        if self.wrap.is_some() {
+            self.layout();
+        }
+    }
+
+    /// 设置自动换行：`wrap` 是（[左侧断行宽度，右侧断行宽度]，Tab 宽度），单位是显示列，
+    /// `None` 表示不换行。
     ///
     /// 任一侧超过 [`WRAP_LINES`] 行时不换行：每次编辑都要重新断行。设置变化时返回 `true`。
-    pub fn set_wrap(&mut self, wrap: Option<(usize, usize)>) -> bool {
+    pub fn set_wrap(&mut self, wrap: Option<([usize; 2], usize)>) -> bool {
         let lines = self.old.text.len_lines().max(self.new.text.len_lines());
         let wrap = wrap.filter(|_| lines <= WRAP_LINES);
         if self.wrap == wrap {
@@ -556,9 +668,16 @@ impl DiffView {
         true
     }
 
-    /// 自动换行的（断行宽度，Tab 宽度），单位是显示列；不换行时为 `None`。
-    pub fn wrap(&self) -> Option<(usize, usize)> {
-        self.wrap
+    /// 第 `side` 侧自动换行的（断行宽度，Tab 宽度），单位是显示列；不换行时为 `None`。
+    pub fn wrap(&self, side: usize) -> Option<(usize, usize)> {
+        self.wrap.map(|(widths, tab)| {
+            let width = if self.unified {
+                widths[LEFT].min(widths[RIGHT])
+            } else {
+                widths[side]
+            };
+            (width, tab)
+        })
     }
 
     /// 是否自动换行。
@@ -573,9 +692,11 @@ impl DiffView {
         } else {
             &self.new.text
         };
-        match self.wrap {
+        match self.wrap(side) {
             Some((width, tab_width)) if line < text.len_lines() => {
-                line_breaks(text, line, width, tab_width, MAX_LINE_CHARS)
+                let gaps = winc_core::text::Gaps::NONE;
+                let rule = self.cell_rule(tab_width);
+                line_breaks(text, line, (width, rule), MAX_LINE_CHARS, gaps)
             }
             _ => Breaks::default(),
         }
@@ -597,7 +718,7 @@ impl DiffView {
     /// 超出该段时停在该段最后一个字符之前，不进入下一段。
     pub fn cell_in_row(&self, side: usize, row: usize, cell: usize) -> usize {
         let (Some((_, tab_width)), Some(SideRow::Line { line, part, .. })) =
-            (self.wrap, self.rows[side].get(row))
+            (self.wrap(side), self.rows[side].get(row))
         else {
             return cell;
         };
@@ -616,7 +737,7 @@ impl DiffView {
             .take_while(|c| *c != '\n' && *c != '\r')
             .take(MAX_LINE_CHARS)
             .collect();
-        let prefix = text::prefix_cells(&chars, tab_width);
+        let prefix = text::prefix_cells(&chars, self.cell_rule(tab_width));
         let range = breaks.range(*part, chars.len());
         let inner = cell.saturating_sub(breaks.indent_of(*part));
         let end = if range.end < chars.len() {
@@ -930,7 +1051,7 @@ impl DiffView {
     /// 返回差异所比较的文件路径，供标签的图标和提示使用；没有对应文件时（如合并冲突两侧的
     /// 文本）返回 `None`。
     ///
-    /// 依次取历史版本的路径、仓库文件的路径、右侧和左侧的文件路径。
+    /// 依次取只读快照的路径、仓库文件的路径、右侧和左侧的文件路径。
     pub fn file_path(&self) -> Option<&std::path::Path> {
         (self.snapshot_path.as_deref())
             .or(self.repo_path.as_deref())
@@ -960,6 +1081,13 @@ impl DiffView {
     /// 是否折叠长段未改动的内容。
     pub fn collapses(&self) -> bool {
         self.collapse
+    }
+
+    /// 折叠长段未改动的内容、且各段并未全部逐段展开，标题栏上的开关据此显示「展开」。
+    ///
+    /// 可折叠的段已全部展开时为 `false`：此时界面上没有折叠的内容。
+    pub fn shows_folds(&self) -> bool {
+        self.collapse && (!self.fold_rows.is_empty() || self.open_folds.is_empty())
     }
 
     /// 设置是否折叠长段未改动的内容，返回切换前右侧显示行 `row` 的内容
@@ -1086,20 +1214,23 @@ impl DiffView {
         if self.hunks.is_empty() {
             return None;
         }
-        // 分段点按每段改动的开头、结尾交替排列：不大于 `pos` 的分段点有 `n` 个时，其中开头有
-        // `(n + 1) / 2` 个，最后一个开头所属的改动即为结果。
-        let n = self.knots.partition_point(|k| k.0 <= pos.floor());
-        Some(n.div_ceil(2).saturating_sub(1))
+        let n = self
+            .hunk_knots
+            .partition_point(|&i| self.knots[i].0 <= pos.floor());
+        Some(n.saturating_sub(1))
     }
 
     /// 返回第 `hunk` 段改动开头的滚动位置。
     pub fn hunk_pos(&self, hunk: usize) -> f64 {
-        self.knots.get(hunk * 2).map_or(0.0, |&(pos, _)| pos)
+        self.hunk_knots.get(hunk).map_or(0.0, |&i| self.knots[i].0)
     }
 
     /// 返回第 `hunk` 段改动占用的滚动位置范围。
     pub fn hunk_span(&self, hunk: usize) -> Range<f64> {
-        let end = self.knots.get(hunk * 2 + 1).map_or(0.0, |&(pos, _)| pos);
+        let end = self
+            .hunk_knots
+            .get(hunk)
+            .map_or(0.0, |&i| self.knots[i + 1].0);
         self.hunk_pos(hunk)..end
     }
 
@@ -1114,23 +1245,24 @@ impl DiffView {
 
     /// 返回两侧最长一行的显示宽度（显示列），用于限制横向滚动。
     ///
-    /// 按 Tab 宽度缓存。
+    /// 按列宽规则缓存。
     pub fn widest(&self, tab_width: usize) -> usize {
-        if let Some((tab, cells)) = self.widest.get()
-            && tab == tab_width
+        let rule = self.cell_rule(tab_width);
+        if let Some((cached, cells)) = self.widest.get()
+            && cached == rule
         {
             return cells;
         }
-        let cells = self.measure_widest(tab_width);
-        self.widest.set(Some((tab_width, cells)));
+        let cells = self.measure_widest(rule);
+        self.widest.set(Some((rule, cells)));
         cells
     }
 
-    fn measure_widest(&self, tab_width: usize) -> usize {
+    fn measure_widest(&self, rule: text::CellRule) -> usize {
         let widest = |text: &Rope| {
             let mut widest = 0;
             let _ = text.visit_lines(0, text::MAX_LINE_BYTES, |_, _, content| {
-                widest = widest.max(text::col_to_cell(content.into(), MAX_LINE_CHARS, tab_width));
+                widest = widest.max(text::col_to_cell(content.into(), MAX_LINE_CHARS, rule));
                 std::ops::ControlFlow::Continue(())
             });
             widest
@@ -1145,133 +1277,6 @@ impl DiffView {
         }
         let parts = self.breaks(side, line).rows();
         rows.extend((0..parts).map(|part| SideRow::Line { line, hunk, part }));
-    }
-
-    /// 按改动和折叠状态重新排列两侧的显示行。
-    fn layout(&mut self) {
-        self.update_code_hidden();
-        let mut rows = [Vec::new(), Vec::new()];
-        let mut hunk_rows = [
-            Vec::with_capacity(self.hunks.len()),
-            Vec::with_capacity(self.hunks.len()),
-        ];
-        let (old_len, new_len) = (line_total(&self.old.text), line_total(&self.new.text));
-        let (mut a, mut b) = (0, 0);
-        let mut open_folds = Vec::new();
-
-        for gap in 0..=self.hunks.len() {
-            // 当前一段未改动的内容：从上一段改动之后到下一段改动之前，两侧行数相同。
-            let (a_end, b_end) = match self.hunks.get(gap) {
-                Some(h) => (h.old.start, h.new.start),
-                None => (old_len, new_len),
-            };
-            let len = a_end - a;
-            let first = gap == 0;
-            let last = gap == self.hunks.len();
-            // 文件开头只保留改动前的上下文，结尾只保留改动后的上下文。
-            let head = if first { 0 } else { CONTEXT };
-            let tail = if last { 0 } else { CONTEXT };
-            let fold = self.collapse
-                && !self.hunks.is_empty()
-                && !self.expanded.contains(&gap)
-                && len > head + tail + 1;
-            let same = |rows: &mut [Vec<SideRow>; 2], range: Range<usize>| {
-                for i in range {
-                    self.push_line(&mut rows[LEFT], LEFT, a + i, None);
-                    self.push_line(&mut rows[RIGHT], RIGHT, b + i, None);
-                }
-            };
-            if fold {
-                // 显示开头 `head` 行、结尾 `tail` 行，以及固定显示的行和其上下各 `CONTEXT` 行；
-                // 其余每个区间折叠为一行。两个显示区间只相隔一行时直接显示该行，不单独折叠。
-                let mut shown = vec![0..head, len - tail..len];
-                if let Some(p) = &self.pinned
-                    && p.start >= b
-                    && p.start <= b_end
-                {
-                    let from = (p.start - b).saturating_sub(CONTEXT);
-                    let to = (p.end.max(p.start) - b + CONTEXT).min(len);
-                    shown.push(from..to);
-                }
-                shown.retain(|r| !r.is_empty());
-                shown.sort_by_key(|r| r.start);
-                let mut at = 0;
-                for range in shown {
-                    let start = range.start.max(at);
-                    if start > at + 1 {
-                        rows[LEFT].push(SideRow::Fold {
-                            gap,
-                            lines: a + at..a + start,
-                        });
-                        rows[RIGHT].push(SideRow::Fold {
-                            gap,
-                            lines: b + at..b + start,
-                        });
-                    } else {
-                        same(&mut rows, at..start);
-                    }
-                    same(&mut rows, start..range.end.max(start));
-                    at = at.max(range.end);
-                }
-                if at < len {
-                    rows[LEFT].push(SideRow::Fold {
-                        gap,
-                        lines: a + at..a_end,
-                    });
-                    rows[RIGHT].push(SideRow::Fold {
-                        gap,
-                        lines: b + at..b_end,
-                    });
-                }
-            } else if self.collapse && !self.hunks.is_empty() && len > head + tail + 1 {
-                // 已展开的一段：记下重新折叠后第一个隐藏的行，界面在该行绘制收起标记。
-                same(&mut rows, 0..head);
-                open_folds.push((gap, rows[RIGHT].len()));
-                same(&mut rows, head..len);
-            } else {
-                same(&mut rows, 0..len);
-            }
-
-            let Some(h) = self.hunks.get(gap) else { break };
-            for (side, lines) in [(LEFT, &h.old), (RIGHT, &h.new)] {
-                let start = rows[side].len();
-                for line in lines.clone() {
-                    self.push_line(&mut rows[side], side, line, Some(gap));
-                }
-                hunk_rows[side].push(start..rows[side].len());
-            }
-            (a, b) = (h.old.end, h.new.end);
-        }
-        let folds = |rows: &[SideRow]| -> Vec<usize> {
-            (rows.iter().enumerate())
-                .filter(|(_, row)| matches!(row, SideRow::Fold { .. }))
-                .map(|(i, _)| i)
-                .collect()
-        };
-        // 折叠行总是在两侧成对加入，按顺序一一对应。
-        self.fold_rows = folds(&rows[LEFT])
-            .into_iter()
-            .zip(folds(&rows[RIGHT]))
-            .collect();
-        self.rows = rows;
-        self.open_folds = open_folds;
-        // 滚动位置：未改动的内容两侧逐行对应，每段改动占行数较多一侧的行数。
-        let mut knots = Vec::with_capacity(2 * self.hunks.len());
-        let (mut pos, mut prev) = (0usize, [0usize; 2]);
-        for (l, r) in hunk_rows[LEFT].iter().zip(&hunk_rows[RIGHT]) {
-            pos += r.start - prev[RIGHT];
-            knots.push((pos as f64, [l.start as f64, r.start as f64]));
-            // 并排时每段改动占行数较多一侧的行数，单栏时两侧的行上下排列。
-            pos += if self.unified {
-                l.len() + r.len()
-            } else {
-                l.len().max(r.len())
-            };
-            knots.push((pos as f64, [l.end as f64, r.end as f64]));
-            prev = [l.end, r.end];
-        }
-        self.knots = knots;
-        self.hunk_rows = hunk_rows;
     }
 }
 

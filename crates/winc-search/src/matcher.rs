@@ -12,6 +12,9 @@ use memchr::memmem::Finder;
 use regex::{Regex, RegexBuilder};
 use winc_core::Lines;
 
+mod pieces;
+pub use pieces::Pieces;
+
 /// 查找选项。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
@@ -23,27 +26,73 @@ pub struct Options {
     pub regex: bool,
 }
 
-/// 展开替换文字中的转义：`\n` 换成 `line_ending`，`\t` 换成制表符，`\\` 换成单个反斜杠，
-/// 其余原样保留。
-pub fn unescape(template: &str, line_ending: &str) -> String {
-    let mut out = String::with_capacity(template.len());
-    let mut chars = template.chars();
+/// 已处理字符转义的正则替换模板及其中反斜杠分组引用的位置。
+pub struct Replacement {
+    /// 处理过 `\n`、`\t`、`\\` 转义的文字；反斜杠分组引用（如 `\1`）按原文保留。
+    text: String,
+    /// 反斜杠分组引用：（在 `text` 中的字节偏移，组号 0 到 9），按偏移升序。
+    groups: Vec<(usize, usize)>,
+}
 
-    while let Some(c) = chars.next() {
-        match (c, chars.clone().next()) {
-            ('\\', Some('n')) => out.push_str(line_ending),
-            ('\\', Some('t')) => out.push('\t'),
-            ('\\', Some('\\')) => out.push('\\'),
-            _ => {
-                out.push(c);
-                continue;
+impl Replacement {
+    /// 解析替换文字。`\n` 换成 `line_ending`，`\t` 换成制表符，`\\` 换成单个反斜杠。
+    /// 未被转义的反斜杠加一位数字记为分组引用。
+    pub fn new(template: &str, line_ending: &str) -> Self {
+        let mut text = String::with_capacity(template.len());
+        let mut groups = Vec::new();
+        let mut chars = template.chars();
+
+        while let Some(c) = chars.next() {
+            match (c, chars.clone().next()) {
+                ('\\', Some('n')) => text.push_str(line_ending),
+                ('\\', Some('t')) => text.push('\t'),
+                ('\\', Some('\\')) => text.push('\\'),
+                ('\\', Some(digit @ '0'..='9')) => {
+                    groups.push((text.len(), usize::from(digit as u8 - b'0')));
+                    text.push('\\');
+                    text.push(digit);
+                }
+                _ => {
+                    text.push(c);
+                    continue;
+                }
             }
+            chars.next();
         }
 
-        chars.next();
+        Self { text, groups }
     }
 
-    out
+    /// 返回已处理字符转义且保留分组引用的文字。
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// 按一次匹配展开模板。
+    ///
+    /// `group_count` 为模式的分组数（含整个匹配），`group` 取某一组匹配到的文字（该组未参与
+    /// 匹配时为 `None`），`expand_dollars` 展开一段文字中的 `$` 引用并追加到输出。
+    fn expand<'a>(
+        &self,
+        group_count: usize,
+        group: impl Fn(usize) -> Option<&'a str>,
+        expand_dollars: impl Fn(&str, &mut String),
+    ) -> String {
+        let mut out = String::new();
+        let mut start = 0;
+        // 分开处理两种分组引用，避免反斜杠引用与相邻的美元符号合并。
+        for &(offset, index) in &self.groups {
+            expand_dollars(&self.text[start..offset], &mut out);
+            start = offset + 2;
+            if index >= group_count {
+                out.push_str(&self.text[offset..start]);
+            } else if let Some(value) = group(index) {
+                out.push_str(value);
+            }
+        }
+        expand_dollars(&self.text[start..], &mut out);
+        out
+    }
 }
 
 /// 已编译的查询，文件内查找与全局搜索共用同一套匹配规则。
@@ -51,7 +100,7 @@ pub fn unescape(template: &str, line_ending: &str) -> String {
 pub struct Matcher {
     kind: Kind,
     whole_word: bool,
-    /// 是否为正则模式；为 `true` 时替换文字中的 `$1`、`\n` 需要展开。
+    /// 是否为正则模式。为 `true` 时展开替换文字中的分组引用和转义。
     ///
     /// 不区分大小写的纯文本虽然也编译为正则，但其替换文字按字面处理。
     regex: bool,
@@ -59,6 +108,8 @@ pub struct Matcher {
     include_empty: bool,
     /// 是否跨行查找（见 `is_multiline`）：在整篇文本上匹配，不逐行匹配。
     multiline: bool,
+    /// 含换行符的纯文本查询按换行符拆成的各段，供逐行比较（见 [`Pieces`]），其余查询为 `None`。
+    pieces: Option<Pieces>,
     /// 在多行文本块上预先查找候选位置的正则（见 [`Self::block_find`]）。
     ///
     /// `^`、`$` 按行首、行尾匹配，换行识别 `\n`、`\r\n`、`\r`。查询含 `\A`、`\z`（无法放宽），
@@ -177,28 +228,41 @@ impl Pattern {
     /// 返回恰好位于 `range`（字节范围）的匹配按 `template` 展开分组引用后的文字。
     ///
     /// 该位置已不是匹配时返回 `None`。
-    pub fn expand_at(&self, text: &str, range: (usize, usize), template: &str) -> Option<String> {
-        let mut out = String::new();
+    pub fn expand_at(
+        &self,
+        text: &str,
+        range: (usize, usize),
+        template: &Replacement,
+    ) -> Option<String> {
         match self {
             Pattern::Plain(regex) => {
                 let captures = regex.captures_at(text, range.0)?;
                 let whole = captures.get(0)?;
-                ((whole.start(), whole.end()) == range)
-                    .then(|| captures.expand(template, &mut out))?;
+                ((whole.start(), whole.end()) == range).then(|| {
+                    template.expand(
+                        regex.captures_len(),
+                        |index| captures.get(index).map(|m| m.as_str()),
+                        |part, out| captures.expand(part, out),
+                    )
+                })
             }
             Pattern::Fancy(regex) => {
                 let captures = regex.captures_from_pos(text, range.0).ok()??;
                 let whole = captures.get(0)?;
-                ((whole.start(), whole.end()) == range)
-                    .then(|| captures.expand(template, &mut out))?;
+                ((whole.start(), whole.end()) == range).then(|| {
+                    template.expand(
+                        regex.captures_len(),
+                        |index| captures.get(index).map(|m| m.as_str()),
+                        |part, out| captures.expand(part, out),
+                    )
+                })
             }
         }
-        Some(out)
     }
 
-    /// 返回 `text` 中第一处匹配按 `template` 展开后的文字，用于结果列表显示「替换后」；
+    /// 返回 `text` 中第一处匹配按 `template` 展开后的文字，用于结果列表显示「替换后」。
     /// 没有匹配时返回 `None`。
-    pub fn expand_first(&self, text: &str, template: &str) -> Option<String> {
+    pub fn expand_first(&self, text: &str, template: &Replacement) -> Option<String> {
         let range = self.find_at(text, 0).ok()??;
         self.expand_at(text, range, template)
     }
@@ -280,12 +344,18 @@ impl Matcher {
             Kind::Regex(regex)
         };
 
+        let pieces = match options.regex {
+            true => None,
+            false => Pieces::new(query, options.case_sensitive, options.whole_word),
+        };
+
         Ok(Self {
             kind,
             whole_word: options.whole_word,
             regex: options.regex,
             include_empty: false,
             multiline,
+            pieces,
             block,
             gave_up: Arc::default(),
         })
@@ -334,6 +404,12 @@ impl Matcher {
     /// 是否跨行查找。
     pub fn is_multiline(&self) -> bool {
         self.multiline
+    }
+
+    /// 返回含换行符的纯文本查询拆成的各段，可以逐行查找，不必连接整篇文本。其余查询返回
+    /// `None`。
+    pub fn pieces(&self) -> Option<&Pieces> {
+        self.pieces.as_ref()
     }
 
     /// 返回正则模式下的 [`Pattern`]，替换时用该正则展开分组引用；非正则模式返回 `None`。

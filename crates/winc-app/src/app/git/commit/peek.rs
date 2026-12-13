@@ -126,9 +126,17 @@ impl App {
         let title = format!("{name} · {}", view.name);
         let request = self.next_peek_request();
         let sender = self.git.commit.results.0.clone();
+        let indent_heuristic = self.editor.diff_indent_heuristic;
         self.run_git_job(move |git, root| {
             let diff = git.and_then(|git| {
-                crate::app::git::log::commit_diff(git, root, old.as_deref(), &new, &file)
+                crate::app::git::log::commit_diff(
+                    git,
+                    root,
+                    old.as_deref(),
+                    &new,
+                    &file,
+                    indent_heuristic,
+                )
             });
             let _ = sender.send(Outcome::PeekDiff(request, title, diff.map(Box::new)));
         });
@@ -147,9 +155,9 @@ impl App {
         }
         match view {
             Ok(view) => {
-                let index = self
-                    .editor
-                    .show_diff_in(self.git.commit.peek_preview, &title, *view);
+                let index =
+                    self.editor
+                        .show_diff_in(self.git.commit.peek_preview, &title, *view, None);
                 self.git.commit.peek_preview = Some(self.editor.documents[index].id);
                 self.relayout();
                 self.clamp_scroll();

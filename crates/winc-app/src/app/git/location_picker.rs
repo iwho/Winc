@@ -92,6 +92,7 @@ impl App {
         self.git.generation += 1;
         if let Some(kept) = self.git.kept.remove(&root) {
             self.git.branches = kept.branches;
+            self.git.refs_version += 1;
             self.git.stashes = kept.stashes;
             self.git.worktrees = kept.worktrees;
             self.git.commit.last = kept.last;
@@ -146,7 +147,10 @@ impl App {
         self.overlays.picker.places = None;
         self.overlays.picker.branch_rows = None;
         self.overlays.picker.folders = false;
+        self.overlays.picker.recent_files = false;
         self.overlays.picker.languages = false;
+        self.overlays.picker.snippets = false;
+        self.overlays.picker.python = None;
         self.overlays.picker.notices = false;
         self.overlays.picker.vim_list = None;
         self.overlays.picker.remote = None;
@@ -155,7 +159,7 @@ impl App {
         self.overlays.picker.doc = self.editor.active().map(|d| d.id);
         self.overlays.picker.input.set_text("");
         self.overlays.picker.location_rows = Some(Vec::new());
-        self.focus = Focus::Picker;
+        self.set_focus(Focus::Picker);
         self.picker_refresh();
         self.relayout();
         self.reset_blink();
@@ -388,6 +392,7 @@ impl App {
         let version = Arc::clone(&self.git.summaries_version);
         let worktrees = Arc::clone(&self.git.summary_worktrees);
         let divergence = Arc::clone(&self.git.summary_divergence);
+        let cache = Arc::clone(&self.git.untracked_lines);
         let current = self.git.root.clone();
         // 其他仓库的增删行数只在提交视图列出这些仓库时用到；位置选择器也读这些状态，但不显示。
         let count_lines = self.git_line_counts_shown() && self.commit_shows_others();
@@ -449,7 +454,7 @@ impl App {
                     if let Ok(mut status) = git.status(&path, &cancel) {
                         // 当前仓库的行数另行统计（见 `line_counts` 模块），这里只统计其他位置。
                         if count_lines && current.as_ref() != Some(&path) {
-                            status.line_counts = git.line_counts(&path, &status, &cancel);
+                            status.line_counts = git.line_counts(&path, &status, &cache, &cancel);
                         }
                         read.push((path, status));
                     }
@@ -588,6 +593,3 @@ impl App {
         self.open_context_menu(target, (rect.right() - 14.0, rect.bottom()));
     }
 }
-
-#[cfg(test)]
-mod tests;

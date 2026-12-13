@@ -50,6 +50,8 @@ fn os_version() -> Option<String> {
 /// [`windows_name`]。注册表中的值不受程序兼容模式的影响。
 #[cfg(windows)]
 fn os_version() -> Option<String> {
+    use super::registry;
+
     let key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
     let build: u32 = registry::string(key, "CurrentBuildNumber")?.parse().ok()?;
     let release = registry::string(key, "DisplayVersion");
@@ -80,7 +82,7 @@ fn os_version() -> Option<String> {
 ///
 /// 注册表中的 `ProductName` 在 Windows 11 上仍写 Windows 10，因此按版本号区分：Windows 11 的第一个
 /// 正式版本号是 22000。
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg(windows)]
 fn windows_name(build: u32, release: Option<&str>, update: Option<u32>) -> String {
     let name = if build >= 22000 {
         "Windows 11"
@@ -96,7 +98,7 @@ fn windows_name(build: u32, release: Option<&str>, update: Option<u32>) -> Strin
 ///
 /// 值的写法依据 os-release(5)：可以用单引号或双引号括起，双引号内的 `\` 转义 `$`、`` ` ``、`"`、
 /// `\`；以 `#` 开头的行是注释。
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg(target_os = "linux")]
 fn os_release_name(text: &str) -> Option<String> {
     let value = |key: &str| {
         let line = text.lines().map(str::trim).find_map(|line| {
@@ -112,7 +114,7 @@ fn os_release_name(text: &str) -> Option<String> {
 }
 
 /// 去掉 os-release 中一个值的引号并处理双引号内的转义；引号不成对时返回 `None`。
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg(target_os = "linux")]
 fn unquote(value: &str) -> Option<String> {
     if let Some(inner) = value.strip_prefix('"') {
         let inner = inner.strip_suffix('"')?;
@@ -153,9 +155,3 @@ fn kernel() -> Option<String> {
     };
     Some(format!("{} {}", text(&info.sysname)?, text(&info.release)?))
 }
-
-#[cfg(windows)]
-mod registry;
-
-#[cfg(test)]
-mod tests;

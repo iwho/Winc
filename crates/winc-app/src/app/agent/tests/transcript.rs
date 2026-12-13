@@ -122,9 +122,9 @@ fn completed_process_reduces_its_height_without_shrinking_the_summary() {
     let chat = panel.transcript().unwrap();
     chat.layout_processes(true, true);
     assert!(chat.process_animating);
-    chat.cards[0].process_collapse = Some(super::super::animation::Clock::stopped(
-        PROCESS_COLLAPSE,
+    chat.cards[0].process_collapse = Some(super::super::animation::Clock::frozen(
         PROCESS_COLLAPSE / 2,
+        PROCESS_COLLAPSE,
     ));
     chat.layout_processes(true, true);
     assert_eq!(
@@ -132,7 +132,7 @@ fn completed_process_reduces_its_height_without_shrinking_the_summary() {
         PROCESS_ROW + chat.cards[0].height / 2.0
     );
 
-    chat.cards[0].process_collapse = Some(super::super::animation::Clock::stopped(
+    chat.cards[0].process_collapse = Some(super::super::animation::Clock::frozen(
         PROCESS_COLLAPSE,
         PROCESS_COLLAPSE,
     ));

@@ -9,9 +9,13 @@ use winc_config::AutoSave;
 use winc_i18n::t;
 
 use super::*;
-use crate::app::AlertButton;
-use crate::app::settings::{EXPORTED_SETTINGS, SETTINGS_EXTENSIONS};
+use crate::app::lsp::LspSource;
 use crate::system;
+
+mod pick;
+mod reveal;
+mod save;
+pub use pick::{Pick, PickField};
 
 /// 「停止输入后」自动保存时，最后一次修改之后等待的时间。
 const AUTO_SAVE_DELAY: Duration = Duration::from_secs(1);
@@ -25,39 +29,6 @@ pub(crate) struct AutoSaveWatch {
     due: Option<(Vec<(DocumentId, u64)>, Instant)>,
     /// 上次保存时的文档和版本号。
     tried: Vec<(DocumentId, u64)>,
-}
-
-/// 系统文件对话框的用途。
-#[derive(Debug, Clone)]
-pub enum Pick {
-    /// 可选择文件和目录（`⌘O`）。
-    Open,
-    /// 只能选择目录。
-    OpenFolder,
-    /// 只能选择目录，从参数指定的目录开始。
-    FolderOf(PathBuf),
-    /// 选择目录，初始位置是参数指定的 WSL 发行版的根目录。
-    WslFolder(#[cfg_attr(not(windows), allow(dead_code))] String),
-    /// 把文档另存为，参数为要保存的文档。
-    SaveAs(DocumentId),
-    /// 新建工作树对话框「位置」右端的目录按钮：选工作树放在哪个目录下面。
-    WorktreeFolder,
-    /// 选择要加为附加目录的目录。
-    AddFolder,
-    /// 设置中选择窗口的背景图片。
-    BackgroundImage,
-    /// 连接远端主机对话框中密钥文件右端的按钮：选密钥文件，从 `~/.ssh` 开始。
-    KeyFile,
-    /// 远端文件树的「下载…」：选本机的目录，把参数中的各项下载到那里。
-    Download(Vec<PathBuf>),
-    /// 「将项目另存为…」：选项目文件的保存位置。
-    SaveProject,
-    /// 「打开项目…」：只能选项目文件（见 [`winc_config::PROJECT_EXTENSIONS`]）。
-    OpenProject,
-    /// 「导出设置…」：选导出文件的保存位置。
-    ExportSettings,
-    /// 「导入设置…」：只能选 JSON 文件。
-    ImportSettings,
 }
 
 /// 无法打开的文件在编辑区中给出的操作。
@@ -113,14 +84,22 @@ pub struct TabBar {
     pub width_lock: Option<(usize, f32)>,
     /// 横向滚动位置（逻辑像素）。
     pub scroll: f32,
-    /// 上次滚入可见范围的标签。
+    /// 上次滚入可见范围的标签，以及当时标签栏可见部分的宽度（逻辑像素）。
     ///
-    /// 当前标签变化时才自动滚动，避免打断手动滚动；刚打开的标签展开完成后才记入。
-    pub revealed: Option<DocumentId>,
+    /// 当前标签或可见宽度变化时才自动滚动，避免打断手动滚动；刚打开的标签展开完成后才记入。
+    pub revealed: Option<(DocumentId, f32)>,
     /// 按住的标签的拖动状态。
     pub drag: Option<TabDrag>,
+    /// 拖到文件树上的未命名文档此刻松开时另存进的目录（见 `App::tab_save_dir_at`）。
+    pub save_into: Option<std::path::PathBuf>,
     /// 正在滑动的标签。
     pub slides: Vec<TabSlide>,
+    /// 正在标签栏中内联重命名的文件标签（文档编号，输入框）。
+    pub rename: Option<(DocumentId, crate::field::TextField)>,
+    /// 内联重命名输入框上一帧的绘制矩形，供鼠标命中测试使用。
+    pub rename_rect: Option<Rect>,
+    /// 按在当前激活文件标签上等待松开时触发重命名的文档编号（发生拖动时清除）。
+    pub rename_pending: Option<DocumentId>,
     /// 刚关掉、正在原地淡出的标签（右边的标签同时滑过来补上它的位置）。
     pub closing: Vec<TabGhost>,
     /// 上一帧有哪些标签（`None`：还没画过）：多出来的一个是刚打开的，从零宽过渡到原宽并淡入。
@@ -180,41 +159,55 @@ impl App {
         Some((hit.index, hit.close.inset(-2.0, -2.0).contains(x, y)))
     }
 
+    pub(in crate::app) fn open_preloaded_path(&mut self, path: &Path, opened: winc_editor::Opened) {
+        self.open_file(path, false, false, Some(opened), None);
+    }
+
     /// 打开文件或目录 `path`（拖入窗口的，或在「打开」面板中选择的）。
     ///
     /// 文件总会打开一个标签，无法打开的在编辑区中说明原因；只打开该文件，还没有打开目录时
     /// 不把它所在的目录当作项目打开（那可能是「下载」或主目录）。目录见 [`Self::open_folder`]。
     /// 文件在预览标签中时，该标签成为普通标签。
-    pub(in crate::app) fn open_path(&mut self, path: &Path) {
-        self.open_file(path, false, false);
+    pub(crate) fn open_path(&mut self, path: &Path) {
+        self.open_file(path, false, false, None, None);
     }
 
     /// 打开命令行给出的文件或目录 `path`，同 [`Self::open_path`]；文件不存在时打开对应该路径的
     /// 新文件，保存时才写入磁盘（见 [`winc_editor::Editor::open_tab_or_new`]）。
     pub(in crate::app) fn open_path_or_new(&mut self, path: &Path) {
-        self.open_file(path, false, true);
+        self.open_file(path, false, true, None, None);
     }
 
-    /// 从窗口外打开了文件 `path`（命令行、文件管理器、程序坞、拖入、「打开」面板）：记入最近
-    /// 打开的文件；目录不记。
+    /// 从窗口外（命令行、文件管理器、程序坞、拖入、「打开」面板）或最近列表打开了文件
+    /// `path`：立即记入最近打开的文件。目录不记，设置中停用了记录最近打开的文件时也不记。
     pub(in crate::app) fn note_opened_file(&mut self, path: &Path) {
+        if !self.records_recent_files() {
+            return;
+        }
         let path = self.editor.document_path(path);
         if self.is_folder(&path) || !self.may_be_file(&path) {
             return;
         }
-        self.update_state(move |state| state.remember_file(&path));
+        (self.history.pending_recent).retain(|(file, _)| *file != path);
+        let time = super::recent::recent_time();
+        self.update_state(move |state| state.remember_file(&path, time));
     }
 
     /// 在预览标签中打开文件 `path`。
     ///
     /// 文件已打开时切换到其标签；否则替换现有的预览标签，没有预览标签时新建一个。
     pub(in crate::app) fn preview_path(&mut self, path: &Path) {
-        self.open_file(path, true, false);
+        self.open_file(path, true, false, None, None);
     }
 
     /// 设置中是否启用了预览标签（`tree.previewOnClick`）。
     pub(in crate::app) fn preview_on_click(&self) -> bool {
         self.config.preview_on_click == Some(true)
+    }
+
+    /// 设置中是否启用了双击关闭标签（`editor.closeTabOnDoubleClick`）。
+    pub(in crate::app) fn close_tab_on_double_click(&self) -> bool {
+        self.config.close_tab_on_double_click == Some(true)
     }
 
     /// 返回预览标签的序号；未启用预览标签、预览标签已关闭或已修改时为 `None`。
@@ -231,6 +224,7 @@ impl App {
     pub(in crate::app) fn keep_tab(&mut self, index: usize) {
         if self.preview_index() == Some(index) {
             self.preview_tab = None;
+            self.queue_recent_file(index);
             self.request_redraw();
         }
     }
@@ -309,15 +303,26 @@ impl App {
 
     /// 打开文件或目录 `path`；`preview` 为真时在预览标签中打开文件（见 [`Self::preview_path`]），
     /// `new` 为真时文件不存在则打开新文件（见 [`Self::open_path_or_new`]）。
-    fn open_file(&mut self, path: &Path, preview: bool, new: bool) {
+    pub(super) fn open_file(
+        &mut self,
+        path: &Path,
+        preview: bool,
+        new: bool,
+        opened: Option<winc_editor::Opened>,
+        lsp_source: Option<LspSource>,
+    ) {
         if self.is_folder(path) {
             self.open_folder(path);
             return;
         }
 
         let replace = self.preview_index();
-        if replace.is_none() {
-            self.preview_tab = None;
+        if replace.is_none()
+            && let Some(id) = self.preview_tab.take()
+            && let Some(index) = self.editor.index_of(id)
+            && self.editor.documents[index].history.has_changes()
+        {
+            self.queue_recent_file(index);
         }
         let startup = self.startup_file_index();
         self.auto_save_active();
@@ -328,6 +333,9 @@ impl App {
         };
         let id = self.editor.documents[index].id;
         let added = self.editor.tab_count() > count;
+        if added && let Some(source) = lsp_source {
+            self.record_lsp_origin(id, source);
+        }
         if let Some(old) = startup.filter(|_| added) {
             self.replace_preview_tab(old, index);
         }
@@ -342,15 +350,23 @@ impl App {
             }
             self.preview_tab = Some(id);
         }
-        self.load_active_in_background();
+        if let Some((opened, job)) = opened.zip(self.editor.begin_load(index)) {
+            self.accept_loaded_file(id, job.with_opened(opened));
+        } else {
+            self.load_active_in_background();
+        }
 
         self.make_room_for_editor();
-        self.focus = Focus::Editor;
+        self.set_focus(Focus::Editor);
         self.note_recent_file();
+        if let Some(active) = self.editor.active {
+            self.queue_recent_file(active);
+        }
         self.relayout();
         self.auto_reveal_active();
         self.announce_readonly();
-        self.ensure_caret_visible();
+        // 打开文件保留原视口；指定位置的跳转在读取后单独执行。
+        self.clamp_scroll();
         self.reset_blink();
         self.request_redraw();
     }
@@ -376,6 +392,7 @@ impl App {
     /// `⌘P` 的文件表只更新 `from` 和 `to` 这两项；全局搜索结果重新搜索。
     pub(in crate::app) fn paths_moved(&mut self, from: &Path, to: &Path) {
         self.editor.moved(from, to);
+        self.lsp_documents_changed();
         let relocate = |path: &mut PathBuf| {
             if let Ok(rest) = path.strip_prefix(from) {
                 *path = if rest.as_os_str().is_empty() {
@@ -386,6 +403,10 @@ impl App {
             }
         };
         self.history.files.iter_mut().for_each(relocate);
+        self.history
+            .pending_recent
+            .iter_mut()
+            .for_each(|(path, _)| relocate(path));
         self.history
             .closed
             .iter_mut()
@@ -420,6 +441,14 @@ impl App {
         let Some(doc) = self.editor.active() else {
             return;
         };
+        if doc.preview_lockable() {
+            let (id, lock) = (doc.id, !doc.is_preview_locked());
+            if let Some(doc) = self.editor.document_mut(id) {
+                doc.set_preview_locked(lock);
+            }
+            self.request_redraw();
+            return;
+        }
         match doc.unwritable_reason() {
             Some(reason) => self.flash(reason),
             None => self.set_read_only(doc.id, !doc.is_locked()),
@@ -494,6 +523,9 @@ impl App {
             }
             return;
         }
+        if self.run_doc_tab_action(index, action) {
+            return;
+        }
         let Some(path) = self.editor.documents[index].path.clone() else {
             return;
         };
@@ -508,25 +540,7 @@ impl App {
                     self.load_active_in_background();
                 }
             }
-            PlaceholderAction::OpenWithDefaultApp => {
-                // 远端的文件：挂载在本机时（`remote.localFolders`）打开本机上的那一份。
-                let local = if winc_backend::is_remote(&path) {
-                    self.local_folder(&path)
-                } else {
-                    Some(path)
-                };
-                match local {
-                    None => self.notify(NoticeKind::Warning, t!("workspace-remote-local-only")),
-                    Some(path) => {
-                        if let Err(e) = system::open_with_default_app(&path) {
-                            self.notify(
-                                NoticeKind::Error,
-                                t!("workspace-open-default-app-failed", error = e.to_string()),
-                            );
-                        }
-                    }
-                }
-            }
+            PlaceholderAction::OpenWithDefaultApp => self.open_with_default_app(&path),
             PlaceholderAction::Reveal => self.reveal_in_file_manager(&path),
             PlaceholderAction::OpenInBrowser => {}
         }
@@ -535,30 +549,18 @@ impl App {
         self.request_redraw();
     }
 
-    /// 在系统文件管理器中显示 `path`；失败时提示原因。
+    /// 用本机的默认应用打开 `path`；失败时提示原因。
     ///
-    /// 远端的文件在挂载到本机的目录之内时（配置项 `remote.localFolders`）显示本机上的那一份；
-    /// 没有挂载时说明可以怎样设置。
-    pub(in crate::app) fn reveal_in_file_manager(&mut self, path: &Path) {
-        let local;
-        let path = if winc_backend::is_remote(path) {
-            let Some(mapped) = self.local_folder(path) else {
-                self.notify(NoticeKind::Warning, t!("workspace-remote-reveal-unmapped"));
-                return;
-            };
-            local = mapped;
-            local.as_path()
-        } else {
-            path
+    /// 远端的文件在挂载到本机的目录之内时（配置项 `remote.localFolders`）打开本机上的那一份；
+    /// 没有挂载时说明无法打开。
+    pub(in crate::app) fn open_with_default_app(&mut self, path: &Path) {
+        let Some(path) = self.local_copy(path, t!("workspace-remote-local-only")) else {
+            return;
         };
-        if let Err(e) = system::reveal_in_file_manager(path) {
+        if let Err(e) = system::open_with_default_app(&path) {
             self.notify(
                 NoticeKind::Error,
-                t!(
-                    "workspace-reveal-failed",
-                    action = system::reveal_label(),
-                    error = e.to_string()
-                ),
+                t!("workspace-open-default-app-failed", error = e.to_string()),
             );
         }
     }
@@ -609,6 +611,126 @@ impl App {
         self.terminal_enabled() && self.editor.documents.iter().any(|doc| doc.terminal)
     }
 
+    /// 文档 `doc` 是否支持在标签页中内联重命名（普通磁盘文件或未命名文本标签）。
+    pub(crate) fn can_rename_tab(doc: &winc_editor::Document) -> bool {
+        !doc.terminal
+            && doc.diff.is_none()
+            && doc.log.is_none()
+            && doc.unwritable_reason().is_none()
+    }
+
+    /// 在标签栏对文档 `id` 进入内联重命名模式，默认选中不含扩展名的文件名主体。
+    pub(crate) fn open_tab_rename(&mut self, id: DocumentId) {
+        self.finish_tab_rename(true);
+        let Some(doc) = self.editor.document(id) else {
+            return;
+        };
+        if !Self::can_rename_tab(doc) {
+            return;
+        }
+        let name = doc
+            .path
+            .as_deref()
+            .map(|p| winc_editor::segment_name(p).into_owned())
+            .or_else(|| doc.title.clone())
+            .unwrap_or_else(|| doc.name().into_owned());
+        let mut field = crate::field::TextField::default();
+        field.set_text(&name);
+        let stem = match name.rfind('.') {
+            Some(dot) if dot > 0 => dot,
+            _ => name.len(),
+        };
+        field.set_caret(0, false);
+        field.set_caret(stem, true);
+        self.tabs.rename = Some((id, field));
+        self.tabs.rename_pending = None;
+        self.tabs.drag = None;
+        self.ime.field_preedit.clear();
+        self.set_focus(Focus::TabRename);
+        self.request_redraw();
+    }
+
+    /// 结束文件标签页内联重命名：`keep` 为真时确认改名（磁盘文件同步改名并保留未保存内容，
+    /// 未命名标签更新建议标题），否则取消。
+    pub(crate) fn finish_tab_rename(&mut self, keep: bool) {
+        let Some((id, field)) = self.tabs.rename.take() else {
+            return;
+        };
+        self.tabs.rename_rect = None;
+        if self.focus == Focus::TabRename {
+            self.set_focus(Focus::Editor);
+        }
+        self.ime.field_preedit.clear();
+        if !keep {
+            self.request_redraw();
+            return;
+        }
+        let name = field.text().trim().to_owned();
+        let Some(doc) = self.editor.document(id) else {
+            self.request_redraw();
+            return;
+        };
+        if name.is_empty() {
+            self.request_redraw();
+            return;
+        }
+        if let Some(path) = doc.path.clone() {
+            let current = winc_editor::segment_name(&path);
+            if name == current.as_ref() {
+                self.request_redraw();
+                return;
+            }
+            if !winc_backend::is_remote(&path) {
+                self.wait_for_saves();
+            }
+            let Some(root) = self
+                .folder_root(&path)
+                .filter(|root| path.starts_with(root))
+                .or_else(|| path.parent().map(Path::to_path_buf))
+            else {
+                self.request_redraw();
+                return;
+            };
+            let from = path.clone();
+            let rename = move || winc_editor::rename_at(&root, &from, &name);
+            self.file_work(&path.clone(), rename, move |app, renamed| {
+                match renamed {
+                    Ok(target) => app.renamed_on_disk(&path, &target),
+                    Err(e) => app.flash(e.to_string()),
+                }
+                app.relayout();
+                app.request_redraw();
+            });
+        } else {
+            if name == "." || name == ".." || name.contains(['/', '\\']) {
+                self.flash(t!("workspace-tree-invalid-name"));
+                self.request_redraw();
+                return;
+            }
+            if let Some(doc) = self.editor.document_mut(id) {
+                doc.title = Some(name);
+            }
+            self.update_window_title();
+            self.relayout();
+            self.request_redraw();
+        }
+    }
+
+    /// 文件标签页内联重命名输入框中的按键处理。
+    pub(in crate::app) fn on_key_tab_rename(
+        &mut self,
+        event: &winit::event::KeyEvent,
+        base: &str,
+        cmd: bool,
+    ) {
+        use winit::keyboard::{Key, NamedKey};
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => self.finish_tab_rename(false),
+            Key::Named(NamedKey::Enter) => self.finish_tab_rename(true),
+            _ => self.on_key_field(event, base, cmd),
+        }
+    }
+
     /// 点击标签栏的「+」：编辑区有终端时在按钮下方弹出新建文件、新建终端的菜单，否则直接新建
     /// 文件。
     pub(in crate::app) fn press_new_tab(&mut self) {
@@ -638,6 +760,8 @@ impl App {
             return;
         }
         self.finish_terminal_rename(true);
+        self.finish_tab_rename(true);
+        self.close_color_picker(false);
         self.leave_editor_terminal();
         let index = self.editor.bring(index);
 
@@ -647,7 +771,7 @@ impl App {
         self.editor.active = Some(index);
         self.load_active_in_background();
         self.make_room_for_editor();
-        self.focus = Focus::Editor;
+        self.set_focus(Focus::Editor);
         self.activate_editor_terminal();
         self.note_recent_file();
         self.relayout();
@@ -730,29 +854,49 @@ impl App {
         self.activate_tab(index);
     }
 
-    /// 返回另存文档 `id` 时默认的文件名：已有文件名的沿用；未命名的用标签上的名字加所用语言的
-    /// 扩展名（见 [`winc_syntax::Language::file_name`]），保存后仍是这种语言，纯文本加 `.txt`。
+    /// 返回另存文档 `id` 时默认的文件名：已有文件名的沿用；未命名的用 `untitled_name`（或
+    /// `untitled`）加所用语言的扩展名（见 [`winc_syntax::Language::file_name`]），保存后仍是这种
+    /// 语言，纯文本加 `.txt`。
     pub(in crate::app) fn save_name(&self, id: DocumentId) -> String {
         let Some(doc) = self.editor.document(id) else {
             return "untitled.txt".to_owned();
         };
-        let name = doc.name();
         if doc.path.is_some() {
-            return name.into_owned();
+            return doc.name().into_owned();
         }
+        let stem = doc.untitled_name.as_deref().unwrap_or("untitled");
         let language = doc.highlighter.language();
-        (language.file_name(&name)).unwrap_or_else(|| format!("{name}.txt"))
+        (language.file_name(stem)).unwrap_or_else(|| format!("{stem}.txt"))
     }
 
     /// 新建未命名文档并切换到该文档。
     pub(in crate::app) fn new_file(&mut self) {
         self.editor.new_untitled();
         // 新建的未命名文件使用设置的默认语言（`editor.defaultLanguage`）。
-        let language = self.default_language();
-        if let (Some(language), Some(doc)) = (language, self.editor.active_mut()) {
-            doc.choose_language(language);
+        if let Some(language) = self.default_language() {
+            self.editor.choose_active_language(language);
         }
-        self.focus = Focus::Editor;
+        self.set_focus(Focus::Editor);
+        self.relayout();
+        self.request_redraw();
+    }
+
+    pub(in crate::app) fn new_file_with_text(
+        &mut self,
+        text: String,
+        language: Option<&'static winc_syntax::Language>,
+    ) {
+        let id = self.editor.allocate_id();
+        let mut doc = winc_editor::Document::empty(id);
+        doc.replace_text_range(0..0, text, Selection::point(0));
+        if let Some(rope) = doc.text().rope() {
+            doc.line_ending = winc_core::text::LineEnding::detect(rope);
+        }
+        self.editor.insert_document(doc);
+        if let Some(language) = language.or_else(|| self.default_language()) {
+            self.editor.choose_active_language(language);
+        }
+        self.set_focus(Focus::Editor);
         self.relayout();
         self.request_redraw();
     }
@@ -760,33 +904,7 @@ impl App {
     /// 返回设置的新建文件的默认语言；未设置或没有这种语言时为 `None`。
     pub(crate) fn default_language(&self) -> Option<&'static winc_syntax::Language> {
         let id = self.config.default_language.as_deref()?;
-        winc_syntax::languages()
-            .iter()
-            .copied()
-            .find(|l| l.id == id)
-    }
-
-    /// 启动或新建窗口时没有目录和标签的，按设置（`editor.newFileOnStartup`）新建一个未命名
-    /// 文件，代替开始页。之后打开的第一个文件或目录替换它（见 [`App::startup_file_index`]）。
-    pub(crate) fn start_with_new_file(&mut self) {
-        let empty = self.editor.root().is_none() && self.editor.tab_count() == 0;
-        if self.config.new_file_on_startup == Some(true) && empty {
-            self.new_file();
-            self.startup_file = self.editor.active().map(|doc| doc.id);
-        }
-    }
-
-    /// 返回启动时新建的文件的序号；它不是唯一的标签、已关闭或已修改时为 `None`。
-    pub(crate) fn startup_file_index(&self) -> Option<usize> {
-        let index = self.editor.index_of(self.startup_file?)?;
-        let doc = &self.editor.documents[index];
-        (self.editor.tab_count() == 1 && !doc.history.has_changes()).then_some(index)
-    }
-
-    /// 窗口是否什么都没开：没有目录，标签至多是启动时新建、尚未修改的那个文件。
-    pub(crate) fn is_blank(&self) -> bool {
-        let unused = self.editor.documents.is_empty() || self.startup_file_index().is_some();
-        self.editor.root().is_none() && unused
+        (self.editor.languages().iter().copied()).find(|l| l.id == id)
     }
 
     /// 循环切换标签：`forward` 为 `true` 时切到下一个，否则切到上一个；到两端后绕回。
@@ -807,47 +925,6 @@ impl App {
     pub(in crate::app) fn focus_tab_number(&mut self, index: usize) {
         if index < self.editor.tab_count() {
             self.activate_tab(index);
-        }
-    }
-
-    /// 保存当前文档（`⌘S`）。
-    ///
-    /// 未命名的文档和仍在读取的标准输入标签弹出「另存为」面板；开启了「保存时格式化」时先格式化
-    /// 再保存。
-    pub(in crate::app) fn save_active(&mut self) {
-        if self.agent_guard_blocks() {
-            return;
-        }
-        let Some(doc) = self.editor.active() else {
-            return;
-        };
-        let id = doc.id;
-
-        if self.reading_stdin(id) {
-            self.pick(Pick::SaveAs(id));
-        } else if doc.title.is_some() {
-            // 格式化工具的输出标签只用于查看，不可保存。
-            if let Some(reason) = doc.unwritable_reason() {
-                self.flash(reason);
-            }
-        } else if doc.path.is_none() {
-            self.pick(Pick::SaveAs(id));
-        } else if !self.confirm_overwrite(id) {
-            self.save_by_id(id);
-        }
-    }
-
-    /// 保存有路径的文档 `id`：开启了「保存时格式化」时先格式化再保存。
-    ///
-    /// 不检查磁盘冲突，调用方已确认可以覆盖。
-    pub(in crate::app) fn save_by_id(&mut self, id: DocumentId) {
-        if self.agent_guard_blocks() {
-            return;
-        }
-        if self.prepares_on_save(id) {
-            self.format_then_save(id);
-        } else {
-            self.write_document_with(id, None, false, true);
         }
     }
 
@@ -913,9 +990,9 @@ impl App {
     /// 开启「自动保存」时，保存 `ids` 中有修改的文档。
     ///
     /// 只保存有路径且可写的文档，跳过几种情况：不格式化，因为用户不在操作，不应产生额外改动；正在
-    /// 格式化的文档，格式化结果返回时会修改内容；磁盘上已被其他程序修改的文档，避免未经提示覆盖；
-    /// 窗口上有提示框时也不保存，提示框会使窗口失去焦点，用户随后点「不保存」就不再有效。保存成功
-    /// 时不提示，失败时仍然提示。
+    /// 格式化的文档，格式化结果返回时会修改内容；磁盘上已被其他程序修改的文档，避免未经提示覆盖。
+    /// 窗口上有提示框或已同意退出时也不保存：提示框和退出都会使窗口失去焦点，用户选择「不保存」
+    /// 的内容不能因此写入。保存成功时不提示，失败时仍然提示。
     pub(in crate::app) fn auto_save(&mut self, ids: &[DocumentId]) {
         if self.agent_guard_active() {
             return;
@@ -933,15 +1010,18 @@ impl App {
             return;
         }
         // 窗口内绘制的提示框，以及尚未答复的关闭询问，与系统的提示框同样处理。
-        if self.overlays.alert.is_some() || self.closing_pending() {
+        if self.overlays.alert.is_some() || self.closing_pending() || self.closing.quit_requested {
             return;
         }
         for &id in ids {
             let Some(doc) = self.editor.document(id) else {
                 continue;
             };
-            let candidate =
-                doc.is_dirty() && doc.title.is_none() && doc.unwritable_reason().is_none();
+            // 处于临时编辑中（就地重命名）的内容在结束时撤回，不写入文件。
+            let candidate = doc.is_dirty()
+                && doc.title.is_none()
+                && doc.unwritable_reason().is_none()
+                && !doc.in_provisional();
             // 文件已从磁盘上删除：不自动写回，改为提示一次重新创建的方法；文件恢复后被再次删除时
             // 重新提示。
             if candidate && doc.deleted_on_disk() {
@@ -1008,10 +1088,31 @@ impl App {
         quiet: bool,
         background: bool,
     ) -> bool {
+        self.write_document_as(id, to, quiet, background, false)
+    }
+
+    /// 同 [`Self::write_document_with`]；`as_is` 为真时不做保存前的整理（见
+    /// `Document::tidy_for_save`），原样写出。
+    fn write_document_as(
+        &mut self,
+        id: DocumentId,
+        to: Option<PathBuf>,
+        quiet: bool,
+        background: bool,
+        as_is: bool,
+    ) -> bool {
+        // 就地重命名尚未结束：文本中是临时修改，结束时撤回或由服务器的编辑替换。
+        if self.editor.document(id).is_some_and(|d| d.in_provisional()) {
+            if !quiet {
+                self.flash(t!("lsp-renaming"));
+            }
+            return false;
+        }
         // 后台还在存上一次：需要在后台再存的，等这次存完再存一次；需要马上存的，先等这次保存完成，
         // 两次写入不会先后颠倒。
         if self.saving(id) {
-            if background && to.is_none() {
+            // 排队再存的一次按普通保存整理：原样写出的不排队，等这次存完马上写。
+            if background && to.is_none() && !as_is {
                 self.disk.saves.again.insert(id, quiet);
                 return true;
             }
@@ -1057,10 +1158,23 @@ impl App {
             );
             return false;
         }
+        // 项目配置（`.winc/config.json`）写了的以它为准，其次是用户设置；原样写出时不整理。
+        let defaults = (!as_is).then(|| {
+            let project = self.project_format();
+            let pick = |get: fn(&winc_config::Config) -> Option<bool>| {
+                project.as_ref().and_then(get).or(get(&self.config)) == Some(true)
+            };
+            winc_editor::editorconfig::SaveDefaults {
+                trim_trailing_whitespace: pick(|c| c.files_trim_trailing_whitespace),
+                insert_final_newline: pick(|c| c.files_insert_final_newline),
+            }
+        });
         let Some(doc) = self.editor.document_mut(id) else {
             return false;
         };
-        doc.tidy_for_save(to.as_deref(), quiet);
+        if let Some(defaults) = defaults {
+            doc.tidy_for_save(to.as_deref(), quiet, defaults);
+        }
         // 远端主机上的文档总是由后台线程写出：界面线程不发出远端的请求。必须等写完的保存在此
         // 等待后台完成。
         let remote = doc.path.as_deref().is_some_and(winc_backend::is_remote);
@@ -1114,17 +1228,34 @@ impl App {
                 }
                 self.blame_saved(id);
                 self.latex_saved(id);
+                let lost_origin = saved_as && self.forget_saved_lsp_origin(id);
+                self.lsp_saved(id);
                 self.run_file_saved(id);
+                self.exclude_file_saved(id);
+                self.config_file_saved(id);
+                self.snippet_file_saved(id);
                 if saved_as {
                     if let Some((other, _)) = other {
                         self.close_documents(&[other]);
+                    }
+                    if lost_origin {
+                        self.lsp_opened(id);
                     }
                     let path = self.editor.document(id).and_then(|d| d.path.clone());
                     if let (Some(ws), Some(path)) = (&mut self.editor.workspace, &path) {
                         ws.refresh_paths(std::slice::from_ref(path));
                     }
                     self.picker_touched(path.into_iter().collect());
+                } else if let Some(path) = self.editor.document(id).and_then(|d| d.path.clone())
+                    && self
+                        .editor
+                        .workspace
+                        .as_ref()
+                        .is_some_and(|ws| ws.listing().metadata())
+                {
+                    self.rescan_tree_paths(std::slice::from_ref(&path));
                 }
+                self.run_plugins_after_save(id);
                 true
             }
             // 另存为的新位置不以管理员身份重试：那是用户刚选的地方，可以换一个。
@@ -1157,331 +1288,10 @@ impl App {
         self.pick(kind);
     }
 
-    /// 弹出提示框，说明在文件中查找需要先打开目录；选「打开目录」时弹出选择目录的面板。
-    pub(in crate::app) fn ask_search_folder(&mut self) {
-        let kind = self.search_folder_pick();
-        let buttons = vec![
-            AlertButton::new(t!("editor-welcome-open-folder")),
-            AlertButton::cancel(t!("common-cancel")),
-        ];
-        let message = t!("workspace-search-no-folder");
-        self.show_alert(message, "", buttons, None, move |index, _| {
-            (index == 0).then(|| UserEvent::Pick(kind.clone()))
-        });
-    }
-
     /// 选择搜索目录的面板种类。
     fn search_folder_pick(&self) -> Pick {
         self.search_folder_start()
             .map_or(Pick::OpenFolder, |dir| Pick::FolderOf(dir.to_path_buf()))
-    }
-
-    /// 弹出系统的打开或另存为面板，选择完成后经事件循环回到 `on_picked`。
-    ///
-    /// macOS 上是系统的面板；Windows 上是系统的文件对话框；其他 Unix 平台通过 XDG 桌面门户由
-    /// 桌面环境显示面板（`portal.rs`），门户不可用时说明原因（`App::pick_failed`）。
-    pub(in crate::app) fn pick(&mut self, kind: Pick) {
-        let Some(proxy) = self.link.proxy.clone() else {
-            return;
-        };
-        // 另存为：默认使用原来的名字，从原来所在的目录开始；新文件的名字带上所用语言的扩展名，
-        // 从已打开的目录开始。
-        let (name, dir) = match &kind {
-            Pick::SaveAs(id) => {
-                let doc = self.editor.document(*id);
-                let name = self.save_name(*id);
-                let dir = doc
-                    .and_then(|d| d.path.as_ref()?.parent().map(Path::to_path_buf))
-                    .or_else(|| self.editor.root().map(Path::to_path_buf));
-                (name, dir)
-            }
-            Pick::FolderOf(dir) => (String::new(), Some(dir.clone())),
-            Pick::KeyFile => (String::new(), crate::app::remote::key_dir()),
-            Pick::SaveProject => self.project_save_place(),
-            Pick::ExportSettings => (EXPORTED_SETTINGS.to_owned(), None),
-            Pick::Open
-            | Pick::OpenFolder
-            | Pick::WslFolder(_)
-            | Pick::WorktreeFolder
-            | Pick::AddFolder
-            | Pick::BackgroundImage
-            | Pick::OpenProject
-            | Pick::ImportSettings
-            | Pick::Download(_) => (String::new(), None),
-        };
-
-        #[cfg(target_os = "macos")]
-        {
-            use crate::macos::{Panel, show_panel};
-
-            let Some(window) = self.window.handle.clone() else {
-                return;
-            };
-            let panel = match &kind {
-                Pick::Open | Pick::BackgroundImage | Pick::KeyFile => Panel::Open {
-                    files: true,
-                    dir: dir.as_deref(),
-                    types: &[],
-                },
-                Pick::OpenProject => Panel::Open {
-                    files: true,
-                    dir: None,
-                    types: winc_config::PROJECT_EXTENSIONS,
-                },
-                Pick::ImportSettings => Panel::Open {
-                    files: true,
-                    dir: None,
-                    types: SETTINGS_EXTENSIONS,
-                },
-                Pick::OpenFolder
-                | Pick::FolderOf(_)
-                | Pick::WslFolder(_)
-                | Pick::WorktreeFolder
-                | Pick::AddFolder
-                | Pick::Download(_) => Panel::Open {
-                    files: false,
-                    dir: dir.as_deref(),
-                    types: &[],
-                },
-                Pick::SaveAs(_) | Pick::SaveProject | Pick::ExportSettings => Panel::Save {
-                    name: &name,
-                    dir: dir.as_deref(),
-                },
-            };
-
-            let unshown = kind.clone();
-            let shown = show_panel(&window, panel, move |path| {
-                let _ = proxy.send_event(UserEvent::Picked(kind.clone(), path));
-            });
-            // 没有弹出时按取消处理：关闭流程里等这次另存为的部分随之放弃，不一直等下去。
-            if !self.dialog_shown(shown) {
-                self.on_picked(unshown, None);
-            }
-        }
-
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            use crate::portal::Choose;
-            // 门户的面板只能选文件或者只能选目录：「打开…」选文件，目录从「打开目录…」选。
-            let (choose, title) = match &kind {
-                Pick::Open | Pick::BackgroundImage => {
-                    let choose = Choose::Open {
-                        directory: false,
-                        dir: None,
-                        types: None,
-                    };
-                    (choose, t!("cmd-open-file"))
-                }
-                Pick::OpenProject => {
-                    let choose = Choose::Open {
-                        directory: false,
-                        dir: None,
-                        types: Some((
-                            t!("workspace-project-files"),
-                            winc_config::PROJECT_EXTENSIONS,
-                        )),
-                    };
-                    (choose, t!("cmd-open-project"))
-                }
-                Pick::ImportSettings => {
-                    let choose = Choose::Open {
-                        directory: false,
-                        dir: None,
-                        types: Some((t!("settings-files"), SETTINGS_EXTENSIONS)),
-                    };
-                    (choose, t!("cmd-import-settings"))
-                }
-                Pick::KeyFile => {
-                    let choose = Choose::Open {
-                        directory: false,
-                        dir: dir.as_deref(),
-                        types: None,
-                    };
-                    (choose, t!("workspace-remote-dialog-key-choose"))
-                }
-                Pick::OpenFolder
-                | Pick::FolderOf(_)
-                | Pick::WslFolder(_)
-                | Pick::WorktreeFolder
-                | Pick::AddFolder => {
-                    let choose = Choose::Open {
-                        directory: true,
-                        dir: dir.as_deref(),
-                        types: None,
-                    };
-                    (choose, t!("cmd-open-folder"))
-                }
-                Pick::Download(_) => {
-                    let choose = Choose::Open {
-                        directory: true,
-                        dir: None,
-                        types: None,
-                    };
-                    (choose, t!("menu-download"))
-                }
-                Pick::SaveAs(_) => (
-                    Choose::Save {
-                        name: &name,
-                        dir: dir.as_deref(),
-                    },
-                    t!("cmd-save-as"),
-                ),
-                Pick::SaveProject => (
-                    Choose::Save {
-                        name: &name,
-                        dir: dir.as_deref(),
-                    },
-                    t!("cmd-save-project-as"),
-                ),
-                Pick::ExportSettings => (
-                    Choose::Save {
-                        name: &name,
-                        dir: dir.as_deref(),
-                    },
-                    t!("cmd-export-settings"),
-                ),
-            };
-            // 面板的标题不带省略号。
-            let title = title.trim_end_matches('…');
-            crate::portal::choose(choose, title, move |result| {
-                let event = match result {
-                    Ok(path) => UserEvent::Picked(kind, path),
-                    Err(error) => UserEvent::PickFailed(kind, error),
-                };
-                let _ = proxy.send_event(event);
-            });
-        }
-
-        #[cfg(windows)]
-        {
-            // 系统的对话框只能选文件或者只能选目录：「打开…」选文件，目录从「打开目录…」选。
-            let title = match &kind {
-                Pick::Open | Pick::BackgroundImage => t!("cmd-open-file"),
-                Pick::OpenProject => t!("cmd-open-project"),
-                Pick::KeyFile => t!("workspace-remote-dialog-key-choose"),
-                Pick::OpenFolder | Pick::FolderOf(_) | Pick::WorktreeFolder => {
-                    t!("cmd-open-folder")
-                }
-                Pick::AddFolder => t!("cmd-add-folder"),
-                Pick::WslFolder(_) => t!("cmd-open-wsl-folder"),
-                Pick::SaveAs(_) => t!("cmd-save-as"),
-                Pick::SaveProject => t!("cmd-save-project-as"),
-                Pick::ExportSettings => t!("cmd-export-settings"),
-                Pick::ImportSettings => t!("cmd-import-settings"),
-                Pick::Download(_) => t!("menu-download"),
-            };
-            // 对话框的标题不带省略号；打开期间窗口不响应（`DialogOwner`）。
-            let mut dialog = rfd::FileDialog::new().set_title(title.trim_end_matches('…'));
-            let main = (self.window.handle.as_deref()).and_then(crate::windows::MainWindow::of);
-            if let Some(dir) = &dir {
-                dialog = dialog.set_directory(dir);
-            }
-            if matches!(kind, Pick::OpenProject) {
-                let name = t!("workspace-project-files");
-                dialog = dialog.add_filter(name, winc_config::PROJECT_EXTENSIONS);
-            }
-            if matches!(kind, Pick::ImportSettings) {
-                dialog = dialog.add_filter(t!("settings-files"), SETTINGS_EXTENSIONS);
-            }
-            // 对话框有自己的消息循环，在后台线程上等待关闭，事件循环正常运行。
-            std::thread::spawn(move || {
-                // 从发行版内用户的主目录开始，查不到时从根目录开始。查询可能要等发行版启动，
-                // 不在界面线程上进行。
-                if let Pick::WslFolder(distro) = &kind {
-                    let root = winc_editor::wsl::distro_root(distro);
-                    let home = winc_editor::wsl::home_dir(&root);
-                    dialog = dialog.set_directory(home.unwrap_or(root));
-                }
-                let owner = main.and_then(crate::windows::DialogOwner::new);
-                if let Some(owner) = &owner {
-                    dialog = dialog.set_parent(owner);
-                }
-                let path = match &kind {
-                    Pick::Open
-                    | Pick::BackgroundImage
-                    | Pick::KeyFile
-                    | Pick::OpenProject
-                    | Pick::ImportSettings => dialog.pick_file(),
-                    Pick::OpenFolder
-                    | Pick::FolderOf(_)
-                    | Pick::WslFolder(_)
-                    | Pick::WorktreeFolder
-                    | Pick::AddFolder
-                    | Pick::Download(_) => dialog.pick_folder(),
-                    Pick::SaveAs(_) | Pick::SaveProject | Pick::ExportSettings => {
-                        dialog.set_file_name(&name).save_file()
-                    }
-                };
-                drop(owner);
-                let _ = proxy.send_event(UserEvent::Picked(kind, path));
-            });
-        }
-
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = (kind, name, dir, proxy);
-            self.flash(t!("workspace-drop-to-open"));
-        }
-    }
-
-    /// 选择面板打不开：按取消处理，并说明原因；没有门户（`error` 为 `None`）时说明替代的办法。
-    #[cfg(all(unix, not(target_os = "macos")))]
-    pub(in crate::app) fn pick_failed(&mut self, kind: Pick, error: Option<&str>) {
-        self.on_picked(kind, None);
-        self.notify(
-            NoticeKind::Error,
-            match error {
-                Some(error) => t!("workspace-picker-failed", error = error),
-                None => t!("workspace-picker-unavailable").to_owned(),
-            },
-        );
-    }
-
-    /// 处理系统面板的选择结果：`path` 为选中的路径，用户取消时为 `None`。
-    pub(in crate::app) fn on_picked(&mut self, kind: Pick, path: Option<PathBuf>) {
-        // 关闭流程中的「保存」在等待这次另存为：保存成功后继续处理剩下的文档；
-        // 取消或保存失败时放弃整个关闭。
-        let continuation = match kind {
-            Pick::SaveAs(_) => self.closing.continuation.take(),
-            Pick::Open
-            | Pick::OpenFolder
-            | Pick::FolderOf(_)
-            | Pick::WslFolder(_)
-            | Pick::WorktreeFolder
-            | Pick::AddFolder
-            | Pick::BackgroundImage
-            | Pick::KeyFile
-            | Pick::Download(_)
-            | Pick::SaveProject
-            | Pick::OpenProject
-            | Pick::ExportSettings
-            | Pick::ImportSettings => None,
-        };
-
-        let Some(path) = path else { return };
-
-        match kind {
-            Pick::Open => self.open_from_outside(&path),
-            Pick::OpenFolder | Pick::FolderOf(_) | Pick::WslFolder(_) => self.open_path(&path),
-            Pick::WorktreeFolder => self.worktree_folder_picked(path),
-            Pick::AddFolder => self.add_folder(&path),
-            Pick::BackgroundImage => self.set_background_image(Some(path)),
-            Pick::KeyFile => self.key_file_picked(&path),
-            Pick::Download(paths) => self.download(paths, path),
-            Pick::SaveProject => self.save_project_as(path),
-            Pick::OpenProject => self.open_from_outside(&path),
-            Pick::ExportSettings => self.export_settings(&path),
-            Pick::ImportSettings => self.import_settings(&path),
-            Pick::SaveAs(id) => {
-                if self.save_picked(id, path)
-                    && let Some(prompt) = continuation
-                {
-                    self.save_then_close(prompt);
-                }
-            }
-        }
-
-        self.request_redraw();
     }
 
     /// 窗口重新获得焦点时检查外部修改。
@@ -1492,8 +1302,9 @@ impl App {
     pub(in crate::app) fn check_disk(&mut self) {
         self.check_remote();
         self.sync_documents(|_| true);
-        self.git_discover();
+        self.git_rediscover();
         self.restart_exited_watcher();
+        self.check_user_snippets();
         // `.git` 在监视范围内时分支、储藏的变化已由监视报告，只补查一次工作区状态；否则（打开的
         // 是仓库中的子目录、工作树或子模块，或没有监视）连同分支、储藏一起重读。
         if self.git_watched() {

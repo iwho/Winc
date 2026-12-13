@@ -39,7 +39,7 @@ winc
 | ACP 后端 | `crates/winc-agent/src/acp.rs` | `crates/winc-agent/src/acp_tests.rs` |
 | Agent 绘制 | `crates/winc-app/src/view/agent.rs` | `crates/winc-app/src/app/snapshot/agent.rs` |
 | 语法语言识别 | `crates/winc-syntax/src/lang.rs` | `crates/winc-syntax/languages` |
-| 语法运行时 | `crates/winc-syntax/src/lexer.rs` | `crates/winc-syntax/src/lexer/tests.rs` |
+| 语法运行时 | `crates/winc-syntax/src/lexer.rs` | `crates/winc-syntax/src/tests.rs` |
 | 语法编译 | `xtask/src/syntax.rs` | `crates/winc-syntax/languages/README.md` |
 | 配置字段 | `crates/winc-config/src/config/fields.rs` | `crates/winc-config/src/config/tests.rs` |
 | 多语言文案 | `crates/winc-i18n/locales` | `crates/winc-i18n/src` |
@@ -48,7 +48,7 @@ winc
 
 - Agent 进程、协议、会话和审批：`docs/architecture/agent-runtime.md`
 - 文档、编辑、搜索和提示词数据流：`docs/architecture/editor-data-flow.md`
-- 语言定义、DFA 生成和高亮运行时：`docs/architecture/syntax-pipeline.md`
+- 语言定义、元数据生成和高亮运行时：`docs/architecture/syntax-pipeline.md`
 
 Agent 的工作区标签优先使用按根目录保存的自定义名称（`winc-config::State` 的
 `workspace_tab_names`）。留空重命名输入可恢复工作区的默认显示名。
@@ -110,7 +110,7 @@ Agent 自有代码；`adapter` 是 `winc-app`、配置和 i18n 的必要接入�
 ## 高噪声文件
 
 - `crates/winc-syntax/src/lang/generated.rs`
-- `crates/winc-syntax/src/dfa/rules.bin`
+- `crates/winc-syntax/src/lang/generated`
 - `crates/winc-syntax/languages/tests` 下的 `.tokens` 快照
 - `target`
 - `Cargo.lock` 的完整内容

@@ -32,6 +32,10 @@ pub(crate) enum Hit {
     Heading(u8, String, String),
     /// 写作命令。
     Command(super::slash::Slash),
+    /// 语言服务器候选。
+    LanguageServer(crate::app::lsp::CompletionRow),
+    /// 片段制表位的可选文本。
+    SnippetChoice(String),
 }
 
 /// 补全的对象：链接地址，或 `/` 之后的命令名。
@@ -39,6 +43,10 @@ pub(crate) enum Hit {
 pub(crate) enum Kind {
     Link(Target),
     Command,
+    /// 语言服务器补全。
+    LanguageServer,
+    /// 片段制表位的选项。
+    SnippetChoice,
 }
 
 /// 补全地址的状态。
@@ -50,6 +58,8 @@ pub(crate) struct Suggest {
     pub(crate) hits: Vec<Hit>,
     /// 选中的一项。
     pub(crate) selected: usize,
+    /// 按 ↓ 离开快捷网格时所在的列，按 ↑ 回到网格时回到这一列。
+    grid_column: usize,
     /// 算出 `hits` 时的依据：已输入的地址和文件表的文件数；变了才重新筛选。
     basis: Option<(String, usize)>,
     /// 按 Esc 关掉的地址：光标离开这个地址之前不再列出。
@@ -68,10 +78,39 @@ pub(crate) struct Suggest {
     listed: folder::Listed,
 }
 
+impl Suggest {
+    /// 顶部是否展示 11 格快捷网格（2 行 × 6 列）：`/` 写作命令列表且尚未输入筛选词时激活。
+    pub(crate) fn quick_strip(&self) -> bool {
+        matches!(self.at, Some((_, _, Kind::Command)))
+            && self
+                .basis
+                .as_ref()
+                .is_some_and(|(query, _)| query.is_empty())
+            && self.hits.len() >= super::slash::QUICK_COUNT
+    }
+}
+
 impl App {
     /// 每帧绘制之前调用：光标在链接地址里输入时列出文件，离开地址时收起。
     pub(in crate::app) fn track_suggest(&mut self) {
+        if matches!(
+            self.preview.markdown.suggest.at,
+            Some((_, _, Kind::SnippetChoice))
+        ) {
+            return;
+        }
         let now = self.editor.active().map(|d| (d.id, d.revision));
+        if let Some((id, _, Kind::LanguageServer)) = self.preview.markdown.suggest.at {
+            if now.is_some_and(|(active, _)| active == id)
+                && self.editor.active().is_some_and(|doc| {
+                    doc.lsp_attached() || self.snippets_for_language(doc.highlighter.language().id)
+                })
+                && self.focus == Focus::Editor
+            {
+                return;
+            }
+            self.dismiss_lsp_completion();
+        }
         let suggest = &mut self.preview.markdown.suggest;
         // 列表关着、文档也没改：不必读光标前的文字。
         if suggest.at.is_none() && suggest.dismissed.is_none() && suggest.seen == now {
@@ -112,6 +151,7 @@ impl App {
         let refiltered = old.is_some_and(|(query, _)| *query != basis.0);
         let mut unread = None;
         let hits = match kind {
+            Kind::LanguageServer | Kind::SnippetChoice => return,
             Kind::Command => self.command_hits(&basis.0),
             Kind::Link(Target::Anchor) => self.heading_hits(&basis.0),
             Kind::Link(link) => match folder::split(&basis.0) {
@@ -238,7 +278,54 @@ impl App {
         if n == 0 {
             return false;
         }
+        let quick = suggest.quick_strip();
+        let quick_n = super::slash::QUICK_COUNT;
+        let cols = crate::app::GRID_COLS;
         match key {
+            Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight)
+                if quick && suggest.selected < quick_n =>
+            {
+                let right = matches!(key, Key::Named(NamedKey::ArrowRight));
+                let step = if right { 1 } else { quick_n - 1 };
+                suggest.selected = (suggest.selected + step) % quick_n;
+            }
+            Key::Named(NamedKey::ArrowDown | NamedKey::ArrowUp) if quick => {
+                let down = matches!(key, Key::Named(NamedKey::ArrowDown));
+                let list_len = n - quick_n;
+                let shown = SUGGEST_VISIBLE.min(list_len);
+                if down {
+                    if suggest.selected < quick_n {
+                        if let Some(below) = crate::app::grid_below(suggest.selected, quick_n) {
+                            suggest.selected = below;
+                        } else if list_len > 0 {
+                            suggest.grid_column = suggest.selected % cols;
+                            suggest.selected = quick_n;
+                            suggest.first = 0;
+                        } else {
+                            suggest.selected = 0;
+                        }
+                    } else if suggest.selected + 1 < n {
+                        suggest.selected += 1;
+                        let row = suggest.selected - quick_n;
+                        suggest.first = suggest.first.min(row).max((row + 1).saturating_sub(shown));
+                    } else {
+                        suggest.selected = 0;
+                        suggest.first = 0;
+                    }
+                } else if suggest.selected < cols {
+                    suggest.selected = n - 1;
+                    suggest.first = list_len.saturating_sub(shown);
+                } else if suggest.selected < quick_n {
+                    suggest.selected -= cols;
+                } else if suggest.selected == quick_n {
+                    suggest.selected = crate::app::grid_from_below(suggest.grid_column, quick_n);
+                    suggest.first = 0;
+                } else {
+                    suggest.selected -= 1;
+                    let row = suggest.selected - quick_n;
+                    suggest.first = suggest.first.min(row).max((row + 1).saturating_sub(shown));
+                }
+            }
             Key::Named(NamedKey::ArrowDown | NamedKey::ArrowUp) => {
                 let down = matches!(key, Key::Named(NamedKey::ArrowDown));
                 let step = if down { 1 } else { n - 1 };
@@ -255,6 +342,10 @@ impl App {
                 self.accept_suggest(selected);
             }
             Key::Named(NamedKey::Escape) => {
+                if matches!(suggest.at, Some((_, _, Kind::LanguageServer))) {
+                    self.dismiss_lsp_completion();
+                    return true;
+                }
                 (suggest.at, suggest.dismissed) = (None, Some((id, start)));
             }
             _ => return false,
@@ -278,13 +369,18 @@ impl App {
         if !over {
             return false;
         }
-        if n <= SUGGEST_VISIBLE {
+        let list_len = if suggest.quick_strip() {
+            n - super::slash::QUICK_COUNT
+        } else {
+            n
+        };
+        if list_len <= SUGGEST_VISIBLE {
             return true;
         }
         let Some(row) = self
             .hits
             .suggest
-            .first()
+            .last()
             .map(|(r, _)| r.h)
             .filter(|h| *h > 0.0)
         else {
@@ -294,7 +390,7 @@ impl App {
         let steps = (suggest.wheel / row).trunc();
         suggest.wheel -= steps * row;
         let first = suggest.first as isize + steps as isize;
-        suggest.first = first.clamp(0, (n - SUGGEST_VISIBLE) as isize) as usize;
+        suggest.first = first.clamp(0, (list_len - SUGGEST_VISIBLE) as isize) as usize;
         self.request_redraw();
         true
     }
@@ -310,6 +406,14 @@ impl App {
             return;
         };
         let hit = hit.clone();
+        if let Hit::SnippetChoice(text) = hit {
+            self.accept_snippet_choice(text);
+            return;
+        }
+        if let Hit::LanguageServer(row) = hit {
+            self.accept_lsp_completion(row.index);
+            return;
+        }
         let query = suggest.basis.as_ref().map(|(query, _)| query.clone());
         suggest.at = None;
         self.hits.suggest_card = None;
@@ -348,7 +452,7 @@ impl App {
                 format!("{typed}{name}{}", if *folder { "/" } else { "" })
             }
             Hit::Heading(_, _, slug) => format!("#{slug}"),
-            Hit::Command(_) => return,
+            Hit::Command(_) | Hit::LanguageServer(..) | Hit::SnippetChoice(_) => return,
         };
         let open = matches!(hit, Hit::Entry(_, _, true));
         let caret = doc.selection.head.min(rope.len_chars());

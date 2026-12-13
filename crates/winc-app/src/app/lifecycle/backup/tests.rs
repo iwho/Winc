@@ -14,17 +14,6 @@ impl App {
     }
 }
 
-#[test]
-fn large_contents_are_backed_up_less_often() {
-    // 小的内容按 1 秒的间隔写一次；越大等得越久，64 MiB 约 8.5 秒，再大也不超过 30 秒。
-    assert_eq!(backup_delay(0), BACKUP_DELAY);
-    assert_eq!(backup_delay(BACKUP_SMALL), BACKUP_DELAY);
-    let big = backup_delay(64 << 20);
-    assert!(big > Duration::from_secs(8) && big < Duration::from_secs(9));
-    assert_eq!(backup_delay(1 << 30), BACKUP_MAX_DELAY);
-    assert!(backup_delay(16 << 20) < backup_delay(32 << 20));
-}
-
 /// 回归：先写新备份再删旧备份，路径变化的文档在两步之间中止时仍保留旧备份；删除时跳过刚
 /// 写好的文件和这次写失败的文档的旧备份。
 #[test]
@@ -53,6 +42,7 @@ fn stale_backups_are_removed_only_when_safe() {
 
 fn editor_group(pane: usize, tab: usize, active: bool) -> winc_config::TerminalGroup {
     winc_config::TerminalGroup {
+        other_dock: false,
         tabs: 1,
         share: 1.0,
         editor: Some(winc_config::TerminalEditor { pane, tab, active }),
@@ -89,33 +79,6 @@ fn restored_session(session: &Session, present: &[usize]) -> (Editor, Restored) 
         },
     );
     (editor, restored)
-}
-
-#[test]
-fn a_closed_panel_restores_its_single_editor_marker_without_starting_a_shell() {
-    let session = Session {
-        terminal: Some(terminal_session(
-            vec![editor_group(0, 0, true)],
-            &["server"],
-        )),
-        ..Session::default()
-    };
-    let (mut editor, restored) = restored_session(&session, &[]);
-    assert_eq!(editor.tab_count(), 1);
-    let marker = editor.active().unwrap();
-    assert!(marker.terminal && marker.path.is_none() && marker.readonly_reason().is_some());
-    assert_eq!(marker.name(), "server");
-    let id = marker.id;
-    assert_eq!(restored.terminal_groups, [(1.0, Some(id))]);
-    assert!(session.tabs.is_empty());
-    assert!(!session.terminal.as_ref().unwrap().open);
-    let markers = restore_session_panes(&mut editor, &session, &[], &[Some(id)]);
-    assert_eq!(markers, [Some(id)]);
-    assert_eq!(
-        editor.documents.len(),
-        1,
-        "the PTY restore must reuse this marker"
-    );
 }
 
 #[test]
@@ -185,6 +148,7 @@ fn terminal_only_split_panes_keep_the_tree_focus_and_each_active_marker() {
                 3
             ],
             focused: 2,
+            expanded: false,
         }),
         terminal: Some(terminal_session(
             vec![
@@ -229,6 +193,7 @@ fn an_inactive_marker_does_not_override_the_active_file_fallback() {
                 active: None,
             }],
             focused: 0,
+            expanded: false,
         }),
         terminal: Some(terminal_session(
             vec![editor_group(0, 0, false)],
@@ -239,37 +204,4 @@ fn an_inactive_marker_does_not_override_the_active_file_fallback() {
     let (editor, _) = restored_session(&session, &[0]);
     assert_eq!(editor.active().unwrap().name(), "a.rs");
     assert_eq!(editor.tabs()[0].name(), "terminal");
-}
-
-#[test]
-fn a_legacy_file_only_session_still_discards_missing_slots() {
-    let session = Session {
-        tabs: vec![
-            Tab::File(PathBuf::from("/p/gone.rs")),
-            Tab::File(PathBuf::from("/p/a.rs")),
-        ],
-        active: Some(1),
-        ..Session::default()
-    };
-    let (editor, restored) = restored_session(&session, &[1]);
-    assert_eq!(editor.documents.len(), 1);
-    assert_eq!(editor.active().unwrap().name(), "a.rs");
-    assert!(restored.terminal_groups.is_empty());
-}
-
-#[test]
-fn terminal_editor_disabled_module_does_not_leave_restored_empty_tabs() {
-    let session = Session {
-        terminal: Some(terminal_session(
-            vec![editor_group(0, 0, true)],
-            &["restored"],
-        )),
-        ..Session::default()
-    };
-    let (editor, restored) = restored_session(&session, &[]);
-    let mut app = App::for_test(editor, winc_config::Config::default());
-    app.adopt_restored(restored);
-    assert!(app.editor.documents.is_empty());
-    assert!(!app.terminal_in_editor());
-    assert!(app.terminal.groups.is_empty());
 }

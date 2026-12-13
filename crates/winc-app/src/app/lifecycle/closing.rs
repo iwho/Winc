@@ -1,7 +1,10 @@
-//! 关闭标签、切换目录和退出，以及有未保存修改时的「保存」「不保存」「取消」选择。
+//! 关闭标签、切换目录和退出，以及有未保存修改时的「保存」「不保存」「取消」选择；「全部保存」
+//! 使用同一条依次保存的流程。
 
+use winc_editor::Document;
 use winc_i18n::t;
 
+use crate::app::git::form::FormKind;
 use crate::app::{AlertButton, AlertKey};
 
 use super::*;
@@ -48,11 +51,11 @@ impl SaveChoice {
     }
 }
 
-/// 正在询问的一次关闭请求：要关闭什么，其中哪些文档有未保存的修改。
+/// 一次依次保存：哪些文档有未保存的修改需要保存，全部保存后要关闭什么。
 #[derive(Debug, Clone)]
 pub struct SavePrompt {
-    /// 要执行的关闭请求。
-    pub request: CloseRequest,
+    /// 全部保存后要执行的关闭请求；「全部保存」只保存、不关闭任何内容时为 `None`。
+    pub request: Option<CloseRequest>,
     /// 有未保存修改、需要询问的文档，按保存顺序排列。
     pub dirty: Vec<DocumentId>,
 }
@@ -77,7 +80,7 @@ impl App {
 
     /// 处理退出请求：`⌘Q`、程序坞菜单中的「退出」、命令面板中的「退出」。
     ///
-    /// 下次启动时打开当前目录（设置中关掉了「启动时打开上次的目录」时除外）。
+    /// 下次启动时恢复会话（设置中关掉了「恢复上次的会话」时除外）。
     pub(crate) fn request_quit(&mut self) {
         if self.closing_pending() {
             return;
@@ -109,9 +112,28 @@ impl App {
         }
     }
 
+    /// 重新启动 Winc：要求退出后再次启动（见 [`crate::relaunch`]），之后与退出相同，未保存的
+    /// 内容写入备份，启动后恢复。已经下载好更新时一并安装。
+    ///
+    /// 是明确要求的操作，不经关闭前确认（`confirm_close`）；退出在保存询问或终端确认中被取消时
+    /// 不再重新启动。
+    pub(in crate::app) fn restart(&mut self) {
+        self.cancel_lsp_rename();
+        crate::relaunch::request();
+        #[cfg(not(target_os = "macos"))]
+        if matches!(
+            *self.link.shared.update_state.borrow(),
+            crate::winc::UpdateState::Ready(_)
+        ) {
+            crate::updates::restart();
+        }
+        self.request_quit();
+    }
+
     /// 处理用户发起的退出：开了关闭前确认（`confirm_close`）时先询问，之后同
     /// [`App::request_quit`]。
     pub(crate) fn ask_quit(&mut self) {
+        self.cancel_lsp_rename();
         if !self.ask_before_close(CloseRequest::Quit) {
             self.request_quit();
         }
@@ -120,6 +142,11 @@ impl App {
     /// 处理关闭窗口：标题栏左侧的关闭按钮、`⇧⌘W`，以及没有标签时的 `⌘W`；开了关闭前确认
     /// 时先询问。
     pub(in crate::app) fn request_close_window(&mut self) {
+        if self.is_settings_window() {
+            self.close_settings();
+            return;
+        }
+        self.cancel_lsp_rename();
         if !self.ask_before_close(CloseRequest::CloseWindow) {
             self.close_window_confirmed();
         }
@@ -156,6 +183,7 @@ impl App {
     pub(in crate::app) fn close_confirmed(&mut self, ok: bool) {
         match self.closing.confirming.take() {
             Some(CloseRequest::Quit) if ok => self.request_quit(),
+            Some(CloseRequest::Quit) => quit_abandoned(),
             Some(_) if ok => self.close_window_confirmed(),
             _ => {}
         }
@@ -172,16 +200,14 @@ impl App {
     /// macOS 上关闭窗口默认不退出应用：关闭目录和所有标签，隐藏窗口，应用留在程序坞中，点击
     /// 图标时窗口带着开始页回来，退出用 ⌘Q；开了 `editor.quitOnLastWindowClose` 时与其他平台
     /// 相同，关闭最后一个窗口就是退出。还有别的窗口时只关闭当前窗口。开着目录的窗口与退出一样不逐个询问，未保存的内容写入备份；没开目录的窗口逐个
-    /// 询问。窗口关闭后其中的终端随之结束，有程序在运行时先确认；macOS 上终端继续运行，不确认。
+    /// 询问。窗口关闭后其中的终端随之结束，有程序在运行时先确认。
     fn close_window_confirmed(&mut self) {
-        if self.link.shared.others() {
+        if self.link.shared.others() || !self.last_window_quits() {
             if !self.confirm_terminal_quit(CloseRequest::CloseWindow) {
                 self.request_close(CloseRequest::CloseWindow);
             }
-        } else if self.last_window_quits() {
-            self.request_quit();
         } else {
-            self.request_close(CloseRequest::CloseWindow);
+            self.request_quit();
         }
     }
 
@@ -198,8 +224,10 @@ impl App {
 
     /// 是否正在为退出询问，包括保存、Agent 任务和终端程序确认。
     pub(crate) fn quit_pending(&self) -> bool {
-        let quits =
-            |p: &Option<SavePrompt>| p.as_ref().is_some_and(|p| p.request == CloseRequest::Quit);
+        let quits = |p: &Option<SavePrompt>| {
+            p.as_ref()
+                .is_some_and(|p| p.request == Some(CloseRequest::Quit))
+        };
         quits(&self.closing.prompt)
             || quits(&self.closing.continuation)
             || quits(&self.format.then_close)
@@ -219,7 +247,8 @@ impl App {
 
     /// 处理关闭请求 `request`：没有修改的标签直接关闭，有未保存修改的先询问。
     ///
-    /// 退出时先备份未保存的内容（热退出），已备份的文档不再询问。
+    /// 退出、关闭目录窗口或切换目录时先备份未保存的内容，已备份的文档不再询问。只关闭标签且
+    /// 开了 `editor.closeWithoutSaving` 时不询问，与在提示框中选择「不保存」相同。
     pub(in crate::app) fn request_close(&mut self, request: CloseRequest) {
         // 正在为关闭而保存或格式化时，等待其完成，不重复处理。
         if self.format.then_close.is_some() {
@@ -239,21 +268,26 @@ impl App {
             return;
         }
 
-        // 退出、关闭开着目录的窗口时先写入备份，已备份的文档不再询问（热退出），下次启动或再次
-        // 打开该目录时恢复。没开目录的窗口关闭后，这些备份没有恢复的时机，因此逐个询问。
+        // 已备份的文档在下次启动或再次打开原目录时恢复。没有打开目录的窗口单独关闭时逐个询问。
         let backed_up = match request {
             CloseRequest::Quit => self.back_up_for_quit(),
-            CloseRequest::CloseWindow if self.editor.workspace.is_some() => self.back_up_for_quit(),
+            CloseRequest::CloseWindow | CloseRequest::Switch(_)
+                if self.editor.workspace.is_some() =>
+            {
+                self.back_up_for_quit()
+            }
             _ => {
                 self.keep_no_backups();
                 Default::default()
             }
         };
+        let discards = matches!(request, CloseRequest::Tabs(_))
+            && self.config.close_without_saving == Some(true);
         let dirty: Vec<DocumentId> = self
             .editor
             .documents
             .iter()
-            .filter(|d| d.is_dirty() && !backed_up.contains(&d.id))
+            .filter(|d| !discards && d.is_dirty() && !backed_up.contains(&d.id))
             .filter(|d| match &request {
                 // 其他窗格里还开着的文档只是去掉这里的标签，不用询问。
                 CloseRequest::Tabs(ids) => {
@@ -286,7 +320,10 @@ impl App {
             return;
         }
 
-        self.closing.prompt = Some(SavePrompt { request, dirty });
+        self.closing.prompt = Some(SavePrompt {
+            request: Some(request),
+            dirty,
+        });
         self.show_save_prompt();
     }
 
@@ -336,12 +373,13 @@ impl App {
             return;
         }
         let buttons = vec![
-            AlertButton::new(save),
+            AlertButton::new(save).mnemonic('s'),
             AlertButton::cancel(t!("common-cancel")),
             AlertButton {
                 key: Some(AlertKey::Command('d')),
                 ..AlertButton::new(t!("workspace-close-dont-save"))
-            },
+            }
+            .mnemonic('n'),
         ];
         let shown = self.show_alert(&message, &detail, buttons, None, move |index, _| {
             Some(UserEvent::SaveChoice(SaveChoice::from_index(index)))
@@ -360,14 +398,49 @@ impl App {
 
         match choice {
             SaveChoice::Cancel => {}
-            SaveChoice::Discard => self.finish_close(prompt.request),
+            SaveChoice::Discard => {
+                if let Some(request) = prompt.request {
+                    self.finish_close(request);
+                }
+            }
             SaveChoice::Save => self.save_then_close(prompt),
         }
 
         self.request_redraw();
     }
 
-    /// 按顺序保存 `prompt.dirty` 中的文档，全部保存后再执行关闭。
+    /// 「全部保存」：依次保存所有有未保存修改的文档，先保存有路径的，再为未命名的逐个弹出
+    /// 「另存为」面板。
+    ///
+    /// 与直接保存相同，开启了保存时格式化的文档先格式化；磁盘上已被其他程序修改的文档由冲突卡片
+    /// 决定。某个文档保存失败或取消选择路径时停止，之后的文档保持未保存。
+    pub(in crate::app) fn save_all(&mut self) {
+        let ids: Vec<DocumentId> = self.editor.documents.iter().map(|doc| doc.id).collect();
+        self.save_documents(&ids);
+    }
+
+    /// 依次保存 `ids` 中有未保存修改的文档，不切换活动标签：有路径的在前，未命名的随后逐个
+    /// 弹出「另存为」面板。
+    pub(in crate::app) fn save_documents(&mut self, ids: &[DocumentId]) {
+        // 关闭流程正在依次保存时不再开始一轮，两轮会争用同一个另存为面板。
+        if self.closing_pending() {
+            return;
+        }
+        let (named, untitled): (Vec<&Document>, Vec<&Document>) = (self.editor.documents.iter())
+            .filter(|doc| ids.contains(&doc.id) && doc.is_dirty() && doc.title.is_none())
+            .partition(|doc| doc.path.is_some());
+        let dirty: Vec<DocumentId> = named
+            .into_iter()
+            .chain(untitled)
+            .map(|doc| doc.id)
+            .collect();
+        self.save_then_close(SavePrompt {
+            request: None,
+            dirty,
+        });
+    }
+
+    /// 按顺序保存 `prompt.dirty` 中的文档，全部保存后再执行关闭（有关闭请求时）。
     ///
     /// 遇到未命名的文档时弹出「另存为」面板，选好路径后由 `on_picked` 回到这里；开启了保存时
     /// 格式化的文档先格式化，格式化并保存完成后由 `save_with_note` 回到这里。保存失败时中止，
@@ -395,13 +468,23 @@ impl App {
             prompt.dirty.remove(0);
         }
 
-        self.finish_close(prompt.request);
+        match prompt.request {
+            Some(request) => self.finish_close(request),
+            None => self.request_redraw(),
+        }
     }
 
     /// 在所有未保存的修改都已保存或放弃之后，执行 `request` 对应的关闭。
     fn finish_close(&mut self, request: CloseRequest) {
         match request {
-            CloseRequest::Tabs(ids) => self.remove_tabs(&ids),
+            CloseRequest::Tabs(ids) => {
+                self.remove_tabs(&ids);
+                // 没有打开目录的窗口关掉了最后一个标签：开了「自动关闭空窗口」时随之关闭。
+                let empty = self.editor.workspace.is_none() && self.editor.documents.is_empty();
+                if empty && self.config.close_when_empty == Some(true) {
+                    self.request_close_window();
+                }
+            }
             // 退出时不关闭标签：退出前还需要把标签记入现场。
             CloseRequest::Quit => {
                 self.quit_backups();
@@ -409,6 +492,7 @@ impl App {
             }
             CloseRequest::CloseWindow => self.close_window_now(),
             CloseRequest::Switch(folder) => {
+                self.stage_closed_workspace();
                 self.remove_all_tabs();
                 self.close_all_terminal_tabs();
                 self.open_folder_now(&folder);
@@ -427,24 +511,37 @@ impl App {
     /// 关闭窗口而不退出应用（macOS）；询问过的文档都已保存或放弃。
     ///
     /// 与退出时一样留下已备份的内容，并记下目录的现场；再把这些备份交给磁盘保管（不随标签
-    /// 关闭而删除），关闭所有标签和目录，隐藏窗口。以后从最近列表打开该目录时，标签和未保存的
-    /// 内容都恢复。
+    /// 关闭而删除），关闭所有标签和目录，停止后台运行的插件命令，隐藏窗口。以后从最近列表打开
+    /// 该目录时，标签和未保存的内容都恢复。
     fn close_window_now(&mut self) {
         self.vim_persist();
         self.remember_window();
-        self.quit_backups();
-        self.remember_session();
-        self.leave_backups_on_disk();
-        for group in &mut self.terminal.groups {
-            group.editor = None;
-            group.shown = false;
-        }
+        self.stage_closed_workspace();
+        self.close_all_terminal_tabs();
         self.remove_all_tabs();
         if self.editor.workspace.is_some() {
             self.close_folder_now();
         }
+        self.stop_plugin_update_all();
+        self.stop_all_plugin_runs();
+        if self
+            .overlays
+            .form_dialog
+            .as_ref()
+            .is_some_and(|dialog| matches!(dialog.kind, FormKind::PluginGit(_)))
+        {
+            self.close_form_dialog();
+        }
         self.close_settings();
+        self.leave_lsp();
         self.hide_window();
+    }
+
+    /// 在移除标签之前，仅保留已确认的备份，记录现场并交还备份目录的锁。
+    fn stage_closed_workspace(&mut self) {
+        self.quit_backups();
+        self.remember_session();
+        self.leave_backups_on_disk();
     }
 
     fn remove_all_tabs(&mut self) {
@@ -456,6 +553,12 @@ impl App {
 
     /// 直接关闭文档 `ids`，各窗格里的标签都去掉，不询问；用于文件删掉了、另存为覆盖了它。
     pub(in crate::app) fn close_documents(&mut self, ids: &[DocumentId]) {
+        self.leave_other_panes(ids);
+        self.remove_tabs(ids);
+    }
+
+    /// 从前台以外的各窗格去掉文档 `ids` 的标签，之后由 [`App::take_tabs`] 整个去掉这些文档。
+    pub(in crate::app) fn leave_other_panes(&mut self, ids: &[DocumentId]) {
         for &id in ids {
             let panes: Vec<_> = (self.editor.panes.others.iter())
                 .filter(|p| p.tabs.contains(&id))
@@ -465,23 +568,31 @@ impl App {
                 self.editor.remove_from_pane(pane, id);
             }
         }
-        self.remove_tabs(ids);
     }
 
     /// 直接关闭 `ids` 对应的标签，不询问。
-    ///
-    /// 全部关完以后才重新排版一次：逐个排版时，中途轮到当前的每个文档都会按自动换行整篇折一遍，
-    /// 下一步又被关掉。
     pub(in crate::app) fn remove_tabs(&mut self, ids: &[DocumentId]) {
+        self.take_tabs(ids, true);
+    }
+
+    /// 从窗口中去掉 `ids` 对应的标签，不询问，返回因此不再打开的文档。
+    ///
+    /// `closing` 为 `false` 时文档交给其他窗口（见 [`App::move_tabs_to_new_window`]），不记入最近
+    /// 关闭的标签。全部去掉以后才重新排版一次：逐个排版时，中途轮到当前的每个文档都会按自动换行
+    /// 整篇折一遍，下一步又被去掉。
+    pub(in crate::app) fn take_tabs(&mut self, ids: &[DocumentId], closing: bool) -> Vec<Document> {
         // 前台窗格的标签全部关掉时窗格随之去掉：先记下现在的样子，供过渡使用。
         if self.editor.panes.is_split() && self.editor.tabs().iter().all(|d| ids.contains(&d.id)) {
             self.capture_panes();
         }
-        self.remember_text_places(ids);
+        if closing {
+            self.remember_text_places(ids);
+        }
+        let mut taken = Vec::new();
         let mut closed = false;
         for id in ids {
             if let Some(index) = self.editor.index_of(*id) {
-                self.remove_tab(index);
+                taken.extend(self.remove_tab(index, closing));
                 closed = true;
             }
         }
@@ -489,9 +600,14 @@ impl App {
             // 前台窗格的标签都关掉了：窗格跟着去掉。
             self.drop_empty_pane();
             self.forget_closed_panes();
+            self.lsp_documents_changed();
+            if closing && self.editor.workspace.is_none() && self.editor.documents.is_empty() {
+                self.remember_session();
+            }
             self.relayout();
             self.request_redraw();
         }
+        taken
     }
 
     /// 直接关闭标签 `id`，不询问、不播放关闭动画、不记入最近关闭的标签；用于替换预览标签。
@@ -505,6 +621,8 @@ impl App {
             self.vim_store_marks(id);
         }
         if let Some(doc) = self.editor.close(index) {
+            self.lsp_documents_changed();
+            self.cancel_load(doc.id);
             self.forget_git_document(doc.id, doc.path.as_deref());
             self.preview.markdown.forget(doc.id);
             self.preview.latex.forget(doc.id);
@@ -513,11 +631,18 @@ impl App {
         self.check_waiting();
     }
 
-    /// 直接关闭第 `index` 个标签，不询问，也不重新排版（由 [`App::remove_tabs`] 统一排版）。
-    fn remove_tab(&mut self, index: usize) {
+    /// 直接去掉第 `index` 个标签，不询问，也不重新排版（由 [`App::take_tabs`] 统一排版）；返回
+    /// 因此不再打开的文档。`closing` 的含义同 [`App::take_tabs`]。
+    fn remove_tab(&mut self, index: usize, closing: bool) -> Option<Document> {
         if let Some(doc) = self.editor.documents.get(index) {
             let id = doc.id;
-            self.remember_closed(doc.path.clone(), doc.selection.head);
+            let edited_preview = self.preview_tab == Some(id) && doc.history.has_changes();
+            if closing {
+                self.remember_closed(doc.path.clone(), doc.selection.head);
+            }
+            if edited_preview {
+                self.queue_recent_file(index);
+            }
             self.cancel_format(id);
             if self.vim.is_some() {
                 self.vim_store_marks(id);
@@ -529,10 +654,11 @@ impl App {
             Some(doc) if index >= self.editor.tab_count() => self.editor.close_everywhere(doc.id),
             _ => self.editor.close(index),
         };
-        if let Some(doc) = closed {
+        if let Some(doc) = &closed {
             if doc.terminal {
                 self.close_editor_terminal_session(doc.id);
             }
+            self.cancel_load(doc.id);
             self.forget_git_document(doc.id, doc.path.as_deref());
             self.preview.markdown.forget(doc.id);
             self.preview.latex.forget(doc.id);
@@ -551,9 +677,10 @@ impl App {
             if matches!(self.focus, Focus::Search | Focus::Replace)
                 || (goto_open && self.focus == Focus::Prompt)
             {
-                self.focus = Focus::Editor;
+                self.set_focus(Focus::Editor);
             }
         }
+        closed
     }
 
     /// 记录已关闭的标签（路径和光标位置，`caret` 为字符偏移）。
@@ -617,5 +744,10 @@ pub struct Closing {
     pub(crate) quit_requested: bool,
 }
 
-#[cfg(test)]
-mod tests;
+/// 退出在开始之前被取消（关闭前确认、终端确认中选了取消）：之后的退出不再重新启动，也不再
+/// 启动新版本。
+pub(in crate::app) fn quit_abandoned() {
+    crate::relaunch::cancel();
+    #[cfg(not(target_os = "macos"))]
+    crate::updates::cancel_restart();
+}

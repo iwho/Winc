@@ -36,7 +36,7 @@ Do not preload `docs/architecture/agent-runtime.md`,
 | Codex App Server or ACP protocol | `crates/winc-agent/src` | `docs/architecture/agent-runtime.md` |
 | Editor documents, commands, files | `crates/winc-editor/src` and `crates/winc-core/src` | `docs/architecture/editor-data-flow.md` |
 | Project search, picker, prompt files | `crates/winc-search/src` and `crates/winc-editor/src/workspace` | `docs/architecture/editor-data-flow.md` |
-| Syntax highlighting and language rules | `crates/winc-syntax/src` and `xtask/src/syntax` | `docs/architecture/syntax-pipeline.md` |
+| Syntax highlighting and language rules | `crates/winc-syntax/src` and `xtask/src/syntax.rs` | `docs/architecture/syntax-pipeline.md` |
 | Window, layout, drawing, input | `crates/winc-app/src/app` and `crates/winc-app/src/view` | `docs/architecture/context-map.md` |
 | Configuration and i18n | `crates/winc-config/src` and `crates/winc-i18n/locales` | `docs/architecture/context-map.md` |
 | Remote files and watch services | `crates/winc-backend/src`, `crates/winc-server/src`, and `crates/winc-watch/src` | `docs/architecture/context-map.md` |
@@ -56,7 +56,7 @@ confirming the integration is necessary.
 - Do not inspect `target/`, lockfile contents, or release output unless the task
   concerns build artifacts or dependencies.
 - `crates/winc-syntax/src/lang/generated.rs` and
-  `crates/winc-syntax/src/dfa/rules.bin` are generated. Edit the language
+  `crates/winc-syntax/src/lang/generated` are generated. Edit the language
   definitions under `crates/winc-syntax/languages` and run
   `cargo xtask syntax`.
 - `.tokens` files under `crates/winc-syntax/languages/tests` are fixtures, not
@@ -90,7 +90,8 @@ confirming the integration is necessary.
   backend's module.
 - Positions in `winc-core` and `winc-editor` are character offsets. Convert to
   bytes only at IO, encoding, or byte-limit boundaries.
-- Syntax rules are data compiled into DFA tables. Do not hand-edit generated
+- Language metadata under `crates/winc-syntax/src/lang/generated.rs` is
+  generated from `crates/winc-syntax/languages`. Do not hand-edit generated
   syntax artifacts.
 - Preserve approval requirements and output bounds in the Agent protocol.
 

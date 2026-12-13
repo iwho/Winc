@@ -17,6 +17,43 @@ use super::branch::{Then, local_name};
 use crate::app::NoticeKind;
 use crate::app::{AlertButton, App, UserEvent};
 
+/// 返回工作树路径的显示文本，发行版路径使用斜杠。
+pub(crate) fn worktree_display_path(path: &Path, root: Option<&Path>) -> String {
+    let text = winc_editor::display_path(path, root);
+    if winc_editor::wsl::locate_here(path).is_some() {
+        text.replace('\\', "/")
+    } else {
+        text
+    }
+}
+
+/// 返回工作树位置中分支名称占位符之前的目录。
+pub(crate) fn worktree_location_prefix(path: &Path) -> String {
+    let separator = if winc_editor::git::runs_here(path) {
+        std::path::MAIN_SEPARATOR
+    } else {
+        '/'
+    };
+    directory_prefix(worktree_display_path(path, None), separator)
+}
+
+/// 给显示的目录补上末尾分隔符。
+/// Windows 路径允许两种斜杠，沿用文本中最后出现的分隔符以保持相邻写法一致。
+fn directory_prefix(mut text: String, separator: char) -> String {
+    let separator = if separator == '\\' {
+        text.chars()
+            .rev()
+            .find(|&ch| ch == '\\' || ch == '/')
+            .unwrap_or(separator)
+    } else {
+        separator
+    };
+    if !text.ends_with(separator) {
+        text.push(separator);
+    }
+    text
+}
+
 /// 新建工作树对话框里输入的名字指的是什么。
 pub(crate) enum NameTarget {
     /// 还没有这个分支：从当前分支新建。
@@ -123,6 +160,12 @@ impl App {
     /// 不变。打开的目录里有多个仓库时项目就是这个目录。没有打开目录时为 `None`。
     pub(crate) fn project_name(&self) -> Option<Cow<'_, str>> {
         let folder = self.editor.workspace.as_ref()?;
+        if let Some(alias) = self
+            .session_path()
+            .and_then(|path| self.state.recent_alias(path))
+        {
+            return Some(Cow::Owned(alias.to_owned()));
+        }
         let main = (self.editor.root() == self.git.root.as_deref())
             .then(|| self.git.main_worktree())
             .flatten();
@@ -158,6 +201,10 @@ impl App {
             return;
         };
         if self.focus_window_with(&path) {
+            return;
+        }
+        if self.new_window_held() {
+            self.open_in_new_window(&path);
             return;
         }
         let choice = self.config.git_open_worktree.unwrap_or_default();
@@ -207,31 +254,70 @@ impl App {
         self.new_window(Some(path.to_path_buf()));
     }
 
-    /// 按打开的目录设置窗口标题（程序坞、「窗口」菜单里的名字）：目录名；打开的是附属工作树时
-    /// 后面接主工作树的名字（「feat-x — winc」），便于区分同一仓库的各个窗口。
-    pub(in crate::app) fn update_window_title(&self) {
-        let Some(name) = self.editor.workspace.as_ref().map(|ws| ws.name.as_str()) else {
-            return;
-        };
+    /// 窗口标题（程序坞、任务栏、「窗口」菜单里的名字）：项目的名字（起过名的用起的名字）；打开的是
+    /// 附属工作树时后面接主工作树的名字（「feat-x — winc」），便于区分同一仓库的各个窗口。没有打开
+    /// 目录时为 `None`。
+    pub(in crate::app) fn window_title(&self) -> Option<String> {
+        let name = self.editor.workspace.as_ref().map(|ws| ws.name.as_str())?;
+        let name = self
+            .session_path()
+            .and_then(|path| self.state.recent_alias(path))
+            .unwrap_or(name);
         let name = if self.project_unsaved() {
             winc_i18n::t!("workspace-title-unsaved", name = name)
         } else {
             name.to_owned()
         };
-        match self.git.main_worktree() {
-            Some(main) => self.set_window_title(&format!("{name} — {}", worktree_name(main))),
-            None => self.set_window_title(&name),
+        Some(match self.git.main_worktree() {
+            Some(main) => format!("{name} — {}", worktree_name(main)),
+            None => name,
+        })
+    }
+
+    /// 按打开的目录设置窗口标题，见 [`App::window_title`]。
+    pub(in crate::app) fn update_window_title(&self) {
+        if let Some(title) = self.window_title() {
+            self.set_window_title(&title);
         }
+    }
+
+    fn worktree_main_path(&self) -> Option<&Path> {
+        (self.git.worktrees.first().map(|w| w.path.as_path())).or(self.git.root.as_deref())
     }
 
     /// 给分支 `branch` 新建的工作树放在哪里（[`winc_editor::git::worktree_dir`]）；不在仓库里时
     /// 为 `None`。
     pub(crate) fn new_worktree_dir(&self, branch: &str) -> Option<PathBuf> {
-        let main =
-            (self.git.worktrees.first().map(|w| w.path.as_path())).or(self.git.root.as_deref())?;
+        let main = self.worktree_main_path()?;
         let folder = self.config.git_worktree_root.as_deref();
         let home = self.git.home.as_deref();
         Some(winc_editor::git::worktree_dir(main, folder, home, branch))
+    }
+
+    /// 预览新工作树的存放路径：远端路径不访问远端文件系统，避免渲染与悬停提示在界面线程发同步 RPC。
+    pub(crate) fn preview_worktree_dir(
+        &self,
+        folder: Option<&Path>,
+        branch: &str,
+    ) -> Option<PathBuf> {
+        let local = if branch.is_empty() { "…" } else { branch };
+        if let Some(folder) = folder {
+            return Some(if winc_backend::is_remote(folder) {
+                folder.join(local.replace('/', "-"))
+            } else {
+                winc_editor::git::unique_dir(folder, local)
+            });
+        }
+        let main = self.worktree_main_path()?;
+        if winc_backend::is_remote(main) {
+            let parent = winc_editor::git::worktree_parent(
+                main,
+                self.config.git_worktree_root.as_deref(),
+                self.git.home.as_deref(),
+            );
+            return Some(parent.join(local.replace('/', "-")));
+        }
+        self.new_worktree_dir(local)
     }
 
     /// 分支操作菜单、日志菜单的悬停提示里写的新工作树的位置：默认位置写相对于仓库（子模块是最外层的
@@ -240,18 +326,21 @@ impl App {
     ///
     /// 还没输入名字时最后一级写「…」。
     pub(crate) fn worktree_dir_hint(&self, branch: &str) -> String {
-        let Some(dir) = self.new_worktree_dir(if branch.is_empty() { "…" } else { branch })
-        else {
+        let Some(dir) = self.preview_worktree_dir(None, branch) else {
             return String::new();
         };
-        let main =
-            (self.git.worktrees.first().map(|w| w.path.as_path())).or(self.git.root.as_deref());
-        let anchor = main.map(winc_editor::git::worktree_anchor);
+        let anchor = self.worktree_main_path().map(|m| {
+            if winc_backend::is_remote(m) {
+                m.to_path_buf()
+            } else {
+                winc_editor::git::worktree_anchor(m)
+            }
+        });
         match anchor.as_deref().and_then(Path::parent) {
             Some(parent) if self.config.git_worktree_root.is_none() => {
-                winc_editor::display_path(&dir, Some(parent))
+                worktree_display_path(&dir, Some(parent))
             }
-            _ => winc_editor::display_path(&dir, None),
+            _ => worktree_display_path(&dir, None),
         }
     }
 
@@ -403,7 +492,7 @@ impl App {
             Then::Nothing
             | Then::ConfirmRemove(_)
             | Then::ConfirmForcePush(_)
-            | Then::ConfirmForceDelete(_)
+            | Then::ConfirmForceDelete(..)
             | Then::RebasePlan(_)
             | Then::History(_)
             | Then::Warn(_) => return,

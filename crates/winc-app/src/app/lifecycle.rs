@@ -1,13 +1,21 @@
 //! 应用和窗口的生命周期。
 //!
-//! 启动、事件循环、窗口和绘制、外观、提示条、关闭和退出、热退出的备份、临时打开模式。
+//! 启动、事件循环、窗口和绘制、窗口圆角、外观、提示条、关闭和退出、热退出的备份、临时打开模式。
 
 use super::*;
+
+#[cfg(test)]
+pub(in crate::app) use super::snapshot::OffscreenRenderer as FrameRenderer;
+#[cfg(not(test))]
+pub(in crate::app) type FrameRenderer = Renderer;
 
 pub(super) mod alert;
 pub(super) mod appearance;
 pub(super) mod backup;
 pub(super) mod closing;
+#[cfg(target_os = "macos")]
+pub(super) mod command_menus;
+pub(super) mod corners;
 pub(super) mod events;
 #[cfg(target_os = "macos")]
 mod install;
@@ -19,11 +27,13 @@ pub(super) mod startup;
 pub(super) mod title_bar;
 pub(super) mod wallpaper;
 pub(super) mod window;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod window_icon;
 
 /// 帧的绘制与呈现：渲染器、下一帧的安排和测量。
 pub(crate) struct FrameState {
     /// 渲染器；尚未创建时为 `None`。
-    pub(in crate::app) renderer: Option<Renderer>,
+    pub(in crate::app) renderer: Option<FrameRenderer>,
     /// 加载好的字体和字形缓存：量字无需渲染器，渲染器与本进程中新开的窗口共用这一份。
     pub(in crate::app) fonts: FontSystem,
     /// 动画下一帧的绘制时刻（没有显示链接时按计时器安排）。
@@ -61,10 +71,13 @@ pub(crate) struct TextMetrics {
 }
 
 impl TextMetrics {
-    /// 返回字体 `fonts` 按字号 `sizes` 的度量。
-    pub(in crate::app) fn of(fonts: &FontSystem, sizes: &ViewFonts) -> Self {
-        let mono = fonts.metrics(Font::mono(sizes.code));
-        let terminal = fonts.metrics(Font::new(TERMINAL_FONT, sizes.terminal));
+    /// 返回字体 `fonts` 按字号 `sizes` 在缩放比例 `scale` 下的度量；等宽与终端字符格宽对齐到
+    /// 整数物理像素（[`Metrics::on_pixel_grid`]）。
+    pub(in crate::app) fn of(fonts: &FontSystem, sizes: &ViewFonts, scale: f32) -> Self {
+        let mono = fonts.metrics(Font::mono(sizes.code)).on_pixel_grid(scale);
+        let terminal = fonts
+            .metrics(Font::new(TERMINAL_FONT, sizes.terminal))
+            .on_pixel_grid(scale);
         Self {
             ui: fonts.metrics(Font::ui(sizes.ui)),
             mono,
@@ -75,7 +88,7 @@ impl TextMetrics {
     }
 }
 
-/// 创建窗口时使用一次的参数：位置、是否全屏和激活令牌。
+/// 创建窗口或切到前台时使用一次的参数：位置、是否全屏、激活令牌和等着合成器发来的令牌。
 pub(crate) struct Opening {
     /// 新窗口的位置（外框左上角，物理像素）与来源窗口的缩放比例；新窗口相对来源窗口向右下错开。
     ///
@@ -83,9 +96,18 @@ pub(crate) struct Opening {
     pub(crate) cascade: Option<((f64, f64), f64)>,
     /// 窗口创建并显示后是否进入全屏（来源窗口处于全屏时），使用一次。
     pub(crate) fullscreen: bool,
+    /// 窗口创建后首次空闲时是否打开启动终端，使用一次，见 `App::show_startup_view`。
+    pub(crate) terminal: bool,
     /// 待使用的激活令牌（见 [`App::set_activation`]）。
     #[cfg(all(unix, not(target_os = "macos")))]
     activation: Option<winit::window::ActivationToken>,
+    /// 向合成器申请的激活令牌的编号，和令牌发来后要切到前台的窗口（见
+    /// [`App::focus_window_with`]）。
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub(crate) handoff: Option<(
+        winit::event_loop::AsyncRequestSerial,
+        crate::winc::WindowKey,
+    )>,
 }
 
 /// 本窗口与应用层的联系：事件代理、窗口编号和各窗口共用的状态。

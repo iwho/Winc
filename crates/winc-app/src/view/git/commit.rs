@@ -68,6 +68,8 @@ const AMEND_CHECK: f32 = 7.0;
 const AMEND_TEXT: f32 = 21.0;
 /// 「修改上次提交」文字右边可点击的宽度（逻辑像素）。
 const AMEND_END: f32 = 6.0;
+/// 数量徽标的高度（逻辑像素）：各处的徽标一样高，在所在行中上下居中。
+const COUNT_PILL: f32 = 14.0;
 
 /// 绘制提交视图，返回提交信息里光标的矩形（窗口坐标，逻辑像素），供输入法定位候选框。
 pub(in crate::view) fn draw_commit(app: &mut App, frame: &mut Frame<'_>) -> Option<Rect> {
@@ -93,6 +95,7 @@ pub(in crate::view) fn draw_commit(app: &mut App, frame: &mut Frame<'_>) -> Opti
         undo: frame.measure(Font::ui(size), t!("git-commit-undo")),
         push: frame.measure(Font::ui(size), t!("git-commit-push-button")),
     });
+    app.drop_outdated_commit_motion();
     let parts = app.commit_parts();
     // 改动变少（提交、外部的 `git` 操作）或列表变高后，滚动位置可能超出内容，所有行都画不出来。
     // 展开、收起的动画中列表按动画结束时的行计算，由动画自己处理。
@@ -684,7 +687,7 @@ fn draw_list_fade(app: &App, frame: &mut Frame<'_>, list: Rect, rest: f32) {
     let edge = Rect::new(list.x, list.bottom() - TAB_FADE, list.w, TAB_FADE);
     let color = app.palette.sidebar_bg;
     frame.within(list.intersect(app.layout.sidebar), |frame| {
-        frame.with_opacity(strength, |frame| fade_up(frame, edge, color));
+        frame.with_opacity(strength, |frame| fade_up(app, frame, edge, color));
     });
 }
 
@@ -715,7 +718,11 @@ pub(in crate::view) fn draw_count_pill_in(
 ) {
     let size = app.fonts.ui_small;
     let w = frame.measure(Font::ui(size), count) + 12.0;
-    let pill = Rect::new(row.right() - 4.0 - w, row.y + 5.0, w, row.h - 10.0);
+    // 只对行内的偏移取整：行高为奇数时（如分支选择器中让出分隔线的分组标题行）不落在半个
+    // 像素上，滚动时也与行一起移动。
+    let h = COUNT_PILL.min(row.h);
+    let top = row.y + ((row.h - h) / 2.0).round();
+    let pill = Rect::new(row.right() - 4.0 - w, top, w, h);
     frame.rect_clipped(pill, pill.h / 2.0, fill, clip);
     caps_label(frame, app, size, (pill.x + 6.0, pill), count, ink, clip);
 }
@@ -761,7 +768,8 @@ const STAT_INK: f32 = 0.6;
 /// 返回文件 `entry` 在当前视图模式与分组下应显示的文本增删行数。
 ///
 /// 暂存区视图下「暂存的更改」取暂存区相对 `HEAD`、「更改」取工作区相对暂存区；勾选式视图取
-/// 工作区相对 `HEAD` 的净变更。未跟踪、冲突、二进制与无文本行变更返回 `None`。
+/// 工作区相对 `HEAD` 的净变更。未跟踪文件的每一行都记为新增；冲突、二进制与无文本行变更返回
+/// `None`。
 pub(super) fn file_line_stats(
     status: &Status,
     entry: &Entry,

@@ -36,7 +36,7 @@ use windows_sys::Win32::System::Threading::{
     STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
-use winc_pty::protocol::Size;
+use winc_pty::protocol::{RAW_CMD_TAIL, Size};
 
 /// 进程号（Windows 上即进程 ID）。
 ///
@@ -220,6 +220,11 @@ impl Pty {
             // `hang_up` 会先把值从 `Option` 中取走，所以这里拿到的句柄仍然有效。
             unsafe { (self.api.resize)(console, coord(size)) };
         }
+    }
+
+    /// 改完尺寸后伪终端是否按新尺寸重画整个视口（系统的 ConPTY），见 `api::Api`。
+    pub fn repaints_on_resize(&self) -> bool {
+        self.api.repaints_on_resize
     }
 
     /// 挂断：关掉伪终端，连着它的程序收到关闭控制台的通知并随之结束。
@@ -713,9 +718,17 @@ fn wide(text: &str) -> Vec<u16> {
 /// 返回以 NUL 结尾的命令行：程序和各参数按 `CommandLineToArgvW` 的规则加引号后用空格连起来。
 fn command_line(command: &Command<'_>) -> Vec<u16> {
     let mut line = quote(&String::from_utf8_lossy(command.program));
-    for arg in command.args {
+    let (args, raw) = match command.args {
+        [args @ .., marker, script] if marker == RAW_CMD_TAIL => (args, Some(script)),
+        args => (args, None),
+    };
+    for arg in args {
         line.push(' ');
         line.push_str(&quote(&String::from_utf8_lossy(arg)));
+    }
+    if let Some(script) = raw {
+        line.push(' ');
+        line.push_str(&String::from_utf8_lossy(script));
     }
     wide(&line)
 }

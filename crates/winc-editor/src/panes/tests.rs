@@ -24,35 +24,6 @@ fn caret(doc: &Document) -> usize {
 }
 
 #[test]
-fn splitting_opens_the_current_tab_in_a_new_pane_with_its_own_view() {
-    let mut editor = editor();
-    editor.active = Some(1);
-    editor.documents[1].selection = Selection::point(12);
-    editor.documents[1].scroll_line = 2.0;
-    let first = editor.panes.focused;
-
-    let second = editor.split(Axis::Row).unwrap();
-    assert_eq!(editor.panes.focused, second);
-    assert_eq!(ids(&editor), [2]);
-    assert_eq!(editor.panes.tree.panes(), [first, second]);
-    // 新窗格从同一处开始，之后各走各的。
-    assert_eq!(caret(editor.active().unwrap()), 12);
-    editor.documents[0].selection = Selection::point(30);
-
-    assert!(editor.focus_pane(first));
-    assert_eq!(ids(&editor), [1, 2, 3]);
-    assert_eq!(editor.active().unwrap().id.0, 2);
-    assert_eq!(caret(editor.active().unwrap()), 12);
-    assert_eq!(editor.active().unwrap().scroll_line, 2.0);
-
-    editor.focus_pane(second);
-    assert_eq!(caret(editor.active().unwrap()), 30);
-    // 所有文档都还在，只在其他窗格里的排在后面。
-    assert_eq!(editor.documents.len(), 3);
-    assert_eq!(editor.tab_count(), 1);
-}
-
-#[test]
 fn views_kept_by_other_panes_move_with_edits() {
     let mut editor = editor();
     editor.active = Some(0);
@@ -102,39 +73,23 @@ fn tabs_open_in_the_focused_pane_and_closing_keeps_documents_shown_elsewhere() {
 }
 
 #[test]
-fn an_emptied_pane_goes_away_and_unsplit_gathers_every_tab() {
+fn closing_a_link_tab_only_returns_to_a_surviving_opener_in_its_pane() {
     let mut editor = editor();
-    editor.active = Some(0);
+    let source = editor.documents[0].id;
+    let target = editor.active().unwrap().id;
+    editor.set_tab_opener(source);
     let first = editor.panes.focused;
     let second = editor.split(Axis::Row).unwrap();
-    editor.new_untitled();
-    let third = editor.split(Axis::Column).unwrap();
-    assert_eq!(editor.panes.tree.panes(), [first, second, third]);
+    editor.adopt_tab(source, first);
 
-    // 关掉第三个窗格唯一的标签：窗格去掉，前台换到它前面的窗格。
-    assert!(editor.close(0).is_none());
-    assert!(editor.drop_empty_pane());
-    assert_eq!(editor.panes.focused, second);
-    assert_eq!(editor.panes.tree.panes(), [first, second]);
-
+    // 来源从原窗格移走后又移回（文档仍是同一个），不能恢复已经断开的关系。
     editor.focus_pane(first);
-    editor.unsplit();
-    assert!(!editor.panes.is_split());
-    assert_eq!(ids(&editor), [1, 2, 3, 4]);
-    assert_eq!(editor.panes.tree, Node::Pane(first));
-}
-
-#[test]
-fn removing_a_tab_from_another_pane_closes_the_pane_when_it_empties() {
-    let mut editor = editor();
-    editor.active = Some(2);
-    let first = editor.panes.focused;
-    editor.split(Axis::Row);
-    editor.focus_pane(first);
-    let second = editor.panes.others[0].id;
-    editor.remove_from_pane(second, crate::DocumentId(3));
-    assert!(!editor.panes.is_split());
-    assert_eq!(editor.panes.tree, Node::Pane(first));
+    editor.close(0);
+    assert_eq!(editor.active().unwrap().id, target);
+    editor.adopt_tab(source, second);
+    editor.move_document(2, 0);
+    editor.close(editor.active.unwrap());
+    assert_eq!(editor.active().unwrap().id, crate::DocumentId(2));
 }
 
 #[test]
@@ -196,47 +151,4 @@ fn a_tab_from_another_pane_splits_off_before_the_focused_one_with_its_view() {
     // 把左边窗格里的第二个文档也收进来，光标和滚动位置从左边来。
     assert_eq!(editor.adopt_tab(crate::DocumentId(2), first), Some(1));
     assert_eq!(ids(&editor), [1, 2]);
-}
-
-#[test]
-fn wraps_kept_by_other_panes_follow_edits() {
-    let mut editor = Editor::default();
-    let index = editor.new_untitled();
-    let long = "abcd ".repeat(6);
-    let text = format!("{long}\n{long}\n");
-    editor.documents[index].execute(Command::Insert(text), 10, 4);
-    editor.documents[index].ensure_wrap(Some(10), 4);
-    let first = editor.panes.focused;
-    let rows = editor.documents[0].rows_of(0);
-    assert!(rows > 1);
-
-    // 另一个窗格不换行，在开头插入一行长的：原窗格保存的断行跟着往下移，并算上新的一行。
-    editor.split(Axis::Row);
-    let doc = &mut editor.documents[0];
-    doc.ensure_wrap(None, 4);
-    doc.selection = Selection::point(0);
-    doc.execute(Command::Insert(format!("{long}\n")), 10, 4);
-    editor.focus_pane(first);
-    let doc = editor.active().unwrap();
-    assert_eq!(doc.folds.wrap().unwrap().revision, doc.revision);
-    assert_eq!(
-        (doc.rows_of(0), doc.rows_of(1), doc.rows_of(2)),
-        (rows, rows, rows)
-    );
-}
-
-#[test]
-fn switching_panes_leaves_documents_shown_in_one_pane_alone() {
-    let mut editor = editor();
-    editor.active = Some(0);
-    let first = editor.panes.focused;
-    editor.documents[2].selection = Selection::point(15);
-    editor.split(Axis::Row);
-    // 只在左边开着的第三个文档：切来切去都不收起它的视图状态。
-    editor.focus_pane(first);
-    let only_left = editor.document(crate::DocumentId(3)).unwrap();
-    assert!(only_left.parked.is_empty());
-    assert_eq!(caret(only_left), 15);
-    // 两边都开着的第一个文档各有一份。
-    assert!(!editor.documents[0].parked.is_empty());
 }

@@ -1,7 +1,7 @@
 //! 新建终端时可选的 shell：「+」右侧的下拉菜单，列出终端所在主机上存在的 shell，默认 shell
 //! 排在最前。打开的目录在远端主机上时列出那台主机的 shell（[`remote_shells`]），否则是本机的。
 //!
-//! 首次启动终端时在后台线程检测：Windows 上列出 WSL 发行版需要启动 `wsl.exe`，不能占用界面线程。
+//! 首次启动终端或打开设置时在后台线程检测：需要逐个查找 `PATH` 等目录中的程序。
 //! 启动命令按空白分词，双引号括起的部分不拆开（[`command_words`]），含空白的路径加上双引号。
 
 #![allow(
@@ -222,12 +222,14 @@ const GIT_DIRS: [(&str, &str); 5] = [
 
 /// 返回 Git Bash（Git for Windows 安装目录下的 `bin\bash.exe`）的路径；找不到时返回 `None`。
 ///
-/// `path` 是 `PATH` 中的目录，`var` 读取环境变量，`exists` 判断文件是否存在。先查 `PATH` 中
-/// 含 `git.exe` 的 `cmd` 目录（安装程序将 `<安装目录>\cmd` 加入 `PATH`），以找到自定义位置的
-/// 安装；再查 [`GIT_DIRS`] 中的默认安装目录。
+/// `path` 是 `PATH` 中的目录，`var` 读取环境变量，`installed` 是安装程序在注册表中登记的安装
+/// 目录，`exists` 判断文件是否存在。先查 `PATH` 中含 `git.exe` 的 `cmd` 目录（安装程序将
+/// `<安装目录>\cmd` 加入 `PATH`）；再查登记的目录，以找到自定义位置、又没有加入 `PATH` 的安装；
+/// 最后查 [`GIT_DIRS`] 中的默认安装目录。登记的目录下没有 Git Bash（已卸载或移走）时继续往下查。
 fn git_bash(
     path: &[String],
     var: impl Fn(&str) -> Option<String>,
+    installed: impl IntoIterator<Item = String>,
     exists: impl Fn(&str) -> bool,
 ) -> Option<String> {
     let on_path = path.iter().filter_map(|dir| {
@@ -240,6 +242,7 @@ fn git_bash(
         .into_iter()
         .filter_map(|(key, dir)| Some(format!(r"{}\{dir}", var(key)?)));
     let mut bash = on_path
+        .chain(installed)
         .chain(defaults)
         .map(|dir| format!(r"{dir}\bin\bash.exe"));
     bash.find(|bash| exists(bash))
@@ -293,26 +296,9 @@ pub(crate) fn remote_windows_shells(
         .map(|dir| dir.trim_end_matches('\\').to_owned())
         .collect();
     let has = |name: &str| dirs.iter().any(|dir| exists(&format!(r"{dir}\{name}")));
-    let git_bash = git_bash(&dirs, &var, &exists);
+    let git_bash = git_bash(&dirs, &var, [], &exists);
     let msys2 = msys2_shells(&var, &exists);
     windows_shells(has, git_bash.as_deref(), msys2, &[])
-}
-
-/// 解析 `wsl.exe -l -q` 的输出（UTF-16 小端）。
-///
-/// 不列出 `docker-desktop` 开头的内部发行版。
-#[cfg(any(windows, test))]
-fn parse_wsl_list(output: &[u8]) -> Vec<String> {
-    let (units, _) = output.as_chunks::<2>();
-    let units: Vec<u16> = units.iter().map(|&unit| u16::from_le_bytes(unit)).collect();
-    let text = String::from_utf16_lossy(&units);
-    let names = text
-        .lines()
-        .map(|line| line.trim_matches(['\u{feff}', '\0', ' ', '\r']));
-    names
-        .filter(|name| !name.is_empty() && !name.starts_with("docker-desktop"))
-        .map(str::to_owned)
-        .collect()
 }
 
 /// 检测本机的 shell。
@@ -327,9 +313,6 @@ fn detect() -> Vec<ShellChoice> {
 /// 检测本机的 shell。
 #[cfg(windows)]
 fn detect() -> Vec<ShellChoice> {
-    use std::os::windows::process::CommandExt;
-    /// `CREATE_NO_WINDOW`：图形程序启动命令行程序时不弹出控制台窗口。
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let path = std::env::var_os("PATH").unwrap_or_default();
     let dirs: Vec<_> = std::env::split_paths(&path).collect();
     let has = |name: &str| dirs.iter().any(|dir| dir.join(name).is_file());
@@ -338,16 +321,14 @@ fn detect() -> Vec<ShellChoice> {
         .map(|dir| dir.to_string_lossy().into_owned())
         .collect();
     let exists = |path: &str| std::path::Path::new(path).is_file();
-    let git_bash = git_bash(&dirs, |key| std::env::var(key).ok(), exists);
+    let git_bash = git_bash(
+        &dirs,
+        |key| std::env::var(key).ok(),
+        crate::system::git_for_windows_installs(),
+        exists,
+    );
     let msys2 = msys2_shells(|key| std::env::var(key).ok(), exists);
-    let output = std::process::Command::new("wsl.exe")
-        .args(["-l", "-q"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    let distros = match output {
-        Ok(output) if output.status.success() => parse_wsl_list(&output.stdout),
-        _ => Vec::new(),
-    };
+    let distros = crate::system::read_wsl_distributions();
     windows_shells(has, git_bash.as_deref(), msys2, &distros)
 }
 
@@ -431,6 +412,3 @@ impl App {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

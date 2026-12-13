@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use cpui_render::{Rect, Renderer};
+use cpui_render::Rect;
 use winc_editor::{DocumentId, PreviewMode};
 use winc_i18n::t;
 use winc_preview::image::{Picture, Source};
@@ -215,7 +215,11 @@ impl App {
         if !vector {
             return f32::INFINITY;
         }
-        let scale = self.frame.renderer.as_ref().map_or(1.0, Renderer::scale);
+        let scale = self
+            .frame
+            .renderer
+            .as_ref()
+            .map_or(1.0, |renderer| renderer.scale());
         svg::MAX_EDGE as f32 / scale
     }
 
@@ -321,7 +325,7 @@ impl App {
     /// 处理在图片预览的 (`x`, `y`)（窗口坐标）按下左键：双击还原为适应预览区域；图片超出预览
     /// 区域时开始拖动。
     pub(in crate::app) fn click_picture(&mut self, x: f32, y: f32) {
-        self.focus = Focus::Editor;
+        self.set_focus(Focus::Editor);
         if self.click_count(x, y) == 2 {
             self.zoom_picture(None, None);
         } else if self.picture_pannable() {
@@ -337,6 +341,3 @@ impl App {
         self.pointer.drag = Drag::Picture { at: (x, y) };
     }
 }
-
-#[cfg(test)]
-mod tests;

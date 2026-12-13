@@ -12,7 +12,7 @@ use std::ops::Range;
 use winc_preview::markdown::{Block, ListItems, Markdown};
 
 /// 改写所读取的原文：整篇文档的 rope，或测试中的字符串。
-pub(super) trait Source {
+pub(in crate::app::preview::markdown) trait Source {
     /// 原文的字节数。
     fn len_bytes(&self) -> usize;
     /// 返回字节范围内的文字；范围两端必须落在字符边界上。
@@ -70,11 +70,11 @@ impl Source for ropey::Rope {
 }
 
 /// 一处改动：把旧原文中的字节范围换成新文字。
-pub(super) struct Edit {
+pub(in crate::app::preview::markdown) struct Edit {
     /// 旧原文中被替换的字节范围。
-    pub(super) range: Range<usize>,
+    pub(in crate::app::preview::markdown) range: Range<usize>,
     /// 替换后的文字。
-    pub(super) text: String,
+    pub(in crate::app::preview::markdown) text: String,
 }
 
 impl Edit {
@@ -85,13 +85,15 @@ impl Edit {
 }
 
 /// 一次拖动改写的各处改动和选区映射信息。
-pub(super) struct TextMove {
+pub(in crate::app::preview::markdown) struct TextMove {
     /// 各处改动，按起点从后往前排列、互不重叠：依次应用时每处的范围仍是旧原文中的位置。
-    pub(super) edits: Vec<Edit>,
+    pub(in crate::app::preview::markdown) edits: Vec<Edit>,
     /// 随内容移到新位置的各段，靠前的优先。
     pieces: Vec<Piece>,
     /// 是否只调整一个列表中各项的先后；为假时调整顶层块的先后。
-    pub(super) items: bool,
+    pub(in crate::app::preview::markdown) items: bool,
+    /// 改动后光标应落到的字节偏移（相对改动后的原文），拖动改写不用，由选区映射得出。
+    pub(in crate::app::preview::markdown) caret: Option<usize>,
 }
 
 /// 旧原文中搬到新位置的一段，列表项的标记可能被重新编号。
@@ -175,6 +177,23 @@ impl Piece {
 }
 
 impl TextMove {
+    /// 构造一次只有改动的改写：各处改动按起点从后往前排列、互不重叠。
+    ///
+    /// `caret` 是改动后光标应落到的字节偏移（相对改动后的原文）。拖动改写不用它：被搬动的段
+    /// 随内容移动，选区由 [`TextMove::map`] 映射。
+    pub(in crate::app::preview::markdown) fn with_caret(
+        edits: Vec<Edit>,
+        items: bool,
+        caret: usize,
+    ) -> TextMove {
+        TextMove {
+            edits,
+            pieces: Vec::new(),
+            items,
+            caret: Some(caret),
+        }
+    }
+
     /// 把旧原文中的字节位置映射到改写后的原文。
     ///
     /// 被搬动的段（含段末）随段移动；被删除的文字中的位置落到改动的起点；其余位置按前面各处
@@ -240,12 +259,7 @@ pub(super) fn moved_block<S: Source + ?Sized>(
     let range = ranges.get(block).filter(|range| !range.is_empty())?;
     let start = line_start(source, range.start.min(len));
     // 下一块按原文中的位置找：脚注在解析结果中排在最后，范围可能落在前面的正文之间。
-    let end = (ranges.iter())
-        .filter(|range| !range.is_empty())
-        .map(|range| range.start.min(len))
-        .filter(|&at| at > range.start)
-        .min()
-        .map_or(len, |at| line_start(source, at));
+    let end = next_block_start(source, ranges, range.start);
     let final_eol = source.bytes_before(len).next() == Some(b'\n');
     let to_end = target == ranges.len();
     let destination = match ranges.get(target) {
@@ -314,6 +328,7 @@ pub(super) fn moved_block<S: Source + ?Sized>(
         edits,
         pieces,
         items: false,
+        caret: None,
     };
     (!moved.unchanged(source)).then_some(moved)
 }
@@ -381,6 +396,7 @@ pub(super) fn moved_list_text(
         }],
         pieces: bodies,
         items: true,
+        caret: None,
     })
 }
 
@@ -406,7 +422,7 @@ fn common_ends(old: &str, new: &str) -> (usize, usize) {
 }
 
 /// 返回块或列表项正文的末尾（去掉末尾的空行）。
-fn body_end(chunk: &str) -> usize {
+pub(in crate::app::preview::markdown) fn body_end(chunk: &str) -> usize {
     let mut end = chunk.len();
     while end > 0 && matches!(chunk.as_bytes()[end - 1], b'\n' | b'\r') {
         end -= 1;
@@ -429,7 +445,10 @@ fn body_end(chunk: &str) -> usize {
 /// 返回 `at` 所在行的行首：`at` 之前只有缩进时退到行首，否则不变。
 ///
 /// 解析结果中缩进代码块的范围从缩进之后开始；移动时缩进属于块，不留在原处。
-fn line_start<S: Source + ?Sized>(source: &S, at: usize) -> usize {
+pub(in crate::app::preview::markdown) fn line_start<S: Source + ?Sized>(
+    source: &S,
+    at: usize,
+) -> usize {
     let mut indent = 0;
     for byte in source.bytes_before(at) {
         match byte {
@@ -441,8 +460,24 @@ fn line_start<S: Source + ?Sized>(source: &S, at: usize) -> usize {
     at - indent
 }
 
+/// 返回原文中位于 `after` 之后的下一个非空块的行首字节偏移；没有时返回原文末尾。
+pub(super) fn next_block_start<S: Source + ?Sized>(
+    source: &S,
+    ranges: &[Range<usize>],
+    after: usize,
+) -> usize {
+    let len = source.len_bytes();
+    ranges
+        .iter()
+        .filter(|range| !range.is_empty())
+        .map(|range| range.start.min(len))
+        .filter(|&at| at > after)
+        .min()
+        .map_or(len, |at| line_start(source, at))
+}
+
 /// 返回要在行首 `at` 处补的行尾数，使 `at` 之前的内容以空行结束；文首和已有空行时为 0。
-fn missing_breaks<S: Source + ?Sized>(source: &S, at: usize) -> usize {
+pub(super) fn missing_breaks<S: Source + ?Sized>(source: &S, at: usize) -> usize {
     let mut breaks = 0;
     for byte in source.bytes_before(at) {
         match byte {
@@ -495,15 +530,16 @@ fn after_content<S: Source + ?Sized>(source: &S, at: usize, with_eol: bool) -> u
 
 /// 改写后的原文 `after` 是否仍解析出 `source` 中原来的各顶层块，只是先后不同。
 ///
-/// `parsed` 是 `source` 的解析结果。`moved.items` 为真时各块的先后也不变，列表只核对种类、
-/// 起始编号和项数。块间的空段落不参与比较。解析 `after` 一次，耗时与原文长度成正比。
+/// `parsed` 是 `source` 的带空行解析结果（与预览一致）；`after` 也按带空行的方式解析。
+/// `moved.items` 为真时各块的先后也不变，列表只核对种类、起始编号和项数。块间的空段落不参与
+/// 比较。解析 `after` 一次，耗时与原文长度成正比。
 pub(super) fn keeps_blocks<S: Source + ?Sized>(
     source: &S,
     parsed: &Markdown,
     after: &str,
     moved: &TextMove,
 ) -> bool {
-    let reparsed = winc_preview::markdown::parse(after);
+    let reparsed = winc_preview::markdown::parse(after).with_blank_lines(after);
     let (Some(mut old), Some(mut new)) = (
         fingerprints(source, parsed, moved.items),
         fingerprints(after, &reparsed, moved.items),

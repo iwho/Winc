@@ -10,9 +10,17 @@
 )]
 
 pub(crate) mod environment;
+mod lsp;
 pub(crate) mod process;
 
-pub use process::Cancel;
+pub use lsp::{
+    LspCheck, LspPlace, VersionCheck, lsp_local_path, lsp_native_path, lsp_path, lsp_uri,
+    validate_lsp_command,
+};
+pub use process::{
+    BackgroundExit, BackgroundOutput, Cancel, Feed, Kept, LISTING_LIMIT, PLUGIN_TEXT_LIMIT,
+    capture_background, capture_listing,
+};
 
 use std::ffi::{OsStr, OsString};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -108,6 +116,12 @@ impl Shell {
         found
     }
 
+    /// 仅按给出的完整文件名查找 Windows 插件程序。
+    pub(crate) fn find_exact(&self, name: &str) -> Option<PathBuf> {
+        let path = path_value(self.vars(), true)?;
+        exact_in_dirs(name, std::env::split_paths(path), is_executable)
+    }
+
     /// 按 `PATH` 的清单找程序 `name`，不等待：尚未取到环境时返回 `None`。
     ///
     /// 清单已排除不存在的文件，只检查各目录中同名的文件是否可执行，耗时与 `PATH` 的目录数
@@ -115,6 +129,12 @@ impl Shell {
     pub fn peek(&self, name: &str) -> Option<Option<PathBuf>> {
         let listing = self.listing().clone()?;
         Some(listing.find(name))
+    }
+
+    /// 返回取到的环境中的 `PATH`，不等待：尚未取到环境时返回 `None`。
+    pub fn path_now(&self) -> Option<OsString> {
+        let vars = self.0.fixed.as_ref().or_else(|| self.0.vars.get())?;
+        path_value(vars, cfg!(windows)).map(OsStr::to_os_string)
     }
 
     /// 重新列出 `PATH` 各目录的文件，返回清单是否有变化。
@@ -143,6 +163,13 @@ impl Shell {
     }
 }
 
+/// 命令名是否按路径解析：含路径分隔符，或在 Windows 上含盘符前缀。
+///
+/// Windows 上的 `C:server` 相对于 C 盘的当前目录，不能作为程序名在 `PATH` 中查找。
+fn names_a_path(name: &str, windows: bool) -> bool {
+    name.contains('/') || (windows && (name.contains('\\') || name.contains(':')))
+}
+
 /// 返回环境 `vars` 中 `PATH` 的值。
 ///
 /// Windows 上环境变量名不区分大小写，系统默认写作 `Path`；`ignore_case` 为真时按此比较。
@@ -165,6 +192,16 @@ fn find_in_path(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
         .filter(|dir| dir.is_absolute())
         .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
         .find(|candidate| is_executable(candidate))
+}
+
+fn exact_in_dirs(
+    name: &str,
+    dirs: impl Iterator<Item = PathBuf>,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    dirs.filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|candidate| exists(candidate))
 }
 
 /// `PATH` 中各个绝对路径的目录及其文件名的散列（升序），按 `PATH` 的顺序排列，重复的目录只保留

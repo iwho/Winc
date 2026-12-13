@@ -1131,16 +1131,13 @@ impl Panel {
                 Some(id)
             }
             Err(error) => {
-                self.error = Some(
-                    match error {
-                        SubmitError::Busy => t!("agent-queue-full", name = backend.name()),
-                        SubmitError::Disconnected => {
-                            t!("agent-disconnected", name = backend.name())
-                        }
-                        SubmitError::PromptTooLarge => t!("agent-prompt-too-large").into(),
+                self.error = Some(match error {
+                    SubmitError::Busy => t!("agent-queue-full", name = backend.name()),
+                    SubmitError::Disconnected => {
+                        t!("agent-disconnected", name = backend.name())
                     }
-                    .into(),
-                );
+                    SubmitError::PromptTooLarge => t!("agent-prompt-too-large").into(),
+                });
                 None
             }
         }
@@ -1598,10 +1595,10 @@ pub(crate) fn failure(backend: Backend, error: Failure) -> String {
             Backend::Antigravity => t!("agent-no-antigravity").into(),
             Backend::OpenCode => t!("agent-no-opencode").into(),
         },
-        Failure::Workspace => t!("agent-no-workspace", name = backend.name()).into(),
-        Failure::Start | Failure::Exited => t!("agent-disconnected", name = backend.name()).into(),
-        Failure::Protocol => t!("agent-protocol", name = backend.name()).into(),
-        Failure::Timeout => t!("agent-timeout", name = backend.name()).into(),
+        Failure::Workspace => t!("agent-no-workspace", name = backend.name()),
+        Failure::Start | Failure::Exited => t!("agent-disconnected", name = backend.name()),
+        Failure::Protocol => t!("agent-protocol", name = backend.name()),
+        Failure::Timeout => t!("agent-timeout", name = backend.name()),
         Failure::Rejected(code) => t!("agent-rejected", name = backend.name(), code = code),
     }
 }
