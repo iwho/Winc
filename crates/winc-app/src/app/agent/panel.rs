@@ -349,6 +349,12 @@ pub(crate) enum CopiedTarget {
     Message(usize),
     /// 代码块头栏的复制按钮，参数是被复制的代码。
     Code(std::sync::Arc<str>),
+    /// 引用块右上角的复制按钮，参数是被复制的引用正文。
+    Quote(std::sync::Arc<str>),
+    /// 命令卡片内的「复制命令」按钮，参数是卡片的序号。
+    Command(usize),
+    /// 命令卡片内的「复制输出」按钮，参数是卡片的序号。
+    CommandOutput(usize),
     /// 审批卡片上的复制按钮。
     Approval,
 }
@@ -380,6 +386,12 @@ pub(crate) enum Hit {
     CopyMessage(usize),
     DraftFromFollowUp(usize),
     CopyCode(std::sync::Arc<str>),
+    CopyQuote(std::sync::Arc<str>),
+    CopyCommand(usize),
+    CopyCommandOutput(usize),
+    OpenCommandOutput(usize),
+    RunCommand(usize),
+    ToggleCommandFull(usize),
     Follow,
     Complete(usize),
     CopyApproval,
@@ -510,6 +522,7 @@ pub(crate) struct Panel {
     pub(crate) queue_scroll: f32,
     pub(crate) text_hits: Vec<TextHit>,
     pub(crate) table_hits: Vec<(Rect, [usize; 3])>,
+    pub(crate) command_scroll_hits: Vec<(Rect, usize)>,
     pub(crate) selection: Option<TextSelection>,
     pub(crate) scroll: f32,
     pub(crate) max_scroll: f32,
@@ -585,6 +598,7 @@ impl Panel {
             queue_scroll: 0.0,
             text_hits: Vec::new(),
             table_hits: Vec::new(),
+            command_scroll_hits: Vec::new(),
             selection: None,
             scroll: 0.0,
             max_scroll: 0.0,

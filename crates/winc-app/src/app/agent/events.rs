@@ -243,6 +243,11 @@ impl Panel {
                         .transcript
                         .update(turn, item.id.clone(), item.kind, |card| {
                             let mut item = item;
+                            let was_done = card.done;
+                            let was_live_tail = card.command_live_tail();
+                            let kind_changed = card.item.kind != item.kind;
+                            let output_changed =
+                                !item.output.is_empty() && card.item.output != item.output;
                             if item.output.is_empty() {
                                 item.output = std::mem::take(&mut card.item.output);
                             }
@@ -253,12 +258,55 @@ impl Panel {
                             if item.files.is_empty() {
                                 item.files = std::mem::take(&mut card.item.files);
                             }
-                            card.dirty |= card.item.kind != item.kind
-                                || text_changed
-                                || card.expanded && card.item.output != item.output;
+                            let cwd_changed = item.cwd.is_some() && card.item.cwd != item.cwd;
+                            if item.cwd.is_none() {
+                                item.cwd = card.item.cwd.take();
+                            }
+                            let exit_changed =
+                                item.exit_code.is_some() && card.item.exit_code != item.exit_code;
+                            if item.exit_code.is_none() {
+                                item.exit_code = card.item.exit_code;
+                            }
+                            let duration_changed = item.duration_ms.is_some()
+                                && card.item.duration_ms != item.duration_ms;
+                            if item.duration_ms.is_none() {
+                                item.duration_ms = card.item.duration_ms;
+                            }
+                            let meta_changed = card.item.status != item.status
+                                || cwd_changed
+                                || exit_changed
+                                || duration_changed;
                             card.item = item;
                             card.done |= done;
                             card.turn_finished |= turn_finished;
+                            if card.is_command_card() {
+                                if !was_done {
+                                    card.started_at.get_or_insert_with(Instant::now);
+                                }
+                                if !was_done && card.done {
+                                    if card.item.duration_ms.is_none() && card.elapsed_ms.is_none()
+                                    {
+                                        card.elapsed_ms = card
+                                            .started_at
+                                            .map(|start| start.elapsed().as_millis() as u64);
+                                    }
+                                    if !card.user_toggled {
+                                        if card.command_failed() {
+                                            card.expanded = true;
+                                            card.output_follow = true;
+                                        } else {
+                                            card.expanded = false;
+                                        }
+                                    }
+                                }
+                            }
+                            let now_live_tail = card.command_live_tail();
+                            card.dirty |= kind_changed
+                                || text_changed
+                                || meta_changed
+                                || (was_done != card.done && card.is_command_card())
+                                || (was_live_tail != now_live_tail)
+                                || ((card.expanded || now_live_tail) && output_changed);
                         });
                     if smooth_session && !buffered {
                         session.transcript.arm_smooth_follow();

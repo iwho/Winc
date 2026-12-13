@@ -270,6 +270,38 @@ pub(super) fn apply_tool_update(item: &mut Item, update: &Value) {
             _ => ItemKind::Tool,
         };
     }
+    if item.kind == ItemKind::Command
+        && item.text.is_empty()
+        && let Some(command) = update["rawInput"]["command"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+    {
+        item.text = prefix(command, MAX_TOOL_OUTPUT).into();
+    }
+    if let Some(cwd) = update["rawInput"]["cwd"]
+        .as_str()
+        .or_else(|| update["cwd"].as_str())
+        .filter(|s| !s.is_empty())
+    {
+        item.cwd = Some(PathBuf::from(cwd));
+    }
+    if let Some(code) = update["rawOutput"]["exitCode"]
+        .as_i64()
+        .or_else(|| update["rawOutput"]["exit_code"].as_i64())
+        .or_else(|| update["exitCode"].as_i64())
+        .or_else(|| update["exit_code"].as_i64())
+        .and_then(|value| i32::try_from(value).ok())
+    {
+        item.exit_code = Some(code);
+    }
+    if let Some(duration) = update["rawOutput"]["durationMs"]
+        .as_u64()
+        .or_else(|| update["rawOutput"]["duration_ms"].as_u64())
+        .or_else(|| update["durationMs"].as_u64())
+        .or_else(|| update["duration_ms"].as_u64())
+    {
+        item.duration_ms = Some(duration);
+    }
     if let Some(status) = update["status"].as_str() {
         item.status = match status {
             "pending" => "pending",
@@ -435,5 +467,8 @@ pub(super) fn make_item(id: String, kind: ItemKind, text: String) -> Item {
         status: String::new(),
         files: vec![],
         file_stats: vec![],
+        cwd: None,
+        exit_code: None,
+        duration_ms: None,
     }
 }

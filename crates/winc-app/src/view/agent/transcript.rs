@@ -35,6 +35,13 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
     let trimmed = panel.history_trimmed();
     let backend = panel.backend;
     let follow_up = panel.in_follow_up();
+    let workspace_root = panel
+        .selected_worktree
+        .clone()
+        .or_else(|| panel.workspace_root.clone())
+        .or_else(|| panel.root.clone());
+    let mut command_scroll_hits = std::mem::take(&mut panel.command_scroll_hits);
+    command_scroll_hits.clear();
     let mut hits = std::mem::take(&mut panel.hits);
     let mut text = SelectionPaint {
         hits: std::mem::take(&mut panel.text_hits),
@@ -292,6 +299,14 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
                         );
                     }
                     ItemKind::Message | ItemKind::Commentary => {}
+                    _ if card.is_command_card() && card.command_failed() => surface(
+                        frame,
+                        block,
+                        p.group_bg.mix(p.error, 0.04),
+                        p.error.alpha(0.55),
+                        RADIUS_TAB,
+                        area,
+                    ),
                     _ => surface(frame, block, p.group_bg, p.border, RADIUS_TAB, area),
                 }
                 let name = match card.item.kind {
@@ -429,6 +444,7 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
                         area,
                         &label,
                         plan_header,
+                        copied.as_ref(),
                     );
                 }
                 let row_top = y + header_height + content_top(card.item.kind);
@@ -515,6 +531,24 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
                     Body::Plan(plan) => {
                         let x = block.x + card_pad_x(card.item.kind);
                         plan::draw(&mut actions, plan, x, row_top, clip, &mut text, card);
+                    }
+                    Body::Command(command) => {
+                        let left = block.x + CARD_PAD;
+                        let body_w = (block.w - 2.0 * CARD_PAD).max(0.0);
+                        command::draw(
+                            &mut actions,
+                            command,
+                            left,
+                            row_top,
+                            body_w,
+                            clip,
+                            card,
+                            ordinal,
+                            workspace_root.as_deref(),
+                            copied.as_ref(),
+                            &mut text,
+                            &mut command_scroll_hits,
+                        );
                     }
                     Body::Markdown(blocks) => {
                         let left = block.x + CARD_PAD;
@@ -673,6 +707,31 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
     panel.hits = hits;
     panel.text_hits = text.hits;
     panel.table_hits = text.table_hits;
+    panel.command_scroll_hits = command_scroll_hits;
+}
+
+fn draw_header_badge(
+    frame: &mut Frame<'_>,
+    app: &App,
+    bounds: (Rect, Rect),
+    end: &mut f32,
+    label: &str,
+    colors: (Color, Color),
+) -> bool {
+    let (row, hit) = bounds;
+    let (fg, bg) = colors;
+    let w = frame
+        .measure_compat(AgentFont::Ui, app.fonts.ui_small, label)
+        .ceil()
+        + SIDEBAR_GAP;
+    if *end - w < row.x + row.w * 0.45 {
+        return false;
+    }
+    let badge = Rect::new(*end - w, row.y + 3.0, w, row.h - 6.0);
+    frame.rect_clipped_compat(badge, bg, RADIUS_ROW, hit);
+    ui_text_small(frame, app, badge.x + 4.0, badge, label, fg, hit);
+    *end = badge.x - SIDEBAR_LIST_GAP;
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -684,9 +743,9 @@ pub(super) fn draw_tool_heading(
     clip: Rect,
     label: &str,
     plan_header: Option<(bool, bool, bool)>,
+    copied: Option<&CopiedTarget>,
 ) {
     let app = actions.app;
-    let frame = &mut actions.frame;
     let p = app.palette.clone();
     let hit = row.intersect(clip);
     if hit.w <= 0.0 || hit.h <= 0.0 {
@@ -694,16 +753,37 @@ pub(super) fn draw_tool_heading(
     }
     let expandable = plan_header.map_or(card.item.kind != ItemKind::Compaction, |(_, _, exp)| exp);
     let (x, y) = app.mouse();
-    if expandable {
-        draw_button(frame, &p, row, clip, hit.contains(x, y), false);
-    }
+    let row_hovered = app.cursor_inside() && hit.contains(x, y);
+    let cmd_copied = matches!(copied, Some(CopiedTarget::Command(id)) if *id == ordinal);
+    let right_chevron = row.right() - 10.0;
     let mut end = if !expandable {
         row.right() - 8.0
     } else {
-        let right = row.right() - 10.0;
+        right_chevron - 10.0
+    };
+    let copy_button = (card.is_command_card() && (row_hovered || cmd_copied)).then(|| {
+        let size = (row.h - 6.0).max(16.0);
+        let rect = Rect::new(end - size, row.y + (row.h - size) / 2.0, size, size);
+        end = rect.x - SIDEBAR_LIST_GAP;
+        rect
+    });
+    let over_copy =
+        copy_button.is_some_and(|rect| app.cursor_inside() && rect.intersect(hit).contains(x, y));
+
+    if expandable {
+        draw_button(
+            actions.frame,
+            &p,
+            row,
+            clip,
+            row_hovered && !over_copy,
+            false,
+        );
+    }
+    if expandable {
         icons::chevron(
-            frame,
-            (right, center(row).1),
+            actions.frame,
+            (right_chevron, center(row).1),
             7.0,
             if card.expanded {
                 icons::Direction::Down
@@ -713,9 +793,66 @@ pub(super) fn draw_tool_heading(
             p.text_muted,
             hit,
         );
-        right - 10.0
-    };
-    if card.item.kind == ItemKind::FileChange
+    }
+    if let Some(btn_rect) = copy_button {
+        let btn_hit = btn_rect.intersect(hit);
+        if btn_hit.w > 0.0 && btn_hit.h > 0.0 {
+            if over_copy {
+                actions
+                    .frame
+                    .rect_clipped_compat(btn_rect, p.hover, RADIUS_ROW, hit);
+            }
+            if cmd_copied {
+                icons::done(actions.frame, center(btn_rect), p.git_added, hit);
+            } else {
+                markdown::draw_copy_icon(
+                    actions.frame,
+                    center(btn_rect),
+                    if over_copy { p.text } else { p.text_muted },
+                    hit,
+                );
+            }
+            // Push copy before expand so `find_map` matches the icon button first.
+            actions.hits.push((btn_hit, Hit::CopyCommand(ordinal)));
+        }
+    }
+
+    if card.is_command_card() {
+        if let Some(code) = card.item.exit_code.filter(|&code| code != 0) {
+            let text = t!("agent-command-exit", code = code);
+            draw_header_badge(
+                actions.frame,
+                app,
+                (row, hit),
+                &mut end,
+                &text,
+                (p.error, p.error.alpha(0.14)),
+            );
+        }
+        if let Some(ms) = card.command_duration_ms() {
+            let text = command::format_duration(ms);
+            draw_header_badge(
+                actions.frame,
+                app,
+                (row, hit),
+                &mut end,
+                &text,
+                (p.text_muted, p.text.alpha(0.06)),
+            );
+        }
+        if !card.item.output.is_empty() {
+            let lines = card.item.output.lines().count();
+            let text = t!("agent-command-lines", count = lines);
+            draw_header_badge(
+                actions.frame,
+                app,
+                (row, hit),
+                &mut end,
+                &text,
+                (p.text_muted, p.text.alpha(0.06)),
+            );
+        }
+    } else if card.item.kind == ItemKind::FileChange
         && !card.item.files.is_empty()
         && card.item.files.len() == card.item.file_stats.len()
     {
@@ -734,17 +871,16 @@ pub(super) fn draw_tool_heading(
                     continue;
                 }
                 let text = format!("{sign}{count}");
-                let w = frame
-                    .measure_compat(AgentFont::Ui, app.fonts.ui_small, &text)
-                    .ceil()
-                    + SIDEBAR_GAP;
-                if end - w < row.x + row.w * 0.45 {
+                if !draw_header_badge(
+                    actions.frame,
+                    app,
+                    (row, hit),
+                    &mut end,
+                    &text,
+                    (color, color.alpha(0.13)),
+                ) {
                     break;
                 }
-                let badge = Rect::new(end - w, row.y + 3.0, w, row.h - 6.0);
-                frame.rect_clipped_compat(badge, color.alpha(0.13), RADIUS_ROW, hit);
-                ui_text_small(frame, app, badge.x + 4.0, badge, &text, color, hit);
-                end = badge.x - SIDEBAR_LIST_GAP;
             }
         }
     }
@@ -757,6 +893,24 @@ pub(super) fn draw_tool_heading(
             let seconds = icons::spin_turn() / crate::theme::SPIN_SPEED;
             let phase = seconds * std::f32::consts::TAU / 2.4;
             let opacity = 0.65 + 0.35 * phase.cos();
+            icons::play_solid(frame, glyph, p.accent.alpha(opacity), hit);
+        } else {
+            frame.rect_clipped_compat(
+                Rect::new(glyph.0 - 2.0, glyph.1 - 2.0, 4.0, 4.0),
+                p.text_dim,
+                2.0,
+                hit,
+            );
+        }
+    } else if card.is_command_card() {
+        if card.command_failed() {
+            icons::error(frame, glyph, p.error, hit);
+        } else if card.item.status == "completed" || card.done {
+            icons::done(frame, glyph, p.git_added, hit);
+        } else if !card.done {
+            let seconds = icons::spin_turn() / crate::theme::SPIN_SPEED;
+            let phase = seconds * std::f32::consts::TAU / 2.4;
+            let opacity = 0.6 + 0.35 * phase.cos();
             icons::play_solid(frame, glyph, p.accent.alpha(opacity), hit);
         } else {
             frame.rect_clipped_compat(

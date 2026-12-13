@@ -434,6 +434,12 @@ pub struct Item {
     pub files: Vec<PathBuf>,
     /// Complete line counts from the agent's patch, in file order.
     pub file_stats: Vec<Option<LineChanges>>,
+    /// Working directory reported for a command execution.
+    pub cwd: Option<PathBuf>,
+    /// Process exit code reported when a command completes.
+    pub exit_code: Option<i32>,
+    /// Execution duration in milliseconds reported by the provider.
+    pub duration_ms: Option<u64>,
 }
 
 /// Counts for one agent-reported patch.
@@ -476,6 +482,23 @@ pub enum ItemKind {
     Tool,
 }
 
+/// Structured fields for a command approval request.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommandApproval {
+    /// Command line requested for execution.
+    pub command: Option<String>,
+    /// Execution category reported by the server.
+    pub kind: Option<String>,
+    /// Working directory requested for execution.
+    pub cwd: Option<String>,
+    /// Provider explanation or reason for the command.
+    pub reason: Option<String>,
+    /// Formatted network access request summary, if any.
+    pub network: Option<String>,
+    /// Formatted additional permissions summary, if any.
+    pub permissions: Option<String>,
+}
+
 /// An operation requiring explicit user review.
 #[derive(Debug)]
 pub struct Approval {
@@ -489,6 +512,8 @@ pub struct Approval {
     pub kind: ApprovalKind,
     /// Operation details displayed for review.
     pub details: String,
+    /// Structured fields when reviewing a command approval.
+    pub command: Option<CommandApproval>,
     /// Whether the complete requested operation is available for review.
     pub reviewable: bool,
     /// Decisions supported by the server for this request.

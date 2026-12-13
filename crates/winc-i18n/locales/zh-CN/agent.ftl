@@ -216,3 +216,17 @@ agent-close-split = 收起副屏对话
 agent-side-plan = 计划模式
 agent-side-plan-unavailable = 计划模式不可用
 agent-side-plan-pending = 正在准备计划模式
+
+agent-copy-command = 复制命令
+agent-copy-output = 复制输出
+agent-open-output = 标签打开
+agent-run-terminal = 终端运行
+agent-command-output = 输出
+agent-command-lines = { $count } 行
+agent-command-exit = 退出 { $code }
+agent-command-show-all = 展开全部 { $count } 行
+agent-command-collapse-output = 收起高度
+agent-approval-cwd = 工作目录
+agent-approval-reason = 原因
+agent-approval-network = 网络权限
+agent-approval-permissions = 附加权限

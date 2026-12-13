@@ -1,5 +1,6 @@
 //! Paints the Codex panel with the existing renderer and multiline input field.
 
+mod command;
 mod composer;
 mod header;
 mod icon;
@@ -13,6 +14,7 @@ mod status;
 mod transcript;
 mod workspaces;
 
+pub(crate) use command::strip_ansi;
 pub(in crate::view) use icon::draw_agent_mark;
 
 use composer::draw_composer;
@@ -708,12 +710,21 @@ pub(crate) struct CardLayout {
     size: f32,
     palette: std::sync::Arc<crate::theme::Palette>,
     expanded: bool,
+    show_all_output: bool,
+    live_tail: bool,
     user_overflow: bool,
     user_preview_rows: usize,
     body: Body,
 }
 
 impl CardLayout {
+    pub(crate) fn command_max_scroll(&self) -> f32 {
+        match &self.body {
+            Body::Command(command) => command.output_max_scroll,
+            _ => 0.0,
+        }
+    }
+
     pub(crate) fn scroll_table(&mut self, section: usize, table: usize, pixels: f32) {
         if let Body::Markdown(blocks) = &mut self.body
             && let Some(block) = blocks.get_mut(section)
@@ -727,6 +738,7 @@ impl CardLayout {
         let mut runs: Box<dyn Iterator<Item = &str> + '_> = match &self.body {
             Body::Lines(lines) => Box::new(lines.iter().map(|line| line.text.as_str())),
             Body::Plan(plan) => Box::new(plan.rows.iter().map(|row| row.text.as_str())),
+            Body::Command(command) => Box::new(command.section_texts()),
             Body::Markdown(blocks) => Box::new(blocks.iter().map(markdown::RichBlock::text)),
         };
         runs.by_ref()
@@ -757,6 +769,7 @@ impl CardLayout {
 enum Body {
     Lines(Vec<Line>),
     Plan(plan::PlanBody),
+    Command(command::CommandBody),
     Markdown(Vec<markdown::RichBlock>),
 }
 
@@ -790,6 +803,7 @@ fn wrap_lines(
 
 fn compact_tool_card(card: &Card) -> bool {
     !card.expanded
+        && !card.command_live_tail()
         && matches!(
             card.item.kind,
             ItemKind::Command
@@ -857,13 +871,20 @@ fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
         0
     };
     let layout = card.layout.as_ref();
+    let live_tail = card.command_live_tail();
     let same_geometry = layout.is_some_and(|layout| {
         layout.width == width
             && layout.size == app.fonts.ui
             && layout.user_preview_rows == user_preview_rows
             && std::sync::Arc::ptr_eq(&layout.palette, &app.palette)
     });
-    if same_geometry && !card.dirty && layout.is_some_and(|layout| layout.expanded == card.expanded)
+    if same_geometry
+        && !card.dirty
+        && layout.is_some_and(|layout| {
+            layout.expanded == card.expanded
+                && layout.show_all_output == card.show_all_output
+                && layout.live_tail == live_tail
+        })
     {
         return;
     }
@@ -879,7 +900,7 @@ fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
             .filter(|_| same_geometry)
             .and_then(|layout| match layout.body {
                 Body::Markdown(blocks) => Some(blocks),
-                Body::Lines(_) | Body::Plan(_) => None,
+                Body::Lines(_) | Body::Plan(_) | Body::Command(_) => None,
             });
         Body::Markdown(markdown::layout(
             frame,
@@ -888,6 +909,8 @@ fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
             content_width,
             previous.unwrap_or_default(),
         ))
+    } else if card.is_command_card() && (card.expanded || live_tail) {
+        Body::Command(command::layout(frame, app, card, content_width))
     } else if let Some(plan_body) = (card.item.kind == ItemKind::Plan)
         .then(|| plan::layout(frame, app, &card.item.text, content_width, card.expanded))
         .flatten()
@@ -960,6 +983,7 @@ fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
         + match &body {
             Body::Lines(lines) => lines.len() as f32 * ROW,
             Body::Plan(plan) => plan.rows.len() as f32 * ROW,
+            Body::Command(command) => command.height,
             Body::Markdown(blocks) => blocks.last().map_or(0.0, markdown::RichBlock::bottom),
         };
     card.dirty = false;
@@ -968,6 +992,8 @@ fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
         size: app.fonts.ui,
         palette: app.palette.clone(),
         expanded: card.expanded,
+        show_all_output: card.show_all_output,
+        live_tail,
         user_overflow,
         user_preview_rows,
         body,
@@ -1262,6 +1288,11 @@ pub(super) fn tooltip(app: &App) -> Option<(Rect, String)> {
                 Hit::ForkSession(_) => t!("agent-fork-tooltip"),
                 Hit::StartRenameSession(_) => t!("agent-rename-tooltip"),
                 Hit::ArchiveSession(_) => t!("agent-archive-tooltip"),
+                Hit::CopyCommand(_) => t!("agent-copy-command"),
+                Hit::CopyCommandOutput(_) => t!("agent-copy-output"),
+                Hit::OpenCommandOutput(_) => t!("agent-open-output"),
+                Hit::RunCommand(_) => t!("agent-run-terminal"),
+                Hit::CopyQuote(_) => t!("agent-copy"),
                 _ => return None,
             };
             Some((*rect, label.to_owned()))

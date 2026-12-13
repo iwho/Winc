@@ -219,3 +219,17 @@ agent-close-split = Close side chat
 agent-side-plan = Plan mode
 agent-side-plan-unavailable = Plan unavailable
 agent-side-plan-pending = Preparing Plan
+
+agent-copy-command = Copy command
+agent-copy-output = Copy output
+agent-open-output = Open in tab
+agent-run-terminal = Run
+agent-command-output = Output
+agent-command-lines = { $count } lines
+agent-command-exit = exit { $code }
+agent-command-show-all = Show all { $count } lines
+agent-command-collapse-output = Collapse output
+agent-approval-cwd = Directory
+agent-approval-reason = Reason
+agent-approval-network = Network
+agent-approval-permissions = Permissions

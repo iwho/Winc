@@ -124,6 +124,7 @@ impl Cx<'_, '_> {
                 },
             ),
         };
+        let items_before = out.items.len();
         let mut top = y;
         if let Some(alert) = alert {
             let title = match alert {
@@ -149,13 +150,28 @@ impl Cx<'_, '_> {
             let flow = self.flow(&inline, inner, top, room, para, &mut out.items);
             top += flow.height + base * 0.25;
         }
+        let text_start = self.text.len();
         let flow = self.blocks(blocks, inner, top, room, env, out);
         let height = top + flow.height - y;
+        // Clear nested quote targets in place so `out.scrolls` item indices stay valid.
+        for item in &mut out.items[items_before..] {
+            if let Item::Quote { rect, text } = item {
+                *rect = Rect::default();
+                *text = Arc::from("");
+            }
+        }
         out.items.push(Item::Fill {
             rect: Rect::new(x, y, bar, height),
             color: bar_color,
             radius: 0.0,
         });
+        let quote_text = self.text[text_start..].trim();
+        if !quote_text.is_empty() {
+            out.items.push(Item::Quote {
+                rect: Rect::new(x, y, width, height),
+                text: Arc::from(quote_text),
+            });
+        }
         Flow {
             height,
             first_baseline: flow.first_baseline,
@@ -259,5 +275,81 @@ impl Cx<'_, '_> {
             line: 1.5,
             align: Align::None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, HashSet};
+
+    use cpui_render::{Color, FontKind, Renderer};
+
+    use super::*;
+
+    #[test]
+    fn quote_emits_trimmed_quote_item_and_deduplicates_nested_quotes() {
+        let text = Color::hex(0x202020);
+        let accent = Color::hex(0x3574f0);
+        let parsed =
+            winc_preview::markdown::parse("> 外层引用\n>\n> > 内层引用\n\n> [!NOTE]\n> 提示正文\n");
+        let mut renderer = Renderer::offscreen(800.0, 600.0, 1.0, Color::hex(0xffffff)).unwrap();
+        let toggled = HashSet::new();
+        let images = HashMap::new();
+        let mut memo = Memo::default();
+        let mut quotes_per_block = Vec::new();
+        renderer.draw(|frame| {
+            let mut cx = Cx {
+                frame,
+                base: 16.0,
+                prose: FontKind::Ui,
+                token: &|_| Color::hex(0x0000ff),
+                surface: Color::hex(0xffffff),
+                accent,
+                colors: Colors::new(text, Color::hex(0x808080), accent, false),
+                dark: false,
+                images: &images,
+                image_path: &|_| None,
+                wanted: Vec::new(),
+                memo: &mut memo,
+                toggled: &toggled,
+                text: String::new(),
+                chars: 0,
+                raw: None,
+                cell: None,
+                preedit: false,
+                heading_number: None,
+                line_numbers: false,
+                code_header: 0.0,
+                tall: f32::INFINITY,
+                repeat: 0,
+                toggles: HashMap::new(),
+                bleed: (0.0, 0.0),
+            };
+            let env = Env {
+                color: text,
+                depth: 0,
+            };
+            for block in &parsed.blocks {
+                let mut out = Out::default();
+                cx.block(block, 0.0, 0.0, 500.0, env, &mut out);
+                let active: Vec<String> = out
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        Item::Quote { rect, text } if !text.is_empty() => {
+                            assert!(rect.w > 0.0 && rect.h > 0.0);
+                            Some(text.to_string())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                quotes_per_block.push(active);
+            }
+        });
+        assert_eq!(quotes_per_block.len(), 2);
+        assert_eq!(quotes_per_block[0].len(), 1);
+        assert!(quotes_per_block[0][0].contains("外层引用"));
+        assert!(quotes_per_block[0][0].contains("内层引用"));
+        assert_eq!(quotes_per_block[1], vec!["提示正文".to_owned()]);
     }
 }

@@ -478,6 +478,7 @@ impl<'a> AcpClient<'a> {
             item: tool_key(tool_id),
             kind: ApprovalKind::Permissions,
             details: prefix(&details, MAX_TEXT).into(),
+            command: None,
             reviewable,
             decisions,
         }));

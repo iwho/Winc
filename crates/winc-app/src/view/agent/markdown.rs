@@ -15,7 +15,7 @@ use winc_typeset::{Colors, Cx, Env, Item as Mark, LaidBlock, Memo, Out, Span};
 
 use super::*;
 
-fn link_hit(raw: &str, explicit: bool) -> Option<Hit> {
+pub(super) fn link_hit(raw: &str, explicit: bool) -> Option<Hit> {
     if crate::system::openable_url(raw) {
         Some(Hit::OpenUrl(raw.to_owned()))
     } else {
@@ -280,6 +280,13 @@ pub(super) fn draw(
                 let button = Rect::new(r.right() - btn_w - 6.0, btn_y, btn_w, btn_h);
                 controls.push((button, Hit::CopyCode(text.clone())));
             }
+            Mark::Quote { rect, text } if !text.is_empty() => {
+                let r = at(rect);
+                let size = 20.0;
+                let btn_y = r.y + ((r.h.min(28.0) - size) / 2.0).max(3.0);
+                let button = Rect::new(r.right() - size - 4.0, btn_y, size, size);
+                controls.push((button, Hit::CopyQuote(text.clone())));
+            }
             _ => {}
         }
     }
@@ -321,19 +328,53 @@ pub(super) fn draw(
         if clipped.w <= 0.0 || clipped.h <= 0.0 {
             continue;
         }
-        if matches!(hit, Hit::CopyCode(_)) {
-            // 刚复制的代码块把复制图标和文字换成对勾与「已复制」。
-            let copied = match (&hit, copied) {
-                (Hit::CopyCode(text), Some(CopiedTarget::Code(code))) => {
-                    code.as_ref() == text.as_ref()
-                }
-                _ => false,
-            };
-            draw_code_copy_button(actions, rect, clip, hit, copied);
-        } else {
-            actions.hits.push((clipped, hit));
+        match &hit {
+            Hit::CopyCode(text) => {
+                // 刚复制的代码块把复制图标和文字换成对勾与「已复制」。
+                let is_copied = matches!(copied, Some(CopiedTarget::Code(code)) if code.as_ref() == text.as_ref());
+                draw_code_copy_button(actions, rect, clip, hit, is_copied);
+            }
+            Hit::CopyQuote(text) => {
+                let is_copied = matches!(copied, Some(CopiedTarget::Quote(quote)) if quote.as_ref() == text.as_ref());
+                draw_quote_copy_button(actions, rect, clip, hit, is_copied);
+            }
+            _ => actions.hits.push((clipped, hit)),
         }
     }
+}
+
+/// 在引用块右上角绘制紧凑的 20×20 复制图标按钮。
+fn draw_quote_copy_button(
+    actions: &mut Actions<'_, '_, '_>,
+    rect: Rect,
+    clip: Rect,
+    hit: Hit,
+    copied: bool,
+) {
+    let p = actions.app.palette.clone();
+    let hit_rect = rect.intersect(clip);
+    if hit_rect.w <= 0.0 || hit_rect.h <= 0.0 {
+        return;
+    }
+    let (mx, my) = actions.app.mouse();
+    let hovered = actions.app.cursor_inside() && hit_rect.contains(mx, my);
+    if hovered {
+        actions
+            .frame
+            .rect_clipped_compat(rect, p.hover, RADIUS_ROW, clip);
+    }
+    let color = if hovered || copied {
+        p.text
+    } else {
+        p.text_muted
+    };
+    let pos = center(rect);
+    if copied {
+        icons::done(actions.frame, pos, p.git_added, hit_rect);
+    } else {
+        draw_copy_icon(actions.frame, pos, color, hit_rect);
+    }
+    actions.hits.push((hit_rect, hit));
 }
 
 /// 在代码块头栏右侧绘制紧凑的「复制」按钮（带复制图标，不破坏头栏高度）。

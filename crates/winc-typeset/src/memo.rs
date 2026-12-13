@@ -231,6 +231,10 @@ impl Item {
                 command: *command,
                 source: *source,
             },
+            Item::Quote { rect: r, text } => Item::Quote {
+                rect: rect(r),
+                text: Arc::clone(text),
+            },
             Item::Path {
                 rect: r,
                 strokes,

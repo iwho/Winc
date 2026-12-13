@@ -33,6 +33,17 @@ impl App {
                     self.request_redraw();
                     return true;
                 }
+                if pixels != 0.0
+                    && let Some((_, card)) = panel
+                        .command_scroll_hits
+                        .iter()
+                        .find(|(rect, _)| rect.contains(x, y))
+                        .copied()
+                    && panel.scroll_command_output(card, pixels)
+                {
+                    self.request_redraw();
+                    return true;
+                }
                 panel.scroll_viewport(pixels);
                 if pixels != 0.0 {
                     panel.reveal_scrollbar(Instant::now(), animations_on);
@@ -63,6 +74,34 @@ impl App {
 }
 
 impl Panel {
+    fn scroll_command_output(&mut self, ordinal: usize, pixels: f32) -> bool {
+        let Some(card) = self.transcript().and_then(|chat| chat.card_mut(ordinal)) else {
+            return false;
+        };
+        let Some(max) = card
+            .layout
+            .as_ref()
+            .map(|layout| layout.command_max_scroll())
+        else {
+            return false;
+        };
+        if max <= 0.0 {
+            return false;
+        }
+        let current = if card.output_follow {
+            max
+        } else {
+            card.output_scroll.clamp(0.0, max)
+        };
+        let next = (current + pixels).clamp(0.0, max);
+        if (next - current).abs() <= 0.01 {
+            return false;
+        }
+        card.output_scroll = next;
+        card.output_follow = next >= max - 1.0;
+        true
+    }
+
     fn scroll_table(&mut self, [card, section, table]: [usize; 3], pixels: f32) {
         if let Some(layout) = self
             .transcript()

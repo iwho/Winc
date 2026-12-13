@@ -1486,6 +1486,101 @@ impl App {
                         self.note_agent_copied(target);
                     }
                 }
+                Hit::CopyQuote(text) => {
+                    let target = CopiedTarget::Quote(text.clone());
+                    if self.set_clipboard_checked(text.to_string(), false) {
+                        self.note_agent_copied(target);
+                    }
+                }
+                Hit::CopyCommand(index) => {
+                    let text = panel
+                        .transcript()
+                        .and_then(|chat| chat.card_mut(index))
+                        .map(|card| card.item.text.clone());
+                    if let Some(text) = text
+                        && self.set_clipboard_checked(text, false)
+                    {
+                        self.note_agent_copied(CopiedTarget::Command(index));
+                    }
+                }
+                Hit::CopyCommandOutput(index) => {
+                    let text = panel
+                        .transcript()
+                        .and_then(|chat| chat.card_mut(index))
+                        .map(|card| crate::view::agent::strip_ansi(&card.item.output));
+                    if let Some(text) = text
+                        && self.set_clipboard_checked(text, false)
+                    {
+                        self.note_agent_copied(CopiedTarget::CommandOutput(index));
+                    }
+                }
+                Hit::OpenCommandOutput(index) => {
+                    let item = panel
+                        .transcript()
+                        .and_then(|chat| chat.card_mut(index))
+                        .map(|card| {
+                            (
+                                card.item.text.clone(),
+                                card.item.output.clone(),
+                                card.item.cwd.clone(),
+                                card.item.exit_code,
+                            )
+                        });
+                    if let Some((command, raw_output, cwd, exit_code)) = item {
+                        let first_line = command
+                            .lines()
+                            .map(str::trim)
+                            .find(|line| !line.is_empty())
+                            .unwrap_or("");
+                        let title = if first_line.is_empty() {
+                            format!("Agent · {}", t!("agent-command-output"))
+                        } else {
+                            format!("Agent · {}", winc_agent::prefix(first_line, 28))
+                        };
+                        let mut content = String::new();
+                        if !command.trim().is_empty() {
+                            content.push_str("$ ");
+                            content.push_str(command.trim_end());
+                            content.push('\n');
+                        }
+                        if let Some(cwd) = cwd {
+                            content.push_str("cwd: ");
+                            content.push_str(&cwd.display().to_string());
+                            content.push('\n');
+                        }
+                        if let Some(code) = exit_code {
+                            content.push_str(&format!("exit: {code}\n"));
+                        }
+                        let stripped = crate::view::agent::strip_ansi(&raw_output);
+                        if !content.is_empty() && !stripped.is_empty() {
+                            content.push('\n');
+                        }
+                        content.push_str(&stripped);
+                        self.editor.show_output(&title, &content);
+                        self.set_focus(Focus::Editor);
+                        self.relayout();
+                    }
+                }
+                Hit::RunCommand(index) => {
+                    let command = panel
+                        .transcript()
+                        .and_then(|chat| chat.card_mut(index))
+                        .map(|card| card.item.text.clone());
+                    if let Some(command) = command {
+                        self.run_in_terminal(&command, false);
+                    }
+                }
+                Hit::ToggleCommandFull(index) => {
+                    panel.selection = None;
+                    if let Some(chat) = panel.transcript()
+                        && let Some(card) = chat.card_mut(index)
+                    {
+                        card.show_all_output = !card.show_all_output;
+                        card.output_scroll = 0.0;
+                        card.output_follow = true;
+                        card.dirty = true;
+                    }
+                }
                 Hit::Follow => {
                     if let Some(session) = panel.current_mut() {
                         session.flush_stream();
@@ -1506,6 +1601,11 @@ impl App {
                         && let Some(card) = chat.card_mut(index)
                     {
                         card.expanded = !card.expanded;
+                        card.user_toggled = true;
+                        card.dirty = true;
+                        if card.expanded && card.is_command_card() {
+                            card.output_follow = true;
+                        }
                         if card.item.kind == ItemKind::User {
                             chat.anchor = Some((index, 0.0));
                         }

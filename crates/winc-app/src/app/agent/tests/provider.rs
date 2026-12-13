@@ -756,6 +756,9 @@ fn antigravity_discovers_and_opens_historical_sessions() {
                     status: String::new(),
                     files: Vec::new(),
                     file_stats: Vec::new(),
+                    cwd: None,
+                    exit_code: None,
+                    duration_ms: None,
                 },
                 Item {
                     id: "a1".into(),
@@ -765,6 +768,9 @@ fn antigravity_discovers_and_opens_historical_sessions() {
                     status: String::new(),
                     files: Vec::new(),
                     file_stats: Vec::new(),
+                    cwd: None,
+                    exit_code: None,
+                    duration_ms: None,
                 },
             ],
         }],
@@ -798,6 +804,9 @@ fn user_message_bubble_has_symmetric_vertical_padding() {
             status: String::new(),
             files: Vec::new(),
             file_stats: Vec::new(),
+            cwd: None,
+            exit_code: None,
+            duration_ms: None,
         },
         true,
     ));
@@ -1079,6 +1088,7 @@ fn renders_streamed_code_and_exposes_approval_actions() {
         item: "command".into(),
         kind: winc_agent::ApprovalKind::Command,
         details: "echo hello".into(),
+        command: None,
         reviewable: true,
         decisions: vec![ApprovalDecision::Accept, ApprovalDecision::Decline],
     }));
@@ -1262,6 +1272,9 @@ fn long_user_message_expands_and_collapses_without_truncating_copy() {
             status: String::new(),
             files: Vec::new(),
             file_stats: Vec::new(),
+            cwd: None,
+            exit_code: None,
+            duration_ms: None,
         },
         true,
     ));

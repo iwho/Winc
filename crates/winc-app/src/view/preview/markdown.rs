@@ -25,7 +25,7 @@ mod toolbar;
 mod viewer;
 mod vim_caret;
 
-use code_buttons::{code_button, copied_pill, language_button};
+use code_buttons::{code_button, copied_pill, language_button, quote_copy_button};
 use table::{draw_table_fades, draw_table_scrollbar, table_toolbar};
 
 pub(crate) use code_buttons::copy_button;
@@ -90,6 +90,42 @@ fn draw_plain(frame: &mut Frame<'_>, items: &[Item], (left, top): (f32, f32), cl
             _ => {}
         }
     }
+}
+
+/// 在悬停的可复制区域右上角绘制复制按钮或「已复制」提示，并登记命中区与复制内容。
+#[allow(clippy::too_many_arguments)]
+fn draw_hover_copy_slot(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    hits: &mut crate::app::hits::Hits,
+    area: Rect,
+    button: Rect,
+    text: &std::sync::Arc<str>,
+    copied: bool,
+    hovered: bool,
+    insert_at: Option<usize>,
+) -> Option<Rect> {
+    if copied && !hovered {
+        copied_pill(frame, p, button, area);
+    }
+    if !hovered {
+        return None;
+    }
+    let slot = if copied {
+        copied_pill(frame, p, button, area)
+    } else {
+        code_button(frame, p, button, area, icons::copy);
+        button
+    };
+    let entry = (slot, COPY.to_owned(), None, None);
+    match insert_at {
+        Some(at) => hits
+            .markdown_links
+            .insert(at.min(hits.markdown_links.len()), entry),
+        None => hits.markdown_links.push(entry),
+    }
+    hits.markdown_copy = Some(text.clone());
+    Some(slot)
 }
 
 /// 在指向不存在的文件或标题的链接下方绘制错误色的虚线。
@@ -437,7 +473,9 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
             let source = &leaving.old.items[..leaving.items as usize];
             frame.with_opacity(alpha, |frame| draw_plain(frame, source, (left, at), clip));
         }
+        let block_links_start = app.hits.markdown_links.len();
         frame.with_fade(p.editor_bg, opacity, |frame| {
+            let mut code_hovered = false;
             for (k, item) in shown
                 .iter()
                 .map(|&k| (k as usize, &block.items[k as usize]))
@@ -671,25 +709,21 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
                         app.hits.markdown_codes.push(r);
                         let hovered =
                             r.contains(mouse.0, mouse.1) && area.contains(mouse.0, mouse.1);
+                        code_hovered |= hovered;
                         let copied = (copied_code.as_ref())
                             .is_some_and(|copied| std::sync::Arc::ptr_eq(copied, text));
-                        // 刚复制过的代码块，鼠标移开后「已复制」仍留在原处，直到到时收起。
-                        if copied && !hovered {
-                            copied_pill(frame, p, copy_button(r), area);
-                        }
-                        if hovered {
-                            let button = copy_button(r);
-                            // 复制按钮换成「已复制」，右边缘不变，其余按钮从它起向左依次排开。
-                            let slot = if copied {
-                                copied_pill(frame, p, button, area)
-                            } else {
-                                code_button(frame, p, button, area, icons::copy);
-                                button
-                            };
-                            app.hits
-                                .markdown_links
-                                .push((slot, COPY.to_owned(), None, None));
-                            app.hits.markdown_copy = Some(text.clone());
+                        let button = copy_button(r);
+                        if let Some(slot) = draw_hover_copy_slot(
+                            frame,
+                            p,
+                            &mut app.hits,
+                            area,
+                            button,
+                            text,
+                            copied,
+                            hovered,
+                            None,
+                        ) {
                             let mut left = slot.x;
                             // 图的复制按钮左侧另有全屏查看按钮。
                             if *diagram {
@@ -727,6 +761,28 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
                                 let start = laid.ranges.get(i).map_or(0, |r| r.start);
                                 language = Some((r, button, left, start + *source as usize));
                             }
+                        }
+                    }
+                    Item::Quote { rect, text } => {
+                        if !text.is_empty() {
+                            let r = at(rect);
+                            app.hits.markdown_codes.push(r);
+                            let hovered = !code_hovered
+                                && r.contains(mouse.0, mouse.1)
+                                && area.contains(mouse.0, mouse.1);
+                            let copied = (copied_code.as_ref())
+                                .is_some_and(|copied| std::sync::Arc::ptr_eq(copied, text));
+                            draw_hover_copy_slot(
+                                frame,
+                                p,
+                                &mut app.hits,
+                                area,
+                                quote_copy_button(r),
+                                text,
+                                copied,
+                                hovered,
+                                Some(block_links_start),
+                            );
                         }
                     }
                 }

@@ -503,3 +503,75 @@ fn follow_up_uses_an_ephemeral_read_only_thread_and_denies_escalation() {
     assert_eq!(denied["result"]["permissions"], json!({}));
     assert!(events.is_empty());
 }
+
+#[test]
+fn command_execution_and_approval_extract_structured_metadata() {
+    let mut protocol = Protocol::default();
+    protocol.loaded.insert("thread".into());
+    let mut events = Vec::new();
+    protocol.notification(
+        "item/completed",
+        &json!({
+            "threadId": "thread",
+            "turnId": "turn",
+            "item": {
+                "id": "cmd-1",
+                "type": "commandExecution",
+                "command": "cargo test -p winc-agent",
+                "aggregatedOutput": "ok\n",
+                "status": "failed",
+                "cwd": "/workspace/sub",
+                "exitCode": 101,
+                "durationMs": 2450,
+            }
+        }),
+        &mut events,
+    );
+    match events.pop().unwrap() {
+        Event::Item(_, item, true) => {
+            assert_eq!(item.kind, ItemKind::Test);
+            assert_eq!(item.cwd.as_deref(), Some(Path::new("/workspace/sub")));
+            assert_eq!(item.exit_code, Some(101));
+            assert_eq!(item.duration_ms, Some(2450));
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    let approval = json!({
+        "threadId": "thread",
+        "turnId": "turn",
+        "itemId": "cmd-1",
+        "command": "curl https://example.com",
+        "kind": "network",
+        "cwd": "/workspace",
+        "reason": "Fetch test fixture",
+        "networkApprovalContext": {"host": "example.com"},
+    });
+    assert!(
+        protocol
+            .server_request(
+                7,
+                json!("req-7"),
+                "item/commandExecution/requestApproval",
+                &approval,
+                &mut events,
+            )
+            .is_none()
+    );
+    match events.pop().unwrap() {
+        Event::Approval(req) => {
+            let cmd = req.command.expect("structured command approval");
+            assert_eq!(cmd.command.as_deref(), Some("curl https://example.com"));
+            assert_eq!(cmd.kind.as_deref(), Some("network"));
+            assert_eq!(cmd.cwd.as_deref(), Some("/workspace"));
+            assert_eq!(cmd.reason.as_deref(), Some("Fetch test fixture"));
+            assert!(
+                cmd.network
+                    .as_deref()
+                    .is_some_and(|n| n.contains("example.com"))
+            );
+            assert!(cmd.permissions.is_none());
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+}

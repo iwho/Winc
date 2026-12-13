@@ -40,6 +40,9 @@ fn sidebar_title_uses_the_first_message_until_the_session_is_named() {
         status: String::new(),
         files: Vec::new(),
         file_stats: Vec::new(),
+        cwd: None,
+        exit_code: None,
+        duration_ms: None,
     };
     panel.event(Event::Item(
         turn.clone(),
@@ -71,6 +74,9 @@ fn direct_reply_does_not_collapse_an_empty_process() {
             status: String::new(),
             files: Vec::new(),
             file_stats: Vec::new(),
+            cwd: None,
+            exit_code: None,
+            duration_ms: None,
         },
         false,
     ));
@@ -392,6 +398,9 @@ fn agent_running_layout_keeps_stop_above_the_composer() {
                     }))
                     .into_iter()
                     .collect(),
+                cwd: None,
+                exit_code: None,
+                duration_ms: None,
             },
             done,
         ));
@@ -765,6 +774,9 @@ fn large_stream_burst_buffers_and_drains_smoothly_preserving_copy_and_reconcilia
                 status: "completed".into(),
                 files: Vec::new(),
                 file_stats: Vec::new(),
+                cwd: None,
+                exit_code: None,
+                duration_ms: None,
             },
             true,
         ),
@@ -1151,6 +1163,9 @@ fn smooth_follow_glides_toward_bottom_and_detaches_without_jump_on_scroll_up() {
                 status: "completed".into(),
                 files: Vec::new(),
                 file_stats: Vec::new(),
+                cwd: None,
+                exit_code: None,
+                duration_ms: None,
             },
             true,
         ),
@@ -1307,6 +1322,9 @@ fn lru_eviction_unloads_oldest_inactive_sessions_and_enforces_checkpoint_and_pan
                 status: String::new(),
                 files: Vec::new(),
                 file_stats: Vec::new(),
+                cwd: None,
+                exit_code: None,
+                duration_ms: None,
             },
             true,
         ));
@@ -1383,6 +1401,9 @@ fn lru_eviction_unloads_oldest_inactive_sessions_and_enforces_checkpoint_and_pan
                     status: String::new(),
                     files: Vec::new(),
                     file_stats: Vec::new(),
+                    cwd: None,
+                    exit_code: None,
+                    duration_ms: None,
                 },
                 true,
             ));
@@ -1512,6 +1533,9 @@ fn plan_card_renders_structured_checklist_without_two_line_truncation() {
             status: String::new(),
             files: Vec::new(),
             file_stats: Vec::new(),
+            cwd: None,
+            exit_code: None,
+            duration_ms: None,
         },
         false,
     ));
@@ -1563,6 +1587,9 @@ fn plan_card_renders_structured_checklist_without_two_line_truncation() {
             status: String::new(),
             files: Vec::new(),
             file_stats: Vec::new(),
+            cwd: None,
+            exit_code: None,
+            duration_ms: None,
         },
         false,
     ));
@@ -1782,6 +1809,7 @@ fn copy_buttons_show_a_check_mark_after_copying() {
         item: "command".into(),
         kind: winc_agent::ApprovalKind::Command,
         details: "echo hi".into(),
+        command: None,
         reviewable: true,
         decisions: vec![ApprovalDecision::Accept, ApprovalDecision::Decline],
     }));
@@ -1898,4 +1926,305 @@ fn background_agent_completion_marks_its_project_until_the_window_is_focused() {
     winc.settle_for_test();
     assert!(marked(&mut winc).is_empty());
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn command_card_supports_live_tail_failure_auto_expand_copy_scroll_and_open_tab() {
+    let (mut app, turn) = test_panel(0);
+    app.config.ui_animations = Some(false);
+    app.config.terminal_enabled = Some(true);
+    let panel = app.agent.as_mut().unwrap();
+    panel.root = Some(PathBuf::from("/workspace"));
+    panel.event(Event::TurnStarted(None, turn.clone()));
+    panel.event(Event::Item(
+        turn.clone(),
+        Item {
+            id: "cmd-fail".into(),
+            kind: ItemKind::Command,
+            text: "cargo check --all".into(),
+            output: String::new(),
+            status: "inProgress".into(),
+            files: Vec::new(),
+            file_stats: Vec::new(),
+            cwd: Some(PathBuf::from("/workspace/sub")),
+            exit_code: None,
+            duration_ms: None,
+        },
+        false,
+    ));
+    // Streaming ANSI + carriage return updates reveal a live tail while running.
+    let mut long_output = String::from("\x1b[32mCompiling\x1b[0m pkg\n\rDownloading 100%\n");
+    for i in 1..=25 {
+        long_output.push_str(&format!("line {i} at src/lib.rs:{i}\n"));
+    }
+    long_output.push_str("\x1b[31merror[E0001]\x1b[0m: build failed\n");
+    panel.event(Event::Delta(
+        turn.clone(),
+        "cmd-fail".into(),
+        DeltaKind::Output,
+        long_output.clone(),
+    ));
+    paint(&mut app);
+    {
+        let panel = app.agent.as_mut().unwrap();
+        let card = &panel.conversations[&turn.session].transcript.cards[0];
+        assert!(card.command_live_tail());
+        assert!(!card.expanded);
+        assert!(card.height > 80.0);
+    }
+
+    // Completing with non-zero exit code auto-expands the command card.
+    app.agent.as_mut().unwrap().event(Event::Item(
+        turn.clone(),
+        Item {
+            id: "cmd-fail".into(),
+            kind: ItemKind::Command,
+            text: "cargo check --all".into(),
+            output: long_output,
+            status: "failed".into(),
+            files: Vec::new(),
+            file_stats: Vec::new(),
+            cwd: Some(PathBuf::from("/workspace/sub")),
+            exit_code: Some(1),
+            duration_ms: Some(1400),
+        },
+        true,
+    ));
+    paint(&mut app);
+    let (ordinal, max_scroll) = {
+        let panel = app.agent.as_ref().unwrap();
+        let chat = &panel.conversations[&turn.session].transcript;
+        let ordinal = chat.first;
+        let card = &chat.cards[0];
+        assert!(card.expanded);
+        assert!(card.command_failed());
+        let max = card.layout.as_ref().unwrap().command_max_scroll();
+        assert!(max > 0.0);
+        assert!(
+            panel
+                .hits
+                .iter()
+                .any(|(_, hit)| matches!(hit, Hit::CopyCommand(i) if *i == ordinal))
+        );
+        assert!(
+            panel
+                .hits
+                .iter()
+                .any(|(_, hit)| matches!(hit, Hit::CopyCommandOutput(i) if *i == ordinal))
+        );
+        assert!(
+            panel
+                .hits
+                .iter()
+                .any(|(_, hit)| matches!(hit, Hit::OpenCommandOutput(i) if *i == ordinal))
+        );
+        assert!(
+            panel
+                .hits
+                .iter()
+                .any(|(_, hit)| matches!(hit, Hit::ToggleCommandFull(i) if *i == ordinal))
+        );
+        assert!(
+            panel
+                .hits
+                .iter()
+                .any(|(_, hit)| matches!(hit, Hit::Open(_, false)))
+        );
+        (ordinal, max)
+    };
+
+    // Wheel scrolling inside the output viewport adjusts inner scroll without moving outer scroll.
+    let scroll_rect = app.agent.as_ref().unwrap().command_scroll_hits[0].0;
+    assert!(app.scroll_agent(scroll_rect.x + 10.0, scroll_rect.y + 10.0, 0.0, -40.0));
+    {
+        let panel = app.agent.as_ref().unwrap();
+        let card = &panel.conversations[&turn.session].transcript.cards[0];
+        assert!(card.output_scroll < max_scroll);
+        assert!(!card.output_follow);
+    }
+
+    // Copying command and ANSI-stripped output updates clipboard and feedback target.
+    click_hit(
+        &mut app,
+        |hit| matches!(hit, Hit::CopyCommand(i) if *i == ordinal),
+    );
+    assert_eq!(app.clipboard.copied.as_deref(), Some("cargo check --all"));
+    assert!(matches!(
+        app.agent.as_ref().unwrap().copied_target(Instant::now()),
+        Some(CopiedTarget::Command(i)) if *i == ordinal
+    ));
+
+    paint(&mut app);
+    click_hit(
+        &mut app,
+        |hit| matches!(hit, Hit::CopyCommandOutput(i) if *i == ordinal),
+    );
+    let copied = app.clipboard.copied.as_deref().unwrap();
+    assert!(!copied.contains("\x1b["));
+    assert!(copied.contains("Downloading 100%"));
+    assert!(copied.contains("error[E0001]: build failed"));
+    assert!(matches!(
+        app.agent.as_ref().unwrap().copied_target(Instant::now()),
+        Some(CopiedTarget::CommandOutput(i)) if *i == ordinal
+    ));
+
+    // Opening in an editor tab creates a readonly output document and switches focus.
+    paint(&mut app);
+    click_hit(
+        &mut app,
+        |hit| matches!(hit, Hit::OpenCommandOutput(i) if *i == ordinal),
+    );
+    assert_eq!(app.focus, Focus::Editor);
+    let doc = app.editor.active().unwrap();
+    assert!(doc.readonly);
+    let content = doc.text().rope().unwrap().to_string();
+    assert!(content.contains("$ cargo check --all"));
+    assert!(content.contains("exit: 1"));
+
+    // Expanding full output removes inner scroll clamping.
+    paint(&mut app);
+    click_hit(
+        &mut app,
+        |hit| matches!(hit, Hit::ToggleCommandFull(i) if *i == ordinal),
+    );
+    paint(&mut app);
+    assert_eq!(
+        app.agent.as_ref().unwrap().conversations[&turn.session]
+            .transcript
+            .cards[0]
+            .layout
+            .as_ref()
+            .unwrap()
+            .command_max_scroll(),
+        0.0
+    );
+
+    // A succeeding command collapses on completion and respects manual user toggle.
+    let panel = app.agent.as_mut().unwrap();
+    panel.event(Event::Item(
+        turn.clone(),
+        Item {
+            id: "cmd-ok".into(),
+            kind: ItemKind::Command,
+            text: "echo ok".into(),
+            output: "ok".into(),
+            status: "completed".into(),
+            files: Vec::new(),
+            file_stats: Vec::new(),
+            cwd: None,
+            exit_code: Some(0),
+            duration_ms: Some(25),
+        },
+        true,
+    ));
+    paint(&mut app);
+    assert!(
+        !app.agent.as_ref().unwrap().conversations[&turn.session]
+            .transcript
+            .cards[1]
+            .expanded
+    );
+
+    let ok_ordinal = ordinal + 1;
+    click_hit(
+        &mut app,
+        |hit| matches!(hit, Hit::Expand(i) if *i == ok_ordinal),
+    );
+    paint(&mut app);
+    {
+        let card = &app.agent.as_ref().unwrap().conversations[&turn.session]
+            .transcript
+            .cards[1];
+        assert!(card.expanded);
+        assert!(card.user_toggled);
+    }
+
+    app.agent.as_mut().unwrap().event(Event::Item(
+        turn.clone(),
+        Item {
+            id: "cmd-ok".into(),
+            kind: ItemKind::Command,
+            text: "echo ok".into(),
+            output: "ok".into(),
+            status: "completed".into(),
+            files: Vec::new(),
+            file_stats: Vec::new(),
+            cwd: None,
+            exit_code: Some(0),
+            duration_ms: Some(30),
+        },
+        true,
+    ));
+    paint(&mut app);
+    assert!(
+        app.agent.as_ref().unwrap().conversations[&turn.session]
+            .transcript
+            .cards[1]
+            .expanded
+    );
+}
+
+#[test]
+fn structured_command_approval_renders_fields_and_keeps_raw_copy() {
+    let (mut app, turn) = test_panel(0);
+    let panel = app.agent.as_mut().unwrap();
+    panel.event(Event::Approval(Approval {
+        id: 11,
+        turn,
+        item: "cmd".into(),
+        kind: winc_agent::ApprovalKind::Command,
+        details: "{\"command\":\"git status\"}".into(),
+        command: Some(winc_agent::CommandApproval {
+            command: Some("git status".into()),
+            kind: Some("shell".into()),
+            cwd: Some("/workspace".into()),
+            reason: Some("Inspect working tree".into()),
+            network: None,
+            permissions: None,
+        }),
+        reviewable: true,
+        decisions: vec![ApprovalDecision::Accept, ApprovalDecision::Decline],
+    }));
+    paint(&mut app);
+    let panel = app.agent.as_ref().unwrap();
+    assert!(
+        panel
+            .hits
+            .iter()
+            .any(|(_, hit)| matches!(hit, Hit::Decide(11, ApprovalDecision::Accept)))
+    );
+    click_hit(&mut app, |hit| matches!(hit, Hit::CopyApproval));
+    assert_eq!(
+        app.clipboard.copied.as_deref(),
+        Some("{\"command\":\"git status\"}")
+    );
+}
+
+#[test]
+fn agent_markdown_blockquote_exposes_copy_button_without_quote_markers() {
+    let (mut app, turn) = test_panel(0);
+    app.agent.as_mut().unwrap().event(Event::Delta(
+        turn,
+        "quote-msg".into(),
+        DeltaKind::Message,
+        "说明：\n\n> 第一行引用\n> 第二行引用\n".into(),
+    ));
+    paint(&mut app);
+    assert!(
+        app.agent
+            .as_ref()
+            .unwrap()
+            .hits
+            .iter()
+            .any(|(_, hit)| matches!(hit, Hit::CopyQuote(_)))
+    );
+    click_hit(&mut app, |hit| matches!(hit, Hit::CopyQuote(_)));
+    assert_eq!(
+        app.clipboard.copied.as_deref(),
+        Some("第一行引用\n第二行引用")
+    );
+    assert!(matches!(
+        app.agent.as_ref().unwrap().copied_target(Instant::now()),
+        Some(CopiedTarget::Quote(_))
+    ));
 }

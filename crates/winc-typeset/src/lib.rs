@@ -283,6 +283,7 @@ impl Item {
             | Item::Spot { rect, .. }
             | Item::Check { rect, .. }
             | Item::Code { rect, .. }
+            | Item::Quote { rect, .. }
             | Item::Table { rect, .. }
             | Item::Path { rect, .. }
             | Item::Polygon { rect, .. } => (rect.y, rect.bottom()),
@@ -303,6 +304,7 @@ impl Item {
             | Item::Spot { rect, .. }
             | Item::Check { rect, .. }
             | Item::Code { rect, .. }
+            | Item::Quote { rect, .. }
             | Item::Table { rect, .. }
             | Item::Path { rect, .. }
             | Item::Polygon { rect, .. } => (rect.x, rect.right()),
@@ -485,6 +487,13 @@ pub enum Item {
         command: bool,
         /// 代码在所在顶层块原文中的位置（字节偏移）；没有对照时（HTML 的 `<pre>`）为 `None`。
         source: Option<u32>,
+    },
+    /// 引用块的范围与正文：鼠标悬停时右上角显示复制按钮。
+    Quote {
+        /// 范围。
+        rect: Rect,
+        /// 去掉外层引用记号后的正文。
+        text: Arc<str>,
     },
     /// 表格的范围和单元格。
     ///

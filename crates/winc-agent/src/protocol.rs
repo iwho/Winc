@@ -212,6 +212,9 @@ fn item(value: &Value) -> Option<Item> {
     let mut output = String::new();
     let mut files = Vec::new();
     let mut file_stats = Vec::new();
+    let mut cwd = None;
+    let mut exit_code = None;
+    let mut duration_ms = None;
     let kind = match value["type"].as_str()? {
         "userMessage" => {
             for part in array(&value["content"]) {
@@ -249,6 +252,17 @@ fn item(value: &Value) -> Option<Item> {
                 value["aggregatedOutput"].as_str().unwrap_or_default(),
                 MAX_OUTPUT,
             );
+            cwd = value["cwd"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            exit_code = value["exitCode"]
+                .as_i64()
+                .or_else(|| value["exit_code"].as_i64())
+                .and_then(|v| i32::try_from(v).ok());
+            duration_ms = value["durationMs"]
+                .as_u64()
+                .or_else(|| value["duration_ms"].as_u64());
             command_kind(&value["commandActions"], &text)
         }
         "fileChange" => {
@@ -301,6 +315,9 @@ fn item(value: &Value) -> Option<Item> {
         status: bounded(value["status"].as_str().unwrap_or_default(), 64),
         files,
         file_stats,
+        cwd,
+        exit_code,
+        duration_ms,
     })
 }
 
@@ -777,6 +794,9 @@ impl Protocol {
                     status: "completed".into(),
                     files: Vec::new(),
                     file_stats: Vec::new(),
+                    cwd: None,
+                    exit_code: None,
+                    duration_ms: None,
                 },
                 true,
             ),
@@ -808,6 +828,9 @@ impl Protocol {
                                 status: "failed".into(),
                                 files: Vec::new(),
                                 file_stats: Vec::new(),
+                                cwd: None,
+                                exit_code: None,
+                                duration_ms: None,
                             },
                             true,
                         ));
@@ -879,6 +902,9 @@ impl Protocol {
                         status: String::new(),
                         files: Vec::new(),
                         file_stats: Vec::new(),
+                        cwd: None,
+                        exit_code: None,
+                        duration_ms: None,
                     },
                     false,
                 )
@@ -986,6 +1012,7 @@ impl Protocol {
                 item: item.to_owned(),
                 kind: ApprovalKind::Files,
                 details,
+                command: None,
                 reviewable,
                 decisions: pending.decisions.clone(),
             }));
@@ -1028,7 +1055,24 @@ impl Protocol {
             return Some(json!({"id": id, "result": result}));
         }
         let permission = &params["permissions"];
-        let (details, reviewable) = match kind {
+        let text_field = |value: &Value| {
+            value
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| bounded(s, MAX_OUTPUT))
+        };
+        let json_field = |value: &Value| {
+            if value.is_null() {
+                None
+            } else {
+                serde_json::to_string_pretty(value)
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| bounded(&s, MAX_OUTPUT))
+            }
+        };
+        let (details, command, reviewable) = match kind {
             ApprovalKind::Command => {
                 let display = json!({
                     "command": params["command"],
@@ -1040,8 +1084,17 @@ impl Protocol {
                 });
                 let reviewable =
                     params["command"].is_string() || params["networkApprovalContext"].is_object();
+                let command = CommandApproval {
+                    command: text_field(&params["command"]),
+                    kind: text_field(&params["kind"]),
+                    cwd: text_field(&params["cwd"]),
+                    reason: text_field(&params["reason"]),
+                    network: json_field(&params["networkApprovalContext"]),
+                    permissions: json_field(&params["additionalPermissions"]),
+                };
                 (
                     serde_json::to_string_pretty(&display).unwrap_or_default(),
+                    Some(command),
                     reviewable,
                 )
             }
@@ -1049,10 +1102,13 @@ impl Protocol {
                 let patch = self.file_reviews.get(&(turn.clone(), item.clone()));
                 let grant_root = params["grantRoot"].as_str().unwrap_or_default();
                 let reason = params["reason"].as_str().unwrap_or_default();
-                file_approval(grant_root, reason, patch.map(String::as_str))
+                let (details, reviewable) =
+                    file_approval(grant_root, reason, patch.map(String::as_str));
+                (details, None, reviewable)
             }
             ApprovalKind::Permissions => (
                 serde_json::to_string_pretty(permission).unwrap_or_default(),
+                None,
                 permission.is_object(),
             ),
         };
@@ -1103,6 +1159,7 @@ impl Protocol {
             item,
             kind,
             details: bounded(&details, MAX_REVIEW),
+            command,
             reviewable,
             decisions,
         }));

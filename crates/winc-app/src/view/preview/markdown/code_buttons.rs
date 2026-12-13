@@ -99,3 +99,14 @@ pub(crate) fn copy_button(code: Rect) -> Rect {
     const SIZE: f32 = 28.0;
     Rect::new(code.right() - SIZE - 6.0, code.y + 6.0, SIZE, SIZE)
 }
+
+/// 返回引用块 `quote`（屏幕坐标，逻辑像素）右上角的复制按钮。
+pub(super) fn quote_copy_button(quote: Rect) -> Rect {
+    let size = 24.0_f32.min(quote.h.max(18.0));
+    let y = if quote.h < 34.0 {
+        quote.y + (quote.h - size) / 2.0
+    } else {
+        quote.y + 4.0
+    };
+    Rect::new(quote.right() - size - 4.0, y, size, size)
+}

@@ -22,13 +22,92 @@ pub(super) fn draw_approval(app: &App, frame: &mut Frame<'_>, panel: &mut Panel,
     );
     let top = copy.bottom() + SIDEBAR_LIST_GAP;
     let viewport = Rect::new(area.x, top, area.w, (area.bottom() - top).max(0.0));
-    let lines = wrap_lines(
-        frame,
-        app,
-        &approval.details,
-        viewport.w - 12.0,
-        AgentFont::Ui,
-    );
+    let command_approval = approval
+        .command
+        .as_ref()
+        .filter(|_| kind == ApprovalKind::Command)
+        .filter(|cmd| {
+            cmd.command.is_some()
+                || cmd.cwd.is_some()
+                || cmd.reason.is_some()
+                || cmd.network.is_some()
+                || cmd.permissions.is_some()
+        })
+        .cloned();
+    let raw_lines = if command_approval.is_none() {
+        wrap_lines(
+            frame,
+            app,
+            &approval.details,
+            viewport.w - 12.0,
+            AgentFont::Ui,
+        )
+    } else {
+        Vec::new()
+    };
+    let mut cmd_box: Option<(f32, f32, Vec<command::StyledLine>, Option<String>)> = None;
+    let mut sections: Vec<(String, Color, AgentFont, Vec<Line>)> = Vec::new();
+    let mut structured_h = 0.0f32;
+    if let Some(cmd) = command_approval.as_ref() {
+        let p = app.palette.clone();
+        let inner_w = (viewport.w - 6.0).max(40.0);
+        let font_size = command::command_font_size(app);
+        let line_h = command::command_line_height(font_size);
+        let prompt_w = frame
+            .measure_compat(AgentFont::Mono, font_size, "$ ")
+            .ceil();
+        if let Some(command_text) = &cmd.command {
+            let highlighted = command::highlight_shell_lines(
+                frame,
+                app,
+                command_text,
+                (inner_w - 16.0 - prompt_w).max(font_size),
+                font_size,
+            );
+            let h = 12.0 + highlighted.len().max(1) as f32 * line_h;
+            structured_h += h + 8.0;
+            cmd_box = Some((prompt_w, h, highlighted, cmd.kind.clone()));
+        }
+        let entries = [
+            (
+                t!("agent-approval-cwd"),
+                cmd.cwd.as_deref(),
+                AgentFont::Mono,
+                false,
+            ),
+            (
+                t!("agent-approval-reason"),
+                cmd.reason.as_deref(),
+                AgentFont::Ui,
+                false,
+            ),
+            (
+                t!("agent-approval-network"),
+                cmd.network.as_deref(),
+                AgentFont::Mono,
+                true,
+            ),
+            (
+                t!("agent-approval-permissions"),
+                cmd.permissions.as_deref(),
+                AgentFont::Mono,
+                true,
+            ),
+        ];
+        for (label, value, font_kind, warn) in entries {
+            let Some(value) = value.filter(|s| !s.trim().is_empty()) else {
+                continue;
+            };
+            let wrapped = wrap_lines(frame, app, value, inner_w - 6.0, font_kind);
+            structured_h += ROW + wrapped.len() as f32 * ROW + 6.0;
+            sections.push((
+                label.to_owned(),
+                if warn { p.warning } else { p.text_muted },
+                font_kind,
+                wrapped,
+            ));
+        }
+    }
     let title = match kind {
         ApprovalKind::Command => t!("agent-approve-command"),
         ApprovalKind::Files => t!("agent-approve-files"),
@@ -72,7 +151,12 @@ pub(super) fn draw_approval(app: &App, frame: &mut Frame<'_>, panel: &mut Panel,
     }
     ui_text(frame, app, head.x, head, title, app.palette.warning, head);
     panel.viewport = viewport;
-    panel.max_scroll = (lines.len() as f32 * ROW - viewport.h).max(0.0);
+    let content_h = if command_approval.is_some() {
+        structured_h
+    } else {
+        raw_lines.len() as f32 * ROW
+    };
+    panel.max_scroll = (content_h - viewport.h).max(0.0);
     if panel.max_scroll > 0.0 {
         let hint = Rect::new(
             copy.right() + 6.0,
@@ -91,14 +175,91 @@ pub(super) fn draw_approval(app: &App, frame: &mut Frame<'_>, panel: &mut Panel,
         );
     }
     panel.scroll = panel.scroll.min(panel.max_scroll);
-    paint_lines(
-        frame,
-        app,
-        &lines,
-        viewport.x + 3.0,
-        viewport.y - panel.scroll,
-        viewport,
-    );
+    if command_approval.is_some() {
+        let p = app.palette.clone();
+        let x = viewport.x + 3.0;
+        let box_w = (viewport.w - 6.0).max(40.0);
+        let mut cur_y = viewport.y - panel.scroll;
+        if let Some((prompt_w, h, highlighted, exec_kind)) = cmd_box {
+            let box_rect = Rect::new(x, cur_y, box_w, h);
+            surface(
+                frame,
+                box_rect,
+                p.editor_bg,
+                p.border.alpha(0.65),
+                5.0,
+                viewport,
+            );
+            let font_size = command::command_font_size(app);
+            let line_h = command::command_line_height(font_size);
+            let metrics = frame.metrics_compat(AgentFont::Mono, font_size);
+            if let Some(kind_badge) = exec_kind.filter(|k| !k.is_empty()) {
+                let badge_w = frame
+                    .measure_compat(AgentFont::Ui, app.fonts.ui_small, &kind_badge)
+                    .ceil()
+                    + 8.0;
+                if badge_w + 16.0 < box_w {
+                    let badge =
+                        Rect::new(box_rect.right() - badge_w - 6.0, cur_y + 4.0, badge_w, 16.0);
+                    frame.rect_clipped_compat(badge, p.text.alpha(0.07), RADIUS_ROW, viewport);
+                    ui_text_small(
+                        frame,
+                        app,
+                        badge.x + 4.0,
+                        badge,
+                        &kind_badge,
+                        p.text_muted,
+                        viewport,
+                    );
+                }
+            }
+            for (i, line) in highlighted.iter().enumerate() {
+                let ly = cur_y + 6.0 + i as f32 * line_h;
+                if ly >= viewport.bottom() || ly + line_h <= viewport.y {
+                    continue;
+                }
+                let baseline =
+                    ly + (line_h - metrics.ascent - metrics.descent) / 2.0 + metrics.ascent;
+                if i == 0 {
+                    frame.text(
+                        command::mono_font(font_size, false),
+                        (x + 8.0, baseline),
+                        "$ ",
+                        p.text_dim,
+                        viewport,
+                    );
+                }
+                let mut pen = x + 8.0 + prompt_w;
+                for run in &line.runs {
+                    frame.text(
+                        command::mono_font(font_size, run.bold),
+                        (pen, baseline),
+                        &run.text,
+                        run.color,
+                        viewport,
+                    );
+                    pen += run.width;
+                }
+            }
+            cur_y += h + 8.0;
+        }
+        for (label, label_color, _font_kind, lines) in sections {
+            let head_rect = Rect::new(x, cur_y, box_w, ROW);
+            ui_text_small(frame, app, x, head_rect, &label, label_color, viewport);
+            cur_y += ROW;
+            paint_lines(frame, app, &lines, x + 2.0, cur_y, viewport);
+            cur_y += lines.len() as f32 * ROW + 6.0;
+        }
+    } else {
+        paint_lines(
+            frame,
+            app,
+            &raw_lines,
+            viewport.x + 3.0,
+            viewport.y - panel.scroll,
+            viewport,
+        );
+    }
 }
 
 pub(super) fn draw_elicitation(

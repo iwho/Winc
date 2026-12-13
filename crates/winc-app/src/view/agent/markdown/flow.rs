@@ -417,7 +417,7 @@ impl ChatTypeset<'_, '_> {
         let base = self.base;
         let bar_w = 3.0;
         let pad_left = 12.0;
-        let pad_right = 8.0;
+        let pad_right = 28.0;
         let pad_y = 6.0;
         let inner_x = x + bar_w + pad_left;
         let room = (width - bar_w - pad_left - pad_right).max(1.0);
@@ -444,6 +444,11 @@ impl ChatTypeset<'_, '_> {
             ),
         };
         let bg_at = out.items.len();
+        out.items.push(Mark::Corners {
+            rect: Rect::default(),
+            color: bg_color,
+            radii: [2.0, 5.0, 5.0, 2.0],
+        });
         let mut top = y + pad_y;
         let mut first_baseline = None;
         if let Some(alert) = alert {
@@ -473,22 +478,34 @@ impl ChatTypeset<'_, '_> {
             first_baseline = flow.first_baseline;
             top += flow.height + 3.0;
         }
+        let text_start = self.text.len();
         let flow = self.blocks(blocks, inner_x, top, room, inner_env, out);
         first_baseline = first_baseline.or(flow.first_baseline);
         let height = (top + flow.height + pad_y - y).max(base * BODY_LINE);
-        out.items.insert(
-            bg_at,
-            Mark::Corners {
-                rect: Rect::new(x, y, width, height),
-                color: bg_color,
-                radii: [2.0, 5.0, 5.0, 2.0],
-            },
-        );
+        // Clear nested quote targets in place so `out.scrolls` item indices stay valid.
+        for item in &mut out.items[bg_at..] {
+            if let Mark::Quote { rect, text } = item {
+                *rect = Rect::default();
+                *text = Arc::from("");
+            }
+        }
+        out.items[bg_at] = Mark::Corners {
+            rect: Rect::new(x, y, width, height),
+            color: bg_color,
+            radii: [2.0, 5.0, 5.0, 2.0],
+        };
         out.items.push(Mark::Fill {
             rect: Rect::new(x, y, bar_w, height),
             color: bar_color,
             radius: 1.5,
         });
+        let quote_text = self.text[text_start..].trim();
+        if !quote_text.is_empty() {
+            out.items.push(Mark::Quote {
+                rect: Rect::new(x, y, width, height),
+                text: Arc::from(quote_text),
+            });
+        }
         Flow {
             height,
             first_baseline,
