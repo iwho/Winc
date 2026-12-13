@@ -160,16 +160,18 @@ fn draw_state(
 ) {
     let p = &*app.palette;
     match state {
-        WorktreeAgentState::Idle => {
+        WorktreeAgentState::Idle | WorktreeAgentState::Running => {
+            let color = if state == WorktreeAgentState::Running {
+                p.accent
+            } else {
+                p.text_dim
+            };
             frame.rect_clipped_compat(
                 Rect::new(center.0 - 2.5, center.1 - 2.5, 5.0, 5.0),
-                p.text_dim,
+                color,
                 2.5,
                 clip,
             );
-        }
-        WorktreeAgentState::Running => {
-            icons::spinner(frame, center, 4.5, icons::spin_turn() * 0.5, p.accent, clip);
         }
         WorktreeAgentState::Waiting => icons::warning(frame, center, p.warning, clip),
         WorktreeAgentState::Completed => icons::done(frame, center, p.accent, clip),

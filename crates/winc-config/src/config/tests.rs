@@ -42,6 +42,8 @@ fn agent_and_max_loaded_tabs_round_trip_through_json() {
         agent_enabled: Some(false),
         agent_read_only_while_open: Some(false),
         agent_expand_process: Some(false),
+        agent_show_pet: Some(false),
+        agent_user_message_preview_lines: Some(9),
         agent_executable: Some("/opt/homebrew/bin/codex".to_owned()),
         ..Config::default()
     };

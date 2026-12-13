@@ -57,6 +57,8 @@ impl App {
             editor,
             terminal: terminal::TerminalPanel::default(),
             agent: None,
+            agent_split: Default::default(),
+            agent_pet: Default::default(),
             agent_worktrees: agent::WorktreeChannel::default(),
             run: terminal::run::RunConfigs::default(),
             remote_projects: Default::default(),

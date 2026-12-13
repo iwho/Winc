@@ -32,11 +32,14 @@ winc
 | 文件树下方的已打开项目与跨窗口切换 | `crates/winc-app/src/app/workspace/project_windows.rs`、`crates/winc-app/src/winc.rs` | `crates/winc-app/src/app/snapshot/windows.rs` |
 | 复制文件为提示词 | `crates/winc-editor/src/workspace/prompt.rs` | `crates/winc-app/src/app/workspace/copy_prompt.rs` |
 | Agent 会话与草稿 | `crates/winc-app/src/app/agent/panel.rs` | `crates/winc-app/src/app/agent/tests` |
+| 差异选区的 Agent 追问 | `crates/winc-app/src/app/agent/follow_up.rs` | `crates/winc-agent/src/protocol.rs` |
+| Agent 消息中的 Markdown 表格 | `crates/winc-app/src/view/agent/markdown/flow.rs` | `crates/winc-typeset/src/table.rs` |
 | Agent 事件处理 | `crates/winc-app/src/app/agent/events.rs` | `crates/winc-app/src/app/agent/tests` |
 | Agent 协议类型 | `crates/winc-agent/src/lib.rs` | `crates/winc-agent/src/protocol/tests.rs` |
 | Codex JSON-RPC | `crates/winc-agent/src/protocol.rs` | `crates/winc-agent/tests/app_server.rs` |
 | Codex 子进程 | `crates/winc-agent/src/codex.rs` | `crates/winc-agent/tests/app_server.rs` |
 | ACP 后端 | `crates/winc-agent/src/acp.rs` | `crates/winc-agent/src/acp_tests.rs` |
+| Agent 宠物（`agent.showPet`） | `crates/winc-app/src/app/agent/pet.rs`、`crates/winc-app/src/view/agent/pet.rs` | `crates/winc-config/src/config/fields.rs` |
 | Agent 绘制 | `crates/winc-app/src/view/agent.rs` | `crates/winc-app/src/app/snapshot/agent.rs` |
 | 语法语言识别 | `crates/winc-syntax/src/lang.rs` | `crates/winc-syntax/languages` |
 | 语法运行时 | `crates/winc-syntax/src/lexer.rs` | `crates/winc-syntax/src/tests.rs` |

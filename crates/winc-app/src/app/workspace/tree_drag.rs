@@ -193,6 +193,7 @@ impl App {
 
         let (x, y) = self.pointer.mouse;
         if self.agent_takes_drop(x, y) {
+            self.focus_agent_pane_at(x, y);
             for path in &drag.paths {
                 self.agent_drop_file(path);
             }

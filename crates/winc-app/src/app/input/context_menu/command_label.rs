@@ -66,6 +66,8 @@ pub(super) fn command_label(command: MenuCommand) -> &'static str {
         MenuCommand::CommitCheck(true) => t!("menu-commit-check"),
         MenuCommand::CommitCheck(false) => t!("menu-commit-uncheck"),
         MenuCommand::CloseSaved => t!("menu-close-saved-tabs"),
+        MenuCommand::KeepTab => t!("menu-keep-tab"),
+        MenuCommand::AskAgent => t!("agent-ask-selection"),
         MenuCommand::ReadOnly(true) => t!("menu-set-read-only"),
         MenuCommand::ReadOnly(false) => t!("menu-clear-read-only"),
         MenuCommand::ReadOnlyAll(true) => t!("menu-set-read-only-all"),

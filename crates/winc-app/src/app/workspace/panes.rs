@@ -384,7 +384,11 @@ impl App {
 
     /// 把前台换成窗格 `pane`（点击、快捷键）：换完重新排版，焦点回到编辑区。
     pub(in crate::app) fn focus_pane(&mut self, pane: PaneId) {
+        let previous = self.active_save_document();
         if self.switch_pane(pane) {
+            if let Some(id) = previous.filter(|&id| Some(id) != self.active_save_document()) {
+                self.auto_save(&[id]);
+            }
             self.set_focus(Focus::Editor);
             self.activate_editor_terminal();
             self.relayout();

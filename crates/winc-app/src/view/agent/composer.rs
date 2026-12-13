@@ -1,6 +1,7 @@
 //! Agent composer controls, queue, status, and body layout.
 
 use super::*;
+use crate::app::agent::pet::{FIELD_GAP, SIZE};
 
 pub(super) fn draw_session_controls(
     app: &App,
@@ -57,6 +58,7 @@ pub(super) fn draw_session_controls(
 pub(super) struct ComposerLayout {
     pub(super) area: Rect,
     pub(super) permission: Rect,
+    pub(super) send: Rect,
     pub(super) focused: bool,
     pub(super) worktree_button: Option<Rect>,
 }
@@ -76,7 +78,7 @@ pub(super) fn draw_composer(
     let focused = app.focus == Focus::Agent
         && !panel.elicitation_field_focused()
         && !panel.history_field_focused();
-    let has_permissions = panel.has_permission_control();
+    let has_permissions = panel.plan_only || panel.has_permission_control();
     let has_models = panel.has_model_control();
     let composer_pad = 10.0;
     let composer_pad_y = 8.0;
@@ -85,9 +87,15 @@ pub(super) fn draw_composer(
     } else {
         p0::IMAGE_THUMB + SIDEBAR_LIST_GAP
     };
-    let input_width = (body.w - 2.0 * composer_pad).max(0.0);
+    let pet_size = if app.agent_pet_enabled() { SIZE } else { 0.0 };
+    let pet_space = if pet_size > 0.0 {
+        pet_size + FIELD_GAP
+    } else {
+        0.0
+    };
+    let input_width = (body.w - 2.0 * composer_pad - pet_space).max(0.0);
     let wrap = wrap_area_field(app, frame, input_width, &mut panel.field, focused);
-    let input_h = wrap.lines().clamp(2, 3) as f32 * fields::AREA_LINE;
+    let input_h = (wrap.lines().clamp(2, 3) as f32 * fields::AREA_LINE).max(pet_size);
     let has_attachment = !panel.attachments.is_empty();
     let has_context = has_attachment || panel.standalone;
     let context_h = if has_context {
@@ -106,17 +114,27 @@ pub(super) fn draw_composer(
     );
     let can_send = project_matches && panel.can_send();
     let can_stop = panel.can_stop();
+    let send_labels = [
+        t!("agent-send"),
+        t!("agent-queue-add"),
+        t!("agent-queue-save"),
+    ];
     let send_label = if panel.editing_queue() {
-        t!("agent-queue-save")
+        send_labels[2]
     } else if can_stop {
-        t!("agent-queue-add")
+        send_labels[1]
     } else {
-        t!("agent-send")
+        send_labels[0]
     };
-    let send_w = button_width(app, frame, send_label).min(footer.w);
+    let send_w = send_labels
+        .into_iter()
+        .map(|label| button_width(app, frame, label))
+        .fold(pet_size, f32::max)
+        .min(footer.w);
     let send = Rect::new(footer.right() - send_w, footer.y, send_w, footer.h);
-    let can_review =
-        !panel.standalone || panel.changes().is_some_and(|changes| !changes.is_empty());
+    let follow_up = panel.in_follow_up();
+    let can_review = !follow_up
+        && (!panel.standalone || panel.changes().is_some_and(|changes| !changes.is_empty()));
     let change_label = if panel.tab == Tab::Changes {
         t!("agent-chat")
     } else {
@@ -125,7 +143,21 @@ pub(super) fn draw_composer(
     let change_w =
         button_width(app, frame, change_label).min((send.x - footer.x - BUTTON_GAP).max(0.0));
     let changes = Rect::new(send.x - BUTTON_GAP - change_w, footer.y, change_w, footer.h);
-    let permission_label: std::borrow::Cow<'static, str> = if native_controls {
+    let permission_label: std::borrow::Cow<'static, str> = if follow_up {
+        t!("agent-follow-up-read-only").into()
+    } else if panel.plan_only {
+        if panel.plan_mode() {
+            t!("agent-side-plan").into()
+        } else if panel.connection != Connection::Ready
+            || panel
+                .current()
+                .is_some_and(|session| session.pending_restore.mode_request.is_some())
+        {
+            t!("agent-side-plan-pending").into()
+        } else {
+            t!("agent-side-plan-unavailable").into()
+        }
+    } else if native_controls {
         std::borrow::Cow::Borrowed(permission_label(panel.permissions))
     } else {
         std::borrow::Cow::Owned(
@@ -134,8 +166,53 @@ pub(super) fn draw_composer(
                 .map_or_else(String::new, |mode| mode.name.clone()),
         )
     };
-    let permission_end = if can_review { changes.x } else { send.x };
-    let full_access = native_controls && panel.permissions == PermissionMode::FullAccess;
+    let follow_up_label = if follow_up {
+        t!("agent-chat")
+    } else {
+        t!("agent-follow-up")
+    };
+    let follow_up_end = if can_review { changes.x } else { send.x };
+    let bubble_gutter = 18.0;
+    let follow_up_w = if panel.has_follow_up() {
+        (button_width(app, frame, follow_up_label) + bubble_gutter)
+            .min((follow_up_end - footer.x - BUTTON_GAP).max(0.0))
+    } else {
+        0.0
+    };
+    let follow_up_button = Rect::new(
+        follow_up_end - BUTTON_GAP - follow_up_w,
+        footer.y,
+        follow_up_w,
+        footer.h,
+    );
+    let mut permission_end = if follow_up_w > 0.0 {
+        follow_up_button.x
+    } else {
+        follow_up_end
+    };
+    let return_label = t!("agent-follow-up-return");
+    let return_button = if follow_up
+        && panel
+            .follow_up_origin
+            .is_some_and(|id| app.editor.document(id).is_some())
+    {
+        let width = button_width(app, frame, return_label)
+            .min((permission_end - footer.x - BUTTON_GAP).max(0.0) * 0.5);
+        let rect = Rect::new(
+            permission_end - BUTTON_GAP - width,
+            footer.y,
+            width,
+            footer.h,
+        );
+        permission_end = rect.x;
+        Some(rect)
+    } else {
+        None
+    };
+    let full_access = !follow_up
+        && !panel.plan_only
+        && native_controls
+        && panel.permissions == PermissionMode::FullAccess;
     let shield_gutter = 15.0;
     let permission_width = if has_permissions {
         button_width(app, frame, &permission_label) + if full_access { shield_gutter } else { 0.0 }
@@ -177,7 +254,7 @@ pub(super) fn draw_composer(
     let model_control = Rect::new(model_x, footer.y, model_w, footer.h);
 
     let context = Rect::new(footer.x, footer.y - context_h, footer.w, footer.h);
-    let context_end = context.right();
+    let context_end = (context.right() - pet_space).max(context.x);
     let queue_count = panel.queued().count();
     let queue_content_h = queue_count as f32 * BUTTON;
     let queue_h = (queue_content_h + SIDEBAR_GAP).min((composer.y - top).max(0.0) * 0.35);
@@ -204,7 +281,7 @@ pub(super) fn draw_composer(
     let field = Rect::new(
         composer.x + composer_pad,
         composer.y + composer_pad_y + images_h,
-        (composer.w - 2.0 * composer_pad).max(0.0),
+        input_width,
         input_h,
     );
     let images_area = Rect::new(
@@ -306,6 +383,44 @@ pub(super) fn draw_composer(
             hits: &mut panel.hits,
         };
         actions.button(send, send_label, Hit::Send, true, can_send);
+        if follow_up_w > 0.0 {
+            let (x, y) = app.mouse();
+            let area = follow_up_button;
+            draw_button(
+                actions.frame,
+                &p,
+                area,
+                area,
+                area.contains(x, y),
+                follow_up,
+            );
+            let content = area.inset(SIDEBAR_LIST_GAP, 0.0);
+            let label = ellipsize(
+                actions.frame,
+                follow_up_label,
+                app.fonts.ui_small,
+                (content.w - bubble_gutter).max(0.0),
+            );
+            let color = p.text;
+            let width = actions
+                .frame
+                .measure_compat(AgentFont::Ui, app.fonts.ui_small, &label);
+            let left = (center(area).0 - (bubble_gutter + width) / 2.0).max(content.x);
+            super::icon::draw_follow_up(actions.frame, (left + 6.5, center(area).1), color, area);
+            ui_text_small(
+                actions.frame,
+                app,
+                left + bubble_gutter,
+                area,
+                &label,
+                color,
+                content,
+            );
+            actions.hits.push((area, Hit::FollowUp));
+        }
+        if let Some(rect) = return_button {
+            actions.button(rect, return_label, Hit::ReturnToFollowUpDiff, false, true);
+        }
         if can_review {
             actions.button(
                 changes,
@@ -356,8 +471,8 @@ pub(super) fn draw_composer(
                 permission,
                 &permission_label,
                 Hit::TogglePermissions,
-                panel.permissions_open,
-                project_matches,
+                !follow_up && panel.permissions_open,
+                project_matches && !follow_up && !panel.plan_only,
             );
         }
         if !has_attachment && panel.standalone && context.w >= 205.0 {
@@ -419,6 +534,7 @@ pub(super) fn draw_composer(
 
     ComposerLayout {
         area,
+        send,
         permission,
         focused,
         worktree_button,

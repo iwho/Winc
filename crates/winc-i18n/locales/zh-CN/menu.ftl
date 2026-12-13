@@ -21,7 +21,7 @@ menu-window-enter-full-screen = 进入全屏幕
 menu-window-minimize = 最小化
 menu-window-zoom = 缩放
 menu-window-bring-all-to-front = 前置全部窗口
-menu-window-cycle-project = 循环切换项目窗口
+menu-window-cycle-project = 切换到上一个项目窗口
 
 ## 状态栏菜单
 
@@ -106,6 +106,7 @@ menu-run-in-terminal = 在终端中运行
 menu-close-tabs-right = 关闭右侧标签页
 menu-close-tabs-left = 关闭左侧标签页
 menu-close-saved-tabs = 关闭已保存的标签页
+menu-keep-tab = 保留标签
 menu-compare-selected = 比较所选文件
 menu-compare = 比较
 menu-compare-with-clipboard = 与剪贴板比较

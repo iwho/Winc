@@ -545,10 +545,12 @@ fn automatic_compaction_uses_current_usage_and_requires_backend_support() {
         panel.capabilities.compact = supported;
         panel.workspace_prompt_required = false;
         panel.event(Event::Tokens(turn, 1_000_000, used, Some(1_000_000)));
-        panel.field.set_text("send directly");
+        panel
+            .field
+            .set_text("\n  send directly\n\n  keep this indentation\n \t");
         panel.send();
         assert!(
-            matches!(&commands.borrow()[..], [(_, Command::Send { text, .. })] if text == "send directly")
+            matches!(&commands.borrow()[..], [(_, Command::Send { text, .. })] if text == "send directly\n\n  keep this indentation")
         );
     }
 }
@@ -903,4 +905,88 @@ fn p0_history_search_focus_rename_archive_and_fork() {
             .iter()
             .any(|(_, cmd)| matches!(cmd, Command::ForkSession(id) if id == "s2"))
     );
+}
+
+#[test]
+fn side_chat_waits_for_acp_plan_confirmation_and_keeps_main_preferences() {
+    let (mut app, turn) = test_panel(0);
+    let (provider, commands, _) = RecordingProvider::new();
+    let panel = app.agent.as_mut().unwrap();
+    panel.backend = Backend::OpenCode;
+    panel.plan_only = true;
+    panel.provider = Some(Box::new(provider));
+    panel.saved_preferences.mode = Some("build".into());
+    panel.field.set_text("explain the design");
+
+    let modes = vec![
+        ModeOption {
+            id: "build".into(),
+            name: "Build".into(),
+            description: String::new(),
+        },
+        ModeOption {
+            id: "plan".into(),
+            name: "Plan".into(),
+            description: String::new(),
+        },
+    ];
+    panel.send();
+    assert!(commands.borrow().is_empty());
+
+    panel.event(Event::SessionModes(
+        turn.session.clone(),
+        modes.clone(),
+        Some("build".into()),
+    ));
+    let request = commands.borrow()[0].0;
+    assert!(matches!(
+        &commands.borrow()[0].1,
+        Command::SetMode { session, mode } if session == &turn.session && mode == "plan"
+    ));
+    panel.send();
+    assert_eq!(commands.borrow().len(), 1);
+    panel.event(Event::RequestFailed(request, Failure::Rejected(-32601)));
+    panel.send();
+    assert_eq!(commands.borrow().len(), 1);
+    assert_eq!(panel.field.text(), "explain the design");
+
+    panel.event(Event::SessionModes(
+        turn.session.clone(),
+        modes,
+        Some("plan".into()),
+    ));
+    assert!(panel.plan_mode());
+    assert!(!panel.set_plan_mode(false));
+    assert_eq!(panel.saved_preferences.mode.as_deref(), Some("build"));
+    assert!(!panel.preferences_dirty);
+    panel.send();
+    assert!(matches!(
+        &commands.borrow()[1].1,
+        Command::Send { session, text, .. } if session == &turn.session && text == "explain the design"
+    ));
+}
+
+#[test]
+fn codex_side_chat_sends_plan_turns_without_changing_main_mode() {
+    let (mut app, _) = test_panel(0);
+    let (provider, commands, _) = RecordingProvider::new();
+    let panel = app.agent.as_mut().unwrap();
+    panel.capabilities.plan_mode = true;
+    panel.provider = Some(Box::new(provider));
+    assert!(!panel.plan_mode());
+
+    panel.plan_only = true;
+    assert!(panel.plan_mode());
+    assert!(!panel.toggle_plan_mode());
+    panel.field.set_text("explain the design");
+    panel.send();
+    assert!(matches!(
+        &commands.borrow()[0].1,
+        Command::Send {
+            plan_mode: true,
+            ..
+        }
+    ));
+    panel.plan_only = false;
+    assert!(!panel.plan_mode());
 }

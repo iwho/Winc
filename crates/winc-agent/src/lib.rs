@@ -113,6 +113,8 @@ pub enum Command {
     RateLimits,
     /// Create a session in the project's root.
     NewSession,
+    /// Start an ephemeral session with a read-only sandbox.
+    NewReadOnlySession,
     /// Load a saved session and its recent turns.
     Resume(String),
     /// Load the next (older) page of turns in a resumed session.

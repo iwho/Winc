@@ -15,6 +15,7 @@ pub(crate) struct Attachment {
     text: String,
     dirty: bool,
     selection: bool,
+    context_label: Option<String>,
 }
 
 impl Attachment {
@@ -33,7 +34,21 @@ impl Attachment {
             text,
             dirty,
             selection,
+            context_label: None,
         }
+    }
+
+    pub(super) fn follow_up(turn: &TurnKey, text: String) -> Self {
+        let mut attachment = Self::new(
+            format!("follow-up:{}:{}", turn.session, turn.turn),
+            0,
+            0,
+            text,
+            false,
+            false,
+        );
+        attachment.context_label = Some(t!("agent-follow-up-context").into());
+        attachment
     }
 
     pub(super) fn key(&self) -> (&str, usize, usize) {
@@ -41,6 +56,9 @@ impl Attachment {
     }
 
     pub(crate) fn label(&self) -> String {
+        if let Some(label) = &self.context_label {
+            return label.clone();
+        }
         let name = Path::new(&self.path)
             .file_name()
             .and_then(|n| n.to_str())
@@ -49,6 +67,9 @@ impl Attachment {
     }
 
     pub(crate) fn label_with_disambiguation(&self, all: &[Rc<Self>]) -> String {
+        if self.context_label.is_some() {
+            return self.label();
+        }
         let my_name = Path::new(&self.path).file_name().and_then(|n| n.to_str());
         let duplicate = my_name.is_some_and(|name| {
             all.iter()
@@ -89,6 +110,10 @@ impl Attachment {
 
     pub(super) fn append_to(&self, prompt: &mut String) {
         use std::fmt::Write;
+        if self.context_label.is_some() {
+            let _ = write!(prompt, "\n\n{}", self.text);
+            return;
+        }
         let source = if self.dirty {
             "unsaved editor buffer"
         } else {
@@ -320,8 +345,10 @@ impl App {
             .iter()
             .filter_map(|path| project_path(root, path))
             .collect();
-        for session in panel.conversations.values_mut() {
-            if let Some(turn) = session.running.clone() {
+        for (id, session) in &mut panel.conversations {
+            if panel.follow_up.as_ref() != Some(id)
+                && let Some(turn) = session.running.clone()
+            {
                 for path in &paths {
                     if path
                         .strip_prefix(root)
@@ -391,7 +418,7 @@ impl App {
         if diff {
             self.fetch_changes(&path, super::super::git::Target::Open);
         } else {
-            self.open_path_then(&path, move |app| {
+            self.preview_path_then(&path, move |app| {
                 if let Some(line) = link.line {
                     app.go_to(line, link.column.unwrap_or(0), 0);
                 }

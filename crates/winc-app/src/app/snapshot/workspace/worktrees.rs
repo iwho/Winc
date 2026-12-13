@@ -421,3 +421,79 @@ fn center(rect: Rect) -> (f32, f32) {
 fn root_of(path: &Path) -> PathBuf {
     path.parent().unwrap().to_path_buf()
 }
+
+#[test]
+fn agent_side_chat_follows_workspace_tabs_and_preserves_independent_drafts() {
+    let (mut app, main, linked) = worktree_app("worktree-agent-side-chat");
+    app.toggle_agent();
+    app.switch_worktree(&linked);
+    restore_git(&mut app, &main, &linked);
+    app.switch_worktree(&main);
+    restore_git(&mut app, &main, &linked);
+    app.agent.as_mut().unwrap().maximized = true;
+    paint(&mut app);
+
+    let hit = |app: &App, wanted: &dyn Fn(&Hit) -> bool| {
+        app.agent
+            .as_ref()
+            .unwrap()
+            .hits
+            .iter()
+            .find_map(|(rect, hit)| wanted(hit).then_some(*rect))
+            .unwrap()
+    };
+    let click = |app: &mut App, rect: Rect| {
+        let (x, y) = center(rect);
+        assert!(app.agent_click(x, y));
+        paint(app);
+    };
+    let maximize = hit(&app, &|hit| matches!(hit, Hit::Maximize));
+    let split = hit(&app, &|hit| matches!(hit, Hit::Split));
+    assert_eq!(maximize.y, split.y);
+    assert!(maximize.right() < split.x);
+    click(&mut app, split);
+    assert!(!app.agent.as_ref().unwrap().plan_only);
+    assert!(app.agent_split.peer.as_ref().unwrap().plan_only);
+    let (left, divider, right) = app.agent_split_rects().unwrap();
+    assert_eq!(divider.y, app.layout.top_bar.bottom());
+    assert_eq!(divider.x, left.right());
+    assert_eq!(divider.right(), right.x);
+    assert!(divider.w > 0.0);
+
+    app.agent.as_mut().unwrap().field.set_text("main draft");
+    let right_input = app.agent_split.peer.as_ref().unwrap().field.view.area;
+    assert!(right_input.x >= right.x);
+    click(&mut app, right_input);
+    assert!(app.agent_split.focus_right);
+    app.edit_field(|field| field.insert("side draft"));
+
+    let linked_tab = hit(
+        &app,
+        &|hit| matches!(hit, Hit::WorkspaceTab(path) if path == &linked),
+    );
+    click(&mut app, linked_tab);
+    restore_git(&mut app, &main, &linked);
+    paint(&mut app);
+    let primary = app.agent.as_ref().unwrap();
+    let secondary = app.agent_split.peer.as_ref().unwrap();
+    assert_eq!(primary.root.as_deref(), Some(linked.as_path()));
+    assert_eq!(secondary.root.as_deref(), Some(linked.as_path()));
+    assert!(primary.field.text().is_empty());
+    assert!(secondary.field.text().is_empty());
+
+    let main_tab = hit(
+        &app,
+        &|hit| matches!(hit, Hit::WorkspaceTab(path) if path == &main),
+    );
+    click(&mut app, main_tab);
+    assert_eq!(app.agent.as_ref().unwrap().field.text(), "main draft");
+    assert_eq!(
+        app.agent_split.peer.as_ref().unwrap().field.text(),
+        "side draft"
+    );
+
+    let split = hit(&app, &|hit| matches!(hit, Hit::Split));
+    click(&mut app, split);
+    assert!(app.agent_split_rects().is_none());
+    assert_eq!(app.agent.as_ref().unwrap().field.text(), "main draft");
+}

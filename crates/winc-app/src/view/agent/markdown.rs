@@ -285,39 +285,35 @@ pub(super) fn draw(
     }
     for (i, table) in block.scrolls.iter().enumerate() {
         let r = table.rect;
-        let y = top + r.bottom() - winc_typeset::SCROLL_BAR_ROOM;
-        let left = left + r.x;
-        let scroll = rich.table_offsets[i];
+        let rect = Rect::new(left + r.x, top + r.y, r.w, r.h);
         let max = table.max();
-        let button_w = 18.0;
-        if max <= 0.0 || r.w < button_w * 2.0 || y + 10.0 <= clip.y || y >= clip.bottom() {
+        let visible = rect.intersect(clip);
+        if max <= 0.0 || visible.w <= 0.0 || visible.h <= 0.0 {
             continue;
         }
-        let width = r.w - button_w * 2.0;
-        let thumb = (width * r.w / table.content).max(6.0).min(width);
-        let x = left + button_w + (width - thumb) * scroll / max;
+        let target = [selection.card, section, i];
+        selection.table_hits.push((visible, target));
+
+        let room = winc_typeset::SCROLL_BAR_ROOM;
+        let y = rect.bottom() - room;
+        let thumb = (r.w * r.w / table.content).max(12.0).min(r.w);
+        let travel = r.w - thumb;
+        if travel <= 0.0 {
+            continue;
+        }
+        let scale = max / travel;
+        let x = rect.x + rich.table_offsets[i] / scale;
         actions.frame.rect_clipped_compat(
-            Rect::new(x, y + 4.0, thumb, 3.0),
+            Rect::new(x, y + (room - 4.0) / 2.0, thumb, 4.0),
             actions.app.palette.border,
             2.0,
             clip,
         );
-        for (x, label, delta) in [
-            (left, "‹", -r.w * 0.7),
-            (left + r.w - button_w, "›", r.w * 0.7),
-        ] {
-            let rect = Rect::new(x, y, button_w, 12.0).intersect(clip);
-            actions.button(
-                rect,
-                label,
-                Hit::ScrollTable(selection.card, section, i, delta),
-                false,
-                if delta < 0.0 {
-                    scroll > 0.0
-                } else {
-                    scroll < max
-                },
-            );
+        let hit = Rect::new(x, y, thumb, room).intersect(clip);
+        if hit.w > 0.0 && hit.h > 0.0 {
+            actions
+                .hits
+                .push((hit, Hit::DragTableScrollbar(target, scale)));
         }
     }
     for (rect, hit) in controls.into_iter().rev() {

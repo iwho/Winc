@@ -85,9 +85,6 @@ impl App {
         if item == StatusItem::Notices {
             return self.open_notice_history();
         }
-        if item == StatusItem::ReadOnly && self.agent_guard_blocks() {
-            return;
-        }
         // 面板开着时点在面板外先关掉它（`click_picker`），再点击一次才展开：点分支名就是开和关。
         if item == StatusItem::Branch {
             return self.open_branch_picker(crate::app::GitAnchor::Status);
@@ -160,7 +157,11 @@ impl App {
         }
         match command {
             MenuCommand::ReadOnly(on) => self.set_read_only(id, on),
-            MenuCommand::ReadOnlyAll(on) => self.set_read_only_all(on),
+            MenuCommand::ReadOnlyAll(on) => {
+                if !self.set_agent_review_lock(on) {
+                    self.set_read_only_all(on);
+                }
+            }
             MenuCommand::IndentUsingSpaces => self.use_indent(false),
             MenuCommand::IndentUsingTabs => self.use_indent(true),
             MenuCommand::IndentSize(size) => {

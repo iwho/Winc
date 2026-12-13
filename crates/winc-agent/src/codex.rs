@@ -637,6 +637,13 @@ impl<'a> Client<'a> {
                 )?;
             }
             Reply::Initialize => return Err(Failure::Protocol),
+            Reply::ReadOnlyConfig => {
+                if let Some(message) = Protocol::start_read_only(id, &result, &self.root) {
+                    self.send_request(id, message, Reply::ReadOnlySession)?;
+                } else {
+                    events.push(Event::RequestFailed(id, Failure::Protocol));
+                }
+            }
             Reply::Resume | Reply::ForkSession => {
                 if let Some(session) = self.protocol.opened(&result, &self.root) {
                     self.send_request(id, request(id, "thread/turns/list", json!({

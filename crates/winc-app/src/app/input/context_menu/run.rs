@@ -219,10 +219,12 @@ impl App {
             }
             // 和快捷键走同一条路：光标在右侧时由右侧的文档执行，只读的一侧有选区时复制这一侧。
             MenuTarget::Diff(id, _) => {
-                if self.editor.active().map(|d| d.id) == Some(id)
-                    && let Some(action) = command.action()
-                {
-                    self.run_action(action);
+                if self.editor.active().map(|d| d.id) == Some(id) {
+                    if command == MenuCommand::AskAgent {
+                        self.open_diff_question();
+                    } else if let Some(action) = command.action() {
+                        self.run_action(action);
+                    }
                 }
             }
             MenuTarget::Recent(path, folder) => match command {
@@ -1037,6 +1039,7 @@ impl App {
                 }
             }
             MenuCommand::Close => self.close_tab(index),
+            MenuCommand::KeepTab => self.keep_tab(index),
             MenuCommand::MoveToNewWindow => self.move_tabs_to_new_window(&[id]),
             MenuCommand::SplitRight | MenuCommand::SplitDown => {
                 self.activate_tab(index);

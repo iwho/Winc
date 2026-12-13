@@ -496,7 +496,14 @@ impl SettingsPage {
                     S::LspModule,
                     S::PluginsModule,
                 ]),
-                group(t!("agent-title"), vec![S::AgentExpandProcess]),
+                group(
+                    t!("agent-title"),
+                    vec![
+                        S::AgentExpandProcess,
+                        S::AgentUserMessagePreviewLines,
+                        S::AgentShowPet,
+                    ],
+                ),
             ],
             SettingsPage::Format => {
                 let tools = |ids: &[&'static str], make: fn(&'static str) -> Setting, add| {
@@ -771,7 +778,9 @@ impl Setting {
             | S::RemoteModule
             | S::LspModule
             | S::PluginsModule
-            | S::AgentExpandProcess => SettingsPage::Modules,
+            | S::AgentExpandProcess
+            | S::AgentShowPet
+            | S::AgentUserMessagePreviewLines => SettingsPage::Modules,
             S::RemoteRememberPasswords | S::RemoteGitIdentity => SettingsPage::Remote,
             S::HostShell | S::HostServerDir | S::HostEnv(_) | S::AddHostEnv => SettingsPage::Remote,
             S::Version | S::Updates | S::ReleaseNotes | S::Website | S::Repository => {

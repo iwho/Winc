@@ -121,9 +121,7 @@ impl Panel {
 impl App {
     /// Returns whether a file dropped at `(x, y)` should be attached to the Agent panel.
     pub(crate) fn agent_takes_drop(&self, x: f32, y: f32) -> bool {
-        self.agent
-            .as_ref()
-            .is_some_and(|panel| panel.shown && panel.rects.body.contains(x, y))
+        self.agent_rects().body.contains(x, y)
     }
 
     /// Attaches an externally or internally dropped image or text file to the Agent composer.

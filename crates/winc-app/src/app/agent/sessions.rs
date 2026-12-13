@@ -435,6 +435,9 @@ impl Panel {
     }
 
     pub(super) fn choose_mode(&mut self, mode: String) {
+        if self.plan_only {
+            return;
+        }
         if let Some(session) = self.current_mut() {
             session.mode = Some(mode.clone());
             session.pending_restore.mode = None;

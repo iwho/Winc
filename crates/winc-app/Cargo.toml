@@ -121,6 +121,9 @@ windows-sys = { workspace = true, features = [
 arboard = { workspace = true, features = ["image-data"] }
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 
+[build-dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+
 [dev-dependencies]
 winc-backend = { workspace = true, features = ["test-support"] }
 winc-editor = { workspace = true, features = ["test-support"] }

@@ -633,6 +633,12 @@ impl Focus {
 enum Drag {
     None,
     AgentText,
+    AgentPet((f32, f32)),
+    AgentTableScrollbar {
+        target: [usize; 3],
+        last_x: f32,
+        scale: f32,
+    },
     AgentDivider(f32),
     /// 拖动设置卡片的标题行；`grab` 是按下处相对卡片左上角的位置。
     SettingsCard {
@@ -854,7 +860,7 @@ struct Click {
 /// 光标闪烁的半周期，即显示与隐藏各持续的时间。
 ///
 /// 取自调参：半周期为 530 ms 时闪烁清晰可辨，且不显得跳动。
-const BLINK: Duration = Duration::from_millis(530);
+pub(in crate::app) const BLINK: Duration = Duration::from_millis(530);
 /// 光标停止闪烁、保持显示之前的无输入时长。
 ///
 /// 闪烁停止后不再定时重绘，窗口长时间无变化时不再按 `BLINK` 的间隔唤醒事件循环。
@@ -900,6 +906,7 @@ pub struct App {
     /// 终端面板（终端模块）。
     pub(crate) terminal: terminal::TerminalPanel,
     pub(crate) agent: Option<Box<agent::Panel>>,
+    pub(crate) agent_pet: agent::pet::Pet,
     pub(crate) agent_worktrees: agent::WorktreeChannel,
     /// 当前目录的运行配置。
     pub(crate) run: terminal::run::RunConfigs,
@@ -983,6 +990,7 @@ pub struct App {
     /// 每个工作区保留的编辑器状态；键为工作树的根目录。
     pub(crate) worktree_contexts:
         std::collections::HashMap<PathBuf, workspace::worktree::WorktreeContext>,
+    pub(crate) agent_split: agent::Split,
     /// 每个工作区保留的 Agent 面板；与编辑器上下文分开停放。
     pub(crate) worktree_agents: std::collections::HashMap<PathBuf, agent::WorktreeAgentContext>,
     /// 滚动的状态：滚轮与触控板的输入、平滑滚动的过渡、惯性滚动和滚动条的显示。

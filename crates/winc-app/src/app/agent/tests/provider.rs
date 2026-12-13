@@ -1107,7 +1107,7 @@ fn renders_streamed_code_and_exposes_approval_actions() {
     paint(&mut app);
     let panel = app.agent.as_ref().unwrap();
     let area = panel.viewport;
-    assert!(app.scroll_agent(area.x + 5.0, area.y + 5.0, -120.0));
+    assert!(app.scroll_agent(area.x + 5.0, area.y + 5.0, 0.0, -120.0));
     assert!(
         app.agent
             .as_mut()
@@ -1190,6 +1190,12 @@ fn collapsing_process_keeps_the_final_reply_clear_and_bottom_aligned() {
     ));
     panel.event(Event::Delta(
         turn.clone(),
+        "tool".into(),
+        DeltaKind::Output,
+        "Tool output".into(),
+    ));
+    panel.event(Event::Delta(
+        turn.clone(),
         "final".into(),
         DeltaKind::Message,
         "Final **result** with `inline code`.\n\nAll checks complete.".into(),
@@ -1201,7 +1207,7 @@ fn collapsing_process_keeps_the_final_reply_clear_and_bottom_aligned() {
     chat.layout_processes(true, true);
     assert!(chat.process_animating);
     let process = chat.first;
-    let reply = process + 1;
+    let reply = process + 2;
 
     let mut reply_top: Option<f32> = None;
     for time in [PROCESS_COLLAPSE / 4, PROCESS_COLLAPSE / 2] {
@@ -1237,4 +1243,46 @@ fn collapsing_process_keeps_the_final_reply_clear_and_bottom_aligned() {
         reply_top = Some(top);
         assert!(!panel.transcript().unwrap().follow_animating);
     }
+}
+
+#[test]
+fn long_user_message_expands_and_collapses_without_truncating_copy() {
+    let (mut app, turn) = test_panel(0);
+    let message = (1..=17)
+        .map(|line| format!("行 {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.agent.as_mut().unwrap().event(Event::Item(
+        turn,
+        Item {
+            id: "long-user".into(),
+            kind: ItemKind::User,
+            text: message.clone(),
+            output: String::new(),
+            status: String::new(),
+            files: Vec::new(),
+            file_stats: Vec::new(),
+        },
+        true,
+    ));
+    paint(&mut app);
+    let first = |app: &App| {
+        let chat = &app.agent.as_ref().unwrap().current().unwrap().transcript;
+        let card = chat.cards.front().unwrap();
+        (card.height, card.expanded)
+    };
+    // Five text rows, one toggle row, then the regular bubble padding and footer.
+    assert_eq!(first(&app), (168.0, false));
+    click_hit(&mut app, |hit| matches!(hit, Hit::CopyMessage(_)));
+    assert_eq!(app.clipboard.copied.as_deref(), Some(message.as_str()));
+
+    click_hit(&mut app, |hit| matches!(hit, Hit::Expand(_)));
+    paint(&mut app);
+    assert_eq!(first(&app), (408.0, true));
+    click_hit(&mut app, |hit| matches!(hit, Hit::Expand(_)));
+    paint(&mut app);
+    assert_eq!(first(&app), (168.0, false));
+    app.config.agent_user_message_preview_lines = Some(8);
+    paint(&mut app);
+    assert_eq!(first(&app), (228.0, false));
 }

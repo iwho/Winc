@@ -421,3 +421,85 @@ fn skills_list_request_and_response_parse_nested_and_flat_entries() {
     assert_eq!(list[1].name, "refactor");
     assert_eq!(list[1].description, "Refactor module");
 }
+
+#[test]
+fn follow_up_uses_an_ephemeral_read_only_thread_and_denies_escalation() {
+    let mut protocol = Protocol::default();
+    let root = Path::new("/workspace");
+    let (message, reply) = protocol
+        .command(7, Command::NewReadOnlySession, root)
+        .unwrap();
+    assert_eq!(message["method"], "config/read");
+    assert!(matches!(reply, Some(Reply::ReadOnlyConfig)));
+    let config = json!({"config": {
+        "mcp_servers": {"test": {"command": "configured", "enabled": true}},
+        "plugins": {"example": {"enabled": true}}
+    }});
+    let start = Protocol::start_read_only(7, &config, root).unwrap();
+    assert_eq!(start["method"], "thread/start");
+    assert_eq!(start["params"]["sandbox"], "read-only");
+    assert_eq!(start["params"]["approvalPolicy"], "never");
+    assert_eq!(start["params"]["ephemeral"], true);
+    assert_eq!(
+        start["params"]["config"]["mcp_servers"]["test"]["enabled"],
+        false
+    );
+    assert_eq!(
+        start["params"]["config"]["plugins"]["example"]["enabled"],
+        false
+    );
+
+    let mut opened = json!({
+        "thread": {"id": "question", "cwd": root, "ephemeral": true},
+        "approvalPolicy": "never", "sandbox": {"type": "workspaceWrite"}
+    });
+    assert!(
+        protocol
+            .reply(7, Reply::ReadOnlySession, &opened, root)
+            .is_none()
+    );
+    opened["sandbox"]["type"] = json!("readOnly");
+    assert!(matches!(
+        protocol.reply(7, Reply::ReadOnlySession, &opened, root),
+        Some(Event::SessionOpened(7, ..))
+    ));
+
+    let (turn, _) = protocol
+        .command(
+            8,
+            Command::Send {
+                session: "question".into(),
+                text: "Why was this changed?".into(),
+                images: Vec::new(),
+                model: None,
+                effort: None,
+                permissions: crate::PermissionMode::FullAccess,
+                plan_mode: false,
+            },
+            root,
+        )
+        .unwrap();
+    assert_eq!(
+        turn["params"]["sandboxPolicy"],
+        json!({"type": "readOnly", "networkAccess": false})
+    );
+    assert_eq!(turn["params"]["approvalPolicy"], "never");
+    assert!(
+        protocol
+            .command(9, Command::ForkSession("question".into()), root)
+            .is_err()
+    );
+
+    let mut events = Vec::new();
+    let denied = protocol
+        .server_request(
+            1,
+            json!(123),
+            "item/permissions/requestApproval",
+            &json!({"threadId": "question", "turnId": "turn", "itemId": "permissions"}),
+            &mut events,
+        )
+        .unwrap();
+    assert_eq!(denied["result"]["permissions"], json!({}));
+    assert!(events.is_empty());
+}

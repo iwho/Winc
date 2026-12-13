@@ -179,6 +179,24 @@ impl App {
         fresh
     }
 
+    pub(in crate::app) fn lock_wheel_direction(
+        &mut self,
+        dx: f32,
+        dy: f32,
+        lock: bool,
+    ) -> (f32, f32) {
+        // 触控板竖直滚动时常伴有少量横向位移；只按位移较大的方向滚动，避免长行在竖直滚动时
+        // 左右抖动。同一手势中的方向保持不变，斜向滑动不在两个方向之间交替。
+        let axis = match self.scroll.wheel.axis {
+            Some(axis) if lock => axis,
+            _ => Axis::of(dx, dy),
+        };
+        if lock && (dx, dy) != (0.0, 0.0) {
+            self.scroll.wheel.axis = Some(axis);
+        }
+        axis.keep(dx, dy)
+    }
+
     /// 处理滚轮事件 `delta`：滚动鼠标所在区域对应的内容，每个事件只按位移较大的方向滚动。
     ///
     /// 用于没有手势信息的来源（触摸滚动）；窗口的滚轮事件经 [`Self::scroll_by_wheel`] 处理。
@@ -232,16 +250,7 @@ impl App {
         if !line {
             self.scroll.wheel.input_at = Some(Instant::now());
         }
-        // 触控板竖直滚动时常伴有少量横向位移；只按位移较大的方向滚动，避免长行在竖直滚动时
-        // 左右抖动。同一手势中的方向保持不变，斜向滑动不在两个方向之间交替。
-        let axis = match self.scroll.wheel.axis {
-            Some(axis) if gesture && !line => axis,
-            _ => Axis::of(dx, dy),
-        };
-        if gesture && !line && (dx, dy) != (0.0, 0.0) {
-            self.scroll.wheel.axis = Some(axis);
-        }
-        let (dx, dy) = axis.keep(dx, dy);
+        let (dx, dy) = self.lock_wheel_direction(dx, dy, gesture && !line);
 
         let origin = self.pointer.mouse;
         let target = self.scroll_target_at(origin.0, origin.1);

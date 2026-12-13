@@ -104,6 +104,7 @@ impl Setting {
             | Setting::MarkdownSize
             | Setting::TabWidth
             | Setting::MaxTabs
+            | Setting::AgentUserMessagePreviewLines
             | Setting::GitScanDepth
             | Setting::AiTimeout => SettingControl::Stepper,
             Setting::Theme => SettingControl::Themes,
@@ -201,6 +202,7 @@ impl Setting {
             | Setting::FileAssociations
             | Setting::TerminalModule
             | Setting::AgentExpandProcess
+            | Setting::AgentShowPet
             | Setting::RemoteModule
             | Setting::LspModule
             | Setting::PluginsModule

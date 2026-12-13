@@ -54,6 +54,11 @@ pub(super) fn draw_goto(app: &mut App, frame: &mut Frame<'_>) {
                 t!("workspace-stash-placeholder"),
                 t!("workspace-stash-hint").to_owned(),
             ),
+            crate::app::PromptKind::AgentQuestion { label, .. } => (
+                t!("agent-ask-selection"),
+                t!("agent-follow-up-placeholder"),
+                label.clone(),
+            ),
             crate::app::PromptKind::RenameBranch { .. } => (
                 t!("workspace-rename-branch-title"),
                 t!("workspace-rename-branch-placeholder"),

@@ -616,6 +616,7 @@ pub struct Colors {
     table_frame: Color,
     /// 表格行之间横线的颜色：比外框更淡。
     table_line: Color,
+    table_stripe: Option<Color>,
 }
 
 impl Colors {
@@ -632,7 +633,15 @@ impl Colors {
             table_head: text.alpha(if dark { 0.06 } else { 0.04 }),
             table_frame: text.alpha(if dark { 0.14 } else { 0.11 }),
             table_line: text.alpha(if dark { 0.09 } else { 0.07 }),
+            table_stripe: None,
         }
+    }
+
+    /// Shade alternate table body rows, with a separator only below the header.
+    #[must_use]
+    pub fn with_table_stripes(mut self, color: Color) -> Self {
+        self.table_stripe = Some(color);
+        self
     }
 
     /// 提示块（`[!NOTE]` 这类）的竖条和标题颜色，按种类区分。

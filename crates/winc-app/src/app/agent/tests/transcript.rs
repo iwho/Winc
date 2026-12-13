@@ -98,6 +98,82 @@ fn direct_reply_does_not_collapse_an_empty_process() {
 }
 
 #[test]
+fn commentary_without_execution_has_no_process_summary() {
+    let (mut app, turn) = test_panel(0);
+    let panel = app.agent.as_mut().unwrap();
+    panel.event(Event::TurnStarted(None, turn.clone()));
+    panel.event(Event::Delta(
+        turn.clone(),
+        "commentary".into(),
+        DeltaKind::Commentary,
+        "A quick note.".into(),
+    ));
+    panel.event(Event::Delta(
+        turn.clone(),
+        "final".into(),
+        DeltaKind::Message,
+        "The final answer.".into(),
+    ));
+    panel.event(Event::TurnEnded(turn, TurnStatus::Completed));
+    paint(&mut app);
+    let panel = app.agent.as_mut().unwrap();
+    assert!(
+        !panel
+            .hits
+            .iter()
+            .any(|(_, hit)| matches!(hit, Hit::ToggleProcess(_)))
+    );
+    let chat = panel.transcript().unwrap();
+    assert_eq!(chat.cards[0].item.kind, ItemKind::Commentary);
+    assert_eq!(chat.cards[1].item.kind, ItemKind::Message);
+    assert!(chat.cards.iter().all(|card| card.display_height() > 0.0));
+}
+
+#[test]
+fn markdown_table_scrolls_with_horizontal_wheel_and_thumb_drag() {
+    let (mut app, turn) = test_panel(0);
+    let panel = app.agent.as_mut().unwrap();
+    panel.event(Event::TurnStarted(None, turn.clone()));
+    let header = format!("|{}\n", " Long column heading |".repeat(12));
+    let separator = format!("|{}\n", " --- |".repeat(12));
+    let row = format!("|{}\n", " Value |".repeat(12));
+    panel.event(Event::Delta(
+        turn.clone(),
+        "table".into(),
+        DeltaKind::Message,
+        format!("{header}{separator}{row}"),
+    ));
+    panel.event(Event::TurnEnded(turn, TurnStatus::Completed));
+    let thumb = |app: &mut App| {
+        paint(app);
+        let panel = app.agent.as_ref().unwrap();
+        panel
+            .hits
+            .iter()
+            .find_map(|(rect, hit)| matches!(hit, Hit::DragTableScrollbar(..)).then_some(*rect))
+            .expect("wide table has a draggable thumb")
+    };
+    let initial = thumb(&mut app);
+    let table = app.agent.as_ref().unwrap().table_hits[0].0;
+    let point = (table.x + 5.0, table.y + 5.0);
+    app.pointer.mouse = point;
+    use winit::event::{MouseScrollDelta, TouchPhase};
+    let pixel = |x, y| MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(x, y));
+    app.on_wheel_event(pixel(-60.0, 0.0), TouchPhase::Started);
+    app.on_wheel_event(pixel(-40.0, 80.0), TouchPhase::Moved);
+    let scrolled = thumb(&mut app);
+    assert!(scrolled.x > initial.x);
+    app.on_wheel_event(pixel(-20.0, 80.0), TouchPhase::Started);
+    assert_eq!(thumb(&mut app).x, scrolled.x);
+
+    let x = scrolled.x + scrolled.w / 2.0;
+    let y = scrolled.y + scrolled.h / 2.0;
+    assert!(app.agent_click(x, y));
+    app.on_mouse_move(x + 12.0, y);
+    assert!(thumb(&mut app).x > scrolled.x);
+}
+
+#[test]
 fn completed_process_reduces_its_height_without_shrinking_the_summary() {
     let (mut app, turn) = test_panel(0);
     app.config.ui_animations = Some(true);
@@ -108,6 +184,12 @@ fn completed_process_reduces_its_height_without_shrinking_the_summary() {
         "progress".into(),
         DeltaKind::Commentary,
         "Checking the files".into(),
+    ));
+    panel.event(Event::Delta(
+        turn.clone(),
+        "tool".into(),
+        DeltaKind::Output,
+        "Tool output".into(),
     ));
     paint(&mut app);
     let panel = app.agent.as_mut().unwrap();
@@ -380,10 +462,10 @@ fn return_to_bottom_uses_the_rendered_end_of_a_long_message() {
     assert!(!has_button(&app));
 
     let area = app.agent.as_ref().unwrap().viewport;
-    assert!(app.scroll_agent(area.x + 5.0, area.y + 5.0, -120.0));
+    assert!(app.scroll_agent(area.x + 5.0, area.y + 5.0, 0.0, -120.0));
     paint(&mut app);
     assert!(has_button(&app));
-    assert!(app.scroll_agent(area.x + 5.0, area.y + 5.0, 120.0));
+    assert!(app.scroll_agent(area.x + 5.0, area.y + 5.0, 0.0, 120.0));
     paint(&mut app);
     assert!(!has_button(&app));
 }
@@ -1002,6 +1084,42 @@ fn multiline_markdown_structures_hold_across_deltas_before_reflowing() {
 }
 
 #[test]
+fn running_turn_eases_into_a_new_line_without_an_event_follow_request() {
+    let (mut app, turn) = test_panel(0);
+    app.config.ui_animations = Some(true);
+    let panel = app.agent.as_mut().unwrap();
+    panel.event(Event::TurnStarted(None, turn.clone()));
+    panel.event(Event::Delta(
+        turn.clone(),
+        "reply".into(),
+        DeltaKind::Message,
+        "Existing line  \n".repeat(40) + "Last line",
+    ));
+    paint(&mut app);
+
+    let panel = app.agent.as_mut().unwrap();
+    let initial = panel.transcript().unwrap().follow_pos.unwrap();
+    panel.event(Event::Delta(
+        turn,
+        "reply".into(),
+        DeltaKind::Message,
+        "  \nNew line".into(),
+    ));
+    panel.transcript().unwrap().follow_smooth = false;
+    paint(&mut app);
+
+    let panel = app.agent.as_mut().unwrap();
+    let viewport_height = panel.viewport.h;
+    let chat = panel.transcript().unwrap();
+    let actual = chat.follow_pos.unwrap();
+    let (row, bottom_offset) = chat.bottom(viewport_height);
+    assert_eq!(actual.0, initial.0);
+    assert_eq!(actual.0, chat.first + row);
+    assert!(actual.1 > initial.1 && actual.1 < bottom_offset);
+    assert!(chat.follow_animating);
+}
+
+#[test]
 fn smooth_follow_glides_toward_bottom_and_detaches_without_jump_on_scroll_up() {
     let (mut app, turn) = test_panel(0);
     app.config.ui_animations = Some(true);
@@ -1059,7 +1177,7 @@ fn smooth_follow_glides_toward_bottom_and_detaches_without_jump_on_scroll_up() {
 
     // Scrolling up mid-glide anchors relative to the visual mid_pos instead of jumping to bottom.
     let area = app.agent.as_ref().unwrap().viewport;
-    assert!(app.scroll_agent(area.x + 5.0, area.y + 5.0, -40.0));
+    assert!(app.scroll_agent(area.x + 5.0, area.y + 5.0, 0.0, -40.0));
     let chat = app.agent.as_mut().unwrap().transcript().unwrap();
     assert!(!chat.follow_animating);
     let anchor = chat.anchor.unwrap();
@@ -1539,6 +1657,15 @@ fn message_footer_appears_only_after_the_stream_finishes() {
         0,
         "footer stays hidden while the message streams"
     );
+    assert!(
+        !app.agent
+            .as_ref()
+            .unwrap()
+            .hits
+            .iter()
+            .any(|(_, hit)| matches!(hit, Hit::Expand(_) | Hit::ToggleProcess(_))),
+        "a streaming reply has neither a tool heading nor a process summary"
+    );
 
     app.agent
         .as_mut()
@@ -1723,4 +1850,52 @@ fn opencode_usage_is_remembered_and_restored_when_the_session_is_reopened() {
     assert_eq!(conversation.cost, Some((0.42, "USD".into())));
     let (_, fraction) = panel.token_summary().unwrap();
     assert_eq!(fraction, Some(82_938.0 / 475_000.0));
+}
+
+#[test]
+fn background_agent_completion_marks_its_project_until_the_window_is_focused() {
+    use crate::winc::Winc;
+
+    let root = test_temp_dir("agent-background-completion");
+    let foreground = root.join("foreground");
+    let background = root.join("background");
+    std::fs::create_dir_all(&foreground).unwrap();
+    std::fs::create_dir_all(&background).unwrap();
+
+    let (mut app, turn) = test_panel(0);
+    app.editor.open_folder(&background).unwrap();
+    app.focus_changed(false);
+    let (provider, _, events) = RecordingProvider::new();
+    let panel = app.agent.as_mut().unwrap();
+    panel.root = Some(background);
+    panel.provider = Some(Box::new(provider));
+
+    let mut winc = Winc::new(None, None);
+    let foreground_key = winc.add_detached(app_in_dir(&foreground));
+    let background_key = winc.add_detached(app);
+    let marked = |winc: &mut Winc| {
+        winc.app(foreground_key)
+            .link
+            .shared
+            .projects
+            .borrow()
+            .iter()
+            .filter(|project| project.unread_agent_completion)
+            .map(|project| project.key)
+            .collect::<Vec<_>>()
+    };
+    assert!(marked(&mut winc).is_empty());
+
+    events.borrow_mut().extend([
+        Event::TurnStarted(None, turn.clone()),
+        Event::TurnEnded(turn, TurnStatus::Completed),
+    ]);
+    winc.app(background_key).poll_agent();
+    winc.settle_for_test();
+    assert_eq!(marked(&mut winc), vec![background_key]);
+
+    winc.app(background_key).focus_changed(true);
+    winc.settle_for_test();
+    assert!(marked(&mut winc).is_empty());
+    std::fs::remove_dir_all(root).unwrap();
 }

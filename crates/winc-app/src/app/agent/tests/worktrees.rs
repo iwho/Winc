@@ -513,3 +513,47 @@ impl AgentProvider for RecordingProvider {
         std::mem::take(&mut *self.events.borrow_mut())
     }
 }
+
+#[test]
+fn parked_agent_redraws_on_status_changes_without_animating() {
+    let (mut app, turn) = test_panel(0);
+    let (provider, _, events) = RecordingProvider::new();
+    let panel = app.agent.as_mut().unwrap();
+    panel.provider = Some(Box::new(provider));
+    panel.event(Event::TurnStarted(None, turn.clone()));
+    let root = PathBuf::from("parked");
+    let context = app.take_agent_context();
+    app.park_agent_context(root.clone(), context);
+
+    assert!(app.animations_on());
+    assert_eq!(
+        app.worktree_agents[&root].state(),
+        WorktreeAgentState::Running
+    );
+    assert!(!app.agent_animating());
+
+    app.frame.dirty = false;
+    events.borrow_mut().push(Event::Delta(
+        turn.clone(),
+        "item".into(),
+        DeltaKind::Message,
+        "Still working".into(),
+    ));
+    app.poll_parked_agents();
+    assert_eq!(
+        app.worktree_agents[&root].state(),
+        WorktreeAgentState::Running
+    );
+    assert!(!app.frame.dirty);
+
+    events
+        .borrow_mut()
+        .push(Event::TurnEnded(turn, TurnStatus::Completed));
+    app.poll_parked_agents();
+    assert_eq!(
+        app.worktree_agents[&root].state(),
+        WorktreeAgentState::Completed
+    );
+    assert!(app.frame.dirty);
+    assert!(!app.agent_animating());
+}

@@ -857,8 +857,8 @@ pub const SETTINGS_ROW_TALL: f32 = 54.0;
 /// 该处；悬停底色因此比可见内容向右多出这段边距。
 pub const SETTINGS_GLYPH_PAD: f32 = 8.0;
 /// 「关于」页顶部产品信息一行的高度：上方留白 20、图标、间隔 10、名称一行 28、间隔 2、版本号
-/// 一行 24，下方留白 16。
-pub const SETTINGS_PRODUCT_H: f32 = 164.0;
+/// 一行 24、构建时间一行 24，下方留白 16。
+pub const SETTINGS_PRODUCT_H: f32 = 188.0;
 /// 「关于」页顶部产品图标的边长（逻辑像素）。
 pub const SETTINGS_LOGO: f32 = 64.0;
 /// 说明文字折成多行时，每多一行增加的行高：说明文字的行距。

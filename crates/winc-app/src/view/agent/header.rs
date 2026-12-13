@@ -71,13 +71,13 @@ fn draw_button_rounded(
     }
 }
 
-pub(super) fn draw_header(
+pub(super) fn draw_caption(
     app: &mut App,
     frame: &mut Frame<'_>,
     panel: &mut Panel,
     area: Rect,
     body: Rect,
-) -> (Rect, bool, Option<Rect>) {
+) -> Option<Rect> {
     let p = app.palette.clone();
     let (x, y) = app.mouse();
     let caption = app.layout.top_bar;
@@ -98,13 +98,12 @@ pub(super) fn draw_header(
     };
     let caption_row = Rect::new(start, caption.y, (end - start).max(0.0), caption.h);
     let button_y = caption_row.y + (caption_row.h - BUTTON) / 2.0;
-    let separator_width = 1.0;
-    let gap = if caption_row.w >= 2.0 * BUTTON + 3.0 * TAB_GAP + separator_width {
+    let gap = if caption_row.w >= 3.0 * BUTTON + 4.0 * TAB_GAP {
         TAB_GAP
     } else {
         BUTTON_GAP
     };
-    let header_button_width = BUTTON.min((caption_row.w * 0.25).max(18.0));
+    let header_button_width = BUTTON.min((caption_row.w * 0.20).max(18.0));
     let step = header_button_width + gap;
     let button = |right| {
         Rect::new(
@@ -115,7 +114,8 @@ pub(super) fn draw_header(
         )
     };
     let close = button(caption_row.right());
-    let maximize = button(caption_row.right() - step);
+    let split = button(caption_row.right() - step);
+    let maximize = button(caption_row.right() - 2.0 * step);
     let icon = Rect::new(
         caption_row.x,
         caption_row.y + (caption_row.h - BUTTON_SMALL) / 2.0,
@@ -133,7 +133,65 @@ pub(super) fn draw_header(
     );
     let worktree_button = draw_workspace_tabs(app, frame, panel, tabs);
 
-    let action_row = Rect::new(body.x, caption.bottom() + BUTTON_GAP, body.w, BUTTON_SMALL);
+    let maximize = maximize.intersect(caption_row);
+    let close = close.intersect(caption_row);
+    if app.agent_split.open {
+        icons::shrink(frame, center(maximize), p.text_dim, maximize);
+    } else {
+        draw_button(frame, &p, maximize, area, maximize.contains(x, y), false);
+        if panel.maximized {
+            icons::shrink(frame, center(maximize), p.text_muted, maximize);
+        } else {
+            icons::expand(frame, center(maximize), p.text_muted, maximize);
+        }
+        if maximize.w > 0.0 {
+            panel.hits.push((maximize, Hit::Maximize));
+        }
+    }
+    let split = split.intersect(caption_row);
+    draw_button(
+        frame,
+        &p,
+        split,
+        area,
+        split.contains(x, y),
+        app.agent_split.open,
+    );
+    icons::split(frame, center(split), p.text_muted, split);
+    if split.w > 0.0 {
+        panel.hits.push((split, Hit::Split));
+    }
+    draw_button(frame, &p, close, area, close.contains(x, y), false);
+    icons::collapse(
+        frame,
+        center(close),
+        icons::Direction::Right,
+        p.text_muted,
+        close,
+    );
+    if close.w > 0.0 {
+        panel.hits.push((close, Hit::Close));
+    }
+
+    worktree_button
+}
+
+pub(super) fn draw_session_header(
+    app: &App,
+    frame: &mut Frame<'_>,
+    panel: &mut Panel,
+    body: Rect,
+) -> (f32, bool) {
+    let p = &*app.palette;
+    let (x, y) = app.mouse();
+    let gap = BUTTON_GAP;
+    let separator_width = 1.0;
+    let action_row = Rect::new(
+        body.x,
+        app.layout.top_bar.bottom() + BUTTON_GAP,
+        body.w,
+        BUTTON_SMALL,
+    );
     let action_button_width = BUTTON.min(((action_row.w - 40.0 - 3.0 * gap) / 2.0).max(18.0));
     let history = Rect::new(
         action_row.right() - action_button_width,
@@ -167,7 +225,7 @@ pub(super) fn draw_header(
         let button = Rect::new(title.x, title.y, width, title.h);
         draw_button(
             frame,
-            &p,
+            p,
             button,
             action_row,
             button.contains(x, y),
@@ -211,32 +269,5 @@ pub(super) fn draw_header(
         history.intersect(action_row),
     );
     frame.rect(separator.intersect(action_row), p.border);
-    let maximize = maximize.intersect(caption_row);
-    let close = close.intersect(caption_row);
-    draw_button(frame, &p, maximize, area, maximize.contains(x, y), false);
-    if panel.maximized {
-        icons::shrink(frame, center(maximize), p.text_muted, maximize);
-    } else {
-        icons::expand(frame, center(maximize), p.text_muted, maximize);
-    }
-    if maximize.w > 0.0 {
-        panel.hits.push((maximize, Hit::Maximize));
-    }
-    draw_button(frame, &p, close, area, close.contains(x, y), false);
-    icons::collapse(
-        frame,
-        center(close),
-        icons::Direction::Right,
-        p.text_muted,
-        close,
-    );
-    if close.w > 0.0 {
-        panel.hits.push((close, Hit::Close));
-    }
-
-    (
-        Rect::new(body.x, caption.y, body.w, action_row.bottom() - caption.y),
-        project_matches,
-        worktree_button,
-    )
+    (action_row.bottom(), project_matches)
 }

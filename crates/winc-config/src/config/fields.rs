@@ -580,6 +580,36 @@ const AGENT: &[Field] = &[
     bool_field!("enabled", agent_enabled),
     bool_field!("readOnlyWhileOpen", agent_read_only_while_open),
     bool_field!("expandProcess", agent_expand_process),
+    bool_field!("showPet", agent_show_pet),
+    Field {
+        key: "userMessagePreviewLines",
+        read: |config, value, name, problems| {
+            config.agent_user_message_preview_lines = read_number(
+                value,
+                name,
+                Config::AGENT_USER_MESSAGE_PREVIEW_LINES_RANGE,
+                t!("settings-agent-user-message-preview-lines"),
+                problems,
+            )
+            .filter(|value| {
+                if value.fract() != 0.0 {
+                    problems.push(t!(
+                        "config-not-integer",
+                        name = name,
+                        value = value.to_string()
+                    ));
+                    return false;
+                }
+                true
+            })
+            .map(|value| value as usize);
+        },
+        write: |config| {
+            config
+                .agent_user_message_preview_lines
+                .map(|lines| Json::Number(lines as f64))
+        },
+    },
     string_field!("executable", agent_executable),
 ];
 

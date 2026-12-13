@@ -143,6 +143,17 @@ fn draw_project_windows(app: &App, frame: &mut Frame<'_>) {
             right -= 8.0;
         }
         let x = row.x + 30.0;
+        let dot_size = 5.0;
+        let dot = Rect::new(
+            right - dot_size,
+            row.y + (row.h - dot_size) / 2.0,
+            dot_size,
+            dot_size,
+        );
+        if project.unread_agent_completion && dot.x >= x {
+            frame.rect_clipped(dot, dot_size / 2.0, p.accent, clip);
+        }
+        right = dot.x - 6.0;
         if right > x {
             let label = project_label(&projects, index);
             let name = truncate_end(frame, &label, app.fonts.ui, right - x);

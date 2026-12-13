@@ -26,6 +26,10 @@ impl Setting {
         }
         let text = match self {
             Setting::AgentExpandProcess => Some(t!("settings-agent-expand-process-desc")),
+            Setting::AgentShowPet => Some(t!("settings-agent-show-pet-desc")),
+            Setting::AgentUserMessagePreviewLines => {
+                Some(t!("settings-agent-user-message-preview-lines-desc"))
+            }
             Setting::SystemTitleBar => Some(t!("settings-system-title-bar-desc")),
             Setting::Zoom => Some(t!("settings-ui-zoom-desc")),
             Setting::AutoSave => Some(t!("settings-auto-save-desc")),

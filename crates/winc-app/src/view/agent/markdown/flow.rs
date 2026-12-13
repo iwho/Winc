@@ -758,7 +758,8 @@ impl ChatTypeset<'_, '_> {
             token: &|kind| p.token(kind),
             surface: p.editor_bg,
             accent: p.accent,
-            colors: Colors::new(p.text, p.text_muted, p.accent, p.dark),
+            colors: Colors::new(p.text, p.text_muted, p.accent, p.dark)
+                .with_table_stripes(p.text.alpha(if p.dark { 0.045 } else { 0.035 })),
             dark: p.dark,
             images: &images,
             image_path: &|_| None,

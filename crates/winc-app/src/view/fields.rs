@@ -1,5 +1,7 @@
 //! 输入框的绘制：会换行的多行输入区、单行的输入条，以及插入点。
 
+use std::ops::Range;
+
 use super::*;
 
 /// 多行输入框的行高（逻辑像素）。
@@ -10,8 +12,8 @@ pub(super) const AREA_LINE: f32 = 20.0;
 pub(super) struct AreaWrap {
     /// 排版用的文字：输入法组字中的文字插在光标处。
     display: String,
-    /// 组字中的文字的字节数。
-    preedit: usize,
+    /// 组字在排版文字里的字节范围。
+    preedit: Range<usize>,
     /// 每个显示行的起点（`display` 里的字节偏移）。
     row_starts: Vec<usize>,
     /// 组字文字的起点和终点：（行，x）；没有组字时都是光标的位置。
@@ -38,6 +40,49 @@ struct Boundary {
     pos: usize,
     x: f32,
     row: u32,
+}
+
+/// 组字单独排版，避免拼音改变已提交的中文文字或空格的字距。
+fn field_runs<'a>(
+    text: &'a str,
+    start: usize,
+    preedit: &Range<usize>,
+) -> impl Iterator<Item = (usize, &'a str)> + use<'a> {
+    let split = |pos: usize| pos.saturating_sub(start).min(text.len());
+    let (from, to) = if preedit.is_empty() {
+        (text.len(), text.len())
+    } else {
+        (split(preedit.start), split(preedit.end))
+    };
+    [
+        (0, &text[..from]),
+        (from, &text[from..to]),
+        (to, &text[to..]),
+    ]
+    .into_iter()
+    .filter(|(_, run)| !run.is_empty())
+    .flat_map(move |(offset, run)| {
+        // ASCII digits use the same glyph path when IME composition adds or removes Latin letters.
+        // Preserve bidirectional shaping, and keep keycap emoji with their combining marks.
+        let split_digits = run.bytes().any(|b| b.is_ascii_digit())
+            && !run.chars().any(|ch| {
+                !ch.is_ascii() && cpui_render::Direction::of(ch.encode_utf8(&mut [0; 4])).is_rtl()
+            });
+        let is_digit = |g: &str| g.len() == 1 && g.as_bytes()[0].is_ascii_digit();
+        let mut graphemes = run.grapheme_indices(true).peekable();
+        std::iter::from_fn(move || {
+            let (from, first) = graphemes.next()?;
+            let digit = is_digit(first);
+            while graphemes
+                .peek()
+                .is_some_and(|&(_, next)| !split_digits || is_digit(next) == digit)
+            {
+                graphemes.next();
+            }
+            let to = graphemes.peek().map_or(run.len(), |&(pos, _)| pos);
+            Some((start + offset + from, &run[from..to]))
+        })
+    })
 }
 
 /// 把多行输入框 `field` 的文字按 `width` 折行，换行符开始新的一行；记下每个字素边界在哪一行、
@@ -82,8 +127,15 @@ pub(crate) fn wrap_area_field(
     // 当前行中最近一个可折行的边界在 `all` 中的下标，以及上一个字素的最后一个字符。
     let mut opportunity: Option<usize> = None;
     let mut previous: Option<char> = None;
-    let widths = grapheme_widths(frame, Font::ui(app.fonts.ui), &display);
-    for ((start, grapheme), &w) in display.grapheme_indices(true).zip(&widths) {
+    let preedit_range = caret..caret + pl;
+    let widths_font = Font::ui(app.fonts.ui);
+    let graphemes = field_runs(&display, 0, &preedit_range).flat_map(|(offset, run)| {
+        let widths = grapheme_widths(frame, widths_font, run);
+        run.grapheme_indices(true)
+            .map(move |(start, grapheme)| (offset + start, grapheme))
+            .zip(widths)
+    });
+    for ((start, grapheme), w) in graphemes {
         let end = start + grapheme.len();
         if grapheme == "\n" {
             row += 1;
@@ -143,7 +195,7 @@ pub(crate) fn wrap_area_field(
     }
     AreaWrap {
         display,
-        preedit: pl,
+        preedit: preedit_range,
         row_starts,
         preedit_span: (pre_start, pre_end),
         caret: caret_at,
@@ -171,7 +223,7 @@ pub(crate) fn draw_area_field(
     let p = &*app.palette;
     let AreaWrap {
         display,
-        preedit: pl,
+        preedit,
         row_starts,
         preedit_span: (pre_start, pre_end),
         caret,
@@ -263,12 +315,15 @@ pub(crate) fn draw_area_field(
         let segment = display[start..end].trim_end_matches('\n');
         let line = band(r as u32);
         if line.bottom() > area.y && line.y < area.bottom() {
-            ui_text(frame, app, area.x, line, segment, color, area);
+            let mut x = area.x;
+            for (_, run) in field_runs(segment, start, &preedit) {
+                x = ui_text(frame, app, x, line, run, color, area);
+            }
         }
     }
 
     // 组字文字下面一道强调色的下划线（跨行时每行各绘制一段）。
-    if pl > 0 {
+    if !preedit.is_empty() {
         for r in pre_start.0..=pre_end.0 {
             let x0 = if r == pre_start.0 { pre_start.1 } else { 0.0 };
             let x1 = if r == pre_end.0 { pre_end.1 } else { area.w };

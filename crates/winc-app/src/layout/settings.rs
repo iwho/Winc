@@ -425,6 +425,8 @@ pub enum Setting {
     /// 终端模块的开关。
     TerminalModule,
     AgentExpandProcess,
+    AgentShowPet,
+    AgentUserMessagePreviewLines,
     /// 远程模块的开关。
     RemoteModule,
     /// 语言服务器模块的开关（`lsp.enabled`）。

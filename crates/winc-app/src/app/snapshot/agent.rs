@@ -166,6 +166,35 @@ fn the_open_agent_sidebar_temporarily_locks_editing_and_file_changes() {
 }
 
 #[test]
+fn hiding_the_agent_panel_releases_the_review_lock() {
+    let dir = sample_folder("agent-guard-hidden");
+    let path = dir.join("src/main.rs");
+    let mut app = blank_app(false);
+    app.editor.open_folder(&dir).unwrap();
+    let index = app.editor.open(&path);
+    app.editor.active = Some(index);
+    app.relayout();
+    app.toggle_agent();
+    assert!(app.agent_guard_active());
+    assert!(app.editor.active().unwrap().readonly_reason().is_some());
+
+    // 关掉 Agent 模块后侧边栏不再画出，审阅锁随之解除，文件恢复可写。
+    app.config.agent_enabled = Some(false);
+    app.relayout();
+    assert!(!app.agent_guard_active());
+    assert!(!app.editor.all_locked());
+    app.run(Command::Insert("x".into()));
+    assert!(app.editor.active().unwrap().is_dirty());
+
+    // 重新打开 Agent 模块，侧边栏再次显示，审阅锁也重新生效。
+    app.config.agent_enabled = Some(true);
+    app.relayout();
+    assert!(app.agent_guard_active());
+    assert!(app.editor.active().unwrap().readonly_reason().is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn agent_entry_tooltip_uses_the_agent_panel_name() {
     let mut app = blank_app(false);
     app.pointer.cursor_inside = true;
@@ -264,11 +293,55 @@ fn agent_attaches_the_editor_selection_and_opens_local_references() {
     let panel = app.agent.as_ref().unwrap();
     assert_eq!(panel.attachments[0].path(), "short.rs");
 
-    let link = crate::app::agent::Link::parse("a.txt:2:5", true).unwrap();
-    app.finish_agent_link(root.clone(), Some(root.join("a.txt")), link, false);
-    let doc = app.editor.active().unwrap();
-    assert_eq!(doc.name(), "a.txt");
-    assert_eq!(doc.text().pos_to_line_col(doc.selection.head), (1, 4));
+    let follow = |app: &mut App, file: &str| {
+        let link = crate::app::agent::Link::parse(&format!("{file}:2:5"), true).unwrap();
+        app.finish_agent_link(root.clone(), Some(root.join(file)), link, false);
+        let doc = app.editor.active().unwrap();
+        assert_eq!(doc.name(), file);
+        assert_eq!(doc.text().pos_to_line_col(doc.selection.head), (1, 4));
+    };
+    let tab_count = app.editor.tab_count();
+    for file in ["a.txt", "Cargo.toml", "Dockerfile"] {
+        follow(&mut app, file);
+        assert_eq!(app.preview_index(), app.editor.active);
+        assert_eq!(app.editor.tab_count(), tab_count + 1);
+    }
+
+    paint(&mut app);
+    let preview = app.preview_index().unwrap();
+    let tab = app
+        .hits
+        .tabs
+        .iter()
+        .find(|h| h.index == preview)
+        .unwrap()
+        .tab;
+    let at = (tab.x + tab.w / 2.0, tab.y + tab.h / 2.0);
+    right_click(&mut app, at);
+    assert!(menu_commands(&app).contains(&(MenuCommand::KeepTab, true)));
+    app.run_menu_command(MenuCommand::KeepTab);
+    assert_eq!(app.preview_index(), None);
+    right_click(&mut app, at);
+    assert!(
+        !menu_commands(&app)
+            .iter()
+            .any(|&(cmd, _)| cmd == MenuCommand::KeepTab)
+    );
+
+    follow(&mut app, "a.txt");
+    assert_eq!(app.editor.tab_count(), tab_count + 2);
+    let preview = app.preview_index().unwrap();
+    follow(&mut app, "Dockerfile");
+    assert_eq!(app.preview_index(), Some(preview));
+    assert_eq!(app.editor.tab_count(), tab_count + 2);
+
+    let mut config = app.config.clone();
+    config.preview_on_click = Some(false);
+    app.adopt_config(config);
+    assert_eq!(app.preview_tab, None);
+    follow(&mut app, "Cargo.toml");
+    assert_eq!(app.preview_index(), None);
+    assert_eq!(app.editor.tab_count(), tab_count + 3);
 }
 
 #[test]
@@ -415,6 +488,109 @@ fn agent_header_panel_controls_show_state_aware_tooltips() {
         hover(&mut app, close),
         (close, winc_i18n::t!("agent-close-sidebar").to_owned())
     );
+}
+
+#[test]
+fn agent_chinese_spacing_and_digit_stay_stable_during_ime_input() {
+    let mut app = blank_app(false);
+    app.toggle_agent();
+    app.edit_field(|field| field.insert("那这个问答 在工作区切换以后5"));
+    app.blink.visible = false;
+    paint(&mut app);
+
+    let field_view = &app.agent.as_ref().unwrap().field.view;
+    let area = field_view.area;
+    let stops = field_view.stops.clone();
+    let crop_prefix = |app: &App| {
+        let frame = app.frame.renderer.as_ref().unwrap().snapshot().unwrap();
+        let x0 = (area.x * SCALE) as usize;
+        let x1 = ((area.x + stops.last().unwrap().1 - 2.0) * SCALE) as usize;
+        let y0 = (area.y * SCALE).ceil() as usize;
+        let y1 = (area.bottom() * SCALE).floor() as usize;
+        (y0..y1)
+            .flat_map(|y| {
+                let row = y * frame.width as usize;
+                frame.pixels[row + x0..row + x1].iter().copied()
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = crop_prefix(&app);
+    for preedit in ["ta", "tade", ""] {
+        app.on_ime(Ime::Preedit(
+            preedit.into(),
+            Some((preedit.len(), preedit.len())),
+        ));
+        paint(&mut app);
+        let field_view = &app.agent.as_ref().unwrap().field.view;
+        assert_eq!(field_view.stops, stops);
+        assert!(
+            crop_prefix(&app) == before,
+            "committed text moved during {preedit:?}"
+        );
+    }
+
+    // Latin text committed next to the digit used to change the surrounding shaping run.
+    app.on_ime(Ime::Preedit("hang".into(), Some((4, 4))));
+    app.on_ime(Ime::Commit("hang".into()));
+    paint(&mut app);
+    let field_view = &app.agent.as_ref().unwrap().field.view;
+    assert_eq!(&field_view.stops[..stops.len()], &stops);
+    assert!(
+        crop_prefix(&app) == before,
+        "the digit changed after IME commit"
+    );
+}
+
+#[test]
+fn status_lock_can_pause_agent_review_and_dirty_files_save_on_focus_loss() {
+    use crate::app::input::context_menu::MenuCommand;
+    use std::time::Instant;
+    use winc_config::AutoSave;
+
+    let dir = sample_folder("agent-review-unlock");
+    let path = dir.join("a.txt");
+    let mut app = app_with(&path, false);
+    app.config.auto_save = Some(AutoSave::OnFocusChange);
+    let now = Instant::now();
+    app.run(Command::Insert("x".into()));
+    app.auto_save_tick(now);
+    app.toggle_agent();
+    assert!(app.agent_guard_active());
+    assert_eq!(app.auto_save_tick(now), None);
+    assert!(std::fs::read_to_string(&path).unwrap().starts_with('x'));
+
+    paint(&mut app);
+    app.open_status_menu(StatusItem::ReadOnly);
+    assert!(menu_commands(&app).contains(&(MenuCommand::ReadOnlyAll(false), true)));
+    app.run_menu_command(MenuCommand::ReadOnlyAll(false));
+    app.relayout();
+    assert!(!app.agent_guard_active());
+    assert!(app.agent.as_ref().unwrap().shown);
+    assert!(app.editor.active().unwrap().readonly_reason().is_none());
+
+    app.focus = Focus::Editor;
+    app.run(Command::Insert("y".into()));
+    app.auto_save_tick(now);
+    app.focus = Focus::Search;
+    app.auto_save_tick(now);
+    assert!(!std::fs::read_to_string(&path).unwrap().starts_with("xy"));
+    app.focus = Focus::Agent;
+    assert_eq!(app.auto_save_tick(now), None);
+    assert!(std::fs::read_to_string(&path).unwrap().starts_with("xy"));
+
+    paint(&mut app);
+    app.open_status_menu(StatusItem::ReadOnly);
+    app.run_menu_command(MenuCommand::ReadOnlyAll(true));
+    assert!(app.agent_guard_active());
+    assert!(app.editor.active().unwrap().readonly_reason().is_some());
+
+    app.open_status_menu(StatusItem::ReadOnly);
+    app.run_menu_command(MenuCommand::ReadOnlyAll(false));
+    app.toggle_agent();
+    assert!(!app.editor.all_locked());
+    app.toggle_agent();
+    assert!(app.agent_guard_active());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn pixel(app: &App, (x, y): (f32, f32)) -> u32 {

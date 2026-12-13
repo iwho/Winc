@@ -28,15 +28,17 @@ fn forward_only_follow(
 pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, area: Rect) {
     let width = (area.w - 9.0).max(4.0);
     panel.viewport = area;
-    let follow_forward_only = panel
+    let turn_running = panel
         .current()
         .is_some_and(|session| session.running.is_some());
     let older = panel.older();
     let trimmed = panel.history_trimmed();
     let backend = panel.backend;
+    let follow_up = panel.in_follow_up();
     let mut hits = std::mem::take(&mut panel.hits);
     let mut text = SelectionPaint {
         hits: std::mem::take(&mut panel.text_hits),
+        table_hits: std::mem::take(&mut panel.table_hits),
         selection: panel.selection,
         card: 0,
         ranges: None,
@@ -110,7 +112,7 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
             let (first, offset) = if app.animations_on()
                 && !chat.process_animating
                 && same_layout
-                && (chat.follow_smooth || chat.follow_animating)
+                && (turn_running || chat.follow_smooth || chat.follow_animating)
                 && let Some((prev_ordinal, prev_offset)) = chat.follow_pos
                 && prev_ordinal >= chat.first
                 && prev_ordinal - chat.first < chat.cards.len()
@@ -125,7 +127,7 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
                     let (target, held) = forward_only_follow(
                         (prev_first, prev_offset),
                         (target_first, target_offset),
-                        follow_forward_only,
+                        turn_running,
                     );
                     let (target_first, target_offset) = target;
                     if !held {
@@ -149,10 +151,7 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
                     let prev_offset = if held {
                         prev_offset
                     } else {
-                        prev_offset.clamp(
-                            0.0,
-                            (chat.cards[prev_first].display_height() - 1.0).max(0.0),
-                        )
+                        prev_offset.min(chat.cards[prev_first].display_height())
                     };
                     let lag = follow_distance(
                         &chat.cards,
@@ -161,7 +160,7 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
                     );
                     if lag <= 0.5 {
                         chat.follow_animating = false;
-                        chat.follow_smooth = held || follow_forward_only;
+                        chat.follow_smooth = held || turn_running;
                         chat.follow_last_tick = None;
                         (target_first, target_offset)
                     } else {
@@ -171,21 +170,13 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
                                 .as_secs_f32()
                                 .clamp(0.0, 0.05)
                         });
-                        let speed = (FOLLOW_MIN_SPEED + lag * FOLLOW_CATCHUP_GAIN)
-                            .clamp(FOLLOW_MIN_SPEED, FOLLOW_MAX_SPEED);
-                        let step = speed * dt;
-                        if lag <= step {
-                            chat.follow_animating = false;
-                            chat.follow_smooth = follow_forward_only;
-                            chat.follow_last_tick = None;
-                            (target_first, target_offset)
-                        } else {
-                            let next_pos =
-                                follow_advance(&chat.cards, (prev_first, prev_offset), step);
-                            chat.follow_animating = true;
-                            chat.follow_last_tick = Some(now);
-                            next_pos
-                        }
+                        // Ease into the bottom as the gap closes, including when wrapping
+                        // adds one whole line to the layout between frames.
+                        let fraction = -(-dt / FOLLOW_RESPONSE_SECS).exp_m1();
+                        let step = (lag * fraction).min(FOLLOW_MAX_SPEED * dt);
+                        chat.follow_animating = true;
+                        chat.follow_last_tick = Some(now);
+                        follow_advance(&chat.cards, (prev_first, prev_offset), step)
                     }
                 }
             } else {
@@ -252,6 +243,7 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
             // The footer (time + copy) is only painted once the message text has
             // fully streamed in, so it does not drift while lines are revealed.
             let streaming = chat.card_streaming(index);
+            let can_draft = follow_up && chat.follow_up_question(index).is_some();
             let card = &mut chat.cards[index];
             layout_card(frame, app, card, width);
             let card_display_height = card.display_height();
@@ -293,7 +285,7 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
                         surface(
                             frame,
                             bubble,
-                            p.group_bg,
+                            p.group_bg.mix(Color::hex(0x000000), 0.03),
                             p.border.alpha(0.4),
                             RADIUS_TAB,
                             area,
@@ -321,8 +313,8 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
                     frame,
                     hits: &mut hits,
                 };
-                if matches!(card.item.kind, ItemKind::Message | ItemKind::User) && !streaming {
-                    if let Some((hour, minute)) = card.message_time {
+                if matches!(card.item.kind, ItemKind::Message | ItemKind::User) {
+                    if !streaming && let Some((hour, minute)) = card.message_time {
                         let (x, mouse_y) = app.mouse();
                         let copy_w = 18.0;
                         let copy = Rect::new(
@@ -370,6 +362,19 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
                             p.text_muted,
                             time.intersect(area),
                         );
+                        if can_draft {
+                            let label = t!("agent-follow-up-draft");
+                            let left = block.x + CARD_PAD;
+                            let room = (time.x - BUTTON_GAP - left).max(0.0);
+                            let width = button_width(app, actions.frame, label).min(room);
+                            actions.button(
+                                Rect::new(left, time.y, width, time.h).intersect(area),
+                                label,
+                                Hit::DraftFromFollowUp(ordinal),
+                                false,
+                                true,
+                            );
+                        }
                     }
                 } else if card.item.kind != ItemKind::Commentary {
                     let plan_header = match &layout.body {
@@ -439,6 +444,29 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
                 .intersect(area);
                 match &layout.body {
                     Body::Lines(lines) => {
+                        if layout.user_overflow {
+                            let label = if card.expanded {
+                                t!("agent-collapse-user-message")
+                            } else {
+                                t!("agent-expand-user-message")
+                            };
+                            let padding = card_pad_x(card.item.kind);
+                            let width = button_width(app, actions.frame, label)
+                                .min((block.w - 2.0 * padding).max(0.0));
+                            let row = Rect::new(
+                                block.right() - padding - width,
+                                row_top + lines.len() as f32 * ROW,
+                                width,
+                                ROW,
+                            );
+                            actions.button(
+                                row.intersect(area),
+                                label,
+                                Hit::Expand(ordinal),
+                                false,
+                                true,
+                            );
+                        }
                         let x = block.x + card_pad_x(card.item.kind);
                         let first = ((clip.y - row_top) / ROW).floor().max(0.0) as usize;
                         let total_chars: usize =
@@ -644,6 +672,7 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
     }
     panel.hits = hits;
     panel.text_hits = text.hits;
+    panel.table_hits = text.table_hits;
 }
 
 #[allow(clippy::too_many_arguments)]

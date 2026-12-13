@@ -752,6 +752,9 @@ impl App {
     /// 关闭跳转条以及文件树中的名称输入行；「转到行」没有确认时回到预览前的位置。
     pub(in crate::app) fn close_prompt(&mut self) {
         self.bars.goto_input = None;
+        if matches!(self.bars.prompt_kind, PromptKind::AgentQuestion { .. }) {
+            self.bars.prompt_kind = PromptKind::GoTo;
+        }
         self.panels.name_input = None;
         self.ime.field_preedit.clear();
         self.end_goto_preview(false);
@@ -776,6 +779,14 @@ impl App {
             PromptKind::GoToOffset => self.go_to_offset(&input),
             PromptKind::Stash => self.git_stash(&input),
             PromptKind::StashFiles(paths) => self.git_stash_files(&input, paths),
+            PromptKind::AgentQuestion {
+                origin,
+                root,
+                context,
+                ..
+            } => {
+                self.submit_diff_question(origin, root, &input, context);
+            }
             PromptKind::NewTag { at } => self.git_new_tag(&input, at),
             PromptKind::RenameBranch { old } => self.git_rename_branch(old, &input),
             PromptKind::VimSearch { .. } | PromptKind::VimCommand => {

@@ -366,22 +366,26 @@ const COPY_FEEDBACK: Duration = Duration::from_millis(1500);
 pub(crate) enum Hit {
     ChooseBackend(Backend),
     Maximize,
+    Split,
     New,
     Close,
     Send,
+    FollowUp,
+    ReturnToFollowUpDiff,
     QueueEdit(usize),
     QueueDelete(usize),
     QueueSend(usize),
     Stop,
     Retry,
     CopyMessage(usize),
+    DraftFromFollowUp(usize),
     CopyCode(std::sync::Arc<str>),
     Follow,
     Complete(usize),
     CopyApproval,
     Expand(usize),
     ToggleProcess(usize),
-    ScrollTable(usize, usize, usize, f32),
+    DragTableScrollbar([usize; 3], f32),
     Decide(u64, ApprovalDecision),
     Detach(usize),
     RemoveImage(usize),
@@ -482,6 +486,7 @@ pub(crate) struct Panel {
     pub(crate) shown: bool,
     /// 进入审阅模式前窗口的全局只读状态；仅在临时审阅锁生效时有值。
     pub(crate) review_guard_previous_all_locked: Option<bool>,
+    pub(super) review_guard_unlocked: bool,
     pub(crate) maximized: bool,
     pub(crate) rects: PanelRects,
     pub(crate) width: f32,
@@ -504,6 +509,7 @@ pub(crate) struct Panel {
     pub(crate) queue_viewport: Rect,
     pub(crate) queue_scroll: f32,
     pub(crate) text_hits: Vec<TextHit>,
+    pub(crate) table_hits: Vec<(Rect, [usize; 3])>,
     pub(crate) selection: Option<TextSelection>,
     pub(crate) scroll: f32,
     pub(crate) max_scroll: f32,
@@ -512,6 +518,7 @@ pub(crate) struct Panel {
     pub(crate) images: Vec<std::rc::Rc<DraftImage>>,
     pub(crate) history_ui: management::HistoryState,
     pub(crate) capabilities: winc_agent::Capabilities,
+    pub(crate) plan_only: bool,
     pub(crate) default_plan_mode: bool,
     pub(crate) previous_non_plan_mode: Option<String>,
     pub(crate) tab: Tab,
@@ -529,6 +536,12 @@ pub(crate) struct Panel {
     pub(crate) conversations: HashMap<String, Conversation>,
     pub(crate) access_seq: u64,
     pub(crate) selected: Option<String>,
+    pub(crate) follow_up: Option<String>,
+    pub(crate) follow_up_origin: Option<DocumentId>,
+    pub(super) follow_up_return: Option<String>,
+    pub(super) follow_up_opening: Option<u64>,
+    pub(super) follow_up_pending: std::collections::VecDeque<QueuedMessage>,
+    pub(super) follow_up_failed: bool,
     pub(crate) opening: Option<Opening>,
     pub(crate) approvals: Vec<Approval>,
     pub(crate) elicitations: Vec<ElicitationDraft>,
@@ -543,6 +556,7 @@ impl Panel {
         Self {
             shown: true,
             review_guard_previous_all_locked: None,
+            review_guard_unlocked: false,
             rate_limits: Vec::new(),
             account_tier: None,
             rate_limits_request: None,
@@ -570,6 +584,7 @@ impl Panel {
             queue_viewport: Rect::default(),
             queue_scroll: 0.0,
             text_hits: Vec::new(),
+            table_hits: Vec::new(),
             selection: None,
             scroll: 0.0,
             max_scroll: 0.0,
@@ -578,6 +593,7 @@ impl Panel {
             images: Vec::new(),
             history_ui: management::HistoryState::default(),
             capabilities: winc_agent::Capabilities::default(),
+            plan_only: false,
             default_plan_mode: false,
             previous_non_plan_mode: None,
             tab: Tab::Chat,
@@ -594,6 +610,12 @@ impl Panel {
             accepts_images: true,
             conversations: HashMap::new(),
             selected: None,
+            follow_up: None,
+            follow_up_origin: None,
+            follow_up_return: None,
+            follow_up_opening: None,
+            follow_up_pending: Default::default(),
+            follow_up_failed: false,
             opening: None,
             approvals: Vec::new(),
             elicitations: Vec::new(),
@@ -746,7 +768,11 @@ impl Panel {
         let Some(conv) = self.current() else {
             return;
         };
-        let mode = conv.mode.clone();
+        let mode = if self.plan_only {
+            None
+        } else {
+            conv.mode.clone()
+        };
         let mut model = conv.model.clone();
         let mut effort = conv.effort.clone();
         if self.backend == Backend::Codex
@@ -1009,6 +1035,8 @@ impl Panel {
                 || s.compact_request.is_some()
                 || s.pending_restore.send_after_restore
         }) || self.opening.is_some_and(|opening| opening.send)
+            || self.follow_up_opening.is_some()
+            || (self.connection == Connection::Connecting && !self.follow_up_pending.is_empty())
             || !self.approvals.is_empty()
             || !self.elicitations.is_empty()
     }
@@ -1060,7 +1088,8 @@ impl Panel {
     }
 
     pub(crate) fn can_send(&self) -> bool {
-        self.connection == Connection::Ready
+        (!self.plan_only || self.plan_mode())
+            && self.connection == Connection::Ready
             && self.catalog_ready()
             && self.opening.is_none()
             && self.approval().is_none()
@@ -1233,7 +1262,8 @@ impl Panel {
         if !self.can_send() {
             return;
         }
-        let draft = self.draft_message();
+        let mut draft = self.draft_message();
+        draft.text = draft.text.trim().to_owned();
         let Some(session) = self.current_mut() else {
             return;
         };
@@ -1289,7 +1319,11 @@ impl Panel {
         let Some(session) = self.conversations.get(session_id) else {
             return;
         };
-        let mut prompt = draft.text.clone();
+        if self.plan_only && !self.capabilities.plan_mode && !actions::conversation_in_plan(session)
+        {
+            return;
+        }
+        let mut prompt = draft.text.trim().to_owned();
         for attachment in &draft.attachments {
             attachment.append_to(&mut prompt);
         }
@@ -1309,7 +1343,7 @@ impl Panel {
                 model: self.model_for(Some(session)).map(|model| model.id.clone()),
                 effort: self.effort_for(Some(session)).map(str::to_owned),
                 permissions: self.permissions,
-                plan_mode: self.capabilities.plan_mode && session.plan_mode,
+                plan_mode: self.capabilities.plan_mode && (self.plan_only || session.plan_mode),
             }
         };
         let submission = Submission {
@@ -1360,6 +1394,9 @@ impl Panel {
     }
 
     fn auto_compact_command(&self, session: &Conversation) -> Option<Command> {
+        if self.follow_up.as_ref() == Some(&session.session.id) {
+            return None;
+        }
         let (_, used, window) = session.tokens;
         if used <= 400_000
             && !window
@@ -1482,7 +1519,7 @@ impl Panel {
                 &mut session.images,
             )
         };
-        field.remember_text(&sent.text);
+        field.remember_text(sent.text.trim());
         if field.text() == sent.text {
             field.set_text("");
         }
@@ -1532,7 +1569,8 @@ impl Panel {
             return None;
         };
         let conversation = self.conversations.get(&turn.session)?;
-        if conversation.running.as_ref() != Some(turn)
+        if self.follow_up.as_ref() == Some(&turn.session)
+            || conversation.running.as_ref() != Some(turn)
             || conversation.auto_compaction.is_some()
             || (pane_focused
                 && self.shown

@@ -27,9 +27,23 @@ impl Panel {
                     return;
                 }
                 self.error = Some(failure(self.backend, error));
+                if self.follow_up_opening == Some(id) {
+                    self.follow_up_opening = None;
+                    self.follow_up_failed = true;
+                    return;
+                }
                 self.catalog_failed(id);
                 if self.opening.is_some_and(|opening| opening.request == id) {
                     self.opening = None;
+                }
+                if self
+                    .follow_up
+                    .as_ref()
+                    .and_then(|id| self.conversations.get(id))
+                    .and_then(|session| session.send_request.as_ref())
+                    .is_some_and(|sent| sent.id == id)
+                {
+                    self.follow_up_failed = true;
                 }
                 let mut trigger_deferred_send = false;
                 let selected = self.selected.clone();

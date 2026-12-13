@@ -684,7 +684,14 @@ impl App {
                         MenuEntry::Item(MenuCommand::DiffCopyToRight, on_hunk),
                     ]
                 } else {
-                    diff_menu(right, self.diff_caret_hunk().is_some(), blame)
+                    let mut menu = diff_menu(right, self.diff_caret_hunk().is_some(), blame);
+                    if self.diff_question_context().is_some() {
+                        menu.extend([
+                            MenuEntry::Separator,
+                            MenuEntry::Item(MenuCommand::AskAgent, true),
+                        ]);
+                    }
+                    menu
                 }
             }
             &MenuTarget::DiffGutter(id) => {
@@ -739,6 +746,15 @@ impl App {
                     movable,
                     doc.is_pinned(),
                 );
+                if self.preview_index() == Some(index) {
+                    menu.splice(
+                        0..0,
+                        [
+                            MenuEntry::Item(MenuCommand::KeepTab, true),
+                            MenuEntry::Separator,
+                        ],
+                    );
+                }
                 // 与当前标签、其他标签比较：这个标签不能比较时都没有；右键的就是当前标签时前一项
                 // 不可用，其他标签列在子菜单中。
                 if crate::app::editor::compare::comparable(doc) {

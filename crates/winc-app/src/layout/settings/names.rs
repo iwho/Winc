@@ -175,6 +175,8 @@ impl Setting {
             S::AiVerifyCertificate => "ai.verifyCertificate",
             S::TerminalModule => "terminal.enabled",
             S::AgentExpandProcess => "agent.expandProcess",
+            S::AgentShowPet => "agent.showPet",
+            S::AgentUserMessagePreviewLines => "agent.userMessagePreviewLines",
             S::RemoteModule => "remote.enabled",
             S::LspModule => "lsp.enabled",
             S::RemoteRememberPasswords => "remote.rememberPasswords",
@@ -456,6 +458,10 @@ impl Setting {
             Setting::LatexPath => t!("settings-latex-path"),
             Setting::TerminalModule => t!("settings-terminal-module"),
             Setting::AgentExpandProcess => t!("settings-agent-expand-process"),
+            Setting::AgentShowPet => t!("settings-agent-show-pet"),
+            Setting::AgentUserMessagePreviewLines => {
+                t!("settings-agent-user-message-preview-lines")
+            }
             Setting::RemoteModule => t!("settings-remote-module"),
             Setting::LspModule => t!("settings-lsp-module"),
             Setting::RemoteRememberPasswords => t!("settings-remote-remember-passwords"),

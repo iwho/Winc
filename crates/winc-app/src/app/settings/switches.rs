@@ -67,7 +67,7 @@ impl App {
             Setting::TreeIndentGuides => self.config.tree_show_indent_guides != Some(false),
             Setting::ExpandLongNames => !self.long_names_in_tooltip(),
             Setting::AutoReveal => self.auto_reveal(),
-            Setting::PreviewOnClick => self.config.preview_on_click == Some(true),
+            Setting::PreviewOnClick => self.preview_on_click(),
             Setting::RemoteImages => self.config.markdown_remote_images != Some(false),
             Setting::MarkdownFitTables => self.config.markdown_fit_tables == Some(true),
             Setting::MarkdownLineNumbers => self.config.markdown_line_numbers != Some(false),
@@ -106,6 +106,7 @@ impl App {
             Setting::GitCombinedDiff => self.config.git_combined_diff == Some(true),
             Setting::TerminalModule => self.terminal_enabled(),
             Setting::AgentExpandProcess => self.config.agent_expand_process.unwrap_or(true),
+            Setting::AgentShowPet => self.agent_pet_enabled(),
             Setting::RemoteModule => self.remote_enabled(),
             Setting::LspModule => self.lsp_enabled(),
             Setting::PluginsModule => self.plugins_enabled(),
@@ -234,7 +235,12 @@ impl App {
             Setting::TreeStickyScroll => self.config.tree_sticky_scroll = Some(on),
             Setting::TreeIndentGuides => self.config.tree_show_indent_guides = Some(on),
             Setting::AutoReveal => self.config.tree_auto_reveal = Some(on),
-            Setting::PreviewOnClick => self.config.preview_on_click = Some(on),
+            Setting::PreviewOnClick => {
+                self.config.preview_on_click = Some(on);
+                if !on {
+                    self.preview_tab = None;
+                }
+            }
             Setting::RemoteImages => self.config.markdown_remote_images = Some(on),
             Setting::MarkdownFitTables => self.config.markdown_fit_tables = Some(on),
             Setting::MarkdownLineNumbers => self.config.markdown_line_numbers = Some(on),
@@ -282,6 +288,7 @@ impl App {
             Setting::GitGenerateCommitMessage => self.config.git_generate_commit_message = Some(on),
             Setting::TerminalModule => self.config.terminal_enabled = Some(on),
             Setting::AgentExpandProcess => self.config.agent_expand_process = Some(on),
+            Setting::AgentShowPet => self.config.agent_show_pet = Some(on),
             Setting::RemoteModule => self.config.remote_enabled = Some(on),
             Setting::LspModule => self.config.lsp_enabled = Some(on),
             Setting::PluginsModule => self.config.plugins_enabled = Some(on),

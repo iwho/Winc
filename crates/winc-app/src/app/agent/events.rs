@@ -20,14 +20,16 @@ impl Panel {
                     self.auto_resume_request = None;
                     self.catalog_reset_pending();
                 } else {
-                    if let Some(selected) = self.selected.clone() {
-                        self.choose(selected);
-                        self.auto_resume_request = self
-                            .opening
-                            .filter(|opening| !opening.is_new)
-                            .map(|opening| opening.request);
-                    } else {
-                        self.new_conversation(false);
+                    if !self.in_follow_up() {
+                        if let Some(selected) = self.selected.clone() {
+                            self.choose(selected);
+                            self.auto_resume_request = self
+                                .opening
+                                .filter(|opening| !opening.is_new)
+                                .map(|opening| opening.request);
+                        } else {
+                            self.new_conversation(false);
+                        }
                     }
                     self.discover();
                     if self.backend == Backend::Codex {
@@ -51,6 +53,7 @@ impl Panel {
                 self.auto_resume_request = None;
                 self.provider = None;
                 self.connection = Connection::Unavailable;
+                self.follow_up_opening = None;
                 self.error = Some(failure(self.backend, error));
                 self.opening = None;
                 self.approvals.clear();
@@ -342,7 +345,17 @@ impl Panel {
                 if let Some(conv) = self.conversations.get_mut(&session) {
                     conv.modes = modes;
                     conv.mode = current;
-                    if let Some(target) = conv.pending_restore.mode.take() {
+                    if self.plan_only {
+                        if conv.pending_restore.mode_request.is_none()
+                            && !actions::conversation_in_plan(conv)
+                        {
+                            apply_mode = conv
+                                .modes
+                                .iter()
+                                .find(|mode| actions::is_plan_mode_option(mode))
+                                .map(|mode| mode.id.clone());
+                        }
+                    } else if let Some(target) = conv.pending_restore.mode.take() {
                         if conv.modes.iter().any(|mode| mode.id == target) {
                             if conv.mode.as_deref() != Some(target.as_str()) {
                                 conv.mode = Some(target.clone());
@@ -397,6 +410,13 @@ impl Panel {
             }
             event @ Event::SessionModels { .. } => self.handle_session_models(event),
             Event::Elicitation(elicit) => {
+                if self.follow_up.as_ref() == Some(&elicit.session) {
+                    self.submit(Command::AnswerElicitation {
+                        elicitation: elicit.id,
+                        response: winc_agent::ElicitationResponse::Decline,
+                    });
+                    return;
+                }
                 if let Some(known) = self
                     .elicitations
                     .iter_mut()

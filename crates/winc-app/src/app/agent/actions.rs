@@ -13,15 +13,23 @@ impl Panel {
     /// Returns whether Plan Mode is currently active for the selected conversation.
     pub(crate) fn plan_mode(&self) -> bool {
         if self.capabilities.plan_mode {
-            return self
-                .current()
-                .map_or(self.default_plan_mode, |session| session.plan_mode);
+            return self.plan_only
+                || self
+                    .current()
+                    .map_or(self.default_plan_mode, |session| session.plan_mode);
         }
-        self.current_mode().is_some_and(is_plan_mode_option)
+        if self.plan_only {
+            self.current().is_some_and(conversation_in_plan)
+        } else {
+            self.current_mode().is_some_and(is_plan_mode_option)
+        }
     }
 
     /// Explicitly sets Plan Mode on or off when supported by the backend.
     pub(super) fn set_plan_mode(&mut self, next: bool) -> bool {
+        if self.plan_only {
+            return next && self.plan_mode();
+        }
         if self.capabilities.plan_mode {
             self.default_plan_mode = next;
             if let Some(session) = self.current_mut() {
@@ -121,7 +129,9 @@ impl Panel {
 
     /// Returns whether `/review` is available for the active session.
     pub(crate) fn can_review(&self) -> bool {
-        self.connection == Connection::Ready
+        !self.plan_only
+            && !self.in_follow_up()
+            && self.connection == Connection::Ready
             && self.current().is_some_and(|session| {
                 session.loaded && session.running.is_none() && session.compact_request.is_none()
             })
@@ -247,6 +257,15 @@ impl App {
     }
 }
 
-fn is_plan_mode_option(mode: &ModeOption) -> bool {
+pub(super) fn conversation_in_plan(session: &Conversation) -> bool {
+    session.mode.as_deref().is_some_and(|id| {
+        session
+            .modes
+            .iter()
+            .any(|mode| mode.id == id && is_plan_mode_option(mode))
+    })
+}
+
+pub(super) fn is_plan_mode_option(mode: &ModeOption) -> bool {
     mode.id.eq_ignore_ascii_case("plan") || mode.name.eq_ignore_ascii_case("plan")
 }

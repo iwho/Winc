@@ -112,6 +112,7 @@ impl App {
                 }
             }
             Some(DropZone::Agent) => {
+                self.focus_agent_pane_at(x, y);
                 for path in &paths {
                     self.agent_drop_file(path);
                 }
@@ -196,6 +197,7 @@ impl App {
                 return;
             }
             DropZone::Agent => {
+                self.focus_agent_pane_at(x, y);
                 self.agent_drop_file(path);
                 return;
             }

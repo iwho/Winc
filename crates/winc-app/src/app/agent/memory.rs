@@ -31,6 +31,7 @@ impl Panel {
             .iter()
             .filter_map(|(id, session)| {
                 let protected = self.selected.as_deref() == Some(id.as_str())
+                    || self.follow_up.as_deref() == Some(id.as_str())
                     || !session.loaded
                     || (session.transcript.cards.is_empty() && session.turn_checkpoints.is_empty())
                     || session.running.is_some()

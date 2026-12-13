@@ -67,3 +67,39 @@ fn copy_and_paste_with_several_cursors() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn read_only_editor_caret_stays_visible_and_blinks_again_after_unlock() {
+    use std::time::Instant;
+
+    let dir = sample_folder("blink-read-only");
+    let mut app = app_with(&dir.join("short.rs"), false);
+    app.focus = Focus::Editor;
+    app.window.focused = true;
+    let id = app.editor.active().unwrap().id;
+
+    app.set_read_only(id, true);
+    for elapsed in [crate::app::BLINK, crate::app::BLINK * 3] {
+        app.blink.epoch = Instant::now() - elapsed;
+        app.blink.visible = false;
+        assert_eq!(app.tick(), None);
+        assert!(app.blink.visible);
+    }
+
+    app.set_read_only(id, false);
+    assert!(app.blink.visible);
+    assert_eq!(app.tick(), Some(app.blink.epoch + crate::app::BLINK));
+    app.blink.epoch = Instant::now() - crate::app::BLINK;
+    assert_eq!(app.tick(), Some(app.blink.epoch + crate::app::BLINK * 2));
+    assert!(!app.blink.visible);
+
+    app.set_read_only_all(true);
+    app.blink.epoch = Instant::now() - crate::app::BLINK;
+    assert_eq!(app.tick(), None);
+    assert!(app.blink.visible);
+    app.focus_changed(false);
+    assert_eq!(app.tick(), None);
+    assert!(!app.blink.visible);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

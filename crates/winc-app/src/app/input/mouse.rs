@@ -50,6 +50,13 @@ impl App {
         if button == MouseButton::Left {
             self.release_button();
         }
+        if matches!(self.pointer.drag, Drag::AgentPet(_)) {
+            if button == MouseButton::Left {
+                self.pointer.drag = Drag::None;
+                self.release_agent_pet();
+            }
+            return;
+        }
         if button == MouseButton::Left && self.release_settings_plugin_button() {
             self.finish_press(button);
             return;
@@ -202,15 +209,23 @@ impl App {
             && !self.overlays.picker.open
             && self.agent_rects().body.contains(x, y)
         {
-            let pixels = match delta {
-                MouseScrollDelta::LineDelta(_, lines) => -lines * 60.0,
+            let (dx, dy) = match delta {
+                MouseScrollDelta::LineDelta(x, y) => (-x * 60.0, -y * 60.0),
                 MouseScrollDelta::PixelDelta(p) => {
                     let scale =
                         (self.frame.renderer.as_ref()).map_or(1.0, |renderer| renderer.scale());
-                    -(p.y as f32) / scale
+                    (-(p.x as f32) / scale, -(p.y as f32) / scale)
                 }
             };
-            if self.scroll_agent(x, y, pixels) {
+            let (dx, dy) = if self
+                .agent_panel_at(x, y)
+                .is_some_and(|panel| panel.viewport.contains(x, y))
+            {
+                self.lock_wheel_direction(dx, dy, matches!(delta, MouseScrollDelta::PixelDelta(_)))
+            } else {
+                (dx, dy)
+            };
+            if self.scroll_agent(x, y, dx, dy) {
                 return;
             }
         }

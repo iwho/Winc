@@ -38,6 +38,14 @@ impl App {
         self.ime.field_preedit.is_empty() && !cmd && self.agent_completion_key(key)
     }
 
+    pub(super) fn dismiss_agent(&mut self) {
+        if self.agent_split.open {
+            self.toggle_agent_split();
+        } else {
+            self.toggle_agent();
+        }
+    }
+
     /// Handles keyboard input when focus is inside the Agent panel.
     pub(in crate::app) fn on_key_agent(&mut self, event: &KeyEvent, base: &str, cmd: bool) {
         if event.logical_key == Key::Named(NamedKey::Enter) && self.ime.field_preedit.is_empty() {
@@ -71,7 +79,9 @@ impl App {
         } else if event.logical_key == Key::Named(NamedKey::Escape)
             && self.ime.field_preedit.is_empty()
         {
-            self.toggle_agent();
+            if !event.repeat {
+                self.dismiss_agent();
+            }
         } else if self.ime.field_preedit.is_empty()
             && matches!(
                 event.logical_key,

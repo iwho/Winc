@@ -21,7 +21,7 @@ menu-window-enter-full-screen = Enter Full Screen
 menu-window-minimize = Minimize
 menu-window-zoom = Zoom
 menu-window-bring-all-to-front = Bring All to Front
-menu-window-cycle-project = Cycle Project Windows
+menu-window-cycle-project = Switch to Previous Project Window
 
 ## Status bar menus
 
@@ -116,6 +116,7 @@ menu-run-in-terminal = Run in Terminal
 menu-close-tabs-right = Close Tabs to the Right
 menu-close-tabs-left = Close Tabs to the Left
 menu-close-saved-tabs = Close Saved Tabs
+menu-keep-tab = Keep Tab
 menu-compare-selected = Compare Selected Files
 menu-compare = Compare
 menu-compare-with-clipboard = Compare with Clipboard

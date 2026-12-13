@@ -4,7 +4,7 @@
 use super::*;
 
 #[test]
-fn project_window_cycle_starts_with_the_last_active_and_wraps() {
+fn project_window_shortcut_toggles_with_the_last_active() {
     let mut winc = Winc::new(None, None);
     let projects: Vec<_> = (0..3)
         .map(|index| {
@@ -24,13 +24,19 @@ fn project_window_cycle_starts_with_the_last_active_and_wraps() {
     for key in [a, c, empty, b] {
         winc.activate(key);
     }
-    for expected in [c, a, b, c] {
+    for expected in [c, b, c, b] {
         winc.cycle_project_windows();
         assert_eq!(winc.active_key(), Some(expected));
         // AppKit sends a focus event after the programmatic switch.
         winc.activate(expected);
     }
-    winc.activate(b);
+    winc.activate(a);
+    winc.cycle_project_windows();
+    assert_eq!(winc.active_key(), Some(b));
+    winc.cycle_project_windows();
+    assert_eq!(winc.active_key(), Some(a));
+
+    winc.windows.retain(|slot| slot.key != b);
     winc.cycle_project_windows();
     assert_eq!(winc.active_key(), Some(c));
     for (_, path) in projects {

@@ -509,10 +509,9 @@ impl App {
     /// 返回鼠标所在输入框对应的焦点；只考虑正在显示的输入框。
     pub(in crate::app) fn field_at(&self, x: f32, y: f32) -> Option<Focus> {
         if self
-            .agent
-            .iter()
-            .filter(|panel| panel.shown && panel.rects.body.w > 0.0)
-            .any(|panel| {
+            .agent_panel_at(x, y)
+            .filter(|panel| panel.shown && self.agent_rects().body.contains(x, y))
+            .is_some_and(|panel| {
                 panel.field.view.area.contains(x, y)
                     || (panel.tab == crate::app::agent::Tab::Chat
                         && panel

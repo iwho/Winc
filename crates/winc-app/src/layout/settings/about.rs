@@ -1,4 +1,4 @@
-//! 「关于」页的几何与内容：产品信息、版本号与各链接。
+//! 「关于」页的几何与内容：产品信息、版本号、构建时间与各链接。
 
 use winc_i18n::t;
 
@@ -19,7 +19,7 @@ pub const LINK_ICON_W: f32 = 6.0 + 9.0;
 /// 以及没有打开目录时的窗口标题中。命令行命令仍是小写的 `winc`。
 pub const PRODUCT_NAME: &str = "Winc";
 
-/// 「关于」页顶部产品信息的各部分：图标、名称所在的行、版本号所在的行，水平居中。
+/// 「关于」页顶部产品信息的各部分：图标、名称、版本号与构建时间所在的行，水平居中。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ProductParts {
     /// 产品图标，边长 [`SETTINGS_LOGO`]。
@@ -28,6 +28,8 @@ pub struct ProductParts {
     pub name: Rect,
     /// 版本号所在的行。
     pub version: Rect,
+    /// 构建时间所在的行。
+    pub build_time: Rect,
 }
 
 impl ProductParts {
@@ -37,10 +39,12 @@ impl ProductParts {
         let logo = Rect::new(x, row.y + 20.0, SETTINGS_LOGO, SETTINGS_LOGO);
         let name = Rect::new(row.x, logo.bottom() + 10.0, row.w, 28.0);
         let version = Rect::new(row.x, name.bottom() + 2.0, row.w, 24.0);
+        let build_time = Rect::new(row.x, version.bottom(), row.w, 24.0);
         ProductParts {
             logo,
             name,
             version,
+            build_time,
         }
     }
 
@@ -56,6 +60,11 @@ impl ProductParts {
 /// 返回「关于」页顶部版本号一行的文字，例如「版本 0.1.368 (arm64)」。
 pub fn version_line() -> String {
     t!("settings-version-line", version = version_label())
+}
+
+/// 返回「关于」页顶部的构建时间，使用 UTC。
+pub fn build_time_line() -> String {
+    t!("settings-build-time", timestamp = env!("WINC_BUILD_TIME"))
 }
 
 /// 返回「关于」页最下方的版权与许可声明，许可证取自 `Cargo.toml` 的 `license`。

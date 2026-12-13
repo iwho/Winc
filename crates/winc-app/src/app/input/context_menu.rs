@@ -226,6 +226,8 @@ pub enum MenuCommand {
     CloseLeft,
     /// 关闭所有没有未保存修改的标签。
     CloseSaved,
+    KeepTab,
+    AskAgent,
     CloseAll,
     /// Agent 顶部的工作区标签：关闭这个工作区。
     RenameWorkspace,

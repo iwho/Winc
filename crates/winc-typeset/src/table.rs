@@ -112,7 +112,7 @@ impl Cx<'_, '_> {
                 cell_x += w;
             }
             let row_h = row_h.max(base * 1.5) + pad_y * 2.0;
-            // 表头铺底色（上方两角与外框同为圆角），与正文各行区分；正文各行之间只有横线。
+            // 表头铺底色（上方两角与外框同为圆角），与正文各行区分。
             if head && r == 0 {
                 out.insert(
                     start,
@@ -122,12 +122,34 @@ impl Cx<'_, '_> {
                         radii: [TABLE_RADIUS, TABLE_RADIUS, 0.0, 0.0],
                     },
                 );
+            } else if let Some(color) = self.colors.table_stripe
+                && (r - usize::from(head)) % 2 == 1
+            {
+                let bottom = if r + 1 == rows.len() {
+                    TABLE_RADIUS
+                } else {
+                    0.0
+                };
+                out.insert(
+                    start,
+                    Item::Corners {
+                        rect: Rect::new(x, top, total, row_h),
+                        color,
+                        radii: [0.0, 0.0, bottom, bottom],
+                    },
+                );
             }
             top += row_h;
             lines.push(top);
         }
-        // 边框：圆角的外框，行之间一道横线；列之间不画竖线，按单元格的内边距区分各列。
-        for &line_y in &lines[1..lines.len() - 1] {
+        // 保留圆角外框。使用隔行底色时，只在表头下面画一道横线。
+        let separators = lines.get(1..lines.len() - 1).unwrap_or_default();
+        let count = if self.colors.table_stripe.is_some() {
+            usize::from(head)
+        } else {
+            separators.len()
+        };
+        for &line_y in separators.iter().take(count) {
             out.push(Item::Fill {
                 rect: Rect::new(x + 1.0, line_y, total - 2.0, 1.0),
                 color: self.colors.table_line,
@@ -306,4 +328,95 @@ pub(super) fn cell_content(segment: &str, caret: usize) -> Option<std::ops::Rang
     let at = caret.clamp(head, tail);
     let start = if at <= lead { head } else { lead };
     Some(start..trail.max(at))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, HashSet};
+    use std::path::PathBuf;
+
+    use cpui_render::{Color, FontKind, Renderer};
+
+    use super::*;
+
+    #[test]
+    fn striped_tables_shade_alternate_body_rows_and_only_separate_the_header() {
+        let text = Color::hex(0x202020);
+        let accent = Color::hex(0x3574f0);
+        let stripe = Color::hex(0xececec);
+        let parsed = winc_preview::markdown::parse(
+            "| Header |\n|---|\n| One |\n| Two |\n| Three |\n| Four |\n",
+        );
+        let mut renderer = Renderer::offscreen(800.0, 600.0, 1.0, Color::hex(0xffffff)).unwrap();
+        let toggled = HashSet::new();
+        let images = HashMap::new();
+        let mut memo = Memo::default();
+        let mut laid = Vec::new();
+        renderer.draw(|frame| {
+            let mut cx = Cx {
+                frame,
+                base: 16.0,
+                prose: FontKind::Ui,
+                token: &|_| Color::hex(0x0000ff),
+                surface: Color::hex(0xffffff),
+                accent,
+                colors: Colors::new(text, Color::hex(0x808080), accent, false)
+                    .with_table_stripes(stripe),
+                dark: false,
+                images: &images,
+                image_path: &|url| (!images.is_empty()).then(|| PathBuf::from(url)),
+                wanted: Vec::new(),
+                memo: &mut memo,
+                toggled: &toggled,
+                text: String::new(),
+                chars: 0,
+                raw: None,
+                cell: None,
+                preedit: false,
+                heading_number: None,
+                line_numbers: false,
+                code_header: 0.0,
+                tall: f32::INFINITY,
+                repeat: 0,
+                toggles: HashMap::new(),
+                bleed: (0.0, 0.0),
+            };
+            let env = Env {
+                color: text,
+                depth: 0,
+            };
+            for block in &parsed.blocks {
+                let mut out = Out::default();
+                let flow = cx.block(block, 0.0, 0.0, 600.0, env, &mut out);
+                laid.push((out, flow.height));
+            }
+        });
+        let items = &laid[0].0.items;
+        let stripes: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Corners { rect, color, radii } if *color == stripe => Some((*rect, *radii)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stripes.len(), 2);
+        assert_eq!(stripes[0].1, [0.0; 4]);
+        assert_eq!(stripes[1].1, [0.0, 0.0, TABLE_RADIUS, TABLE_RADIUS]);
+        let (table, rows) = items
+            .iter()
+            .find_map(|item| match item {
+                Item::Table { rect, rows, .. } => Some((rect, rows)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(stripes[0].0.y, table.y + rows[0] + rows[1]);
+        assert_eq!(stripes[1].0.y, table.y + rows[..4].iter().sum::<f32>());
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| matches!(item, Item::Fill { .. }))
+                .count(),
+            1
+        );
+    }
 }

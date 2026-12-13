@@ -392,7 +392,6 @@ impl App {
     ///
     /// 窗口尺寸、面板宽度、标签或预览状态变化后调用；面板跟着焦点关闭也在这一步完成。
     pub(crate) fn relayout(&mut self) {
-        self.sync_agent_guard();
         if self.snippet.is_some() {
             self.sync_snippet();
         }
@@ -463,6 +462,8 @@ impl App {
 
         self.place_git_panel();
         self.layout_agent();
+        // 审阅锁按侧边栏实际画出来的结果决定，放在 `layout_agent` 之后。
+        self.sync_agent_guard();
         self.place_terminal();
         self.place_docked_outline();
         self.place_window_controls();
@@ -1179,6 +1180,7 @@ pub struct WindowState {
     /// 建窗口时按桌面的设置确定（Linux 上见 `crate::gnome`），设置变化时更新。
     pub(in crate::app) buttons: WindowControls,
     pub(crate) focused: bool,
+    pub(crate) unread_agent_completion: bool,
     /// 窗口是否已关闭（隐藏）而应用仍在运行。
     ///
     /// macOS 上关闭窗口不退出应用，点击程序坞中的图标时重新显示窗口。
@@ -1234,6 +1236,7 @@ impl Default for WindowState {
             controls: false,
             buttons: WindowControls::default(),
             focused: true,
+            unread_agent_completion: false,
             hidden: false,
             settings_only: false,
             frame: None,

@@ -358,6 +358,8 @@ pub(super) enum Reply {
     Initialize,
     Account,
     Session,
+    ReadOnlyConfig,
+    ReadOnlySession,
     Resume,
     Recent(Session),
     Older(String),
@@ -389,6 +391,7 @@ struct PendingApproval {
 pub(super) struct Protocol {
     approvals: HashMap<u64, PendingApproval>,
     loaded: HashSet<String>,
+    read_only: HashSet<String>,
     commentary: HashSet<(TurnKey, String)>,
     // Some servers send the file item before its approval request, others publish a patch update.
     file_reviews: HashMap<(TurnKey, String), String>,
@@ -407,7 +410,12 @@ impl Protocol {
                 json!({"cwd": root, "approvalPolicy": "on-request", "approvalsReviewer": "user", "sandbox": "workspace-write"}),
                 Reply::Session,
             ),
-            Command::Resume(session) => (
+            Command::NewReadOnlySession => (
+                "config/read",
+                json!({"cwd": root, "includeLayers": false}),
+                Reply::ReadOnlyConfig,
+            ),
+            Command::Resume(session) if !self.read_only.contains(&session) => (
                 "thread/resume",
                 json!({
                     "threadId": session, "cwd": root, "excludeTurns": true,
@@ -446,7 +454,17 @@ impl Protocol {
                 plan_mode,
             } if self.loaded.contains(&session) => {
                 use crate::PermissionMode;
-                let (approval, reviewer, sandbox, wire_text) = if plan_mode {
+                let (approval, reviewer, sandbox, wire_text) = if self.read_only.contains(&session)
+                {
+                    (
+                        "never",
+                        "user",
+                        json!({"type": "readOnly", "networkAccess": false}),
+                        format!(
+                            "Answer the user's question about the code. Use read-only inspection when needed. Do not perform changes.\n\n{text}"
+                        ),
+                    )
+                } else if plan_mode {
                     let wire_text = if text.trim().is_empty() {
                         "Plan mode: analyze the workspace and propose a clear step-by-step plan without modifying files.".to_owned()
                     } else {
@@ -505,7 +523,7 @@ impl Protocol {
                 json!({"threadId": session}),
                 Reply::ArchiveSession(session),
             ),
-            Command::ForkSession(session) => (
+            Command::ForkSession(session) if !self.read_only.contains(&session) => (
                 "thread/fork",
                 json!({
                     "threadId": session, "cwd": root,
@@ -514,7 +532,9 @@ impl Protocol {
                 }),
                 Reply::ForkSession,
             ),
-            Command::Review { session, target } if self.loaded.contains(&session) => {
+            Command::Review { session, target }
+                if self.loaded.contains(&session) && !self.read_only.contains(&session) =>
+            {
                 let target = match target {
                     ReviewTarget::UncommittedChanges => json!({"type": "uncommittedChanges"}),
                     ReviewTarget::BaseBranch(branch) => {
@@ -561,7 +581,8 @@ impl Protocol {
                     .ok_or(Failure::Rejected(-32602))?;
                 if Instant::now() >= pending.expires
                     || !pending.decisions.contains(&decision)
-                    || decision.grants() && !pending.reviewable
+                    || decision.grants()
+                        && (!pending.reviewable || self.read_only.contains(&pending.turn.session))
                 {
                     return Err(Failure::Rejected(-32602));
                 }
@@ -590,6 +611,40 @@ impl Protocol {
         Ok((request(id, method, params), Some(reply)))
     }
 
+    pub(super) fn start_read_only(id: u64, result: &Value, root: &Path) -> Option<Value> {
+        let config = result["config"].as_object()?;
+        let mut overrides = serde_json::Map::new();
+        for section in ["mcp_servers", "plugins"] {
+            if let Some(entries) = config.get(section).and_then(Value::as_object) {
+                let disabled = entries.keys().map(|name| {
+                    // The App Server validates the transport even for disabled servers.
+                    let entry = if section == "mcp_servers" {
+                        json!({"enabled": false, "command": "winc-disabled-mcp"})
+                    } else {
+                        json!({"enabled": false})
+                    };
+                    (name.clone(), entry)
+                });
+                overrides.insert(section.into(), Value::Object(disabled.collect()));
+            }
+        }
+        overrides.insert(
+            "features".into(),
+            json!({
+                "apps": false, "codex_hooks": false, "multi_agent": false,
+                "multi_agent_v2": {"enabled": false}, "plugins": false
+            }),
+        );
+        Some(request(
+            id,
+            "thread/start",
+            json!({
+                "cwd": root, "approvalPolicy": "never", "sandbox": "read-only",
+                "ephemeral": true, "config": overrides,
+            }),
+        ))
+    }
+
     pub(super) fn reply(
         &mut self,
         id: u64,
@@ -602,10 +657,22 @@ impl Protocol {
             Reply::Account => Event::Ready {
                 login_required: result["requiresOpenaiAuth"] == true && result["account"].is_null(),
             },
-            Reply::Session => {
+            Reply::Session | Reply::ReadOnlySession => {
+                let read_only = matches!(reply, Reply::ReadOnlySession);
+                if read_only
+                    && (result["thread"]["ephemeral"] != true
+                        || result["approvalPolicy"] != "never"
+                        || result["sandbox"]["type"] != "readOnly")
+                {
+                    return None;
+                }
                 let session = self.opened(result, root)?;
+                if read_only {
+                    self.read_only.insert(session.id.clone());
+                }
                 Event::SessionOpened(id, session, Vec::new(), None)
             }
+            Reply::ReadOnlyConfig => return None,
             Reply::Recent(session) => {
                 let (turns, next) = turns_page(&session.id, result)?;
                 Event::SessionOpened(id, session, turns, next)
@@ -952,6 +1019,13 @@ impl Protocol {
             return Some(
                 json!({"id": id, "error": {"code": -32000, "message": "Approval unavailable"}}),
             );
+        }
+        if self.read_only.contains(&turn.session) {
+            let result = match kind {
+                ApprovalKind::Permissions => json!({"permissions": {}, "scope": "turn"}),
+                _ => json!({"decision": "decline"}),
+            };
+            return Some(json!({"id": id, "result": result}));
         }
         let permission = &params["permissions"];
         let (details, reviewable) = match kind {
