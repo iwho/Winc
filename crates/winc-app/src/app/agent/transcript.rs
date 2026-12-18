@@ -24,13 +24,11 @@ pub(crate) struct Card {
     pub(crate) process_expanded: Option<bool>,
     pub(crate) turn_finished: bool,
     pub(crate) turn_elapsed: Option<Duration>,
-    /// 用户是否手动切换过卡片的展开状态（若切换过，命令成功或流式结束不再强行覆盖）。
-    pub(crate) user_toggled: bool,
     /// 长命令输出是否已切换到完整显示模式。
     pub(crate) show_all_output: bool,
     /// 命令卡片内部输出视口的当前纵向滚动偏移（逻辑像素）。
     pub(crate) output_scroll: f32,
-    /// 命令输出增量更新或失败展开时是否继续贴紧输出底部。
+    /// 命令卡片展开后输出增量更新时是否继续贴紧输出底部。
     pub(crate) output_follow: bool,
     /// 本地记录命令卡片开始执行的时间点，供未上报 `durationMs` 的后端兜底计算耗时。
     pub(crate) started_at: Option<Instant>,
@@ -60,7 +58,6 @@ impl Card {
             process_expanded: None,
             turn_finished: false,
             turn_elapsed: None,
-            user_toggled: false,
             show_all_output: false,
             output_scroll: 0.0,
             output_follow: true,
@@ -78,18 +75,6 @@ impl Card {
 
     pub(crate) fn command_failed(&self) -> bool {
         self.item.status == "failed" || self.item.exit_code.is_some_and(|code| code != 0)
-    }
-
-    pub(crate) fn command_running(&self) -> bool {
-        !self.done && (self.item.status.is_empty() || self.item.status == "inProgress")
-    }
-
-    pub(crate) fn command_live_tail(&self) -> bool {
-        self.is_command_card()
-            && !self.expanded
-            && !self.user_toggled
-            && self.command_running()
-            && !self.item.output.is_empty()
     }
 
     pub(crate) fn command_duration_ms(&self) -> Option<u64> {
@@ -570,8 +555,7 @@ impl Transcript {
                 DeltaKind::Output => {
                     let before = card.item.output.len();
                     append(&mut card.item.output, text, MAX_OUTPUT);
-                    card.dirty |= (card.expanded || card.command_live_tail())
-                        && card.item.output.len() != before;
+                    card.dirty |= card.expanded && card.item.output.len() != before;
                 }
             }
         });

@@ -244,7 +244,6 @@ impl Panel {
                         .update(turn, item.id.clone(), item.kind, |card| {
                             let mut item = item;
                             let was_done = card.done;
-                            let was_live_tail = card.command_live_tail();
                             let kind_changed = card.item.kind != item.kind;
                             let output_changed =
                                 !item.output.is_empty() && card.item.output != item.output;
@@ -283,30 +282,21 @@ impl Panel {
                                 if !was_done {
                                     card.started_at.get_or_insert_with(Instant::now);
                                 }
-                                if !was_done && card.done {
-                                    if card.item.duration_ms.is_none() && card.elapsed_ms.is_none()
-                                    {
-                                        card.elapsed_ms = card
-                                            .started_at
-                                            .map(|start| start.elapsed().as_millis() as u64);
-                                    }
-                                    if !card.user_toggled {
-                                        if card.command_failed() {
-                                            card.expanded = true;
-                                            card.output_follow = true;
-                                        } else {
-                                            card.expanded = false;
-                                        }
-                                    }
+                                if !was_done
+                                    && card.done
+                                    && card.item.duration_ms.is_none()
+                                    && card.elapsed_ms.is_none()
+                                {
+                                    card.elapsed_ms = card
+                                        .started_at
+                                        .map(|start| start.elapsed().as_millis() as u64);
                                 }
                             }
-                            let now_live_tail = card.command_live_tail();
                             card.dirty |= kind_changed
                                 || text_changed
                                 || meta_changed
                                 || (was_done != card.done && card.is_command_card())
-                                || (was_live_tail != now_live_tail)
-                                || ((card.expanded || now_live_tail) && output_changed);
+                                || (card.expanded && output_changed);
                         });
                     if smooth_session && !buffered {
                         session.transcript.arm_smooth_follow();

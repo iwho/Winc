@@ -1601,7 +1601,6 @@ impl App {
                         && let Some(card) = chat.card_mut(index)
                     {
                         card.expanded = !card.expanded;
-                        card.user_toggled = true;
                         card.dirty = true;
                         if card.expanded && card.is_command_card() {
                             card.output_follow = true;

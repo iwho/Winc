@@ -9,7 +9,6 @@ use cpui_render::{Color, Font, Frame, Rect};
 use super::markdown::{draw_copy_icon, link_hit};
 use super::*;
 
-pub(super) const LIVE_TAIL_MAX_LINES: usize = 5;
 pub(super) const EXPANDED_OUTPUT_MAX_LINES: usize = 10;
 const BOX_RADIUS: f32 = 5.0;
 const BOX_PAD_X: f32 = 8.0;
@@ -34,7 +33,6 @@ pub(super) struct StyledLine {
 }
 
 pub(super) struct CommandBody {
-    pub(super) live_tail: bool,
     pub(super) font_size: f32,
     pub(super) line_h: f32,
     pub(super) prompt_w: f32,
@@ -471,38 +469,9 @@ pub(super) fn relative_cwd(root: Option<&Path>, cwd: Option<&Path>) -> Option<St
 pub(super) fn layout(frame: &mut Frame<'_>, app: &App, card: &Card, width: f32) -> CommandBody {
     let font_size = command_font_size(app);
     let line_h = command_line_height(font_size);
-    let live_tail = card.command_live_tail();
     let prompt_w = frame
         .measure_compat(AgentFont::Mono, font_size, "$ ")
         .ceil();
-
-    if live_tail {
-        let inner_w = (width - BOX_PAD_X * 2.0).max(font_size);
-        let mut output_lines =
-            parse_and_wrap_output(frame, app, &card.item.output, inner_w, font_size);
-        let total_output_lines = output_lines.len();
-        if output_lines.len() > LIVE_TAIL_MAX_LINES {
-            let drop = output_lines.len() - LIVE_TAIL_MAX_LINES;
-            output_lines.drain(..drop);
-        }
-        let output_viewport_h = BOX_PAD_Y * 2.0 + output_lines.len().max(1) as f32 * line_h;
-        return CommandBody {
-            live_tail: true,
-            font_size,
-            line_h,
-            prompt_w,
-            cmd_box_h: 0.0,
-            command_lines: Vec::new(),
-            total_output_lines,
-            has_output: true,
-            has_footer: false,
-            output_box_h: output_viewport_h,
-            output_viewport_h,
-            output_max_scroll: 0.0,
-            output_lines,
-            height: output_viewport_h,
-        };
-    }
 
     let cmd_room = (width - BOX_PAD_X * 2.0 - prompt_w).max(font_size);
     let command_lines = highlight_shell_lines(frame, app, &card.item.text, cmd_room, font_size);
@@ -510,7 +479,6 @@ pub(super) fn layout(frame: &mut Frame<'_>, app: &App, card: &Card, width: f32) 
 
     if card.item.output.is_empty() {
         return CommandBody {
-            live_tail: false,
             font_size,
             line_h,
             prompt_w,
@@ -542,7 +510,6 @@ pub(super) fn layout(frame: &mut Frame<'_>, app: &App, card: &Card, width: f32) 
     let output_box_h = SUB_HEADER_H + output_viewport_h + if has_footer { FOOTER_H } else { 0.0 };
 
     CommandBody {
-        live_tail: false,
         font_size,
         line_h,
         prompt_w,
@@ -836,30 +803,24 @@ pub(super) fn draw(
         p.border.alpha(0.65)
     };
 
-    if !body.live_tail {
-        let cmd_rect = Rect::new(x, top, width, body.cmd_box_h);
-        draw_command_strip(
-            actions,
-            body,
-            cmd_rect,
-            clip,
-            card,
-            ordinal,
-            workspace_root,
-            copied,
-            text,
-        );
-    }
+    let cmd_rect = Rect::new(x, top, width, body.cmd_box_h);
+    draw_command_strip(
+        actions,
+        body,
+        cmd_rect,
+        clip,
+        card,
+        ordinal,
+        workspace_root,
+        copied,
+        text,
+    );
 
     if !body.has_output {
         return;
     }
 
-    let out_top = if body.live_tail {
-        top
-    } else {
-        top + body.cmd_box_h + BOX_GAP
-    };
+    let out_top = top + body.cmd_box_h + BOX_GAP;
     let out_rect = Rect::new(x, out_top, width, body.output_box_h);
     surface(
         actions.frame,
@@ -870,106 +831,103 @@ pub(super) fn draw(
         clip,
     );
 
-    let sub_header = if body.live_tail { 0.0 } else { SUB_HEADER_H };
-    if !body.live_tail {
-        let header_bg = p.text.alpha(if p.dark { 0.045 } else { 0.035 });
-        let header_rect = Rect::new(
+    let header_bg = p.text.alpha(if p.dark { 0.045 } else { 0.035 });
+    let header_rect = Rect::new(
+        out_rect.x + 1.0,
+        out_rect.y + 1.0,
+        (out_rect.w - 2.0).max(0.0),
+        SUB_HEADER_H - 1.0,
+    );
+    actions.frame.rect_corners_compat(
+        header_rect,
+        header_bg,
+        [BOX_RADIUS - 1.0, BOX_RADIUS - 1.0, 0.0, 0.0],
+        clip,
+    );
+    actions.frame.rect_clipped_compat(
+        Rect::new(
             out_rect.x + 1.0,
-            out_rect.y + 1.0,
+            out_rect.y + SUB_HEADER_H,
             (out_rect.w - 2.0).max(0.0),
-            SUB_HEADER_H - 1.0,
-        );
-        actions.frame.rect_corners_compat(
-            header_rect,
-            header_bg,
-            [BOX_RADIUS - 1.0, BOX_RADIUS - 1.0, 0.0, 0.0],
-            clip,
-        );
-        actions.frame.rect_clipped_compat(
-            Rect::new(
-                out_rect.x + 1.0,
-                out_rect.y + SUB_HEADER_H,
-                (out_rect.w - 2.0).max(0.0),
-                1.0,
-            ),
-            p.border.alpha(0.45),
-            0.0,
-            clip,
-        );
+            1.0,
+        ),
+        p.border.alpha(0.45),
+        0.0,
+        clip,
+    );
 
-        let btn_h = 17.0;
-        let btn_y = out_rect.y + (SUB_HEADER_H - btn_h) / 2.0;
-        let mut right = out_rect.right() - 5.0;
+    let btn_h = 17.0;
+    let btn_y = out_rect.y + (SUB_HEADER_H - btn_h) / 2.0;
+    let mut right = out_rect.right() - 5.0;
 
-        let open_label = t!("agent-open-output");
-        let open_w = actions
-            .frame
-            .measure_compat(AgentFont::Ui, actions.app.fonts.ui_small, open_label)
-            .ceil()
-            + 12.0;
-        let open_rect = Rect::new(right - open_w, btn_y, open_w, btn_h);
+    let open_label = t!("agent-open-output");
+    let open_w = actions
+        .frame
+        .measure_compat(AgentFont::Ui, actions.app.fonts.ui_small, open_label)
+        .ceil()
+        + 12.0;
+    let open_rect = Rect::new(right - open_w, btn_y, open_w, btn_h);
+    draw_chip_button(
+        actions,
+        open_rect,
+        clip,
+        open_label,
+        Hit::OpenCommandOutput(ordinal),
+        false,
+        false,
+    );
+    right = open_rect.x - 4.0;
+
+    let out_copied = matches!(copied, Some(CopiedTarget::CommandOutput(id)) if *id == ordinal);
+    let copy_label = if out_copied {
+        t!("agent-copied")
+    } else {
+        t!("agent-copy-output")
+    };
+    let copy_w = actions
+        .frame
+        .measure_compat(AgentFont::Ui, actions.app.fonts.ui_small, copy_label)
+        .ceil()
+        + 24.0;
+    if right - copy_w > out_rect.x + 12.0 {
+        let copy_rect = Rect::new(right - copy_w, btn_y, copy_w, btn_h);
         draw_chip_button(
             actions,
-            open_rect,
+            copy_rect,
             clip,
-            open_label,
-            Hit::OpenCommandOutput(ordinal),
-            false,
-            false,
+            copy_label,
+            Hit::CopyCommandOutput(ordinal),
+            out_copied,
+            true,
         );
-        right = open_rect.x - 4.0;
+        right = copy_rect.x - 6.0;
+    }
 
-        let out_copied = matches!(copied, Some(CopiedTarget::CommandOutput(id)) if *id == ordinal);
-        let copy_label = if out_copied {
-            t!("agent-copied")
-        } else {
-            t!("agent-copy-output")
-        };
-        let copy_w = actions
-            .frame
-            .measure_compat(AgentFont::Ui, actions.app.fonts.ui_small, copy_label)
-            .ceil()
-            + 24.0;
-        if right - copy_w > out_rect.x + 12.0 {
-            let copy_rect = Rect::new(right - copy_w, btn_y, copy_w, btn_h);
-            draw_chip_button(
-                actions,
-                copy_rect,
-                clip,
-                copy_label,
-                Hit::CopyCommandOutput(ordinal),
-                out_copied,
-                true,
-            );
-            right = copy_rect.x - 6.0;
-        }
-
-        let lines_text = t!("agent-command-lines", count = body.total_output_lines);
-        let summary = format!("{} · {lines_text}", t!("agent-command-output"));
-        let sum_room = (right - (out_rect.x + BOX_PAD_X)).max(0.0);
-        if sum_room > 20.0 {
-            let shown = ellipsize(
-                actions.frame,
-                &summary,
-                actions.app.fonts.ui_small,
-                sum_room,
-            );
-            let title_rect = Rect::new(out_rect.x + BOX_PAD_X, out_rect.y, sum_room, SUB_HEADER_H);
-            ui_text_small(
-                actions.frame,
-                actions.app,
-                title_rect.x,
-                title_rect,
-                &shown,
-                p.text_muted,
-                title_rect.intersect(clip),
-            );
-        }
+    let lines_text = t!("agent-command-lines", count = body.total_output_lines);
+    let summary = format!("{} · {lines_text}", t!("agent-command-output"));
+    let sum_room = (right - (out_rect.x + BOX_PAD_X)).max(0.0);
+    if sum_room > 20.0 {
+        let shown = ellipsize(
+            actions.frame,
+            &summary,
+            actions.app.fonts.ui_small,
+            sum_room,
+        );
+        let title_rect = Rect::new(out_rect.x + BOX_PAD_X, out_rect.y, sum_room, SUB_HEADER_H);
+        ui_text_small(
+            actions.frame,
+            actions.app,
+            title_rect.x,
+            title_rect,
+            &shown,
+            p.text_muted,
+            title_rect.intersect(clip),
+        );
     }
 
     let vp_rect = Rect::new(
         out_rect.x + 1.0,
-        out_rect.y + sub_header,
+        out_rect.y + SUB_HEADER_H,
         (out_rect.w - 2.0).max(0.0),
         body.output_viewport_h,
     );

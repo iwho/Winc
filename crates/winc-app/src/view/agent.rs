@@ -711,7 +711,6 @@ pub(crate) struct CardLayout {
     palette: std::sync::Arc<crate::theme::Palette>,
     expanded: bool,
     show_all_output: bool,
-    live_tail: bool,
     user_overflow: bool,
     user_preview_rows: usize,
     body: Body,
@@ -803,7 +802,6 @@ fn wrap_lines(
 
 fn compact_tool_card(card: &Card) -> bool {
     !card.expanded
-        && !card.command_live_tail()
         && matches!(
             card.item.kind,
             ItemKind::Command
@@ -871,7 +869,6 @@ fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
         0
     };
     let layout = card.layout.as_ref();
-    let live_tail = card.command_live_tail();
     let same_geometry = layout.is_some_and(|layout| {
         layout.width == width
             && layout.size == app.fonts.ui
@@ -881,9 +878,7 @@ fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
     if same_geometry
         && !card.dirty
         && layout.is_some_and(|layout| {
-            layout.expanded == card.expanded
-                && layout.show_all_output == card.show_all_output
-                && layout.live_tail == live_tail
+            layout.expanded == card.expanded && layout.show_all_output == card.show_all_output
         })
     {
         return;
@@ -909,7 +904,7 @@ fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
             content_width,
             previous.unwrap_or_default(),
         ))
-    } else if card.is_command_card() && (card.expanded || live_tail) {
+    } else if card.is_command_card() && card.expanded {
         Body::Command(command::layout(frame, app, card, content_width))
     } else if let Some(plan_body) = (card.item.kind == ItemKind::Plan)
         .then(|| plan::layout(frame, app, &card.item.text, content_width, card.expanded))
@@ -993,7 +988,6 @@ fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
         palette: app.palette.clone(),
         expanded: card.expanded,
         show_all_output: card.show_all_output,
-        live_tail,
         user_overflow,
         user_preview_rows,
         body,

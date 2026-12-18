@@ -1929,7 +1929,7 @@ fn background_agent_completion_marks_its_project_until_the_window_is_focused() {
 }
 
 #[test]
-fn command_card_supports_live_tail_failure_auto_expand_copy_scroll_and_open_tab() {
+fn command_card_stays_collapsed_until_clicked_and_supports_copy_scroll_and_open_tab() {
     let (mut app, turn) = test_panel(0);
     app.config.ui_animations = Some(false);
     app.config.terminal_enabled = Some(true);
@@ -1952,7 +1952,7 @@ fn command_card_supports_live_tail_failure_auto_expand_copy_scroll_and_open_tab(
         },
         false,
     ));
-    // Streaming ANSI + carriage return updates reveal a live tail while running.
+    // Streaming ANSI + carriage return updates keep the running card compact until clicked.
     let mut long_output = String::from("\x1b[32mCompiling\x1b[0m pkg\n\rDownloading 100%\n");
     for i in 1..=25 {
         long_output.push_str(&format!("line {i} at src/lib.rs:{i}\n"));
@@ -1965,15 +1965,27 @@ fn command_card_supports_live_tail_failure_auto_expand_copy_scroll_and_open_tab(
         long_output.clone(),
     ));
     paint(&mut app);
-    {
-        let panel = app.agent.as_mut().unwrap();
-        let card = &panel.conversations[&turn.session].transcript.cards[0];
-        assert!(card.command_live_tail());
+    let ordinal = {
+        let panel = app.agent.as_ref().unwrap();
+        let chat = &panel.conversations[&turn.session].transcript;
+        let ordinal = chat.first;
+        let card = &chat.cards[0];
         assert!(!card.expanded);
-        assert!(card.height > 80.0);
-    }
+        assert!(card.height <= 36.0);
+        assert!(panel.text_hits.iter().all(|hit| hit.card != ordinal));
+        assert!(panel.command_scroll_hits.is_empty());
+        assert!(
+            !panel.hits.iter().any(|(_, hit)| matches!(
+                hit,
+                Hit::CopyCommandOutput(i)
+                    | Hit::OpenCommandOutput(i)
+                    | Hit::ToggleCommandFull(i) if *i == ordinal
+            ))
+        );
+        ordinal
+    };
 
-    // Completing with non-zero exit code auto-expands the command card.
+    // Completing with non-zero exit code still keeps the card collapsed until clicked.
     app.agent.as_mut().unwrap().event(Event::Item(
         turn.clone(),
         Item {
@@ -1991,12 +2003,37 @@ fn command_card_supports_live_tail_failure_auto_expand_copy_scroll_and_open_tab(
         true,
     ));
     paint(&mut app);
-    let (ordinal, max_scroll) = {
+    {
         let panel = app.agent.as_ref().unwrap();
         let chat = &panel.conversations[&turn.session].transcript;
-        let ordinal = chat.first;
+        let card = &chat.cards[0];
+        assert!(card.command_failed());
+        assert!(!card.expanded);
+        assert!(card.height <= 36.0);
+        assert!(panel.text_hits.iter().all(|hit| hit.card != ordinal));
+        assert!(panel.command_scroll_hits.is_empty());
+        assert!(
+            !panel.hits.iter().any(|(_, hit)| matches!(
+                hit,
+                Hit::CopyCommandOutput(i)
+                    | Hit::OpenCommandOutput(i)
+                    | Hit::ToggleCommandFull(i) if *i == ordinal
+            ))
+        );
+    }
+
+    // Clicking the header expands the command card and reveals details and controls.
+    click_hit(
+        &mut app,
+        |hit| matches!(hit, Hit::Expand(i) if *i == ordinal),
+    );
+    paint(&mut app);
+    let max_scroll = {
+        let panel = app.agent.as_ref().unwrap();
+        let chat = &panel.conversations[&turn.session].transcript;
         let card = &chat.cards[0];
         assert!(card.expanded);
+        assert!(card.height > 80.0);
         assert!(card.command_failed());
         let max = card.layout.as_ref().unwrap().command_max_scroll();
         assert!(max > 0.0);
@@ -2030,7 +2067,7 @@ fn command_card_supports_live_tail_failure_auto_expand_copy_scroll_and_open_tab(
                 .iter()
                 .any(|(_, hit)| matches!(hit, Hit::Open(_, false)))
         );
-        (ordinal, max)
+        max
     };
 
     // Wheel scrolling inside the output viewport adjusts inner scroll without moving outer scroll.
@@ -2099,7 +2136,25 @@ fn command_card_supports_live_tail_failure_auto_expand_copy_scroll_and_open_tab(
         0.0
     );
 
-    // A succeeding command collapses on completion and respects manual user toggle.
+    // Collapsing full output and clicking the card header returns it to compact single-line state.
+    click_hit(
+        &mut app,
+        |hit| matches!(hit, Hit::ToggleCommandFull(i) if *i == ordinal),
+    );
+    click_hit(
+        &mut app,
+        |hit| matches!(hit, Hit::Expand(i) if *i == ordinal),
+    );
+    paint(&mut app);
+    {
+        let panel = app.agent.as_ref().unwrap();
+        let card = &panel.conversations[&turn.session].transcript.cards[0];
+        assert!(!card.expanded);
+        assert!(card.height <= 36.0);
+        assert!(panel.text_hits.iter().all(|hit| hit.card != ordinal));
+    }
+
+    // A succeeding command stays collapsed on completion and expands only on user click.
     let panel = app.agent.as_mut().unwrap();
     panel.event(Event::Item(
         turn.clone(),
@@ -2131,13 +2186,12 @@ fn command_card_supports_live_tail_failure_auto_expand_copy_scroll_and_open_tab(
         |hit| matches!(hit, Hit::Expand(i) if *i == ok_ordinal),
     );
     paint(&mut app);
-    {
-        let card = &app.agent.as_ref().unwrap().conversations[&turn.session]
+    assert!(
+        app.agent.as_ref().unwrap().conversations[&turn.session]
             .transcript
-            .cards[1];
-        assert!(card.expanded);
-        assert!(card.user_toggled);
-    }
+            .cards[1]
+            .expanded
+    );
 
     app.agent.as_mut().unwrap().event(Event::Item(
         turn.clone(),
@@ -2227,4 +2281,237 @@ fn agent_markdown_blockquote_exposes_copy_button_without_quote_markers() {
         app.agent.as_ref().unwrap().copied_target(Instant::now()),
         Some(CopiedTarget::Quote(_))
     ));
+}
+
+#[test]
+fn tool_cards_stay_collapsed_while_running_succeeded_and_failed_until_clicked() {
+    let kinds = [
+        ItemKind::Command,
+        ItemKind::Test,
+        ItemKind::Read,
+        ItemKind::Search,
+        ItemKind::Subagent,
+        ItemKind::FileChange,
+        ItemKind::Tool,
+    ];
+    for kind in kinds {
+        for terminal_status in ["completed", "failed"] {
+            let (mut app, turn) = test_panel(0);
+            app.config.ui_animations = Some(false);
+            let files = if kind == ItemKind::FileChange {
+                vec![PathBuf::from("src/lib.rs")]
+            } else {
+                Vec::new()
+            };
+            {
+                let panel = app.agent.as_mut().unwrap();
+                panel.event(Event::TurnStarted(None, turn.clone()));
+                panel.event(Event::Item(
+                    turn.clone(),
+                    Item {
+                        id: "tool-1".into(),
+                        kind,
+                        text: "run tool action".into(),
+                        output: String::new(),
+                        status: "inProgress".into(),
+                        files: files.clone(),
+                        file_stats: Vec::new(),
+                        cwd: None,
+                        exit_code: None,
+                        duration_ms: None,
+                    },
+                    false,
+                ));
+                panel.event(Event::Delta(
+                    turn.clone(),
+                    "tool-1".into(),
+                    DeltaKind::Output,
+                    "tool output line 1\ntool output line 2\n".into(),
+                ));
+            }
+            paint(&mut app);
+            let ordinal = {
+                let panel = app.agent.as_ref().unwrap();
+                let chat = &panel.conversations[&turn.session].transcript;
+                let ordinal = chat.first;
+                let card = &chat.cards[0];
+                assert!(!card.expanded, "{kind:?} should stay collapsed while running");
+                assert!(
+                    card.height <= 36.0,
+                    "{kind:?} running height should be compact, got {}",
+                    card.height
+                );
+                assert!(
+                    panel.text_hits.iter().all(|hit| hit.card != ordinal),
+                    "{kind:?} running card should not lay out body text"
+                );
+                ordinal
+            };
+
+            app.agent.as_mut().unwrap().event(Event::Item(
+                turn.clone(),
+                Item {
+                    id: "tool-1".into(),
+                    kind,
+                    text: "run tool action".into(),
+                    output: "tool output line 1\ntool output line 2\n".into(),
+                    status: terminal_status.into(),
+                    files,
+                    file_stats: Vec::new(),
+                    cwd: None,
+                    exit_code: (terminal_status == "failed"
+                        && matches!(kind, ItemKind::Command | ItemKind::Test))
+                    .then_some(1),
+                    duration_ms: Some(42),
+                },
+                true,
+            ));
+            paint(&mut app);
+            {
+                let panel = app.agent.as_ref().unwrap();
+                let card = &panel.conversations[&turn.session].transcript.cards[0];
+                assert!(
+                    !card.expanded,
+                    "{kind:?} ({terminal_status}) should stay collapsed after completion"
+                );
+                assert!(
+                    card.height <= 36.0,
+                    "{kind:?} ({terminal_status}) height should stay compact, got {}",
+                    card.height
+                );
+                assert!(
+                    panel.text_hits.iter().all(|hit| hit.card != ordinal),
+                    "{kind:?} ({terminal_status}) should not lay out body text before click"
+                );
+            }
+
+            click_hit(
+                &mut app,
+                |hit| matches!(hit, Hit::Expand(i) if *i == ordinal),
+            );
+            paint(&mut app);
+            {
+                let panel = app.agent.as_ref().unwrap();
+                let card = &panel.conversations[&turn.session].transcript.cards[0];
+                assert!(card.expanded, "{kind:?} should expand on click");
+                assert!(
+                    card.height > 36.0,
+                    "{kind:?} expanded height should grow, got {}",
+                    card.height
+                );
+                assert!(
+                    panel.text_hits.iter().any(|hit| hit.card == ordinal),
+                    "{kind:?} expanded card should expose body text"
+                );
+            }
+
+            click_hit(
+                &mut app,
+                |hit| matches!(hit, Hit::Expand(i) if *i == ordinal),
+            );
+            paint(&mut app);
+            {
+                let panel = app.agent.as_ref().unwrap();
+                let card = &panel.conversations[&turn.session].transcript.cards[0];
+                assert!(!card.expanded, "{kind:?} should collapse on second click");
+                assert!(card.height <= 36.0);
+                assert!(panel.text_hits.iter().all(|hit| hit.card != ordinal));
+            }
+        }
+    }
+
+    // Expanding a running command card streams output into the expanded view and stays open on completion.
+    let (mut app, turn) = test_panel(0);
+    app.config.ui_animations = Some(false);
+    {
+        let panel = app.agent.as_mut().unwrap();
+        panel.event(Event::TurnStarted(None, turn.clone()));
+        panel.event(Event::Item(
+            turn.clone(),
+            Item {
+                id: "cmd-stream".into(),
+                kind: ItemKind::Command,
+                text: "cargo test".into(),
+                output: String::new(),
+                status: "inProgress".into(),
+                files: Vec::new(),
+                file_stats: Vec::new(),
+                cwd: None,
+                exit_code: None,
+                duration_ms: None,
+            },
+            false,
+        ));
+    }
+    paint(&mut app);
+    let ordinal = app.agent.as_ref().unwrap().conversations[&turn.session]
+        .transcript
+        .first;
+    assert!(!app.agent.as_ref().unwrap().conversations[&turn.session].transcript.cards[0].expanded);
+    assert!(app.agent.as_ref().unwrap().conversations[&turn.session].transcript.cards[0].height <= 36.0);
+
+    click_hit(
+        &mut app,
+        |hit| matches!(hit, Hit::Expand(i) if *i == ordinal),
+    );
+    paint(&mut app);
+    assert!(app.agent.as_ref().unwrap().conversations[&turn.session].transcript.cards[0].expanded);
+    assert!(app.agent.as_ref().unwrap().conversations[&turn.session].transcript.cards[0].height > 36.0);
+
+    app.agent.as_mut().unwrap().event(Event::Delta(
+        turn.clone(),
+        "cmd-stream".into(),
+        DeltaKind::Output,
+        "first chunk\n".into(),
+    ));
+    assert!(app.agent.as_ref().unwrap().conversations[&turn.session].transcript.cards[0].dirty);
+    paint(&mut app);
+    let expanded_body = app.agent.as_ref().unwrap().conversations[&turn.session]
+        .transcript
+        .cards[0]
+        .layout
+        .as_ref()
+        .unwrap()
+        .selected_text(TextSelection {
+            card: ordinal,
+            anchor: TextPoint {
+                section: 0,
+                offset: 0,
+            },
+            head: TextPoint {
+                section: 10,
+                offset: usize::MAX,
+            },
+        });
+    assert!(expanded_body.contains("first chunk"));
+
+    app.agent.as_mut().unwrap().event(Event::Item(
+        turn.clone(),
+        Item {
+            id: "cmd-stream".into(),
+            kind: ItemKind::Command,
+            text: "cargo test".into(),
+            output: "first chunk\n".into(),
+            status: "completed".into(),
+            files: Vec::new(),
+            file_stats: Vec::new(),
+            cwd: None,
+            exit_code: Some(0),
+            duration_ms: Some(12),
+        },
+        true,
+    ));
+    paint(&mut app);
+    assert!(app.agent.as_ref().unwrap().conversations[&turn.session].transcript.cards[0].expanded);
+
+    click_hit(
+        &mut app,
+        |hit| matches!(hit, Hit::Expand(i) if *i == ordinal),
+    );
+    paint(&mut app);
+    let card = &app.agent.as_ref().unwrap().conversations[&turn.session]
+        .transcript
+        .cards[0];
+    assert!(!card.expanded);
+    assert!(card.height <= 36.0);
 }
