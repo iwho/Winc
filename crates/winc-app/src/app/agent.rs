@@ -666,11 +666,19 @@ impl App {
         panel.standalone = standalone;
         panel.root = Some(root.clone());
         panel.error = None;
+        let shell = self.format.formatter.shell().clone();
         if let Some(proxy) = self.link.proxy.clone() {
             let wake = move || {
                 let _ = proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
             };
-            let connection = panel.backend.connect(root, standalone, executable, wake);
+            let resolve_path = move || {
+                shell.resolve();
+                shell.path_now()
+            };
+            let connection =
+                panel
+                    .backend
+                    .connect_with_path(root, standalone, executable, resolve_path, wake);
             match connection {
                 Ok(provider) => {
                     panel.provider = Some(provider);

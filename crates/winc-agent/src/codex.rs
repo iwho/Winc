@@ -1,6 +1,7 @@
 //! Supervised Codex stdio transport. No pipe or process operation runs on the UI thread.
 
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
@@ -26,6 +27,7 @@ const MAX_PENDING: usize = 64;
 const MACOS_BIN_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
 
 type Job = (u64, Command);
+pub(crate) type PathResolver = Box<dyn FnOnce() -> Option<OsString> + Send + 'static>;
 
 /// A lazily launched connection to the locally installed Codex App Server.
 pub struct CodexProvider(Transport);
@@ -50,7 +52,7 @@ impl CodexProvider {
         executable: Option<PathBuf>,
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
-        Transport::connect_in(Backend::Codex, root, false, executable, wake).map(Self)
+        Transport::connect_in(Backend::Codex, root, false, executable, None, wake).map(Self)
     }
 
     /// Starts Codex in Winc's dedicated directory for chats without a workspace.
@@ -62,7 +64,7 @@ impl CodexProvider {
         executable: Option<PathBuf>,
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
-        Transport::connect_in(Backend::Codex, root, true, executable, wake).map(Self)
+        Transport::connect_in(Backend::Codex, root, true, executable, None, wake).map(Self)
     }
 }
 
@@ -71,10 +73,16 @@ pub(crate) fn connect(
     root: PathBuf,
     standalone: bool,
     executable: Option<PathBuf>,
+    resolve_path: Option<PathResolver>,
     wake: impl Fn() + Send + 'static,
 ) -> io::Result<Box<dyn AgentProvider>> {
     Ok(Box::new(Transport::connect_in(
-        backend, root, standalone, executable, wake,
+        backend,
+        root,
+        standalone,
+        executable,
+        resolve_path,
+        wake,
     )?))
 }
 
@@ -84,6 +92,7 @@ impl Transport {
         root: PathBuf,
         standalone: bool,
         executable: Option<PathBuf>,
+        resolve_path: Option<PathResolver>,
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
         let (commands, jobs) = mpsc::sync_channel(32);
@@ -118,6 +127,7 @@ impl Transport {
                     &root,
                     standalone,
                     executable,
+                    resolve_path,
                     jobs,
                     &process_shutdown,
                     &publish,
@@ -217,15 +227,21 @@ fn supervise(
     root: &Path,
     standalone: bool,
     executable: Option<PathBuf>,
+    resolve_path: Option<PathResolver>,
     jobs: Receiver<Job>,
     shutdown: &Shutdown,
     publish: &impl Fn(Vec<Event>) -> Result<(), ()>,
 ) -> Result<(), Failure> {
+    let resolved_path = resolve_path.and_then(|resolve| resolve());
+    let search_path = resolved_path
+        .as_deref()
+        .map(OsStr::to_os_string)
+        .or_else(|| std::env::var_os("PATH"));
     let (executable, args): (PathBuf, &[&str]) = match backend {
-        Backend::Codex => (codex_path(executable)?, &["app-server"]),
-        Backend::Antigravity => (acp_path("agy")?, &["acp"]),
-        Backend::Claude => (acp_path("claude-agent-acp")?, &[]),
-        Backend::OpenCode => (acp_path("opencode")?, &["acp"]),
+        Backend::Codex => (codex_path(executable, search_path.as_deref())?, &["app-server"]),
+        Backend::Antigravity => (acp_path("agy", search_path.as_deref())?, &["acp"]),
+        Backend::Claude => (acp_path("claude-agent-acp", search_path.as_deref())?, &[]),
+        Backend::OpenCode => (acp_path("opencode", search_path.as_deref())?, &["acp"]),
     };
     let root = if standalone {
         standalone_directory(root)?
@@ -244,11 +260,14 @@ fn supervise(
         .stderr(Stdio::piped());
     #[cfg(target_os = "macos")]
     {
-        // The npm launcher uses /usr/bin/env node, even when Codex is found by absolute path.
-        let path = std::env::var_os("PATH");
-        let dirs = path.iter().flat_map(std::env::split_paths);
+        // The npm launcher uses /usr/bin/env node, even when the agent is found by absolute path.
+        let dirs = search_path.iter().flat_map(std::env::split_paths);
         let path = std::env::join_paths(dirs.chain(MACOS_BIN_DIRS.map(PathBuf::from)))
             .map_err(|_| Failure::Start)?;
+        process.env("PATH", path);
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(path) = &resolved_path {
         process.env("PATH", path);
     }
     #[cfg(unix)]
@@ -412,9 +431,9 @@ fn standalone_directory(root: &Path) -> Result<PathBuf, Failure> {
     Ok(resolved)
 }
 
-fn acp_path(name: &str) -> Result<PathBuf, Failure> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let locations = std::env::split_paths(&path).filter(|path| path.is_absolute());
+fn acp_path(name: &str, search_path: Option<&OsStr>) -> Result<PathBuf, Failure> {
+    let path = search_path.unwrap_or_default();
+    let locations = std::env::split_paths(path).filter(|path| path.is_absolute());
     #[cfg(target_os = "macos")]
     let locations = locations.chain(MACOS_BIN_DIRS.map(PathBuf::from));
     let user_bin = std::env::home_dir()
@@ -436,7 +455,7 @@ fn acp_path(name: &str) -> Result<PathBuf, Failure> {
         .ok_or(Failure::ExecutableNotFound)
 }
 
-fn codex_path(configured: Option<PathBuf>) -> Result<PathBuf, Failure> {
+fn codex_path(configured: Option<PathBuf>, search_path: Option<&OsStr>) -> Result<PathBuf, Failure> {
     let name = if cfg!(windows) { "codex.exe" } else { "codex" };
     if let Some(configured) = configured {
         if !configured.is_absolute() {
@@ -445,8 +464,8 @@ fn codex_path(configured: Option<PathBuf>) -> Result<PathBuf, Failure> {
         return winc_config::files::canonicalize(configured)
             .map_err(|_| Failure::ExecutableNotFound);
     }
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let locations = std::env::split_paths(&path).filter(|path| path.is_absolute());
+    let path = search_path.unwrap_or_default();
+    let locations = std::env::split_paths(path).filter(|path| path.is_absolute());
     #[cfg(target_os = "macos")]
     let locations = locations.chain(MACOS_BIN_DIRS.map(PathBuf::from));
     let from_path = locations
@@ -790,5 +809,32 @@ mod tests {
             [Event::RateLimits(limits)] if limits.is_empty()
         ));
         assert!(!client.requests.contains_key(&7));
+    }
+
+    #[test]
+    fn resolves_executables_from_supplied_path() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "winc-agent-path-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root)?;
+        let agy_name = if cfg!(windows) { "agy.cmd" } else { "agy" };
+        let codex_name = if cfg!(windows) { "codex.exe" } else { "codex" };
+        let agy = root.join(agy_name);
+        let codex = root.join(codex_name);
+        std::fs::write(&agy, [])?;
+        std::fs::write(&codex, [])?;
+        let path = std::env::join_paths([&root]).unwrap();
+
+        let found_agy = acp_path("agy", Some(&path));
+        let found_codex = codex_path(None, Some(&path));
+        std::fs::remove_dir_all(&root)?;
+
+        assert_eq!(found_agy, Ok(agy));
+        assert_eq!(found_codex, Ok(codex));
+        Ok(())
     }
 }
