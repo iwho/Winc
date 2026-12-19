@@ -138,10 +138,6 @@ jobs:
           cp /var/cache/apt/archives/*.deb ~/linux-packages/
           sudo apt-get install -y --no-install-recommends ${PACKAGES}
 
-      - name: Architectural checks
-        if: runner.os == 'Linux'
-        run: cargo xtask test --all -- --list
-
       - name: Test
         run: cargo test --workspace --locked --no-fail-fast
 

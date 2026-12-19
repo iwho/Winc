@@ -472,7 +472,10 @@ fn acp_path(name: &str, search_path: Option<&OsStr>) -> Result<PathBuf, Failure>
         .ok_or(Failure::ExecutableNotFound)
 }
 
-fn codex_path(configured: Option<PathBuf>, search_path: Option<&OsStr>) -> Result<PathBuf, Failure> {
+fn codex_path(
+    configured: Option<PathBuf>,
+    search_path: Option<&OsStr>,
+) -> Result<PathBuf, Failure> {
     let name = if cfg!(windows) { "codex.exe" } else { "codex" };
     if let Some(configured) = configured {
         if !configured.is_absolute() {

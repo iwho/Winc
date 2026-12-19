@@ -1974,14 +1974,12 @@ fn command_card_stays_collapsed_until_clicked_and_supports_copy_scroll_and_open_
         assert!(card.height <= 36.0);
         assert!(panel.text_hits.iter().all(|hit| hit.card != ordinal));
         assert!(panel.command_scroll_hits.is_empty());
-        assert!(
-            !panel.hits.iter().any(|(_, hit)| matches!(
-                hit,
-                Hit::CopyCommandOutput(i)
-                    | Hit::OpenCommandOutput(i)
-                    | Hit::ToggleCommandFull(i) if *i == ordinal
-            ))
-        );
+        assert!(!panel.hits.iter().any(|(_, hit)| matches!(
+            hit,
+            Hit::CopyCommandOutput(i)
+                | Hit::OpenCommandOutput(i)
+                | Hit::ToggleCommandFull(i) if *i == ordinal
+        )));
         ordinal
     };
 
@@ -2012,14 +2010,12 @@ fn command_card_stays_collapsed_until_clicked_and_supports_copy_scroll_and_open_
         assert!(card.height <= 36.0);
         assert!(panel.text_hits.iter().all(|hit| hit.card != ordinal));
         assert!(panel.command_scroll_hits.is_empty());
-        assert!(
-            !panel.hits.iter().any(|(_, hit)| matches!(
-                hit,
-                Hit::CopyCommandOutput(i)
-                    | Hit::OpenCommandOutput(i)
-                    | Hit::ToggleCommandFull(i) if *i == ordinal
-            ))
-        );
+        assert!(!panel.hits.iter().any(|(_, hit)| matches!(
+            hit,
+            Hit::CopyCommandOutput(i)
+                | Hit::OpenCommandOutput(i)
+                | Hit::ToggleCommandFull(i) if *i == ordinal
+        )));
     }
 
     // Clicking the header expands the command card and reveals details and controls.
@@ -2335,7 +2331,10 @@ fn tool_cards_stay_collapsed_while_running_succeeded_and_failed_until_clicked() 
                 let chat = &panel.conversations[&turn.session].transcript;
                 let ordinal = chat.first;
                 let card = &chat.cards[0];
-                assert!(!card.expanded, "{kind:?} should stay collapsed while running");
+                assert!(
+                    !card.expanded,
+                    "{kind:?} should stay collapsed while running"
+                );
                 assert!(
                     card.height <= 36.0,
                     "{kind:?} running height should be compact, got {}",
@@ -2447,16 +2446,38 @@ fn tool_cards_stay_collapsed_while_running_succeeded_and_failed_until_clicked() 
     let ordinal = app.agent.as_ref().unwrap().conversations[&turn.session]
         .transcript
         .first;
-    assert!(!app.agent.as_ref().unwrap().conversations[&turn.session].transcript.cards[0].expanded);
-    assert!(app.agent.as_ref().unwrap().conversations[&turn.session].transcript.cards[0].height <= 36.0);
+    assert!(
+        !app.agent.as_ref().unwrap().conversations[&turn.session]
+            .transcript
+            .cards[0]
+            .expanded
+    );
+    assert!(
+        app.agent.as_ref().unwrap().conversations[&turn.session]
+            .transcript
+            .cards[0]
+            .height
+            <= 36.0
+    );
 
     click_hit(
         &mut app,
         |hit| matches!(hit, Hit::Expand(i) if *i == ordinal),
     );
     paint(&mut app);
-    assert!(app.agent.as_ref().unwrap().conversations[&turn.session].transcript.cards[0].expanded);
-    assert!(app.agent.as_ref().unwrap().conversations[&turn.session].transcript.cards[0].height > 36.0);
+    assert!(
+        app.agent.as_ref().unwrap().conversations[&turn.session]
+            .transcript
+            .cards[0]
+            .expanded
+    );
+    assert!(
+        app.agent.as_ref().unwrap().conversations[&turn.session]
+            .transcript
+            .cards[0]
+            .height
+            > 36.0
+    );
 
     app.agent.as_mut().unwrap().event(Event::Delta(
         turn.clone(),
@@ -2464,7 +2485,12 @@ fn tool_cards_stay_collapsed_while_running_succeeded_and_failed_until_clicked() 
         DeltaKind::Output,
         "first chunk\n".into(),
     ));
-    assert!(app.agent.as_ref().unwrap().conversations[&turn.session].transcript.cards[0].dirty);
+    assert!(
+        app.agent.as_ref().unwrap().conversations[&turn.session]
+            .transcript
+            .cards[0]
+            .dirty
+    );
     paint(&mut app);
     let expanded_body = app.agent.as_ref().unwrap().conversations[&turn.session]
         .transcript
@@ -2502,7 +2528,12 @@ fn tool_cards_stay_collapsed_while_running_succeeded_and_failed_until_clicked() 
         true,
     ));
     paint(&mut app);
-    assert!(app.agent.as_ref().unwrap().conversations[&turn.session].transcript.cards[0].expanded);
+    assert!(
+        app.agent.as_ref().unwrap().conversations[&turn.session]
+            .transcript
+            .cards[0]
+            .expanded
+    );
 
     click_hit(
         &mut app,
