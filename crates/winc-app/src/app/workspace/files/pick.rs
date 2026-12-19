@@ -3,6 +3,9 @@
 use super::*;
 use crate::app::settings::{EXPORTED_SETTINGS, SETTINGS_EXTENSIONS};
 
+/// 独立导入键位方案支持的文件扩展名（`JetBrains` XML 与 VS Code `keybindings.json`）。
+const KEYMAP_EXTENSIONS: &[&str] = &["xml", "json", "jsonc"];
+
 /// 插件路径选择结果填入的位置。
 #[derive(Debug, Clone)]
 pub enum PickField {
@@ -43,6 +46,8 @@ pub enum Pick {
     ExportSettings,
     /// 「导入设置…」：只能选 JSON 文件。
     ImportSettings,
+    /// 导入独立的键位方案文件（`JetBrains` XML 或 VS Code `keybindings.json`）。
+    ImportKeymapFile,
     /// 导入 VS Code 的 JSON 或 JSONC 主题文件。
     ImportTheme,
     /// 安装插件目录。
@@ -134,6 +139,7 @@ impl App {
             | Pick::BackgroundImage
             | Pick::OpenProject
             | Pick::ImportSettings
+            | Pick::ImportKeymapFile
             | Pick::ImportTheme
             | Pick::PluginFolder
             | Pick::DevelopmentPluginFolder
@@ -179,6 +185,11 @@ impl App {
                     files: true,
                     dir: None,
                     types: SETTINGS_EXTENSIONS,
+                },
+                Pick::ImportKeymapFile => Panel::Open {
+                    files: true,
+                    dir: None,
+                    types: KEYMAP_EXTENSIONS,
                 },
                 Pick::OpenFolder
                 | Pick::PluginFolder
@@ -302,6 +313,14 @@ impl App {
                     };
                     (choose, title)
                 }
+                Pick::ImportKeymapFile => {
+                    let choose = Choose::Open {
+                        directory: false,
+                        dir: None,
+                        types: Some((t!("settings-keys-keymap-files"), KEYMAP_EXTENSIONS)),
+                    };
+                    (choose, t!("settings-keys-import-file"))
+                }
                 Pick::KeyFile => {
                     let choose = Choose::Open {
                         directory: false,
@@ -386,14 +405,22 @@ impl App {
                 Pick::DevelopmentPluginFolder => t!("settings-plugin-install-development"),
                 Pick::PluginArchive => t!("settings-plugin-pick-archive"),
                 Pick::ImportSettings => t!("cmd-import-settings"),
+                Pick::ImportKeymapFile => t!("settings-keys-import-file"),
                 Pick::Download(_) => t!("menu-download"),
                 Pick::PluginInputFile { .. } => t!("settings-plugin-input-choose-file"),
                 Pick::PluginInputFolder { .. } => t!("settings-plugin-input-choose-folder"),
                 Pick::PluginInputSaveFile { .. } => t!("settings-plugin-input-save-file"),
             };
-            // 对话框标题不带省略号，打开期间窗口由 `DialogOwner` 禁用。
+            // 对话框标题不带省略号；打开前先在界面线程防重入并禁用主窗口，避免重复弹窗竞态。
             let mut dialog = rfd::FileDialog::new().set_title(title.trim_end_matches('…'));
-            let main = (self.window.handle.as_deref()).and_then(crate::windows::MainWindow::of);
+            let main = if let Some(window) = self.window.handle.as_deref() {
+                let Some(main) = crate::windows::begin_file_dialog(window) else {
+                    return;
+                };
+                Some(main)
+            } else {
+                None
+            };
             if let Some(dir) = &dir {
                 dialog = dialog.set_directory(dir);
             }
@@ -403,6 +430,9 @@ impl App {
             }
             if matches!(kind, Pick::PluginArchive) {
                 dialog = dialog.add_filter(t!("settings-plugin-archive"), &["zip"]);
+            }
+            if matches!(kind, Pick::ImportKeymapFile) {
+                dialog = dialog.add_filter(t!("settings-keys-keymap-files"), KEYMAP_EXTENSIONS);
             }
             if matches!(kind, Pick::ImportSettings | Pick::ImportTheme) {
                 let filter = if matches!(kind, Pick::ImportTheme) {
@@ -419,8 +449,10 @@ impl App {
                 let refs: Vec<&str> = extensions.iter().map(String::as_str).collect();
                 dialog = dialog.add_filter(t!("settings-plugin-input-filter"), &refs);
             }
-            // 对话框有自己的消息循环，在后台线程上等待关闭，事件循环正常运行。
-            std::thread::spawn(move || {
+            // 对话框在常驻的后台 STA 线程上运行，事件循环正常运行且不反复卸载 COM。
+            let dispatched = crate::windows::run_file_dialog(move || {
+                // 最先构造 `DialogOwner`，确保即便后续准备目录阶段提前退出或 panic，也会经 `Drop` 恢复主窗口。
+                let owner = main.and_then(crate::windows::DialogOwner::new);
                 // 从发行版内用户的主目录开始，查不到时从根目录开始。查询可能要等发行版启动，
                 // 不在界面线程上进行。
                 if let Pick::WslFolder(distro) = &kind {
@@ -428,7 +460,6 @@ impl App {
                     let home = winc_editor::wsl::home_dir(&root);
                     dialog = dialog.set_directory(home.unwrap_or(root));
                 }
-                let owner = main.and_then(crate::windows::DialogOwner::new);
                 if let Some(owner) = &owner {
                     dialog = dialog.set_parent(owner);
                 }
@@ -440,6 +471,7 @@ impl App {
                     | Pick::ImportTheme
                     | Pick::PluginArchive
                     | Pick::ImportSettings
+                    | Pick::ImportKeymapFile
                     | Pick::PluginInputFile { .. } => dialog.pick_file(),
                     Pick::OpenFolder
                     | Pick::PluginFolder
@@ -458,6 +490,9 @@ impl App {
                 drop(owner);
                 let _ = proxy.send_event(UserEvent::Picked(kind, path));
             });
+            if !dispatched && let Some(window) = self.window.handle.as_deref() {
+                crate::windows::restore_after_file_dialog(window);
+            }
         }
 
         #[cfg(not(any(unix, windows)))]
@@ -488,6 +523,11 @@ impl App {
 
     /// 处理系统面板的选择结果：`path` 为选中的路径，用户取消时为 `None`。
     pub(in crate::app) fn on_picked(&mut self, kind: Pick, path: Option<PathBuf>) {
+        // Windows 上在界面线程兜底恢复窗口可用态和前台焦点（含取消关闭弹窗的情形）。
+        #[cfg(windows)]
+        if let Some(window) = self.window.handle.as_deref() {
+            crate::windows::restore_after_file_dialog(window);
+        }
         // 关闭时等待另存为完成。保存成功后继续处理其余文档，取消或失败时停止关闭。
         let continuation = match kind {
             Pick::SaveAs(_) => self.closing.continuation.take(),
@@ -508,6 +548,7 @@ impl App {
             | Pick::DevelopmentPluginFolder
             | Pick::PluginArchive
             | Pick::ImportSettings
+            | Pick::ImportKeymapFile
             | Pick::PluginInputFile { .. }
             | Pick::PluginInputFolder { .. }
             | Pick::PluginInputSaveFile { .. } => None,
@@ -531,6 +572,7 @@ impl App {
             Pick::DevelopmentPluginFolder => self.register_plugin_folder(path),
             Pick::PluginArchive => self.prepare_plugin(path, true),
             Pick::ImportSettings => self.import_settings(&path),
+            Pick::ImportKeymapFile => self.import_keymap_file(&path),
             Pick::PluginInputFile { field, .. }
             | Pick::PluginInputFolder { field, .. }
             | Pick::PluginInputSaveFile { field, .. } => match field {

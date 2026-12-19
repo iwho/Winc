@@ -369,11 +369,66 @@ impl App {
         self.panes.parked.iter().map(|p| &p.preview)
     }
 
+    /// 前台以外的各窗格保存的可变预览状态。
+    pub(in crate::app) fn parked_previews_mut(&mut self) -> impl Iterator<Item = &mut PanePreview> {
+        self.panes.parked.iter_mut().map(|p| &mut p.preview)
+    }
+
+    /// 各窗格中记录的预览标签。
+    pub(in crate::app) fn preview_tabs(&self) -> impl Iterator<Item = DocumentId> + '_ {
+        self.tabs
+            .preview
+            .into_iter()
+            .chain(self.panes.parked.iter().filter_map(|pane| pane.bar.preview))
+    }
+
+    /// 清除文档在各窗格中的预览状态，返回是否有预览被清除。
+    pub(in crate::app) fn forget_preview_tab(&mut self, id: DocumentId) -> bool {
+        self.retain_preview_tabs(|tab| tab != id)
+    }
+
+    /// 保留各窗格中符合条件的预览标签，返回是否清除了预览状态。
+    pub(in crate::app) fn retain_preview_tabs(
+        &mut self,
+        mut keep: impl FnMut(DocumentId) -> bool,
+    ) -> bool {
+        let mut changed = false;
+        for preview in std::iter::once(&mut self.tabs.preview).chain(
+            self.panes
+                .parked
+                .iter_mut()
+                .map(|pane| &mut pane.bar.preview),
+        ) {
+            if preview.is_some_and(|id| !keep(id)) {
+                *preview = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// 丢掉已经合并掉的窗格保存的标签栏、滚动条和预览。
     pub(in crate::app) fn forget_closed_panes(&mut self) {
         let alive = self.editor.panes.tree.panes();
         self.panes.parked.retain(|p| alive.contains(&p.id));
+        for pane in &mut self.panes.parked {
+            if let Some(id) = pane.bar.preview
+                && !self
+                    .editor
+                    .panes
+                    .other(pane.id)
+                    .is_some_and(|tabs| tabs.tabs.contains(&id))
+            {
+                pane.bar.preview = None;
+            }
+        }
         self.caches.minimap.get_mut().retain_panes(&alive);
+        self.caches
+            .sticky_cache
+            .retain(|pane, _| alive.contains(pane));
+        self.caches
+            .brace_cache
+            .retain(|pane, _| alive.contains(pane));
     }
 
     pub(in crate::app) fn showing_background_pane(&self) -> bool {
@@ -441,7 +496,7 @@ impl App {
     /// 光标；鼠标在其他窗格上时前台窗格不显示悬停。标签栏右端按钮的出现、消失属于前台窗格，
     /// 其他窗格的直接显示或不显示。
     pub(crate) fn draw_panes(&mut self, mut draw: impl FnMut(&mut App, bool)) {
-        let (focus, hover) = (self.focus, self.pointer.hover);
+        let hover = self.pointer.hover;
         let drag = std::mem::replace(&mut self.pointer.drag, Drag::None);
         let (x, y) = self.pointer.mouse;
         let mut elsewhere = false;
@@ -455,7 +510,6 @@ impl App {
         );
         let under = self.background_pane_at(x, y);
         for pane in self.background_panes() {
-            self.set_focus(Focus::Tree);
             let inside = !dragging && under == Some(pane);
             self.with_pane(pane, |app| {
                 elsewhere |= inside;
@@ -465,14 +519,11 @@ impl App {
                     Hover::None
                 };
                 app.advance_previews();
-                app.panes.drawing_background = true;
-                draw(app, false);
-                app.panes.drawing_background = false;
+                app.draw_background_pane(|app| draw(app, false));
             });
         }
         let fx = &mut self.motion.module_fx;
         (fx.preview, fx.browser, fx.run_file, fx.preview_mode) = buttons;
-        self.set_focus(focus);
         self.pointer.drag = drag;
         self.pointer.hover = if elsewhere { Hover::None } else { hover };
         draw(self, true);
@@ -1030,7 +1081,7 @@ pub(crate) fn pane_tree(node: &winc_config::PaneNode) -> Node {
 fn split_area(area: Rect, axis: Axis, share: f32) -> (Rect, Rect, Rect) {
     match axis {
         Axis::Row => {
-            let first = (area.w * share).round().clamp(0.0, area.w);
+            let first = (area.w * share).round().clamp(0.0, area.w.max(0.0));
             let a = Rect::new(area.x, area.y, first, area.h);
             let line = Rect::new(area.x + first, area.y, DIVIDER, area.h);
             let rest = (area.w - first - DIVIDER).max(0.0);
@@ -1038,7 +1089,7 @@ fn split_area(area: Rect, axis: Axis, share: f32) -> (Rect, Rect, Rect) {
             (a, line, b)
         }
         Axis::Column => {
-            let first = (area.h * share).round().clamp(0.0, area.h);
+            let first = (area.h * share).round().clamp(0.0, area.h.max(0.0));
             let a = Rect::new(area.x, area.y, area.w, first);
             let line = Rect::new(area.x, area.y + first, area.w, DIVIDER);
             let rest = (area.h - first - DIVIDER).max(0.0);

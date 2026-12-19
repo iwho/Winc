@@ -43,7 +43,7 @@ pub use document::{
 pub use document::{editorconfig, encoding};
 pub use editing::command::Command;
 pub use editing::cursors::MAX_CURSORS;
-pub use editing::folding::{Fold, FoldCommand, Folds, LineWindow, WrapJob, WrapResult};
+pub use editing::folding::{FinishWrap, Fold, FoldCommand, Folds, LineWindow, WrapJob, WrapResult};
 pub use editing::long_lines::LineSpan;
 pub use editing::modal::ModalPattern;
 pub use editing::search::{
@@ -73,10 +73,10 @@ pub use workspace::watch::{Changes, Watcher};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
-/// 编辑器状态：打开的文档（每个对应一个标签）和工作区。
+/// 编辑器状态：打开的文档和工作区。
 pub struct Editor {
     /// 已打开的文档：前一段是前台窗格的标签，按标签栏中的顺序排列（见 [`Self::tabs`]）；其后是
-    /// 只在其他窗格里打开的文档。
+    /// 只在其他窗格里打开的文档和仅供差异视图编辑的文档。
     pub documents: Vec<Document>,
     /// 活动标签在 `documents` 中的下标（从 0 起），在前台窗格的标签之内。
     pub active: Option<usize>,
@@ -90,6 +90,8 @@ pub struct Editor {
     align_columns: bool,
     /// 是否用标签显示不可见的控制字符（见 [`Self::set_render_controls`]）。
     render_controls: bool,
+    /// 窗口中当前字体的宽字符步进。
+    advance: winc_core::text::Advance,
     /// 默认的制表符显示宽度（列）。
     ///
     /// 只作用于未设置制表符宽度的文档。文档可经状态栏、`.editorconfig` 或语言的编辑器默认值
@@ -115,6 +117,8 @@ pub struct Editor {
     file_associations: Option<Box<winc_syntax::FileAssociations>>,
     /// 各语言的编辑器默认值（见 [`Self::set_language_defaults`]）。
     language_defaults: Option<LanguageDefaults>,
+    /// 用户在配置中指定的缩进默认值（`editor.insertSpaces`、`editor.tabWidth`）。
+    indent_defaults: (Option<bool>, Option<usize>),
 }
 
 impl Default for Editor {
@@ -127,6 +131,7 @@ impl Default for Editor {
             all_locked: false,
             align_columns: true,
             render_controls: true,
+            advance: winc_core::text::Advance::GRID,
             tab_width: 4,
             diff_unified: false,
             diff_collapse: true,
@@ -137,6 +142,7 @@ impl Default for Editor {
             next_id: 0,
             file_associations: None,
             language_defaults: None,
+            indent_defaults: (None, None),
         }
     }
 }
@@ -243,6 +249,12 @@ impl Editor {
     /// [`Self::open_tab`]。`path` 与文档路径的写法不同时记入 [`Document::opened_path`]；
     /// 以文档路径本身打开已有标签时保留原有记录，见 [`Self::choose_spelling`]。
     pub fn open_pending(&mut self, path: &Path) -> usize {
+        let index = self.open_document_pending(path);
+        self.bring(index)
+    }
+
+    /// 返回已打开的文件文档，或创建尚未读取的文档，保留各窗格的标签。
+    pub fn open_document_pending(&mut self, path: &Path) -> usize {
         let canonical = self.document_path(path);
         let opened_path = (path != canonical).then(|| path.to_path_buf());
         if let Some(index) = self
@@ -254,12 +266,19 @@ impl Editor {
             if opened_path.is_some() {
                 self.documents[index].opened_path = opened_path;
             }
-            return self.bring(index);
+            return index;
         }
         let id = self.allocate_id();
         let mut doc = Document::pending(id, canonical);
         doc.opened_path = opened_path;
-        self.insert_tab(doc)
+        self.configure_document(&mut doc);
+        self.documents.push(doc);
+        self.documents.len() - 1
+    }
+
+    /// 文档是否在任一窗格中有标签。
+    pub fn has_tab(&self, id: DocumentId) -> bool {
+        self.tabs().iter().any(|doc| doc.id == id) || self.panes.elsewhere(id)
     }
 
     /// 把 `path` 记为对应的已打开文档在文件树中的写法（[`Document::opened_path`]），用于用户在
@@ -555,7 +574,8 @@ impl Editor {
         true
     }
 
-    /// 在标签 `slot` 中显示并排差异（替换原有内容）并切换到该标签，返回标签序号（从 0 起）。
+    /// 在标签 `slot` 中显示并排差异（替换原有内容）并切换到该标签，返回标签序号（从 0 起）；`slot`
+    /// 只在其他窗格时也成为前台窗格的标签。
     ///
     /// `slot` 不可用时按标题查找或新建。查找标签时跳过 `except`。
     pub fn show_diff_in(
@@ -579,6 +599,7 @@ impl Editor {
         let doc = &mut self.documents[index];
         let fresh = Document::diff(doc.id, title, view);
         replace_document(doc, fresh, self.file_associations.as_deref());
+        let index = self.bring(index);
         self.active = Some(index);
         index
     }
@@ -668,7 +689,7 @@ impl Editor {
         (index, true)
     }
 
-    /// 把已有的文档 `document`（例如从编辑区以外移回来的日志）作为前台窗格的最后一个标签并设为
+    /// 把已有的文档 `document`（例如从编辑区以外移回来的日志）放在前台窗格中同类标签的末尾并设为
     /// 当前标签，返回它的标签序号（从 0 起）。
     pub fn insert_document(&mut self, document: Document) -> usize {
         let index = self.insert_tab(document);
@@ -687,17 +708,32 @@ impl Editor {
         self.insert_document(document)
     }
 
-    /// 把新文档作为前台窗格的最后一个标签，沿用窗口的只读状态，返回它的标签序号（从 0 起）。
+    /// 把新文档放在固定或普通标签的末尾，沿用窗口的只读状态，返回它的标签序号（从 0 起）。
     fn insert_tab(&mut self, mut document: Document) -> usize {
+        self.configure_document(&mut document);
+        self.insert_visible_tab(document)
+    }
+
+    fn configure_document(&self, document: &mut Document) {
         if let Some(types) = &self.file_associations {
             document.update_language(Some(types));
         }
         document.set_all_locked(self.all_locked);
         document.set_align_columns(self.align_columns);
         document.set_render_controls(self.render_controls);
+        document.set_advance(self.advance);
         document.set_language_defaults(self.language_defaults.clone());
+        document.set_indent_defaults(self.indent_defaults.0, self.indent_defaults.1);
         document.claim_view(self.panes.focused);
-        let index = self.panes.shown;
+    }
+
+    /// 新建、跨窗格或跨窗口移入的文档按固定状态进入各自的分组，保留原活动标签。
+    fn insert_visible_tab(&mut self, document: Document) -> usize {
+        let index = if document.is_pinned() {
+            self.pinned_tabs()
+        } else {
+            self.panes.shown
+        };
         self.documents.insert(index, document);
         self.panes.shown += 1;
         if let Some(active) = self.active.as_mut().filter(|a| **a >= index) {
@@ -712,6 +748,11 @@ impl Editor {
             return false;
         }
         self.file_associations = types.map(Box::new);
+        self.refresh_languages()
+    }
+
+    /// 按用户的扩展名设置和当前窗口的文件类型重新识别语言，返回是否有文档的语言发生变化。
+    pub fn refresh_languages(&mut self) -> bool {
         let mut changed = false;
         for doc in &mut self.documents {
             changed |= doc.update_language(self.file_associations.as_deref());
@@ -732,6 +773,14 @@ impl Editor {
             changed |= doc.set_language_defaults(self.language_defaults.clone());
         }
         changed
+    }
+
+    /// 设置用户在配置中指定的缩进默认值（是否用空格替代 Tab，以及空格数量），同步到全部文档。
+    pub fn set_indent_defaults(&mut self, insert_spaces: Option<bool>, width: Option<usize>) {
+        self.indent_defaults = (insert_spaces, width);
+        for doc in &mut self.documents {
+            doc.set_indent_defaults(insert_spaces, width);
+        }
     }
 
     /// 当前窗口可以查找的语言。
@@ -806,7 +855,8 @@ impl Editor {
     pub fn detect_language(&self, name: &str) -> &'static winc_syntax::Language {
         self.file_associations
             .as_deref()
-            .map_or_else(|| winc_syntax::detect(name), |types| types.detect(name, ""))
+            .unwrap_or(winc_syntax::FileAssociations::empty())
+            .detect(name, "")
     }
 
     /// 将当前文档改用指定的语言，并采用该窗口注册的词法规则。
@@ -859,6 +909,14 @@ impl Editor {
         }
     }
 
+    /// 更新窗口中现有文档和随后打开的文档的宽字符步进。
+    pub fn set_advance(&mut self, advance: winc_core::text::Advance) {
+        self.advance = advance;
+        for document in &mut self.documents {
+            document.set_advance(advance);
+        }
+    }
+
     /// 设置是否用标签显示不可见的控制字符，之后打开的文档也一样；默认显示。
     pub fn set_render_controls(&mut self, on: bool) {
         self.render_controls = on;
@@ -871,6 +929,18 @@ impl Editor {
     pub fn new_untitled(&mut self) -> usize {
         let id = self.allocate_id();
         let index = self.insert_tab(Document::empty(id));
+        self.active = Some(index);
+        index
+    }
+
+    /// 新建一个带初始内容与标题的可编辑未命名文档并切换到对应标签，返回标签序号（从 0 起）。
+    ///
+    /// 初始内容作为保存基线：未修改时关闭不询问是否保存。
+    pub fn open_untitled_with(&mut self, title: &str, text: &str) -> usize {
+        let id = self.allocate_id();
+        let mut document = Document::output(id, title, text);
+        document.make_untitled();
+        let index = self.insert_tab(document);
         self.active = Some(index);
         index
     }
@@ -957,16 +1027,29 @@ impl Editor {
     /// 固定或取消固定前台窗格的第 `index` 个标签：固定的移到固定标签的末尾，取消固定的移到
     /// 固定标签之后。
     pub fn pin_tab(&mut self, index: usize, pinned: bool) {
-        let Some(doc) = self.documents[..self.panes.shown].get_mut(index) else {
-            return;
-        };
-        if doc.is_pinned() == pinned {
+        self.pin_tabs(&[index], pinned);
+    }
+
+    /// 一起固定或取消固定前台窗格的标签，保留组内顺序和当前文档。
+    pub fn pin_tabs(&mut self, indices: &[usize], pinned: bool) {
+        let active = self.active().map(|doc| doc.id);
+        let tabs = &mut self.documents[..self.panes.shown];
+        let mut changed = false;
+        for &index in indices {
+            if let Some(doc) = tabs.get_mut(index)
+                && doc.is_pinned() != pinned
+            {
+                doc.set_pinned(pinned);
+                changed = true;
+            }
+        }
+        if !changed {
             return;
         }
-        doc.set_pinned(pinned);
-        // 移动到固定标签的末尾（取消固定时是最后一个固定标签之后）。
-        let to = self.pinned_tabs() - usize::from(pinned);
-        self.move_document(index, to);
+        tabs.sort_by_key(|doc| !doc.is_pinned());
+        self.active = active.and_then(|id| tabs.iter().position(|doc| doc.id == id));
+        // 固定状态属于文档，同一文档在其他窗格中的位置也要随之调整。
+        self.order_pinned_tabs();
     }
 
     /// 把第 `from` 个标签移动到第 `to` 个的位置，活动标签仍然指向同一个文档。
@@ -1260,7 +1343,10 @@ fn replace_document(
     fresh.indent_override = slot.indent_override;
     fresh.tab_width_override = slot.tab_width_override;
     fresh.set_render_controls(slot.render_controls());
+    fresh.set_advance(slot.advance());
     fresh.set_language_defaults(slot.language_defaults().cloned());
+    let (insert_spaces, indent_width) = slot.indent_defaults();
+    fresh.set_indent_defaults(insert_spaces, indent_width);
     fresh.adopt_parked(slot);
     *slot = fresh;
 }

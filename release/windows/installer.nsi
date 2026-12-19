@@ -36,28 +36,36 @@ VIAddVersionKey /LANG=1033 "LegalCopyright" "DEEIX"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "SimpChinese"
+!insertmacro MUI_LANGUAGE "TradChinese"
 
 ; The optional section that lists winc under the supported file types.
 LangString FileTypesSection ${LANG_ENGLISH} "Associate file types"
 LangString FileTypesSection ${LANG_SIMPCHINESE} "关联文件类型"
+LangString FileTypesSection ${LANG_TRADCHINESE} "關聯檔案類型"
 LangString FileTypesText ${LANG_ENGLISH} "Lists Winc among the programs for source and text files. A type opened with Winc by default then shows its own document icon. Windows may ask once which program to use for these files."
 LangString FileTypesText ${LANG_SIMPCHINESE} "把 Winc 列为源代码和文本文件的可选程序。设为默认程序的类型会显示各自的文档图标。Windows 可能会询问一次用哪个程序打开这些文件。"
+LangString FileTypesText ${LANG_TRADCHINESE} "把 Winc 列為原始碼和文字檔案的可選程式。設為預設程式的類型會顯示各自的文件圖示。Windows 可能會詢問一次要用哪個程式開啟這些檔案。"
 
 ; The optional section that adds winc to the Explorer context menu.
 LangString ContextMenuSection ${LANG_ENGLISH} "Explorer context menu"
 LangString ContextMenuSection ${LANG_SIMPCHINESE} "资源管理器右键菜单"
+LangString ContextMenuSection ${LANG_TRADCHINESE} "檔案總管右鍵選單"
 LangString ContextMenuText ${LANG_ENGLISH} "Adds Open with Winc to the context menu of files and Open in Winc to that of folders. It can be turned off later in Winc's settings."
 LangString ContextMenuText ${LANG_SIMPCHINESE} "在文件的右键菜单中加入“通过 Winc 打开”，在文件夹的右键菜单中加入“在 Winc 中打开”。之后可以在 Winc 的设置中关闭。"
+LangString ContextMenuText ${LANG_TRADCHINESE} "在檔案的右鍵選單中加入「透過 Winc 開啟」，在資料夾的右鍵選單中加入「在 Winc 中開啟」。之後可以在 Winc 的設定中關閉。"
 
 ; Explorer context menu labels, in the installer's language.
 LangString OpenFileVerb ${LANG_ENGLISH} "Open with Winc"
 LangString OpenFileVerb ${LANG_SIMPCHINESE} "通过 Winc 打开"
+LangString OpenFileVerb ${LANG_TRADCHINESE} "透過 Winc 開啟"
 LangString OpenFolderVerb ${LANG_ENGLISH} "Open in Winc"
 LangString OpenFolderVerb ${LANG_SIMPCHINESE} "在 Winc 中打开"
+LangString OpenFolderVerb ${LANG_TRADCHINESE} "在 Winc 中開啟"
 
 ; Asked while Winc runs from the installation folder (see WaitForWinc).
 LangString WincRunning ${LANG_ENGLISH} "Winc is running. Close all Winc windows and try again."
 LangString WincRunning ${LANG_SIMPCHINESE} "Winc 正在运行。请关闭所有 Winc 窗口后重试。"
+LangString WincRunning ${LANG_TRADCHINESE} "Winc 正在執行。請關閉所有 Winc 視窗後重試。"
 
 ; Types winc can open, listed under Applications\winc.exe\SupportedTypes: winc appears in
 ; "Open with" > "Choose another app" for them. Nothing is written under the types themselves unless
@@ -498,13 +506,30 @@ LangString WincRunning ${LANG_SIMPCHINESE} "Winc 正在运行。请关闭所有 
     FileClose $0
 !macroend
 
+; Requests a graceful close (WM_CLOSE) for every Winc window running from $INSTDIR, then waits
+; briefly for winc.exe and winc-pty.exe to exit. Never force-kills: if Winc stays open (for
+; example, waiting on an unsaved-file or busy-terminal prompt), WaitForWinc falls back to asking
+; the user to close Winc manually.
+!macro RequestCloseWinc
+  System::Call 'Kernel32::SetEnvironmentVariable(t "WINC_CLOSE_DIR", t "$INSTDIR")'
+  nsExec::Exec 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$d = [IO.Path]::GetFullPath($$env:WINC_CLOSE_DIR).TrimEnd([char]92) + [char]92; $$sent = New-Object System.Collections.Generic.HashSet[IntPtr]; $$deadline = [DateTime]::UtcNow.AddSeconds(5); while ([DateTime]::UtcNow -lt $$deadline) { $$winc = @(Get-Process -Name winc -ErrorAction SilentlyContinue | Where-Object { $$_.Path -and $$_.Path.StartsWith($$d, [StringComparison]::OrdinalIgnoreCase) }); foreach ($$p in $$winc) { if ($$p.MainWindowHandle -ne [IntPtr]::Zero -and $$sent.Add($$p.MainWindowHandle)) { $$null = $$p.CloseMainWindow() } }; $$alive = @(Get-Process -Name winc,winc-pty -ErrorAction SilentlyContinue | Where-Object { $$_.Path -and $$_.Path.StartsWith($$d, [StringComparison]::OrdinalIgnoreCase) }); if ($$alive.Count -eq 0) { break }; Start-Sleep -Milliseconds 200 }"'
+  Pop $0
+  System::Call 'Kernel32::SetEnvironmentVariable(t "WINC_CLOSE_DIR", p 0)'
+!macroend
+
 ; While Winc runs from the installation folder, winc.exe and winc-pty.exe stay open: File would
 ; stop on them with an error, or skip them in a silent installation and leave a mix of versions,
-; and Delete would leave them behind. The terminal helper winc-pty.exe outlives winc.exe briefly
-; while it closes the shells, so a silent run waits up to 5 s for them and then fails before
-; changing anything; an interactive one asks to close Winc.
+; and Delete would leave them behind. First ask running Winc windows in $INSTDIR to close
+; gracefully and wait up to 5 s; if either executable is still locked, a silent run waits up to
+; another 5 s and fails before changing anything, while an interactive run asks the user to close
+; Winc and retry.
 !macro WaitForWinc UN
   Function ${UN}WaitForWinc
+    ClearErrors
+    !insertmacro CheckClosed "winc.exe"
+    !insertmacro CheckClosed "winc-pty.exe"
+    IfErrors 0 closed
+    !insertmacro RequestCloseWinc
     StrCpy $1 0
     check:
       ClearErrors

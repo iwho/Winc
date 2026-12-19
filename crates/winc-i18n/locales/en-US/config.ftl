@@ -1,14 +1,15 @@
 ## Problems found while reading the configuration file.
 
 config-read-failed = Couldn’t read the configuration file ({ $error }); using default settings
-config-invalid-json = The configuration file isn’t valid JSON; using default settings
-config-root-not-object = The top level of the configuration file should be an object; using default settings
 config-unknown-key = Unknown setting { $key }; ignored
+config-unknown-key-suggest = Unknown setting { $key }, ignored. Did you mean “{ $suggestion }”?
+config-missing-field = Missing required field { $key }
+config-json-error = Invalid JSON ({ $error })
+config-lsp-server-suggest = { $message }. Did you mean “{ $suggestion }”?
 config-lsp-server-unknown-key = Unknown server setting { $key }, ignored. The server’s own options belong in { $settings }
 config-lsp-server-unknown-key-section = Unknown server setting { $key }, ignored. The server’s own options belong in settings. Put it in { $path }
 config-project-read-failed = Couldn’t read ({ $error }); ignored
-config-project-invalid-json = Not a valid JSON object; ignored
-config-project-unsupported-key = Project settings support only format and files; ignored { $key }
+config-project-unsupported-key = Project settings support only format, files, plugins.active, lsp.servers, lsp.select and window.color. Ignored { $key }
 
 ## 用户主题（themes/*.json）。
 
@@ -23,15 +24,15 @@ config-custom-theme-invalid-color = { $name } should be a #RRGGBB or #RGB color;
 ## 运行配置（.winc/run.json）。
 
 config-run-read-failed = Couldn’t read ({ $error }); ignored
-config-run-invalid-json = Invalid file format: expected a JSON object with a configurations array; ignored
 config-run-unsupported-key = Unsupported field { $key }; ignored
-config-run-invalid-entry = Entry { $index } is invalid and was ignored: name and command must be non-empty strings, args an array of strings, and env an object of strings
 config-run-duplicate-name = Duplicate configuration name “{ $name }”; later entries were ignored
 config-run-template-note = Each entry requires name and command; args, cwd, and env are optional.
 
 ## Problems with setting values.
 
 config-theme-invalid = { $name } must be auto, dark, or light; ignored
+config-app-icon-invalid = { $name } is not a known app icon and was ignored
+config-window-color-invalid = { $name } must be a #RRGGBB color and was ignored
 config-render-whitespace-invalid = { $name } must be none, boundary, selection, leading, trailing, or all; ignored
 config-bracket-guides-invalid = { $name } must be false, true, or "active"; ignored
 config-cursor-style-invalid = { $name } must be line, block, or underline; ignored
@@ -63,10 +64,10 @@ config-background-fit-invalid = { $name } must be fill, fit, stretch, or tile; i
 config-text-width-invalid = { $name } must be standard, wide, or full; ignored
 config-split-preview-position-invalid = { $name } must be right, left, bottom or top and was ignored
 config-outline-position-invalid = { $name } must be sidebar, bottom, or right and was ignored
-config-language-invalid = { $name } must be auto, zh-CN, or en-US; ignored
+config-language-invalid = { $name } must be auto, zh-CN, zh-Hant, or en-US; ignored
 config-not-integer = { $name } should be an integer (currently { $value }); ignored
 config-not-string = { $name } should be a string; ignored
-config-not-string-or-array = { $name } should be a string or an array of strings; ignored
+config-not-string-or-array = { $name } must be a command string, a command object, an array of either or false
 config-terminal-position-invalid = { $name } should be "bottom" or "right"; ignored
 config-title-bar-style-invalid = { $name } should be "custom" or "native"; ignored
 config-option-as-meta-invalid = { $name } should be "left", "right", "both", or "none"; ignored
@@ -83,7 +84,7 @@ config-remote-host-duplicate = { $name } names the same host as an earlier entry
 config-env-name-invalid = { $name }: a variable name cannot be empty or contain an equals sign; ignored
 config-forward-port-invalid = { $name } should be a port such as 5432, a host and port such as db.internal:5432, or an object with remote and local, so it was ignored
 config-duplicate-language = “{ $language }” in { $name } refers to the same language as another entry; using “{ $language }”
-config-unknown-language = Unknown language “{ $language }” in { $name }; ignored
+config-unknown-language = Unknown language “{ $language }” in { $name }. See the language list in the status bar.
 config-invalid-extension = “{ $extension }” in { $name } is not a file extension; ignored
 config-empty = { $name } is empty; ignored
 config-not-bool = { $name } should be true or false; ignored
@@ -102,6 +103,7 @@ config-label-vim-yank-highlight = milliseconds a yank stays highlighted
 config-label-repository-scan-depth = repository scan depth
 config-label-max-tabs = tab limit
 config-label-ai-timeout = model response timeout in seconds
+config-label-lsp-initialize-timeout = language server initialization timeout in seconds
 config-label-lines = line count
 config-label-contrast = contrast
 
@@ -144,7 +146,7 @@ config-plugin-bad-env-name = The environment variable name { $value } is invalid
 config-plugin-bad-path = { $key } is { $value }, expected a path inside the plugin folder, separated by "/", without empty, "." or ".." segments and without names or characters that Windows doesn’t allow
 config-plugin-missing-file = { $key } names { $value }, which doesn’t exist in the plugin folder
 config-plugin-bad-local-bin = { $key } is { $value }, expected a relative path such as ".venv/bin", which is looked up in the folder of the file and in each folder above it. Segments are separated by "/" and can’t be empty, ".", ".." or a variable, or use names or characters that Windows doesn’t allow
-config-plugin-bad-extension = { $key } is { $value }, expected an extension without the dot, such as "rs", and without "/" or characters that Windows doesn’t allow in file names
+config-plugin-bad-extension = { $key } is { $value }, expected an extension without a leading dot, such as "rs" or "blade.php", with no empty parts and without "/" or characters that Windows doesn’t allow in file names
 config-plugin-upper-extension = { $key } is { $value }, expected the extension in lowercase
 config-plugin-bad-file-name = { $key } is { $value }, expected a file name without "/" that Windows also allows
 config-plugin-bad-host = { $key } is { $value }, expected a host pattern of lowercase letters, digits, ".", "-" and "*", or { "${setting:<key>}" }
@@ -217,6 +219,7 @@ config-plugin-bad-nearest = { $key } looks for { $value }, which isn’t a singl
 config-plugin-permission-variable = { $key } uses { $value }, but a permission can only use { "${plugin:dir}" }
 config-plugin-plugin-dir-field = { $key } uses { "${plugin:dir}" }, which only "command", "args" and "cwd" can use
 config-plugin-lookup-env = { $key } sets { $value }, which changes how programs are found or loaded and needs the "process" permission
+config-plugin-reserved-env = { $key } sets { $value }, but names that start with "WINC_" are reserved for Winc
 config-plugin-direct-arguments = { $key } is { $value }, but with "shell": false it names only the program. Put the arguments in "args"
 config-plugin-uncovered-command = { $field }: Permission doesn’t cover { $command }
 config-plugin-save-conflict = { $key } can’t be used when "{ $other }" is { $value }
@@ -227,8 +230,10 @@ config-plugin-dialog-taken = { $key } is { $value }, which an earlier dialog alr
 config-plugin-snippet-location = { $key } is { $value }, but a snippet menu item can only appear in "editor" and "selection"
 config-plugin-not-svg = { $key } must be an SVG file
 config-plugin-built-in-language = { $key } is { $value }, which is a built-in language. Add file types to it with "language" instead of "id"
+config-plugin-not-built-in-language = { $key } is { $value }, which isn’t a built-in language. "extends" takes the id of a built-in language
 config-plugin-bad-target = { $key } is { $value }, expected a command id, "snippet:<plugin id>.<name>" or "dialog:<plugin id>.<dialog id>"
 config-plugin-unknown-command = { $key } is { $value }, which is neither a built-in command nor a command of this plugin
+config-plugin-unknown-install = { $key } is { $value }, which is not a command of this plugin
 config-plugin-unknown-dialog = { $key } is { $value }, which isn’t a dialog of this plugin
 config-plugin-shadows-builtin = { $key } is { $value }, which runs this plugin’s own command instead of the built-in command of the same name. Rename the plugin command to run the built-in
 config-plugin-dialog-target = { $key } is { $value }, but a dialog button can only run a command
@@ -270,3 +275,21 @@ config-json-bad-number = invalid number
 config-json-unclosed-comment = the block comment is not closed
 config-json-trailing = unexpected content after the end of the document
 config-json-too-deep = nesting is too deep
+config-found-value = { $message }. Found { $value }
+config-value-hidden = (value hidden)
+config-language-suggest = Unknown language “{ $language }”. Did you mean “{ $suggestion }”?
+config-format-command-type = { $name } must be a command string or false
+config-run-required = { $name } must be a non-empty string without NUL characters
+config-run-string = { $name } must contain only strings without NUL characters
+config-run-entry = “{ $name }” · { $message }
+config-problems = Configuration problems ({ $count })
+config-open = Open
+config-details = Show All Problems
+config-plugin-dev-path = { $name } expects an absolute local path as a string
+config-local-port = The local field must be a whole number from 1 to 65535
+config-remote-port = The remote field must be a port number or a string such as “db.internal:5432”
+config-lsp-command-location = Set { $key } in lsp.commands for the language
+config-lsp-command-item = Each entry in { $name } must be a command string or object
+config-lsp-edit-conflict = “{ $field }” changed on disk. Reload the configuration and try the edit again.
+config-project-user-only = Set { $key } in your user config.json. Projects cannot set server commands, arguments or environment variables
+config-move-options = Move server options

@@ -23,7 +23,7 @@ fn atomic_writes_use_a_fresh_private_temporary_file() {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
 
     // 临时文件新建时只有所有者可读写，写入完成后改为原文件的权限。
-    write_atomic(&path, false, true, |out| {
+    write_atomic(&path, false, true, false, |out| {
         let tmp = fs::read_dir(&dir)
             .unwrap()
             .flatten()
@@ -85,6 +85,27 @@ fn indentation_and_line_endings_chosen_in_the_status_bar() {
     assert!(doc.convert_indentation(false, 8).is_err());
     doc.use_indent(false, 8);
     assert_eq!(doc.indent(), Indent::Spaces(4));
+}
+
+#[test]
+fn user_indent_defaults_control_spaces_and_width_for_new_documents() {
+    let mut editor = crate::Editor::default();
+    editor.set_indent_defaults(Some(true), Some(2));
+    editor.new_untitled();
+    assert_eq!(editor.active().unwrap().indent(), Indent::Spaces(2));
+    editor.active_mut().unwrap().execute(Command::Indent, 10, 2);
+    assert_eq!(editor.active().unwrap().text_range(0, 10).unwrap(), "  ");
+
+    editor.set_indent_defaults(Some(false), Some(2));
+    assert_eq!(editor.active().unwrap().indent(), Indent::Tabs);
+    editor.active_mut().unwrap().execute(Command::Indent, 10, 2);
+    assert_eq!(editor.active().unwrap().text_range(0, 10).unwrap(), "  \t");
+
+    // 已有文件检测到的缩进仍优先于全局默认设置。
+    let mut detected = Document::from_text(DocumentId(9), "fn a() {\n    b();\n    c();\n}\n");
+    detected.detect_indentation();
+    detected.set_indent_defaults(Some(true), Some(2));
+    assert_eq!(detected.indent(), Indent::Spaces(4));
 }
 
 #[test]
@@ -214,16 +235,16 @@ fn a_file_deleted_on_disk_is_not_saved_quietly() {
     let path = dir.join("a.txt");
     fs::write(&path, "one\n").unwrap();
     let mut doc = Document::open(DocumentId(1), path.clone()).unwrap();
-    assert!(!doc.deleted_on_disk() && doc.can_save_quietly());
+    assert!(!doc.deleted_on_disk() && !doc.is_deleted_on_disk() && doc.can_save_quietly());
 
     // 其他程序删除了文件：不视为修改，文档保留；自动保存不写入，用户手动保存时重新创建。
     fs::remove_file(&path).unwrap();
     assert_eq!(doc.sync_with_disk().unwrap(), DiskChange::Unchanged);
-    assert!(doc.deleted_on_disk() && !doc.can_save_quietly());
+    assert!(doc.deleted_on_disk() && doc.is_deleted_on_disk() && !doc.can_save_quietly());
     assert!(!doc.check_overwrite());
     doc.save().unwrap();
     assert!(path.exists());
-    assert!(!doc.deleted_on_disk() && doc.can_save_quietly());
+    assert!(!doc.deleted_on_disk() && !doc.is_deleted_on_disk() && doc.can_save_quietly());
     fs::remove_dir_all(&dir).unwrap();
 }
 

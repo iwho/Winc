@@ -15,6 +15,7 @@ mod find;
 pub(crate) mod groups;
 mod helper;
 pub(in crate::app) use helper::reported_path;
+pub(crate) mod images;
 mod keys;
 pub(crate) mod link;
 mod list_edge;
@@ -352,7 +353,7 @@ impl TerminalPanel {
             FromHelper::Frame { tab, .. } | FromHelper::Blocks { tab, .. } => shows(*tab),
             FromHelper::Event {
                 tab,
-                event: Event::Link(..),
+                event: Event::Link(..) | Event::Graphics(..),
             } => shows(*tab),
             FromHelper::Event { .. }
             | FromHelper::Process { .. }
@@ -704,6 +705,13 @@ impl App {
     /// 换到新目录后的终端：按新目录的现场重开它的标签；新目录没有记下终端、面板开着时在
     /// 新目录里开一个标签；面板开着而新目录上次是保存的，收起面板。
     pub(super) fn switch_terminal(&mut self, session: Option<&TerminalSession>) {
+        if self.config.terminal_restore_session == Some(false) {
+            if self.terminal.primary.open && self.terminal.tab_count() == 0 {
+                self.terminal.want.push(Vec::new());
+                self.start_terminal();
+            }
+            return;
+        }
         match session {
             Some(session) => {
                 if !session.open && self.terminal.primary.open {
@@ -1126,6 +1134,7 @@ impl App {
     /// 换了正在看的标签：把它攒着的额度发出去，马上拿到最新的一帧。
     fn terminal_activated(&mut self) {
         self.drop_other_tab_state();
+        self.sync_run_config_with_active_tab();
         let t = &mut self.terminal;
         let (Some(client), Some(tab)) = (&t.client, t.tabs.get_mut(t.active)) else {
             return;

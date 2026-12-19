@@ -33,6 +33,15 @@ pub struct Listed {
     /// 打开着的插件未开启时「按钮与命令」一组标题下方的说明。
     pub(crate) plugin_shown_note: Option<String>,
     pub(crate) plugin_filter: String,
+    pub(crate) plugin_tab: PluginTab,
+    /// 「市场」右侧详情区的当前子标签（详情 / 包含插件）。
+    pub(crate) market_detail_tab: MarketDetailTab,
+    /// 「已安装」右侧详情区的当前子标签（概览 / 设置 / 快捷键 / 运行记录）。
+    pub(crate) installed_detail_tab: InstalledDetailTab,
+    /// 「市场」分栏中当前选中的社区插件序号。
+    pub(crate) selected_community: usize,
+    /// 「已安装」分栏中当前选中的已安装插件序号。
+    pub(crate) selected_installed: usize,
     pub(crate) installed_matches: Vec<usize>,
     /// 已安装插件行的显示顺序：开启的插件在前，其余在后，各组内保持插件目录中的顺序。
     pub(crate) installed_order: Vec<usize>,
@@ -52,8 +61,12 @@ pub struct Listed {
     /// 打开的目录所在的远端主机（连接时输入的写法），在本机时为 `None`。为 `Some` 时远程页列出
     /// 这台主机的设置，格式化页和语言服务器页编辑这台主机的命令。
     pub remote_host: Option<&'static str>,
+    /// 「默认环境变量」一组列出的变量名，即 `remote.env` 中的各项，按名称排列。
+    pub remote_env: Vec<&'static str>,
     /// 「环境变量」一组列出的变量名，即 `remote_host` 的 `env` 中的各项，按名称排列。
     pub host_env: Vec<&'static str>,
+    /// 已信任的 Git 仓库列表：（目录名，完整路径），用于 Git 设置页撤销单个或清除全部。
+    pub git_trusted_repos: Vec<(String, String)>,
 }
 
 /// 设置项和组标题只保存 `&'static str`，[`kept`] 交出的文字记在这里，同一文字只保留一份。
@@ -72,12 +85,15 @@ pub(crate) fn kept(text: &str) -> &'static str {
     known.push(found);
     found
 }
-
 impl Listed {
-    /// 返回设置项 `setting` 的说明。「保存时格式化」有随插件变化的说明时用它。
+    /// 返回设置项 `setting` 的说明。「保存时格式化」有随插件变化的说明时用它；已信任仓库显示完整路径。
     pub(crate) fn description(&self, setting: Setting) -> Option<Cow<'_, str>> {
         match (setting, &self.format_on_save_note) {
             (Setting::FormatOnSave, Some(note)) => Some(Cow::Borrowed(note)),
+            (Setting::GitTrustedRepo(i), _) => self
+                .git_trusted_repos
+                .get(i)
+                .map(|(_, path)| Cow::Borrowed(path.as_str())),
             _ => setting.description(),
         }
     }

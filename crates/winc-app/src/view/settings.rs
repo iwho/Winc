@@ -5,6 +5,10 @@
 
 mod keys;
 mod plugins;
+mod themes;
+
+pub(crate) use plugins::CachedMdLayout;
+use themes::{draw_icon_grid, draw_theme_grid};
 
 use std::borrow::Cow;
 
@@ -17,7 +21,7 @@ use crate::icons::Direction;
 use crate::layout::{
     ActionButton, PLUGIN_SETTING_INDENT, ProductParts, Setting, SettingControl, SettingRow,
     SettingsLayout, SettingsPage, SettingsPart, StepperParts, THEME_CHOICES, settings_thumb,
-    theme_segment, theme_thumb, theme_tile,
+    theme_segment,
 };
 use winc_config::ThemeChoice;
 use winc_i18n::t;
@@ -152,6 +156,13 @@ fn draw_dialog_contents(app: &mut App, frame: &mut Frame<'_>, layout: &SettingsL
     // 卡片之外。「快捷键」页的搜索框在标题行中，由该页自行裁剪。
     let caret = if layout.page == SettingsPage::Keys && !layout.searching {
         keys::draw(app, frame, layout.body)
+    } else if let Some(split) = &layout.plugin_split {
+        if split.list.w > 0.0 || split.detail.w > 0.0 {
+            plugins::draw_split_body(app, frame, layout, split)
+        } else {
+            plugins::draw_tab_bar(app, frame, layout, split);
+            frame.within(split.content, |frame| draw_body(app, frame, layout))
+        }
     } else {
         frame.within(layout.body, |frame| draw_body(app, frame, layout))
     };
@@ -295,10 +306,8 @@ fn draw_header(app: &App, frame: &mut Frame<'_>, layout: &SettingsLayout) {
         icons::close(frame, center(close), 7.0, p.text_muted, close);
     }
     if app.is_settings_window() && app.settings.scroll > 0.5 {
-        frame.rect(
-            Rect::new(header.x, header.bottom() - 1.0, header.w, 1.0),
-            p.separator,
-        );
+        let (x, y) = (header.x, header.bottom() - 1.0);
+        frame.rect(Rect::new(x, y, layout.card.right() - x, 1.0), p.separator);
     }
 }
 
@@ -433,6 +442,12 @@ fn draw_row(
             .editor
             .find_language(id)
             .map_or(id, |language| language.name),
+        Setting::GitTrustedRepo(i) => app
+            .settings
+            .listed
+            .git_trusted_repos
+            .get(i)
+            .map_or("", |(name, _)| name.as_str()),
         _ => plugin_value.map_or_else(|| row.setting.label(), |value| value.title.as_str()),
     };
     let indent = if searching && plugin_value.is_some() {
@@ -463,7 +478,10 @@ fn draw_row(
     let tall = row.row.h >= SETTINGS_ROW_TALL;
     match row.setting.control() {
         // 主题的缩略图排满整行，名称是上面的组标题。
-        SettingControl::ThemeList | SettingControl::Product | SettingControl::Preview => {}
+        SettingControl::ThemeList
+        | SettingControl::AppIcons
+        | SettingControl::Product
+        | SettingControl::Preview => {}
         _ if tall => {
             let (top, bottom) = two_lines(row.row);
             let end = ui_text(frame, app, x, top, &label, p.text, clip);
@@ -531,6 +549,16 @@ fn draw_row(
         }
         _ => {
             let end = ui_text(frame, app, x, row.row, &label, p.text, clip);
+            if let Setting::GitTrustedRepo(_) = row.setting
+                && let Some(path) = app.settings.listed.description(row.setting)
+            {
+                let path_x = end + 10.0;
+                let path_room = (row.control.x - 12.0 - path_x).max(0.0);
+                if path_room >= frame.measure(Font::ui(app.fonts.ui_small), "…") {
+                    let shown = ellipsize(frame, &path, app.fonts.ui_small, path_room);
+                    ui_text_small(frame, app, path_x, row.row, &shown, p.text_muted, clip);
+                }
+            }
             if show_reset {
                 draw_reset(app, frame, row.setting, (end, row.row), clip);
             }
@@ -603,13 +631,20 @@ fn draw_row(
         SettingControl::Button
             if matches!(
                 row.setting,
-                Setting::ExportSettings | Setting::ImportSettings
+                Setting::OpenConfig
+                    | Setting::ExportSettings
+                    | Setting::ImportSettings
+                    | Setting::GitTrustedRepo(_)
+                    | Setting::GitClearTrustedRepos
             ) =>
         {
-            let label = if row.setting == Setting::ExportSettings {
-                t!("settings-export-button")
-            } else {
-                t!("settings-import-button")
+            let label = match row.setting {
+                Setting::OpenConfig => t!("settings-open-config-button"),
+                Setting::ExportSettings => t!("settings-export-button"),
+                Setting::ImportSettings => t!("settings-import-button"),
+                Setting::GitTrustedRepo(_) => t!("settings-git-trust-revoke"),
+                Setting::GitClearTrustedRepos => t!("settings-git-trust-clear-button"),
+                _ => "",
             };
             draw_action_button(
                 app,
@@ -645,6 +680,10 @@ fn draw_row(
         }
         SettingControl::ThemeList => {
             draw_theme_grid(app, frame, row, clip);
+            None
+        }
+        SettingControl::AppIcons => {
+            draw_icon_grid(app, frame, row, clip);
             None
         }
     }
@@ -830,7 +869,7 @@ fn draw_product(app: &mut App, frame: &mut Frame<'_>, row: &SettingRow, clip: Re
     let built;
     let pixels: &[u8] = match app.about_logo_build() {
         Some(build) if build < 1.0 => {
-            built = crate::app::setup::logo_frame(size, build);
+            built = crate::app::setup::logo_frame(app.app_icon(), size, build);
             &built
         }
         _ => app.product_logo(size),
@@ -940,11 +979,15 @@ fn two_lines(row: Rect) -> (Rect, Rect) {
 /// 空间不足时先截短前面的说明文本，警告本身放不下时在末尾截短。说明为空时警告从行首开始。
 fn draw_tool_detail(app: &mut App, frame: &mut Frame<'_>, setting: Setting, line: Rect) {
     let p = &*app.palette;
-    let Some(row) = app.settings.tool_row(setting).cloned() else {
+    let Some(row) = app.settings.tool_row(setting) else {
         return;
     };
     let size = app.fonts.ui_small;
-    let link = t!("format-install-link");
+    let link = match setting {
+        Setting::LspCommand(..) if !app.terminal_enabled() => t!("lsp-install-with-terminal"),
+        Setting::LspCommand(..) => t!("lsp-install"),
+        _ => t!("format-install-link"),
+    };
     // 说明、警告、链接之间的间距（逻辑像素）。
     const GAP: f32 = 10.0;
 
@@ -1023,7 +1066,16 @@ fn draw_field(app: &mut App, frame: &mut Frame<'_>, row: &SettingRow, clip: Rect
         Setting::TerminalShell | Setting::HostShell => {
             (None, t!("settings-terminal-shell-placeholder"))
         }
-        Setting::HostServerDir => (app.host_value(row.setting), "~/.winc-server"),
+        Setting::RemoteServerDir => (app.host_value(row.setting), "~/.winc-server"),
+        Setting::RemoteEnv(_) => (app.host_value(row.setting), ""),
+        Setting::AddRemoteEnv => (None, t!("settings-host-env-placeholder")),
+        Setting::HostServerDir => (
+            app.host_value(row.setting),
+            app.config
+                .remote_server_dir
+                .as_deref()
+                .unwrap_or("~/.winc-server"),
+        ),
         Setting::HostEnv(_) => (app.host_value(row.setting), ""),
         Setting::AddHostEnv => (None, t!("settings-host-env-placeholder")),
         Setting::Proxy => (None, t!("settings-proxy-placeholder")),
@@ -1046,6 +1098,10 @@ fn draw_field(app: &mut App, frame: &mut Frame<'_>, row: &SettingRow, clip: Rect
         Setting::EditorRulers => (
             crate::app::rulers_text(&app.config.editor_rulers),
             t!("settings-editor-rulers-none"),
+        ),
+        Setting::WordSeparators => (
+            app.config.word_separators.clone(),
+            winc_core::movement::DEFAULT_WORD_SEPARATORS,
         ),
         Setting::FilesExclude => (
             crate::app::exclude_text(&app.config.files_exclude),
@@ -1257,191 +1313,6 @@ fn draw_mode(app: &App, frame: &mut Frame<'_>, row: &SettingRow, clip: Rect) {
         let w = frame.measure(Font::ui(app.fonts.ui_small), label);
         let x = (segment.x + (segment.w - w) / 2.0).round();
         ui_text_small(frame, app, x, segment, label, color, clip);
-    }
-}
-
-/// 绘制浅色或深色主题的格子：每个主题一张小窗口缩略图（用它自己的配色绘制），下方是名称。
-///
-/// 选定的格子外圈是 2 像素的强调色，和缩略图之间隔一圈组底色；悬停的外圈是一道淡边。
-fn draw_theme_grid(app: &App, frame: &mut Frame<'_>, row: &SettingRow, clip: Rect) {
-    let p = &*app.palette;
-    let dark = row.setting == Setting::DarkTheme;
-    let chosen = app.theme_slot(dark);
-    for (i, theme) in app.themes.list(dark).iter().enumerate() {
-        let tile = theme_tile(row.control, i);
-        if tile.inset(-2.5, -2.5).intersect(clip).h <= 0.0 {
-            continue;
-        }
-        let thumb = theme_thumb(tile);
-        let selected = chosen == i;
-        let hovered = app.settings.hover == Some(SettingsPart::NamedTheme(dark, i));
-        let ring = if selected {
-            Some(p.accent)
-        } else if hovered {
-            Some(p.text_dim)
-        } else {
-            None
-        };
-        if let Some(ring) = ring {
-            frame.rect_clipped(thumb.inset(-2.5, -2.5), THUMB_RADIUS + 2.5, ring, clip);
-            frame.rect_clipped(
-                thumb.inset(-1.0, -1.0),
-                THUMB_RADIUS + 1.0,
-                p.group_bg,
-                clip,
-            );
-        }
-        mini_window(frame, &theme.palette, thumb, clip);
-        // 缩略图自带一圈很淡的边，和组底色相近的缩略图（深色放在深色上）也有清楚的轮廓。
-        outline(frame, p.popup_border, thumb, THUMB_RADIUS, clip);
-
-        let name = Rect::new(tile.x, thumb.bottom() + 4.0, tile.w, tile.h - thumb.h - 4.0);
-        let color = if selected { p.text } else { p.text_muted };
-        let label = truncate_end(frame, theme.name(), app.fonts.ui_small, name.w);
-        let w = frame.measure(Font::ui(app.fonts.ui_small), &label);
-        let x = (name.x + (name.w - w) / 2.0).round();
-        ui_text_small(frame, app, x, name, &label, color, name.intersect(clip));
-    }
-}
-
-/// 主题缩略图的圆角半径（逻辑像素）。
-const THUMB_RADIUS: f32 = 6.0;
-
-/// 绘制一个示意用的小窗口，用来预览一套配色：按主窗口的布局等比缩小，窗框底色上左边一张
-/// 侧栏卡片、右边一张编辑区卡片；侧栏是几行文件名（一行选中），编辑区顶上一个当前标签，
-/// 下面几行行号和带语法颜色的代码，其中一行是当前行、一行是新增的（铺差异的底色）。
-fn mini_window(frame: &mut Frame<'_>, p: &Palette, rect: Rect, clip: Rect) {
-    // 一行文字的粗细和行距按缩略图的高度定：缩略图按 66 逻辑像素高设计，`unit` 是一个设计单位
-    // 的高度。
-    let unit = rect.h / 66.0;
-    let bar = (2.0 * unit).max(1.5);
-    let pitch = 6.5 * unit;
-    let pad = (4.0 * unit).round();
-    let radius = 3.0 * unit;
-    let line = |frame: &mut Frame<'_>, x: f32, y: f32, w: f32, color: Color| {
-        frame.rect_clipped(Rect::new(x, y, w, bar), bar / 2.0, color, clip);
-    };
-
-    frame.rect_clipped(rect, THUMB_RADIUS, p.frame_bg, clip);
-    let top = (8.0 * unit).round();
-    let inner = Rect::new(
-        rect.x + pad,
-        rect.y + top,
-        rect.w - pad * 2.0,
-        rect.h - top - pad,
-    );
-    let side_w = (inner.w * 0.3).round();
-    let side = Rect::new(inner.x, inner.y, side_w, inner.h);
-    let editor = Rect::new(
-        side.right() + pad,
-        inner.y,
-        inner.right() - side.right() - pad,
-        inner.h,
-    );
-    frame.rect_clipped(side, radius, p.sidebar_bg, clip);
-    frame.rect_clipped(editor, radius, p.editor_bg, clip);
-
-    // 窗框顶上左边三个小圆点（窗口按钮的位置），用最淡的字色。
-    for i in 0..3 {
-        let d = 2.5 * unit;
-        let dot = Rect::new(
-            rect.x + pad + 1.0 + i as f32 * 4.5 * unit,
-            rect.y + 3.0 * unit,
-            d,
-            d,
-        );
-        frame.rect_clipped(dot, d / 2.0, p.text_dim.alpha(0.6), clip);
-    }
-
-    // 文件树：第三行是选中的行，一行是改动的文件（Git 的修改色）。
-    let rows: [(f32, Color); 6] = [
-        (0.55, p.text_muted),
-        (0.7, p.text_muted),
-        (0.6, p.text),
-        (0.75, p.git_modified),
-        (0.5, p.text_muted),
-        (0.65, p.git_added),
-    ];
-    for (i, (w, color)) in rows.into_iter().enumerate() {
-        let y = side.y + 5.0 * unit + i as f32 * pitch;
-        if i == 2 {
-            let back = Rect::new(side.x + 2.0, y - 2.0 * unit, side.w - 4.0, bar + 4.0 * unit);
-            frame.rect_clipped(back, 1.5 * unit, p.selected, clip);
-        }
-        let indent = if i == 0 { 0.0 } else { 3.0 * unit };
-        line(
-            frame,
-            side.x + 4.0 * unit + indent,
-            y,
-            (side.w - 10.0 * unit) * w,
-            color,
-        );
-    }
-
-    // 标签栏：一个当前标签（主题的底色和细边）。
-    let tab = Rect::new(
-        editor.x + 3.0 * unit,
-        editor.y + 3.0 * unit,
-        (editor.w * 0.34).round(),
-        7.0 * unit,
-    );
-    frame.rect_clipped(tab, 2.0 * unit, p.tab_edge, clip);
-    frame.rect_clipped(tab.inset(0.5, 0.5), 2.0 * unit, p.tab_fill, clip);
-    line(
-        frame,
-        tab.x + 3.0 * unit,
-        tab.y + (tab.h - bar) / 2.0,
-        tab.w - 6.0 * unit,
-        p.text,
-    );
-
-    // 代码：行号一列，右边是几行有语法颜色的代码。第三行是当前行，第五行是新增的行。
-    let gutter = editor.x + 4.0 * unit;
-    let x0 = editor.x + 12.0 * unit;
-    let room = editor.right() - 4.0 * unit - x0;
-    let code: [(f32, &[(Color, f32)]); 6] = [
-        (0.0, &[(p.syntax_comment, 0.55)]),
-        (
-            0.0,
-            &[
-                (p.syntax_keyword, 0.14),
-                (p.syntax_function, 0.28),
-                (p.syntax_text, 0.08),
-            ],
-        ),
-        (
-            0.1,
-            &[
-                (p.syntax_keyword, 0.1),
-                (p.syntax_text, 0.12),
-                (p.syntax_string, 0.32),
-            ],
-        ),
-        (0.1, &[(p.syntax_property, 0.16), (p.syntax_builtin, 0.2)]),
-        (0.1, &[(p.syntax_function, 0.2), (p.syntax_number, 0.08)]),
-        (0.0, &[(p.syntax_text, 0.06)]),
-    ];
-    for (i, (indent, parts)) in code.into_iter().enumerate() {
-        let y = tab.bottom() + 5.0 * unit + i as f32 * pitch;
-        let band = Rect::new(editor.x, y - 2.0 * unit, editor.w, bar + 4.0 * unit);
-        let number = if i == 2 {
-            frame.rect_clipped(band, 0.0, p.current_line, clip);
-            p.gutter_text_current
-        } else if i == 4 {
-            frame.rect_clipped(band, 0.0, p.diff_added.line, clip);
-            let mark = Rect::new(gutter + 4.0 * unit, band.y, 1.0 * unit, band.h);
-            frame.rect_clipped(mark, 0.0, p.diff_added.mark, clip);
-            p.gutter_text
-        } else {
-            p.gutter_text
-        };
-        line(frame, gutter, y, 3.0 * unit, number);
-        let mut x = x0 + indent * room;
-        for &(color, w) in parts {
-            let w = (w * room).round();
-            line(frame, x, y, w, color);
-            x += w + 2.0 * unit;
-        }
     }
 }
 

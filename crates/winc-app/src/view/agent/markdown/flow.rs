@@ -295,6 +295,7 @@ impl ChatTypeset<'_, '_> {
         out.push(Mark::Code {
             rect,
             text: text.into(),
+            chars: 0..0,
             diagram: false,
             command: false,
             source: None,
@@ -790,6 +791,7 @@ impl ChatTypeset<'_, '_> {
             preedit: false,
             line_numbers: false,
             code_header: 0.0,
+            code_wrap: true,
             bleed: (0.0, 0.0),
             tall: 360.0,
             repeat: 0,

@@ -338,7 +338,7 @@ fn agent_attaches_the_editor_selection_and_opens_local_references() {
     let mut config = app.config.clone();
     config.preview_on_click = Some(false);
     app.adopt_config(config);
-    assert_eq!(app.preview_tab, None);
+    assert_eq!(app.tabs.preview, None);
     follow(&mut app, "Cargo.toml");
     assert_eq!(app.preview_index(), None);
     assert_eq!(app.editor.tab_count(), tab_count + 3);

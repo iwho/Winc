@@ -29,9 +29,14 @@ impl App {
         self.request_redraw();
     }
 
-    /// 返回「快捷键」页顶部和列表中窗口坐标 (`x`, `y`) 处的部件；`body` 是设置标题下方的区域。
-    pub(super) fn keys_part_at(&self, body: Rect, x: f32, y: f32) -> Option<SettingsPart> {
-        let header = KeysLayout::header(body);
+    /// 返回「快捷键」页顶部和列表中窗口坐标 (`x`, `y`) 处的部件。
+    pub(super) fn keys_part_at(
+        &self,
+        layout: &SettingsLayout,
+        x: f32,
+        y: f32,
+    ) -> Option<SettingsPart> {
+        let header = KeysLayout::header(layout);
         if header.record.contains(x, y) {
             return Some(SettingsPart::Record);
         }
@@ -93,7 +98,7 @@ impl App {
 
     /// 在「键位方案」的值下方弹出菜单：各方案、从本机找到的编辑器导入和恢复全部默认。
     pub(in crate::app) fn open_keymap_menu(&mut self) {
-        let header = KeysLayout::header(self.settings_layout().body);
+        let header = KeysLayout::header(&self.settings_layout());
         self.open_keymap_menu_at(header.value);
     }
 
@@ -306,30 +311,16 @@ impl App {
         };
         let table = keymap::current();
         let mut found = Vec::new();
-        let action = match row {
-            RowId::Action(action) => action,
-            // 插件行的键先于内置命令的键处理，在其生效范围内挡住同一个键。
-            RowId::Plugin(_) => {
-                let when = self.row_scope(row);
-                for b in table.iter() {
-                    let clash = keymap::clashes((b.first, b.second), (first, second));
-                    if clash && b.when.overlaps(when) && !found.contains(&b.action) {
-                        found.push(b.action);
-                    }
-                }
-                return found;
-            }
+        let scopes = self.row_scopes(&table, row);
+        let edited_action = match row {
+            RowId::Action(action) => Some(action),
+            RowId::Plugin(_) => None,
         };
-        let scopes = action_scopes(&table, action);
         for b in table.iter() {
-            let new = |when| keymap::Binding {
-                action,
-                first,
-                second,
-                when,
-            };
-            let blocks = scopes.iter().any(|&when| b.yields_to(&new(when)));
-            if b.action != action && blocks && !found.contains(&b.action) {
+            let blocks = scopes.iter().any(|&when| {
+                keymap::conflicts(((b.first, b.second), b.when), ((first, second), when))
+            });
+            if Some(b.action) != edited_action && blocks && !found.contains(&b.action) {
                 found.push(b.action);
             }
         }
@@ -355,10 +346,7 @@ impl App {
             first.key,
             KeyCode::F(_) | KeyCode::Escape | KeyCode::Insert | KeyCode::Tap
         ) && !first.key.is_mouse();
-        let scopes = match row {
-            RowId::Action(action) => action_scopes(&keymap::current(), action),
-            RowId::Plugin(_) => vec![self.row_scope(row)],
-        };
+        let scopes = self.row_scopes(&keymap::current(), row);
         let input =
             (scopes.iter()).any(|w| w.overlaps(When::EditorOrFind) || w.overlaps(When::Panel));
         plain && typing && input
@@ -373,17 +361,39 @@ impl App {
 
     /// 从来源 `source` 导入快捷键：改用其键位方案，改过的键全部换成它的；结果用提示说明。
     pub(in crate::app) fn import_keymap_from(&mut self, source: &keymap::import::Source) {
-        match keymap::import::read(source, Os::CURRENT) {
+        let result = keymap::import::read(source, Os::CURRENT);
+        self.finish_keymap_import(&source.name, result);
+    }
+
+    /// 从独立的键位方案文件 `path`（`JetBrains` XML 或 VS Code `keybindings.json`）导入快捷键。
+    pub(in crate::app) fn import_keymap_file(&mut self, path: &std::path::Path) {
+        let name = winc_editor::display_name(path);
+        let result = keymap::import::read_file(path, Os::CURRENT);
+        self.finish_keymap_import(&name, result);
+    }
+
+    /// 应用导入结果：无跳过项时给出完成提示；存在跳过项时给出带「查看跳过项」按钮的通知，
+    /// 点击后在只读标签页中展示完整清单（支持滚动、搜索与复制）。
+    fn finish_keymap_import(
+        &mut self,
+        name: &str,
+        result: Result<keymap::import::Imported, String>,
+    ) {
+        match result {
             Ok(imported) => {
                 self.adopt_imported_keymap(&imported);
-                let name = source.name.as_str();
-                match imported.skipped {
-                    0 => self.notify(NoticeKind::Done, t!("settings-keys-imported", name = name)),
-                    n => self.notify(
-                        NoticeKind::Warning,
-                        t!("settings-keys-imported-skipped", name = name, count = n),
-                    ),
+                if imported.skipped.is_empty() {
+                    self.notify(NoticeKind::Done, t!("settings-keys-imported", name = name));
+                    return;
                 }
+                let count = imported.skipped.len();
+                let summary = t!("settings-keys-imported-skipped", name = name, count = count);
+                let report = format!("{summary}\n\n{}\n", imported.skipped.join("\n"));
+                self.notify_with(
+                    NoticeKind::Warning,
+                    summary,
+                    NoticeAction::ShowSkippedKeymap(report),
+                );
             }
             Err(reason) => self.notify(NoticeKind::Error, reason),
         }
@@ -432,6 +442,14 @@ impl App {
         });
     }
 
+    /// 返回快捷键页某一行（内置命令或插件行）的生效范围。
+    pub(super) fn row_scopes(&self, table: &[keymap::Binding], row: RowId) -> Vec<keymap::When> {
+        match row {
+            RowId::Action(action) => action_scopes(table, action),
+            RowId::Plugin(_) => vec![self.row_scope(row)],
+        }
+    }
+
     /// 暂停（`on` 为真）或恢复 macOS 菜单栏中的快捷键，使按键送到窗口。
     fn suspend_menu_keys(&self, on: bool) {
         // 没有窗口（测试中）时没有菜单栏，也不在主线程上。
@@ -444,7 +462,8 @@ impl App {
     }
 }
 
-/// 返回命令 `action` 在键位表 `table` 中的生效范围；没有键时使用该命令的默认范围。
+/// 返回命令 `action` 在键位表 `table` 中的生效范围；当前没有键时沿用方案中的范围（与
+/// [`keymap::Custom::apply`] 一致）。
 fn action_scopes(table: &[keymap::Binding], action: Action) -> Vec<keymap::When> {
     let mut scopes: Vec<keymap::When> = Vec::new();
     for b in table.iter().filter(|b| b.action == action) {
@@ -453,7 +472,7 @@ fn action_scopes(table: &[keymap::Binding], action: Action) -> Vec<keymap::When>
         }
     }
     if scopes.is_empty() {
-        scopes.push(action.unbound_scope());
+        return keymap::action_scopes(action, keymap::current_preset(), Os::CURRENT);
     }
     scopes
 }

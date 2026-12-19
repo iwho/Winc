@@ -5,6 +5,9 @@
 //! 整个文件（[`fold_ranges`]）。多行字符串、块注释中的行不参与缩进判断：调用方用 `quoted` 说明
 //! 某一行的行首是否位于字符串或注释内。
 
+mod imports;
+pub use imports::{ImportRule, builtin_imports};
+
 use ropey::RopeSlice;
 use winc_core::Lines;
 use winc_core::text;
@@ -914,10 +917,11 @@ fn heading_ranges(text: &impl Lines) -> Vec<FoldRange> {
     found
 }
 
-/// 返回第 `line` 行开头最多 [`text::MAX_LINE_BYTES`] 字节的内容。
-///
-/// 块和标题的判断只检查行首的缩进、标记和开头的若干字符，与绘制处理的范围相同；
-/// 按需读取的大文件因此无需读出整行。
+/// 块和标题判断读取单行行首的字节上限（字节）：缩进、注释前缀、标题与围栏均在行首，
+/// 无需为数 MB 的超长行读取 64 KiB。
+const HEAD_BYTES: usize = 2048;
+
+/// 返回第 `line` 行开头最多 [`HEAD_BYTES`] 字节的内容。
 fn head<T: Lines>(text: &T, line: usize) -> text::Line<'_> {
-    text.line_prefix(line, text::MAX_LINE_BYTES)
+    text.line_prefix(line, HEAD_BYTES)
 }

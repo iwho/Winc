@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://niox1337.github.io/winc-plugin-docs/schema/plugin.schema.json",
+  "$id": "https://winc.si/schema/plugin.schema.json",
   "title": "Winc plugin manifest",
   "description": "The plugin.json file of a declarative Winc plugin.",
   "type": "object",
@@ -9,6 +9,19 @@
     "$schema": {
       "description": "URL of this schema. Winc ignores the value.",
       "type": "string"
+    },
+    "manifestVersion": {
+      "description": "Winc manifest format version.",
+      "const": 1
+    },
+    "type": {
+      "description": "Plugin type supported by this version of Winc.",
+      "const": "declarative"
+    },
+    "license": {
+      "description": "License declared by the plugin author.",
+      "type": "string",
+      "minLength": 1
     },
     "id": {
       "description": "Plugin identifier: lowercase letters, digits, dots, hyphens and underscores, such as acme.zig.",
@@ -216,6 +229,10 @@
           "description": "https:// address of an install or help page. The notice and the plugin page offer it as a link that opens in the browser.",
           "type": "string",
           "pattern": "^https://[^\\s/?#@]+(?:[/?#]\\S*)?$"
+        },
+        "install": {
+          "description": "Id of a command of this plugin that installs the program. When the program is missing the notice and the plugin page offer an Install button that runs this command like any other command, with the same permissions and approval. After it exits with code 0 Winc looks the program up again.",
+          "$ref": "#/$defs/localIdentifier"
         }
       }
     },
@@ -268,7 +285,7 @@
         "languageServers": {
           "description": "Language server commands.",
           "type": "array",
-          "items": { "$ref": "#/$defs/tool" }
+          "items": { "$ref": "#/$defs/languageServer" }
         },
         "formatters": {
           "description": "Formatter commands that read the document on standard input.",
@@ -281,7 +298,7 @@
           "items": { "$ref": "#/$defs/tool" }
         },
         "snippets": {
-          "description": "Snippet files.",
+          "description": "Snippet files. The prefixes of each snippet are offered in the completion list while typing in a document of the snippet's language, and accepting one replaces the typed prefix with the expanded snippet. Every snippet can also be inserted with the Insert Snippet command.",
           "type": "array",
           "items": { "$ref": "#/$defs/snippetFile" }
         },
@@ -341,6 +358,10 @@
         "editor": {
           "description": "Editor defaults for the language. User settings take precedence.",
           "$ref": "#/$defs/editor"
+        },
+        "folding": {
+          "description": "Code folding rules for the language.",
+          "$ref": "#/$defs/folding"
         }
       }
     },
@@ -349,6 +370,7 @@
       "type": "object",
       "required": ["id"],
       "anyOf": [{ "required": ["name"] }, { "required": ["grammar"] }],
+      "not": { "required": ["extends", "grammar"] },
       "properties": {
         "language": false,
         "id": {
@@ -372,9 +394,17 @@
           "description": "Editor defaults for the language. User settings take precedence.",
           "$ref": "#/$defs/editor"
         },
+        "folding": {
+          "description": "Code folding rules for the language.",
+          "$ref": "#/$defs/folding"
+        },
         "grammar": {
-          "description": "Grammar file relative to the plugin folder. Fields given here override the grammar.",
+          "description": "Grammar file relative to the plugin folder. Fields given here override the grammar. Not allowed together with extends.",
           "$ref": "#/$defs/relativePath"
+        },
+        "extends": {
+          "description": "Identifier of a built-in language whose highlighting and editing settings the language reuses. Fields given here override them. The language keeps its own identifier, so settings, language servers, formatters and snippets of the built-in language don't apply to it. Not allowed together with grammar.",
+          "$ref": "#/$defs/identifier"
         },
         "lineComments": {
           "description": "Line comment markers.",
@@ -457,6 +487,33 @@
           "description": "Whether documents are formatted when saved.",
           "type": "boolean"
         }
+      }
+    },
+    "folding": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "imports": {
+          "description": "Regular expression matched against each whole line. Adjacent matching lines, together with the blank lines, line comments and continuation lines between them, fold as one group.",
+          "type": "string",
+          "maxLength": 1024
+        }
+      }
+    },
+    "languageServer": {
+      "type": "object",
+      "required": ["language", "command"],
+      "properties": {
+        "language": { "$ref": "#/$defs/identifier" },
+        "command": { "type": "string", "minLength": 1 },
+        "args": { "$ref": "#/$defs/stringList" },
+        "env": {
+          "description": "Environment variables for the language server. Names that start with WINC_ are reserved for Winc.",
+          "$ref": "#/$defs/envVariables"
+        },
+        "platforms": { "$ref": "#/$defs/platforms" },
+        "localBin": { "$ref": "#/$defs/tool/properties/localBin" },
+        "when": { "$ref": "#/$defs/tool/properties/when" }
       }
     },
     "tool": {
@@ -550,7 +607,7 @@
           "anyOf": [{ "const": "*" }, { "$ref": "#/$defs/identifier" }]
         },
         "path": {
-          "description": "Snippet file relative to the plugin folder.",
+          "description": "Snippet file relative to the plugin folder. It is a JSON object that maps a snippet name to an object with prefix (text or a list of texts), body (text or lines, with tab stops such as $1 and ${2:placeholder}), and optionally description and scope (a comma separated list of language identifiers that narrows the file language).",
           "$ref": "#/$defs/relativePath"
         }
       }
@@ -604,7 +661,7 @@
           "$ref": "#/$defs/localized"
         },
         "command": {
-          "description": "Program and arguments. It may contain variables such as ${file:path}. With \"shell\": false it is a single program. Otherwise, while the line has variables, the rest cannot contain backslashes, backticks, #, ((, [[, $ followed by anything but a name, or line breaks; use \"shell\": false with args instead. An object gives a value per system.",
+          "description": "Program and arguments. It may contain variables such as ${file:path}. The caret position is ${file:line} and ${file:column}. The primary selection runs from ${selection:startLine} and ${selection:startColumn} to ${selection:endLine} and ${selection:endColumn}, and equals the caret when nothing is selected. Lines and columns start at 1. A column counts characters (Unicode scalar values) from the start of the line, not bytes or UTF-16 units. With \"shell\": false it is a single program. Otherwise, while the line has variables, the rest cannot contain backslashes, backticks, #, ((, [[, $ followed by anything but a name, or line breaks; use \"shell\": false with args instead. An object gives a value per system.",
           "anyOf": [
             { "type": "string", "minLength": 1 },
             { "$ref": "#/$defs/platformCommand" }
@@ -625,9 +682,9 @@
           ]
         },
         "env": {
-          "description": "Environment variables for the program. Values cannot use ${plugin:dir}. Variables that change how programs are found or loaded, such as PATH, LD_PRELOAD or NODE_OPTIONS, need the \"process\" permission. An object of objects keyed by system gives variables per system.",
+          "description": "Environment variables for the program. Values cannot use ${plugin:dir}. Variables that change how programs are found or loaded, such as PATH, LD_PRELOAD or NODE_OPTIONS, need the \"process\" permission. Names that start with WINC_ are reserved for Winc. An object of objects keyed by system gives variables per system.",
           "anyOf": [
-            { "type": "object", "additionalProperties": { "type": "string" } },
+            { "$ref": "#/$defs/envVariables" },
             { "$ref": "#/$defs/platformEnv" }
           ]
         },
@@ -794,9 +851,9 @@
           ]
         },
         "env": {
-          "description": "Environment variables for the program. An object of objects keyed by system gives variables per system.",
+          "description": "Environment variables for the program. Names that start with WINC_ are reserved for Winc. An object of objects keyed by system gives variables per system.",
           "anyOf": [
-            { "type": "object", "additionalProperties": { "type": "string" } },
+            { "$ref": "#/$defs/envVariables" },
             { "$ref": "#/$defs/platformEnv" }
           ]
         },
@@ -846,16 +903,21 @@
         "default": { "type": ["string", "null"] }
       }
     },
+    "envVariables": {
+      "type": "object",
+      "propertyNames": { "not": { "pattern": "^[Ww][Ii][Nn][Cc]_" } },
+      "additionalProperties": { "type": "string" }
+    },
     "platformEnv": {
       "description": "Environment variables per system. The value of a system replaces default entirely. A system without its own key uses default.",
       "type": "object",
       "minProperties": 1,
       "additionalProperties": false,
       "properties": {
-        "macos": { "type": "object", "additionalProperties": { "type": "string" } },
-        "linux": { "type": "object", "additionalProperties": { "type": "string" } },
-        "windows": { "type": "object", "additionalProperties": { "type": "string" } },
-        "default": { "type": "object", "additionalProperties": { "type": "string" } }
+        "macos": { "$ref": "#/$defs/envVariables" },
+        "linux": { "$ref": "#/$defs/envVariables" },
+        "windows": { "$ref": "#/$defs/envVariables" },
+        "default": { "$ref": "#/$defs/envVariables" }
       }
     },
     "problemPatternList": {
@@ -890,7 +952,8 @@
             "newDocument",
             "clipboard",
             "open",
-            "openFolder"
+            "openFolder",
+            "popup"
           ]
         },
         {
@@ -908,7 +971,8 @@
                 "newDocument",
                 "clipboard",
                 "open",
-                "openFolder"
+                "openFolder",
+                "popup"
               ]
             },
             "path": {
@@ -919,6 +983,10 @@
             "language": {
               "description": "Language of the new document. Only with newDocument.",
               "$ref": "#/$defs/identifier"
+            },
+            "title": {
+              "description": "Set to false to leave the command title out of the success notification. Only with notify.",
+              "type": "boolean"
             }
           }
         }
@@ -1078,6 +1146,10 @@
         "icon": {
           "description": "Built-in icon shown before the entry text.",
           "$ref": "#/$defs/builtinIcon"
+        },
+        "position": {
+          "description": "Place of the entry relative to the built-in items. The default is end.",
+          "enum": ["start", "end"]
         },
         "when": {
           "description": "Condition under which the entry is shown.",

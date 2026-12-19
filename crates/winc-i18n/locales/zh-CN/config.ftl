@@ -1,14 +1,15 @@
 ## 读取配置文件时发现的问题。
 
 config-read-failed = 无法读取配置文件（{ $error }），已使用默认设置
-config-invalid-json = 配置文件不是有效的 JSON，已使用默认设置
-config-root-not-object = 配置文件的顶层应为对象，已使用默认设置
 config-unknown-key = 无法识别 { $key }，已忽略
+config-unknown-key-suggest = 无法识别 { $key }，已忽略。是否应为「{ $suggestion }」？
+config-missing-field = 缺少必填字段 { $key }
+config-json-error = JSON 格式有误（{ $error }）
+config-lsp-server-suggest = { $message }。是否应为「{ $suggestion }」？
 config-lsp-server-unknown-key = 无法识别 { $key }，已忽略。服务器自己的选项应写在 { $settings } 中
 config-lsp-server-unknown-key-section = 无法识别 { $key }，已忽略。服务器自己的选项应写在 settings 中，请写在 { $path } 中
 config-project-read-failed = 无法读取（{ $error }），已忽略
-config-project-invalid-json = 不是有效的 JSON 对象，已忽略
-config-project-unsupported-key = 项目设置仅支持 format 和 files，已忽略 { $key }
+config-project-unsupported-key = 项目设置仅支持 format、files、plugins.active、lsp.servers、lsp.select 和 window.color，已忽略 { $key }
 
 ## 用户主题（themes/*.json）。
 
@@ -23,15 +24,15 @@ config-custom-theme-invalid-color = { $name } 应为 #RRGGBB 或 #RGB 格式的�
 ## 运行配置（.winc/run.json）。
 
 config-run-read-failed = 无法读取（{ $error }），已忽略
-config-run-invalid-json = 文件格式无效，应为包含 configurations 数组的 JSON 对象，已忽略
 config-run-unsupported-key = 不支持字段 { $key }，已忽略
-config-run-invalid-entry = 第 { $index } 项无效，已忽略：name 和 command 必须是非空字符串，args 必须是字符串数组，env 必须是值为字符串的对象
 config-run-duplicate-name = 配置名「{ $name }」重复，已忽略后一项
 config-run-template-note = 每项需要 name 和 command；args、cwd、env 为可选项。
 
 ## 各项设置的值不符合要求时。
 
 config-theme-invalid = { $name } 的值只能是 auto、dark 或 light，已忽略
+config-app-icon-invalid = { $name } 不是已有的应用图标，已忽略
+config-window-color-invalid = { $name } 的值只能是 #RRGGBB 形式的颜色，已忽略
 config-render-whitespace-invalid = { $name } 的值只能是 none、boundary、selection、leading、trailing 或 all，已忽略
 config-bracket-guides-invalid = { $name } 的值只能是 false、true 或 "active"，已忽略
 config-cursor-style-invalid = { $name } 的值只能是 line、block 或 underline，已忽略
@@ -63,10 +64,10 @@ config-background-fit-invalid = { $name } 的值只能是 fill、fit、stretch �
 config-text-width-invalid = { $name } 的值只能是 standard、wide 或 full，已忽略
 config-split-preview-position-invalid = { $name } 的值只能是 right、left、bottom 或 top，已忽略
 config-outline-position-invalid = { $name } 的值只能是 sidebar、bottom 或 right，已忽略
-config-language-invalid = { $name } 的值只能是 auto、zh-CN 或 en-US，已忽略
+config-language-invalid = { $name } 的值只能是 auto、zh-CN、zh-Hant 或 en-US，已忽略
 config-not-integer = { $name } 应为整数（当前为 { $value }），已忽略
 config-not-string = { $name } 应为字符串，已忽略
-config-not-string-or-array = { $name } 应为字符串或字符串数组，已忽略
+config-not-string-or-array = { $name } 应为命令字符串、命令对象、由两者组成的数组或 false
 config-terminal-position-invalid = { $name } 应为 "bottom" 或 "right"，已忽略
 config-title-bar-style-invalid = { $name } 应为 "custom" 或 "native"，已忽略
 config-option-as-meta-invalid = { $name } 应为 "left"、"right"、"both" 或 "none"，已忽略
@@ -83,7 +84,7 @@ config-remote-host-duplicate = { $name }：与前面的一项是同一台主机�
 config-env-name-invalid = { $name }：变量名不能为空，也不能含有等号，已忽略
 config-forward-port-invalid = { $name }：应写成端口（如 5432）、主机和端口（如 db.internal:5432），或带有 remote 和 local 的对象，已忽略
 config-duplicate-language = { $name } 中「{ $language }」与另一项指向同一种语言，已使用「{ $language }」
-config-unknown-language = { $name } 中有无法识别的语言「{ $language }」，已忽略
+config-unknown-language = { $name } 中的语言「{ $language }」无法识别。请点击状态栏中的语言名称查看可用语言。
 config-invalid-extension = { $name } 中的「{ $extension }」不是扩展名，已忽略
 config-empty = { $name } 为空，已忽略
 config-not-bool = { $name } 应为 true 或 false，已忽略
@@ -102,6 +103,7 @@ config-label-vim-yank-highlight = 复制后高亮的毫秒数
 config-label-repository-scan-depth = 仓库扫描深度
 config-label-max-tabs = 标签数量上限
 config-label-ai-timeout = 等待模型响应的秒数
+config-label-lsp-initialize-timeout = 语言服务器初始化超时的秒数
 config-label-lines = 行数
 config-label-contrast = 对比度
 
@@ -144,7 +146,7 @@ config-plugin-bad-env-name = 环境变量名 { $value } 无效，变量名不能
 config-plugin-bad-path = { $key }的值 { $value } 无效，须为插件目录中以 / 分隔的路径，不能含有空段、. 段或 .. 段，也不能使用 Windows 不允许的名称或字符
 config-plugin-missing-file = { $key }所指的文件 { $value } 在插件目录中不存在
 config-plugin-bad-local-bin = { $key }的值 { $value } 无效，须为 ".venv/bin" 这样的相对路径，从文件所在目录起逐级向上，在每一级目录中查找。各段以 / 分隔，不能为空、. 或 ..，不能含有变量，也不能使用 Windows 不允许的名称或字符
-config-plugin-bad-extension = { $key }的值 { $value } 无效，扩展名不带点号，例如 "rs"，也不能含有 / 或 Windows 文件名不允许的字符
+config-plugin-bad-extension = { $key }的值 { $value } 无效，扩展名不带开头的点号，可以含多段，例如 "rs" 或 "blade.php"，各段不能为空，也不能含有 / 或 Windows 文件名不允许的字符
 config-plugin-upper-extension = { $key }的值 { $value } 含有大写字母，扩展名须为小写
 config-plugin-bad-file-name = { $key }的值 { $value } 无效，须为不含 / 的文件名，且不能使用 Windows 不允许的名称或字符
 config-plugin-bad-host = { $key }的值 { $value } 无效，主机模式只能含有小写字母、数字、.、- 与 *，或写作 { "${setting:<key>}" }
@@ -217,6 +219,7 @@ config-plugin-bad-nearest = { $key }查找的 { $value } 不是单个文件或�
 config-plugin-permission-variable = { $key }引用了 { $value }，权限中只能引用 { "${plugin:dir}" }
 config-plugin-plugin-dir-field = { $key }引用了 { "${plugin:dir}" }，只有「command」「args」和「cwd」可以引用它
 config-plugin-lookup-env = { $key }设置的 { $value } 会改变程序的查找或加载方式，需要 "process" 权限
+config-plugin-reserved-env = { $key }设置的 { $value } 以 "WINC_" 开头，该前缀由 Winc 保留
 config-plugin-direct-arguments = { $key }的值 { $value } 带有参数，"shell": false 时只写程序，参数请写在「args」中
 config-plugin-uncovered-command = { $field }：权限未覆盖 { $command }
 config-plugin-save-conflict = 「{ $other }」为 { $value } 时不能使用{ $key }
@@ -227,8 +230,10 @@ config-plugin-dialog-taken = { $key }的值 { $value } 已被前面的对话框�
 config-plugin-snippet-location = { $key }的值 { $value } 无效，片段菜单项只能出现在 "editor" 与 "selection"
 config-plugin-not-svg = { $key }须为 SVG 文件
 config-plugin-built-in-language = { $key }的值 { $value } 是内置语言，为内置语言添加文件类型请用「language」而不是「id」
+config-plugin-not-built-in-language = { $key }的值 { $value } 不是内置语言，「extends」只能填写内置语言的标识
 config-plugin-bad-target = { $key }的值 { $value } 无效，须为命令标识、"snippet:<插件标识>.<名称>" 或 "dialog:<插件标识>.<对话框标识>"
 config-plugin-unknown-command = { $key }的值 { $value } 既不是内置命令，也不是此插件的命令
+config-plugin-unknown-install = { $key }的值 { $value } 不是此插件的命令
 config-plugin-unknown-dialog = { $key }的值 { $value } 不是此插件的对话框
 config-plugin-shadows-builtin = { $key }的值 { $value } 运行的是此插件的同名命令，而不是内置命令。要运行内置命令，请给此插件的命令改名
 config-plugin-dialog-target = { $key }的值 { $value } 无效，对话框中的按钮只能运行命令
@@ -270,3 +275,21 @@ config-json-bad-number = 数字无效
 config-json-unclosed-comment = 块注释没有结束
 config-json-trailing = 文档结束后还有多余的内容
 config-json-too-deep = 嵌套层数过多
+config-found-value = { $message }。实际值为 { $value }
+config-value-hidden = （已隐藏）
+config-language-suggest = 无法识别语言「{ $language }」，是否应为「{ $suggestion }」？
+config-format-command-type = { $name } 应为命令字符串或 false
+config-run-required = { $name } 应为非空字符串，且不能包含空字符
+config-run-string = { $name } 中只能使用不含空字符的字符串
+config-run-entry = 「{ $name }」· { $message }
+config-problems = 发现 { $count } 处配置问题
+config-open = 打开
+config-details = 查看全部问题
+config-plugin-dev-path = { $name } 中的每一项都应为表示本机绝对路径的字符串
+config-local-port = local 字段应为 1 至 65535 之间的整数
+config-remote-port = remote 字段应为端口号或「db.internal:5432」这样的字符串
+config-lsp-command-location = 请在 lsp.commands 中为相应语言设置 { $key }
+config-lsp-command-item = { $name } 中的每一项应为命令字符串或命令对象
+config-lsp-edit-conflict = 「{ $field }」已在磁盘上更改。请重新读取配置后再编辑。
+config-project-user-only = 请在用户配置文件 config.json 中设置 { $key }。项目配置不能设置服务器的命令、参数或环境变量
+config-move-options = 移动服务器选项

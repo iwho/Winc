@@ -134,7 +134,11 @@ impl App {
     pub(in crate::app) fn restore_terminal(&mut self, session: &TerminalSession) {
         let root = self.editor.root().map(PathBuf::from);
         let enabled = self.config.terminal_enabled.unwrap_or(false);
-        if !enabled || self.terminal.tab_count() > 0 || !self.terminal.want.is_empty() {
+        if !enabled
+            || self.config.terminal_restore_session == Some(false)
+            || self.terminal.tab_count() > 0
+            || !self.terminal.want.is_empty()
+        {
             return;
         }
         let mut markers: Vec<_> = self.terminal.groups.iter().map(|g| g.editor).collect();
@@ -286,8 +290,15 @@ impl App {
             return;
         }
         let session = self.current_session();
-        if let Some(terminal) = session.and_then(|session| session.terminal.clone()) {
+        if let Some(terminal) = session
+            .as_ref()
+            .and_then(|session| session.terminal.clone())
+        {
+            let aux = session.and_then(|session| session.aux.clone());
             self.restore_terminal(&terminal);
+            if aux.is_some() {
+                self.restore_aux_session(aux.as_ref());
+            }
             self.terminal.primary.motion = None;
             self.terminal.other.motion = None;
         }

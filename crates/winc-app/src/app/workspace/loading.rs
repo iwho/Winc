@@ -96,6 +96,12 @@ impl App {
         &mut self,
         jumps: Vec<(DocumentId, winc_editor::goto::TargetPos)>,
     ) {
+        for index in 0..self.editor.documents.len() {
+            let doc = &self.editor.documents[index];
+            if !doc.is_pending() {
+                self.config_opened(doc.id);
+            }
+        }
         for (id, pos) in jumps {
             let then: Then = Box::new(move |app| app.jump_to_target(pos));
             self.disk.loads.then.push((id, then));
@@ -195,7 +201,7 @@ impl App {
 
     /// 当前标签刚读取完成：重新布局、提示只读的原因并请求重绘，保留刚恢复的视口。
     fn loaded_active(&mut self) {
-        self.caches.sticky_cache = None;
+        self.caches.sticky_cache.clear();
         self.relayout();
         self.announce_readonly();
         self.clamp_scroll();

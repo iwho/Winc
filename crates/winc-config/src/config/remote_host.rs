@@ -10,7 +10,7 @@ use super::Config;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RemoteHost {
     /// 这台主机上各语言的服务器命令，按语言代替 [`Config::lsp_commands`] 中的同一项，写法相同。
-    pub lsp_commands: BTreeMap<String, Vec<String>>,
+    pub lsp_commands: BTreeMap<String, Vec<crate::LspCommand>>,
     /// 这台主机上各语言的格式化命令，按语言代替 [`Config::format_commands`] 中的同一项，写法
     /// 相同。
     pub format_commands: BTreeMap<String, String>,
@@ -20,7 +20,8 @@ pub struct RemoteHost {
     ///
     /// 只有 `PATH` 的值中的 `$PATH` 换成那台主机上登录 shell 的 `PATH`，其余的值按字面使用。
     pub env: BTreeMap<String, String>,
-    /// 服务程序的安装目录，开头的 `~/` 指那台主机上用户的主目录，没写时为 `~/.winc-server`。
+    /// 服务程序和 shell 集成脚本（其下的 `shell`）的安装目录，开头的 `~/` 指那台主机上用户的
+    /// 主目录，没写时为 `~/.winc-server`。
     pub server_dir: Option<String>,
     /// 连上这台主机后转发到本机的端口，按写的先后排列。
     pub forward_ports: Vec<ForwardPort>,
@@ -88,7 +89,11 @@ impl Config {
 
     /// 返回在主机 `host` 上运行时 `language` 的服务器命令：主机的设置写了这种语言时用它，否则用
     /// 全局的设置。`host` 为 `None` 表示本机。都没写时返回 `None`，自动选择服务器。
-    pub fn lsp_command(&self, language: &str, host: Option<&str>) -> Option<&Vec<String>> {
+    pub fn lsp_command(
+        &self,
+        language: &str,
+        host: Option<&str>,
+    ) -> Option<&Vec<crate::LspCommand>> {
         let own = host.and_then(|host| self.host(host)?.lsp_commands.get(language));
         own.or_else(|| self.lsp_commands.get(language))
     }

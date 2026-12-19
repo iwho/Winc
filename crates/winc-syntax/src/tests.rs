@@ -82,3 +82,49 @@ fn limn_cache_matches_fresh_scan_after_edits() {
         check(&source, &mut highlighter);
     }
 }
+
+#[test]
+fn compound_extension_takes_the_file_before_its_last_extension() {
+    let blade = LanguageDefinition {
+        id: "blade".into(),
+        name: "Blade".into(),
+        extensions: vec!["blade.php".into()],
+        ..LanguageDefinition::default()
+    }
+    .intern()
+    .unwrap();
+    let mut files = FileAssociations::default();
+    assert!(files.insert("blade.php", false, blade));
+    assert!(!files.insert("BLADE.php", false, detect("a.php")));
+    let id = |name: &str| files.detect(name, "").id;
+    assert_eq!(id("x.blade.php"), "blade");
+    assert_eq!(id("X.BLADE.PHP"), "blade");
+    assert_eq!(id("x.php"), detect("x.php").id);
+    assert_eq!(id(".blade.php"), detect(".blade.php").id);
+}
+
+#[test]
+fn user_extension_overrides_both_builtin_and_window_associations() {
+    let original = detect("sample.m");
+    let mut files = FileAssociations::default();
+    files.insert("m", false, detect("a.rs"));
+    set_extension_languages([("m", "MATLAB")]);
+    let single = detect("sample.M");
+    let project = files.detect("sample.m", "");
+    set_extension_languages([]);
+    assert_eq!((single.id, project.id), ("matlab", "matlab"));
+    assert_eq!(detect("sample.m").id, original.id);
+    assert_ne!(original.id, single.id);
+}
+
+#[test]
+fn mode_line_names_the_language_only_without_a_known_file_name() {
+    let id = |name: &str, first: &str| detect_with_first_line(name, first).id;
+    assert_eq!(id("string", "// -*- C++ -*-"), "cpp");
+    assert_eq!(
+        id("tool", "# -*- mode: Python; coding: utf-8 -*-"),
+        "python"
+    );
+    assert_eq!(id("tool", "# -*- coding: utf-8 -*-"), "text");
+    assert_eq!(id("main.py", "// -*- C++ -*-"), "python");
+}

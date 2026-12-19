@@ -5,10 +5,14 @@
 //! `state.json` 中。写入都先写临时文件并落盘，再改名覆盖。
 
 mod config;
+mod lsp_command;
+pub use lsp_command::LspCommand;
 pub mod files;
 mod font;
 mod json;
 pub mod plugin;
+mod problem;
+pub use problem::{ConfigProblem, LspOptionsError};
 mod project;
 mod run;
 pub use run::split_tool_command;
@@ -16,12 +20,13 @@ mod state;
 mod version;
 
 pub use config::{
-    AiProtocol, AutoPair, AutoPairs, AutoSave, BackgroundFit, Backup, BracketGuides, Config,
-    CursorStyle, FolderDrop, ForwardPort, Imported, LogPlacement, LspServer, NO_TOOL, OptionAsMeta,
-    OutlinePosition, PathSeparator, PullMode, RemoteHost, RenderWhitespace, Saved, SearchStyle,
-    SmoothCaret, SplitPosition, StartupView, TerminalRightClick, TextWidth, ThemeChoice,
-    TreeSortOrder, VimClipboard, VimMapMode, VimMapping, WorktreeOpen, config_path, export_config,
-    import_config, plugins_dir, project_config_path, set_settings_sections, themes_dir,
+    AiProtocol, AppIcon, AutoPair, AutoPairs, AutoSave, BackgroundFit, Backup, BracketGuides,
+    Config, ConfigFile, CursorStyle, ENVIRONMENT_SELECT, FolderDrop, ForwardPort, Imported,
+    LogPlacement, LspServer, NO_TOOL, OptionAsMeta, OutlinePosition, PathSeparator, PullMode,
+    RemoteHost, RenderWhitespace, Saved, SearchStyle, SmoothCaret, SplitPosition, StartupView,
+    TerminalRightClick, TextWidth, ThemeChoice, TreeSortOrder, VimClipboard, VimMapMode,
+    VimMapping, WorktreeOpen, config_path, export_config, import_config, move_server_options,
+    plugins_dir, project_config_path, server_settings_span, set_settings_sections, themes_dir,
 };
 pub use font::{FontRequest, font_list, resolve_font, resolve_font_list};
 pub use json::Json;
@@ -31,14 +36,15 @@ pub use project::{
 };
 pub use run::{
     RunConfig, affects_detected_configs, create_run_configs, detected_run_configs,
-    load_run_configs, python_tool, run_configs_path,
+    load_run_configs, parse_run_configs, python_tool, run_configs_path,
 };
 pub use state::writer as state_writer;
 pub use state::{
     AgentPreferences, AgentUsage, ApprovalKey, AuxKind, AuxPanel, AuxSearch, AuxSession,
-    BADGE_COLORS, FilePlace, MAX_AGENT_USAGE, MAX_COMMIT_MESSAGES, MAX_PLACES,
-    MAX_PLUGIN_INPUT_PROJECTS, MAX_RECENT, MAX_RECENT_FILES, MAX_SESSIONS, PaneNode,
-    PermissionMode, PluginSource, PluginUpdate, RECENT_IN_MENU, Session, SessionPane, SessionPanes,
+    BADGE_COLORS, Changelist, ChangelistNameError, FilePlace, LspState, MAX_AGENT_USAGE,
+    MAX_COMMIT_MESSAGES, MAX_PLACES, MAX_PLUGIN_INPUT_PROJECTS, MAX_RECENT, MAX_RECENT_FILES,
+    MAX_SESSIONS, PaneNode, PermissionMode, PluginSource, PluginUpdate, RECENT_IN_MENU,
+    RegistrySource, RegistryStatus, RepoChangelists, Session, SessionPane, SessionPanes,
     SessionRepositories, State, Tab, TerminalEditor, TerminalGroup, TerminalSession, WindowFrame,
     state_path, terminal_outputs_dir,
 };

@@ -14,9 +14,10 @@ use super::*;
 /// 给正在索引的服务器留出应答时间，同时限制等待回退操作的时长。
 pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// 重命名、执行命令与拉取诊断的时限（秒，30）。
+/// 重命名、执行命令、拉取诊断与搜索工作区符号的时限（秒，30）。
 ///
-/// 重命名与执行命令要遍历整个工作区，拉取诊断要检查文件及其依赖，耗时随项目规模增长，大型
+/// 重命名与执行命令要遍历整个工作区，拉取诊断要检查文件及其依赖，搜索工作区符号首次要建立
+/// 全工程的符号索引，耗时随项目规模增长，大型
 /// 项目常需数秒。重命名等待期间文档只读，用户可按 `Esc` 随时取消，因此取较长的上限，只防止
 /// 服务器无应答时一直等待。
 pub(super) const WORKSPACE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -120,13 +121,15 @@ pub(super) enum Feature {
         /// 发起请求时光标所在的名字。
         name: String,
     },
+    /// 切换 C/C++/Objective-C 头文件与源文件（`textDocument/switchSourceHeader`），无结果时回退到本地查找。
+    SwitchSourceHeader,
 }
 
 impl Feature {
     /// 返回用于取消同类请求的类别。互不替换的请求返回 `None`，以 [`Lane::Each`] 为键保存。
     fn lane(&self) -> Option<Lane> {
         let lane = match self {
-            Self::Navigate { .. } => Lane::Navigation,
+            Self::Navigate { .. } | Self::SwitchSourceHeader => Lane::Navigation,
             Self::Format => Lane::Format,
             Self::Hover => Lane::Hover,
             Self::Signature => Lane::Signature,
@@ -266,7 +269,7 @@ impl App {
             self.dismiss_lsp_completion();
             self.lsp.completion = Default::default();
             self.cancel_lsp_rename();
-            self.caches.sticky_cache = None;
+            self.caches.sticky_cache.clear();
             self.outline_source_changed();
         }
     }
@@ -276,7 +279,9 @@ impl App {
         &mut self,
         now: std::time::Instant,
     ) -> Option<std::time::Instant> {
-        let manifest = self.manifest_tick(now);
+        let manifest = (self.manifest_tick(now).into_iter())
+            .chain(self.lsp_workspace_symbols_tick(now))
+            .min();
         // 就地重命名期间不查询悬停说明、补全等：临时修改不发给服务器。
         if self.lsp_renaming() {
             return manifest;
@@ -306,7 +311,9 @@ impl App {
         let g = completion_active
             .then(|| self.lsp_completion_doc_tick(now))
             .flatten();
-        let d = actions.then(|| self.lsp_action_tick(now)).flatten();
+        let d = (actions || self.lsp_enabled() && self.active_config_fix().is_some())
+            .then(|| self.lsp_action_tick(now))
+            .flatten();
         let e = semantic.then(|| self.lsp_semantic_tick(now)).flatten();
         let f = symbols.then(|| self.lsp_symbols_tick(now)).flatten();
         let h = (inlays && self.lsp_inlays_enabled())
@@ -670,9 +677,11 @@ impl App {
             }
             // 主编辑已经插入，附加修改映射过此后的输入，不要求版本和选区未变。
             Feature::ResolveCompletion(resolving) => {
-                if let Ok(Response::Resolved(item)) = result {
-                    self.lsp_completion_resolved(*resolving, encoding, *item);
-                }
+                let item = match result {
+                    Ok(Response::Resolved(item)) => Some(*item),
+                    _ => None,
+                };
+                self.lsp_completion_resolved(*resolving, encoding, item);
                 return;
             }
             Feature::ResolveSnippet(pending) => {
@@ -754,7 +763,7 @@ impl App {
             if let Feature::Navigate { goal, name } = pending.feature {
                 self.in_active_diff(|app| {
                     app.in_diff_navigation(|app| {
-                        app.lsp_navigation_result(goal, name, wake, encoding, result)
+                        app.lsp_navigation_result(key, goal, name, wake, encoding, result)
                     })
                 });
             }
@@ -835,7 +844,10 @@ impl App {
             }
 
             Feature::Navigate { goal, name } => {
-                self.lsp_navigation_result(goal, name, wake, encoding, result);
+                self.lsp_navigation_result(key, goal, name, wake, encoding, result);
+            }
+            Feature::SwitchSourceHeader => {
+                self.switch_header_source_result(result);
             }
         }
     }
@@ -852,8 +864,12 @@ fn unanswered(result: &Result<Response, RequestError>) -> bool {
         Ok(
             Response::Definition(places)
             | Response::Navigation(places)
-            | Response::References(places),
+            | Response::References(places)
+            | Response::Interactive(InteractiveResponse::Locations(places)),
         ) => places.is_empty(),
+        Ok(Response::Interactive(InteractiveResponse::TypeHierarchyItems(items))) => {
+            items.is_empty()
+        }
         Ok(Response::Interactive(InteractiveResponse::Signature(signature))) => signature.is_none(),
         Ok(Response::Interactive(InteractiveResponse::Symbols(symbols))) => symbols.is_empty(),
         Ok(_) => false,

@@ -204,7 +204,7 @@ fn draw_panel_header(app: &App, frame: &mut Frame<'_>, parts: &PanelParts) {
         let enabled = match tool {
             PanelTool::Refresh | PanelTool::Layout => true,
             PanelTool::OpenDialog => app.editor.workspace.is_some(),
-            PanelTool::Clear | PanelTool::CollapseAll => has_results,
+            PanelTool::Clear | PanelTool::OpenInEditor | PanelTool::CollapseAll => has_results,
         };
         let hovered = enabled && app.pointer.hover == Hover::Panel(PanelButton::Tool(tool));
         draw_button(frame, p, rect, header, hovered, false);
@@ -219,6 +219,7 @@ fn draw_panel_header(app: &App, frame: &mut Frame<'_>, parts: &PanelParts) {
         match tool {
             PanelTool::Refresh => icons::refresh(frame, c, color, header),
             PanelTool::Clear => icons::clear_results(frame, c, color, header),
+            PanelTool::OpenInEditor => icons::open_file(frame, c, color, header),
             PanelTool::OpenDialog => icons::float_window(frame, c, color, header),
             // 图标是点击后换成的显示方式，同日志里文件列表的开关。
             PanelTool::Layout if app.search_tree() => icons::list_view(frame, c, color, header),
@@ -1017,11 +1018,19 @@ pub(in crate::view) fn tooltip(app: &App) -> Option<(Rect, String)> {
             let rect = app.hits.status.iter().find(|(_, i)| *i == item)?.0;
             Some((rect, with_key(t!("cmd-settings"), Some(Action::Settings))))
         }
-        Hover::PickerPart(part @ crate::app::PickerPart::PullRow(row)) => {
+        Hover::PickerPart(part @ crate::app::PickerPart::ConfigureShortcut(_)) => {
+            let rect = app.hits.picker_parts.iter().find(|(_, p)| *p == part)?.0;
+            Some((rect, t!("settings-keys-edit").to_owned()))
+        }
+        Hover::PickerPart(part @ crate::app::PickerPart::StarRow(row)) => {
             let rect = app.hits.picker_parts.iter().find(|(_, p)| *p == part)?.0;
             let branch = app.git.branches.get(app.picker_branch_at(row)?)?;
-            let tip = t!("git-branch-pull-tip", name = branch.name.as_str());
-            Some((rect, tip))
+            let tip = if app.is_favorite_branch(branch) {
+                t!("git-branch-unfavorite")
+            } else {
+                t!("git-branch-favorite")
+            };
+            Some((rect, tip.to_owned()))
         }
         // 分支选择器的拉取、推送、获取：写明会做什么（和谁差几个提交、推到哪里）；不能用时写原因。
         Hover::PickerPart(
@@ -1283,6 +1292,7 @@ pub(in crate::view) fn tooltip(app: &App) -> Option<(Rect, String)> {
                     with_key(t!("workspace-tip-next-file"), Some(Action::NextDiffFile))
                 }
                 DiffTarget::OpenFile => t!("workspace-tip-open-file").to_owned(),
+                DiffTarget::ImageZoom => t!("git-image-diff-zoom").to_owned(),
                 DiffTarget::Blame(side, line) => match app.combined_tab().and_then(|t| t.hovered) {
                     Some(i) if app.combined_active() => app.combined_blame_tip(i, side, line)?,
                     _ => app.diff_blame_tip(side, line)?,
@@ -1376,6 +1386,7 @@ pub(in crate::view) fn tooltip(app: &App) -> Option<(Rect, String)> {
             let label = match tool {
                 PanelTool::Refresh => t!("workspace-search-tool-refresh"),
                 PanelTool::Clear => t!("workspace-search-tool-clear"),
+                PanelTool::OpenInEditor => t!("workspace-search-tool-open-in-editor"),
                 PanelTool::OpenDialog => {
                     let name = t!("workspace-search-tool-open-dialog");
                     return Some((rect, with_key(name, Some(Action::OpenSearchDialog))));

@@ -11,6 +11,16 @@ impl App {
             MenuCommand::PluginContribution(index) => {
                 MenuLabel::plain(self.plugin_menu_title(index))
             }
+            MenuCommand::CommitChangelistMove(Some(id)) => {
+                let name = self
+                    .git
+                    .root
+                    .as_deref()
+                    .and_then(|r| self.git.commit.repo_changelists(r))
+                    .and_then(|c| c.list(id))
+                    .map_or("", |l| l.name.as_str());
+                MenuLabel::plain(name)
+            }
             MenuCommand::PluginButton(index) => MenuLabel::plain(&self.plugin_button_title(index)),
             MenuCommand::Language(index)
             | MenuCommand::UseLanguage(index)
@@ -47,6 +57,14 @@ impl App {
                 MenuLabel::plain(label.unwrap_or(""))
             }
             MenuCommand::OpenRecent(i) | MenuCommand::RemoveRecentFolder(i) => self.recent_label(i),
+            MenuCommand::OutlineItem(i) => match self.panels.outline.items.get(i) {
+                Some(symbol) => {
+                    let indent = "  ".repeat(symbol.depth);
+                    MenuLabel::plain(&format!("{indent}{}", symbol.name))
+                }
+                None => MenuLabel::plain(""),
+            },
+            MenuCommand::OutlineEmpty => MenuLabel::plain(self.outline_empty_message()),
             // 块把手菜单里的各项：标题随操作而定。
             MenuCommand::MarkdownBlock(op) => MenuLabel::plain(op.label()),
             MenuCommand::GroupFolder(i, j) => self.group_folder_label(i, j),
@@ -153,7 +171,11 @@ impl App {
                 }
             }
             MenuCommand::NewTerminalShell(i) | MenuCommand::NewEditorTerminalShell(i) => {
-                let shell = self.terminal_shell_list().into_iter().nth(i);
+                let shells = match command {
+                    MenuCommand::NewTerminalShell(_) => self.terminal_menu_shells(),
+                    _ => self.terminal_shell_list(),
+                };
+                let shell = shells.into_iter().nth(i);
                 MenuLabel {
                     title: shell.as_ref().map(|s| s.name.clone()).unwrap_or_default(),
                     subtitle: shell.map(|s| s.command),
@@ -262,7 +284,8 @@ impl App {
             MenuCommand::FormRemote(i) => {
                 MenuLabel::plain(self.git.remotes.get(i).map_or("", String::as_str))
             }
-            MenuCommand::LogAuthor(1..)
+            MenuCommand::LogRepo(_)
+            | MenuCommand::LogAuthor(1..)
             | MenuCommand::LogSince(1..)
             | MenuCommand::LogPath(1..) => MenuLabel::plain(&self.log_filter_label(command)),
             MenuCommand::GitBranch(..)
@@ -272,7 +295,17 @@ impl App {
             | MenuCommand::GitPullRebase
             | MenuCommand::GitPullMerge
             | MenuCommand::GitContinue
-            | MenuCommand::GitAbort => self.git_label(command),
+            | MenuCommand::GitAbort => {
+                // 文件树和提交视图多仓库标题行上的同步菜单可能作用于子仓，不套用当前主仓的分支副标题。
+                if matches!(
+                    self.overlays.context_menu.as_ref().map(|m| &m.target),
+                    Some(MenuTarget::Tree(_) | MenuTarget::Repository(_))
+                ) {
+                    MenuLabel::plain(command.label())
+                } else {
+                    self.git_label(command)
+                }
+            }
             _ => MenuLabel::plain(command.label()),
         }
     }
@@ -349,6 +382,10 @@ impl App {
                     None => command.label().to_owned(),
                 }
             }
+            MenuCommand::GitBranch(BranchOp::ToggleFavorite, i) => match self.git.branches.get(i) {
+                Some(b) if self.is_favorite_branch(b) => t!("git-branch-unfavorite").to_owned(),
+                _ => t!("git-branch-favorite").to_owned(),
+            },
             MenuCommand::GitContinue | MenuCommand::GitAbort => {
                 use winc_editor::git::Operation;
                 let operation = self.git.status.as_ref().and_then(|s| s.operation);

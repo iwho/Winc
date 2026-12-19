@@ -320,6 +320,7 @@ mod tests {
                 heading_number: None,
                 line_numbers: false,
                 code_header: 0.0,
+                code_wrap: true,
                 tall: f32::INFINITY,
                 repeat: 0,
                 toggles: HashMap::new(),

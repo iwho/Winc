@@ -378,14 +378,36 @@ impl App {
         self.request_redraw();
     }
 
-    /// 切到文件视图并展开大纲，焦点交给大纲（`⌘7`）；大纲在设置中关闭时只在状态栏说明。
+    /// 切换大纲的显示与隐藏（`⌘7` / `Alt+7`）：未显示时展开并聚焦大纲，已显示时收起大纲；
+    /// 大纲在设置中关闭时只在状态栏说明。
     pub(in crate::app) fn show_outline(&mut self) {
         if self.config.outline == Some(false) {
             self.flash(t!("workspace-outline-off"));
             return;
         }
         if self.outline_docked() {
-            return self.show_outline_tab();
+            if self.outline_tab_shown() {
+                let dock = self.aux_tab_dock(AuxTab::Outline);
+                self.set_dock_open(dock, false);
+                if self.focus == Focus::Outline {
+                    self.set_focus(Focus::Editor);
+                }
+                self.relayout();
+                self.request_redraw();
+            } else {
+                self.show_outline_tab();
+            }
+            return;
+        }
+        if self.panels.sidebar.visible
+            && self.panels.sidebar.view == SidebarView::Files
+            && self.panels.outline.open
+        {
+            self.toggle_outline_section();
+            if self.focus == Focus::Tree {
+                self.set_focus(Focus::Editor);
+            }
+            return;
         }
         self.set_sidebar_view(SidebarView::Files);
         if !self.panels.sidebar.visible {
@@ -466,6 +488,38 @@ impl App {
         tops.iter().rposition(|t| t.is_some_and(|y| y <= probe))
     }
 
+    /// 立即同步确保当前文档的大纲已提取好（供状态栏文件大纲菜单使用，即使大纲面板未展开）。
+    pub(in crate::app) fn ensure_outline_ready(&mut self) {
+        self.poll_outline();
+        let active = self.editor.active().map(|d| (d.id, d.revision));
+        if active.is_some()
+            && self.panels.outline.source == active
+            && self.panels.outline.pending.is_none()
+        {
+            return;
+        }
+        self.refresh_outline_with(true);
+    }
+
+    /// 返回当前大纲为空时的提示文案。
+    pub(crate) fn outline_empty_message(&self) -> &'static str {
+        match self.panels.outline.empty.unwrap_or(OutlineEmpty::NoSymbols) {
+            OutlineEmpty::NoFile => t!("workspace-outline-no-file"),
+            OutlineEmpty::NotText => t!("workspace-outline-unsupported"),
+            OutlineEmpty::TooLarge => t!("workspace-outline-too-large"),
+            OutlineEmpty::NoSymbols => t!("workspace-outline-no-symbols"),
+            OutlineEmpty::Reading => t!("workspace-outline-reading"),
+            OutlineEmpty::NoBookmarks => t!("workspace-outline-no-bookmarks"),
+            OutlineEmpty::NoContents => t!("workspace-outline-no-contents"),
+        }
+    }
+
+    /// 返回大纲完整列表中当前光标或阅读位置所属项的下标（不考虑折叠状态）。
+    pub(crate) fn outline_current_item(&self) -> Option<usize> {
+        let all: Vec<usize> = (0..self.panels.outline.items.len()).collect();
+        self.outline_current(&all)
+    }
+
     /// 列出的内容来源变了（PDF、EPUB 的目录读完了）：下一帧重新提取。
     pub(in crate::app) fn outline_source_changed(&mut self) {
         self.panels.outline.source = None;
@@ -475,6 +529,10 @@ impl App {
     /// 重新提取当前文档的符号：文本在后台线程提取（没有事件循环的测试里直接提取），不是文本、
     /// 文件过大时直接换上说明；预览的 PDF 列出它的目录。
     fn refresh_outline(&mut self) {
+        self.refresh_outline_with(false);
+    }
+
+    fn refresh_outline_with(&mut self, sync: bool) {
         let Some(doc) = self.editor.active() else {
             let o = &mut self.panels.outline;
             o.source = None;
@@ -545,7 +603,8 @@ impl App {
             return;
         };
         let language = doc.highlighter.language();
-        let Some(proxy) = self.link.proxy.clone() else {
+        let proxy = (!sync).then(|| self.link.proxy.clone()).flatten();
+        let Some(proxy) = proxy else {
             let items = symbols::symbols(&rope, language);
             self.apply_outline(Some(id), items, None);
             return;

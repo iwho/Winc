@@ -113,6 +113,7 @@ menu-compare-with-clipboard = 与剪贴板比较
 menu-compare-selection-with-clipboard = 所选内容与剪贴板比较
 menu-compare-with-saved = 与已保存的版本比较
 menu-compare-with-branch = 与分支比较…
+menu-compare-with-previous = 与上一版本比较
 menu-compare-with-tab = 与「{ $name }」比较
 menu-compare-with-active-tab = 与当前标签比较
 menu-compare-with-other-tab = 与其他标签比较
@@ -152,6 +153,8 @@ menu-table-align-right = 右对齐
 
 ## Git 菜单项
 
+menu-new-worktree = 新建工作树…
+menu-git = Git
 menu-git-fetch = 获取
 menu-git-pull = 拉取
 menu-git-push = 推送
@@ -209,6 +212,7 @@ menu-log-copy-short-oid = 复制短提交号
 menu-log-copy-patch = 复制为补丁
 menu-log-compare-with-local = 与本地版本比较
 menu-log-copy-message = 复制提交说明
+menu-log-compare-worktree = 与本地工作区比较
 menu-log-compare-revision = 与指定版本比较…
 menu-log-go-to = 转到提交号、分支或标签…
 menu-log-show-in-log = 在日志中显示

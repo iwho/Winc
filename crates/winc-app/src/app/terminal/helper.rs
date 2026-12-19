@@ -139,8 +139,15 @@ impl App {
         };
         match Client::start(&path, wake) {
             Ok(client) => {
-                client.send(&ToHelper::Theme(theme_colors(&self.palette)));
+                client.send(&ToHelper::Theme(theme_colors(&self.terminal_palette())));
                 self.terminal.client = Some(client);
+                // 与辅助进程握手并行，不阻塞界面。ssh 必须在进程启动前拿到代理套接字。
+                if self.waiting_for_agent() {
+                    let shell = self.format.formatter.shell().clone();
+                    self.spawn_blocking_then(UserEvent::TerminalEnvironment, move || {
+                        shell.resolve()
+                    });
+                }
                 self.terminal.error = None;
             }
             Err(error) => {
@@ -393,7 +400,7 @@ impl App {
     /// 主题变了：告诉辅助进程，程序再来问颜色时答新的。
     pub(crate) fn terminal_theme_changed(&mut self) {
         if let Some(client) = &self.terminal.client {
-            client.send(&ToHelper::Theme(theme_colors(&self.palette)));
+            client.send(&ToHelper::Theme(theme_colors(&self.terminal_palette())));
         }
     }
 
@@ -513,13 +520,13 @@ impl App {
             due = earliest(due, self.size_terminal_group(now));
         }
         self.terminal.resize_due = due;
-        if !self.terminal.ready {
+        let waiting = !self.terminal.want.is_empty() || !self.terminal.run_queue.is_empty();
+        if !self.terminal.ready || (waiting && self.waiting_for_agent()) {
             return;
         }
         let size = self.terminal_size();
         let slack = self.terminal_slack();
         // 要建新标签：建好以后看的是别的标签，原来那个先失去焦点（1004）。
-        let waiting = !self.terminal.want.is_empty() || !self.terminal.run_queue.is_empty();
         if self.terminal.error.is_none() && waiting {
             self.blur_terminal_tab();
         }
@@ -528,6 +535,9 @@ impl App {
         } else {
             Vec::new()
         };
+        if !self.terminal.want.is_empty() && self.config.terminal_shell_integration != Some(false) {
+            self.prepare_terminal_scripts();
+        }
         // 待建标签的目录中有尚未询问过的 Python 环境时先询问，回答之后再建。
         let python = (!self.terminal.want.is_empty() && self.terminal_awaited_host().is_none())
             .then(|| self.python_choices())
@@ -544,6 +554,7 @@ impl App {
         let prompt = self.config.terminal_prompt != Some(false);
         let git_editor = self.config.terminal_git_editor == Some(true);
         let outputs_dir = self.terminal_outputs_dir();
+        let open_host = self.open_folder_host();
         let t = &mut self.terminal;
         // 先拿出来：建标签时要改各栏，最后放回去。
         let Some(owned) = t.client.take() else {
@@ -566,7 +577,16 @@ impl App {
             for (i, want) in std::mem::take(&mut t.want).into_iter().enumerate() {
                 t.next_id = t.next_id.wrapping_add(1);
                 let id = t.next_id;
-                let dir = if want.is_empty() { cwd.clone() } else { want };
+                let dir = if want.is_empty() {
+                    cwd.clone()
+                } else {
+                    let path = bytes_path(&want);
+                    if winc_backend::locate(&path).is_none() && !winc_backend::fs::is_dir(path) {
+                        cwd.clone()
+                    } else {
+                        want
+                    }
+                };
                 let chosen = shells.get(i).cloned().flatten();
                 // 远端的目录只接受在那台主机上检测到的 shell：本机的命令（设置里的、恢复现场
                 // 时记下的）对远端不适用，不传过去，也不再记到标签上。
@@ -588,7 +608,7 @@ impl App {
                 let integrated = match &integration {
                     Some(_) => Integration::On {
                         prompt,
-                        python: python != TermPython::Off,
+                        python: python.clone(),
                     },
                     None => Integration::Off,
                 };
@@ -612,13 +632,15 @@ impl App {
                 let (output, replay, record) = output.map_or((None, Vec::new(), None), |o| {
                     (Some(o.name), o.replay, Some(o.record))
                 });
+                let mut env = environment(prompt, &python, git_editor);
+                apply_agent(&mut env);
                 client.send(&ToHelper::Spawn {
                     tab: id,
                     program: launch.program,
                     args: launch.args,
                     login: launch.login,
                     cwd: launch.cwd,
-                    env: environment(prompt, &python, git_editor),
+                    env,
                     scrollback,
                     size,
                     integration: integration.clone(),
@@ -643,7 +665,8 @@ impl App {
                 tab.shell = chosen;
                 tab.typed = typed;
                 tab.output = output;
-                tab.remote_target = host;
+                tab.set_host_shown(host.is_some() && host != open_host);
+                tab.set_remote_target(host);
                 // shell 报告当前目录之前先记下启动目录：此时重启标签或保存现场仍回到这里，
                 // 远端的终端不会因目录为空而换成本机的 shell。
                 tab.cwd = dir;
@@ -696,7 +719,14 @@ impl App {
                 .copied()
                 .flatten()
                 .unwrap_or((size, slack));
-            for start in std::mem::take(&mut t.run_queue) {
+            for mut start in std::mem::take(&mut t.run_queue) {
+                // 本地配置里的显式设置优先，远端配置只影响远端的命令。
+                let vars = &start.entry.config.env;
+                if !vars.iter().any(|(key, _)| key == "SSH_AUTH_SOCK")
+                    || winc_backend::is_remote(&start.entry.folder)
+                {
+                    apply_agent(&mut start.env);
+                }
                 t.next_id = t.next_id.wrapping_add(1);
                 let id = t.next_id;
                 client.send(&ToHelper::Spawn {
@@ -723,10 +753,14 @@ impl App {
             }
         }
         t.client = Some(owned);
+        self.ensure_open_aux_dock_groups();
         for (id, drop) in to_editor {
             self.move_terminal_tab_to_editor(id, drop);
         }
         self.retire_run_tabs(replaced);
+        if waiting {
+            self.note_active_terminal_tab();
+        }
         self.drop_other_tab_state();
         self.fetch_terminal_history();
     }
@@ -746,17 +780,6 @@ impl App {
         tab.requested = Some(range);
         let id = tab.id;
         t.request(id, range, Request::View);
-    }
-
-    /// 返回待建的标签所在的、尚未准备完集成脚本和 shell 列表的远端主机：有时这一批在
-    /// [`UserEvent::RemoteShells`] 之后再建。
-    pub(crate) fn terminal_awaited_host(&self) -> Option<winc_backend::Target> {
-        let cwd = self.terminal_cwd();
-        self.terminal.want.iter().find_map(|want| {
-            let dir = if want.is_empty() { &cwd } else { want };
-            let host = winc_backend::locate(&bytes_path(dir))?.target;
-            crate::app::remote::shell_pending(&host).then_some(host)
-        })
     }
 
     /// 读线程叫醒了事件循环：把收到的消息取完。
@@ -901,7 +924,7 @@ impl App {
             FromHelper::Event { tab: id, event } => match event {
                 Event::Title(title) => {
                     if let Some(tab) = t.by_id(id) {
-                        tab.title = title;
+                        tab.set_title(title);
                     }
                 }
                 // 只接受正在看的标签写剪贴板：看不见的标签里的输出不能在用户不知情时改写它。
@@ -915,9 +938,15 @@ impl App {
                         tab.set_link(link, uri);
                     }
                 }
+                Event::Graphics(gfx) => {
+                    if let Some(tab) = t.by_id(id) {
+                        tab.images.apply(gfx);
+                    }
+                }
                 Event::Cwd(path) => {
-                    if let Some(path) = local_cwd(self.editor.root(), path)
-                        && let Some(tab) = t.by_id(id)
+                    let root = self.terminal_root(id);
+                    if let Some(path) = local_cwd(root.as_deref(), path)
+                        && let Some(tab) = self.terminal.by_id(id)
                     {
                         tab.cwd = path;
                     }
@@ -967,12 +996,14 @@ impl App {
                     self.start_run(config);
                     return;
                 }
-                // shell 正常退出（`exit`、⌃D）时关掉标签，不留一个等回车的空标签；异常退出的
-                // 和运行配置的标签留着，用户要看退出码和输出。
+                // shell 正常退出（`exit`、⌃D）时关掉标签，不留一个等回车的空标签：POSIX shell
+                // 在无参 `exit` 或 ⌃D（EOF）时会沿用上一条命令（或启动脚本）的退出码，因此用户
+                // 已交互过的普通 shell 标签无论退出码如何都关闭；尚未输入就非零退出的（启动崩溃、
+                // 远端连接失败）和运行配置的标签留着，便于查看退出码和输出。
                 // 拆分出的终端也一样，只关它自己。
-                let shell = (self.terminal.tabs.iter().flat_map(TermTab::panes))
-                    .any(|tab| tab.id == id && tab.run.is_none());
-                if code == 0 && shell {
+                let close = (self.terminal.tabs.iter().flat_map(TermTab::panes))
+                    .any(|tab| tab.id == id && tab.run.is_none() && (code == 0 || tab.typed));
+                if close {
                     self.close_terminal_now(id);
                 }
             }
@@ -1113,18 +1144,14 @@ fn integration_dir(config: &winc_config::Config) -> Option<Vec<u8>> {
     Some(os_bytes(config.parent()?.join("shell").as_os_str()))
 }
 
-/// 返回给终端的环境变量：winc 自己的环境原样传过去，登录 shell 会再读用户的配置补齐 `PATH`，
-/// 不必先向登录 shell 查询一次。
-///
-/// `terminal.prompt` 关了时加上 `WINC_PROMPT=0`，集成脚本就不替换默认的提示符。
 /// 远端主机上的 shell 是否注入集成脚本；本机的 shell 由辅助进程按脚本目录决定。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Integration {
     /// 不注入：设置里关了，或要运行的是一条命令。
     Off,
-    /// 注入；`prompt` 为假时不换上 winc 的提示符（`terminal.prompt`），`python` 为假时不加载
-    /// 启动目录中的 Python 环境。
-    On { prompt: bool, python: bool },
+    /// 注入；`prompt` 为假时不换上 winc 的提示符（`terminal.prompt`），`python` 决定加载哪个
+    /// Python 环境。
+    On { prompt: bool, python: TermPython },
 }
 
 /// 新终端的启动方式：程序、参数和工作目录。
@@ -1160,13 +1187,13 @@ pub(super) fn launch(
         if let Some(Host::Windows(login @ (Shell::Cmd | Shell::PowerShell))) = host {
             return windows_launch(&at, login, shell.or(own.as_deref()));
         }
-        let ready = crate::app::remote::shell_ready(&at.target);
+        let scripts = crate::app::remote::script_root(&at.target);
         // 只接受那台主机上的绝对路径（由调用方按检测到的 shell 确认）；本机的命令不适用。
         // 为这台主机设置的 shell 是用户写明的，也可以只写程序名，在那里的 `PATH` 中查找。
         let shell = (shell.and_then(super::shells::program_path))
             .filter(|path| path.starts_with('/'))
             .or_else(|| own.as_deref().and_then(super::shells::program_path));
-        return remote_launch(&at, integration, ready, shell.as_deref(), host);
+        return remote_launch(&at, integration, scripts.as_deref(), shell.as_deref(), host);
     }
     // Windows 上 `/` 开头的目录来自 WSL 中的 shell，不是 Windows 程序可用的工作目录。
     let cwd = if windows && cwd.first() == Some(&b'/') {
@@ -1217,22 +1244,23 @@ pub(super) fn launch(
 fn remote_launch(
     at: &winc_backend::Location,
     integration: Integration,
-    ready: bool,
+    scripts: Option<&str>,
     shell: Option<&str>,
     host: Option<winc_backend::remote::Host>,
 ) -> Launch {
-    // 集成脚本已写到那台主机上（`ready`）时由其中的启动脚本启动 shell（见
+    // 集成脚本已写到那台主机上（`scripts` 有值）时由其中的启动脚本启动 shell（见
     // `winc_pty::scripts`），否则直接启动登录 shell。`shell` 是那台主机上的路径，由调用方
     // 确认过在那台主机上存在。
-    let start = match (integration, shell) {
-        (Integration::On { prompt, python }, _) if ready => winc_pty::scripts::remote_command(
+    let start = match (integration, shell, scripts) {
+        (Integration::On { prompt, python }, _, Some(dir)) => winc_pty::scripts::remote_command(
             prompt,
-            python,
+            python.remote_arg(),
             shell,
             host.is_some_and(|host| !host.is_windows()),
+            dir,
         ),
-        (_, Some(shell)) => format!("exec {} -l", winc_pty::scripts::single_quoted(shell)),
-        (_, None) => "exec $SHELL -l".to_owned(),
+        (_, Some(shell), _) => format!("exec {} -l", winc_pty::scripts::single_quoted(shell)),
+        (_, None, _) => "exec $SHELL -l".to_owned(),
     };
     let start = host_env::with_posix_env(start, &at.target);
     let dir = winc_pty::scripts::single_quoted(&posix_dir(at, host));
@@ -1391,6 +1419,14 @@ pub(super) fn environment(
         env.push((b"LANG".to_vec(), format!("{name}.UTF-8").into_bytes()));
     }
     env
+}
+
+/// 运行配置可能在登录环境就绪前就已排队，向辅助进程发送时才补上套接字。
+fn apply_agent(env: &mut Vec<(Vec<u8>, Vec<u8>)>) {
+    if let Some(socket) = winc_backend::remote::agent_socket() {
+        env.retain(|(k, _)| k != b"SSH_AUTH_SOCK");
+        env.push((b"SSH_AUTH_SOCK".to_vec(), os_bytes(&socket)));
+    }
 }
 
 /// 返回让 `git` 在本应用中编辑文件的命令；取不到本程序的路径时返回 `None`。

@@ -12,9 +12,12 @@ impl Setting {
                 | Setting::LatexPath
                 | Setting::TerminalStartFolder
                 | Setting::EditorRulers
+                | Setting::WordSeparators
                 | Setting::FilesExclude
                 | Setting::AiHeader(_)
                 | Setting::GithubToken
+                | Setting::RemoteServerDir
+                | Setting::RemoteEnv(_)
                 | Setting::HostServerDir
                 | Setting::HostEnv(_)
         ) || matches!(
@@ -33,7 +36,9 @@ impl Setting {
 
     /// 是否为照原样保存在配置中、提交时不做检查的文本设置。
     pub fn is_plain_text(self) -> bool {
-        self.is_ai_text() || self.is_markdown_image() || self == Setting::TerminalStartFolder
+        self.is_ai_text()
+            || self.is_markdown_image()
+            || matches!(self, Setting::TerminalStartFolder | Setting::WordSeparators)
     }
 
     /// 是否为插件的文件或文件夹设置：输入框右端带「浏览」按钮。
@@ -61,12 +66,18 @@ impl Setting {
         matches!(self, Setting::AiHeader(_) | Setting::AddAiHeader)
     }
 
-    /// 是否为打开的目录所在主机的一项设置：默认 shell、服务程序的目录、某个环境变量，或「添加
-    /// 变量…」。
+    /// 是否为远程默认或当前主机的文本/环境变量设置：默认服务程序目录、全局远端环境变量、
+    /// 主机默认 shell、主机服务程序目录、主机环境变量，或「添加变量…」。
     pub fn is_host_setting(self) -> bool {
         matches!(
             self,
-            Setting::HostShell | Setting::HostServerDir | Setting::HostEnv(_) | Setting::AddHostEnv
+            Setting::RemoteServerDir
+                | Setting::RemoteEnv(_)
+                | Setting::AddRemoteEnv
+                | Setting::HostShell
+                | Setting::HostServerDir
+                | Setting::HostEnv(_)
+                | Setting::AddHostEnv
         )
     }
 
@@ -100,15 +111,18 @@ impl Setting {
             | Setting::FontWeight
             | Setting::BackgroundOpacity
             | Setting::TerminalSize
+            | Setting::TerminalLineHeight
             | Setting::TerminalFontWeight
             | Setting::MarkdownSize
             | Setting::TabWidth
             | Setting::MaxTabs
             | Setting::AgentUserMessagePreviewLines
             | Setting::GitScanDepth
+            | Setting::LspInitializeTimeout
             | Setting::AiTimeout => SettingControl::Stepper,
             Setting::Theme => SettingControl::Themes,
             Setting::LightTheme | Setting::DarkTheme => SettingControl::ThemeList,
+            Setting::AppIcon => SettingControl::AppIcons,
             Setting::SystemTitleBar
             | Setting::HotExit
             | Setting::CloseWithoutSaving
@@ -133,6 +147,7 @@ impl Setting {
             | Setting::VimFindBar
             | Setting::VimRelativeNumber
             | Setting::VimYankHighlight
+            | Setting::InsertSpaces
             | Setting::WordWrap
             | Setting::AlignColumns
             | Setting::WholeLines
@@ -158,6 +173,7 @@ impl Setting {
             | Setting::StatusBar
             | Setting::FullTabNames
             | Setting::CloseTabOnDoubleClick
+            | Setting::RenameOnTabClick
             | Setting::NewFileOnDoubleClick
             | Setting::RestoreWindow
             | Setting::OpenFilesInNewWindow
@@ -214,6 +230,7 @@ impl Setting {
             | Setting::TerminalCursorBlinking
             | Setting::TerminalCopyOnSelect
             | Setting::TerminalConfirmClose
+            | Setting::TerminalRestoreSession
             | Setting::TerminalRestoreOutput
             | Setting::TerminalPrompt
             | Setting::TerminalGitEditor
@@ -231,6 +248,7 @@ impl Setting {
             | Setting::MarkdownImageName
             | Setting::TerminalStartFolder
             | Setting::EditorRulers
+            | Setting::WordSeparators
             | Setting::FilesExclude
             | Setting::AiBaseUrl
             | Setting::AiModel
@@ -238,6 +256,8 @@ impl Setting {
             | Setting::AiApiKey
             | Setting::GithubToken
             | Setting::AiHeader(_)
+            | Setting::RemoteServerDir
+            | Setting::RemoteEnv(_)
             | Setting::HostShell
             | Setting::HostServerDir
             | Setting::HostEnv(_) => SettingControl::Command,
@@ -264,6 +284,7 @@ impl Setting {
             | Setting::AutoSave
             | Setting::CursorStyle
             | Setting::TerminalCursorStyle
+            | Setting::TerminalTheme
             | Setting::SmoothCaret
             | Setting::TerminalRightClick
             | Setting::GitOpenWorktree
@@ -279,6 +300,7 @@ impl Setting {
             | Setting::AddFixLanguage
             | Setting::AddLspLanguage
             | Setting::AddAiHeader
+            | Setting::AddRemoteEnv
             | Setting::AddHostEnv
             | Setting::NewTheme(_)
             | Setting::ImportTheme
@@ -289,7 +311,6 @@ impl Setting {
             | Setting::PluginForgetInputs(_)
             | Setting::PluginResetAll(_) => SettingControl::Action,
             Setting::PluginsEmpty
-            | Setting::CommunityNotice
             | Setting::CommunityStatus
             | Setting::PluginRememberedEmpty(_)
             | Setting::PluginRememberedValue(..)
@@ -313,6 +334,7 @@ impl Setting {
             | Setting::Website
             | Setting::Repository
             | Setting::Community
+            | Setting::Discord
             | Setting::Sponsor
             | Setting::License => SettingControl::Link,
             Setting::Updates
@@ -322,11 +344,15 @@ impl Setting {
             | Setting::CommunityRefresh
             | Setting::CommunityRetry
             | Setting::PluginUpdateAll
-            | Setting::PluginStarter(_)
+            | Setting::PluginStarter
             | Setting::PluginRun(..)
             | Setting::PluginLog(_)
             | Setting::CommunityPlugin(_) => SettingControl::Button,
-            Setting::ExportSettings | Setting::ImportSettings => SettingControl::Button,
+            Setting::OpenConfig
+            | Setting::ExportSettings
+            | Setting::ImportSettings
+            | Setting::GitTrustedRepo(_)
+            | Setting::GitClearTrustedRepos => SettingControl::Button,
         }
     }
 }
@@ -342,6 +368,8 @@ pub enum SettingControl {
     Themes,
     /// 一排主题缩略图，在名称下面。
     ThemeList,
+    /// 应用图标的各个款式，在名称下面。
+    AppIcons,
     /// 开关。
     Switch,
     /// 默认 shell、代理及工具命令的菜单，选择自定义项后显示输入框。
@@ -422,16 +450,6 @@ impl ActionButton {
     }
 }
 
-/// 返回插件开关旁的菜单按钮位置。
-pub(crate) fn plugin_menu_rect(control: Rect) -> Rect {
-    Rect::new(
-        control.x - SETTINGS_CONTROL_H - SETTINGS_INSET,
-        control.y + (control.h - SETTINGS_CONTROL_H) / 2.0,
-        SETTINGS_CONTROL_H,
-        SETTINGS_CONTROL_H,
-    )
-}
-
 /// 返回字体输入框 `control` 右端下拉按钮的位置。
 pub(crate) fn font_menu_button(control: Rect) -> Rect {
     const WIDTH: f32 = 26.0;
@@ -450,7 +468,11 @@ pub(super) fn control_rect(setting: Setting, row: Rect, editing: bool) -> Rect {
     let (w, h) = match setting.control() {
         // 「添加请求头…」「添加变量…」输入时排在组内，换成与命令同宽的输入框。
         SettingControl::Action
-            if editing && matches!(setting, Setting::AddAiHeader | Setting::AddHostEnv) =>
+            if editing
+                && matches!(
+                    setting,
+                    Setting::AddAiHeader | Setting::AddRemoteEnv | Setting::AddHostEnv
+                ) =>
         {
             (SETTINGS_COMMAND_W, SETTINGS_CONTROL_H)
         }
@@ -486,12 +508,23 @@ pub(super) fn control_rect(setting: Setting, row: Rect, editing: bool) -> Rect {
         SettingControl::Button if setting == Setting::CommunityLoad => {
             (SETTINGS_CHOICE_W, SETTINGS_CONTROL_H)
         }
+        SettingControl::Button
+            if matches!(
+                setting,
+                Setting::CommunityPlugin(_) | Setting::PluginLog(_) | Setting::PluginRun(..)
+            ) =>
+        {
+            (76.0, SETTINGS_CONTROL_H)
+        }
         SettingControl::Button => (SETTINGS_BUTTON_W, SETTINGS_CONTROL_H),
         SettingControl::Switch => (SETTINGS_SWITCH_W, SETTINGS_SWITCH_H),
         SettingControl::Stepper => (SETTINGS_STEP_W * 2.0 + SETTINGS_VALUE_W, SETTINGS_CONTROL_H),
         // 没有名称（组标题就是名称），缩略图排满整行。
         SettingControl::ThemeList => {
             return row.inset(SETTINGS_INSET, THEME_GRID_PAD);
+        }
+        SettingControl::AppIcons => {
+            return row.inset(SETTINGS_INSET, ICON_GRID_PAD);
         }
         SettingControl::Themes => (segmented_width(), SETTINGS_CONTROL_H),
     };
@@ -606,6 +639,57 @@ pub fn theme_thumb(tile: Rect) -> Rect {
     Rect::new(tile.x, tile.y, tile.w, tile.h - THEME_NAME_H)
 }
 
+/// 应用图标缩略图的边长（逻辑像素），含图标四周的透明边。
+const ICON_THUMB: f32 = 60.0;
+/// 应用图标 SVG 中底板四周的透明边占边长的比例（52 / 1024）。
+pub const ICON_MARGIN: f32 = 52.0 / 1024.0;
+/// 应用图标下面一行名称的高度（逻辑像素，含与图标之间的空）。
+const ICON_NAME_H: f32 = 22.0;
+/// 应用图标两排之间的间距（逻辑像素）。
+const ICON_ROW_GAP: f32 = 8.0;
+/// 应用图标一组上下的留白（逻辑像素）。
+const ICON_GRID_PAD: f32 = 12.0;
+
+/// 应用图标全部款式排成每排 [`THEME_COLUMNS`] 个时整组的高度（逻辑像素），含上下的留白。
+pub(super) fn icon_grid_height() -> f32 {
+    let rows = winc_config::AppIcon::ALL.len().div_ceil(THEME_COLUMNS) as f32;
+    rows * (ICON_THUMB + ICON_NAME_H) + (rows - 1.0) * ICON_ROW_GAP + ICON_GRID_PAD * 2.0
+}
+
+/// 返回应用图标一行中 `(x, y)` 处的款式。
+pub(super) fn icon_part(row: &SettingRow, x: f32, y: f32) -> Option<SettingsPart> {
+    winc_config::AppIcon::ALL
+        .into_iter()
+        .enumerate()
+        .find(|&(i, _)| icon_tile(row.control, i).contains(x, y))
+        .map(|(_, icon)| SettingsPart::AppIcon(icon))
+}
+
+/// 返回应用图标格子 `control` 里第 `index` 个款式（连同下方的名称）占的区域：每排均分，
+/// 图标和名称在其中水平居中。
+pub fn icon_tile(control: Rect, index: usize) -> Rect {
+    let w = (control.w / THEME_COLUMNS as f32).floor();
+    let left = ((control.w - w * THEME_COLUMNS as f32) / 2.0).floor();
+    let col = (index % THEME_COLUMNS) as f32;
+    let row = (index / THEME_COLUMNS) as f32;
+    Rect::new(
+        control.x + left + col * w,
+        control.y + row * (ICON_THUMB + ICON_NAME_H + ICON_ROW_GAP),
+        w,
+        ICON_THUMB + ICON_NAME_H,
+    )
+}
+
+/// 返回款式的图标本身（含四周的透明边）的区域：在 `tile` 上部水平居中。
+pub fn icon_thumb(tile: Rect) -> Rect {
+    Rect::new(
+        (tile.x + (tile.w - ICON_THUMB) / 2.0).round(),
+        tile.y,
+        ICON_THUMB,
+        ICON_THUMB,
+    )
+}
+
 /// 返回「模式」分段控件 `control` 里第 `index` 段的区域；底槽四周留 2 像素，相邻两段隔
 /// `SEGMENT_SPACING`。
 ///
@@ -668,6 +752,7 @@ pub(super) fn row_height(
             let count = themes.list(setting == Setting::DarkTheme).len();
             theme_grid_height(count, (row.w - SETTINGS_INSET * 2.0).max(0.0))
         }
+        SettingControl::AppIcons => icon_grid_height(),
         SettingControl::Command
             if !matches!(setting, Setting::TerminalShell | Setting::HostShell)
                 && !setting.is_text_field() =>

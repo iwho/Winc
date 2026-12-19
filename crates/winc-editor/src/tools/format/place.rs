@@ -51,7 +51,8 @@ impl ToolPlace {
         matches!(self, Self::Remote(target) if crate::remote_env::on_windows(target))
     }
 
-    pub(super) fn plugin_windows(&self) -> bool {
+    /// 项目中的程序名和目录是否使用 Windows 规则。
+    pub(super) fn windows_programs(&self) -> bool {
         self.windows() || matches!(self, Self::Local) && cfg!(windows)
     }
 
@@ -94,8 +95,7 @@ impl ToolPlace {
         if *self == Self::Local {
             return Some(is_executable(path).then(|| path.to_path_buf()));
         }
-        let runnable = |m: &Metadata| m.is_file() && m.unix.is_none_or(|u| u.mode & 0o111 != 0);
-        self.check_path(file, path, runnable)
+        self.check_path(file, path, Metadata::is_executable)
     }
 
     /// 检查该位置上的路径 `path` 是否存在且是文件，`file` 是该位置上的任一路径。外层 `None`
@@ -214,6 +214,21 @@ impl Formatter {
         probes.entries.clear();
     }
 
+    /// 丢弃查到的结果（见 [`Formatter::forget_tools`]），并让 `place` 重新取得查找程序所用的
+    /// `PATH`：本机重新运行登录 shell，WSL 发行版和远端主机忘记记下的登录 `PATH`。用于安装
+    /// 程序之后。
+    ///
+    /// 本机要运行登录 shell，其他位置在下一次查找时才查询，应在后台线程调用。Windows 远端主机
+    /// 上服务进程的 `PATH` 取自进程环境，不会改变。
+    pub fn refresh_programs(&self, place: &ToolPlace) {
+        self.forget_tools();
+        match place {
+            ToolPlace::Local => self.0.shell.refresh(),
+            ToolPlace::Wsl(distro) => crate::wsl::forget_login_path(distro),
+            ToolPlace::Remote(target) => crate::remote_env::forget_login_path(target),
+        }
+    }
+
     /// 在后台查找 `place` 上本轮还没有查过的程序 `names`，一个位置一批只启动一次查询，查完后
     /// 调用 `done`。
     ///
@@ -277,7 +292,11 @@ impl Formatter {
 
     /// 在 `place` 依次查找程序 `names`，返回各自的路径：本机在 `PATH` 中找，必要时通过 xcrun；
     /// WSL 发行版和远端主机各启动一次查询。无法查询时返回 `None`。需在后台线程调用。
-    fn search(&self, place: &ToolPlace, names: &[String]) -> Option<Vec<Option<PathBuf>>> {
+    pub(super) fn search(
+        &self,
+        place: &ToolPlace,
+        names: &[String],
+    ) -> Option<Vec<Option<PathBuf>>> {
         match place {
             ToolPlace::Local => {
                 let found = |name: &String| self.in_path(name).or_else(|| self.xcrun(name));

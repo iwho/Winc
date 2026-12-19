@@ -127,6 +127,71 @@ impl App {
         dotted.unwrap_or(query).to_owned()
     }
 
+    /// 命令「打开 WSL 目录」：只有一个发行版时直接打开目录选择框，有多个时在面板中列出供选择。
+    pub(in crate::app) fn open_wsl_folder(&mut self) {
+        match crate::system::wsl_distributions() {
+            [] => {}
+            [only] => self.pick(Pick::WslFolder(only.clone())),
+            _ => {
+                if self.overlays.picker.open {
+                    self.close_picker();
+                }
+                self.finish_name_input();
+                let doc = self.editor.active().map(|d| d.id);
+                let picker = &mut self.overlays.picker;
+                picker.wsl_distros = true;
+                picker.open = true;
+                picker.doc = doc;
+                picker.input.set_text("");
+                picker.selected = 0;
+                picker.scroll = 0.0;
+                self.set_focus(Focus::Picker);
+                self.picker_refresh();
+                self.relayout();
+                self.reset_blink();
+                self.request_redraw();
+            }
+        }
+    }
+
+    /// 按查询筛选 WSL 发行版：没有查询时按注册表顺序列出；有查询时按匹配度排列。
+    pub(in crate::app) fn wsl_picker_refresh(&mut self) {
+        use crate::app::input::palette::{needle, rate};
+        let needle = needle(self.overlays.picker.input.text());
+        let distros = crate::system::wsl_distributions();
+        self.overlays.picker.hits = if needle.is_empty() {
+            (0..distros.len()).collect()
+        } else {
+            let mut ranked: Vec<(u32, usize)> = (distros.iter().enumerate())
+                .filter_map(|(i, name)| Some((rate(&needle, name)?, i)))
+                .collect();
+            ranked.sort_unstable();
+            ranked.into_iter().map(|(_, i)| i).collect()
+        };
+    }
+
+    /// 第 `row` 行（`Picker::hits` 中的下标）的发行版名称中命中查询的字符下标，绘制时标出。
+    pub(crate) fn wsl_matched(&self, row: usize) -> Vec<usize> {
+        use crate::app::input::palette::{matched, needle};
+        let needle = needle(self.overlays.picker.input.text());
+        (self.overlays.picker.hits.get(row))
+            .and_then(|&i| crate::system::wsl_distributions().get(i))
+            .map_or_else(Vec::new, |name| matched(&needle, name))
+    }
+
+    /// 打开选中的 WSL 发行版的目录选择框。
+    fn wsl_picker_accept(&mut self) {
+        let hit = self.overlays.picker.hits.get(self.overlays.picker.selected);
+        let Some(distro) = hit
+            .and_then(|&i| crate::system::wsl_distributions().get(i))
+            .cloned()
+        else {
+            return;
+        };
+        self.close_picker();
+        self.pick(Pick::WslFolder(distro));
+    }
+
     /// 打开列出文件的面板，见 [`Self::open_file_picker`]。
     ///
     /// 文件表由 `picker_refresh` 在需要时建立；通常已在打开目录时由 `index_folder` 预先建好。
@@ -166,6 +231,7 @@ impl App {
         self.overlays.picker.folders = false;
         self.overlays.picker.recent_files = recent;
         self.overlays.picker.languages = false;
+        self.overlays.picker.wsl_distros = false;
         self.overlays.picker.snippets = false;
         self.overlays.picker.python = None;
         self.overlays.picker.notices = false;
@@ -199,6 +265,7 @@ impl App {
     pub(in crate::app) fn close_picker(&mut self) {
         let form = self.picker_chooses_form_base();
         self.drop_symbols();
+        self.drop_workspace_symbols();
         self.end_goto_preview(false);
         self.overlays.picker.goto = None;
         self.overlays.picker.index.forget_query();
@@ -208,6 +275,7 @@ impl App {
         self.overlays.picker.folders = false;
         self.overlays.picker.recent_files = false;
         self.overlays.picker.languages = false;
+        self.overlays.picker.wsl_distros = false;
         self.overlays.picker.snippets = false;
         self.overlays.picker.python = None;
         self.overlays.picker.notices = false;
@@ -370,8 +438,11 @@ impl App {
         let row = doc.row_at(pos) as f64;
         let y = text.y + (row - doc.scroll_line) as f32 * self.fonts.line_height;
         let (line, col) = doc.text().pos_to_line_col(pos);
-        let cell = doc.col_to_cell(line, col, self.editor.active_tab_width());
-        let x = text.x + self.text_pad() - doc.scroll_x + cell as f32 * self.metrics.cell;
+        let units = doc.x_in_row_units(line, col, self.editor.active_tab_width());
+        let x = self
+            .metrics
+            .text_x(text.x + self.text_pad() - doc.scroll_x)
+            .x(units);
         Some((x, y))
     }
 
@@ -396,8 +467,8 @@ impl App {
         rect
     }
 
-    /// 面板是否按输入框的前缀切换内容（文件、`>` 命令、`@` 符号、`:` 位置）：位置浮窗和分支、
-    /// 位置、目录、语言、提示、Vim、远端等列表不按前缀切换。
+    /// 面板是否按输入框的前缀切换内容（文件、`>` 命令、`@` 符号、`#` 工作区符号、`:` 位置）：
+    /// 位置浮窗和分支、位置、目录、语言、提示、Vim、远端等列表不按前缀切换。
     pub(crate) fn picker_in_text_mode(&self) -> bool {
         let picker = &self.overlays.picker;
         picker.places.is_none()
@@ -406,6 +477,7 @@ impl App {
             && !picker.folders
             && !picker.recent_files
             && !picker.languages
+            && !picker.wsl_distros
             && !picker.snippets
             && picker.python.is_none()
             && !picker.notices
@@ -415,6 +487,9 @@ impl App {
 
     /// 按输入框中的文字重新生成结果列表，每次键入都调用。
     pub(in crate::app) fn picker_refresh(&mut self) {
+        if !self.picker_lists_workspace_symbols() {
+            self.drop_workspace_symbols();
+        }
         self.overlays.picker.selected = 0;
         self.overlays.picker.scroll = 0.0;
         self.overlays.picker.recent = 0;
@@ -449,6 +524,11 @@ impl App {
             self.language_picker_refresh();
             return;
         }
+        if self.overlays.picker.wsl_distros {
+            self.drop_symbols();
+            self.wsl_picker_refresh();
+            return;
+        }
         if self.overlays.picker.python.is_some() {
             self.drop_symbols();
             self.python_picker_refresh();
@@ -467,6 +547,11 @@ impl App {
         if self.overlays.picker.vim_list.is_some() {
             self.drop_symbols();
             self.vim_list_refresh();
+            return;
+        }
+        if self.picker_lists_workspace_symbols() {
+            self.drop_symbols();
+            self.workspace_symbols_refresh();
             return;
         }
         if self.picker_lists_symbols() {
@@ -644,10 +729,12 @@ impl App {
 
         let files = !self.picker_lists_commands()
             && !self.picker_lists_symbols()
+            && !self.picker_lists_workspace_symbols()
             && !self.picker_lists_branches()
             && !self.picker_lists_locations()
             && !self.overlays.picker.folders
             && !self.overlays.picker.languages
+            && !self.overlays.picker.wsl_distros
             && !self.overlays.picker.snippets
             && self.overlays.picker.python.is_none()
             && !self.overlays.picker.notices
@@ -754,6 +841,10 @@ impl App {
             self.language_picker_accept();
             return;
         }
+        if self.overlays.picker.wsl_distros {
+            self.wsl_picker_accept();
+            return;
+        }
         if self.overlays.picker.python.is_some() {
             self.python_picker_accept();
             return;
@@ -772,6 +863,10 @@ impl App {
         }
         if self.picker_lists_commands() {
             self.palette_accept();
+            return;
+        }
+        if self.picker_lists_workspace_symbols() {
+            self.workspace_symbols_accept();
             return;
         }
         if self.picker_lists_symbols() {
@@ -959,6 +1054,9 @@ pub struct Picker {
     /// 面板是否列出语言（更改文件的语言）；为真时 `Picker::hits` 的含义见
     /// `status::language_picker::LanguageRow::of`。
     pub(crate) languages: bool,
+    /// 面板是否列出 WSL 发行版（「打开 WSL 目录」）；为真时 `Picker::hits` 是
+    /// [`crate::system::wsl_distributions`] 中的下标。
+    pub(crate) wsl_distros: bool,
     /// 面板是否列出当前文档可用的代码片段。
     pub(crate) snippets: bool,
     /// 列出 Python 解释器（「选择 Python 解释器」）；为 `None` 时不是这一列表。
@@ -1016,6 +1114,7 @@ impl Default for Picker {
             folders: false,
             recent_files: false,
             languages: false,
+            wsl_distros: false,
             snippets: false,
             python: None,
             notices: false,

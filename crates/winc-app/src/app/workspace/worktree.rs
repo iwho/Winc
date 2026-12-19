@@ -310,7 +310,7 @@ impl App {
         self.set_terminal_open(false);
         self.disk.restoring = None;
         self.disk.loads = Default::default();
-        self.caches.sticky_cache = None;
+        self.caches.sticky_cache.clear();
         self.caches.wraps = Arc::default();
         self.caches.compares = Default::default();
         *self.caches.minimap.borrow_mut() = Default::default();
@@ -318,10 +318,10 @@ impl App {
         self.caches.max_scroll_x = None;
         self.caches.ruler_cache = None;
         self.caches.highlight_pending = false;
-        self.caches.brace_cache = None;
+        self.caches.brace_cache.clear();
         self.preview = Default::default();
         self.text_content_w = 0.0;
-        self.preview_tab = None;
+        self.retain_preview_tabs(|_| false);
         self.startup_file = None;
         let old_editor = std::mem::take(&mut self.editor);
         if complete {

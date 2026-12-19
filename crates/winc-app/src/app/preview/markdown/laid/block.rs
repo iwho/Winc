@@ -127,6 +127,7 @@ pub(super) fn with_cx<R>(
         preedit: false,
         line_numbers: key.numbers,
         code_header: 0.0,
+        code_wrap: key.code_wrap,
         tall: key.tall,
         repeat: 0,
         toggles: HashMap::new(),

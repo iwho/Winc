@@ -323,6 +323,33 @@ impl Git {
         Ok(self.is_ancestor(root, oid, "HEAD", cancel))
     }
 
+    /// 返回文件 `path` 在当前历史中最近一次提交之前的那个提交号（`git log -n 2` 的第二条）。
+    ///
+    /// 文件未提交或历史上只有一次提交时返回 `Ok(None)`。
+    ///
+    /// # Errors
+    ///
+    /// 路径不在仓库内或 `git` 运行失败、超时、被取消时返回原因。
+    pub fn previous_revision(
+        &self,
+        root: &Path,
+        path: &Path,
+        cancel: &Cancel,
+    ) -> Result<Option<String>, String> {
+        let rel = slash_path(root, path)?;
+        let mut command = self.command(root);
+        command.args(["log", "--format=%H", "-n", "2", "--"]);
+        command.arg(&rel);
+        let out = self.run(&mut command, SHOW_TIMEOUT, cancel)?;
+        let text = String::from_utf8_lossy(&out);
+        Ok(text
+            .lines()
+            .nth(1)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned))
+    }
+
     /// 提交 `ancestor` 是否为 `descendant` 的祖先（或同一个提交）；查询失败时视为不是。
     ///
     /// 两者须为完整的提交号或 `HEAD`：不以 `-` 开头，不会被当成选项。
@@ -551,6 +578,35 @@ impl Git {
         Ok(files)
     }
 
+    /// 返回版本 `rev` 与当前工作区之间改动的文件及各文件的增删行数，按路径排序。
+    ///
+    /// # Errors
+    ///
+    /// `git` 运行失败、超时或被取消时返回原因。
+    pub fn worktree_diff_files(
+        &self,
+        root: &Path,
+        rev: &str,
+        cancel: &Cancel,
+    ) -> Result<Vec<CommitFile>, String> {
+        let mut command = self.command(root);
+        command.args([
+            "diff",
+            "-M",
+            "-l200",
+            "-z",
+            "--raw",
+            "--numstat",
+            "--end-of-options",
+            rev,
+            "--",
+        ]);
+        let stdout = self.run(&mut command, SHOW_TIMEOUT, cancel)?;
+        let mut files = parse_diff_tree(&stdout, root);
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(files)
+    }
+
     /// 返回版本 `old`（`None` 为空树）到 `new` 之间，`paths`（绝对路径）这几个文件的改动及增删
     /// 行数，按路径排序；没有改动的文件不在其中。
     ///
@@ -709,6 +765,9 @@ fn add_filters(command: &mut Command, query: &LogQuery) {
     }
     if let Some(days) = query.since_days {
         command.arg(format!("--since={days}.days.ago"));
+    }
+    if query.first_parent {
+        command.arg("--first-parent");
     }
 }
 

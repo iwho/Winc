@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use winc_config::plugin::{
-    ButtonLocation, KeybindingTarget, MenuLocation, Platform, Platforms, When, git_host_setting,
-    segment_matches,
+    ButtonIcon, ButtonLocation, KeybindingTarget, MenuLocation, MenuPosition, Platform, Platforms,
+    When, git_host_setting, has_extension, segment_matches,
 };
 use winc_config::{Config, Json};
 
@@ -28,7 +28,7 @@ mod tree_menu;
 
 pub(crate) use bars::VisibleButton;
 pub(super) use bars::WindowInterface;
-pub(in crate::app) use builtin_icons::builtin_icon;
+use builtin_icons::builtin_icon;
 pub(crate) use icons::ICON_EDGE;
 pub(crate) use icons::IconResult;
 pub(super) use icons::{Icon, load_icons};
@@ -83,7 +83,8 @@ impl Target {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::app) struct Conditions {
     languages: Option<HashSet<String>>,
-    extensions: Option<HashSet<String>>,
+    /// 小写扩展名，可以含多段。
+    extensions: Option<Vec<String>>,
     file_names: Option<HashSet<String>>,
     windows_names: Option<HashSet<String>>,
     project_files: Option<HashSet<String>>,
@@ -147,7 +148,10 @@ impl Conditions {
         };
         Self {
             languages: exact(&when.languages),
-            extensions: lower(&when.extensions),
+            extensions: when
+                .extensions
+                .as_ref()
+                .map(|names| names.iter().map(|name| name.to_lowercase()).collect()),
             file_names: exact(&when.file_names),
             windows_names: lower(&when.file_names),
             project_files: exact(&when.project_files),
@@ -190,7 +194,12 @@ impl Conditions {
                 field(&self.languages, input.language)
             }),
             (Clause::Extensions, &|| {
-                field(&self.extensions, input.extension.as_deref())
+                self.extensions.as_ref().is_none_or(|extensions| {
+                    input
+                        .lower_name
+                        .as_deref()
+                        .is_some_and(|name| extensions.iter().any(|ext| has_extension(name, ext)))
+                })
             }),
             (Clause::FileNames, &|| field(names, name)),
             (Clause::ProjectFiles, &|| {
@@ -217,7 +226,8 @@ impl Conditions {
 /// 判断显示条件时目标与项目的情况。
 pub(in crate::app) struct MatchInput<'a> {
     language: Option<&'a str>,
-    extension: Option<String>,
+    /// 小写的文件名，目标是文件夹或没有文件时为 `None`。
+    lower_name: Option<String>,
     name: Option<std::borrow::Cow<'a, str>>,
     windows: bool,
     windows_name: Option<String>,
@@ -235,7 +245,7 @@ impl MatchInput<'_> {
     pub(in crate::app) fn without_file(self) -> Self {
         Self {
             language: None,
-            extension: None,
+            lower_name: None,
             name: None,
             windows_name: None,
             ..self
@@ -249,6 +259,7 @@ struct Entry {
     plugin: usize,
     target: Target,
     title: Option<String>,
+    builtin: Option<crate::icons::Icon>,
     when: Conditions,
 }
 
@@ -266,14 +277,14 @@ struct BarButton {
     /// 按钮在插件清单中的序号。
     row: usize,
     key: ButtonKey,
-    icon: Option<Icon>,
+    svg: Option<Icon>,
 }
 
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Interface {
     menus: Vec<Entry>,
-    /// 各菜单项的内置图标，与 `menus` 一一对应。
-    menu_icons: Vec<Option<crate::icons::LineIcon>>,
+    /// 各菜单项是否排在内置菜单项之前，与 `menus` 一一对应。
+    menu_start: Vec<bool>,
     menu_locations: [Vec<usize>; MenuLocation::COUNT],
     buttons: [Vec<BarButton>; ButtonLocation::COUNT],
     /// 未收集的按钮，键为插件序号与按钮在清单中的序号，值为原因。
@@ -338,11 +349,12 @@ impl Interface {
                     out.menu_locations[location as usize].push(out.menus.len());
                 }
                 add_patterns(&mut out.project_files, &menu.when);
-                out.menu_icons.push(menu.icon.and_then(builtin_icon));
+                out.menu_start.push(menu.position == MenuPosition::Start);
                 out.menus.push(Entry {
                     plugin: index,
                     target,
                     title: menu.title.clone(),
+                    builtin: menu.icon.and_then(builtin_icon),
                     when: Conditions::of(&menu.when, plugin, config),
                 });
             }
@@ -394,6 +406,10 @@ impl Interface {
                         plugin: index,
                         target,
                         title: Some(button.title.clone()),
+                        builtin: match &button.icon {
+                            Some(ButtonIcon::Builtin(name)) => builtin_icon(name),
+                            _ => None,
+                        },
                         when: Conditions::of(&button.when, plugin, config),
                     },
                     row,
@@ -401,7 +417,7 @@ impl Interface {
                         plugin: plugin.id.clone(),
                         target: button.target.id().to_owned(),
                     },
-                    icon: installed.assets.icons.get(row).cloned().flatten(),
+                    svg: installed.assets.icons.get(row).cloned().flatten(),
                 });
             }
         }
@@ -475,13 +491,8 @@ impl App {
             PluginTarget::Folder(path) => (winc_editor::file_name(path), None, true),
             PluginTarget::Multiple(_) => (None, None, false),
         };
-        let extension = (!directory)
-            .then(|| {
-                name.as_deref()
-                    .and_then(|name| name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()))
-                    .map(|(_, extension)| extension)
-                    .map(str::to_lowercase)
-            })
+        let lower_name = (!directory)
+            .then(|| name.as_deref().map(str::to_lowercase))
             .flatten();
         let windows = platform == Some(Platform::Windows);
         let windows_name = windows
@@ -489,7 +500,7 @@ impl App {
             .flatten();
         MatchInput {
             language,
-            extension,
+            lower_name,
             name,
             windows,
             windows_name,
@@ -663,24 +674,28 @@ impl App {
         if entries.is_empty() {
             return;
         }
-        if entries.len() > 3 {
-            entries = vec![MenuEntry::Submenu(
-                self.plugin_submenu_title(all, &entries),
-                entries,
-            )];
-        }
+        // 位置为 `start` 的菜单项排在内置菜单项之前，其余排在之后，两组各自保持原有的顺序。
+        let (start, end): (Vec<_>, Vec<_>) = entries.into_iter().partition(|entry| {
+            matches!(entry, MenuEntry::Item(MenuCommand::PluginContribution(index), _)
+                if all.interface.menu_start[*index])
+        });
+        let group = |entries: Vec<MenuEntry>| {
+            if entries.len() > 3 {
+                vec![MenuEntry::Submenu(
+                    self.plugin_submenu_title(all, &entries),
+                    entries,
+                )]
+            } else {
+                entries
+            }
+        };
         // 项目菜单中插件一组位于「关闭」之前，其他菜单中位于末尾。
         let mut at = items.len();
         if matches!(menu, MenuTarget::Project) {
             at = items.iter().position(is_close).unwrap_or(at);
         }
-        if at < items.len() && items[at] != MenuEntry::Separator {
-            entries.push(MenuEntry::Separator);
-        }
-        if at > 0 && items[at - 1] != MenuEntry::Separator {
-            entries.insert(0, MenuEntry::Separator);
-        }
-        items.splice(at..at, entries);
+        insert_group(items, at, group(end));
+        insert_group(items, 0, group(start));
     }
 
     /// 返回收起插件菜单项的子菜单标题：各项来自同一个插件时为该插件的名称，否则为「插件」。
@@ -745,8 +760,8 @@ impl App {
     }
 
     /// 返回第 `index` 个插件菜单项的内置图标。
-    pub(in crate::app) fn plugin_menu_icon(&self, index: usize) -> Option<crate::icons::LineIcon> {
-        *self.contributions()?.interface.menu_icons.get(index)?
+    pub(in crate::app) fn plugin_menu_icon(&self, index: usize) -> Option<crate::icons::Icon> {
+        self.contributions()?.interface.menus.get(index)?.builtin
     }
 
     pub(in crate::app) fn plugin_menu_title(&self, index: usize) -> &str {
@@ -817,6 +832,20 @@ impl App {
             _ => {}
         }
     }
+}
+
+/// 把插件菜单项 `entries` 作为一组插入 `items` 的位置 `at`，与前后的菜单项以分隔线隔开。
+fn insert_group(items: &mut Vec<MenuEntry>, at: usize, mut entries: Vec<MenuEntry>) {
+    if entries.is_empty() {
+        return;
+    }
+    if at < items.len() && items[at] != MenuEntry::Separator {
+        entries.push(MenuEntry::Separator);
+    }
+    if at > 0 && items[at - 1] != MenuEntry::Separator {
+        entries.insert(0, MenuEntry::Separator);
+    }
+    items.splice(at..at, entries);
 }
 
 /// 菜单项是否为「关闭目录」或「关闭项目」。

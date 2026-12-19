@@ -808,9 +808,9 @@ fn draw_tree_entry(
         icons::link_badge(frame, (x + 2.5, cy + 4.0), backdrop, p.text_muted, clip);
     }
 
-    // 右端的 Git 状态与提交视图相同：文件显示带颜色的字母（M、U、A……），目录中有改动时
-    // 显示圆点。名称会被状态截断的行在悬停时不绘制状态，以完整显示名称；
-    // 放不下的部分继续绘制在编辑区上方。
+    // 右端的 Git 状态与诊断计数：文件最右是带颜色的 Git 字母（M、U、A……），目录有改动时显示圆点；
+    // 含 Error / Warning 诊断的文件在 Git 状态左侧显示紧凑圆角计数徽标。名称会被右端标记截断的行在
+    // 悬停时隐藏这些标记，以完整显示名称；放不下的部分继续绘制在编辑区上方。
     let change = app.git.change_of(&entry.path);
     let letter = change
         .filter(|_| entry.kind != EntryKind::Dir)
@@ -821,10 +821,25 @@ fn draw_tree_entry(
         (None, None) => 0.0,
     };
     let mark_x = tree.right() - 16.0 - mark_w;
-    let change = change.filter(|_| !(expand && label_end > mark_x - 6.0));
-    // 名字画到哪里为止：有状态时停在状态左边，没有时到侧栏边缘。
-    let (text_right, cut) = match change {
-        Some(_) => (mark_x - 6.0, label_end > mark_x - 6.0),
+    let diag = (entry.kind != EntryKind::Dir)
+        .then(|| super::diagnostics::diag_badge(app, frame, app.file_diagnostics(&entry.path)))
+        .flatten();
+    let diag_w = diag.as_ref().map_or(0.0, |b| b.2);
+    let diag_x = match change {
+        Some(_) => mark_x - 6.0 - diag_w,
+        None => tree.right() - 16.0 - diag_w,
+    };
+    let right_edge = match (diag.is_some(), change.is_some()) {
+        (true, _) => Some(diag_x),
+        (false, true) => Some(mark_x),
+        (false, false) => None,
+    };
+    let hide_marks = right_edge.is_some_and(|edge| expand && label_end > edge - 6.0);
+    let change = change.filter(|_| !hide_marks);
+    let diag = diag.filter(|_| !hide_marks);
+    // 名字画到哪里为止：有标记时停在最左标记的左边，没有时到侧栏边缘。
+    let (text_right, cut) = match right_edge.filter(|_| !hide_marks) {
+        Some(edge) => (edge - 6.0, label_end > edge - 6.0),
         None => (tree.right(), overflows),
     };
 
@@ -867,6 +882,9 @@ fn draw_tree_entry(
         );
     }
 
+    // 含 Error / Warning 诊断的文件或目录：在名称下方绘制对应颜色波浪线，与 Git 状态颜色互不干扰。
+    draw_tree_diag_wave(app, frame, entry, (label_x, label_end), row, text_clip);
+
     // 截断的名字逐渐淡出，避免在半个字处直接截断。悬停时不淡：完整名称继续绘制在编辑区上方
     // （[`draw_tree_overflow`]），淡出会使两段接不上。
     // 收回途中名字还连着编辑区上方那一段，到最后才淡出，名字不会先变暗、再缩回来。
@@ -875,6 +893,16 @@ fn draw_tree_entry(
         let solid = background.map_or(p.sidebar_bg, |c| panel::over(p.sidebar_bg, c));
         let edge = Rect::new(text_right - reach, row.y, reach, row.h);
         frame.within(clip, |frame| fade(app, frame, edge, solid, false));
+    }
+
+    if let Some((text, severity, w, tw)) = &diag {
+        super::diagnostics::draw_diag_badge(
+            app,
+            frame,
+            (diag_x, row, *w, *tw),
+            (text, *severity),
+            clip,
+        );
     }
 
     if let Some(change) = change {
@@ -899,7 +927,8 @@ fn draw_tree_entry(
 pub(in crate::view) fn git_color(p: &Palette, change: Change) -> Color {
     match change {
         Change::Modified | Change::Renamed => p.git_modified,
-        Change::Added | Change::Untracked => p.git_added,
+        Change::Added => p.git_added,
+        Change::Untracked => p.git_untracked,
         Change::Deleted => p.git_deleted,
         Change::Conflicted => p.git_conflict,
     }
@@ -1111,6 +1140,9 @@ pub(in crate::view) fn tree_overflow(app: &App, frame: &mut Frame<'_>) -> Option
             .0
         }
     };
+    if row.y < tree.y || row.bottom() > tree.bottom() {
+        return None;
+    }
     let shift = -app.panels.tree.scroll_x;
     let end = tree_label_x(row, entry.depth, shift) + label_width(app, frame, entry);
 
@@ -1196,6 +1228,9 @@ fn draw_overflow_band(
     let p = &*app.palette;
     let tree = app.layout.tree;
     let row = Rect::new(tree.x, rect.y - 1.0, tree.w, rect.h + 2.0);
+    if row.y < tree.y || row.bottom() > tree.bottom() {
+        return;
+    }
     let x = tree_label_x(row, entry.depth, -app.panels.tree.scroll_x);
     // 命中范围按完整宽度计算，绘制时才按当前宽度露出：过渡途中鼠标移过去不会落空。
     let right = view.map_or(rect.right(), |v| rect.right().min(x + v.width + 8.0));
@@ -1254,8 +1289,9 @@ fn draw_overflow_band(
     if let Some(view) = view {
         draw_old_label(app, frame, (x, row), view, color, clip);
     }
+    let mut end = x;
     if entry.chain().is_empty() {
-        ui_text(frame, app, x, row, &entry.label(), color, clip);
+        end = ui_text(frame, app, x, row, &entry.label(), color, clip);
     } else {
         draw_chain(
             app,
@@ -1264,9 +1300,29 @@ fn draw_overflow_band(
             (x, row, None, view),
             (color, selected),
             clip,
-            |_, _, _| {},
+            |_, r, _| end = r,
         );
     }
+    draw_tree_diag_wave(app, frame, entry, (x, end), row, clip);
+}
+
+/// 含 Error / Warning 诊断的文件或目录在名称 `x0..x1` 下方绘制对应颜色波浪线（正文行与悬停溢出条共用）。
+fn draw_tree_diag_wave(
+    app: &App,
+    frame: &mut Frame<'_>,
+    entry: &Entry,
+    span: (f32, f32),
+    row: Rect,
+    clip: Rect,
+) {
+    super::diagnostics::draw_diag_wave(
+        &app.palette,
+        frame,
+        app.tree_diagnostic_severity(&entry.path),
+        span,
+        row,
+        clip,
+    );
 }
 
 /// 返回名字收回途中这一行的底色：选中的行不变，其余是悬停的底色随进度 `progress` 淡出。

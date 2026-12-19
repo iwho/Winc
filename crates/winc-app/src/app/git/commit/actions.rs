@@ -166,7 +166,7 @@ impl App {
             self.run_push(intent);
             return;
         }
-        self.preview_push(intent);
+        self.preview_push(intent, PushSource::Head);
     }
 
     /// 推送本地分支 `branch`：有上游时推到上游，没有时发布（见 `Git::push_branch`），确认与
@@ -192,43 +192,29 @@ impl App {
             true => PushIntent::Publish(remote),
             false => PushIntent::Push,
         };
-        let fallback = PushPreview::empty(intent, PushSource::Branch(name.clone()));
-        self.preview_push_with(fallback, move |git, root| {
-            PushPreview::read_branch(git, root, &name, publish)
-        });
+        self.preview_push(intent, PushSource::Branch(name));
     }
 
     /// 「推送到…」：不论 `git.confirmPush`，都打开推送对话框选远程和目标分支。
     pub(in crate::app) fn push_to(&mut self) {
         if let Some(intent) = self.push_intent() {
-            self.preview_push(intent);
+            self.preview_push(intent, PushSource::Head);
         }
     }
 
     /// 在后台读出 `intent` 会送出的提交，读到以后确认（[`App::take_push_preview`]）。
-    fn preview_push(&mut self, intent: PushIntent) {
-        let fallback = PushPreview::empty(intent.clone(), PushSource::Head);
-        self.preview_push_with(fallback, move |git, root| {
-            PushPreview::read(git, root, intent, PushSource::Head)
-        });
-    }
-
-    /// 在后台用 `read` 读出会送出的提交，读到以后确认（[`App::take_push_preview`]）；读不出时
-    /// 仍按 `fallback` 确认，只是不列出提交。
-    fn preview_push_with(
-        &mut self,
-        fallback: PushPreview,
-        read: impl FnOnce(&Git, &Path) -> Result<PushPreview, String> + Send + 'static,
-    ) {
-        // 先在后台读出会送出的提交，读到以后再问（[`App::take_push_preview`]）：确认框里列出它们，
-        // 推送之前看得到送出去的是什么。
-        let slot = Arc::clone(&self.git.push_preview);
+    fn preview_push(&mut self, intent: PushIntent, source: PushSource) {
         let Some(root) = self.git.root.clone() else {
             return;
         };
+        self.git.push_preview = Arc::default();
+        let slot = Arc::clone(&self.git.push_preview);
         self.spawn_git(UserEvent::GitStatus, move |tool| {
-            let read = (tool.ok()).and_then(|git| read(&git, &root).ok());
-            *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(read.unwrap_or(fallback));
+            let preview = tool
+                .ok()
+                .and_then(|git| PushPreview::read(&git, &root, intent.clone(), source.clone()).ok())
+                .unwrap_or_else(|| PushPreview::empty(intent, source));
+            *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(preview);
         });
         // 没有事件循环（测试中）时后台的工作已经就地做完：直接取用。
         self.take_push_preview();
@@ -252,11 +238,9 @@ impl App {
             return;
         }
         let PushPreview {
-            intent,
-            subjects,
-            total,
-            ..
+            intent, commits, ..
         } = preview;
+        let (subjects, total) = (commits.subjects, commits.total);
         let (message, mut detail, button) = self.sync_prompt();
         for subject in &subjects {
             detail.push_str("\n· ");
@@ -299,7 +283,8 @@ impl App {
     /// 全部标签；勾选了「不再询问」（`never`）时写入配置。
     ///
     /// 推送当前分支、目标仍是打开时的 `defaults`、也不推送标签时与直接推送相同
-    /// （[`App::run_push`]）；发布到分支时把目标设为上游。
+    /// （[`App::run_push`]）。发布到分支时把目标设为上游。`expected` 指定强制推送时目标的预期提交号，
+    /// 不受「不再询问」影响，下次推送不会沿用。
     pub(in crate::app) fn submit_push(
         &mut self,
         intent: PushIntent,
@@ -307,12 +292,17 @@ impl App {
         (source, remote, target): (PushSource, String, String),
         tags: bool,
         never: bool,
+        expected: Option<String>,
     ) {
         if never {
             self.config.git_confirm_push = Some(false);
             self.save_config();
         }
-        if source == PushSource::Head && !tags && (&remote, &target) == (&defaults.0, &defaults.1) {
+        if source == PushSource::Head
+            && !tags
+            && expected.is_none()
+            && (&remote, &target) == (&defaults.0, &defaults.1)
+        {
             self.run_push(intent);
             return;
         }
@@ -332,7 +322,13 @@ impl App {
                 true => keep_changes(git, root, t!("git-op-pull"), |git| git.pull(root, rebase))?.1,
                 false => Then::Nothing,
             };
-            let summary = git.push_to(root, (&source.rev(), &remote, &target), tags, track)?;
+            let summary = git.push_to(
+                root,
+                (&source.rev(), &remote, &target),
+                tags,
+                track,
+                expected.as_deref(),
+            )?;
             Ok((summary, then))
         });
     }
@@ -715,11 +711,11 @@ impl App {
         let Some(status) = self.git.status.as_ref() else {
             return;
         };
-        let staging = self.git.commit.staging();
+        let root = self.git.root.as_deref();
         let paths: Vec<PathBuf> = status
             .entries
             .iter()
-            .filter(|e| group.holds(e, staging))
+            .filter(|e| self.git.commit.group_holds(root, group, e))
             .map(|e| e.path.clone())
             .collect();
         if !paths.is_empty() {
@@ -893,17 +889,7 @@ impl App {
         // 直接删除，删完后再刷新一次状态。git 在后台。
         if let Some(first) = trash.first().cloned() {
             let (to_trash, remote) = (self.trash, winc_backend::is_remote(&first));
-            let remove = move || -> Vec<(PathBuf, std::io::Result<()>)> {
-                (trash.into_iter())
-                    .map(|path| {
-                        let result = match winc_backend::is_remote(&path) {
-                            true => winc_backend::fs::remove_all(&path),
-                            false => to_trash(&path),
-                        };
-                        (path, result)
-                    })
-                    .collect()
-            };
+            let remove = move || crate::system::trash_many(trash, to_trash);
             self.file_work(&first, remove, move |app, results| {
                 for (path, result) in results {
                     if let Err(e) = result {
@@ -1021,8 +1007,16 @@ impl App {
                                     (_, intent) => self.run_push_with(intent, others),
                                 }
                             }
-                            // 勾上的都提交了；取消勾选的各处改动还在工作区里，下次重新勾选。
-                            self.git.commit.reset_checks();
+                            // 勾上的都提交了：清理本次提交的路径，保留其他变更列表的未勾选状态。
+                            let committed = std::mem::take(&mut self.git.commit.committed_paths);
+                            if !self.git.commit.staging() {
+                                if self.git.commit.prune_changelist_paths(&root, &committed) {
+                                    self.persist_changelists(&root);
+                                }
+                                self.git.commit.restore_picks_for(&root);
+                            } else {
+                                self.git.commit.reset_checks();
+                            }
                             self.git.commit.amend = false;
                             self.finish_commit_into(&message);
                             self.git.commit.no_verify = false;
@@ -1040,6 +1034,7 @@ impl App {
                                 Some((short, Instant::now() + COMMITTED_SHOWN));
                         }
                         Err(e) => {
+                            self.git.commit.committed_paths.clear();
                             self.git.commit.drop_push_intent();
                             self.git.commit.committed_with.clear();
                             self.git.commit.others_left = 0;

@@ -123,6 +123,7 @@ menu-compare-with-clipboard = Compare with Clipboard
 menu-compare-selection-with-clipboard = Compare Selection with Clipboard
 menu-compare-with-saved = Compare with Saved Version
 menu-compare-with-branch = Compare with Branch…
+menu-compare-with-previous = Compare with Previous Version
 menu-compare-with-tab = Compare with “{ $name }”
 menu-compare-with-active-tab = Compare with Current Tab
 menu-compare-with-other-tab = Compare with Other Tab
@@ -162,6 +163,8 @@ menu-table-align-right = Align Right
 
 ## Git menu items
 
+menu-new-worktree = New Worktree…
+menu-git = Git
 menu-git-fetch = Fetch
 menu-git-pull = Pull
 menu-git-push = Push
@@ -219,6 +222,7 @@ menu-log-copy-short-oid = Copy Short Commit Hash
 menu-log-copy-patch = Copy as Patch
 menu-log-compare-with-local = Compare with Local
 menu-log-copy-message = Copy Commit Message
+menu-log-compare-worktree = Compare with Working Tree
 menu-log-compare-revision = Compare with Revision…
 menu-log-go-to = Go to Hash, Branch or Tag…
 menu-log-show-in-log = Show in Log

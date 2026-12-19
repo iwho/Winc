@@ -75,3 +75,247 @@ fn hovering_a_blockquote_shows_and_triggers_copy_button_without_breaking_nested_
     assert_eq!(app.clipboard.copied.as_deref(), Some("let inside = 42;"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn select_all_in_code_block_selects_code_first_then_document() {
+    let md = "Intro prose.\n\n```rust\nlet a = 1;\nlet b = 2;\n```\n\nMiddle prose.\n\n```rust\nlet c = 3;\n```\n";
+    let (mut app, dir) = live_doc("md-select-all-code", md);
+    let layout = app.preview.markdown.layout.as_ref().unwrap();
+    let full = layout.text(0, layout.chars());
+    let offset = full.find("let a").unwrap();
+    let from = full[..offset].chars().count();
+    let to = from + "let a".chars().count();
+
+    // 选区位于第一个代码块内：第一次全选仅选中该代码块。
+    app.preview.markdown.selection = Some((from, to));
+    app.markdown_select_all();
+    assert_eq!(
+        app.markdown_selected_text().as_deref(),
+        Some("let a = 1;\nlet b = 2;")
+    );
+
+    // 已全选该代码块后再次全选：扩大到整篇文档。
+    app.markdown_select_all();
+    let whole = app.markdown_selected_text().unwrap();
+    assert!(whole.contains("Intro prose."));
+    assert!(whole.contains("let c = 3;"));
+
+    // 选区位于正文中：直接全选整篇文档。
+    app.preview.markdown.selection = Some((0, 5));
+    app.markdown_select_all();
+    assert_eq!(app.markdown_selected_text().as_deref(), Some(full.as_str()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn split_markdown() -> (App, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("split.md");
+    std::fs::write(&path, "# Heading\n".repeat(80)).unwrap();
+    let mut app = app_with(&path, false);
+    app.set_preview_mode(PreviewMode::Split);
+    app.wait_for_markdown();
+    app.paint_now();
+    (app, dir)
+}
+
+#[test]
+fn split_markdown_clips_the_heading_above_the_body() {
+    let (mut app, _dir) = split_markdown();
+    let area = app.preview.markdown.area;
+    let laid = app.preview.markdown.layout.as_ref().unwrap();
+    let (left, pad) = (laid.left, laid.pad);
+    // 将第一个标题的下边缘移至正文上方的留白中。
+    app.scroll_markdown_to(laid.blocks[0].block.height + pad / 2.0);
+    paint_once(&mut app);
+
+    let image = app.frame.renderer.as_ref().unwrap().snapshot().unwrap();
+    let x = (left * SCALE) as usize..((area.right() - pad) * SCALE) as usize;
+    let top = (area.y * SCALE) as usize;
+    let body = ((area.y + pad) * SCALE) as usize;
+    let width = image.width as usize;
+    let background = image.pixels[top * width + x.start];
+    let ink = |y: usize| {
+        image.pixels[y * width..][x.clone()]
+            .iter()
+            .any(|&pixel| pixel != background)
+    };
+    assert!(!(top..body).any(ink));
+    assert!((body..body + (100.0 * SCALE) as usize).any(ink));
+}
+
+#[test]
+fn split_markdown_wheel_up_from_bottom() {
+    use winit::event::TouchPhase;
+
+    let (mut app, _dir) = split_markdown();
+    let source = app.layout.text;
+    app.on_mouse_move(source.x + 40.0, source.y + 80.0);
+    app.on_wheel_event(MouseScrollDelta::LineDelta(0.0, -100.0), TouchPhase::Moved);
+    app.paint_now();
+    let max = app.max_scroll_line();
+    let bottom = app.preview.markdown.scroll();
+    assert_eq!(app.editor.active().unwrap().scroll_line, max);
+
+    let area = app.preview.markdown.area;
+    app.on_mouse_move(area.x + area.w / 2.0, area.y + 80.0);
+    app.on_wheel_event(MouseScrollDelta::LineDelta(0.0, 1.0), TouchPhase::Moved);
+    let target = app.preview.markdown.scroll();
+    assert!(target < bottom);
+    // 按窗口绘制的方式将源代码的滚动位置对齐到像素，预览仍须保留滚轮的位移。
+    app.paint_now();
+    assert_eq!(app.preview.markdown.scroll(), target);
+    assert!(app.editor.active().unwrap().scroll_line < max);
+
+    app.on_wheel_event(MouseScrollDelta::LineDelta(0.0, -1.0), TouchPhase::Moved);
+    app.paint_now();
+    assert_eq!(bottom, app.preview.markdown.max_scroll());
+    assert_eq!(app.preview.markdown.scroll(), bottom);
+    assert_eq!(app.editor.active().unwrap().scroll_line, max);
+}
+
+#[test]
+fn markdown_loads_base64_and_svg_data_images_without_remote_images() {
+    use std::time::{Duration, Instant};
+
+    use crate::app::preview::markdown::{ImageSlot, image_path};
+
+    // 1x1 PNG 与 4x4 SVG（后者使用 HTML <img> 且逗号后带空白）。
+    let png_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let svg_url = "data:image/svg+xml;base64, PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI0IiBoZWlnaHQ9IjQiLz4=";
+    let md = format!("![png]({png_url})\n\n<img src=\"{svg_url}\" alt=\"svg\">\n");
+
+    let (mut app, dir) = live_doc("markdown-base64-images", &md);
+    app.config.markdown_remote_images = Some(false);
+    app.paint_now();
+
+    // 未保存文档（doc = None）且禁用远程图片时也能解析 data:image/... 路径键。
+    let png_key = image_path(None, png_url, false).expect("png data key");
+    let svg_key = image_path(None, svg_url, false).expect("svg data key");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        app.poll_markdown();
+        let ready = |key: &PathBuf| {
+            matches!(
+                app.preview.markdown.images.get(key),
+                Some(ImageSlot::Ready { .. })
+            )
+        };
+        if ready(&png_key) && ready(&svg_key) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let size_of = |key: &PathBuf| match app.preview.markdown.images.get(key) {
+        Some(ImageSlot::Ready { width, height, .. }) => Some((*width, *height)),
+        _ => None,
+    };
+    assert_eq!(size_of(&png_key), Some((1, 1)));
+    assert_eq!(size_of(&svg_key), Some((4, 4)));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn code_block_wrap_toggle_persists_state_and_enables_horizontal_scroller() {
+    let long_code = format!(
+        "```rust\nfn build_pipeline(input: &str) -> Result<String, Error> {{\n    let long_value = \"{}\";\n    Ok(format!(\"{{input}}: {{long_value}}\"))\n}}\n```\n",
+        "segment_".repeat(26)
+    );
+    let (mut app, dir) = live_doc("md-code-wrap-toggle", &long_code);
+    app.set_preview_mode(PreviewMode::Preview);
+    paint(&mut app);
+
+    // 默认开启自动换行：长代码行折成多行，不创建横向滚动区域。
+    let laid = app
+        .preview
+        .markdown
+        .layout
+        .as_ref()
+        .expect("markdown layout");
+    let wrapped_height = laid.blocks[0].block.height;
+    assert!(laid.blocks[0].block.scrolls.is_empty());
+
+    // 悬停代码块露出换行切换按钮，点击后切换到横向滚动并记住状态。
+    let code_rect = app.hits.markdown_codes[0];
+    app.on_mouse_move(code_rect.x + 12.0, code_rect.y + 12.0);
+    shoot_if_asked(&mut app, "md-code-wrap-on");
+    let idx = app
+        .hits
+        .markdown_links
+        .iter()
+        .position(|(_, url, ..)| url == crate::app::preview::markdown::laid::CODE_WRAP)
+        .expect("code block hover should expose wrap toggle button");
+    app.open_markdown_link(idx);
+    assert!(app.state.markdown_code_nowrap);
+
+    // State 持久化往返保留 `markdown_code_nowrap`。
+    let roundtrip = winc_config::State::parse(&app.state.to_json());
+    assert!(roundtrip.markdown_code_nowrap);
+
+    // 重排后代码块单行显示并注册横向 Scroller（高度小于折行态）。
+    shoot_if_asked(&mut app, "md-code-wrap-off");
+    let laid = app
+        .preview
+        .markdown
+        .layout
+        .as_ref()
+        .expect("markdown layout");
+    let block = &laid.blocks[0].block;
+    assert!(block.height < wrapped_height);
+    assert_eq!(block.scrolls.len(), 1);
+    assert!(block.scrolls[0].max() > 0.0);
+    assert!(block.scrolls[0].bg.is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn source_list_tab_rechecks_fences_after_an_earlier_edit() {
+    use winit::keyboard::{ModifiersState, NamedKey};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("list.md");
+    std::fs::write(&path, "1. first\n2. ").unwrap();
+    let mut app = app_with(&path, false);
+    app.focus = Focus::Editor;
+    app.run(Command::DocEnd { extend: false });
+    app.press_editor_key(NamedKey::Tab);
+    assert_eq!(doc_text(&app), "1. first\n   1. ");
+    app.pointer.modifiers = ModifiersState::SHIFT;
+    app.press_editor_key(NamedKey::Tab);
+    assert_eq!(doc_text(&app), "1. first\n2. ");
+
+    app.pointer.modifiers = ModifiersState::empty();
+    app.run(Command::DocStart { extend: false });
+    app.run(Command::Insert("```\n".into()));
+    app.run(Command::DocEnd { extend: false });
+    app.press_editor_key(NamedKey::Tab);
+    assert_eq!(doc_text(&app), "```\n1. first\n2.  ");
+}
+
+#[test]
+fn shifting_a_list_preserves_blank_lines_and_selection_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("list.md");
+    let original = "1. A\r\n2. 中文\r\n \t\r\n   - child";
+    std::fs::write(&path, original).unwrap();
+    let mut app = app_with(&path, false);
+    app.focus = Focus::Editor;
+    let selection = Selection::new(11, 9);
+    app.editor.active_mut().unwrap().selection = selection;
+    app.press_editor_key(winit::keyboard::NamedKey::Tab);
+    let shifted = "1. A\r\n   1. 中文\r\n \t\r\n      - child";
+    assert_eq!(doc_text(&app), shifted);
+    app.run(Command::Undo);
+    assert_eq!(doc_text(&app), original);
+    assert_eq!(app.editor.active().unwrap().selection, selection);
+    app.run(Command::Redo);
+    assert_eq!(doc_text(&app), shifted);
+    assert_eq!(
+        app.editor.active().unwrap().selection,
+        Selection::new(14, 12)
+    );
+}

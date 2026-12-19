@@ -30,7 +30,7 @@ pub(in crate::app) struct Contributions {
     /// 格式化命令及条目中的 `formatOnSave`。
     format: ToolTable<(String, Option<bool>)>,
     fix: ToolTable<String>,
-    lsp: ToolTable<Vec<String>>,
+    lsp: ToolTable<Vec<winc_config::LspCommand>>,
     pub(super) shortcuts: Shortcuts,
     pub(super) interface: interface::Interface,
     pub(super) commands: Vec<PluginCommand>,
@@ -399,7 +399,7 @@ impl CommandFrom<'_> {
             needs_root: command_references(command)
                 .any(|reference| reference == Reference::Context(ContextVariable::ProjectRoot)),
             needs_line: command_references(command)
-                .any(|reference| reference == Reference::Context(ContextVariable::FileLine)),
+                .any(|reference| matches!(reference, Reference::Context(v) if v.is_position())),
             needs_selection: command_references(command)
                 .any(|reference| reference == Reference::Context(ContextVariable::SelectionText)),
             needs_host_os: command_references(command)
@@ -418,11 +418,12 @@ impl CommandFrom<'_> {
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
                 .collect(),
-            required: required(
-                &plugin::merged(&self.plugin.requires, &command.requires),
-                self.plugin,
-                self.values,
-            ),
+            required: {
+                let mut requires = plugin::merged(&self.plugin.requires, &command.requires);
+                // 安装命令不因要安装的程序找不到而被拦下。
+                requires.retain(|item| item.install.as_deref() != Some(command.id.as_str()));
+                required(&requires, self.plugin, self.values)
+            },
             bins: self.bins.clone(),
         }
     }
@@ -676,9 +677,19 @@ impl Contributions {
                     if !tool.when.settings_hold(&settings) {
                         continue;
                     }
-                    if !tool.platforms.iter().all(|platform| {
-                        plugin::permits_tool(grants, &tool.command, platform == Platform::Windows)
-                    }) {
+                    if (!grants.contains(&Permission::Process)
+                        && tool
+                            .env
+                            .iter()
+                            .any(|(name, _)| plugin::changes_program_lookup(name)))
+                        || !tool.platforms.iter().all(|platform| {
+                            plugin::permits_tool(
+                                grants,
+                                &tool.command,
+                                platform == Platform::Windows,
+                            )
+                        })
+                    {
                         problems.push(uncovered(field, &tool.command));
                         continue;
                     }
@@ -708,7 +719,9 @@ impl Contributions {
                         let id = language.id;
                         let added = match field {
                             "languageServers" => {
-                                insert_tool(&mut out.lsp, id, place, vec![command], source)
+                                let mut entry = winc_config::LspCommand::from(command);
+                                entry.env.clone_from(&tool.env);
+                                insert_tool(&mut out.lsp, id, place, vec![entry], source)
                             }
                             "formatters" => {
                                 let entry = (command, tool.format_on_save);
@@ -794,7 +807,7 @@ impl Contributions {
         &self,
         id: &str,
         path: Option<&Path>,
-    ) -> Option<(&Vec<String>, &str)> {
+    ) -> Option<(&Vec<winc_config::LspCommand>, &str)> {
         tool_on(&self.lsp, id, program_platform(path))
     }
 }
@@ -924,7 +937,10 @@ impl App {
     }
 
     /// 返回 `id` 在打开的目录中生效的服务器命令：用户的设置优先，没有时用插件提供的。
-    pub(in crate::app) fn effective_lsp_commands(&self, id: &str) -> Option<&Vec<String>> {
+    pub(in crate::app) fn effective_lsp_commands(
+        &self,
+        id: &str,
+    ) -> Option<&Vec<winc_config::LspCommand>> {
         self.lsp_commands_at(id, self.plugin_folder())
     }
 
@@ -933,7 +949,7 @@ impl App {
         &self,
         id: &str,
         path: Option<&Path>,
-    ) -> Option<&Vec<String>> {
+    ) -> Option<&Vec<winc_config::LspCommand>> {
         let host = self.workspace_host();
         let host = host.as_ref().map(winc_backend::Target::as_str);
         effective_lsp_commands(&self.config, host, self.contributions(), id, path)
@@ -1102,7 +1118,7 @@ pub(in crate::app) fn effective_lsp_commands<'a>(
     contributions: Option<&'a Contributions>,
     id: &str,
     path: Option<&Path>,
-) -> Option<&'a Vec<String>> {
+) -> Option<&'a Vec<winc_config::LspCommand>> {
     config.lsp_command(id, host).or_else(|| {
         contributions?
             .lsp_tool(id, path)

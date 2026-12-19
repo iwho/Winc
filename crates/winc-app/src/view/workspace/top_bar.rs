@@ -59,9 +59,11 @@ struct TabLabel {
     elided: bool,
 }
 
-/// 标签中除文本以外的部分的宽度（逻辑像素）：左内边距 10、文件图标、间隔 7，文本后的间隔 6、
-/// 关闭按钮 16、右内边距 6。
-const TAB_CHROME: f32 = 10.0 + icons::FILE_WIDTH + 7.0 + 6.0 + 16.0 + 6.0;
+/// 标签文本右侧到标签右沿的宽度（逻辑像素）：文本后的间隔 6、关闭按钮 16、右内边距 6。
+pub(in crate::view) const TAB_TAIL: f32 = 6.0 + 16.0 + 6.0;
+
+/// 标签中除文本以外的部分的宽度（逻辑像素）：左内边距 10、文件图标、间隔 7，以及 [`TAB_TAIL`]。
+const TAB_CHROME: f32 = 10.0 + icons::FILE_WIDTH + 7.0 + TAB_TAIL;
 
 /// 文件名与上级目录名之间的间距（逻辑像素）。
 const TAB_FOLDER_GAP: f32 = 6.0;
@@ -654,7 +656,7 @@ fn draw_tab(
     let active = app.editor.active == Some(index);
     let hovered = matches!(app.pointer.hover, Hover::Tab(i, _) if i == index);
     // 多选里不是当前的标签：底色是当前标签的一半深，文字用当前标签的颜色。
-    let marked = !active && app.tabs_multi_selected() && app.tab_selection().contains(&doc.id);
+    let marked = !active && app.marked_tabs().contains(&doc.id);
     // 不在前台的窗格的当前标签：底色同样一半深，文字淡一些，看得出哪个窗格在前台。
     let behind = active && app.panes.drawing_background;
 
@@ -697,6 +699,7 @@ fn draw_tab(
             draw_bar_field(app, frame, field_rect, field, "", focused)
         });
     } else {
+        let start_x = cx;
         let color = file_name_color(app, doc, plain);
         // 预览标签（见 `App::preview_index`）的名称倾斜，与普通标签区分。
         let cx = if app.preview_index() == Some(index) {
@@ -704,6 +707,10 @@ fn draw_tab(
         } else {
             ui_text(frame, app, cx, tab, &label.name, color, view)
         };
+        if doc.is_deleted_on_disk() && cx > start_x {
+            let strike = Rect::new(start_x, tab.y + tab.h / 2.0, cx - start_x, 1.0);
+            frame.rect_clipped(strike, 0.0, color, view);
+        }
 
         if let Some(folder) = &label.folder {
             ui_text_small(

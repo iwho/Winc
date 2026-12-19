@@ -90,6 +90,9 @@ workspace-open-folder-where-detail = 在此窗口中打开将关闭「{ $current
 workspace-open-folder-this-window = 此窗口
 workspace-open-folder-new-window = 新窗口
 workspace-open-folder-attach = 添加到此项目
+workspace-move-untitled = 要把 { $count } 个未命名文档移入「{ $name }」吗？
+workspace-move-untitled-detail = 不移入时，「{ $name }」将在新窗口中打开，这些文档留在此窗口。
+workspace-move-untitled-move = 移入
 
 ## 开始页
 
@@ -121,13 +124,14 @@ workspace-search-include = 包含
 workspace-search-include-example = 例如 src, *.rs
 workspace-search-exclude = 排除
 workspace-search-include-ignored = 搜索被忽略的文件（.gitignore 等规则排除的文件）
-workspace-search-open-only = 仅在打开的文件中搜索（包括未命名的文档）
+workspace-search-open-only = 仅在已打开文件中搜索
 workspace-search-mask-apply = 应用文件掩码
 workspace-search-mask-pause = 暂不应用文件掩码
 workspace-search-exclude-example = 例如 *.min.js, docs
 workspace-search-searching = 正在搜索…
 workspace-search-scope-project = 在项目中
 workspace-search-scope-directory = 目录
+workspace-search-scope-file = 当前文件
 workspace-search-dock-bottom = 在下方辅助栏中显示
 workspace-search-dock-right = 在右侧辅助栏中显示
 workspace-search-dock-tab = 搜索
@@ -147,6 +151,9 @@ workspace-search-remote-failed-hint = 结果不完整，请重新搜索
 workspace-search-not-utf8 = 非 UTF-8 编码，无法替换
 workspace-search-tool-refresh = 重新搜索
 workspace-search-tool-clear = 清除搜索结果
+workspace-search-tool-open-in-editor = 在编辑器中打开结果
+workspace-search-tool-copy-all = 复制全部匹配行
+workspace-search-editor-title = 搜索：{ $query }
 workspace-search-tool-open-dialog = 在对话框中打开
 workspace-search-tool-expand-all = 全部展开
 workspace-search-tool-collapse-all = 全部折叠
@@ -208,6 +215,7 @@ workspace-stash-title = 储藏更改
 workspace-stash-placeholder = 说明（可选）
 workspace-stash-hint = 含未跟踪的文件 · { common-key-enter } 储藏
 workspace-picker-remote-hosts-placeholder = 选择主机，或输入 用户@主机、主机:目录
+workspace-picker-remote-terminal-placeholder = 选择主机，或输入 用户@主机
 workspace-picker-remote-folders-placeholder = 输入目录名筛选，/ 进入；也可输入路径
 workspace-picker-remote-connected = 已连接
 workspace-picker-remote-connect = 连接到 { $host }
@@ -320,6 +328,7 @@ workspace-tag-hint = 基于 { $commit } · { common-key-enter } 创建
 ## 快速打开
 
 workspace-picker-languages = { $count } 种语言
+workspace-picker-wsl = { $count } 个发行版
 workspace-picker-notices = { $count } 条提示
 workspace-picker-commands = { $count } 个命令
 workspace-picker-symbols = { $count } 个符号
@@ -346,14 +355,17 @@ workspace-picker-no-matching-recent-files = 无匹配的最近文件
 workspace-picker-recently-opened = 最近打开
 workspace-picker-no-matching-commands = 无匹配的命令
 workspace-picker-no-matching-languages = 无匹配的语言
+workspace-picker-no-matching-wsl = 无匹配的 WSL 发行版
 workspace-picker-no-notices = 暂无提示
 workspace-picker-no-matching-notices = 无匹配的提示
 workspace-picker-recently-used = 最近使用
 workspace-picker-symbols-too-large = 文件过大，无法列出符号
 workspace-picker-no-symbols = 此文件中未找到符号
 workspace-picker-no-matching-symbols = 无匹配的符号
+workspace-picker-no-workspace-symbols = 没有运行中的语言服务器提供工作区符号
 workspace-picker-folders-placeholder = 按名称或路径查找…
 workspace-picker-languages-placeholder = 选择语言…
+workspace-picker-wsl-placeholder = 选择 WSL 发行版…
 workspace-picker-notices-placeholder = 筛选提示…
 workspace-picker-folders-new-window = { $platform ->
     [macos] ⌥↩
@@ -510,6 +522,8 @@ workspace-deleted-on-disk = 「{ $name }」已从磁盘上删除，未自动保�
 workspace-save-as-dirty-elsewhere = 无法另存为「{ $name }」：该文件在另一个标签页中有未保存的修改
 workspace-save-conflict = 无法保存「{ $name }」：文件已被其他程序修改，请先选择要保留的版本
 workspace-save-failed = 无法保存「{ $name }」：{ $error }
+workspace-save-config-utf8 = 用户配置必须使用 UTF-8 编码，请在「通过编码保存」中选择 UTF-8。
+workspace-save-config-private = 用户配置必须以私有权限保存，请检查其所在目录的写入权限。
 workspace-save-admin = 以管理员身份重试…
 workspace-save-admin-cancelled = 已取消以管理员身份保存
 workspace-save-admin-failed = 以管理员身份写入失败
@@ -539,6 +553,8 @@ workspace-close-more-files = ……还有 { $count } 个文件
 workspace-close-save-many = 要保存对以下 { $count } 个文件的修改吗？
 workspace-close-save-all = 全部保存
 workspace-close-dont-save = 不保存
+workspace-close-keep-untitled = 保留为未命名
+workspace-close-keep-detail = 选择「保留为未命名」将让未命名文档留在目录之外，继续在此窗口中打开。
 workspace-reopen-tab-none = 无可重新打开的标签页
 
 ## 提示和窗口

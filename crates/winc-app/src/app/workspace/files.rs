@@ -66,6 +66,8 @@ pub struct TabHit {
 /// 标签栏的滚动位置，以及绘制时记录的几何信息，供点击和滚轮使用。
 #[derive(Debug, Default)]
 pub struct TabBar {
+    /// 当前窗格的预览标签，见 [`App::preview_index`]。
+    pub(in crate::app) preview: Option<DocumentId>,
     /// 标签的可见范围；放不下全部标签时，右侧为新建按钮和「⌄」留出位置。
     pub view: Rect,
     /// 新建按钮的矩形。
@@ -210,20 +212,22 @@ impl App {
         self.config.close_tab_on_double_click == Some(true)
     }
 
-    /// 返回预览标签的序号；未启用预览标签、预览标签已关闭或已修改时为 `None`。
+    /// 返回前台窗格中预览标签的序号；未启用预览标签、预览标签不在前台窗格、已固定、已关闭或已修改时
+    /// 为 `None`。
     ///
     /// 修改过（有可撤销或重做的修改）的预览标签成为普通标签，撤销修改后仍是普通标签。
     pub(crate) fn preview_index(&self) -> Option<usize> {
-        let id = self.preview_tab.filter(|_| self.preview_on_click())?;
-        let index = self.editor.index_of(id)?;
+        let id = self.tabs.preview.filter(|_| self.preview_on_click())?;
+        let index = self.tab_index(id)?;
         let doc = &self.editor.documents[index];
-        (!doc.history.has_changes()).then_some(index)
+        (!doc.is_pinned() && !doc.history.has_changes()).then_some(index)
     }
 
     /// 第 `index` 个标签是预览标签时，使其成为普通标签。
     pub(in crate::app) fn keep_tab(&mut self, index: usize) {
-        if self.preview_index() == Some(index) {
-            self.preview_tab = None;
+        if let Some(tab) = self.editor.tabs().get(index)
+            && self.forget_preview_tab(tab.id)
+        {
             self.queue_recent_file(index);
             self.request_redraw();
         }
@@ -285,22 +289,6 @@ impl App {
         winc_backend::is_remote(path) || winc_backend::fs::exists(path)
     }
 
-    /// 终端输出中的路径 `path` 是否可以作为跳转的目标；`numbered` 表示它带有行号。
-    ///
-    /// 远端的路径查不到时不能把每个像路径的词都当作文件：只认打开的目录之内、带行号的位置
-    /// （编译器的报错）。
-    pub(in crate::app) fn terminal_target(&self, path: &Path, numbered: bool) -> bool {
-        if !winc_backend::is_remote(path) {
-            return winc_backend::fs::exists(path);
-        }
-        let inside = || {
-            self.editor
-                .root()
-                .is_some_and(|root| path.starts_with(root))
-        };
-        self.known_folder(path).is_some() || numbered && inside()
-    }
-
     /// 打开文件或目录 `path`；`preview` 为真时在预览标签中打开文件（见 [`Self::preview_path`]），
     /// `new` 为真时文件不存在则打开新文件（见 [`Self::open_path_or_new`]）。
     pub(super) fn open_file(
@@ -316,15 +304,27 @@ impl App {
             return;
         }
 
-        let replace = self.preview_index();
+        self.open_file_tab(path, preview, new, opened, lsp_source);
+    }
+
+    /// 打开已知是文件的路径，无须再查询它是否为目录。
+    pub(in crate::app) fn open_file_tab(
+        &mut self,
+        path: &Path,
+        preview: bool,
+        new: bool,
+        opened: Option<winc_editor::Opened>,
+        lsp_source: Option<LspSource>,
+    ) {
+        let replace = self.preview_index().map(|at| self.editor.documents[at].id);
         if replace.is_none()
-            && let Some(id) = self.preview_tab.take()
-            && let Some(index) = self.editor.index_of(id)
+            && let Some(id) = self.tabs.preview.take()
+            && let Some(index) = self.tab_index(id)
             && self.editor.documents[index].history.has_changes()
         {
             self.queue_recent_file(index);
         }
-        let startup = self.startup_file_index();
+        let startup = self.startup_file_index().and(self.startup_file);
         self.auto_save_active();
         let count = self.editor.tab_count();
         let index = match new {
@@ -332,25 +332,27 @@ impl App {
             false => self.editor.open_tab(path),
         };
         let id = self.editor.documents[index].id;
+        let pinned = self.editor.documents[index].is_pinned();
         let added = self.editor.tab_count() > count;
         if added && let Some(source) = lsp_source {
             self.record_lsp_origin(id, source);
         }
-        if let Some(old) = startup.filter(|_| added) {
-            self.replace_preview_tab(old, index);
-        }
-        if !preview {
-            // 以其他方式打开预览标签中的文件时，该标签成为普通标签。
-            if self.preview_tab == Some(id) {
-                self.preview_tab = None;
-            }
-        } else if added {
-            if let Some(old) = replace {
+        // 从别的窗格带入固定标签时，原标签的下标可能已经改变。
+        if added {
+            let old = startup.or(replace.filter(|_| preview && !pinned));
+            if let Some(old) = old.and_then(|old| self.tab_index(old)) {
                 self.replace_preview_tab(old, index);
             }
-            self.preview_tab = Some(id);
         }
-        if let Some((opened, job)) = opened.zip(self.editor.begin_load(index)) {
+        if !preview || pinned {
+            // 以其他方式打开预览标签中的文件时，该标签成为普通标签。
+            self.forget_preview_tab(id);
+        } else if added {
+            self.tabs.preview = Some(id);
+        }
+        if let Some(opened) = opened
+            && let Some(job) = self.editor.active.and_then(|at| self.editor.begin_load(at))
+        {
             self.accept_loaded_file(id, job.with_opened(opened));
         } else {
             self.load_active_in_background();
@@ -781,26 +783,41 @@ impl App {
         self.request_redraw();
     }
 
-    /// 返回选中的标签，按标签顺序排列：多选时是 `TabBar::marked` 中仍是前台窗格标签的，否则只含
-    /// 当前标签；没有标签时为空。
-    pub(crate) fn tab_selection(&self) -> Vec<DocumentId> {
-        let active = self.editor.active().map(|d| d.id);
-        let marked = &self.tabs.marked;
-        if marked.len() > 1 && active.is_some_and(|a| marked.contains(&a)) {
-            return self
-                .editor
-                .tabs()
-                .iter()
-                .map(|d| d.id)
-                .filter(|id| marked.contains(id))
-                .collect();
-        }
-        active.into_iter().collect()
+    /// 文档在前台窗格中的标签下标。
+    pub(in crate::app) fn tab_index(&self, id: DocumentId) -> Option<usize> {
+        self.editor.tabs().iter().position(|d| d.id == id)
     }
 
-    /// 是否选中了不止一个标签。
-    pub(crate) fn tabs_multi_selected(&self) -> bool {
-        self.tab_selection().len() > 1
+    /// 对前台标签 `index` 操作时，按显示顺序返回同选区的标签下标。选区外只操作自身。
+    pub(in crate::app) fn tab_targets(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        let docs = self.editor.tabs();
+        let marked = self.marked_tabs();
+        let range = if marked.contains(&docs[index].id) {
+            0..docs.len()
+        } else {
+            index..index + 1
+        };
+        range.filter(move |&i| i == index || marked.contains(&docs[i].id))
+    }
+
+    /// 当前选区的文档，按标签顺序排列；没有活动标签时为空。
+    pub(in crate::app) fn tab_selection(&self) -> Vec<DocumentId> {
+        self.editor
+            .active
+            .into_iter()
+            .flat_map(|index| self.tab_targets(index))
+            .map(|i| self.editor.documents[i].id)
+            .collect()
+    }
+
+    /// 当前标签在多选中时返回原始标记。只用来匹配前台标签，已关闭或移出的标记不参与操作。
+    pub(crate) fn marked_tabs(&self) -> &[DocumentId] {
+        let marked = &self.tabs.marked;
+        if marked.len() > 1 && self.editor.active().is_some_and(|d| marked.contains(&d.id)) {
+            marked
+        } else {
+            &[]
+        }
     }
 
     /// 把第 `index` 个标签加入或移出选区（`⌘` 单击）；加入时切到它，移出的是当前标签时切到选区里
@@ -1156,6 +1173,14 @@ impl App {
             return false;
         }
 
+        let Some(doc) = self.editor.document(id) else {
+            return false;
+        };
+        let target = to.as_deref().or(doc.path.as_deref());
+        let user_config = target.is_some_and(|path| self.is_user_config(path));
+        if user_config && !self.check_user_config_encoding(doc.encoding) {
+            return false;
+        }
         let Some(doc) = self.editor.document_mut(id) else {
             return false;
         };
@@ -1211,7 +1236,10 @@ impl App {
         };
         if (background || remote) && to.is_none() {
             match doc.begin_save() {
-                Ok(Some(job)) => {
+                Ok(Some(mut job)) => {
+                    if user_config {
+                        job.require_private_permissions();
+                    }
                     self.save_in_background(id, job, quiet);
                     if background {
                         return true;
@@ -1230,9 +1258,13 @@ impl App {
                 }
             }
         }
-        let result = match to {
-            Some(path) => doc.save_as(path),
-            None => doc.save(),
+        let result = if user_config {
+            doc.save_private(to)
+        } else {
+            match to {
+                Some(path) => doc.save_as(path),
+                None => doc.save(),
+            }
         };
         let name = doc.name().into_owned();
 
@@ -1247,8 +1279,11 @@ impl App {
                 self.lsp_saved(id);
                 self.run_file_saved(id);
                 self.exclude_file_saved(id);
-                self.config_file_saved(id);
+                if let Some(snapshot) = self.config_snapshot(id) {
+                    self.config_checked(id, snapshot.check(), true)
+                }
                 self.snippet_file_saved(id);
+                self.theme_file_saved(id);
                 if saved_as {
                     if let Some((other, _)) = other {
                         self.close_documents(&[other]);

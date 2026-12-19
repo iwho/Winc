@@ -16,7 +16,7 @@ impl App {
         let Some(view) = self.editor.documents[index].diff.as_deref() else {
             return false;
         };
-        if view.editing {
+        if view.editing.is_some() {
             return false;
         }
         let Some((side, pos)) = view.read_caret() else {
@@ -27,11 +27,7 @@ impl App {
             return true;
         };
         let (line, col) = text.pos_to_line_col(target);
-        let cell = winc_core::text::col_to_cell(
-            text.line(line),
-            col,
-            view.cell_rule(self.editor.active_tab_width()),
-        );
+        let units = view.row_x_units(side, line, col, self.editor.active_tab_width());
         let Some(view) = self.editor.documents[index].diff.as_deref_mut() else {
             return true;
         };
@@ -39,7 +35,7 @@ impl App {
             side,
             range: (target, target),
         });
-        self.diff_scroll_to(index, side, (line, col), cell);
+        self.diff_scroll_to(index, side, (line, col), units);
         self.reset_blink();
         self.request_redraw();
         true
@@ -54,7 +50,7 @@ impl App {
         let Some(view) = self.editor.documents[index].diff.as_deref() else {
             return false;
         };
-        let Some(read) = view.read_selection.filter(|_| !view.editing) else {
+        let Some(read) = view.read_selection.filter(|_| view.editing.is_none()) else {
             return false;
         };
         let modifiers = self.pointer.modifiers;
@@ -81,6 +77,7 @@ impl App {
         let id = self.editor.documents[index].id;
         let mut doc = Document::snapshot(id, view.side(read.side).text.clone());
         doc.set_render_controls(view.render_controls());
+        doc.set_advance(self.metrics.advance);
         let end = doc.text().end_pos();
         doc.selection = Selection::new(read.range.0.min(end), read.range.1.min(end));
         let (page, tab_width) = (self.visible_lines(), self.editor.active_tab_width());
@@ -112,7 +109,10 @@ impl App {
         } else {
             LEFT
         };
-        if view.editing || view.read_selection.is_some() || view.side(side).text.len_chars() == 0 {
+        if view.editing.is_some()
+            || view.read_selection.is_some()
+            || view.side(side).text.len_chars() == 0
+        {
             return false;
         }
         let line = self.diff_top_line(index, side);
@@ -165,9 +165,9 @@ impl App {
         };
         let text = &view.side(side).text;
         let (line, col) = text.pos_to_line_col(pos);
-        let cell = winc_core::text::col_to_cell(text.line(line), col, view.cell_rule(tab_width));
+        let units = view.row_x_units(side, line, col, tab_width);
         set_scroll_line(doc, (doc.scroll_line + lines).max(0.0));
-        self.diff_scroll_to(index, side, (line, col), cell);
+        self.diff_scroll_to(index, side, (line, col), units);
         self.request_redraw();
     }
 
@@ -199,12 +199,10 @@ impl App {
     /// 只读选区不算。
     fn diff_selected_lines(&self, index: usize) -> Option<(usize, RangeInclusive<usize>)> {
         let view = self.editor.documents[index].diff.as_deref()?;
-        if view.editing {
-            let path = view.new.path.as_deref()?;
-            let mut documents = self.editor.documents.iter();
-            let source = documents.find(|d| d.diff.is_none() && d.path.as_deref() == Some(path))?;
+        if let Some(side) = view.editing {
+            let source = self.diff_editing_doc(view)?;
             let range = (source.selection.anchor, source.selection.head);
-            return Some((RIGHT, covered_lines(source.text(), range)));
+            return Some((side, covered_lines(source.text(), range)));
         }
         let selection = view.read_selection?;
         let text = &view.side(selection.side).text;

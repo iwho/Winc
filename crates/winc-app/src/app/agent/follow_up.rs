@@ -29,8 +29,8 @@ impl App {
         let root = self.follow_up_root()?;
         let view = self.editor.active()?.diff.as_deref()?;
         let path = view.file_path()?.strip_prefix(root).ok()?;
-        let (side, from, to, text) = if view.editing {
-            let source_path = view.new.path.as_deref()?;
+        let (side, from, to, text) = if let Some(side) = view.editing {
+            let source_path = view.editing_path()?;
             let source = self
                 .editor
                 .documents
@@ -43,7 +43,7 @@ impl App {
             let text = source.text();
             let end = selection.to();
             (
-                1,
+                side,
                 text.line_of(selection.from()),
                 text.line_of(end - 1),
                 text.rope()?

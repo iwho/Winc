@@ -521,7 +521,9 @@ impl App {
                     self.save_by_id(id);
                 }
             }
-            _ => self.save_active(),
+            _ => {
+                self.run_action(crate::keymap::Action::Save);
+            }
         }
     }
 
@@ -548,8 +550,15 @@ impl App {
             self.save_document(id, Some(to));
             return;
         }
+        let private = self.is_user_config(&to);
+        if private && !self.check_user_config_encoding(doc.encoding) {
+            return;
+        }
+        let Some(doc) = self.vim_document() else {
+            return;
+        };
         let name = winc_editor::display_name(&to).into_owned();
-        match doc.write_copy(&to) {
+        match doc.write_copy(&to, private) {
             Ok(()) => {
                 if let Some(workspace) = &mut self.editor.workspace {
                     workspace.refresh_paths(std::slice::from_ref(&to));
@@ -578,6 +587,7 @@ impl App {
         self.save_then_close(SavePrompt {
             request: Some(request),
             dirty: vec![id],
+            keep: Vec::new(),
         });
     }
 
@@ -777,6 +787,7 @@ impl App {
         self.overlays.picker.folders = false;
         self.overlays.picker.recent_files = false;
         self.overlays.picker.languages = false;
+        self.overlays.picker.wsl_distros = false;
         self.overlays.picker.snippets = false;
         self.overlays.picker.python = None;
         self.overlays.picker.notices = false;

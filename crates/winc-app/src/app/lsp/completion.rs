@@ -12,7 +12,7 @@ use winc_editor::symbols::SymbolKind;
 use winc_i18n::t;
 use winc_lsp::{
     Completion, CompletionEdit, CompletionItem, CompletionLabelDetails, CompletionTrigger,
-    PositionEncoding, Request, TextEdit,
+    InteractiveRequest, PositionEncoding, Request, ServerCommand, TextEdit,
 };
 
 use super::features::{Feature, Lane};
@@ -22,6 +22,7 @@ use crate::app::preview::markdown::suggest::{Hit, Kind};
 
 mod doc;
 mod manifest;
+mod snippets;
 
 /// 连续输入后请求补全的等待时间（毫秒，120）。
 ///
@@ -60,6 +61,15 @@ struct Cursor {
     start: usize,
 }
 
+impl Cursor {
+    /// 不以成员名或截断的标识符展开片段。带点号的片段前缀已由索引向前扩展。
+    fn snippet_boundary(self, rope: &Rope) -> bool {
+        let before = self.start.checked_sub(1).and_then(|at| rope.get_char(at));
+        !before.is_some_and(|ch| ch == '.' || identifier_char(ch))
+            && !rope.get_char(self.head).is_some_and(identifier_char)
+    }
+}
+
 /// 可本地筛选的服务器结果及编辑所依据的快照。
 struct List {
     /// 请求时的光标位置。
@@ -76,11 +86,15 @@ struct List {
     sources: Vec<(ServerKey, PositionEncoding)>,
     /// 候选用于筛选的小写名称，与候选按相同顺序保存。
     filters: Vec<String>,
+    /// 候选筛选文字的各个不同起点（字符位置，升序），均不晚于请求时的光标位置。
+    starts: Vec<usize>,
+    /// 各候选的筛选文字起点在 `starts` 中的序号，与候选按相同顺序保存。
+    filter_starts: Vec<usize>,
     /// 列表的序号，每次收到新的候选列表时递增；延迟获取的说明按此核对所属列表。
     serial: u64,
     /// 各候选是否已经获取过说明，与候选按相同顺序保存。
     resolved: Vec<bool>,
-    /// 本次筛选命中的插件代码片段，排在服务器候选之后。
+    /// 本次筛选命中的片段，来源下标从服务器候选数起算，与显示顺序无关。
     snippets: Vec<Arc<SnippetEntry>>,
     /// 片段列表的代次，每次重新筛选时递增。
     snippet_generation: u64,
@@ -137,6 +151,10 @@ pub(super) struct Resolving {
     /// 插入主编辑之后的文档版本。此后没有其他修改时，附加修改并入同一个撤销单元；
     /// 主编辑没有改变文本时为 `None`，附加修改单独成为一个撤销单元。
     applied: Option<u64>,
+    /// 给出候选的服务器。
+    source: ServerKey,
+    /// 候选原有的命令，应答中没有命令时执行它。
+    command: Option<ServerCommand>,
 }
 
 /// 等待服务器补齐插入文本和附加修改的片段候选。
@@ -145,6 +163,8 @@ pub(super) struct ResolvingSnippet {
     origin: Origin,
     cursor: Cursor,
     item: CompletionItem,
+    /// 给出候选的服务器。
+    source: ServerKey,
 }
 
 /// 语言服务器的补全列表状态。
@@ -152,6 +172,8 @@ pub(super) struct ResolvingSnippet {
 pub(super) struct CompletionState {
     /// 最近一次观察到的光标。
     seen: Option<(DocumentId, u64, usize)>,
+    /// 用户在当前光标处按 Esc 取消了补全，下一次 Tab 应正常缩进。
+    dismissed: bool,
     /// 下一次发送查询的时间及原因。
     due: Option<(Instant, CompletionTrigger)>,
     /// 仍可应用的候选和原始快照。
@@ -201,7 +223,7 @@ impl CompletionRow {
     }
 
     /// 创建插件代码片段在补全列表中的一行。
-    fn snippet(index: usize, prefix: &str, entry: &SnippetEntry) -> Self {
+    fn snippet(index: usize, prefix: String, entry: &SnippetEntry) -> Self {
         let name = collapse(&entry.name);
         let suffix = if !name.is_empty() && name != prefix {
             capped(format!(" {name}"))
@@ -210,7 +232,7 @@ impl CompletionRow {
         };
         Self {
             index,
-            label: prefix.to_owned(),
+            label: prefix,
             suffix,
             detail: t!("completion-kind-snippet").to_owned(),
             kind: Some(SNIPPET_KIND),
@@ -230,55 +252,53 @@ impl App {
         let seen = context.map(|cursor| (cursor.doc, cursor.revision, cursor.head));
         let before = std::mem::replace(&mut self.lsp.completion.seen, seen);
         if seen != before {
-            self.cancel_lsp(Lane::Completion);
-            self.lsp.completion.due = None;
             let Some(cursor) = context else {
                 self.dismiss_lsp_completion();
                 return None;
             };
+            let edited = before
+                .is_some_and(|(doc, revision, _)| doc == cursor.doc && revision != cursor.revision);
             let typed = before.is_some_and(|(doc, revision, head)| {
                 doc == cursor.doc && revision != cursor.revision && head < cursor.head
             });
-            let valid = self.lsp.completion.list.as_ref().is_some_and(|list| {
-                self.editor
+            if let Some(list) = &self.lsp.completion.list
+                && self
+                    .editor
                     .active()
                     .is_some_and(|doc| growth(doc, list, cursor).is_some())
-            });
-            let incomplete = self
-                .lsp
-                .completion
-                .list
-                .as_ref()
-                .is_some_and(|list| list.incomplete);
-            if valid && !incomplete {
+            {
+                // 先按新前缀筛选，只有服务器结果不完整时才安排后台刷新。
+                let refresh = edited && list.incomplete;
+                self.cancel_completion_refresh();
                 self.show_completion_rows(cursor);
-                return None;
-            }
-            self.dismiss_lsp_completion();
-            if typed {
-                let doc = self.editor.active()?;
-                let after = cursor
-                    .head
-                    .checked_sub(1)
-                    .and_then(|at| doc.text().rope()?.get_char(at));
-                let after = after.map(|ch| ch.to_string());
-                let trigger = self.lsp_find(|_, caps| {
-                    let triggers = &caps.completion.as_ref()?.trigger_characters;
-                    triggers
-                        .iter()
-                        .find(|t| after.as_ref() == Some(*t))
-                        .cloned()
-                });
-                let quote = after.as_deref() == Some("\"") && self.is_manifest(cursor.doc);
-                if trigger.is_some() || quote || cursor.head > cursor.start {
-                    let trigger = if valid && incomplete {
-                        CompletionTrigger::Incomplete
-                    } else if let Some(trigger) = trigger {
-                        CompletionTrigger::Character(trigger)
-                    } else {
-                        CompletionTrigger::Invoked
-                    };
-                    self.lsp.completion.due = Some((now + DEBOUNCE, trigger));
+                if refresh {
+                    self.lsp.completion.due = Some((now + DEBOUNCE, CompletionTrigger::Incomplete));
+                }
+            } else {
+                self.dismiss_lsp_completion();
+                if typed {
+                    let doc = self.editor.active()?;
+                    let after = cursor
+                        .head
+                        .checked_sub(1)
+                        .and_then(|at| doc.text().rope()?.get_char(at));
+                    let after = after.map(|ch| ch.to_string());
+                    let trigger = self.lsp_find(|_, caps| {
+                        let triggers = &caps.completion.as_ref()?.trigger_characters;
+                        triggers
+                            .iter()
+                            .find(|t| after.as_ref() == Some(*t))
+                            .cloned()
+                    });
+                    let quote = after.as_deref() == Some("\"") && self.is_manifest(cursor.doc);
+                    if trigger.is_some() || quote || cursor.head > cursor.start {
+                        let trigger = if let Some(trigger) = trigger {
+                            CompletionTrigger::Character(trigger)
+                        } else {
+                            CompletionTrigger::Invoked
+                        };
+                        self.lsp.completion.due = Some((now + DEBOUNCE, trigger));
+                    }
                 }
             }
         }
@@ -294,8 +314,7 @@ impl App {
 
     /// Esc 也可以取消尚未显示列表的补全查询。
     pub(in crate::app) fn escape_lsp_completion(&mut self) -> bool {
-        let active = self.lsp.completion.list.is_some()
-            || self.lsp.completion.due.is_some()
+        let active = self.lsp.completion.active()
             || matches!(
                 self.preview.markdown.suggest.at,
                 Some((_, _, Kind::LanguageServer))
@@ -308,6 +327,8 @@ impl App {
         if active {
             self.cancel_lsp(Lane::ResolveSnippet);
             self.dismiss_lsp_completion();
+            self.lsp.completion.seen = self.editor.active().map(completion_position);
+            self.lsp.completion.dismissed = true;
         }
         active
     }
@@ -319,12 +340,18 @@ impl App {
         list.snippets.get(slot).cloned()
     }
 
+    /// 手动选择候选后保留当前列表，避免后台刷新将选中项移回首行。
+    pub(in crate::app) fn cancel_completion_refresh(&mut self) {
+        self.lsp.completion.due = None;
+        self.cancel_lsp(Lane::Completion);
+    }
+
     /// 关闭语言服务器补全并取消尚未回到界面的查询。
     pub(in crate::app) fn dismiss_lsp_completion(&mut self) {
         self.lsp.completion.list = None;
-        self.lsp.completion.due = None;
+        self.lsp.completion.dismissed = false;
         self.lsp.completion.trigger_character = false;
-        self.cancel_lsp(Lane::Completion);
+        self.cancel_completion_refresh();
         self.clear_completion_doc();
         let suggest = &mut self.preview.markdown.suggest;
         if matches!(suggest.at, Some((_, _, Kind::LanguageServer))) {
@@ -348,28 +375,26 @@ impl App {
             return None;
         }
         let doc = self.editor.active().filter(|doc| {
-            (doc.lsp_attached()
-                || self.snippets_for_language(doc.highlighter.language().id)
-                || self.is_manifest(doc.id))
-                && doc.selection.is_empty()
+            doc.selection.is_empty()
                 && doc.extra_selections().is_empty()
                 && doc.readonly_reason().is_none()
         })?;
+        let language = doc.highlighter.language().id;
+        let snippets = self.snippets_for_language(language);
+        if !snippets && !doc.lsp_attached() && !self.is_manifest(doc.id) {
+            return None;
+        }
         let rope = doc.text().rope()?;
         let head = doc.selection.head;
         let mut chars = rope.chars_at(head);
         let mut start = head;
         for _ in 0..PREFIX_CHARS {
-            if !chars
-                .prev()
-                .is_some_and(|ch| ch.is_alphanumeric() || ch == '_' || ch == '$')
-            {
+            if !chars.prev().is_some_and(identifier_char) {
                 break;
             }
             start -= 1;
         }
-        let language = doc.highlighter.language().id;
-        if self.snippets_for_language(language) {
+        if snippets {
             start = (self.snippet_word_start(language, rope, (start, head), PREFIX_CHARS))
                 .unwrap_or(start);
         }
@@ -386,6 +411,8 @@ impl App {
         let Some(cursor) = self.completion_cursor() else {
             return;
         };
+        self.lsp.completion.dismissed = false;
+        self.lsp.completion.due = None;
         self.lsp.completion.seen = Some((cursor.doc, cursor.revision, cursor.head));
         self.lsp.completion.trigger_character = matches!(trigger, CompletionTrigger::Character(_));
         if !self.lsp_any(|caps| caps.completion.is_some()) {
@@ -428,6 +455,8 @@ impl App {
             items: Vec::new(),
             sources: Vec::new(),
             filters: Vec::new(),
+            starts: Vec::new(),
+            filter_starts: Vec::new(),
             serial: self.lsp.completion.serial,
             resolved: Vec::new(),
             snippets: Vec::new(),
@@ -484,6 +513,17 @@ impl App {
                     .to_lowercase()
             })
             .collect();
+        let at: Vec<usize> = items
+            .iter()
+            .map(|item| filter_start(item, &text, encoding, cursor))
+            .collect();
+        let mut starts = at.clone();
+        starts.sort_unstable();
+        starts.dedup();
+        let filter_starts = at
+            .iter()
+            .map(|at| starts.binary_search(at).unwrap_or_default())
+            .collect();
         self.clear_completion_doc();
         self.lsp.completion.serial += 1;
         self.lsp.completion.list = Some(List {
@@ -495,6 +535,8 @@ impl App {
             items,
             sources,
             filters,
+            starts,
+            filter_starts,
             serial: self.lsp.completion.serial,
             snippets: Vec::new(),
             snippet_generation: 0,
@@ -506,65 +548,70 @@ impl App {
 
     /// 从完整列表与插件代码片段索引按当前前缀筛选，使用公共补全列表的行和滚动状态。
     fn show_completion_rows(&mut self, cursor: Cursor) {
-        let Some((language, query)) = self.editor.active().and_then(|doc| {
-            let rope = doc.text().rope()?;
-            Some((
-                doc.highlighter.language().id,
-                rope.slice(cursor.start..cursor.head)
-                    .to_string()
-                    .to_lowercase(),
-            ))
-        }) else {
+        let Some(list) = self.lsp.completion.list.as_ref() else {
             return;
         };
-        let trigger_character = self
-            .lsp
-            .completion
-            .list
-            .as_ref()
-            .is_some_and(|list| list.trigger_character);
-        let matched_snippets: Vec<(String, Arc<SnippetEntry>)> =
-            if query.is_empty() && trigger_character {
-                Vec::new()
+        let Some(doc) = self.editor.active() else {
+            return;
+        };
+        let Some(rope) = doc.text().rope() else {
+            return;
+        };
+        let queries: Vec<String> = list
+            .starts
+            .iter()
+            .map(|&start| {
+                rope.get_slice(start..cursor.head)
+                    .map_or_else(String::new, |text| text.to_string().to_lowercase())
+            })
+            .collect();
+        let prefix = rope.slice(cursor.start..cursor.head).to_string();
+        let query = prefix.to_lowercase();
+        let (matched_snippets, exact) =
+            if cursor.snippet_boundary(rope) && !(query.is_empty() && list.trigger_character) {
+                self.completion_snippets(doc.highlighter.language().id, &prefix, &query)
             } else {
-                self.snippet_completions(language, &query)
-                    .take(MATCHES)
-                    .map(|(prefix, entry)| (prefix.to_owned(), Arc::clone(entry)))
-                    .collect()
+                (Vec::new(), 0)
             };
         let manifest = self.manifest_completion().map(|(_, items)| items);
         let Some(list) = self.lsp.completion.list.as_mut() else {
             return;
         };
+        // 为片段保留至多四分之一的行，完整匹配多于此数时优先保留完整匹配。
+        let reserved = matched_snippets.len().min(exact.max(MATCHES / 4));
         let mut hits: Vec<_> = list
             .items
             .iter()
-            .zip(&list.filters)
+            .zip(list.filters.iter().zip(&list.filter_starts))
             .enumerate()
-            .filter(|(_, (_, filter))| filter.starts_with(&query))
-            .take(MATCHES)
+            .filter(|(_, (_, (filter, start)))| {
+                queries
+                    .get(**start)
+                    .is_some_and(|query| filter.starts_with(query))
+            })
+            .take(MATCHES - reserved)
             .map(|(i, (item, _))| Hit::LanguageServer(CompletionRow::new(i, item)))
             .collect();
-        if hits.len() + matched_snippets.len() > MATCHES {
-            let keep_lsp = MATCHES - matched_snippets.len().min(MATCHES / 4);
-            hits.truncate(keep_lsp);
-        }
-        let room = MATCHES - hits.len();
+        let server_rows = hits.len();
         list.snippets.clear();
         list.snippet_generation += 1;
         let base = list.items.len();
-        for (prefix, entry) in matched_snippets.into_iter().take(room) {
+        for (prefix, entry) in matched_snippets.into_iter().take(MATCHES - server_rows) {
             let index = base + list.snippets.len();
             hits.push(Hit::LanguageServer(CompletionRow::snippet(
-                index, &prefix, &entry,
+                index, prefix, &entry,
             )));
             list.snippets.push(entry);
         }
         let base = list.items.len() + list.snippets.len();
         let (rows, kept) = manifest::rows(manifest.unwrap_or_default(), &query, base, &list.items);
         list.manifest = kept;
+        // 只把完整缩写的片段移到列表开头，其余候选保留原有顺序和来源下标。
+        if exact > 0 {
+            hits[..server_rows + exact].rotate_right(exact);
+        }
         if !rows.is_empty() {
-            hits.splice(0..0, rows);
+            hits.splice(exact..exact, rows);
             hits.truncate(MATCHES);
         }
         let suggest = &mut self.preview.markdown.suggest;
@@ -582,6 +629,17 @@ impl App {
             (suggest.hits, suggest.selected, suggest.first) = (hits, 0, 0);
         }
         self.request_redraw();
+    }
+
+    /// 连续按键可能在同一帧内到达。处理选择前按最新的输入筛选，避免沿用旧前缀的选中项。
+    pub(in crate::app) fn refresh_completion_before_key(&mut self) {
+        if self.editor.active().is_none_or(|doc| {
+            !doc.selection.is_empty()
+                || !doc.extra_selections().is_empty()
+                || self.lsp.completion.seen != Some(completion_position(doc))
+        }) {
+            self.lsp_completion_tick(Instant::now());
+        }
     }
 
     /// 立即应用候选。服务器需要延迟补充附加修改时，在应答到达后另行应用。
@@ -610,10 +668,7 @@ impl App {
             let Some(snippet) = list.snippets.get(slot) else {
                 return;
             };
-            self.insert_parsed_snippet(snippet.body(), Some(cursor.start..cursor.head), Vec::new());
-            if let Some(doc) = self.editor.active() {
-                self.lsp.completion.seen = Some((doc.id, doc.revision, doc.selection.head));
-            }
+            self.apply_completion_snippet(cursor, snippet);
             return;
         }
         let Some(source) = list.sources.get(index).cloned() else {
@@ -644,6 +699,7 @@ impl App {
                 origin: origin.clone(),
                 cursor,
                 item: item.clone(),
+                source: source.0.clone(),
             };
             let feature = Feature::ResolveSnippet(Box::new(pending));
             if self.request_lsp_to(cursor.doc, source.0.clone(), feature, move |_, _| {
@@ -652,10 +708,12 @@ impl App {
                 return;
             }
         }
+        let command = item.command.clone();
         let Some((accepted, span, applied)) = self.apply_lsp_completion(&origin, cursor, item)
         else {
             return;
         };
+        let mut waiting = false;
         if let Some(request) = request {
             let resolving = Resolving {
                 origin,
@@ -664,12 +722,61 @@ impl App {
                 accepted,
                 span,
                 applied,
+                source: source.0.clone(),
+                command: command.clone(),
             };
             let feature = Feature::ResolveCompletion(Box::new(resolving));
-            self.request_lsp_to(cursor.doc, source.0, feature, move |_, _| {
+            waiting = self.request_lsp_to(cursor.doc, source.0.clone(), feature, move |_, _| {
                 Some(Request::Resolve(Box::new(request.clone())))
             });
         }
+        if !waiting {
+            self.execute_completion_command(cursor.doc, &source.0, command);
+        }
+    }
+
+    /// 候选的编辑应用之后，按给出候选的服务器的会话执行候选附带的命令。
+    ///
+    /// 只执行服务器在 `executeCommandProvider.commands` 中声明的命令，其余命令不发给服务器。
+    /// 命令发出之前先发出文档尚未同步的修改，使服务器基于插入后的文本计算结果。
+    fn execute_completion_command(
+        &mut self,
+        id: DocumentId,
+        key: &ServerKey,
+        command: Option<ServerCommand>,
+    ) {
+        let Some(command) = command else {
+            return;
+        };
+        let owner = self.lsp_owner();
+        let hub = self.lsp_hub();
+        let mut hub = hub.borrow_mut();
+        let declared = hub
+            .get(key)
+            .filter(|server| !server.stopping)
+            .and_then(|server| server.caps.as_ref())
+            .is_some_and(|caps| caps.interactive.commands.contains(&command.name));
+        if !declared {
+            return;
+        }
+        let Some(doc) = (self.editor.document_mut(id))
+            .filter(|doc| doc.lsp_attached() && !doc.in_provisional())
+        else {
+            return;
+        };
+        let Some(record) = (self.lsp.sessions.get_mut(key))
+            .and_then(|session| session.documents.get_mut(&doc.id))
+            .filter(|record| doc.lsp_attached_to(record.server))
+        else {
+            return;
+        };
+        if record.revision != doc.revision
+            && let Some(client) = hub.get(key).and_then(|server| server.client.as_ref())
+        {
+            send_changes(client, doc, record);
+        }
+        let request = Request::Interactive(InteractiveRequest::Execute(command));
+        hub.request(key, owner, record.uri.clone(), doc.revision, request);
     }
 
     /// 用一个事务应用候选的主编辑和已有的附加修改。
@@ -725,7 +832,7 @@ impl App {
         if snippet {
             self.insert_code_snippet(&inserted, Some(span.clone()), other)?;
             let doc = self.editor.active()?;
-            self.lsp.completion.seen = Some((doc.id, doc.revision, doc.selection.head));
+            self.lsp.completion.seen = Some(completion_position(doc));
             return Some((
                 rope,
                 span,
@@ -751,7 +858,7 @@ impl App {
             EditKind::Other,
         ));
         let applied = (doc.revision != cursor.revision).then_some(doc.revision);
-        self.lsp.completion.seen = Some((doc.id, doc.revision, doc.selection.head));
+        self.lsp.completion.seen = Some(completion_position(doc));
         self.relayout();
         self.request_redraw();
         Some((rope, span, applied))
@@ -768,6 +875,7 @@ impl App {
             origin,
             cursor,
             mut item,
+            source,
         } = pending;
         if self.completion_cursor() != Some(cursor) {
             return;
@@ -777,20 +885,48 @@ impl App {
         {
             item.text_edit = item.text_edit.or(resolved.text_edit);
             item.insert_text = item.insert_text.or(resolved.insert_text);
+            item.command = resolved.command.or(item.command);
             if item.additional_text_edits.is_empty() {
                 item.additional_text_edits = resolved.additional_text_edits;
             }
         }
-        self.apply_lsp_completion(&origin, cursor, item);
+        let command = item.command.clone();
+        if self.apply_lsp_completion(&origin, cursor, item).is_some() {
+            self.execute_completion_command(cursor.doc, &source, command);
+        }
+    }
+
+    /// 应用延迟补充的附加修改，随后执行候选的命令。应答中没有命令或应答失败时使用候选原有的命令。
+    pub(super) fn lsp_completion_resolved(
+        &mut self,
+        mut resolving: Resolving,
+        from: PositionEncoding,
+        mut item: Option<CompletionItem>,
+    ) {
+        let command = item
+            .as_mut()
+            .and_then(|item| item.command.take())
+            .or_else(|| resolving.command.take());
+        // 命令参数由服务器解释，无法像附加编辑的位置一样映射过其后的修改（包括撤销）。
+        let command_revision = resolving.applied.unwrap_or(resolving.revision);
+        let command = command.filter(|_| {
+            self.editor
+                .document(resolving.doc)
+                .is_some_and(|doc| doc.revision == command_revision)
+        });
+        if let Some(item) = item {
+            self.apply_resolved_edits(&resolving, from, item);
+        }
+        self.execute_completion_command(resolving.doc, &resolving.source, command);
     }
 
     /// 应用服务器延迟补充的附加修改，范围逐次映射过接受候选之后的每一次修改。
     ///
     /// 范围与其中某次修改相交、其间的修改无法逐次换算（多个光标、重新读取），或与主编辑重叠时
     /// 丢弃整组附加修改，不修改文档。
-    pub(super) fn lsp_completion_resolved(
+    fn apply_resolved_edits(
         &mut self,
-        resolving: Resolving,
+        resolving: &Resolving,
         from: PositionEncoding,
         item: CompletionItem,
     ) -> Option<()> {
@@ -840,7 +976,7 @@ impl App {
             .is_some_and(|(id, ..)| id == resolving.doc)
             && let Some(doc) = self.editor.document(resolving.doc)
         {
-            self.lsp.completion.seen = Some((doc.id, doc.revision, doc.selection.head));
+            self.lsp.completion.seen = Some(completion_position(doc));
         }
         self.relayout();
         self.request_redraw();
@@ -930,6 +1066,36 @@ fn map_through(
         end = end.checked_add_signed(grown)?;
     }
     Some(now.try_byte_to_char(start).ok()?..now.try_byte_to_char(end).ok()?)
+}
+
+fn completion_position(doc: &Document) -> (DocumentId, u64, usize) {
+    (doc.id, doc.revision, doc.selection.head)
+}
+
+fn identifier_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '$')
+}
+
+/// 返回候选筛选文字在文本中的起点（字符位置）。
+///
+/// 取候选编辑范围的起点（插入与替换并存时取插入范围）。候选没有编辑、范围无法换算、起点晚于光标
+/// 或距光标超过 `PREFIX_CHARS` 个字符时，取已输入前缀的起点。
+fn filter_start(
+    item: &CompletionItem,
+    text: &Rope,
+    encoding: PositionEncoding,
+    cursor: Cursor,
+) -> usize {
+    let range = match &item.text_edit {
+        Some(CompletionEdit::Replace(edit)) => edit.range,
+        Some(CompletionEdit::InsertReplace { insert, .. }) => *insert,
+        None => return cursor.start,
+    };
+    encoding
+        .char_range(text, range)
+        .map(|at| at.start)
+        .filter(|&start| start <= cursor.head && cursor.head - start <= PREFIX_CHARS)
+        .unwrap_or(cursor.start)
 }
 
 /// 本地筛选只接受原光标处的连续插入。返回新插入的字符数。

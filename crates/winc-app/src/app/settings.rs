@@ -5,8 +5,10 @@
 
 pub(crate) mod about;
 mod adopt;
+pub(in crate::app) mod app_icon;
 mod card;
 mod choices;
+pub(in crate::app) mod diagnostics;
 mod fields;
 mod fonts;
 mod formatters;
@@ -42,6 +44,8 @@ use crate::layout::{KeyRows, KeysLayout, Listed, SettingsText, SettingsView, the
 /// 设置浮层的状态。
 #[derive(Debug, Default)]
 pub struct SettingsState {
+    /// 独立设置窗口所依据的编辑窗口和目录，用于按实际主机检查和安装语言服务器。
+    pub(crate) lsp_context: Option<(crate::winc::WindowKey, PathBuf)>,
     /// 上次打开导入菜单时找到的 VS Code 配色主题。
     pub(crate) theme_sources: Vec<crate::theme::vscode::Source>,
     /// 保存前只在外观页绘制这套配色。
@@ -81,6 +85,25 @@ pub struct SettingsState {
     pub nav_scroll: f32,
     /// 当前页内容的纵向滚动位置（逻辑像素），换页时回到顶部。
     pub scroll: f32,
+    /// 插件分栏右侧详情区的纵向滚动位置与最大滚动量（逻辑像素）。
+    pub(crate) plugin_detail_scroll: f32,
+    pub(crate) plugin_detail_max_scroll: f32,
+    /// 插件分栏切换时的整栏柔和淡入时钟（切插件或顶部分段标签时使用）。
+    pub(crate) plugin_detail_fade: Option<super::animation::Clock>,
+    /// 插件右侧详情区仅正文区域的柔和淡入时钟（切子标签或文档加载完成时使用，不重刷顶部标题栏）。
+    pub(crate) plugin_body_fade: Option<super::animation::Clock>,
+    /// 插件页顶部分段标签切换时的滑块过渡。
+    pub(crate) plugin_tab_slide: Option<(crate::layout::PluginTab, super::animation::Clock)>,
+    /// 插件页右侧详情子标签切换时的滑块过渡。
+    pub(crate) plugin_subtab_slide: Option<(crate::layout::SettingsPart, super::animation::Clock)>,
+    /// 插件说明和仓库说明按各自的固定来源缓存。
+    pub(in crate::app) community_readme_cache:
+        std::collections::HashMap<plugins::MarketDoc, CommunityInlineReadme>,
+    /// 已安装插件右侧详情的本地 `OVERVIEW.md` / `README.md` 解析缓存（上限 16 条）。
+    pub(crate) local_readme_cache:
+        std::collections::HashMap<PathBuf, Option<Arc<winc_preview::markdown::Markdown>>>,
+    /// 当前右侧详情区展示的 Markdown 单槽位预排版缓存（切插件或关设置时释放）。
+    pub(crate) plugin_md_layout: Option<crate::view::CachedMdLayout>,
     /// 当前插件详情页对应的安装目录。
     pub(super) plugin_page: Option<PathBuf>,
     /// 进入搜索结果或插件详情页之前，已安装插件列表的滚动位置。
@@ -115,6 +138,9 @@ pub struct SettingsState {
     ///
     /// 渲染失败时像素为空，不再重试，图标不显示。
     pub logo: Option<(u32, Vec<u8>)>,
+    /// 「应用图标」一组各款式的缩略图：渲染时的边长（物理像素）和各款式的 RGBA 像素，按
+    /// [`winc_config::AppIcon::ALL`] 的顺序；关闭浮层时释放。
+    pub icons: Option<(u32, Vec<Vec<u8>>)>,
     /// 这次显示「关于」页是否已经播放过图标的动画；离开该页或重新打开设置后再播放一次。
     pub logo_played: bool,
     /// 快捷键页的搜索框：按命令名或按键搜索。
@@ -149,6 +175,14 @@ pub struct SettingsState {
     /// 卡片相对窗口中央的偏移（逻辑像素），拖动标题行时改变；窗口存在期间保留，再次打开时
     /// 卡片仍在原处。
     pub offset: (f32, f32),
+}
+
+/// 市场右侧详情中内联 Markdown 文档的加载与解析状态。
+#[derive(Debug, Clone)]
+pub(crate) enum CommunityInlineReadme {
+    Loading,
+    Ready(Arc<winc_preview::markdown::Markdown>),
+    Failed,
 }
 
 /// 设置浮层出现、消失的动画用的两张快照：动画开头画一次，途中每帧直接拿来用。
@@ -223,16 +257,105 @@ fn tool_setting(setting: Setting) -> Option<(Task, &'static str)> {
 pub(crate) const ZOOM_STEPS: [u16; 9] = [70, 80, 90, 100, 110, 125, 150, 175, 200];
 
 impl App {
+    /// 插件设置页当前是否有旋转加载器、骨架脉冲、滑块或淡入过渡需要持续刷新帧。
+    pub(in crate::app) fn plugin_settings_animating(&self) -> bool {
+        if self.settings.plugin_detail_fade.is_some()
+            || self.settings.plugin_body_fade.is_some()
+            || self.settings.plugin_tab_slide.is_some()
+            || self.settings.plugin_subtab_slide.is_some()
+            || self
+                .overlays
+                .form_dialog
+                .as_ref()
+                .is_some_and(|d| d.running.is_some())
+        {
+            return true;
+        }
+        let in_plugins = (self.settings.open || self.is_settings_window())
+            && self.settings.selected.page() == SettingsPage::Plugins
+            && self.settings.listed.plugin_page.is_none();
+        if !in_plugins || self.settings.listed.plugin_tab != crate::layout::PluginTab::Marketplace {
+            return false;
+        }
+        if self.community_loading() {
+            return true;
+        }
+        matches!(
+            self.market_readme(self.settings.listed.selected_community),
+            Some(CommunityInlineReadme::Loading)
+        )
+    }
+
+    /// 独立设置不绘制编辑器的通知栈，失败时用窗口内提示框说明原因。
+    pub(crate) fn show_settings_error(&mut self, message: &str) {
+        use crate::app::lifecycle::alert::AlertButton;
+        self.show_in_app_alert(
+            message,
+            "",
+            vec![AlertButton::cancel(t!("common-close"))],
+            None,
+            false,
+            |_, _| None,
+        );
+    }
+
+    /// 在独立设置窗口中把 `request` 交给最近活跃的主编辑窗口，设置窗口保持打开。
+    pub(in crate::app) fn hand_to_editor(&self, request: crate::winc::EditorRequest) {
+        self.link
+            .shared
+            .request(crate::winc::Request::InEditor(request));
+    }
+
+    /// 执行独立设置窗口交来的 `request`，本窗口是接收它的主编辑窗口。
+    pub(crate) fn run_editor_request(&mut self, request: crate::winc::EditorRequest) {
+        use crate::winc::EditorRequest as Request;
+        match request {
+            Request::OpenFile(path) => self.open_path(&path),
+            Request::PluginDoc(folder, kind) => self.open_plugin_doc(&folder, kind),
+            Request::Output(title, text) => self.show_output_tab(&title, &text),
+            Request::PluginLog(plugin, text) => self.show_plugin_log_text(&plugin, &text),
+            Request::ReleaseNotes => self.open_release_notes(crate::release_notes::Scope::All),
+            Request::CommunityReadme(doc) => self.open_community_readme_of(doc),
+            Request::Changelog(title, text) => self.show_changelog_tab(&title, text),
+            Request::RunPluginCommand(id) => self.run_plugin_command_by_id(&id),
+        }
+    }
+
     /// 从设置里打开一个可编辑文件：独立设置窗口路由到最近活跃的主编辑窗口，浮层模式关闭设置并在当前窗口打开。
     pub(in crate::app) fn open_from_settings(&mut self, path: PathBuf) {
         if self.is_settings_window() {
-            self.link
-                .shared
-                .request(crate::winc::Request::OpenInEditor(path));
+            self.hand_to_editor(crate::winc::EditorRequest::OpenFile(path));
         } else {
             self.close_settings();
             self.open_path(&path);
         }
+    }
+
+    /// 打开全局配置文件（`config.json`）；文件尚未创建时先写入当前配置。
+    pub(in crate::app) fn open_global_config(&mut self) {
+        let Some(path) = self.store.config_path.clone() else {
+            return;
+        };
+        if !winc_backend::fs::exists(&path) {
+            self.save_config();
+        }
+        self.open_from_settings(path);
+    }
+
+    /// 同步设置页依赖运行态的动态列表（如已信任 Git 仓库），并使设置布局缓存失效。
+    pub(in crate::app) fn sync_settings_listed(&mut self) {
+        self.settings.listed.git_trusted_repos = self
+            .state
+            .trusted_repos()
+            .iter()
+            .map(|(path, _)| {
+                (
+                    winc_editor::display_name(path).into_owned(),
+                    path.display().to_string(),
+                )
+            })
+            .collect();
+        self.settings.cache = None;
     }
 
     /// 打开设置；窗口模式下请求打开或聚焦全局单例的独立「设置」窗口，无头测试下在当前窗口内打开浮层。
@@ -251,8 +374,28 @@ impl App {
         self.open_settings_local(target);
     }
 
+    pub(crate) fn set_lsp_settings_context(
+        &mut self,
+        context: Option<(crate::winc::WindowKey, PathBuf)>,
+    ) {
+        if self.settings.lsp_context != context {
+            self.settings_cancel_field();
+            self.settings.lsp_context = context;
+            self.settings.cache = None;
+            self.settings.error = None;
+            self.refresh_host_rows();
+            self.reset_lsp_settings();
+        }
+    }
+
     /// 在本窗口内打开设置（若已打开则直接定位）并切换到 `target` 指定的分类页、设置项或插件页。
     pub(crate) fn open_settings_local(&mut self, target: crate::winc::SettingsTarget) {
+        if self.is_settings_window()
+            && let Some(path) = self.store.state_path.as_deref()
+        {
+            winc_config::state_writer::flush();
+            self.state = winc_config::State::load_from(path);
+        }
         self.open_settings_now();
         match target {
             crate::winc::SettingsTarget::Default => {}
@@ -267,6 +410,14 @@ impl App {
             }
             crate::winc::SettingsTarget::Plugin(index) => {
                 self.open_plugin_settings_local(index);
+            }
+            crate::winc::SettingsTarget::Shortcut(row) => {
+                self.settings_show_page(SettingsPage::Keys);
+                self.set_recording(false);
+                self.settings.keys_query.set_text("");
+                self.settings.keys_recorded = false;
+                self.settings.scroll = 0.0;
+                self.start_key_edit(row, true);
             }
         }
         self.request_redraw();
@@ -286,6 +437,7 @@ impl App {
         self.finish_name_input();
 
         self.settings.open = true;
+        self.sync_settings_listed();
         self.settings.custom_commit_prompt = !matches!(self.read_commit_prompt(), Ok(None));
         self.settings.motion = if self.is_settings_window() {
             None
@@ -339,7 +491,7 @@ impl App {
     /// 关闭设置浮层。
     ///
     /// 正在编辑的字体名按 `Esc` 处理：没有按回车确认就不生效。
-    pub(super) fn close_settings(&mut self) {
+    pub(crate) fn close_settings(&mut self) {
         if !self.settings.open {
             return;
         }
@@ -349,9 +501,11 @@ impl App {
         if self.settings_dragging() {
             self.pointer.drag = Drag::None;
         }
+        self.settings.plugin_md_layout = None;
         if self.is_settings_window() {
             self.set_recording(false);
             self.ime.field_preedit.clear();
+            self.remember_window();
             self.hide_window();
             return;
         }
@@ -386,6 +540,7 @@ impl App {
         self.settings.error = None;
         self.settings.hover = None;
         self.settings.logo = None;
+        self.settings.icons = None;
         self.ime.field_preedit.clear();
 
         self.set_recording(false);
@@ -411,26 +566,26 @@ impl App {
         let layout = self.settings_layout();
         if layout.page == SettingsPage::Keys
             && !layout.searching
-            && let Some(part) = self.keys_part_at(layout.body, x, y)
+            && let Some(part) = self.keys_part_at(&layout, x, y)
         {
             return Some(part);
         }
         if self.plugins_enabled() && layout.body.contains(x, y) {
-            if let Some(part) = self.plugin_settings_part_at(&layout, x, y) {
-                return Some(part);
+            if let Some(split) = &layout.plugin_split
+                && split.selected.is_some()
+                && split.detail.contains(x, y)
+                && !split.detail_body().contains(x, y)
+            {
+                return crate::layout::hit(&split.detail_actions, x, y);
             }
-            for row in &layout.rows {
-                if let Setting::CommunityPlugin(index) = row.setting
-                    && row.row.contains(x, y)
-                {
-                    if crate::layout::plugin_menu_rect(row.control).contains(x, y) {
-                        return Some(SettingsPart::CommunityMenu(index));
-                    }
-                    if row.control.contains(x, y) {
-                        return Some(SettingsPart::Action(row.setting));
-                    }
-                    return None;
-                }
+            let part = self.plugin_settings_part_at(&layout, x, y);
+            if part.is_some()
+                || layout
+                    .plugin_split
+                    .as_ref()
+                    .is_some_and(|split| split.tab_bar.contains(x, y))
+            {
+                return part;
             }
         }
         let link = self
@@ -472,10 +627,7 @@ impl App {
                 None
             }
             SettingsPart::Action(
-                Setting::PluginsEmpty
-                | Setting::CommunityNotice
-                | Setting::CommunityStatus
-                | Setting::PluginDetails(_),
+                Setting::PluginsEmpty | Setting::CommunityStatus | Setting::PluginDetails(_),
             ) => None,
             part => Some(part),
         }
@@ -545,12 +697,15 @@ impl App {
             editing: self.settings.editing.as_ref().map(|(s, _)| *s),
             nav_scroll: self.settings.nav_scroll,
             scroll: self.settings.scroll,
+            detail_scroll: self.settings.plugin_detail_scroll,
             offset: self.settings.offset,
             standalone: self.is_settings_window(),
-            nav_top: if self.is_settings_window()
-                && cfg!(target_os = "macos")
-                && !self.window.fullscreen
-            {
+            controls: self.layout.controls,
+            nav_top: if !self.is_settings_window() || self.window.fullscreen {
+                0.0
+            } else if self.layout.controls_left.w > 0.0 {
+                crate::theme::SETTINGS_HEADER
+            } else if cfg!(target_os = "macos") {
                 crate::theme::SETTINGS_STANDALONE_HEADER
             } else {
                 0.0
@@ -603,10 +758,7 @@ impl App {
                         .chain(actions)
                 })
                 .filter(|setting| {
-                    !matches!(
-                        setting,
-                        Setting::PluginsEmpty | Setting::CommunityNotice | Setting::CommunityStatus
-                    )
+                    !matches!(setting, Setting::PluginsEmpty | Setting::CommunityStatus)
                 })
                 .collect()
         }
@@ -617,6 +769,9 @@ impl App {
         listed.plugin_filter = self.settings.plugin_query.text().trim().to_lowercase();
         listed.sort_installed();
         listed.refresh_plugin_filter();
+        if listed.plugin_tab == crate::layout::PluginTab::Marketplace {
+            self.ensure_market_detail();
+        }
         self.settings.selected = Setting::PluginSearch;
         self.settings.scroll = 0.0;
         self.settings.hover = None;
@@ -734,9 +889,9 @@ impl App {
         if page == SettingsPage::Plugins {
             self.settings.listed.sort_installed();
             self.settings.listed.refresh_plugin_filter();
+            self.community_page_opened();
             self.plugin_updates_page_opened();
             self.look_up_github_token();
-            self.community_page_opened();
         }
     }
 
@@ -755,16 +910,16 @@ impl App {
         let query = self.settings.keys_query.text();
         let recorded = self.settings.keys_recorded;
         let keep = |row: &keymap::Row| keymap::row_matches(row, query, Os::CURRENT, recorded);
-        let body = self.settings_layout().body;
+        let settings = self.settings_layout();
         let scroll = self.settings.scroll;
         let source = (keymap::current_rows(), self.plugin_key_rows().page);
-        let layout = KeysLayout::compute(body, source.clone(), keep, rows, scroll);
+        let layout = KeysLayout::compute(&settings, source.clone(), keep, rows, scroll);
         // 收起一行后列表变短，滚动量超出范围时内容贴住底部。
         let max = layout.max_scroll();
         if scroll <= max {
             return layout;
         }
-        KeysLayout::compute(body, source, keep, rows, max)
+        KeysLayout::compute(&settings, source, keep, rows, max)
     }
 
     /// 录制按键时处理一次按键 `stroke`：写入搜索框。
@@ -934,6 +1089,21 @@ impl App {
 
     /// 按滚轮增量 `dy`（逻辑像素）滚动当前页，滚动位置限制在有效范围内。
     pub(in crate::app) fn settings_scroll_by(&mut self, dy: f32) {
+        if self.settings.selected.page() == SettingsPage::Plugins && !self.settings_searching() {
+            let layout = self.settings_layout();
+            let (mx, my) = self.pointer.mouse;
+            if let Some(split) = &layout.plugin_split
+                && split.list.w > 0.0
+                && split.detail.contains(mx, my)
+            {
+                let max = self.settings.plugin_detail_max_scroll;
+                self.settings.plugin_detail_scroll =
+                    (self.settings.plugin_detail_scroll.min(max) - dy).clamp(0.0, max);
+                self.settings.scrolled_at = Some(Instant::now());
+                self.request_redraw();
+                return;
+            }
+        }
         let (_, max) = self.settings_scroll_area();
         // 列表收短后（如快捷键页收起一行）滚动量可能超出范围，从有效范围内的位置起算。
         self.settings.scroll = (self.settings.scroll.min(max) - dy).clamp(0.0, max);
@@ -945,14 +1115,19 @@ impl App {
         self.request_redraw();
     }
 
-    /// 当前设置页的滚动区域和最大滚动量：快捷键页为命令列表，其他页为正文。
+    /// 当前设置页的滚动区域和最大滚动量。快捷键与插件分栏页按列表计算。
     pub(in crate::app) fn settings_scroll_area(&self) -> (Rect, f32) {
         if self.settings.selected.page() == SettingsPage::Keys {
             let keys = self.keys_layout();
             (keys.list, keys.max_scroll())
         } else {
             let layout = self.settings_layout();
-            (layout.body, layout.max_scroll())
+            let area = layout
+                .plugin_split
+                .as_ref()
+                .filter(|s| s.list.w > 0.0)
+                .map_or(layout.body, |s| s.list);
+            (area, layout.max_scroll())
         }
     }
 
@@ -968,14 +1143,17 @@ impl App {
             SettingControl::Stepper => self.settings_adjust(setting, forward),
             SettingControl::ThemeList => {
                 let dark = setting == Setting::DarkTheme;
-                let current = self.theme_slot(dark);
-                // 到两端后停止，不绕回。
-                let next = if forward {
-                    (current + 1).min(self.themes.list(dark).len() - 1)
-                } else {
-                    current.saturating_sub(1)
-                };
+                let next = step_index(self.theme_slot(dark), self.themes.list(dark).len(), forward);
                 self.set_named_theme(dark, next);
+                self.settings_scroll_into_view();
+            }
+            SettingControl::AppIcons => {
+                let current = winc_config::AppIcon::ALL
+                    .iter()
+                    .position(|&icon| icon == self.app_icon())
+                    .unwrap_or(0);
+                let next = step_index(current, winc_config::AppIcon::ALL.len(), forward);
+                self.set_app_icon(winc_config::AppIcon::ALL[next]);
                 self.settings_scroll_into_view();
             }
             SettingControl::Themes => {
@@ -983,12 +1161,7 @@ impl App {
                     .iter()
                     .position(|(c, _)| *c == self.theme_choice)
                     .unwrap_or(0);
-                // 到两端后停止，不绕回。
-                let next = if forward {
-                    (current + 1).min(THEME_CHOICES.len() - 1)
-                } else {
-                    current.saturating_sub(1)
-                };
+                let next = step_index(current, THEME_CHOICES.len(), forward);
                 self.set_theme_choice(THEME_CHOICES[next].0);
             }
             SettingControl::Switch => self.settings_set_switch(setting, forward),
@@ -1050,9 +1223,10 @@ impl App {
             SettingControl::Product => self.settings_copy_value(setting),
             SettingControl::Preview => {}
             SettingControl::Link => self.settings_open_link(setting),
-            SettingControl::Stepper | SettingControl::Themes | SettingControl::ThemeList => {
-                self.settings_step(true)
-            }
+            SettingControl::Stepper
+            | SettingControl::Themes
+            | SettingControl::ThemeList
+            | SettingControl::AppIcons => self.settings_step(true),
             SettingControl::Search => self.set_focus(Focus::KeySearch),
             SettingControl::Checks => self.toggle_plugin_check(setting, self.plugin_check_focus()),
         }
@@ -1076,29 +1250,7 @@ impl App {
         }
     }
 
-    /// 在编辑器中保存了文档 `id` 之后：它是配置文件时重新读入，改动随即生效，并发给其他窗口。
-    ///
-    /// 文件不是有效的 JSON 对象时保留现有设置；能读入时，无法理解的部分忽略，提示第一处。
-    pub(in crate::app) fn config_file_saved(&mut self, id: DocumentId) {
-        let path = self.editor.document(id).and_then(|doc| doc.path.as_ref());
-        let Some(path) = path.filter(|path| self.store.config_path.as_ref() == Some(*path)) else {
-            return;
-        };
-        let Some((config, problems)) = Config::reload_from(path) else {
-            self.notify(NoticeKind::Warning, t!("settings-config-reload-invalid"));
-            return;
-        };
-        if let Some(problem) = problems.first() {
-            let more = problems.len() - 1;
-            self.notify(
-                NoticeKind::Warning,
-                t!(
-                    "settings-config-problems",
-                    problem = problem.as_str(),
-                    more = more
-                ),
-            );
-        }
+    pub(super) fn apply_saved_config(&mut self, config: Config) {
         self.store.saved_config = config.clone();
         if config != self.config {
             self.store.config_rev += 1;
@@ -1115,7 +1267,21 @@ impl App {
             return;
         };
 
-        match self.config.save_to(path, &self.store.saved_config) {
+        let result = self.config.save_to(path, &self.store.saved_config);
+        if let Some(config) = self.report_config_write(result) {
+            self.store.saved_config = config.clone();
+            if config != self.config {
+                self.adopt_config(config);
+            }
+        }
+    }
+
+    /// 显示写入结果；只把已经落盘的配置交给调用方使用。
+    pub(super) fn report_config_write(
+        &mut self,
+        result: std::io::Result<winc_config::Saved>,
+    ) -> Option<Config> {
+        match result {
             Ok(saved) => {
                 if let Some(backup) = saved.backup {
                     let path = backup.path.display().to_string();
@@ -1128,21 +1294,25 @@ impl App {
                         },
                     );
                 }
-                self.store.saved_config = saved.config.clone();
-                if saved.config != self.config {
-                    self.adopt_config(saved.config);
-                }
+                Some(saved.config)
             }
-            Err(e) => self.notify(
-                NoticeKind::Error,
-                t!("settings-config-write-failed", error = e.to_string()),
-            ),
+            Err(e) => {
+                let message = t!("settings-config-write-failed", error = e.to_string());
+                if self.is_settings_window() {
+                    self.show_settings_error(&message);
+                } else {
+                    self.notify(NoticeKind::Error, message);
+                }
+                None
+            }
         }
     }
 }
 
 /// 配置与状态文件的写回：文件的路径、配置文件当前的内容和配置的版本号。
 pub(crate) struct Store {
+    /// 用户配置和当前工作区各配置文件最近一次读到的问题。
+    pub(in crate::app) problems: Vec<winc_config::ConfigProblem>,
     /// 配置文件当前的内容，即上次读入或写出时的配置。
     ///
     /// 写回时只写入 `config` 中与本字段不同的项，
@@ -1156,4 +1326,13 @@ pub(crate) struct Store {
     pub(crate) state_requests: u64,
     /// 配置的版本号：本窗口每写入一次配置文件加 1，应用层据此把新配置发给其他窗口。
     pub(crate) config_rev: u64,
+}
+
+/// 在长度 `len` 的选项列表中从 `current` 向左或向右移一格，到两端后停止，不绕回。
+fn step_index(current: usize, len: usize, forward: bool) -> usize {
+    if forward {
+        (current + 1).min(len.saturating_sub(1))
+    } else {
+        current.saturating_sub(1)
+    }
 }

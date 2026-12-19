@@ -10,6 +10,8 @@ pub enum PanelTool {
     Refresh,
     /// 清除搜索结果。
     Clear,
+    /// 在编辑器中打开搜索结果。
+    OpenInEditor,
     /// 在对话框中打开搜索。
     OpenDialog,
     /// 在列表和树形之间切换结果的显示方式；图标是点击后换成的那一种。
@@ -20,9 +22,10 @@ pub enum PanelTool {
 
 impl PanelTool {
     /// 全部工具按钮，顺序为从左到右。
-    pub const ALL: [PanelTool; 5] = [
+    pub const ALL: [PanelTool; 6] = [
         PanelTool::Refresh,
         PanelTool::Clear,
+        PanelTool::OpenInEditor,
         PanelTool::OpenDialog,
         PanelTool::Layout,
         PanelTool::CollapseAll,
@@ -166,13 +169,8 @@ impl PanelParts {
 
         let query = Rect::new(left, y, width, heights.0);
         let inset = (PANEL_FIELD - PANEL_TOGGLE_H) / 2.0;
-        // 箭头在输入框的高度上居中，其余按钮留在第一行。
-        let expand = Rect::new(
-            left + inset,
-            y + (heights.0 - PANEL_TOGGLE_H) / 2.0,
-            20.0,
-            PANEL_TOGGLE_H,
-        );
+        // 展开箭头、历史按钮与右侧开关统一留在第一行，多行增高时保持水平对齐。
+        let expand = Rect::new(left + inset, y + inset, 20.0, PANEL_TOGGLE_H);
         let history = Rect::new(
             expand.right() + 1.0,
             y + inset,

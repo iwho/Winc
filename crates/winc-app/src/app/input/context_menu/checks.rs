@@ -85,6 +85,9 @@ impl App {
         if let MenuCommand::LogColumn(column) = command {
             return Some(self.log_column_shown(column));
         }
+        if command == MenuCommand::LogFirstParent {
+            return Some(self.log_view().is_some_and(|v| v.query.first_parent));
+        }
         if let Some(on) = self.log_filter_checked(command) {
             return Some(on);
         }
@@ -345,6 +348,16 @@ impl App {
                 winc_config::TerminalRightClick::ALL.get(i)
                     == Some(&self.config.terminal_right_click.unwrap_or_default())
             }
+            MenuCommand::TerminalTheme(i) => {
+                winc_config::ThemeChoice::ALL.get(i)
+                    == Some(
+                        &self
+                            .config
+                            .terminal_theme
+                            .unwrap_or(winc_config::ThemeChoice::Auto),
+                    )
+            }
+            MenuCommand::OutlineItem(i) => self.outline_current_item() == Some(i),
             MenuCommand::OptionAsMeta(i) => {
                 let current =
                     (self.config.option_as_meta).unwrap_or(winc_config::OptionAsMeta::Left);

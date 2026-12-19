@@ -44,6 +44,16 @@ impl App {
 
     /// 在当前日志标签里比较 `from`（旧）和 `to`（新），在后台取两者之间改了的文件。
     pub(super) fn start_log_compare(&mut self, from: String, to: String) {
+        self.start_compare(from, Some(to));
+    }
+
+    /// 在当前日志标签里比较提交 `oid` 与当前本地工作区，在后台取两者之间改了的文件。
+    pub(super) fn compare_log_with_worktree(&mut self, oid: String) {
+        self.start_compare(oid, None);
+    }
+
+    /// 在当前日志标签里开始一次比较：`to` 为 `Some` 时比两个提交，为 `None` 时比 `from` 与本地工作区。
+    fn start_compare(&mut self, from: String, to: Option<String>) {
         self.git.log.file = None;
         // 比较两个版本时不再选中一段或几个提交。
         if let Some(view) = self.log_doc_mut().and_then(|d| d.log.as_deref_mut()) {
@@ -60,10 +70,14 @@ impl App {
         let Some(view) = doc.log.as_deref_mut() else {
             return;
         };
+        let worktree = to.is_none();
+        let to = to.unwrap_or_default();
         view.compare_request += 1;
         view.compare = Some(Compare {
             from: from.clone(),
             to: to.clone(),
+            to_name: worktree.then(|| t!("git-diff-side-worktree").to_owned()),
+            worktree,
             ..Compare::default()
         });
         view.details_scroll = 0.0;
@@ -71,6 +85,7 @@ impl App {
         let sender = self.git.log.results.0.clone();
         self.spawn_git(UserEvent::GitLog, move |tool| {
             let files = match tool {
+                Ok(git) if worktree => git.worktree_diff_files(&root, &from, &Cancel::default()),
                 Ok(git) => git.commit_files(&root, Some(&from), &to, &Cancel::default()),
                 Err(e) => Err(unusable(&e)),
             };
@@ -84,10 +99,10 @@ impl App {
         self.request_redraw();
     }
 
-    /// 选中一段首尾相连的提交时，详情改为这些提交合起来的改动：从最早一个的父提交比到最新的。
+    /// 选中一段提交时，详情改为整个区间的改动。
     ///
-    /// 其中夹着别的分支上的提交（相邻两行不是父子）时不合并，否则会算进没有选中的提交；按路径
-    /// 筛选时列出的父提交经过改写，同样不合并。
+    /// 首尾相连的父子链比较最早提交的父版本与最新提交。跨分支的区间逐个合并所选提交，避免把
+    /// 未选中的提交算入差异。按路径筛选时列出的父提交经过改写，不做区间比较。
     pub(super) fn compare_selected_range(&mut self) {
         let Some(view) = self.log_view().filter(|view| view.query.path.is_none()) else {
             return;
@@ -97,16 +112,17 @@ impl App {
         };
         let commits = &view.commits;
         let chain = (top..bottom).all(|i| commits[i].parents.first() == Some(&commits[i + 1].oid));
-        let (true, Some(base)) = (chain, commits[bottom].parents.first()) else {
-            return;
-        };
-        let (from, to, anchor) = (base.clone(), commits[top].oid.clone(), view.anchor);
-        self.start_log_compare(from, to);
-        if let Some(view) = self.log_doc_mut().and_then(|d| d.log.as_deref_mut()) {
-            view.anchor = anchor;
-            if let Some(compare) = &mut view.compare {
-                compare.commits = Some(bottom - top + 1);
+        if chain && let Some(base) = commits[bottom].parents.first() {
+            let (from, to, anchor) = (base.clone(), commits[top].oid.clone(), view.anchor);
+            self.start_log_compare(from, to);
+            if let Some(view) = self.log_doc_mut().and_then(|d| d.log.as_deref_mut()) {
+                view.anchor = anchor;
+                if let Some(compare) = &mut view.compare {
+                    compare.commits = Some(bottom - top + 1);
+                }
             }
+        } else {
+            self.merge_log_rows((top..=bottom).collect());
         }
     }
 

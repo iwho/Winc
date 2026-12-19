@@ -149,6 +149,7 @@ impl App {
         self.overlays.picker.folders = false;
         self.overlays.picker.recent_files = false;
         self.overlays.picker.languages = false;
+        self.overlays.picker.wsl_distros = false;
         self.overlays.picker.snippets = false;
         self.overlays.picker.python = None;
         self.overlays.picker.notices = false;
@@ -178,8 +179,7 @@ impl App {
             return;
         }
         self.show_commit();
-        self.paint_now();
-        self.open_places(all);
+        self.paint_then(move |app| app.open_places(all));
     }
 
     /// 按查询重新排列各行，选中当前位置（它不在结果里时是第一个位置）。

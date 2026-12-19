@@ -10,7 +10,7 @@ impl App {
     pub(crate) fn adopt_config(&mut self, config: Config) {
         let old = std::mem::replace(&mut self.config, config);
         if !self.preview_on_click() {
-            self.preview_tab = None;
+            self.retain_preview_tabs(|_| false);
         }
         let new = &self.config;
         if old.keymap != new.keymap || old.shortcuts != new.shortcuts {
@@ -43,6 +43,7 @@ impl App {
         let controls = (old.render_control_characters != new.render_control_characters)
             .then_some(new.render_control_characters);
         let defaults = old.tab_width != new.tab_width
+            || old.insert_spaces != new.insert_spaces
             || old.word_wrap != new.word_wrap
             || old.editor_rulers != new.editor_rulers
             || old.format_on_save != new.format_on_save;
@@ -57,9 +58,14 @@ impl App {
         let diff_layout = old.diff_inline != new.diff_inline;
         let diff_collapse = old.diff_collapse_unchanged != new.diff_collapse_unchanged;
         let diff_indent = old.diff_indent_heuristic != new.diff_indent_heuristic;
+        let commit_tree = old.git_commit_tree != new.git_commit_tree;
         let staging_view = old.git_staging_area != new.git_staging_area;
         let combined_view = old.git_combined_diff != new.git_combined_diff;
         let language = old.language != new.language;
+        #[cfg(target_os = "macos")]
+        if language && self.window.handle.is_some() {
+            crate::macos::sync_apple_languages(new.language.unwrap_or_default());
+        }
         // 窗口字体同步。
         let glyph_language =
             language && crate::set_locale(new.language.unwrap_or_default().resolve());
@@ -74,8 +80,10 @@ impl App {
         let title_bar = old.ui_native_title_bar != new.ui_native_title_bar;
         let stop_terminal =
             old.terminal_enabled != new.terminal_enabled && new.terminal_enabled == Some(false);
-        let stop_outputs = old.terminal_restore_output != new.terminal_restore_output
-            && new.terminal_restore_output == Some(false);
+        let stop_outputs = (old.terminal_restore_output != new.terminal_restore_output
+            && new.terminal_restore_output == Some(false))
+            || (old.terminal_restore_session != new.terminal_restore_session
+                && new.terminal_restore_session == Some(false));
         let stop_problems =
             old.terminal_mark_errors == Some(true) && new.terminal_mark_errors != Some(true);
         let stop_remote =
@@ -90,23 +98,40 @@ impl App {
         let lsp_servers = old.lsp_servers != new.lsp_servers;
         let extension_languages = old.extension_languages != new.extension_languages;
         let terminal_position = old.terminal_right != new.terminal_right;
-        if old.remote_hosts != new.remote_hosts {
+        let terminal_theme = old.terminal_theme != new.terminal_theme;
+        if old.remote_hosts != new.remote_hosts
+            || old.remote_server_dir != new.remote_server_dir
+            || old.remote_env != new.remote_env
+        {
             crate::app::remote::hosts::install(new);
         }
 
         if fonts || glyph_language {
             // 别的窗口已经用上了这些字体，这里也用得上；万一用不上，留着原来的字体。
             let _ = self.apply_fonts();
-        } else if old.editor_line_height != new.editor_line_height {
+        } else if old.editor_line_height != new.editor_line_height
+            || old.terminal_line_height != new.terminal_line_height
+        {
             // 行高只影响度量和排版，不必重新加载字体。
             self.apply_font_sizes();
         }
         if zoom {
             self.apply_zoom();
         }
+        if terminal_theme {
+            self.terminal_theme_changed();
+        }
         if let Some(width) = tab_width {
             self.editor.tab_width = width;
             self.ensure_caret_visible();
+        }
+        if old.tab_width != self.config.tab_width || old.insert_spaces != self.config.insert_spaces
+        {
+            self.editor
+                .set_indent_defaults(self.config.insert_spaces, self.config.tab_width);
+        }
+        if old.app_icon != self.config.app_icon {
+            self.app_icon_changed();
         }
         if theme {
             self.apply_theme(self.config.theme.unwrap_or(ThemeChoice::Auto));
@@ -114,7 +139,7 @@ impl App {
             self.terminal_theme_changed();
         }
         if sticky {
-            self.caches.sticky_cache = None;
+            self.caches.sticky_cache.clear();
         }
         if extension_languages {
             self.extension_languages_changed();
@@ -130,7 +155,7 @@ impl App {
         }
         if let Some(controls) = controls {
             self.editor.set_render_controls(controls != Some(false));
-            self.caches.sticky_cache = None;
+            self.caches.sticky_cache.clear();
             self.relayout();
             self.clamp_scroll();
         }
@@ -158,6 +183,14 @@ impl App {
         if diff_layout {
             self.apply_diff_layout();
         }
+        if commit_tree {
+            // 重置回默认（配置中移除 `git.commitTree`）时同步清掉旧状态文件里的残留值，
+            // 避免回退到旧状态文件导致重置不生效。
+            if self.config.git_commit_tree.is_none() && self.state.commit_tree {
+                self.update_state(|state| state.commit_tree = false);
+            }
+            self.apply_commit_layout();
+        }
         if staging_view {
             self.apply_staging_view();
         }
@@ -177,6 +210,9 @@ impl App {
             || old.network_proxy != self.config.network_proxy
         {
             winc_editor::proxy::configure(&self.config);
+        }
+        if old.word_separators != self.config.word_separators {
+            winc_core::movement::set_word_separators(self.config.word_separators.as_deref());
         }
         if images {
             self.preview.markdown.forget_images();
@@ -249,8 +285,25 @@ impl App {
     /// 界面语言改变后更新设置浮层中预先写好的文字：格式化页和语言服务器页的各行、出错提示，
     /// 以及含有旧文字的快照。
     pub(in crate::app) fn settings_locale_changed(&mut self) {
+        self.sync_terminal_labels();
+        #[cfg(target_os = "macos")]
+        if self.window.handle.is_some() {
+            crate::macos::relocalize_app_menu();
+            crate::macos::relocalize_window_menus();
+        }
         if self.plugins_enabled() {
             self.relocalize_plugins();
+            self.refresh_community_view();
+            self.settings.community_readme_cache.clear();
+            self.settings.local_readme_cache.clear();
+            self.ensure_market_detail();
+            if self.settings.open
+                && self.settings.selected.page() == crate::layout::SettingsPage::Plugins
+                && self.settings.listed.plugin_tab == crate::layout::PluginTab::Installed
+            {
+                self.ensure_local_plugin_readme(self.settings.listed.selected_installed);
+            }
+            self.settings.plugin_md_layout = None;
         }
         if !self.settings.open {
             return;

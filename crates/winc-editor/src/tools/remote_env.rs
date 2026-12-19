@@ -77,6 +77,14 @@ pub fn login_path(dir: &Path) -> Option<String> {
     path
 }
 
+/// 忘记记下的远端主机 `target` 的登录 shell `PATH`，下一次 [`login_path`] 重新询问。
+pub fn forget_login_path(target: &Target) {
+    let mut paths = PATHS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(all) = paths.as_mut() {
+        all.remove(target);
+    }
+}
+
 /// 返回在 `dir` 所在的远端主机上启动用户的工具时要设置的环境变量，不在远端时为空。
 ///
 /// `login` 为真时先放登录 shell 的 `PATH`（见 [`login_path`]），再放用户为那台主机设置的变量
@@ -116,7 +124,7 @@ pub fn tool_env(dir: &Path, login: bool) -> Vec<(String, String)> {
 
 /// 返回在 `dir` 所在的远端主机上查找用户的工具所用的 `PATH`，即 [`tool_env`] 最终设置的
 /// `PATH`，不设置时返回 `None`，沿用服务进程的。
-fn search_path(dir: &Path) -> Option<String> {
+pub fn search_path(dir: &Path) -> Option<String> {
     (tool_env(dir, true).into_iter().rev())
         .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
         .map(|(_, value)| value)

@@ -77,8 +77,8 @@ impl App {
         self.preview.markdown.forget(id);
         self.preview.latex.forget(id);
         self.forget_git_document(id, path.as_deref());
-        self.caches.sticky_cache = None;
-        self.caches.brace_cache = None;
+        self.caches.sticky_cache.clear();
+        self.caches.brace_cache.clear();
         self.caches.max_scroll_x = None;
         true
     }

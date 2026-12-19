@@ -377,9 +377,12 @@ pub(crate) fn restore_prepared(
         }
     }
     for path in session.iter().flat_map(|session| &session.pinned) {
-        let at = |doc: &&mut Document| doc.path.as_deref() == Some(path.as_path());
-        if let Some(doc) = editor.documents.iter_mut().find(at) {
-            doc.set_pinned(true);
+        if let Some(index) = editor
+            .tabs()
+            .iter()
+            .position(|doc| doc.path.as_ref() == Some(path))
+        {
+            editor.pin_tab(index, true);
         }
     }
     // 尚未读取的标签读取后仍沿用此处选择的语言。
@@ -894,6 +897,9 @@ impl App {
             return None;
         }
         let backed_up = self.backup.written.contains_key(&doc.id);
+        if !backed_up && !self.editor.has_tab(doc.id) {
+            return None;
+        }
         match &doc.path {
             // 发行版暂时无法访问、文件在远端主机上时无法判断文件是否存在，保留标签。
             Some(path)

@@ -109,6 +109,7 @@ pub(in crate::view) fn draw_log(app: &mut App, frame: &mut Frame<'_>, id: Docume
     let mut runs = Vec::new();
     let details_bottom;
     let branches_max;
+    let rail_max;
     let shown = (app.log_document(id))
         .and_then(|d| d.log.as_deref())
         .and_then(|view| shown_oid(app, view));
@@ -152,8 +153,8 @@ pub(in crate::view) fn draw_log(app: &mut App, frame: &mut Frame<'_>, id: Docume
         let Some(view) = app.log_document(id).and_then(|d| d.log.as_deref()) else {
             return;
         };
+        rail_max = draw_rail(app, frame, &parts, &mut hits);
         draw_header(app, frame, view, &parts, (search, &pills), &mut hits);
-        draw_branches_button(app, frame, &parts, &mut hits);
         let measured = (
             &mut clipped,
             &mut author_room,
@@ -191,6 +192,8 @@ pub(in crate::view) fn draw_log(app: &mut App, frame: &mut Frame<'_>, id: Docume
     }
     app.git.log.branches_max = branches_max;
     app.git.log.branches_scroll = app.git.log.branches_scroll.min(branches_max);
+    app.git.log.rail_max = rail_max;
+    app.git.log.rail_scroll = app.git.log.rail_scroll.min(rail_max);
     app.git.log.long_branches = long_branches;
     // 分支面板的滚动条贴在面板右边，与侧栏各列表相同。
     let panel = parts.branches;
@@ -288,10 +291,6 @@ fn draw_header(
 ) {
     let p = &*app.palette;
     let header = parts.header;
-    frame.rect(
-        Rect::new(header.x, header.bottom() - 1.0, header.w, 1.0),
-        p.separator,
-    );
     let query = &view.query;
     let mut x = search.right() + LOG_FILTER_GAP;
     let pill_h = search.h;
@@ -370,43 +369,7 @@ fn draw_header(
         x = rect.right() + 4.0;
     }
 
-    // 列表标题栏右端是刷新、「⋯」和提交数；详情并排时最右侧的详情标题栏只放折叠开关，详情
-    // 收起或上下排列时开关回到列表标题栏最右，刷新在它左边。
-    let details_toggle = parts.details_toggle();
-    let hovered = app.pointer.hover == Hover::Log(LogTarget::DetailsToggle);
-    let details_on =
-        app.state.log_details.unwrap_or(true) && parts.details.w > 0.0 && parts.details.h > 0.0;
-    draw_button(
-        frame,
-        p,
-        details_toggle,
-        details_toggle,
-        hovered,
-        details_on,
-    );
-    let ink = if hovered || details_on {
-        p.text
-    } else {
-        p.text_muted
-    };
-    icons::panel(
-        frame,
-        center(details_toggle),
-        !parts.stacked,
-        ink,
-        details_toggle,
-    );
-    hits.push((details_toggle, LogTarget::DetailsToggle));
-    let refresh = parts.refresh_button();
-    let hovered = app.pointer.hover == Hover::Log(LogTarget::Refresh);
-    draw_button(frame, p, refresh, parts.list_header, hovered, false);
-    icons::refresh(frame, center(refresh), p.text_muted, refresh);
-    hits.push((refresh, LogTarget::Refresh));
-    let options = parts.columns_button();
-    let hovered = app.pointer.hover == Hover::Log(LogTarget::Columns);
-    draw_button(frame, p, options, parts.list_header, hovered, false);
-    icons::more(frame, center(options), p.text_muted, options);
-    hits.push((options, LogTarget::Columns));
+    draw_details_header(app, frame, view, parts, hits);
     let count = view.commits.len();
     let more = if view.complete { "" } else { "+" };
     // 重新读取时列表仍为旧数据（`stale`），超过 `LOADING_DELAY`（300 ms）仍未返回才显示正在刷新；
@@ -426,7 +389,7 @@ fn draw_header(
         t!("git-log-commit-count", count = count, more = more)
     };
     let note_w = frame.measure(Font::ui(app.fonts.ui_small), &note);
-    let mut note_x = options.x - 10.0 - note_w;
+    let mut note_x = parts.list_header.right() - 10.0 - note_w;
     // 提交数与左边的各项挤在一起时不画。
     if x + 8.0 <= note_x {
         ui_text_small(frame, app, note_x, header, &note, p.text_dim, header);
@@ -449,6 +412,125 @@ fn draw_header(
             hits.push((rect, LogTarget::ClearFilters));
         }
     }
+}
+
+/// 绘制最左侧贯通全高的竖向工具栏：右侧 `1px` 分隔线，内容超出面板高度时支持滚轮滚动，
+/// 返回最大滚动距离（逻辑像素）。
+fn draw_rail(
+    app: &App,
+    frame: &mut Frame<'_>,
+    parts: &LogParts,
+    hits: &mut Vec<(Rect, LogTarget)>,
+) -> f32 {
+    let rail = parts.rail;
+    if rail.w < 24.0 || rail.h < 24.0 {
+        return 0.0;
+    }
+    let p = &*app.palette;
+    frame.rect(
+        Rect::new(rail.right() - 1.0, rail.y, 1.0, rail.h),
+        p.separator,
+    );
+    let clip = Rect::new(rail.x, rail.y, (rail.w - 1.0).max(0.0), rail.h);
+    const SIZE: f32 = 24.0;
+    const GAP: f32 = 4.0;
+    const DIV_PAD: f32 = 6.0;
+    let pad_top = ((parts.header.h - SIZE) / 2.0).round();
+    let bx = rail.x + ((clip.w - SIZE) / 2.0).round();
+    let scroll = drawn_scroll(app.git.log.rail_scroll);
+    let mut y = rail.y + pad_top - scroll;
+    let branches_on = app.state.log_branches.unwrap_or(true) && parts.branches.w > 0.0;
+    let details_on =
+        app.state.log_details.unwrap_or(true) && parts.details.w > 0.0 && parts.details.h > 0.0;
+    let can_fetch = !app.git.remotes.is_empty() && app.git.branch.running.is_none();
+    let can_compare = app.log_view().and_then(|v| v.selected_oid()).is_some();
+    let can_cherry_pick = app.git.branch.running.is_none()
+        && app
+            .log_view()
+            .filter(|v| v.selected != v.head_row())
+            .and_then(|v| v.selected_oid())
+            .is_some();
+    let columns_open = app.log_columns_open();
+    let groups: &[&[LogTarget]] = &[
+        &[
+            LogTarget::Refresh,
+            LogTarget::Fetch,
+            LogTarget::CompareWorktree,
+            LogTarget::CherryPick,
+            LogTarget::Columns,
+        ],
+        &[LogTarget::BranchesToggle, LogTarget::DetailsToggle],
+        &[
+            LogTarget::LocateHead,
+            LogTarget::BranchesExpandAll,
+            LogTarget::BranchesCollapseAll,
+        ],
+    ];
+    for (g, group) in groups.iter().enumerate() {
+        if g > 0 {
+            let line_y = y + DIV_PAD - GAP;
+            frame.rect_clipped(
+                Rect::new(bx + 5.0, line_y, SIZE - 10.0, 1.0),
+                0.0,
+                p.separator,
+                clip,
+            );
+            y = line_y + 1.0 + DIV_PAD;
+        }
+        for &target in *group {
+            let rect = Rect::new(bx, y, SIZE, SIZE);
+            let visible = rect.intersect(clip);
+            if visible.h > 0.0 {
+                let enabled = match target {
+                    LogTarget::Fetch => can_fetch,
+                    LogTarget::CompareWorktree => can_compare,
+                    LogTarget::CherryPick => can_cherry_pick,
+                    LogTarget::BranchesExpandAll | LogTarget::BranchesCollapseAll => branches_on,
+                    _ => true,
+                };
+                let hovered = enabled && app.pointer.hover == Hover::Log(target);
+                let active = match target {
+                    LogTarget::BranchesToggle => branches_on,
+                    LogTarget::DetailsToggle => details_on,
+                    LogTarget::Columns => columns_open,
+                    _ => false,
+                };
+                draw_button(frame, p, rect, clip, hovered, active);
+                let ink = if !enabled {
+                    p.text_dim.alpha(p.text_dim.a * 0.5)
+                } else if hovered || active {
+                    p.text
+                } else {
+                    p.text_muted
+                };
+                let c = center(rect);
+                match target {
+                    LogTarget::Refresh if app.git.log.refreshing.is_some() => {
+                        icons::refresh_turned(frame, c, icons::spin_turn(), ink, clip);
+                    }
+                    LogTarget::Refresh => icons::refresh(frame, c, ink, clip),
+                    LogTarget::Fetch => icons::download(frame, c, ink, clip),
+                    LogTarget::CompareWorktree => icons::compare(frame, c, ink, clip),
+                    LogTarget::CherryPick => {
+                        icons::framed(frame, icons::Icon::Cherry, c, ink, clip)
+                    }
+                    LogTarget::Columns => icons::more(frame, c, ink, clip),
+                    LogTarget::BranchesToggle => icons::sidebar(frame, c, branches_on, ink, clip),
+                    LogTarget::DetailsToggle => {
+                        icons::details_panel(frame, c, parts.stacked, details_on, ink, clip)
+                    }
+                    LogTarget::LocateHead => icons::locate(frame, c, ink, clip),
+                    LogTarget::BranchesExpandAll => icons::fold_files(frame, c, false, ink, clip),
+                    LogTarget::BranchesCollapseAll => icons::fold_files(frame, c, true, ink, clip),
+                    _ => {}
+                }
+                hits.push((visible, target));
+            }
+            y += SIZE + GAP;
+        }
+    }
+    let content = (y - GAP + pad_top) - (rail.y - scroll);
+    (content - rail.h).max(0.0)
 }
 
 /// 文件历史标题栏中显示所查看文件的标签：文字和宽度；不是文件历史时为 `None`。
@@ -492,6 +574,7 @@ fn draw_divider(
 /// 筛选下拉 `pill` 的目标、名字，以及是否在按它筛选。
 fn pill_info(pill: LogPill, query: &LogQuery) -> (LogTarget, &'static str, bool) {
     let (name, on) = match pill {
+        LogPill::Repo => (t!("git-log-filter-repo"), false),
         LogPill::Branch => (
             t!("git-log-filter-branch"),
             !query.branches.is_empty() || query.branch_scope != BranchScope::All,
@@ -504,8 +587,8 @@ fn pill_info(pill: LogPill, query: &LogQuery) -> (LogTarget, &'static str, bool)
 }
 
 /// 本帧标题栏的各个筛选下拉：值（例如「全部」「张伟」「最近 7 天」）和按文字量出的宽度，交给
-/// 过渡（`LogState::pills`）。文件历史只看那一个文件，没有「路径」。`compact` 时只写名字，
-/// 是否在按它筛选由底色表示。
+/// 过渡（`LogState::pills`）。文件历史只看那一个文件，没有「路径」和「仓库」；多仓库时在最左
+/// 显示「仓库」下拉切换主仓与子仓。`compact` 时只写名字，是否在按它筛选由底色表示。
 fn log_pills(
     app: &App,
     frame: &mut Frame<'_>,
@@ -515,6 +598,7 @@ fn log_pills(
     let all = t!("git-log-filter-all");
     let size = app.fonts.ui_small;
     let value = |pill| match pill {
+        LogPill::Repo => app.git_current_repository_name(),
         LogPill::Branch => match (query.branches.as_slice(), query.branch_scope) {
             ([], BranchScope::All) => all.to_owned(),
             ([], BranchScope::Local) => t!("git-log-filter-local").to_owned(),
@@ -538,8 +622,11 @@ fn log_pills(
             many => t!("git-log-filter-paths", count = many.len()),
         },
     };
-    let pills = LogPill::ALL.into_iter();
-    let pills = pills.filter(|p| *p != LogPill::Path || query.path.is_none());
+    let pills = LogPill::ALL.into_iter().filter(|p| match p {
+        LogPill::Repo => query.path.is_none() && app.git.repositories.len() >= 2,
+        LogPill::Path => query.path.is_none(),
+        _ => true,
+    });
     pills
         .map(|pill| {
             let text = if compact { String::new() } else { value(pill) };
@@ -721,7 +808,6 @@ fn draw_list(
     } else {
         author_x - 12.0
     };
-    let spill_end = list.right() - SCROLLBAR_HIT - 4.0;
     let compact_remote = app.git.remotes.len() <= 1;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -729,9 +815,10 @@ fn draw_list(
     // 键盘焦点位于详情的文件列表时，选中的提交铺无焦点时的底色。
     let focused = app.focus == app.log_focus() && app.git.log.file.is_none();
     // 高亮选中提交所在的线，其他线淡化。比较两个版本时两端不在同一条线上，不高亮。鼠标指向
-    // 一条线时高亮该线：点击后沿该线跳转，高亮用于提示跳转目标。
+    // 一条线或其上的圆点时高亮该线，沿连线移动经过圆点时不闪烁。
     let line = match app.pointer.hover {
         Hover::Log(LogTarget::Line(_, l)) => Some(l),
+        Hover::Log(LogTarget::Dot(r)) => view.graph.get(r).map(|g| g.line),
         _ => view
             .selected
             .filter(|_| view.compare.is_none())
@@ -781,6 +868,7 @@ fn draw_list(
             app.pointer.hover,
             Hover::Log(
                 LogTarget::Row(r)
+                    | LogTarget::Dot(r)
                     | LogTarget::Avatar(r)
                     | LogTarget::RefBadge(r, _)
                     | LogTarget::RefsMore(r)
@@ -816,62 +904,33 @@ fn draw_list(
         }
 
         // 说明从提交图右侧的同一列开始。独立分支列开启时徽章固定排在独立列内；默认内联模式下
-        // 徽章靠右排在说明区末尾，悬停行（或完整引用弹窗锚定在此行）时若说明或徽章有截短，
-        // 同步扩展到 `spill_end` 释放更多宽度展示完整分支名与提交说明。
+        // 徽章靠右排在说明区末尾。悬停行时不左右撑开移动徽章，截断的说明和徽章通过悬停提示与
+        // 「+N」引用弹窗查看完整内容。
         let x = text_x;
         let full = frame.measure(Font::ui(app.fonts.ui), &commit.subject);
-        let popover_here = app
-            .git
-            .log
-            .refs_popover
-            .as_ref()
-            .is_some_and(|p| p.oid == commit.oid);
         let refs = badges(p, commit, compact_remote);
         let merge = commit.parents.len() > 1;
         let color = if merge { p.text_muted } else { p.text };
 
-        let (fitted, badges_x, end, row_end, spill) = if refs_col {
+        let (fitted, badges_x, end, row_end) = if refs_col {
             let col_pad = 8.0;
             let col_room = (refs_col_w - col_pad).max(0.0);
             let fitted = fit_badges(app, frame, &refs, col_room);
-            let badges_left = refs_x + col_pad;
-            let expand = hovered || popover_here;
-            if expand && fitted != refs {
-                let expanded_room = (spill_end - badges_left).max(col_room);
-                let expanded = fit_badges(app, frame, &refs, expanded_room);
-                (expanded, badges_left, subject_end, spill_end, true)
-            } else if expand && x + full > subject_end && refs.is_empty() {
-                // 该行没有分支标签时，悬停可直接向右展开长提交说明，不被空的独立分支列截断。
-                (fitted, spill_end, spill_end, spill_end, true)
-            } else {
-                (fitted, badges_left, subject_end, author_x - 12.0, false)
-            }
+            (fitted, refs_x + col_pad, subject_end, author_x - 12.0)
         } else {
-            let layout_inline = |frame: &mut Frame<'_>, right: f32| {
-                let spare = right - text_x - full - BADGE_GAP * 2.0;
-                let room = ((right - text_x) * BADGE_SHARE).max(spare).max(0.0);
-                let fitted = fit_badges(app, frame, &refs, room);
-                let bw = badges_width(app, frame, &fitted);
-                let gap = if fitted.is_empty() {
-                    0.0
-                } else {
-                    BADGE_GAP * 2.0
-                };
-                (fitted, bw, gap)
-            };
-            let (fitted, bw, gap) = layout_inline(frame, subject_end);
-            let spill =
-                (hovered || popover_here) && (x + full + gap + bw > subject_end || fitted != refs);
-            if spill {
-                let (fitted, bw, gap) = layout_inline(frame, spill_end);
-                let bx = spill_end - bw;
-                (fitted, bx, bx - gap, spill_end, true)
+            let spare = subject_end - text_x - full - BADGE_GAP * 2.0;
+            let room = ((subject_end - text_x) * BADGE_SHARE).max(spare).max(0.0);
+            let fitted = fit_badges(app, frame, &refs, room);
+            let bw = badges_width(app, frame, &fitted);
+            let gap = if fitted.is_empty() {
+                0.0
             } else {
-                let bx = subject_end - bw;
-                (fitted, bx, bx - gap, subject_end, false)
-            }
+                BADGE_GAP * 2.0
+            };
+            let bx = subject_end - bw;
+            (fitted, bx, bx - gap, subject_end)
         };
-        if spill && x + full > end {
+        if hovered && x + full > end {
             *clipped = Some(i);
         }
         let badge_clip = Rect::new(list.x, y, row_end - list.x, lh).intersect(list);
@@ -896,19 +955,17 @@ fn draw_list(
         }
         ui_text(frame, app, x, row, &subject, color, clip);
 
-        if !spill {
-            draw_author_and_time(
-                app,
-                frame,
-                commit,
-                (author_x, (date_x, date_w), hash_x, row, show),
-                columns,
-                now,
-                list,
-                hits,
-                i,
-            );
-        }
+        draw_author_and_time(
+            app,
+            frame,
+            commit,
+            (author_x, (date_x, date_w), hash_x, row, show),
+            columns,
+            now,
+            list,
+            hits,
+            i,
+        );
         hits.push((band.intersect(list), LogTarget::Row(i)));
     }
     // 重新读取超过 `LOADING_DELAY` 仍未返回时，重取之前的提交按 `STALE_ALPHA` 淡化（盖一层底色），
@@ -930,13 +987,14 @@ fn draw_list(
             frame.rect(Rect::new(list.right() - 1.0, top, 1.0, h), p.separator);
         }
     }
-    // 作者一列的左边缘：左右拖动改宽度，悬停、拖动时画一道强调色的竖线。
+    // 作者一列的左边缘：放在列间空隙中点（距头像 6px），避免悬停/拖动时高亮线紧贴头像。
     if columns.author.is_some() {
-        let edge = Rect::new(author_x - 4.0, list.y, 8.0, list.h);
+        let divider_x = author_x - 6.0;
+        let edge = Rect::new(divider_x - 4.0, list.y, 8.0, list.h);
         let active =
             app.log_column_dragging() || app.pointer.hover == Hover::Log(LogTarget::AuthorEdge);
         if active {
-            frame.rect(Rect::new(author_x - 1.0, list.y, 2.0, list.h), p.accent);
+            frame.rect(Rect::new(divider_x - 1.0, list.y, 2.0, list.h), p.accent);
         }
         hits.insert(0, (edge, LogTarget::AuthorEdge));
     }

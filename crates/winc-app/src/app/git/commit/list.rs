@@ -21,12 +21,22 @@ pub(crate) struct CommitOverflow {
 }
 
 impl CommitRows {
+    /// 可见文件的行号和它在仓库状态中的下标，按显示顺序。
+    fn visible_files(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.iter()
+            .enumerate()
+            .filter_map(|(row, item)| match item {
+                CommitRow::File { index, .. } => Some((row, *index)),
+                _ => None,
+            })
+    }
+
     /// 返回文件在首选组中的可见行，该组不可见时取第一行。
     fn file_row(&self, index: usize, preferred: Option<CommitGroup>) -> Option<usize> {
         let rows = self.file_rows.get(index)?;
         preferred
-            .and_then(|group| rows[group.index()])
-            .or_else(|| rows.iter().flatten().copied().min())
+            .and_then(|group| rows.iter().find(|&&(g, _)| g == group).map(|&(_, r)| r))
+            .or_else(|| rows.iter().map(|&(_, r)| r).min())
     }
 }
 
@@ -173,15 +183,17 @@ impl App {
             return false;
         }
         let preferred = self.commit_preferred_group(&entry.path);
-        let staging = self.git.commit.staging();
+        let root = self.git.root.as_deref();
         let selected = rows
             .file_row(index, preferred)
             .and_then(|r| rows.group_of(r))
-            .or_else(|| preferred.filter(|g| g.holds(entry, staging)))
+            .or_else(|| preferred.filter(|&g| self.git.commit.group_holds(root, g, entry)))
             .or_else(|| {
-                CommitGroup::ALL
+                self.git
+                    .commit
+                    .groups_for(root)
                     .into_iter()
-                    .find(|g| g.holds(entry, staging))
+                    .find(|&g| self.git.commit.group_holds(root, g, entry))
             });
         selected == Some(group)
     }
@@ -220,7 +232,9 @@ impl App {
             _ if entry.conflicted() => DiffKind::Whole,
             CommitGroup::Staged => DiffKind::Staged,
             CommitGroup::Changes => DiffKind::Unstaged,
-            CommitGroup::Conflicts | CommitGroup::Untracked => DiffKind::Whole,
+            CommitGroup::Conflicts | CommitGroup::Custom(_) | CommitGroup::Untracked => {
+                DiffKind::Whole
+            }
         }
     }
 
@@ -230,11 +244,8 @@ impl App {
             return Vec::new();
         };
         self.commit_rows()
-            .iter()
-            .filter_map(|r| match r {
-                CommitRow::File { index, .. } => Some(status.entries[*index].path.clone()),
-                _ => None,
-            })
+            .visible_files()
+            .map(|(_, index)| status.entries[index].path.clone())
             .collect()
     }
 
@@ -245,13 +256,8 @@ impl App {
             return Vec::new();
         };
         let rows = self.commit_rows();
-        (rows.iter().enumerate())
-            .filter_map(|(row, r)| match r {
-                CommitRow::File { index, .. } => {
-                    Some((status.entries[*index].path.clone(), rows.group_of(row)))
-                }
-                _ => None,
-            })
+        rows.visible_files()
+            .map(|(row, index)| (status.entries[index].path.clone(), rows.group_of(row)))
             .collect()
     }
 
@@ -628,9 +634,9 @@ impl App {
         // 目录排在其子目录之前，因此最后一个包含该文件的行即最内层。
         rows.iter().rposition(|row| match row {
             CommitRow::File { index: i, .. } => *i == index,
-            CommitRow::Group(group) => group.holds(entry, self.git.commit.staging()),
+            CommitRow::Group(group) => self.git.commit.group_holds(Some(root), *group, entry),
             CommitRow::Dir { group, dir, .. } => {
-                group.holds(entry, self.git.commit.staging())
+                self.git.commit.group_holds(Some(root), *group, entry)
                     && entry.path.starts_with(root.join(dir))
             }
         })
@@ -710,6 +716,31 @@ impl App {
         true
     }
 
+    /// 聚焦改动列表，沿用已有选区；没有选区时预览第一个可见文件。
+    pub(in crate::app) fn focus_commit_list(&mut self) {
+        self.show_commit_sidebar();
+        self.ime.field_preedit.clear();
+        self.set_focus(Focus::CommitList);
+        self.request_redraw();
+        if self.other_selection().is_some() {
+            return;
+        }
+        self.unfold_current_section();
+        let Some(status) = &self.git.status else {
+            return;
+        };
+        let selected = self.git.commit.selected.as_deref();
+        if selected.is_some_and(|path| status.entries.iter().any(|e| e.path == path)) {
+            self.reveal_commit_selection();
+        } else {
+            let rows = self.commit_rows();
+            if let Some((row, index)) = rows.visible_files().next() {
+                let path = status.entries[index].path.clone();
+                self.select_commit_file_in(path, rows.group_of(row));
+            }
+        }
+    }
+
     /// 处理改动列表中的按键。
     ///
     /// `↑` `↓` 选择并预览，`Home` `End` 移到第一个、最后一个文件，`PageUp` `PageDown` 翻页，
@@ -729,15 +760,7 @@ impl App {
         let Some(status) = self.git.status.as_ref() else {
             return;
         };
-        // 各文件在 `rows` 中的行号及其在状态中的下标。
-        let files: Vec<(usize, usize)> = rows
-            .iter()
-            .enumerate()
-            .filter_map(|(r, row)| match row {
-                CommitRow::File { index, .. } => Some((r, *index)),
-                _ => None,
-            })
-            .collect();
+        let files: Vec<_> = rows.visible_files().collect();
         let at = self.git.commit.selected.as_deref().and_then(|path| {
             let index = status.entries.iter().position(|e| e.path == path)?;
             let row = rows.file_row(index, self.commit_preferred_group(path))?;

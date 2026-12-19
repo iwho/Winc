@@ -22,23 +22,23 @@ fn over(app: &App, line: usize, col: usize) -> (f32, f32) {
     let t = app.layout.text;
     let doc = app.editor.active().unwrap();
     (
-        t.x + TEXT_PAD - doc.scroll_x + (col as f32 + 0.5) * app.metrics.cell,
+        {
+            let axis = app.metrics.text_x(t.x + TEXT_PAD - doc.scroll_x);
+            let at = |c| axis.x(doc.col_to_x(line, c, app.editor.active_tab_width()));
+            (at(col) + at(col + 1)) / 2.0
+        },
         t.y + ((line as f64 - doc.scroll_line) as f32 + 0.5) * app.fonts.line_height,
     )
 }
 
 /// 第 `line` 行第 `col` 列之前的字符边界的窗口坐标。
 fn before(app: &App, line: usize, col: usize) -> (f32, f32) {
-    let (x, y) = over(app, line, col);
-    (x - app.metrics.cell / 2.0, y)
-}
-
-fn text(app: &App) -> String {
-    app.editor
-        .active()
-        .unwrap()
-        .text_range(0, usize::MAX)
-        .unwrap()
+    let doc = app.editor.active().unwrap();
+    let x = doc.col_to_x(line, col, app.editor.active_tab_width());
+    let axis = app
+        .metrics
+        .text_x(app.layout.text.x + TEXT_PAD - doc.scroll_x);
+    (axis.x(x), over(app, line, col).1)
 }
 
 fn selected(app: &App) -> (usize, usize) {
@@ -110,5 +110,31 @@ fn a_drag_ends_when_its_document_changes_by_any_path() {
     app.on_mouse_move(from.0, from.1);
     assert_eq!(app.pointer.drag, Drag::None);
     assert_eq!(app.editor.active().unwrap().selection, fresh);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 按下鼠标后再按住 `⇧⌥` 拖选改为列选择，松开后回到从按下处开始的普通选区。
+#[test]
+fn holding_shift_alt_during_a_drag_switches_between_columns_and_a_plain_selection() {
+    use winit::keyboard::ModifiersState;
+    let (mut app, dir) = drag_app("text-drag-columns", false);
+    app.pointer.last_click = None;
+    let start = over(&app, 1, 0);
+    let end = over(&app, 0, 6);
+    app.on_mouse_move(start.0, start.1);
+    app.on_mouse_down(MouseButton::Left);
+    app.on_mouse_move(end.0, end.1);
+    let plain = selected(&app);
+    assert_eq!(plain, (6, 15));
+
+    app.pointer.modifiers = ModifiersState::SHIFT | ModifiersState::ALT;
+    app.text_drag_modifiers_changed();
+    assert_eq!(app.editor.active().unwrap().selections().0.len(), 2);
+
+    app.pointer.modifiers = ModifiersState::empty();
+    app.text_drag_modifiers_changed();
+    assert!(!app.editor.active().unwrap().has_cursors());
+    assert_eq!(selected(&app), plain);
+    app.on_mouse_up(MouseButton::Left);
     let _ = std::fs::remove_dir_all(&dir);
 }

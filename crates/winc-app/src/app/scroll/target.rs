@@ -48,6 +48,8 @@ pub(crate) enum ScrollTarget {
     LogDetails,
     /// 日志左侧的分支面板。
     LogBranches,
+    /// 日志最左侧竖向工具栏。
+    LogRail,
     /// Git 面板中日志的提交列表（面板模式）；编辑区模式下提交列表按编辑区的文档滚动。
     GitPanel,
     /// 从日志打开的差异左侧的文件栏。
@@ -120,6 +122,7 @@ impl App {
                 ScrollTarget::Dialog
             };
         }
+        let on_picker = self.overlays.picker.open && l.picker.contains(x, y);
         let x = if self.in_merge_pane(x, y) {
             l.text.x
         } else {
@@ -135,6 +138,10 @@ impl App {
                 ScrollTarget::Blocked
             };
         }
+        // 快速打开面板浮在 Git 面板、编辑区和侧栏之上：先于它们判断。
+        if on_picker {
+            return ScrollTarget::Picker;
+        }
         if !self.overlays.picker.open
             && self
                 .terminal_find_bar()
@@ -145,7 +152,9 @@ impl App {
         // Git 面板最大化时盖在侧栏、编辑区和终端上面：先于它们判断。
         if self.in_git_panel(x, y) {
             let parts = self.log_parts();
-            return if parts.details.contains(x, y) {
+            return if parts.rail.contains(x, y) {
+                ScrollTarget::LogRail
+            } else if parts.details.contains(x, y) {
                 ScrollTarget::LogDetails
             } else if parts.branches.contains(x, y) {
                 ScrollTarget::LogBranches
@@ -162,9 +171,8 @@ impl App {
             .and_then(|at| self.terminal_group_cards().get(at).copied())
             .unwrap_or(l.terminal);
         let terminal_header = group.y + crate::app::terminal::header_height(group);
-        let on_picker = self.overlays.picker.open && l.picker.contains(x, y);
         // 查找条浮在编辑区之上，滚轮落在有多行文字的输入框上时滚动输入框。
-        if !on_picker && l.search.contains(x, y) {
+        if l.search.contains(x, y) {
             let replace = match self.field_at(x, y) {
                 Some(Focus::Search) => Some(false),
                 Some(Focus::Replace) => Some(true),
@@ -179,9 +187,7 @@ impl App {
                 return ScrollTarget::FindField(replace);
             }
         }
-        if on_picker {
-            ScrollTarget::Picker
-        } else if l.tabs.contains(x, y) {
+        if l.tabs.contains(x, y) {
             ScrollTarget::Tabs
         } else if self.commit_shown() && self.commit_parts().message.contains(x, y) {
             ScrollTarget::CommitMessage
@@ -205,6 +211,8 @@ impl App {
             ScrollTarget::Results
         } else if l.sidebar.contains(x, y) || self.in_tree_overflow(x, y) {
             ScrollTarget::Tree
+        } else if self.log_active() && self.log_parts().rail.contains(x, y) {
+            ScrollTarget::LogRail
         } else if self.log_active() && self.log_parts().details.contains(x, y) {
             ScrollTarget::LogDetails
         } else if self.log_active() && self.log_parts().branches.contains(x, y) {
@@ -347,6 +355,7 @@ impl App {
             | ScrollTarget::Results
             | ScrollTarget::LogDetails
             | ScrollTarget::LogBranches
+            | ScrollTarget::LogRail
             | ScrollTarget::LogFiles => self.scroll_pane_by(target, dy),
         }
         if target.moves_rows() {
@@ -392,6 +401,7 @@ impl App {
                 view.map(|view| view.details_scroll)
             }
             ScrollTarget::LogBranches => Some(self.git.log.branches_scroll),
+            ScrollTarget::LogRail => Some(self.git.log.rail_scroll),
             ScrollTarget::LogFiles => Some(self.git.log.files.scroll),
             ScrollTarget::Markdown => self
                 .preview
@@ -423,6 +433,7 @@ impl App {
             }
             ScrollTarget::LogDetails => self.git.log.details_max,
             ScrollTarget::LogBranches => self.git.log.branches_max,
+            ScrollTarget::LogRail => self.git.log.rail_max,
             ScrollTarget::LogFiles => self.git.log.files.max,
             ScrollTarget::Markdown => self.preview.markdown.max_scroll(),
             ScrollTarget::Pdf => self.preview.pdf.max_scroll(),
@@ -464,6 +475,7 @@ impl App {
                 }
             }
             ScrollTarget::LogBranches => self.git.log.branches_scroll = scroll,
+            ScrollTarget::LogRail => self.git.log.rail_scroll = scroll,
             ScrollTarget::LogFiles => self.git.log.files.scroll = scroll,
             ScrollTarget::Markdown => self.preview.markdown.set_scroll(scroll),
             ScrollTarget::Pdf => self.preview.pdf.scroll = scroll,

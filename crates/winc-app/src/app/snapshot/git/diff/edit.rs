@@ -59,9 +59,13 @@ fn the_inline_layout_can_be_toggled_and_edits_only_new_lines() {
         let parts = parts(app);
         let y =
             parts.body.y + ((index as f64 - doc.scroll_line) as f32 + 0.5) * app.fonts.line_height;
-        let x = parts.panes[RIGHT].text.x
-            + crate::app::diff::DIFF_TEXT_PAD
-            + app.metrics.cell * col as f32;
+        let view = doc.diff.as_deref().unwrap();
+        let (side, row) = view.unified_row(index).unwrap();
+        let line = view.line_at(side, row).unwrap();
+        let axis = app
+            .metrics
+            .text_x(parts.panes[RIGHT].text.x + crate::app::diff::DIFF_TEXT_PAD - doc.scroll_x);
+        let x = axis.x(view.row_x_units(side, line, col, app.editor.active_tab_width()));
         (x, y)
     };
     // 点击旧行：只读，光标位于左侧。
@@ -70,7 +74,7 @@ fn the_inline_layout_can_be_toggled_and_edits_only_new_lines() {
     assert!(app.over_diff_text(old.0, old.1));
     click(&mut app, old);
     let diff = app.editor.active().unwrap().diff.as_deref().unwrap();
-    assert!(!diff.editing);
+    assert!(diff.editing.is_none());
     assert_eq!(diff.read_caret().map(|c| c.0), Some(LEFT));
     // 选中、复制的是旧行的内容。
     app.pointer.last_click = None;
@@ -84,7 +88,7 @@ fn the_inline_layout_can_be_toggled_and_edits_only_new_lines() {
     assert!(app.over_diff_editable(new.0, new.1));
     click(&mut app, new);
     let diff = app.editor.active().unwrap().diff.as_deref().unwrap();
-    assert!(diff.editing);
+    assert!(diff.editing.is_some());
     assert!(app.diff_edit_text("X"));
     let source = app
         .editor

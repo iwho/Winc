@@ -93,6 +93,39 @@ impl State {
     }
 }
 
+/// 持久保存的语言服务器许可与项目级自动启动例外。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LspState {
+    /// 用户允许自动启动的项目、可执行文件、参数和项目选项摘要（如有）的标识。
+    pub approved: Vec<String>,
+    /// 不再自动启动或询问的项目，不影响正在运行的服务器。
+    pub ignored: Vec<PathBuf>,
+    /// 用户明确停用的项目：停止现有服务器并禁止自动启动，直到用户重新启用。
+    pub disabled: Vec<PathBuf>,
+}
+
+impl LspState {
+    /// 不自动启动或询问的项目，包含已停用的项目。
+    pub fn excluded_roots(&self) -> impl Iterator<Item = &Path> {
+        self.ignored
+            .iter()
+            .chain(&self.disabled)
+            .map(PathBuf::as_path)
+    }
+
+    /// 项目禁止自动启动及启用提示时返回真。
+    #[must_use]
+    pub fn excludes(&self, root: &Path) -> bool {
+        self.excluded_roots().any(|path| path == root)
+    }
+
+    /// 项目被明确停用时返回真。
+    #[must_use]
+    pub fn is_disabled(&self, root: &Path) -> bool {
+        self.disabled.iter().any(|path| path == root)
+    }
+}
+
 /// 由程序维护的运行状态：最近目录、各目录的现场和项目工具选择。
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct State {
@@ -104,12 +137,8 @@ pub struct State {
     pub agent_usage: BTreeMap<String, AgentUsage>,
     /// 自定义的 Agent 工作区标签名，按工作区根目录保存。
     pub workspace_tab_names: BTreeMap<PathBuf, String>,
-    /// 用户启用过的语言服务器，每项是项目根目录、可执行文件和参数组成的标识。
-    ///
-    /// 语言服务器可能运行项目中的代码；只有列在这里的服务器才能不经询问自动启动。
-    pub lsp_approved: Vec<String>,
-    /// 已关闭语言服务器启用提示的项目根目录。
-    pub lsp_ignored: Vec<PathBuf>,
+    /// 启动时读取的语言服务器许可。
+    pub lsp: LspState,
     /// 最近打开的目录，最新的在前，不重复。
     pub recent: Vec<PathBuf>,
     /// 最近打开的文件，最新的在前，不重复；所有窗口共用。
@@ -173,11 +202,19 @@ pub struct State {
     ///
     /// 在提交按钮的菜单中逐个仓库打开；所有窗口共用，下次启动沿用。
     pub sign_off_repos: Vec<PathBuf>,
+    /// 各仓库收藏的 Git 分支：键为仓库根目录，值为 `(是否远程, 分支名)` 列表；所有窗口共用，
+    /// 下次启动沿用。
+    pub favorite_branches: BTreeMap<PathBuf, Vec<(bool, String)>>,
+    /// 各仓库的自定义本地变更列表与勾选式提交下的勾选状态；键为仓库根目录，仅保存在本机。
+    pub changelists: BTreeMap<PathBuf, RepoChangelists>,
     /// PDF 预览是否隐藏页面缩略图栏；默认显示。所有窗口共用，下次启动沿用。
     pub pdf_thumbnails_hidden: bool,
     /// Markdown 预览左侧的标题列表是否钉住、一直展开；默认只在鼠标停留时展开。所有窗口共用，
     /// 下次启动沿用。
     pub markdown_toc_pinned: bool,
+    /// Markdown 预览与实时编辑的代码块是否关闭自动换行、改为横向滚动；默认开启自动换行。
+    /// 所有窗口共用，下次启动沿用。
+    pub markdown_code_nowrap: bool,
     /// 用户最近选择的语言（语言的标识），最近的在前，至多 [`State::RECENT_LANGUAGES`] 种。
     pub recent_languages: Vec<String>,
     /// 侧栏宽度（逻辑像素）；`None` 表示没有调整过。所有视图、窗口和仓库共用，下次启动沿用。
@@ -188,6 +225,8 @@ pub struct State {
     pub preview_modes: BTreeMap<String, String>,
     /// 上次关闭的窗口的大小和位置；没有记录时为 `None`。
     pub window: Option<WindowFrame>,
+    /// 上次关闭的独立设置窗口的大小和位置；没有记录时为 `None`。
+    pub settings_window: Option<WindowFrame>,
     /// 上次运行的程序的版本号（如 `0.1.626`）；没有记录时为 `None`。启动时与当前版本比较，
     /// 得知这是否为更新之后的第一次启动。
     pub version: Option<String>,
@@ -221,7 +260,7 @@ pub struct State {
     plugin_trees: BTreeMap<String, String>,
     /// 从 Git 安装的插件的更新检查时间和结果。
     plugin_updates: PluginUpdates,
-    /// 用户是否同意从 GitHub 加载社区插件列表。
+    /// 用户是否同意从 Winc 官方获取插件列表。
     pub community_plugins_allowed: bool,
     /// 插件运行时输入的按项目记住值，最近使用的项目在前，最多 [`MAX_PLUGIN_INPUT_PROJECTS`] 项。
     plugin_inputs: Vec<PluginProjectInputs>,
@@ -545,7 +584,7 @@ impl State {
             vim_searches,
             ..State::default()
         };
-        state.lsp_approved = root
+        state.lsp.approved = root
             .get("lspApproved")
             .and_then(Json::as_array)
             .unwrap_or_default()
@@ -553,14 +592,17 @@ impl State {
             .filter_map(Json::as_str)
             .map(str::to_owned)
             .collect();
-        state.lsp_ignored = root
-            .get("lspIgnored")
-            .and_then(Json::as_array)
-            .unwrap_or_default()
-            .iter()
-            .filter_map(Json::as_str)
-            .map(PathBuf::from)
-            .collect();
+        let project_paths = |key| {
+            root.get(key)
+                .and_then(Json::as_array)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(Json::as_str)
+                .map(PathBuf::from)
+                .collect()
+        };
+        state.lsp.ignored = project_paths("lspIgnored");
+        state.lsp.disabled = project_paths("lspDisabled");
         // 目录的现场：没有记目录的不认。
         let folder_session = |value: &Json, earlier: &mut Vec<_>| {
             let folder = value.get("folder")?.as_str().filter(|f| !f.is_empty())?;
@@ -643,6 +685,8 @@ impl State {
         }
         state.markdown_toc_pinned =
             root.get("markdownTocPinned").and_then(Json::as_bool) == Some(true);
+        state.markdown_code_nowrap =
+            root.get("markdownCodeNowrap").and_then(Json::as_bool) == Some(true);
         state.vim_keys_noticed = root.get("vimKeysNoticed").and_then(Json::as_bool) == Some(true);
         state.recent_languages = (root.get("recentLanguages").and_then(Json::as_array))
             .unwrap_or_default()
@@ -663,6 +707,10 @@ impl State {
             .get("window")
             .and_then(Json::as_object)
             .and_then(window_frame);
+        state.settings_window = root
+            .get("settingsWindow")
+            .and_then(Json::as_object)
+            .and_then(window_frame);
         state.setup_pending = root.get("setupPending").and_then(Json::as_bool) == Some(true);
         state.version = root
             .get("version")
@@ -680,6 +728,8 @@ impl State {
                 state.sign_off_repos.push(path);
             }
         }
+        state.favorite_branches = favorite_branches(root.get("favoriteBranches"));
+        state.changelists = changelists::read_changelists(root.get("changelists"));
 
         // 旧格式只记单个 `session`，即上次退出时的目录。
         if let Some(old) =
@@ -761,11 +811,12 @@ impl State {
             Json::Array(self.recent.iter().map(path).collect()),
         )];
 
-        if !self.lsp_approved.is_empty() {
+        if !self.lsp.approved.is_empty() {
             fields.push((
                 "lspApproved",
                 Json::Array(
-                    self.lsp_approved
+                    self.lsp
+                        .approved
                         .iter()
                         .cloned()
                         .map(Json::String)
@@ -773,11 +824,13 @@ impl State {
                 ),
             ));
         }
-        if !self.lsp_ignored.is_empty() {
-            fields.push((
-                "lspIgnored",
-                Json::Array(self.lsp_ignored.iter().map(path).collect()),
-            ));
+        for (key, roots) in [
+            ("lspIgnored", &self.lsp.ignored),
+            ("lspDisabled", &self.lsp.disabled),
+        ] {
+            if !roots.is_empty() {
+                fields.push((key, Json::Array(roots.iter().map(path).collect())));
+            }
         }
         if !self.recent_files.is_empty() {
             let files = self.recent_files.iter().map(path).collect();
@@ -808,6 +861,27 @@ impl State {
                 "signOffRepos",
                 Json::Array(self.sign_off_repos.iter().map(path).collect()),
             ));
+        }
+        if !self.favorite_branches.is_empty() {
+            let repos: BTreeMap<String, Json> = (self.favorite_branches.iter())
+                .filter(|(_, items)| !items.is_empty())
+                .map(|(repo, items)| {
+                    let entries = items
+                        .iter()
+                        .map(|(remote, name)| {
+                            let prefix = if *remote { "remote:" } else { "local:" };
+                            Json::String(format!("{prefix}{name}"))
+                        })
+                        .collect();
+                    (repo.to_string_lossy().into_owned(), Json::Array(entries))
+                })
+                .collect();
+            if !repos.is_empty() {
+                fields.push(("favoriteBranches", Json::Object(repos)));
+            }
+        }
+        if let Some(json) = changelists::changelists_json(&self.changelists) {
+            fields.push(("changelists", json));
         }
         if let Some(all) = self.commit_all_repositories {
             fields.push(("commitAllRepositories", Json::Bool(all)));
@@ -865,6 +939,9 @@ impl State {
         if self.markdown_toc_pinned {
             fields.push(("markdownTocPinned", Json::Bool(true)));
         }
+        if self.markdown_code_nowrap {
+            fields.push(("markdownCodeNowrap", Json::Bool(true)));
+        }
         if self.vim_keys_noticed {
             fields.push(("vimKeysNoticed", Json::Bool(true)));
         }
@@ -891,6 +968,9 @@ impl State {
         }
         if let Some(frame) = &self.window {
             fields.push(("window", window_json(frame)));
+        }
+        if let Some(frame) = &self.settings_window {
+            fields.push(("settingsWindow", window_json(frame)));
         }
 
         let badges = self.badges.iter().map(|(folder, color)| {
@@ -1115,6 +1195,21 @@ impl State {
             .map(|&(_, fingerprint)| fingerprint)
     }
 
+    /// 返回所有已信任的 Git 仓库（路径与配置指纹），最近信任的在前。
+    pub fn trusted_repos(&self) -> &[(PathBuf, u64)] {
+        &self.trusted_repos
+    }
+
+    /// 撤销对 Git 仓库 `root` 的信任。
+    pub fn untrust_repo(&mut self, root: &Path) {
+        self.trusted_repos.retain(|(p, _)| p != root);
+    }
+
+    /// 清除全部已信任的 Git 仓库。
+    pub fn clear_trusted_repos(&mut self) {
+        self.trusted_repos.clear();
+    }
+
     /// 记下用户信任了指纹为 `fingerprint` 的 Git 仓库 `root` 配置，移到最前面。
     pub fn trust_repo(&mut self, root: &Path, fingerprint: u64) {
         self.trusted_repos.retain(|(p, _)| p != root);
@@ -1282,142 +1377,6 @@ fn vim_marks(
     marks
 }
 
-/// 编辑区拆分成的窗格：排列、各窗格的标签和前台的窗格。
-#[derive(Debug, Clone, PartialEq)]
-pub struct SessionPanes {
-    /// 窗格的排列，叶子是 `panes` 中的序号。
-    pub tree: PaneNode,
-    /// 各窗格的标签。
-    pub panes: Vec<SessionPane>,
-    /// 前台的窗格（`panes` 中的序号）。
-    pub focused: usize,
-    /// 是否展开前台窗格（其余窗格压到最小）。
-    pub expanded: bool,
-}
-
-/// 窗格排列的节点。
-#[derive(Debug, Clone, PartialEq)]
-pub enum PaneNode {
-    /// 一个窗格（`SessionPanes::panes` 中的序号）。
-    Pane(usize),
-    /// 拆成两半：`column` 为真时上下排，`share` 是前一半所占的比例。
-    Split {
-        /// 是否上下排。
-        column: bool,
-        /// 前一半所占的比例。
-        share: f32,
-        /// 前一半。
-        first: Box<PaneNode>,
-        /// 后一半。
-        second: Box<PaneNode>,
-    },
-}
-
-/// 一个窗格的标签：`Session::tabs` 中的序号，以及其中的当前标签。
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct SessionPane {
-    /// 标签，按标签栏中的顺序。
-    pub tabs: Vec<usize>,
-    /// 当前标签。
-    pub active: Option<usize>,
-}
-
-/// 读取 `"panes"`：格式不对时返回 `None`，只是不恢复拆分。
-fn read_panes(value: &Json) -> Option<SessionPanes> {
-    let object = value.as_object()?;
-    let index = |v: &Json| {
-        v.as_number()
-            .filter(|n| n.is_finite() && *n >= 0.0)
-            .map(|n| n as usize)
-    };
-    let panes = (object.get("panes")?.as_array()?.iter())
-        .map(|pane| {
-            let pane = pane.as_object()?;
-            let tabs = pane
-                .get("tabs")?
-                .as_array()?
-                .iter()
-                .filter_map(index)
-                .collect();
-            Some(SessionPane {
-                tabs,
-                active: pane.get("active").and_then(index),
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let tree = read_node(object.get("tree")?, 0)?;
-    let focused = object.get("focused").and_then(index).unwrap_or(0);
-    // 较早的 `state.json` 没有这一项，按没有展开读。
-    let expanded = object.get("expanded").and_then(Json::as_bool) == Some(true);
-    Some(SessionPanes {
-        tree,
-        panes,
-        focused,
-        expanded,
-    })
-}
-
-/// 读取窗格排列的一个节点；嵌套过深时放弃。
-fn read_node(value: &Json, depth: usize) -> Option<PaneNode> {
-    if depth > 32 {
-        return None;
-    }
-    let object = value.as_object()?;
-    if let Some(pane) = object.get("pane") {
-        let at = pane.as_number().filter(|n| n.is_finite() && *n >= 0.0)?;
-        return Some(PaneNode::Pane(at as usize));
-    }
-    let share = object.get("share")?.as_number()?.clamp(0.05, 0.95) as f32;
-    Some(PaneNode::Split {
-        column: object.get("split")?.as_str()? == "column",
-        share,
-        first: Box::new(read_node(object.get("first")?, depth + 1)?),
-        second: Box::new(read_node(object.get("second")?, depth + 1)?),
-    })
-}
-
-/// 返回写进 `state.json` 的窗格，格式见 [`read_panes`]。
-fn panes_json(panes: &SessionPanes) -> Json {
-    let pane = |p: &SessionPane| {
-        let tabs = p.tabs.iter().map(|&t| Json::Number(t as f64)).collect();
-        let mut items = vec![("tabs", Json::Array(tabs))];
-        if let Some(active) = p.active {
-            items.push(("active", Json::Number(active as f64)));
-        }
-        Json::object(items)
-    };
-    let mut items = vec![
-        ("tree", node_json(&panes.tree)),
-        ("panes", Json::Array(panes.panes.iter().map(pane).collect())),
-        ("focused", Json::Number(panes.focused as f64)),
-    ];
-    // 只在展开时写出，没有展开的现场与原来的写法相同。
-    if panes.expanded {
-        items.push(("expanded", Json::Bool(true)));
-    }
-    Json::object(items)
-}
-
-fn node_json(node: &PaneNode) -> Json {
-    match node {
-        PaneNode::Pane(at) => Json::object(vec![("pane", Json::Number(*at as f64))]),
-        PaneNode::Split {
-            column,
-            share,
-            first,
-            second,
-        } => Json::object(vec![
-            (
-                "split",
-                Json::String(if *column { "column" } else { "row" }.into()),
-            ),
-            ("share", Json::Number(f64::from(*share))),
-            ("first", node_json(first)),
-            ("second", node_json(second)),
-        ]),
-    }
-}
-
 /// 返回写进 `state.json` 的窗口大小和位置，格式见 [`window_frame`]。
 fn window_json(frame: &WindowFrame) -> Json {
     let mut window = vec![
@@ -1433,7 +1392,39 @@ fn window_json(frame: &WindowFrame) -> Json {
     Json::object(window)
 }
 
-/// 从 `state.json` 的 `window` 一节读出窗口的大小和位置；缺项或者数值不合理时为 `None`。
+/// 读取 `favoriteBranches`：每个仓库根目录对应一个字符串数组（`"local:<name>"` 或 `"remote:<name>"`）。
+fn favorite_branches(json: Option<&Json>) -> BTreeMap<PathBuf, Vec<(bool, String)>> {
+    let Some(Json::Object(repos)) = json else {
+        return BTreeMap::new();
+    };
+    repos
+        .iter()
+        .filter_map(|(repo, value)| {
+            let items = value.as_array()?;
+            let mut entries = Vec::new();
+            for item in items {
+                let Some(text) = item.as_str() else {
+                    continue;
+                };
+                let parsed = if let Some(name) = text.strip_prefix("remote:") {
+                    Some((true, name))
+                } else {
+                    text.strip_prefix("local:").map(|name| (false, name))
+                };
+                if let Some((remote, name)) = parsed
+                    && !name.is_empty()
+                {
+                    let key = (remote, name.to_owned());
+                    if !entries.contains(&key) {
+                        entries.push(key);
+                    }
+                }
+            }
+            (!repo.is_empty() && !entries.is_empty()).then(|| (PathBuf::from(repo), entries))
+        })
+        .collect()
+}
+
 /// 读取 `previewMode`：对象按种类取各自的方式，字符串用于全部种类。
 fn preview_modes(json: Option<&Json>) -> BTreeMap<String, String> {
     const KINDS: [&str; 5] = ["markdown", "svg", "table", "latex", "mermaid"];
@@ -1474,7 +1465,9 @@ use agent::{
     write_agent_usage,
 };
 mod aux_layout;
+mod changelists;
 mod chosen;
+mod panes;
 mod places;
 mod plugin_inputs;
 mod plugin_updates;
@@ -1485,12 +1478,16 @@ mod repositories;
 mod session;
 mod terminal;
 pub mod writer;
+
 pub use aux_layout::{AuxKind, AuxPanel, AuxSearch, AuxSession};
+pub use changelists::{Changelist, ChangelistNameError, RepoChangelists};
+pub use panes::{PaneNode, SessionPane, SessionPanes};
+use panes::{panes_json, read_panes};
 pub use places::{FilePlace, MAX_PLACES};
 use places::{read_file_places, write_file_places};
 pub use plugin_inputs::MAX_PLUGIN_INPUT_PROJECTS;
 pub use plugin_updates::PluginUpdate;
-pub use plugins::{ApprovalKey, PluginSource};
+pub use plugins::{ApprovalKey, PluginSource, RegistrySource, RegistryStatus};
 pub use repositories::SessionRepositories;
 use repositories::repositories_json;
 use session::read_session;

@@ -34,7 +34,16 @@ impl App {
             Setting::CopyPathSeparator
         });
         let lines: Vec<String> = if relative {
-            paths.iter().filter_map(|p| self.relative_path(p)).collect()
+            paths
+                .iter()
+                .filter_map(|p| {
+                    let path = self.relative_path(p)?;
+                    // 默认的分隔符下，WSL 发行版中的路径与发行版内的写法一致，用 `/`。
+                    let wsl = separator == winc_config::PathSeparator::Auto
+                        && winc_editor::wsl::locate_here(p).is_some();
+                    Some(if wsl { path.replace('\\', "/") } else { path })
+                })
+                .collect()
         } else {
             paths.iter().map(|p| path_to_copy(p)).collect()
         };
@@ -105,6 +114,10 @@ impl App {
     /// 解析，各系统上填入的写法相同。
     pub(in crate::app) fn find_in_folder(&mut self, path: &Path) {
         let dir = self.folder_of(path);
+        if self.search_style() == winc_config::SearchStyle::Dialog {
+            self.open_search_dialog_in_dir(dir);
+            return;
+        }
         let include = self
             .relative_path(&dir)
             .map(|relative| match cfg!(windows) {
@@ -320,11 +333,11 @@ impl App {
         };
         let (trash, paths) = (self.trash, paths.to_vec());
         let delete = move || {
-            let remove = |path: &PathBuf| match permanent || winc_backend::is_remote(path) {
-                true => winc_backend::fs::remove_all(path),
-                false => trash(path),
-            };
-            let results: Vec<std::io::Result<()>> = paths.iter().map(remove).collect();
+            if !permanent {
+                return crate::system::trash_many(paths, trash).into_iter().unzip();
+            }
+            let results: Vec<std::io::Result<()>> =
+                paths.iter().map(winc_backend::fs::remove_all).collect();
             (paths, results)
         };
         self.file_work(&first, delete, move |app, (paths, results)| {
@@ -358,19 +371,25 @@ impl App {
             return;
         }
 
+        let in_deleted = |d: &winc_editor::Document| {
+            d.path
+                .as_ref()
+                .is_some_and(|p| deleted.iter().any(|q| p.starts_with(q)))
+        };
         let ids: Vec<DocumentId> = self
             .editor
             .documents
             .iter()
-            .filter(|d| {
-                !d.is_dirty()
-                    && d.path
-                        .as_ref()
-                        .is_some_and(|p| deleted.iter().any(|q| p.starts_with(q)))
-            })
+            .filter(|d| !d.is_dirty() && in_deleted(d))
             .map(|d| d.id)
             .collect();
         self.close_documents(&ids);
+        // 有未保存修改的已打开文件未随删除关闭：立刻标记磁盘已删除，标签栏显示删除线。
+        for doc in &mut self.editor.documents {
+            if in_deleted(doc) {
+                doc.set_deleted_on_disk(true);
+            }
+        }
 
         // 选中原位置上的下一行，便于继续用 `⌘⌫` 连续删除。
         if let Some(ws) = &self.editor.workspace {
