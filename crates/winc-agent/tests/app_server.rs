@@ -307,8 +307,8 @@ fn dropping_a_live_provider_finishes_before_an_immediate_replacement() {
         &script,
         format!(
             "#!/bin/sh\nset -eu\n\
-             if ! mkdir provider.lock 2>/dev/null; then exit 1; fi\n\
-             trap 'rmdir provider.lock 2>/dev/null || true' EXIT\n\
+             if [ -f provider.pid ] && kill -0 \"$(cat provider.pid)\" 2>/dev/null; then exit 1; fi\n\
+             printf '%s\\n' \"$$\" > provider.pid\n\
              {mock}"
         ),
     )
