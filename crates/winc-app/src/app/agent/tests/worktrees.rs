@@ -105,6 +105,7 @@ fn completion_notification_restores_its_worktree_backend_and_session() {
         .insert(workspace.clone(), WorktreeAgentContext::new(Some(panel)));
 
     app.focus_agent_notification(&AgentNotification {
+        kind: AgentNotificationKind::Completed,
         body: "Finished task completed".into(),
         workspace: workspace.clone(),
         session: "finished".into(),

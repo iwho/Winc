@@ -44,6 +44,7 @@ fn completion_notification_resumes_a_task_missing_from_the_panel() {
     panel.selected = None;
 
     app.focus_agent_notification(&AgentNotification {
+        kind: AgentNotificationKind::Completed,
         body: "Finished".into(),
         workspace,
         session: "finished".into(),

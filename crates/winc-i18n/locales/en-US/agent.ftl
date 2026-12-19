@@ -4,6 +4,12 @@ agent-toggle-close = Close Agent panel
 agent-notification-completed = Winc · Agent task complete
 agent-notification-completed-body = The task in “{ $session }” has completed.
 agent-notification-open = Open task
+agent-notification-approval = Winc · Agent needs approval
+agent-notification-approval-body = { $name } is waiting for “{ $action }” approval in “{ $session }”.
+agent-notification-review = Review approval
+agent-notification-input = Winc · Agent needs your input
+agent-notification-input-body = { $name } is waiting for your choice in “{ $session }”.
+agent-notification-respond = Respond
 agent-process = Execution process
 agent-process-tools = { $count ->
     [one] Execution process · 1 tool call

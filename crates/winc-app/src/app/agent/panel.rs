@@ -1579,6 +1579,25 @@ impl Panel {
         self.ingest_event(event, false);
     }
 
+    fn notification_session_title<'a>(&'a self, session: &'a str) -> &'a str {
+        let title = self
+            .conversations
+            .get(session)
+            .map_or("", |conversation| conversation.session.title.trim());
+        if title.is_empty() {
+            winc_agent::prefix(session, 8)
+        } else {
+            winc_agent::prefix(title, 160)
+        }
+    }
+
+    fn is_viewing_session(&self, session: &str, pane_focused: bool) -> bool {
+        pane_focused
+            && self.shown
+            && self.tab == Tab::Chat
+            && self.selected.as_deref() == Some(session)
+    }
+
     pub(crate) fn completion_notice(
         &self,
         event: &Event,
@@ -1591,23 +1610,81 @@ impl Panel {
         if self.follow_up.as_ref() == Some(&turn.session)
             || conversation.running.as_ref() != Some(turn)
             || conversation.auto_compaction.is_some()
-            || (pane_focused
-                && self.shown
-                && self.tab == Tab::Chat
-                && self.selected.as_deref() == Some(turn.session.as_str()))
+            || self.is_viewing_session(&turn.session, pane_focused)
         {
             return None;
         }
-        let title = conversation.session.title.trim();
-        let title = if title.is_empty() {
-            winc_agent::prefix(&turn.session, 8)
-        } else {
-            winc_agent::prefix(title, 160)
-        };
+        let title = self.notification_session_title(&turn.session);
         Some(AgentNotification {
+            kind: AgentNotificationKind::Completed,
             body: t!("agent-notification-completed-body", session = title),
             workspace: self.root.clone()?,
             session: turn.session.clone(),
+            backend: self.backend,
+        })
+    }
+
+    /// Builds a system notification when a new approval or user-input request arrives outside the focused chat.
+    pub(crate) fn attention_notice(
+        &self,
+        event: &Event,
+        pane_focused: bool,
+    ) -> Option<AgentNotification> {
+        let (kind, session, body) = match event {
+            Event::Approval(approval) => {
+                let session = approval.turn.session.as_str();
+                if self.follow_up.as_ref() == Some(&approval.turn.session)
+                    || self.approvals.iter().any(|known| known.id == approval.id)
+                    || self.is_viewing_session(session, pane_focused)
+                {
+                    return None;
+                }
+                let action = match approval.kind {
+                    winc_agent::ApprovalKind::Command => t!("agent-approve-command"),
+                    winc_agent::ApprovalKind::Files => t!("agent-approve-files"),
+                    winc_agent::ApprovalKind::Permissions => t!("agent-approve-permissions"),
+                };
+                let title = self.notification_session_title(session);
+                (
+                    AgentNotificationKind::Approval,
+                    session,
+                    t!(
+                        "agent-notification-approval-body",
+                        name = self.backend.name(),
+                        session = title,
+                        action = action
+                    ),
+                )
+            }
+            Event::Elicitation(elicit) => {
+                let session = elicit.session.as_str();
+                if self.follow_up.as_ref() == Some(&elicit.session)
+                    || self
+                        .elicitations
+                        .iter()
+                        .any(|known| known.request.id == elicit.id)
+                    || self.is_viewing_session(session, pane_focused)
+                {
+                    return None;
+                }
+                let title = self.notification_session_title(session);
+                (
+                    AgentNotificationKind::Input,
+                    session,
+                    t!(
+                        "agent-notification-input-body",
+                        name = self.backend.name(),
+                        session = title
+                    ),
+                )
+            }
+            _ => return None,
+        };
+        Some(AgentNotification {
+            kind,
+            body,
+            workspace: self.root.clone()?,
+            session: session.to_owned(),
             backend: self.backend,
         })
     }

@@ -28,6 +28,68 @@ fn completion_notice_requires_a_running_turn_outside_the_focused_chat() {
 }
 
 #[test]
+fn attention_notice_fires_for_new_approval_and_input_outside_focused_chat() {
+    let (mut app, turn) = test_panel(0);
+    let panel = app.agent.as_mut().unwrap();
+    let title = panel.session_title().unwrap().to_owned();
+    let make_approval = || {
+        Event::Approval(Approval {
+            id: 42,
+            turn: turn.clone(),
+            item: "cmd".into(),
+            kind: winc_agent::ApprovalKind::Command,
+            details: "cargo test".into(),
+            command: None,
+            reviewable: true,
+            decisions: vec![ApprovalDecision::Accept, ApprovalDecision::Decline],
+        })
+    };
+    let approval = make_approval();
+    assert!(panel.attention_notice(&approval, true).is_none());
+    let notice = panel.attention_notice(&approval, false).unwrap();
+    assert_eq!(notice.kind, AgentNotificationKind::Approval);
+    assert_eq!(notice.workspace, panel.root.clone().unwrap());
+    assert_eq!(notice.session, turn.session);
+    assert_eq!(notice.backend, panel.backend);
+    assert!(notice.body.contains(panel.backend.name()));
+    assert!(notice.body.contains(&title));
+    assert!(notice.body.contains(t!("agent-approve-command")));
+
+    // Hidden panel or non-Chat tab still notifies even when pane_focused is true.
+    panel.show_tab(Tab::History);
+    assert!(panel.attention_notice(&approval, true).is_some());
+    panel.show_tab(Tab::Chat);
+    panel.shown = false;
+    assert!(panel.attention_notice(&approval, true).is_some());
+    panel.shown = true;
+
+    // Already-recorded approval IDs are ignored so updates do not re-notify.
+    panel.event(make_approval());
+    assert!(panel.attention_notice(&approval, false).is_none());
+
+    let make_elicit = || {
+        Event::Elicitation(Elicitation {
+            id: 99,
+            session: turn.session.clone(),
+            message: "Choose one".into(),
+            fields: Vec::new(),
+        })
+    };
+    let elicit = make_elicit();
+    assert!(panel.attention_notice(&elicit, true).is_none());
+    let notice = panel.attention_notice(&elicit, false).unwrap();
+    assert_eq!(notice.kind, AgentNotificationKind::Input);
+    assert!(notice.body.contains(panel.backend.name()));
+    assert!(notice.body.contains(&title));
+    panel.follow_up = Some(turn.session.clone());
+    assert!(panel.attention_notice(&elicit, false).is_none());
+    assert!(panel.attention_notice(&approval, false).is_none());
+    panel.follow_up = None;
+    panel.event(make_elicit());
+    assert!(panel.attention_notice(&elicit, false).is_none());
+}
+
+#[test]
 fn sidebar_title_uses_the_first_message_until_the_session_is_named() {
     let (mut app, turn) = test_panel(0);
     let panel = app.agent.as_mut().unwrap();

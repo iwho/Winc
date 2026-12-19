@@ -74,9 +74,19 @@ pub(crate) enum AgentEvent {
     Checkpoint(PathBuf, TurnKey, TurnCheckpoint),
 }
 
-/// A completed Agent task that can be reopened from its system notification.
+/// Category of a system notification sent by the Agent sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum AgentNotificationKind {
+    #[default]
+    Completed,
+    Approval,
+    Input,
+}
+
+/// An Agent event (completion, approval, or input request) reopenable from a system notification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AgentNotification {
+    pub(crate) kind: AgentNotificationKind,
     pub(crate) body: String,
     pub(crate) workspace: PathBuf,
     pub(crate) session: String,
@@ -376,6 +386,7 @@ impl App {
                 };
                 for event in provider.drain() {
                     notices.extend(panel.completion_notice(&event, false));
+                    notices.extend(panel.attention_notice(&event, false));
                     if matches!(event, Event::Approval(_) | Event::Elicitation(_)) {
                         hidden_approval = Some(panel.backend.name());
                     }
@@ -414,18 +425,32 @@ impl App {
     }
 
     fn publish_agent_notifications(&mut self, notices: Vec<AgentNotification>) {
-        if !self.window.focused && !notices.is_empty() {
+        if !self.window.focused
+            && notices
+                .iter()
+                .any(|notice| notice.kind == AgentNotificationKind::Completed)
+        {
             self.window.unread_agent_completion = true;
         }
         let Some(proxy) = self.link.proxy.clone() else {
             return;
         };
-        let title = t!("agent-notification-completed").to_owned();
-        let open = t!("agent-notification-open").to_owned();
         for notice in notices {
             let proxy = proxy.clone();
-            let title = title.clone();
-            let open = open.clone();
+            let (title, open) = match notice.kind {
+                AgentNotificationKind::Completed => (
+                    t!("agent-notification-completed").to_owned(),
+                    t!("agent-notification-open").to_owned(),
+                ),
+                AgentNotificationKind::Approval => (
+                    t!("agent-notification-approval").to_owned(),
+                    t!("agent-notification-review").to_owned(),
+                ),
+                AgentNotificationKind::Input => (
+                    t!("agent-notification-input").to_owned(),
+                    t!("agent-notification-respond").to_owned(),
+                ),
+            };
             let body = notice.body.clone();
             let _ = std::thread::Builder::new()
                 .name("agent-notification".into())
@@ -881,6 +906,7 @@ impl App {
                 ended.push(turn.session.clone());
             }
             notices.extend(panel.completion_notice(&event, focused));
+            notices.extend(panel.attention_notice(&event, focused));
             if !panel.shown && matches!(event, Event::Approval(_) | Event::Elicitation(_)) {
                 hidden_approval = Some(panel.backend.name());
             }
