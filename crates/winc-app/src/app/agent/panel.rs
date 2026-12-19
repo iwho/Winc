@@ -415,6 +415,7 @@ pub(crate) enum Hit {
     ForkSession(String),
     TogglePermissions,
     SetPermissions(PermissionMode),
+    ToggleAntigravitySkipPermissions,
     SetMode(String),
     ToggleWorktrees,
     SelectWorktree(Option<PathBuf>),
@@ -536,6 +537,7 @@ pub(crate) struct Panel {
     pub(crate) previous_non_plan_mode: Option<String>,
     pub(crate) tab: Tab,
     pub(crate) permissions: PermissionMode,
+    pub(crate) antigravity_skip_permissions: bool,
     pub(crate) permissions_open: bool,
     pub(crate) catalog: Catalog,
     pub(crate) default_model: Option<String>,
@@ -612,6 +614,7 @@ impl Panel {
             previous_non_plan_mode: None,
             tab: Tab::Chat,
             permissions: PermissionMode::Ask,
+            antigravity_skip_permissions: false,
             permissions_open: false,
             catalog: Catalog::default(),
             default_model: None,
@@ -844,7 +847,9 @@ impl Panel {
     }
 
     pub(crate) fn has_permission_control(&self) -> bool {
-        self.backend == Backend::Codex || !self.modes().is_empty()
+        self.backend == Backend::Codex
+            || self.backend == Backend::Antigravity
+            || !self.modes().is_empty()
     }
 
     pub(crate) fn has_model_control(&self) -> bool {

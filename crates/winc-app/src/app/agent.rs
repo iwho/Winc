@@ -675,10 +675,16 @@ impl App {
                 shell.resolve();
                 shell.path_now()
             };
-            let connection =
-                panel
-                    .backend
-                    .connect_with_path(root, standalone, executable, resolve_path, wake);
+            let skip_permissions =
+                panel.backend == Backend::Antigravity && panel.antigravity_skip_permissions;
+            let connection = panel.backend.connect_with_path(
+                root,
+                standalone,
+                executable,
+                resolve_path,
+                skip_permissions,
+                wake,
+            );
             match connection {
                 Ok(provider) => {
                     panel.provider = Some(provider);
@@ -1341,6 +1347,9 @@ impl App {
                 Hit::SetPermissions(mode) if rect.contains(x, y) => {
                     Some(Hit::SetPermissions(*mode))
                 }
+                Hit::ToggleAntigravitySkipPermissions if rect.contains(x, y) => {
+                    Some(Hit::ToggleAntigravitySkipPermissions)
+                }
                 Hit::SetMode(mode) if rect.contains(x, y) => Some(Hit::SetMode(mode.clone())),
                 _ => None,
             }) {
@@ -1348,6 +1357,10 @@ impl App {
                     Hit::SetPermissions(mode) => {
                         panel.permissions = mode;
                         self.update_state(move |state| state.agent_permissions = mode);
+                    }
+                    Hit::ToggleAntigravitySkipPermissions => {
+                        panel.antigravity_skip_permissions = !panel.antigravity_skip_permissions;
+                        self.connect_agent();
                     }
                     Hit::SetMode(mode) => {
                         panel.choose_mode(mode);
@@ -1682,7 +1695,9 @@ impl App {
                     panel.permissions_open = true;
                     self.focus = Focus::Agent;
                 }
-                Hit::SetPermissions(_) | Hit::SetMode(_) => {}
+                Hit::SetPermissions(_)
+                | Hit::ToggleAntigravitySkipPermissions
+                | Hit::SetMode(_) => {}
                 Hit::ToggleWorktrees => {
                     panel.permissions_open = false;
                     panel.worktree_open = true;

@@ -52,7 +52,7 @@ impl CodexProvider {
         executable: Option<PathBuf>,
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
-        Transport::connect_in(Backend::Codex, root, false, executable, None, wake).map(Self)
+        Transport::connect_in(Backend::Codex, root, false, executable, None, false, wake).map(Self)
     }
 
     /// Starts Codex in Winc's dedicated directory for chats without a workspace.
@@ -64,7 +64,7 @@ impl CodexProvider {
         executable: Option<PathBuf>,
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
-        Transport::connect_in(Backend::Codex, root, true, executable, None, wake).map(Self)
+        Transport::connect_in(Backend::Codex, root, true, executable, None, false, wake).map(Self)
     }
 }
 
@@ -74,6 +74,7 @@ pub(crate) fn connect(
     standalone: bool,
     executable: Option<PathBuf>,
     resolve_path: Option<PathResolver>,
+    skip_permissions: bool,
     wake: impl Fn() + Send + 'static,
 ) -> io::Result<Box<dyn AgentProvider>> {
     Ok(Box::new(Transport::connect_in(
@@ -82,6 +83,7 @@ pub(crate) fn connect(
         standalone,
         executable,
         resolve_path,
+        skip_permissions,
         wake,
     )?))
 }
@@ -93,6 +95,7 @@ impl Transport {
         standalone: bool,
         executable: Option<PathBuf>,
         resolve_path: Option<PathResolver>,
+        skip_permissions: bool,
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
         let (commands, jobs) = mpsc::sync_channel(32);
@@ -128,6 +131,7 @@ impl Transport {
                     standalone,
                     executable,
                     resolve_path,
+                    skip_permissions,
                     jobs,
                     &process_shutdown,
                     &publish,
@@ -222,12 +226,24 @@ impl Drop for ProcessGuard<'_> {
     }
 }
 
+fn backend_args(backend: Backend, skip_permissions: bool) -> &'static [&'static str] {
+    match backend {
+        Backend::Codex => &["app-server"],
+        Backend::Antigravity if skip_permissions => &["acp", "--dangerously-skip-permissions"],
+        Backend::Antigravity => &["acp"],
+        Backend::Claude => &[],
+        Backend::OpenCode => &["acp"],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn supervise(
     backend: Backend,
     root: &Path,
     standalone: bool,
     executable: Option<PathBuf>,
     resolve_path: Option<PathResolver>,
+    skip_permissions: bool,
     jobs: Receiver<Job>,
     shutdown: &Shutdown,
     publish: &impl Fn(Vec<Event>) -> Result<(), ()>,
@@ -237,12 +253,13 @@ fn supervise(
         .as_deref()
         .map(OsStr::to_os_string)
         .or_else(|| std::env::var_os("PATH"));
-    let (executable, args): (PathBuf, &[&str]) = match backend {
-        Backend::Codex => (codex_path(executable, search_path.as_deref())?, &["app-server"]),
-        Backend::Antigravity => (acp_path("agy", search_path.as_deref())?, &["acp"]),
-        Backend::Claude => (acp_path("claude-agent-acp", search_path.as_deref())?, &[]),
-        Backend::OpenCode => (acp_path("opencode", search_path.as_deref())?, &["acp"]),
+    let executable = match backend {
+        Backend::Codex => codex_path(executable, search_path.as_deref())?,
+        Backend::Antigravity => acp_path("agy", search_path.as_deref())?,
+        Backend::Claude => acp_path("claude-agent-acp", search_path.as_deref())?,
+        Backend::OpenCode => acp_path("opencode", search_path.as_deref())?,
     };
+    let args = backend_args(backend, skip_permissions);
     let root = if standalone {
         standalone_directory(root)?
     } else {
@@ -836,5 +853,17 @@ mod tests {
         assert_eq!(found_agy, Ok(agy));
         assert_eq!(found_codex, Ok(codex));
         Ok(())
+    }
+
+    #[test]
+    fn antigravity_skip_permissions_adds_flag() {
+        assert_eq!(backend_args(Backend::Antigravity, false), &["acp"]);
+        assert_eq!(
+            backend_args(Backend::Antigravity, true),
+            &["acp", "--dangerously-skip-permissions"]
+        );
+        assert_eq!(backend_args(Backend::Codex, true), &["app-server"]);
+        assert!(backend_args(Backend::Claude, true).is_empty());
+        assert_eq!(backend_args(Backend::OpenCode, true), &["acp"]);
     }
 }

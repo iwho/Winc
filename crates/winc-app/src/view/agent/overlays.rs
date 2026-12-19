@@ -40,7 +40,7 @@ pub(super) fn draw_permissions(
         .collect()
     } else {
         let current = panel.current_mode().map(|mode| mode.id.as_str());
-        panel
+        let mut items: Vec<(String, String, bool, bool, Hit)> = panel
             .modes()
             .iter()
             .map(|mode| {
@@ -52,7 +52,17 @@ pub(super) fn draw_permissions(
                     Hit::SetMode(mode.id.clone()),
                 )
             })
-            .collect()
+            .collect();
+        if panel.backend == Backend::Antigravity {
+            items.push((
+                t!("agent-antigravity-skip-permissions").to_owned(),
+                t!("agent-antigravity-skip-permissions-detail").to_owned(),
+                panel.antigravity_skip_permissions,
+                true,
+                Hit::ToggleAntigravitySkipPermissions,
+            ));
+        }
+        items
     };
     if items.is_empty() {
         return;

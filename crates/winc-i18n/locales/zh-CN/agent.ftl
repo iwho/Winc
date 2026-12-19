@@ -133,6 +133,8 @@ agent-image-unsupported = 当前 Agent 不支持图片附件。
 
 agent-no-antigravity = 请按 antigravity.google/docs/cli-tutorial 安装 Antigravity CLI，并将 agy 加入 PATH。
 agent-antigravity-login = 请在终端运行 agy acp --login，然后点击重新连接。
+agent-antigravity-skip-permissions = 全自动（跳过审批）
+agent-antigravity-skip-permissions-detail = 使用 --dangerously-skip-permissions 重连 agy，自动批准所有工具权限请求。
 agent-no-opencode = 请安装 OpenCode CLI，并将 opencode 加入 PATH。
 agent-opencode-login = 请在终端运行 opencode auth login，然后点击重新连接。
 agent-backend-login = 请先在终端完成 { $name } 登录，然后点击重新连接。

@@ -56,20 +56,25 @@ impl Backend {
         codex_executable: Option<PathBuf>,
         wake: impl Fn() + Send + 'static,
     ) -> std::io::Result<Box<dyn AgentProvider>> {
-        codex::connect(self, root, standalone, codex_executable, None, wake)
+        codex::connect(self, root, standalone, codex_executable, None, false, wake)
     }
 
     /// Starts the selected backend using a `PATH` resolved lazily on the supervisor thread.
     ///
+    /// When `skip_permissions` is true on Antigravity, `agy acp` is launched with
+    /// `--dangerously-skip-permissions`.
+    ///
     /// # Errors
     ///
     /// Returns an I/O error when the backend process or transport cannot be started.
+    #[allow(clippy::too_many_arguments)]
     pub fn connect_with_path(
         self,
         root: PathBuf,
         standalone: bool,
         codex_executable: Option<PathBuf>,
         resolve_path: impl FnOnce() -> Option<std::ffi::OsString> + Send + 'static,
+        skip_permissions: bool,
         wake: impl Fn() + Send + 'static,
     ) -> std::io::Result<Box<dyn AgentProvider>> {
         codex::connect(
@@ -78,6 +83,7 @@ impl Backend {
             standalone,
             codex_executable,
             Some(Box::new(resolve_path)),
+            skip_permissions,
             wake,
         )
     }
