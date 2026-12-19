@@ -169,12 +169,23 @@ fn changes(value: &Value) -> (Vec<PathBuf>, String, Vec<Option<LineChanges>>) {
             append(&mut patch, path, MAX_OUTPUT);
             append(&mut patch, "\n", MAX_OUTPUT);
         }
-        append(
-            &mut patch,
-            change["diff"].as_str().unwrap_or_default(),
-            MAX_OUTPUT,
-        );
-        append(&mut patch, "\n", MAX_OUTPUT);
+        let raw = change["diff"].as_str().unwrap_or_default();
+        let formatted;
+        let body = match change["kind"]["type"].as_str() {
+            Some("add") if !crate::diff::is_unified_diff(raw) => {
+                formatted = crate::diff::format_added(raw);
+                formatted.as_str()
+            }
+            Some("delete") if !crate::diff::is_unified_diff(raw) => {
+                formatted = crate::diff::format_deleted(raw);
+                formatted.as_str()
+            }
+            _ => raw,
+        };
+        append(&mut patch, body, MAX_OUTPUT);
+        if !body.ends_with('\n') {
+            append(&mut patch, "\n", MAX_OUTPUT);
+        }
     }
     (paths, patch, stats)
 }

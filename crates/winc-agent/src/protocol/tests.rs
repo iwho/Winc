@@ -194,6 +194,29 @@ fn line_counts_read_the_agent_patch_and_ignore_its_headers() {
             removed: 0
         })
     );
+    let (paths, patch, stats) = changes(&json!([
+        {"path":"new.txt","kind":{"type":"add"},"diff":"one\ntwo\n"},
+        {"path":"old.txt","kind":{"type":"delete"},"diff":"bye\n"},
+    ]));
+    assert_eq!(
+        paths,
+        vec![PathBuf::from("new.txt"), PathBuf::from("old.txt")]
+    );
+    assert_eq!(
+        stats,
+        vec![
+            Some(LineChanges {
+                added: 2,
+                removed: 0
+            }),
+            Some(LineChanges {
+                added: 0,
+                removed: 1
+            }),
+        ]
+    );
+    assert!(patch.contains("new.txt\n@@ -0,0 +1,2 @@\n+one\n+two\n"));
+    assert!(patch.contains("old.txt\n@@ -1,1 +0,0 @@\n-bye\n"));
 }
 
 #[test]

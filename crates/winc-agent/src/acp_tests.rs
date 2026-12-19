@@ -1196,3 +1196,37 @@ fn session_load_window_omits_older_turns_and_emits_history_trimmed() {
         } if session == "s-long"
     )));
 }
+
+#[test]
+fn edit_tool_update_populates_file_change_stats_and_unified_diff() {
+    let mut item = make_item("tool:1".into(), ItemKind::Tool, String::new());
+    apply_tool_update(
+        &mut item,
+        &json!({
+            "kind": "edit",
+            "title": "Update lib.rs",
+            "status": "completed",
+            "content": [
+                {
+                    "type": "diff",
+                    "path": "src/lib.rs",
+                    "oldText": "fn a() {\n    1\n}\n",
+                    "newText": "fn a() {\n    2\n    3\n}\n"
+                }
+            ]
+        }),
+    );
+    assert_eq!(item.kind, ItemKind::FileChange);
+    assert_eq!(item.files, vec![PathBuf::from("src/lib.rs")]);
+    assert_eq!(
+        item.file_stats,
+        vec![Some(LineChanges {
+            added: 2,
+            removed: 1
+        })]
+    );
+    assert!(item.output.starts_with("src/lib.rs\n@@ "));
+    assert!(item.output.contains("-    1\n"));
+    assert!(item.output.contains("+    2\n"));
+    assert!(item.output.contains("+    3\n"));
+}

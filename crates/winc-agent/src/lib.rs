@@ -2,6 +2,7 @@
 
 mod acp;
 mod codex;
+mod diff;
 mod protocol;
 
 pub use codex::CodexProvider;

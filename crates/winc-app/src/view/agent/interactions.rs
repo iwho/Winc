@@ -34,7 +34,15 @@ pub(super) fn draw_approval(app: &App, frame: &mut Frame<'_>, panel: &mut Panel,
                 || cmd.permissions.is_some()
         })
         .cloned();
-    let raw_lines = if command_approval.is_none() {
+    let file_approval = (kind == ApprovalKind::Files).then(|| {
+        let (root, reason, files) = diff::parse_file_approval(&approval.details);
+        let diff_body = (!files.is_empty()).then(|| diff::layout_files(frame, app, files));
+        (root, reason, diff_body)
+    });
+    let has_structured_files = file_approval
+        .as_ref()
+        .is_some_and(|(_, _, diff_body)| diff_body.is_some());
+    let raw_lines = if command_approval.is_none() && !has_structured_files {
         wrap_lines(
             frame,
             app,
@@ -151,8 +159,29 @@ pub(super) fn draw_approval(app: &App, frame: &mut Frame<'_>, panel: &mut Panel,
     }
     ui_text(frame, app, head.x, head, title, app.palette.warning, head);
     panel.viewport = viewport;
+    let mut file_sections: Vec<(String, Vec<Line>)> = Vec::new();
+    let mut file_diff_body: Option<diff::DiffBody> = None;
+    let mut file_structured_h = 0.0f32;
+    if let Some((root, reason, Some(diff_body))) = file_approval {
+        let inner_w = (viewport.w - 6.0).max(40.0);
+        for (label, value, font_kind) in [
+            (t!("agent-approval-cwd"), root, AgentFont::Mono),
+            (t!("agent-approval-reason"), reason, AgentFont::Ui),
+        ] {
+            if value.is_empty() {
+                continue;
+            }
+            let wrapped = wrap_lines(frame, app, &value, inner_w - 6.0, font_kind);
+            file_structured_h += ROW + wrapped.len() as f32 * ROW + 6.0;
+            file_sections.push((label.to_owned(), wrapped));
+        }
+        file_structured_h += diff_body.height;
+        file_diff_body = Some(diff_body);
+    }
     let content_h = if command_approval.is_some() {
         structured_h
+    } else if file_diff_body.is_some() {
+        file_structured_h
     } else {
         raw_lines.len() as f32 * ROW
     };
@@ -250,6 +279,26 @@ pub(super) fn draw_approval(app: &App, frame: &mut Frame<'_>, panel: &mut Panel,
             paint_lines(frame, app, &lines, x + 2.0, cur_y, viewport);
             cur_y += lines.len() as f32 * ROW + 6.0;
         }
+    } else if let Some(diff_body) = file_diff_body.as_ref() {
+        let x = viewport.x + 3.0;
+        let box_w = (viewport.w - 6.0).max(40.0);
+        let mut cur_y = viewport.y - panel.scroll;
+        for (label, lines) in file_sections {
+            let head_rect = Rect::new(x, cur_y, box_w, ROW);
+            ui_text_small(
+                frame,
+                app,
+                x,
+                head_rect,
+                &label,
+                app.palette.text_muted,
+                viewport,
+            );
+            cur_y += ROW;
+            paint_lines(frame, app, &lines, x + 2.0, cur_y, viewport);
+            cur_y += lines.len() as f32 * ROW + 6.0;
+        }
+        diff::draw_files(frame, app, diff_body, x, cur_y, box_w, viewport);
     } else {
         paint_lines(
             frame,

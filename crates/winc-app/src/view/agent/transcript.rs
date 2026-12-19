@@ -550,6 +550,22 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
                             &mut command_scroll_hits,
                         );
                     }
+                    Body::Diff(diff) => {
+                        let left = block.x + CARD_PAD;
+                        let body_w = (block.w - 2.0 * CARD_PAD).max(0.0);
+                        diff::draw_card(
+                            &mut actions,
+                            diff,
+                            left,
+                            row_top,
+                            body_w,
+                            clip,
+                            card,
+                            ordinal,
+                            workspace_root.as_deref(),
+                            &mut text,
+                        );
+                    }
                     Body::Markdown(blocks) => {
                         let left = block.x + CARD_PAD;
                         let mut shown =

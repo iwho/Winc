@@ -267,6 +267,7 @@ pub(super) fn apply_tool_update(item: &mut Item, update: &Value) {
             "read" => ItemKind::Read,
             "search" => ItemKind::Search,
             "execute" => ItemKind::Command,
+            "edit" | "delete" | "move" => ItemKind::FileChange,
             _ => ItemKind::Tool,
         };
     }
@@ -313,17 +314,71 @@ pub(super) fn apply_tool_update(item: &mut Item, update: &Value) {
         .into();
     }
     if let Some(content) = update["content"].as_array() {
-        item.output.clear();
-        for block in content {
-            if let Some(text) = block["content"]["text"]
-                .as_str()
-                .or_else(|| block["newText"].as_str())
-            {
-                if !item.output.is_empty() && item.output.len() < MAX_TOOL_OUTPUT {
-                    item.output.push('\n');
+        let has_diff = content.iter().any(|block| {
+            block["type"] == "diff" || block["oldText"].is_string() || block["newText"].is_string()
+        });
+        if has_diff {
+            const MAX_DIFF_FILES: usize = 64;
+            item.kind = ItemKind::FileChange;
+            item.output.clear();
+            item.files.clear();
+            item.file_stats.clear();
+            let fallback_path = update["locations"]
+                .as_array()
+                .and_then(|locs| locs.first())
+                .and_then(|loc| loc["path"].as_str());
+            for block in content.iter().take(MAX_DIFF_FILES) {
+                let is_diff = block["type"] == "diff"
+                    || block["oldText"].is_string()
+                    || block["newText"].is_string();
+                if !is_diff {
+                    continue;
                 }
-                item.output
-                    .push_str(prefix(text, MAX_TOOL_OUTPUT - item.output.len()));
+                let path = block["path"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or(fallback_path);
+                let old = block["oldText"].as_str().unwrap_or_default();
+                let new = block["newText"].as_str().unwrap_or_default();
+                let (diff, stat) = crate::diff::unified_diff(old, new);
+                if let Some(path) = path {
+                    item.files.push(PathBuf::from(path));
+                    item.file_stats.push(Some(stat));
+                    if item.output.len() < MAX_TOOL_OUTPUT {
+                        item.output
+                            .push_str(prefix(path, MAX_TOOL_OUTPUT - item.output.len()));
+                    }
+                    if item.output.len() < MAX_TOOL_OUTPUT {
+                        item.output.push('\n');
+                    }
+                }
+                if !diff.is_empty() && item.output.len() < MAX_TOOL_OUTPUT {
+                    item.output
+                        .push_str(prefix(&diff, MAX_TOOL_OUTPUT - item.output.len()));
+                    if !diff.ends_with('\n') && item.output.len() < MAX_TOOL_OUTPUT {
+                        item.output.push('\n');
+                    }
+                }
+            }
+            if item.text.is_empty() && !item.files.is_empty() {
+                let summary = item
+                    .files
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                item.text = prefix(&summary, 1024).into();
+            }
+        } else {
+            item.output.clear();
+            for block in content {
+                if let Some(text) = block["content"]["text"].as_str() {
+                    if !item.output.is_empty() && item.output.len() < MAX_TOOL_OUTPUT {
+                        item.output.push('\n');
+                    }
+                    item.output
+                        .push_str(prefix(text, MAX_TOOL_OUTPUT - item.output.len()));
+                }
             }
         }
     } else if item.output.is_empty()

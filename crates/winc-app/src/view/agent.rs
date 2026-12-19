@@ -2,6 +2,7 @@
 
 mod command;
 mod composer;
+mod diff;
 mod header;
 mod icon;
 mod interactions;
@@ -738,6 +739,7 @@ impl CardLayout {
             Body::Lines(lines) => Box::new(lines.iter().map(|line| line.text.as_str())),
             Body::Plan(plan) => Box::new(plan.rows.iter().map(|row| row.text.as_str())),
             Body::Command(command) => Box::new(command.section_texts()),
+            Body::Diff(diff) => Box::new(diff.section_texts()),
             Body::Markdown(blocks) => Box::new(blocks.iter().map(markdown::RichBlock::text)),
         };
         runs.by_ref()
@@ -769,6 +771,7 @@ enum Body {
     Lines(Vec<Line>),
     Plan(plan::PlanBody),
     Command(command::CommandBody),
+    Diff(diff::DiffBody),
     Markdown(Vec<markdown::RichBlock>),
 }
 
@@ -895,7 +898,7 @@ fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
             .filter(|_| same_geometry)
             .and_then(|layout| match layout.body {
                 Body::Markdown(blocks) => Some(blocks),
-                Body::Lines(_) | Body::Plan(_) | Body::Command(_) => None,
+                Body::Lines(_) | Body::Plan(_) | Body::Command(_) | Body::Diff(_) => None,
             });
         Body::Markdown(markdown::layout(
             frame,
@@ -906,6 +909,11 @@ fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
         ))
     } else if card.is_command_card() && card.expanded {
         Body::Command(command::layout(frame, app, card, content_width))
+    } else if let Some(diff_body) = (card.item.kind == ItemKind::FileChange && card.expanded)
+        .then(|| diff::layout_card(frame, app, card, content_width))
+        .flatten()
+    {
+        Body::Diff(diff_body)
     } else if let Some(plan_body) = (card.item.kind == ItemKind::Plan)
         .then(|| plan::layout(frame, app, &card.item.text, content_width, card.expanded))
         .flatten()
@@ -979,6 +987,7 @@ fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
             Body::Lines(lines) => lines.len() as f32 * ROW,
             Body::Plan(plan) => plan.rows.len() as f32 * ROW,
             Body::Command(command) => command.height,
+            Body::Diff(diff) => diff.height,
             Body::Markdown(blocks) => blocks.last().map_or(0.0, markdown::RichBlock::bottom),
         };
     card.dirty = false;
