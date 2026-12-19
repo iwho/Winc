@@ -110,8 +110,11 @@ pub(super) const EDITOR: &[Field] = &[
                         let whole = v.fract() == 0.0;
                         if !whole {
                             let value = v.to_string();
-                            problems
-                                .with_value(t!("config-not-integer", name = name, value = value));
+                            problems.with_value(t!(
+                                "config-not-integer",
+                                name = name,
+                                value = value
+                            ));
                         }
                         whole
                     })
