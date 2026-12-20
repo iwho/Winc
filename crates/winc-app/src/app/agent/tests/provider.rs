@@ -1300,3 +1300,247 @@ fn long_user_message_expands_and_collapses_without_truncating_copy() {
     paint(&mut app);
     assert_eq!(first(&app), (228.0, false));
 }
+
+#[test]
+fn stall_state_detects_idle_turn_respects_config_and_ignores_pending_approval() {
+    let (mut app, turn) = test_panel(0);
+    let panel = app.agent.as_mut().unwrap();
+    panel.event(Event::TurnStarted(None, turn.clone()));
+    let started = panel.current().unwrap().last_activity.unwrap();
+    let limit = Duration::from_secs(180);
+
+    assert_eq!(
+        panel.stall_state(started + Duration::from_secs(179), Some(limit)),
+        None
+    );
+    assert_eq!(
+        panel.stall_state(started + limit, Some(limit)),
+        Some(StallReason::Idle)
+    );
+    assert_eq!(panel.stall_state(started + limit, None), None);
+
+    panel.event(Event::Approval(Approval {
+        id: 1,
+        turn: turn.clone(),
+        item: "cmd".into(),
+        kind: winc_agent::ApprovalKind::Command,
+        details: "cargo test".into(),
+        command: None,
+        reviewable: true,
+        decisions: vec![ApprovalDecision::Accept, ApprovalDecision::Decline],
+    }));
+    let after_approval = panel.current().unwrap().last_activity.unwrap();
+    assert_eq!(
+        panel.stall_state(after_approval + limit + Duration::from_secs(60), Some(limit)),
+        None
+    );
+
+    panel.event(Event::ApprovalResolved(1));
+    let resumed = panel.current().unwrap().last_activity.unwrap();
+    assert_eq!(panel.stall_state(resumed, Some(limit)), None);
+    assert_eq!(
+        panel.stall_state(resumed + limit, Some(limit)),
+        Some(StallReason::Idle)
+    );
+}
+
+#[test]
+fn stall_state_escalates_hung_or_failed_stop_and_connecting() {
+    let (mut app, turn) = test_panel(0);
+    let (provider, commands, _) = RecordingProvider::new();
+    let panel = app.agent.as_mut().unwrap();
+    panel.provider = Some(Box::new(provider));
+    panel.event(Event::TurnStarted(None, turn.clone()));
+
+    panel.stop();
+    let stop_id = commands
+        .borrow()
+        .iter()
+        .find_map(|(id, cmd)| matches!(cmd, Command::Stop(_)).then_some(*id))
+        .expect("stop should submit Command::Stop");
+    let stopped_at = panel.current().unwrap().stop_requested_at.unwrap();
+    assert_eq!(
+        panel.stall_state(stopped_at + Duration::from_secs(9), None),
+        None
+    );
+    assert_eq!(
+        panel.stall_state(stopped_at + STOP_STALL_TIMEOUT, None),
+        Some(StallReason::Stopping)
+    );
+
+    panel.event(Event::RequestFailed(stop_id, Failure::Timeout));
+    assert_eq!(
+        panel.stall_state(Instant::now(), None),
+        Some(StallReason::Stopping)
+    );
+
+    panel.connection = Connection::Connecting;
+    let connect_at = Instant::now();
+    panel.connecting_since = Some(connect_at);
+    assert_eq!(
+        panel.stall_state(connect_at + Duration::from_secs(29), None),
+        None
+    );
+    assert_eq!(
+        panel.stall_state(connect_at + CONNECT_STALL_TIMEOUT, None),
+        Some(StallReason::Connecting)
+    );
+}
+
+#[test]
+fn force_reconnect_auto_retries_stalled_turn_without_output() {
+    let (mut app, turn) = test_panel(0);
+    let (provider, commands, _) = RecordingProvider::new();
+    let panel = app.agent.as_mut().unwrap();
+    panel.provider = Some(Box::new(provider));
+    panel.field.set_text("Explain why this test hangs");
+    panel.send();
+    let send_id = commands
+        .borrow()
+        .iter()
+        .find_map(|(id, cmd)| matches!(cmd, Command::Send { .. }).then_some(*id))
+        .expect("initial send");
+    panel.event(Event::TurnStarted(Some(send_id), turn.clone()));
+    assert!(panel.field.text().is_empty());
+    assert!(!panel.current().unwrap().turn_has_output);
+
+    panel.prepare_force_reconnect();
+    assert!(panel.provider.is_none());
+    assert!(panel.pending_retry.as_ref().is_some_and(|r| r.auto_send));
+
+    let (next_provider, next_commands, _) = RecordingProvider::new();
+    panel.provider = Some(Box::new(next_provider));
+    panel.connection = Connection::Connecting;
+    panel.event(Event::Ready {
+        login_required: false,
+    });
+    let resume_id = next_commands
+        .borrow()
+        .iter()
+        .find_map(|(id, cmd)| matches!(cmd, Command::Resume(s) if s == &turn.session).then_some(*id))
+        .expect("reconnect should resume active session");
+    let models_id = next_commands
+        .borrow()
+        .iter()
+        .find_map(|(id, cmd)| matches!(cmd, Command::Models(None)).then_some(*id))
+        .expect("reconnect should fetch models");
+
+    panel.event(Event::SessionOpened(
+        resume_id,
+        Session {
+            id: turn.session.clone(),
+            cwd: PathBuf::from("/workspace"),
+            title: "Session".into(),
+            model: None,
+            effort: None,
+        },
+        Vec::new(),
+        None,
+    ));
+    // Waits until model discovery finishes before auto-retrying.
+    assert!(
+        !next_commands
+            .borrow()
+            .iter()
+            .any(|(_, cmd)| matches!(cmd, Command::Send { .. }))
+    );
+
+    panel.event(Event::Models(models_id, Vec::new(), None));
+    assert!(panel.pending_retry.is_none());
+    assert!(next_commands.borrow().iter().any(|(_, cmd)| matches!(
+        cmd,
+        Command::Send { session, text, .. }
+            if session == &turn.session && text == "Explain why this test hangs"
+    )));
+}
+
+#[test]
+fn force_reconnect_restores_draft_without_auto_sending_after_partial_output() {
+    let (mut app, turn) = test_panel(0);
+    let (provider, commands, _) = RecordingProvider::new();
+    let panel = app.agent.as_mut().unwrap();
+    panel.provider = Some(Box::new(provider));
+    panel.field.set_text("Refactor module safely");
+    panel.send();
+    let send_id = commands
+        .borrow()
+        .iter()
+        .find_map(|(id, cmd)| matches!(cmd, Command::Send { .. }).then_some(*id))
+        .expect("initial send");
+    panel.event(Event::TurnStarted(Some(send_id), turn.clone()));
+    panel.event(Event::Delta(
+        turn.clone(),
+        "msg-1".into(),
+        DeltaKind::Message,
+        "Started editing...".into(),
+    ));
+    assert!(panel.current().unwrap().turn_has_output);
+
+    panel.prepare_force_reconnect();
+    assert!(panel.pending_retry.as_ref().is_some_and(|r| !r.auto_send));
+
+    let (next_provider, next_commands, _) = RecordingProvider::new();
+    panel.provider = Some(Box::new(next_provider));
+    panel.connection = Connection::Connecting;
+    panel.event(Event::Ready {
+        login_required: false,
+    });
+    let resume_id = next_commands
+        .borrow()
+        .iter()
+        .find_map(|(id, cmd)| matches!(cmd, Command::Resume(s) if s == &turn.session).then_some(*id))
+        .expect("reconnect should resume active session");
+    let models_id = next_commands
+        .borrow()
+        .iter()
+        .find_map(|(id, cmd)| matches!(cmd, Command::Models(None)).then_some(*id))
+        .expect("reconnect should fetch models");
+
+    panel.event(Event::SessionOpened(
+        resume_id,
+        Session {
+            id: turn.session.clone(),
+            cwd: PathBuf::from("/workspace"),
+            title: "Session".into(),
+            model: None,
+            effort: None,
+        },
+        Vec::new(),
+        None,
+    ));
+    panel.event(Event::Models(models_id, Vec::new(), None));
+
+    assert!(panel.pending_retry.is_none());
+    assert!(
+        !next_commands
+            .borrow()
+            .iter()
+            .any(|(_, cmd)| matches!(cmd, Command::Send { .. }))
+    );
+    assert_eq!(panel.field.text(), "Refactor module safely");
+    assert_eq!(
+        panel.error.as_deref(),
+        Some(t!("agent-force-reconnected-draft"))
+    );
+}
+
+#[test]
+fn status_bar_switches_to_force_retry_button_when_stalled() {
+    let (mut app, turn) = test_panel(0);
+    app.config.agent_stall_timeout = Some(60);
+    {
+        let panel = app.agent.as_mut().unwrap();
+        panel.event(Event::TurnStarted(None, turn));
+        panel.current_mut().unwrap().last_activity =
+            Instant::now().checked_sub(Duration::from_secs(120));
+    }
+    paint(&mut app);
+    let panel = app.agent.as_ref().unwrap();
+    assert!(
+        panel
+            .hits
+            .iter()
+            .any(|(_, hit)| matches!(hit, Hit::ForceReconnect))
+    );
+    assert!(!panel.hits.iter().any(|(_, hit)| matches!(hit, Hit::Stop)));
+}

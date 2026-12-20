@@ -11,14 +11,20 @@ pub(super) fn draw_session_actions(
 ) {
     let p = &*app.palette;
     let project_matches = app.agent_matches_workspace(panel);
+    let connect_stalled =
+        panel.stall_state(Instant::now(), app.config.agent_stall_timeout())
+            == Some(StallReason::Connecting);
     let action = if !project_matches && panel.root.is_some() {
         Hit::SwitchProject
     } else if panel.connection == Connection::Ready {
         Hit::New
+    } else if connect_stalled {
+        Hit::ForceReconnect
     } else {
         Hit::Retry
     };
     let enabled = panel.connection == Connection::Ready
+        || connect_stalled
         || (panel.connection != Connection::Connecting && !panel.any_active());
     let (x, y) = app.mouse();
     for (button, hit, active) in [

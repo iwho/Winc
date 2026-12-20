@@ -51,6 +51,9 @@ impl Panel {
                     if session.compact_request == Some(id) {
                         session.compact_request = None;
                         session.fail_auto_compaction();
+                        if session.running.is_none() && session.send_request.is_none() {
+                            session.last_activity = None;
+                        }
                     }
                     if session.pending_restore.mode_request == Some(id) {
                         session.pending_restore.mode_request = None;
@@ -93,16 +96,25 @@ impl Panel {
                         && session.send_request.take().is_some_and(|sent| !sent.steer)
                     {
                         session.status = Some(TurnStatus::Failed);
+                        if session.running.is_none() {
+                            session.last_activity = None;
+                        }
                     }
                     if session.older_request == Some(id) {
                         session.older_request = None;
                     }
                     if session.stop_request == Some(id) {
                         session.stop_request = None;
+                        session.stop_requested_at = None;
+                        if session.running.is_some() {
+                            session.stop_failed = true;
+                        }
                     }
                 }
                 if trigger_deferred_send {
                     self.send();
+                } else {
+                    self.maybe_complete_pending_retry();
                 }
             }
             _ => unreachable!("request failure handler received another event"),

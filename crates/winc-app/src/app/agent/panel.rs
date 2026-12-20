@@ -54,6 +54,31 @@ pub(super) struct AutoCompaction {
     queue_index: Option<usize>,
 }
 
+/// 强制断开后等待重连与会话恢复完成后再处理的重试上下文。
+pub(crate) struct PendingRetry {
+    /// 需要重试或回填到输入框的用户消息。
+    pub(crate) message: QueuedMessage,
+    /// 为 `true` 表示卡死前尚未产出任何输出或工具调用，重连后自动重发一次；
+    /// 为 `false` 表示已产生部分输出，仅将原消息回填到输入框供用户确认。
+    pub(crate) auto_send: bool,
+}
+
+/// 判定会话进入无响应状态的原因。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StallReason {
+    /// 启动或连接后端超时。
+    Connecting,
+    /// 发送停止请求后超时或失败，回合仍未结束。
+    Stopping,
+    /// 活跃回合超过配置的静默时长未收到任何协议事件。
+    Idle,
+}
+
+/// 连接阶段无响应判定时长。
+pub(crate) const CONNECT_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// 发送停止请求后允许升级为强制断开的等待时长。
+pub(crate) const STOP_STALL_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub(crate) struct Conversation {
     pub(crate) queue: VecDeque<QueuedMessage>,
     pub(crate) editing: Option<(usize, QueuedMessage)>,
@@ -63,6 +88,11 @@ pub(crate) struct Conversation {
     pub(crate) timing: Option<TurnTiming>,
     pub(crate) send_request: Option<Submission>,
     pub(crate) stop_request: Option<u64>,
+    pub(crate) stop_requested_at: Option<Instant>,
+    pub(crate) stop_failed: bool,
+    pub(crate) last_activity: Option<Instant>,
+    pub(crate) turn_has_output: bool,
+    pub(crate) last_submission: Option<QueuedMessage>,
     pub(crate) status: Option<TurnStatus>,
     pub(crate) tokens: (u64, u64, Option<u64>),
     pub(crate) draft: TextField,
@@ -123,6 +153,11 @@ impl Conversation {
             timing: None,
             send_request: None,
             stop_request: None,
+            stop_requested_at: None,
+            stop_failed: false,
+            last_activity: None,
+            turn_has_output: false,
+            last_submission: None,
             status: None,
             tokens: (0, 0, None),
             draft: TextField::multiline(),
@@ -382,6 +417,7 @@ pub(crate) enum Hit {
     QueueDelete(usize),
     QueueSend(usize),
     Stop,
+    ForceReconnect,
     Retry,
     CopyMessage(usize),
     DraftFromFollowUp(usize),
@@ -506,6 +542,9 @@ pub(crate) struct Panel {
     pub(crate) field: TextField,
     pub(crate) completion: composer::Completion,
     pub(crate) connection: Connection,
+    pub(crate) connecting_since: Option<Instant>,
+    pub(crate) last_stall: Option<StallReason>,
+    pub(crate) pending_retry: Option<PendingRetry>,
     pub(crate) error: Option<String>,
     pub(crate) root: Option<PathBuf>,
     pub(crate) workspace_root: Option<PathBuf>,
@@ -583,6 +622,9 @@ impl Panel {
             field: TextField::multiline(),
             completion: composer::Completion::default(),
             connection: Connection::Unavailable,
+            connecting_since: None,
+            last_stall: None,
+            pending_retry: None,
             error: None,
             root: None,
             workspace_root: None,
@@ -1130,13 +1172,102 @@ impl Panel {
             .is_some_and(|s| s.running.is_some() && s.stop_request.is_none())
     }
 
+    /// 返回当前面板是否已进入可强制断开重连/重试的无响应状态。
+    pub(crate) fn stall_state(
+        &self,
+        now: Instant,
+        idle_timeout: Option<Duration>,
+    ) -> Option<StallReason> {
+        if self.connection == Connection::Connecting {
+            return self
+                .connecting_since
+                .filter(|since| now.saturating_duration_since(*since) >= CONNECT_STALL_TIMEOUT)
+                .map(|_| StallReason::Connecting);
+        }
+        if self.connection != Connection::Ready {
+            return None;
+        }
+        let session = self.current()?;
+        if session.running.is_some()
+            && (session.stop_failed
+                || session
+                    .stop_requested_at
+                    .is_some_and(|at| now.saturating_duration_since(at) >= STOP_STALL_TIMEOUT))
+        {
+            return Some(StallReason::Stopping);
+        }
+        if self.approval().is_some() || self.elicitation().is_some() {
+            return None;
+        }
+        let active = session.running.is_some()
+            || session.send_request.is_some()
+            || session.compact_request.is_some();
+        if active
+            && let Some(limit) = idle_timeout
+            && session
+                .last_activity
+                .is_some_and(|last| now.saturating_duration_since(last) >= limit)
+        {
+            return Some(StallReason::Idle);
+        }
+        None
+    }
+
+    /// 返回下一次可能跨过无响应阈值的时间点，用于定时器唤醒刷新 UI。
+    pub(crate) fn next_stall_wake(
+        &self,
+        now: Instant,
+        idle_timeout: Option<Duration>,
+    ) -> Option<Instant> {
+        if self.stall_state(now, idle_timeout).is_some() {
+            return None;
+        }
+        if self.connection == Connection::Connecting {
+            return self
+                .connecting_since
+                .map(|since| since + CONNECT_STALL_TIMEOUT);
+        }
+        if self.connection != Connection::Ready {
+            return None;
+        }
+        let session = self.current()?;
+        let stop_wake = session
+            .running
+            .as_ref()
+            .and(session.stop_requested_at)
+            .map(|at| at + STOP_STALL_TIMEOUT);
+        let idle_wake = if self.approval().is_none()
+            && self.elicitation().is_none()
+            && (session.running.is_some()
+                || session.send_request.is_some()
+                || session.compact_request.is_some())
+        {
+            idle_timeout.and_then(|limit| session.last_activity.map(|last| last + limit))
+        } else {
+            None
+        };
+        stop_wake.into_iter().chain(idle_wake).min()
+    }
+
     pub(crate) fn approval(&self) -> Option<&Approval> {
         self.approvals
             .iter()
             .find(|approval| Some(&approval.turn.session) == self.selected.as_ref())
     }
 
+    #[cfg(test)]
     pub(crate) fn status(&self) -> std::borrow::Cow<'_, str> {
+        self.status_for(None)
+    }
+
+    pub(crate) fn status_for(&self, stall: Option<StallReason>) -> std::borrow::Cow<'_, str> {
+        if let Some(reason) = stall {
+            return match reason {
+                StallReason::Connecting => t!("agent-connect-stalled").into(),
+                StallReason::Stopping => t!("agent-stop-stalled").into(),
+                StallReason::Idle => t!("agent-stalled").into(),
+            };
+        }
         if let Some(error) = self.error.as_deref() {
             return std::borrow::Cow::Borrowed(error);
         }
@@ -1388,6 +1519,7 @@ impl Panel {
                     session.queue.remove(index);
                 }
                 session.compact_request = Some(request);
+                session.last_activity = Some(Instant::now());
                 session.auto_compaction = Some(AutoCompaction {
                     turn: None,
                     usage_before,
@@ -1462,6 +1594,12 @@ impl Panel {
                 session.timing = None;
             }
         }
+        session.last_activity = Some(Instant::now());
+        if !submission.steer {
+            session.turn_has_output = false;
+            session.stop_failed = false;
+            session.stop_requested_at = None;
+        }
         let show_chat = !submission.queued && self.selected.as_deref() == Some(session_id);
         session.send_request = Some(submission);
         if show_chat {
@@ -1521,6 +1659,13 @@ impl Panel {
             return;
         }
         let sent = session.send_request.take().expect("matching submission");
+        if !steer {
+            session.last_submission = Some(QueuedMessage {
+                text: sent.text.clone(),
+                attachments: sent.attachments.clone(),
+                images: sent.images.clone(),
+            });
+        }
         self.seed_title(session_id, &sent.text);
         if sent.queued {
             return;
@@ -1563,7 +1708,139 @@ impl Panel {
         if self.can_stop()
             && let Some(id) = self.submit(Command::Stop(turn))
         {
-            self.current_mut().expect("selected session").stop_request = Some(id);
+            let session = self.current_mut().expect("selected session");
+            session.stop_request = Some(id);
+            session.stop_requested_at = Some(Instant::now());
+            session.stop_failed = false;
+        }
+    }
+
+    /// 强制断开当前后端连接并记录重试上下文，随后由调用方重新建立连接。
+    pub(crate) fn prepare_force_reconnect(&mut self) {
+        let mut pending_retry = None;
+        let mut captured_queued_send_session: Option<String> = None;
+        let mut captured_compaction_session: Option<String> = None;
+        if let Some(selected_id) = self.selected.clone()
+            && self.follow_up.as_deref() != Some(selected_id.as_str())
+            && let Some(session) = self.conversations.get(&selected_id)
+        {
+            if let Some(sent) = session.send_request.as_ref().filter(|sent| !sent.steer) {
+                if sent.queued {
+                    captured_queued_send_session = Some(selected_id.clone());
+                }
+                pending_retry = Some(PendingRetry {
+                    message: QueuedMessage {
+                        text: sent.text.clone(),
+                        attachments: sent.attachments.clone(),
+                        images: sent.images.clone(),
+                    },
+                    auto_send: true,
+                });
+            } else if let Some(pending) = session.auto_compaction.as_ref() {
+                captured_compaction_session = Some(selected_id.clone());
+                pending_retry = Some(PendingRetry {
+                    message: QueuedMessage {
+                        text: pending.submission.text.clone(),
+                        attachments: pending.submission.attachments.clone(),
+                        images: pending.submission.images.clone(),
+                    },
+                    auto_send: true,
+                });
+            } else if session.running.is_some()
+                && let Some(last) = session.last_submission.clone()
+            {
+                pending_retry = Some(PendingRetry {
+                    message: last,
+                    auto_send: !session.turn_has_output,
+                });
+            }
+        }
+        self.rate_limits.clear();
+        self.account_tier = None;
+        self.rate_limits_request = None;
+        self.rate_limits_refresh = None;
+        self.auto_resume_request = None;
+        self.provider = None;
+        self.connection = Connection::Unavailable;
+        self.connecting_since = None;
+        self.follow_up_opening = None;
+        self.opening = None;
+        self.approvals.clear();
+        self.elicitations.clear();
+        self.error = None;
+        for (id, session) in &mut self.conversations {
+            session.flush_stream();
+            if captured_queued_send_session.as_deref() != Some(id.as_str())
+                && let Some(sent) = session.send_request.as_ref().filter(|sent| sent.queued)
+            {
+                session.queue.push_front(QueuedMessage {
+                    text: sent.text.clone(),
+                    attachments: sent.attachments.clone(),
+                    images: sent.images.clone(),
+                });
+            }
+            session.loaded = false;
+            session.older_request = None;
+            session.compact_request = None;
+            if captured_compaction_session.as_deref() == Some(id.as_str()) {
+                session.auto_compaction = None;
+            } else {
+                session.fail_auto_compaction();
+            }
+            if session.running.take().is_some() || session.send_request.take().is_some() {
+                session.status = Some(TurnStatus::Interrupted);
+            }
+            session.finish_timing();
+            session.send_request = None;
+            session.stop_request = None;
+            session.stop_requested_at = None;
+            session.stop_failed = false;
+            session.last_activity = None;
+            session.turn_has_output = false;
+            session.last_submission = None;
+        }
+        self.pending_retry = pending_retry;
+    }
+
+    pub(super) fn restore_retry_draft(&mut self, message: QueuedMessage) {
+        if self.field.text().trim().is_empty()
+            && self.attachments.is_empty()
+            && self.images.is_empty()
+        {
+            self.put_draft(message);
+        }
+    }
+
+    pub(super) fn maybe_complete_pending_retry(&mut self) {
+        if self.pending_retry.is_none() {
+            return;
+        }
+        if self.connection != Connection::Ready
+            || self.opening.is_some()
+            || !self.catalog_ready()
+            || self.approval().is_some()
+            || self.elicitation().is_some()
+        {
+            return;
+        }
+        let Some(selected) = self.selected.clone() else {
+            return;
+        };
+        let Some(conv) = self.conversations.get(&selected) else {
+            return;
+        };
+        if !conv.loaded || conv.pending_restore.has_pending_work() {
+            return;
+        }
+        let retry = self.pending_retry.take().expect("pending retry");
+        if conv.running.is_some() || conv.send_request.is_some() || conv.compact_request.is_some() {
+            return;
+        }
+        if retry.auto_send && (!self.plan_only || self.plan_mode()) {
+            self.send_message(&selected, retry.message, None);
+        } else {
+            self.restore_retry_draft(retry.message);
+            self.error = Some(t!("agent-force-reconnected-draft").into());
         }
     }
 

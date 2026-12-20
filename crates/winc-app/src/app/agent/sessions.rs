@@ -331,6 +331,7 @@ impl Panel {
             }
             self.remember_active_preferences();
         }
+        self.maybe_complete_pending_retry();
     }
 
     pub(super) fn skills_received(&mut self, request: u64, skills: Vec<SlashCommand>) {
@@ -348,6 +349,7 @@ impl Panel {
         }
         if self.catalog.model_request == Some(id) {
             self.catalog.model_request = None;
+            self.maybe_complete_pending_retry();
         }
         if self.catalog.skills_request == Some(id) {
             self.catalog.skills_request = None;

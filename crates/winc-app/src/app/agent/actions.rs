@@ -110,6 +110,7 @@ impl Panel {
             if let Some(id) = self.submit(Command::Compact(session)) {
                 if let Some(conv) = self.current_mut() {
                     conv.compact_request = Some(id);
+                    conv.last_activity = Some(Instant::now());
                 }
                 return true;
             }

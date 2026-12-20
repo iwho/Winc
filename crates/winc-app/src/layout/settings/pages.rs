@@ -537,6 +537,7 @@ impl SettingsPage {
                     vec![
                         S::AgentExpandProcess,
                         S::AgentUserMessagePreviewLines,
+                        S::AgentStallTimeout,
                         S::AgentShowPet,
                     ],
                 ),
@@ -836,7 +837,8 @@ impl Setting {
             | S::PluginsModule
             | S::AgentExpandProcess
             | S::AgentShowPet
-            | S::AgentUserMessagePreviewLines => SettingsPage::Modules,
+            | S::AgentUserMessagePreviewLines
+            | S::AgentStallTimeout => SettingsPage::Modules,
             S::RemoteRememberPasswords | S::RemoteGitIdentity => SettingsPage::Remote,
             S::RemoteServerDir
             | S::RemoteEnv(_)

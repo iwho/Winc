@@ -9,12 +9,16 @@ impl Panel {
     pub(super) fn ingest_event(&mut self, event: Event, smooth: bool) {
         match event {
             Event::Ready { login_required } => {
+                self.connecting_since = None;
                 self.connection = if login_required {
                     Connection::Login
                 } else {
                     Connection::Ready
                 };
                 if login_required {
+                    if let Some(retry) = self.pending_retry.take() {
+                        self.restore_retry_draft(retry.message);
+                    }
                     self.error = None;
                     self.opening = None;
                     self.auto_resume_request = None;
@@ -53,6 +57,10 @@ impl Panel {
                 self.auto_resume_request = None;
                 self.provider = None;
                 self.connection = Connection::Unavailable;
+                self.connecting_since = None;
+                if let Some(retry) = self.pending_retry.take() {
+                    self.restore_retry_draft(retry.message);
+                }
                 self.follow_up_opening = None;
                 self.error = Some(failure(self.backend, error));
                 self.opening = None;
@@ -77,6 +85,11 @@ impl Panel {
                     session.finish_timing();
                     session.send_request = None;
                     session.stop_request = None;
+                    session.stop_requested_at = None;
+                    session.stop_failed = false;
+                    session.last_activity = None;
+                    session.turn_has_output = false;
+                    session.last_submission = None;
                 }
             }
             event @ Event::RequestFailed(..) => self.handle_request_failed(event),
@@ -122,11 +135,17 @@ impl Panel {
                         session.change_turn = Some(turn.clone());
                         session.changes.clear();
                     }
+                    if session.running.as_ref() != Some(&turn) {
+                        session.turn_has_output = false;
+                    }
                     if session.running.as_ref() != Some(&turn)
                         || !matches!(session.timing, Some(TurnTiming::Running(_)))
                     {
                         session.timing = Some(TurnTiming::Running(Instant::now()));
                     }
+                    session.last_activity = Some(Instant::now());
+                    session.stop_requested_at = None;
+                    session.stop_failed = false;
                     session.running = Some(turn);
                     session.status = Some(TurnStatus::Running);
                 }
@@ -175,6 +194,13 @@ impl Panel {
                         session.transcript.mark_processes_dirty();
                     }
                     session.stop_request = None;
+                    session.stop_requested_at = None;
+                    session.stop_failed = false;
+                    session.last_activity = None;
+                    session.turn_has_output = false;
+                    if status == TurnStatus::Completed {
+                        session.last_submission = None;
+                    }
                     session.status = Some(status);
                     session.finished = Some(turn.clone());
                     session.transcript.flush_stream_matching(
@@ -216,6 +242,10 @@ impl Panel {
                 let smooth_session =
                     smooth && self.selected.as_deref() == Some(turn.session.as_str());
                 if let Some(session) = self.conversations.get_mut(&turn.session) {
+                    session.last_activity = Some(Instant::now());
+                    if item.kind != ItemKind::User {
+                        session.turn_has_output = true;
+                    }
                     let buffered = session.transcript.reconcile_buffered_item(&turn, &mut item);
                     let turn_finished = session.finished.as_ref() == Some(&turn);
                     let first_completion = session
@@ -307,6 +337,8 @@ impl Panel {
                 let smooth_session =
                     smooth && self.selected.as_deref() == Some(turn.session.as_str());
                 if let Some(session) = self.conversations.get_mut(&turn.session) {
+                    session.last_activity = Some(Instant::now());
+                    session.turn_has_output = true;
                     let bufferable = matches!(
                         kind,
                         DeltaKind::Message | DeltaKind::Commentary | DeltaKind::Plan
@@ -327,6 +359,8 @@ impl Panel {
             }
             Event::Files(turn, id, files, patch) => {
                 if let Some(session) = self.conversations.get_mut(&turn.session) {
+                    session.last_activity = Some(Instant::now());
+                    session.turn_has_output = true;
                     session
                         .transcript
                         .update(turn, id, ItemKind::FileChange, |card| {
@@ -337,6 +371,10 @@ impl Panel {
                 }
             }
             Event::Approval(approval) => {
+                if let Some(session) = self.conversations.get_mut(&approval.turn.session) {
+                    session.last_activity = Some(Instant::now());
+                    session.turn_has_output = true;
+                }
                 if let Some(known) = self
                     .approvals
                     .iter_mut()
@@ -353,8 +391,28 @@ impl Panel {
                 }
                 self.approvals.push(approval);
             }
-            Event::ApprovalResolved(id) => self.approvals.retain(|approval| approval.id != id),
+            Event::ApprovalResolved(id) => {
+                if let Some(session_id) = self
+                    .approvals
+                    .iter()
+                    .find(|approval| approval.id == id)
+                    .map(|approval| approval.turn.session.clone())
+                    && let Some(session) = self.conversations.get_mut(&session_id)
+                {
+                    session.last_activity = Some(Instant::now());
+                }
+                self.approvals.retain(|approval| approval.id != id);
+            }
             Event::ApprovalExpired(id) => {
+                if let Some(session_id) = self
+                    .approvals
+                    .iter()
+                    .find(|approval| approval.id == id)
+                    .map(|approval| approval.turn.session.clone())
+                    && let Some(session) = self.conversations.get_mut(&session_id)
+                {
+                    session.last_activity = Some(Instant::now());
+                }
                 if self.approval().is_some_and(|approval| approval.id == id) {
                     self.error = Some(t!("agent-approval-expired").into());
                 }
@@ -364,6 +422,7 @@ impl Panel {
             Event::Steered(id, session) => self.acknowledge_submission(&session, id, true),
             Event::Tokens(turn, total, last, window) => {
                 if let Some(session) = self.conversations.get_mut(&turn.session) {
+                    session.last_activity = Some(Instant::now());
                     session.tokens = (total, last, window);
                 }
             }
@@ -439,6 +498,8 @@ impl Panel {
                 }
                 if trigger_deferred_send {
                     self.send();
+                } else {
+                    self.maybe_complete_pending_retry();
                 }
             }
             Event::SessionCommands(session, commands) => {
@@ -448,6 +509,10 @@ impl Panel {
             }
             event @ Event::SessionModels { .. } => self.handle_session_models(event),
             Event::Elicitation(elicit) => {
+                if let Some(session) = self.conversations.get_mut(&elicit.session) {
+                    session.last_activity = Some(Instant::now());
+                    session.turn_has_output = true;
+                }
                 if self.follow_up.as_ref() == Some(&elicit.session) {
                     self.submit(Command::AnswerElicitation {
                         elicitation: elicit.id,
@@ -472,9 +537,27 @@ impl Panel {
                 self.elicitations.push(ElicitationDraft::new(elicit));
             }
             Event::ElicitationResolved(id) => {
+                if let Some(session_id) = self
+                    .elicitations
+                    .iter()
+                    .find(|draft| draft.request.id == id)
+                    .map(|draft| draft.request.session.clone())
+                    && let Some(session) = self.conversations.get_mut(&session_id)
+                {
+                    session.last_activity = Some(Instant::now());
+                }
                 self.elicitations.retain(|draft| draft.request.id != id);
             }
             Event::ElicitationExpired(id) => {
+                if let Some(session_id) = self
+                    .elicitations
+                    .iter()
+                    .find(|draft| draft.request.id == id)
+                    .map(|draft| draft.request.session.clone())
+                    && let Some(session) = self.conversations.get_mut(&session_id)
+                {
+                    session.last_activity = Some(Instant::now());
+                }
                 if self
                     .elicitation()
                     .is_some_and(|draft| draft.request.id == id)

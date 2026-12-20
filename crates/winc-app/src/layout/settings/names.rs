@@ -187,6 +187,7 @@ impl Setting {
             S::AgentExpandProcess => "agent.expandProcess",
             S::AgentShowPet => "agent.showPet",
             S::AgentUserMessagePreviewLines => "agent.userMessagePreviewLines",
+            S::AgentStallTimeout => "agent.stallTimeout",
             S::RemoteModule => "remote.enabled",
             S::LspModule => "lsp.enabled",
             S::RemoteRememberPasswords => "remote.rememberPasswords",
@@ -492,6 +493,7 @@ impl Setting {
             Setting::AgentUserMessagePreviewLines => {
                 t!("settings-agent-user-message-preview-lines")
             }
+            Setting::AgentStallTimeout => t!("settings-agent-stall-timeout"),
             Setting::RemoteModule => t!("settings-remote-module"),
             Setting::LspModule => t!("settings-lsp-module"),
             Setting::RemoteRememberPasswords => t!("settings-remote-remember-passwords"),

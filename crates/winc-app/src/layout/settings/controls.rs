@@ -117,6 +117,7 @@ impl Setting {
             | Setting::TabWidth
             | Setting::MaxTabs
             | Setting::AgentUserMessagePreviewLines
+            | Setting::AgentStallTimeout
             | Setting::GitScanDepth
             | Setting::LspInitializeTimeout
             | Setting::AiTimeout => SettingControl::Stepper,

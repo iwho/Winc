@@ -14,11 +14,13 @@ fn agent_module_settings_appear_on_modules_page_and_update_config() {
     let all = Setting::all(&crate::layout::Listed::default(), app.settings_modules());
     assert!(all.contains(&Setting::AgentShowPet));
     assert!(all.contains(&Setting::AgentUserMessagePreviewLines));
+    assert!(all.contains(&Setting::AgentStallTimeout));
     assert_eq!(Setting::AgentShowPet.page(), SettingsPage::Modules);
     assert_eq!(
         Setting::AgentUserMessagePreviewLines.page(),
         SettingsPage::Modules
     );
+    assert_eq!(Setting::AgentStallTimeout.page(), SettingsPage::Modules);
 
     assert!(app.agent_pet_enabled());
     app.settings_toggle(Setting::AgentShowPet);
@@ -32,6 +34,23 @@ fn agent_module_settings_appear_on_modules_page_and_update_config() {
     app.settings.selected = Setting::AgentUserMessagePreviewLines;
     app.settings_step(true);
     assert_eq!(app.config.agent_user_message_preview_lines, Some(6));
+
+    assert_eq!(
+        app.setting_value(Setting::AgentStallTimeout),
+        ("180".to_owned(), false, false)
+    );
+    app.settings.selected = Setting::AgentStallTimeout;
+    app.settings_step(true);
+    assert_eq!(app.config.agent_stall_timeout, Some(210));
+    app.config.agent_stall_timeout = Some(0);
+    assert_eq!(
+        app.setting_value(Setting::AgentStallTimeout),
+        (
+            winc_i18n::t!("settings-agent-stall-timeout-off").to_owned(),
+            true,
+            false
+        )
+    );
 }
 
 #[cfg(windows)]
