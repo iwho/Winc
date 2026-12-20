@@ -1,0 +1,62 @@
+crates/winc-app/src/app/agent.rs
+  h_3731d806487ea6 630-631,685,720,736-743,783,785-788,809-816,818-820,826-828,832,1480-1482,1531,1533-1537,1807-1810
+crates/winc-app/src/app/agent/actions.rs
+  h_3731d806487ea6 113
+crates/winc-app/src/app/agent/events.rs
+  h_3731d806487ea6 12,19-21,60-63,88-92,138-140,146-148,197-203,245-248,340-341,362-363,374-377,394-405,407-415,425,501-502,512-515,540-548,552-560
+crates/winc-app/src/app/agent/events/connection.rs
+  h_3731d806487ea6 54-56,99-101,108-111,116-117
+crates/winc-app/src/app/agent/events/session.rs
+  h_3731d806487ea6 150-151,162-163,308-309
+crates/winc-app/src/app/agent/panel.rs
+  h_3731d806487ea6 57-81,91-95,156-160,420,545-547,625-627,1175-1251,1258,1260-1270,1522,1597-1602,1662-1668,1711-1843
+crates/winc-app/src/app/agent/sessions.rs
+  h_3731d806487ea6 334,352
+crates/winc-app/src/app/agent/tests/provider.rs
+  h_3731d806487ea6 1303-1546
+crates/winc-app/src/app/settings/stepper.rs
+  h_3731d806487ea6 20-22,125-130,151-153,247-256
+crates/winc-app/src/app/snapshot/settings.rs
+  h_3731d806487ea6 17,23,37-53
+crates/winc-app/src/layout/settings.rs
+  h_3731d806487ea6 453-454
+crates/winc-app/src/layout/settings/controls.rs
+  h_3731d806487ea6 120
+crates/winc-app/src/layout/settings/descriptions.rs
+  h_3731d806487ea6 33
+crates/winc-app/src/layout/settings/names.rs
+  h_3731d806487ea6 190,496
+crates/winc-app/src/layout/settings/pages.rs
+  h_3731d806487ea6 540,840-841
+crates/winc-app/src/view/agent.rs
+  h_3731d806487ea6 29-30,38-39,1290-1293
+crates/winc-app/src/view/agent/header.rs
+  h_3731d806487ea6 14-16,21-22,27
+crates/winc-app/src/view/agent/status.rs
+  h_3731d806487ea6 214-216,225,233-241,243,245-247,340-342,344-345,351
+crates/winc-config/src/config.rs
+  h_3731d806487ea6 387-390,1057-1069
+crates/winc-config/src/config/fields.rs
+  h_3731d806487ea6 692-710
+crates/winc-config/src/config/tests.rs
+  h_3731d806487ea6 47,54-69
+crates/winc-i18n/locales/en-US/agent.ftl
+  h_3731d806487ea6 225-235
+crates/winc-i18n/locales/zh-CN/agent.ftl
+  h_3731d806487ea6 222-232
+crates/winc-i18n/locales/zh-Hant/agent.ftl
+  h_3731d806487ea6 222-232
+docs/architecture/agent-runtime.md
+  h_3731d806487ea6 56-67
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "09a904595ebc500ca0c67f58a7d8a3bad3ca511c",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
