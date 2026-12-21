@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -9,11 +11,16 @@ use winc_agent::harness::{
 use super::*;
 use crate::app::agent::harness::{HarnessRuntime, HarnessSettings};
 
+type RecallReply = Box<dyn Fn(&RecallRequest) -> Result<RecallResult, HarnessError> + Send>;
+type LearnReply = Box<dyn Fn(&SessionSnapshot) -> Result<LearnResult, HarnessError> + Send>;
+type RecordedCommands = Rc<RefCell<Vec<(u64, Command)>>>;
+type RecordedEvents = Rc<RefCell<Vec<Event>>>;
+
 struct MockHarness {
     recall_calls: Mutex<Vec<RecallRequest>>,
     learn_calls: Mutex<Vec<SessionSnapshot>>,
-    recall_reply: Mutex<Box<dyn Fn(&RecallRequest) -> Result<RecallResult, HarnessError> + Send>>,
-    learn_reply: Mutex<Box<dyn Fn(&SessionSnapshot) -> Result<LearnResult, HarnessError> + Send>>,
+    recall_reply: Mutex<RecallReply>,
+    learn_reply: Mutex<LearnReply>,
 }
 
 impl MockHarness {
@@ -42,10 +49,14 @@ impl HarnessProvider for MockHarness {
     }
 }
 
-fn setup_panel(backend: Backend, mock: Arc<MockHarness>, settings: HarnessSettings) -> (
+fn setup_panel(
+    backend: Backend,
+    mock: Arc<MockHarness>,
+    settings: HarnessSettings,
+) -> (
     Panel,
-    std::rc::Rc<std::cell::RefCell<Vec<(u64, Command)>>>,
-    std::rc::Rc<std::cell::RefCell<Vec<Event>>>,
+    RecordedCommands,
+    RecordedEvents,
     Arc<Mutex<HarnessRuntime>>,
 ) {
     let (provider, commands, events) = RecordingProvider::new();
@@ -68,7 +79,7 @@ fn setup_panel(backend: Backend, mock: Arc<MockHarness>, settings: HarnessSettin
     (panel, commands, events, runtime)
 }
 
-fn wait_for_recall(panel: &mut Panel, commands: &std::rc::Rc<std::cell::RefCell<Vec<(u64, Command)>>>) {
+fn wait_for_recall(panel: &mut Panel, commands: &RecordedCommands) {
     let deadline = Instant::now() + Duration::from_secs(2);
     while commands.borrow().is_empty() && Instant::now() < deadline {
         panel.drain_harness_events();
@@ -141,7 +152,10 @@ fn recall_injects_context_separately_and_deduplicates_across_all_backends() {
         match &commands.borrow()[1].1 {
             Command::Send { text, context, .. } => {
                 assert_eq!(text, "Follow up question");
-                assert!(context.is_none(), "duplicate memory must not be re-injected");
+                assert!(
+                    context.is_none(),
+                    "duplicate memory must not be re-injected"
+                );
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -154,7 +168,7 @@ fn recall_injects_context_separately_and_deduplicates_across_all_backends() {
 
 #[test]
 fn recall_empty_timeout_and_unavailable_degrade_without_modifying_prompt() {
-    let cases: Vec<(&str, Box<dyn Fn(&RecallRequest) -> Result<RecallResult, HarnessError> + Send>)> = vec![
+    let cases: Vec<(&str, RecallReply)> = vec![
         ("empty", Box::new(|_| Ok(RecallResult::empty(None)))),
         ("timeout", Box::new(|_| Err(HarnessError::Timeout))),
         (
@@ -203,7 +217,8 @@ fn disabled_harness_matches_original_winc_behavior() {
         enabled: false,
         ..HarnessSettings::default()
     };
-    let (mut panel, commands, _, runtime) = setup_panel(Backend::Codex, Arc::clone(&mock), settings);
+    let (mut panel, commands, _, runtime) =
+        setup_panel(Backend::Codex, Arc::clone(&mock), settings);
     panel.field.set_text("Hello world");
     panel.send();
     assert_eq!(commands.borrow().len(), 1);
@@ -297,7 +312,12 @@ fn auto_learn_deduplicates_retries_and_blocks_sensitive_data() {
     assert!(!HarnessRuntime::submit_learn(&runtime, snap.clone(), None));
 
     // Directly test retry success through the queue.
-    let job = runtime.lock().unwrap().learn_queue.take_ready(u64::MAX).unwrap();
+    let job = runtime
+        .lock()
+        .unwrap()
+        .learn_queue
+        .take_ready(u64::MAX)
+        .unwrap();
     let res = mock.learn(&job.snapshot).unwrap();
     assert_eq!(res.added, 1);
     {
@@ -410,8 +430,23 @@ fn injected_memories_render_on_user_card_and_toggle_expand() {
     assert!(!card.memories_expanded);
 
     paint(&mut app);
-    let collapsed_h = app.agent.as_ref().unwrap().current().unwrap().transcript.cards[0].height;
-    let expected_ordinal = app.agent.as_ref().unwrap().current().unwrap().transcript.first;
+    let collapsed_h = app
+        .agent
+        .as_ref()
+        .unwrap()
+        .current()
+        .unwrap()
+        .transcript
+        .cards[0]
+        .height;
+    let expected_ordinal = app
+        .agent
+        .as_ref()
+        .unwrap()
+        .current()
+        .unwrap()
+        .transcript
+        .first;
     assert!(
         app.agent
             .as_ref()
@@ -421,9 +456,19 @@ fn injected_memories_render_on_user_card_and_toggle_expand() {
             .any(|(_, hit)| matches!(hit, Hit::ToggleMemory(i) if *i == expected_ordinal))
     );
 
-    click_hit(&mut app, |hit| matches!(hit, Hit::ToggleMemory(i) if *i == expected_ordinal));
+    click_hit(
+        &mut app,
+        |hit| matches!(hit, Hit::ToggleMemory(i) if *i == expected_ordinal),
+    );
     paint(&mut app);
-    let card = &app.agent.as_ref().unwrap().current().unwrap().transcript.cards[0];
+    let card = &app
+        .agent
+        .as_ref()
+        .unwrap()
+        .current()
+        .unwrap()
+        .transcript
+        .cards[0];
     assert!(card.memories_expanded);
     assert!(card.height > collapsed_h);
 }

@@ -76,7 +76,11 @@ impl HarnessSettings {
         self.enabled && self.learn_enabled
     }
 
-    pub(crate) fn to_recall_request(&self, query: String, session_id: Option<String>) -> RecallRequest {
+    pub(crate) fn to_recall_request(
+        &self,
+        query: String,
+        session_id: Option<String>,
+    ) -> RecallRequest {
         RecallRequest {
             query,
             session_id,
@@ -112,8 +116,10 @@ impl HarnessRuntime {
             None => LearnQueue::new(None),
         };
         let queue_len = learn_queue.len();
-        let mut stats = HarnessStats::default();
-        stats.learn_queue_len = queue_len;
+        let stats = HarnessStats {
+            learn_queue_len: queue_len,
+            ..HarnessStats::default()
+        };
         Arc::new(Mutex::new(Self {
             provider,
             settings: HarnessSettings::from_config(config),
@@ -137,8 +143,10 @@ impl HarnessRuntime {
             None => LearnQueue::new(None),
         };
         let queue_len = learn_queue.len();
-        let mut stats = HarnessStats::default();
-        stats.learn_queue_len = queue_len;
+        let stats = HarnessStats {
+            learn_queue_len: queue_len,
+            ..HarnessStats::default()
+        };
         Arc::new(Mutex::new(Self {
             provider,
             settings,
@@ -164,7 +172,11 @@ impl HarnessRuntime {
             .unwrap_or_default()
     }
 
-    pub(crate) fn record_injected(&mut self, session_key: &str, ids: impl IntoIterator<Item = String>) {
+    pub(crate) fn record_injected(
+        &mut self,
+        session_key: &str,
+        ids: impl IntoIterator<Item = String>,
+    ) {
         let entry = self
             .injected_by_session
             .entry(session_key.to_owned())
@@ -210,7 +222,10 @@ impl HarnessRuntime {
         &mut self,
         token: u64,
     ) -> Option<(Result<RecallResult, HarnessError>, u64)> {
-        let pos = self.recall_done.iter().position(|(id, _, _)| *id == token)?;
+        let pos = self
+            .recall_done
+            .iter()
+            .position(|(id, _, _)| *id == token)?;
         let (_, res, elapsed) = self.recall_done.remove(pos)?;
         Some((res, elapsed))
     }
@@ -513,11 +528,8 @@ impl Panel {
                         let seen = guard.seen_for_session(&pending.session_key);
                         filter_recall_result_with_seen(&mut recalled, &pending.request, &seen);
                         guard.stats.record_recall(&recalled);
-                        let ids: Vec<String> = recalled
-                            .memories
-                            .iter()
-                            .map(|m| m.id.clone())
-                            .collect();
+                        let ids: Vec<String> =
+                            recalled.memories.iter().map(|m| m.id.clone()).collect();
                         if !ids.is_empty() {
                             guard.record_injected(&pending.session_key, ids);
                         }
