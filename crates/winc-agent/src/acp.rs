@@ -16,6 +16,7 @@ use crate::codex::WireClient;
 use crate::*;
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+const TURN_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const MAX_TEXT: usize = 256 * 1024;
 const MAX_TOOL_OUTPUT: usize = 24 * 1024;
 const ACP_AUTH_REQUIRED: i64 = -32000;
@@ -58,6 +59,9 @@ struct ActiveTurn {
     next_message: usize,
     tools: HashMap<String, Item>,
     cancel_deadline: Option<Instant>,
+    last_activity: Instant,
+    timed_out: bool,
+    retried: bool,
 }
 
 impl ActiveTurn {
@@ -68,6 +72,9 @@ impl ActiveTurn {
             next_message: 0,
             tools: HashMap::new(),
             cancel_deadline: None,
+            last_activity: Instant::now(),
+            timed_out: false,
+            retried: false,
         }
     }
 }
@@ -206,6 +213,13 @@ impl<'a> AcpClient<'a> {
         let Some(session) = params["sessionId"].as_str().filter(|id| !id.is_empty()) else {
             return self.elicitation_response(&wire_id, json!({"action": "decline"}));
         };
+        if self
+            .turns
+            .get(session)
+            .is_some_and(|turn| turn.cancel_deadline.is_some())
+        {
+            return self.elicitation_response(&wire_id, json!({"action": "cancel"}));
+        }
         if params["mode"].as_str() != Some("form") {
             return self.elicitation_response(&wire_id, json!({"action": "decline"}));
         }
@@ -526,6 +540,18 @@ impl<'a> AcpClient<'a> {
             *deadline = Instant::now() + CONTROL_TIMEOUT;
         }
         let update = &params["update"];
+        // Configuration/usage heartbeats do not mean a stalled prompt is progressing.
+        let progress = match update["sessionUpdate"].as_str() {
+            Some("agent_message_chunk" | "agent_thought_chunk") => {
+                content_text(&update["content"]).is_some()
+            }
+            Some("tool_call" | "tool_call_update") => update["toolCallId"].is_string(),
+            Some("plan") => update["entries"].is_array(),
+            _ => false,
+        };
+        if progress && let Some(turn) = self.turns.get_mut(session) {
+            turn.last_activity = Instant::now();
+        }
         let is_loading = self.loading.contains_key(session);
         match update["sessionUpdate"].as_str() {
             Some("session_info_update") => {
@@ -729,10 +755,11 @@ impl WireClient for AcpClient<'_> {
                     .is_some_and(|turn| turn.key == key) =>
             {
                 self.write(json!({"jsonrpc":"2.0","method":"session/cancel","params":CancelNotification::new(key.session.clone())}))?;
-                self.turns
-                    .get_mut(&key.session)
-                    .expect("active turn")
-                    .cancel_deadline = Some(Instant::now() + CONTROL_TIMEOUT);
+                let turn = self.turns.get_mut(&key.session).expect("active turn");
+                turn.cancel_deadline
+                    .get_or_insert(Instant::now() + CONTROL_TIMEOUT);
+                // A manual stop overrides automatic recovery, including an in-flight cancel.
+                turn.timed_out = false;
                 self.cancel_approvals(&key.session, events)?;
                 self.cancel_elicitations(&key.session, events)?;
                 events.push(Event::Acknowledged(id));
@@ -758,6 +785,9 @@ impl WireClient for AcpClient<'_> {
                         &pending.wire_id,
                         json!({"outcome":"selected","optionId":option}),
                     )?;
+                    if let Some(turn) = self.turns.get_mut(&pending.session) {
+                        turn.last_activity = Instant::now();
+                    }
                     self.approvals.remove(&approval);
                     events.push(Event::ApprovalResolved(approval));
                     events.push(Event::Acknowledged(id));
@@ -856,6 +886,9 @@ impl WireClient for AcpClient<'_> {
                     ElicitationResponse::Cancel => json!({"action": "cancel"}),
                 };
                 self.elicitation_response(&pending.wire_id, wire_result)?;
+                if let Some(turn) = self.turns.get_mut(&pending.session) {
+                    turn.last_activity = Instant::now();
+                }
                 events.push(Event::ElicitationResolved(elicitation));
                 events.push(Event::Acknowledged(id));
             }
@@ -932,9 +965,21 @@ impl WireClient for AcpClient<'_> {
             }
             return Ok(());
         }
-        let Some(id) = value["id"].as_u64() else {
+        // Recovery uses a separate wire ID so a late original response cannot
+        // accidentally finish the retried prompt. The local request/turn ID stays stable.
+        let retry_id = value["id"]
+            .as_str()
+            .and_then(|id| id.strip_prefix("winc-retry:"))
+            .and_then(|id| id.parse::<u64>().ok());
+        let Some(id) = value["id"].as_u64().or(retry_id) else {
             return Ok(());
         };
+        let expects_retry = self.requests.get(&id).is_some_and(|(_, request)| {
+            matches!(request, Request::Prompt(session) if self.turns.get(session).is_some_and(|turn| turn.retried))
+        });
+        if retry_id.is_some() != expects_retry {
+            return Ok(());
+        }
         let error = value["error"]["code"].as_i64();
         let result = &value["result"];
         if id == 0 && !self.ready {
@@ -1162,21 +1207,74 @@ impl WireClient for AcpClient<'_> {
             Request::Prompt(session) => {
                 self.cancel_approvals(&session, events)?;
                 self.cancel_elicitations(&session, events)?;
-                let Some(turn) = self.turns.remove(&session) else {
+                let Some(mut turn) = self.turns.remove(&session) else {
                     return Ok(());
                 };
-                let status = match serde_json::from_value::<PromptResponse>(result.clone())
+                let mut status = match serde_json::from_value::<PromptResponse>(result.clone())
                     .map(|r| r.stop_reason)
                 {
                     Ok(StopReason::EndTurn) => TurnStatus::Completed,
                     Ok(StopReason::Cancelled) => TurnStatus::Interrupted,
                     _ => TurnStatus::Failed,
                 };
+                let retry_exhausted =
+                    turn.timed_out && turn.retried && status == TurnStatus::Interrupted;
+                if turn.timed_out && status == TurnStatus::Interrupted {
+                    if !turn.retried {
+                        // Retain the UI turn and transcript. Never issue a second
+                        // prompt until cancellation is confirmed by its terminal reply.
+                        self.write(json!({
+                            "jsonrpc": "2.0",
+                            "id": format!("winc-retry:{id}"),
+                            "method": "session/prompt",
+                            "params": PromptRequest::new(
+                                session.clone(),
+                                vec![ContentBlock::Text(TextContent::new(
+                                    "The previous attempt was cancelled after no progress for 5 minutes. Continue the previous user request from the existing conversation and completed tool results. Check the current state before repeating any operation; do not repeat completed changes or external actions.".to_owned()
+                                ))],
+                            ),
+                        }))?;
+                        self.requests.insert(
+                            id,
+                            (
+                                Instant::now() + CONTROL_TIMEOUT,
+                                Request::Prompt(session.clone()),
+                            ),
+                        );
+                        turn.cancel_deadline = None;
+                        turn.last_activity = Instant::now();
+                        turn.timed_out = false;
+                        turn.retried = true;
+                        turn.message = None;
+                        for item in turn.tools.values_mut() {
+                            if !matches!(item.status.as_str(), "completed" | "failed") {
+                                item.status = "failed".into();
+                                events.push(Event::Item(turn.key.clone(), item.clone(), true));
+                            }
+                        }
+                        events.push(Event::Item(
+                            turn.key.clone(),
+                            make_item(
+                                "timeout-recovery".into(),
+                                ItemKind::Commentary,
+                                "ACP cancellation confirmed; continuing the request (automatic retry 1/1).".into(),
+                            ),
+                            true,
+                        ));
+                        self.turns.insert(session, turn);
+                        return Ok(());
+                    }
+                    status = TurnStatus::Failed;
+                }
                 if status == TurnStatus::Failed {
-                    let message = value["error"]["message"]
-                        .as_str()
-                        .or_else(|| result["stopReason"].as_str())
-                        .unwrap_or("Invalid ACP prompt response");
+                    let message = if retry_exhausted && error.is_none() {
+                        "ACP request timed out again after one automatic retry."
+                    } else {
+                        value["error"]["message"]
+                            .as_str()
+                            .or_else(|| result["stopReason"].as_str())
+                            .unwrap_or("Invalid ACP prompt response")
+                    };
                     events.push(Event::Item(
                         turn.key.clone(),
                         make_item(
@@ -1207,6 +1305,34 @@ impl WireClient for AcpClient<'_> {
                 .any(|turn| turn.cancel_deadline.is_some_and(|deadline| now >= deadline))
         {
             return Err(Failure::Timeout);
+        }
+        let mut stalled = Vec::new();
+        for (session, turn) in &mut self.turns {
+            // Time spent waiting for a user decision is not provider inactivity.
+            let waiting = self.approvals.values().any(|p| p.session == *session)
+                || self.elicitations.values().any(|p| p.session == *session);
+            if waiting {
+                turn.last_activity = now;
+            } else if turn.cancel_deadline.is_none()
+                && now.saturating_duration_since(turn.last_activity) >= TURN_IDLE_TIMEOUT
+            {
+                stalled.push(session.clone());
+            }
+        }
+        for session in stalled {
+            self.write(json!({"jsonrpc":"2.0","method":"session/cancel","params":CancelNotification::new(session.clone())}))?;
+            let turn = self.turns.get_mut(&session).expect("stalled turn");
+            turn.cancel_deadline = Some(now + CONTROL_TIMEOUT);
+            turn.timed_out = true;
+            events.push(Event::Item(
+                turn.key.clone(),
+                make_item(
+                    "timeout-recovery".into(),
+                    ItemKind::Commentary,
+                    "No ACP progress for 5 minutes; cancelling the stalled request.".into(),
+                ),
+                true,
+            ));
         }
         self.requests.retain(|&id, (deadline, request)| {
             let expired = !matches!(request, Request::Prompt(_)) && now >= *deadline;
