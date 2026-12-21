@@ -41,7 +41,7 @@ pub struct Layout {
     pub sidebar_header: Rect,
     /// 侧栏中的文件树区域，位于项目名所在行之下；文件视图里不含底部的大纲。
     pub tree: Rect,
-    /// 文件树与大纲之间的已打开项目列表。
+    /// 侧栏中的已打开项目列表：文件视图里在文件树与大纲之间，搜索和提交视图里在侧栏底部。
     pub project_windows: Rect,
     /// 文件视图底部的大纲：标题行连同展开时的符号列表；不在文件视图时为空。
     pub outline: Rect,

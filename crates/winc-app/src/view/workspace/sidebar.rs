@@ -28,35 +28,36 @@ use crate::theme::SCROLLBAR_HIT;
 /// - 第二行：左边是项目和分支的上下文栏（[`draw_context_bar`]，三个视图都一样），
 ///   右端是当前视图的工具按钮；
 /// - 下面是当前视图：文件树（底部是可以展开的大纲，见 [`outline::draw_outline`]）、全局搜索
-///   面板或提交视图。
+///   面板或提交视图；三个视图都会显示已打开项目列表（[`draw_project_windows`]）。
 pub(in crate::view) fn draw_sidebar(app: &mut App, frame: &mut Frame<'_>) {
     panel::draw_view_tabs(app, frame);
 
-    if app.panels.sidebar.view == SidebarView::Search {
-        let right = if app.editor.workspace.is_some() {
-            app.panel_parts().tools[0].0.x - 4.0
-        } else {
-            app.layout.sidebar_header.right() - 8.0
-        };
-        let bar = ContextBar::new(app, frame);
-        draw_context_bar(app, frame, &bar, right);
-        if let Some(caret) = panel::draw_panel(app, frame) {
-            app.ime.cursor = Some(caret);
+    match app.panels.sidebar.view {
+        SidebarView::Search => {
+            let right = if app.editor.workspace.is_some() {
+                app.panel_parts().tools[0].0.x - 4.0
+            } else {
+                app.layout.sidebar_header.right() - 8.0
+            };
+            let bar = ContextBar::new(app, frame);
+            draw_context_bar(app, frame, &bar, right);
+            if let Some(caret) = panel::draw_panel(app, frame) {
+                app.ime.cursor = Some(caret);
+            }
+            draw_project_windows(app, frame);
         }
-
-        return;
-    }
-
-    if app.panels.sidebar.view == SidebarView::Commit {
-        draw_commit_view(app, frame);
-        return;
-    }
-
-    draw_project_header(app, frame);
-    draw_tree(app, frame);
-    draw_project_windows(app, frame);
-    if !app.outline_docked() {
-        outline::draw_outline(app, frame);
+        SidebarView::Commit => {
+            draw_commit_view(app, frame);
+            draw_project_windows(app, frame);
+        }
+        SidebarView::Files => {
+            draw_project_header(app, frame);
+            draw_tree(app, frame);
+            draw_project_windows(app, frame);
+            if !app.outline_docked() {
+                outline::draw_outline(app, frame);
+            }
+        }
     }
 }
 

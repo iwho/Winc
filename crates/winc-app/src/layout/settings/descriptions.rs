@@ -30,6 +30,15 @@ impl Setting {
             Setting::AgentUserMessagePreviewLines => {
                 Some(t!("settings-agent-user-message-preview-lines-desc"))
             }
+            Setting::HarnessEnabled => Some(t!("settings-harness-enabled-desc")),
+            Setting::HarnessGeneralEnabled => Some(t!("settings-harness-general-enabled-desc")),
+            Setting::HarnessPersonalEnabled => Some(t!("settings-harness-personal-enabled-desc")),
+            Setting::HarnessRecallEnabled => Some(t!("settings-harness-recall-enabled-desc")),
+            Setting::HarnessLearnEnabled => Some(t!("settings-harness-learn-enabled-desc")),
+            Setting::HarnessMaxMemories => Some(t!("settings-harness-max-memories-desc")),
+            Setting::HarnessMaxTokens => Some(t!("settings-harness-max-tokens-desc")),
+            Setting::HarnessExecutable => Some(t!("settings-harness-executable-desc")),
+            Setting::HarnessDir => Some(t!("settings-harness-dir-desc")),
             Setting::SystemTitleBar => Some(t!("settings-system-title-bar-desc")),
             Setting::Zoom => Some(t!("settings-ui-zoom-desc")),
             Setting::AutoSave => Some(t!("settings-auto-save-desc")),

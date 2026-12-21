@@ -1,5 +1,323 @@
 use super::*;
 
+fn start_watchdog_turn(client: &mut AcpClient<'_>, events: &mut Vec<Event>) {
+    client.ready = true;
+    client.sessions.insert("s".into());
+    client
+        .command(
+            3,
+            Command::Send {
+                session: "s".into(),
+                text: "Finish the task".into(),
+                context: None,
+                images: vec![],
+                model: None,
+                effort: None,
+                permissions: PermissionMode::Ask,
+                plan_mode: false,
+            },
+            events,
+        )
+        .unwrap();
+}
+
+fn stall_watchdog_turn(client: &mut AcpClient<'_>) {
+    client.turns.get_mut("s").unwrap().last_activity = Instant::now() - TURN_IDLE_TIMEOUT;
+}
+
+#[test]
+fn idle_prompt_cancels_then_retries_once_without_duplicating_the_ui_turn() {
+    let (wire, outbound) = std::sync::mpsc::sync_channel(16);
+    let mut client = AcpClient::new(PathBuf::new(), &wire);
+    let mut events = vec![];
+    start_watchdog_turn(&mut client, &mut events);
+    let original = outbound.recv().unwrap();
+    let key = client.turns["s"].key.clone();
+    client
+        .receive(
+            json!({"method":"session/update","params":{"sessionId":"s","update":{
+                "sessionUpdate":"tool_call","toolCallId":"tool","title":"Read file","status":"in_progress"
+            }}}),
+            &mut events,
+        )
+        .unwrap();
+
+    client.expire(&mut events).unwrap();
+    assert!(outbound.try_recv().is_err());
+    stall_watchdog_turn(&mut client);
+    client.expire(&mut events).unwrap();
+    let cancel = outbound.recv().unwrap();
+    assert_eq!(cancel["method"], "session/cancel");
+    assert_eq!(cancel["params"]["sessionId"], "s");
+    assert!(outbound.try_recv().is_err()); // No retry before cancellation is confirmed.
+    client.expire(&mut events).unwrap();
+    assert!(outbound.try_recv().is_err()); // Only one cancellation notification.
+
+    client
+        .receive(
+            json!({"id":3,"result":{"stopReason":"cancelled"}}),
+            &mut events,
+        )
+        .unwrap();
+    let retry = outbound.recv().unwrap();
+    assert_eq!(retry["method"], "session/prompt");
+    assert_ne!(retry["id"], original["id"]);
+    assert_eq!(retry["params"]["sessionId"], "s");
+    assert!(
+        retry["params"]["prompt"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("completed tool results")
+    );
+    assert_eq!(client.turns["s"].key, key);
+    assert!(client.turns["s"].retried);
+    assert!(client.turns["s"].cancel_deadline.is_none());
+    assert_eq!(client.turns["s"].tools["tool"].status, "failed");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::TurnStarted(..)))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::Item(_, item, _) if item.kind == ItemKind::User))
+            .count(),
+        1
+    );
+    assert!(!events.iter().any(|e| matches!(e, Event::TurnEnded(..))));
+
+    // A late original reply must not end the retry.
+    client
+        .receive(
+            json!({"id":3,"result":{"stopReason":"end_turn"}}),
+            &mut events,
+        )
+        .unwrap();
+    assert!(client.turns.contains_key("s"));
+    client
+        .receive(
+            json!({"id":retry["id"],"result":{"stopReason":"end_turn"}}),
+            &mut events,
+        )
+        .unwrap();
+    assert!(
+        matches!(events.last(), Some(Event::TurnEnded(turn, TurnStatus::Completed)) if turn == &key)
+    );
+    assert!(client.turns.is_empty());
+}
+
+#[test]
+fn a_second_idle_prompt_fails_without_an_unbounded_retry_loop() {
+    let (wire, outbound) = std::sync::mpsc::sync_channel(16);
+    let mut client = AcpClient::new(PathBuf::new(), &wire);
+    let mut events = vec![];
+    start_watchdog_turn(&mut client, &mut events);
+    outbound.recv().unwrap();
+    stall_watchdog_turn(&mut client);
+    client.expire(&mut events).unwrap();
+    outbound.recv().unwrap();
+    client
+        .receive(
+            json!({"id":3,"result":{"stopReason":"cancelled"}}),
+            &mut events,
+        )
+        .unwrap();
+    let retry = outbound.recv().unwrap();
+    stall_watchdog_turn(&mut client);
+    client.expire(&mut events).unwrap();
+    assert_eq!(outbound.recv().unwrap()["method"], "session/cancel");
+    client
+        .receive(
+            json!({"id":retry["id"],"result":{"stopReason":"cancelled"}}),
+            &mut events,
+        )
+        .unwrap();
+    assert!(matches!(
+        events.last(),
+        Some(Event::TurnEnded(_, TurnStatus::Failed))
+    ));
+    assert!(events.iter().any(|e| matches!(e, Event::Item(_, item, _) if item.kind == ItemKind::Error && item.text.contains("timed out again"))));
+    assert!(client.turns.is_empty());
+    assert!(client.requests.is_empty());
+    assert!(outbound.try_recv().is_err());
+}
+
+#[test]
+fn an_unresponsive_cancel_times_out_even_if_more_updates_arrive() {
+    let (wire, outbound) = std::sync::mpsc::sync_channel(16);
+    let mut client = AcpClient::new(PathBuf::new(), &wire);
+    let mut events = vec![];
+    start_watchdog_turn(&mut client, &mut events);
+    outbound.recv().unwrap();
+    stall_watchdog_turn(&mut client);
+    client.expire(&mut events).unwrap();
+    outbound.recv().unwrap();
+    client.turns.get_mut("s").unwrap().cancel_deadline = Some(Instant::now());
+    client
+        .receive(
+            json!({"method":"session/update","params":{"sessionId":"s","update":{
+                "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"late update"}
+            }}}),
+            &mut events,
+        )
+        .unwrap();
+    assert_eq!(client.expire(&mut events), Err(Failure::Timeout));
+    assert!(outbound.try_recv().is_err());
+}
+
+#[test]
+fn manual_stop_overrides_recovery_without_extending_the_cancel_deadline() {
+    let (wire, outbound) = std::sync::mpsc::sync_channel(16);
+    let mut client = AcpClient::new(PathBuf::new(), &wire);
+    let mut events = vec![];
+    start_watchdog_turn(&mut client, &mut events);
+    outbound.recv().unwrap();
+    stall_watchdog_turn(&mut client);
+    client.expire(&mut events).unwrap();
+    outbound.recv().unwrap();
+    let deadline = client.turns["s"].cancel_deadline;
+    let key = client.turns["s"].key.clone();
+    client.command(4, Command::Stop(key), &mut events).unwrap();
+    assert_eq!(outbound.recv().unwrap()["method"], "session/cancel");
+    assert_eq!(client.turns["s"].cancel_deadline, deadline);
+    client
+        .receive(
+            json!({"id":3,"result":{"stopReason":"cancelled"}}),
+            &mut events,
+        )
+        .unwrap();
+    assert!(matches!(
+        events.last(),
+        Some(Event::TurnEnded(_, TurnStatus::Interrupted))
+    ));
+    assert!(outbound.try_recv().is_err());
+}
+
+#[test]
+fn progress_rearms_the_watchdog_but_usage_heartbeats_do_not() {
+    let (wire, outbound) = std::sync::mpsc::sync_channel(16);
+    let mut client = AcpClient::new(PathBuf::new(), &wire);
+    let mut events = vec![];
+    start_watchdog_turn(&mut client, &mut events);
+    outbound.recv().unwrap();
+    for update in [
+        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"answer"}}),
+        json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking"}}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"tool","status":"completed"}),
+        json!({"sessionUpdate":"plan","entries":[{"content":"working","status":"in_progress","priority":"medium"}]}),
+    ] {
+        stall_watchdog_turn(&mut client);
+        client
+            .receive(
+                json!({"method":"session/update","params":{"sessionId":"s","update":update}}),
+                &mut events,
+            )
+            .unwrap();
+        client.expire(&mut events).unwrap();
+        assert!(outbound.try_recv().is_err());
+    }
+    stall_watchdog_turn(&mut client);
+    client
+        .receive(
+            json!({"method":"session/update","params":{"sessionId":"s","update":{
+                "sessionUpdate":"usage_update","used":10,"size":100
+            }}}),
+            &mut events,
+        )
+        .unwrap();
+    client.expire(&mut events).unwrap();
+    assert_eq!(outbound.recv().unwrap()["method"], "session/cancel");
+}
+
+#[test]
+fn user_decisions_pause_the_watchdog_and_rearm_it_after_answering() {
+    let (wire, outbound) = std::sync::mpsc::sync_channel(16);
+    let mut client = AcpClient::new(PathBuf::new(), &wire);
+    let mut events = vec![];
+    start_watchdog_turn(&mut client, &mut events);
+    outbound.recv().unwrap();
+    client
+        .receive(
+            json!({"id":"permission","method":"session/request_permission","params":{
+                "sessionId":"s","toolCall":{"toolCallId":"tool","title":"Read file"},
+                "options":[{"optionId":"one","name":"Allow once","kind":"allow_once"}]
+            }}),
+            &mut events,
+        )
+        .unwrap();
+    stall_watchdog_turn(&mut client);
+    client.expire(&mut events).unwrap();
+    assert!(outbound.try_recv().is_err());
+    // The decision may be processed before the next watchdog tick.
+    stall_watchdog_turn(&mut client);
+    client
+        .command(
+            4,
+            Command::Approve {
+                approval: 0,
+                decision: ApprovalDecision::Accept,
+            },
+            &mut events,
+        )
+        .unwrap();
+    assert_eq!(outbound.recv().unwrap()["id"], "permission");
+    client.expire(&mut events).unwrap();
+    assert!(outbound.try_recv().is_err());
+
+    client
+        .receive(
+            json!({"id":"question","method":"elicitation/create","params":{
+                "sessionId":"s","mode":"form","message":"Choose", "requestedSchema":{
+                    "type":"object","properties":{"answer":{"type":"string"}}
+                }
+            }}),
+            &mut events,
+        )
+        .unwrap();
+    assert_eq!(client.elicitations.len(), 1);
+    stall_watchdog_turn(&mut client);
+    client.expire(&mut events).unwrap();
+    assert!(outbound.try_recv().is_err());
+    stall_watchdog_turn(&mut client);
+    client
+        .command(
+            5,
+            Command::AnswerElicitation {
+                elicitation: 0,
+                response: ElicitationResponse::Decline,
+            },
+            &mut events,
+        )
+        .unwrap();
+    assert_eq!(outbound.recv().unwrap()["id"], "question");
+    client.expire(&mut events).unwrap();
+    assert!(outbound.try_recv().is_err());
+}
+
+#[test]
+fn a_natural_completion_or_rejection_during_timeout_cancellation_is_not_retried() {
+    for reply in [
+        json!({"id":3,"result":{"stopReason":"end_turn"}}),
+        json!({"id":3,"error":{"code":-32601,"message":"Method not found"}}),
+    ] {
+        let (wire, outbound) = std::sync::mpsc::sync_channel(16);
+        let mut client = AcpClient::new(PathBuf::new(), &wire);
+        let mut events = vec![];
+        start_watchdog_turn(&mut client, &mut events);
+        outbound.recv().unwrap();
+        stall_watchdog_turn(&mut client);
+        client.expire(&mut events).unwrap();
+        outbound.recv().unwrap();
+        client.receive(reply, &mut events).unwrap();
+        assert!(client.turns.is_empty());
+        assert!(outbound.try_recv().is_err());
+        assert!(matches!(events.last(), Some(Event::TurnEnded(..))));
+    }
+}
+
 #[test]
 fn prompt_response_finishes_the_turn_after_streamed_updates() {
     let (wire, outbound) = std::sync::mpsc::sync_channel(16);
@@ -25,6 +343,7 @@ fn prompt_response_finishes_the_turn_after_streamed_updates() {
             Command::Send {
                 session: "s".into(),
                 text: "hello".into(),
+                context: None,
                 images: Vec::new(),
                 model: None,
                 effort: None,
@@ -1019,6 +1338,7 @@ fn fork_capability_and_multi_image_prompt_encode_wire_requests() {
             Command::Send {
                 session: "fork-1".into(),
                 text: "Compare these".into(),
+                context: None,
                 images: vec![img1, img2],
                 model: None,
                 effort: None,
@@ -1229,4 +1549,41 @@ fn edit_tool_update_populates_file_change_stats_and_unified_diff() {
     assert!(item.output.contains("-    1\n"));
     assert!(item.output.contains("+    2\n"));
     assert!(item.output.contains("+    3\n"));
+}
+
+#[test]
+fn acp_injects_memory_context_as_separate_block_without_mutating_user_item() {
+    let (wire, outbound) = std::sync::mpsc::sync_channel(16);
+    let mut client = AcpClient::new(PathBuf::from("workspace"), &wire);
+    client.sessions.insert("s-mem".into());
+    let ctx = crate::harness::format_memory_context("## Relevant\n- Keep adapters small.").unwrap();
+    let mut events = Vec::new();
+    client
+        .command(
+            9,
+            Command::Send {
+                session: "s-mem".into(),
+                text: "Refactor agent".into(),
+                context: Some(ctx.clone()),
+                images: Vec::new(),
+                model: None,
+                effort: None,
+                permissions: PermissionMode::Ask,
+                plan_mode: false,
+            },
+            &mut events,
+        )
+        .unwrap();
+    let req = outbound.recv().unwrap();
+    let prompt = req["params"]["prompt"].as_array().unwrap();
+    assert_eq!(prompt.len(), 2);
+    assert_eq!(prompt[0]["type"], "text");
+    assert_eq!(prompt[0]["text"], ctx);
+    assert_eq!(prompt[1]["type"], "text");
+    assert_eq!(prompt[1]["text"], "Refactor agent");
+    let user_item = events.iter().find_map(|e| match e {
+        Event::Item(_, item, true) if item.kind == ItemKind::User => Some(&item.text),
+        _ => None,
+    });
+    assert_eq!(user_item.map(String::as_str), Some("Refactor agent"));
 }

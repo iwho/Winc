@@ -287,7 +287,7 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
                             block.x,
                             y + header_height,
                             block.w,
-                            (block.h - header_height - footer).max(0.0),
+                            (block.h - header_height - footer - layout.memory_height).max(0.0),
                         );
                         surface(
                             frame,
@@ -334,7 +334,7 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
                         let copy_w = 18.0;
                         let copy = Rect::new(
                             block.right() - CARD_PAD - copy_w + 2.0,
-                            block.bottom() - MESSAGE_FOOTER - SIDEBAR_LIST_GAP,
+                            block.bottom() - layout.memory_height - MESSAGE_FOOTER - SIDEBAR_LIST_GAP,
                             copy_w,
                             MESSAGE_FOOTER,
                         );
@@ -526,6 +526,72 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
                                 fade,
                             );
                             base += chars;
+                        }
+                        if card.item.kind == ItemKind::User && !card.memories.is_empty() {
+                            let mem_top = block.bottom() - layout.memory_height + SIDEBAR_LIST_GAP;
+                            let arrow = if card.memories_expanded { "▾" } else { "▸" };
+                            let label = format!(
+                                "{arrow} {}",
+                                t!("agent-memories-injected", count = card.memories.len())
+                            );
+                            let chip_w = button_width(app, actions.frame, &label).min(width);
+                            let chip = Rect::new(
+                                area.x + width - chip_w,
+                                mem_top,
+                                chip_w,
+                                ROW,
+                            );
+                            actions.button(
+                                chip.intersect(area),
+                                &label,
+                                Hit::ToggleMemory(ordinal),
+                                false,
+                                true,
+                            );
+                            if card.memories_expanded && !layout.memory_lines.is_empty() {
+                                let panel_top = mem_top + ROW;
+                                let panel_h =
+                                    layout.memory_lines.len() as f32 * ROW + 2.0 * SIDEBAR_LIST_GAP;
+                                let panel_rect = Rect::new(area.x, panel_top, width, panel_h);
+                                surface(
+                                    actions.frame,
+                                    panel_rect,
+                                    p.group_bg,
+                                    p.border.alpha(0.6),
+                                    RADIUS_TAB,
+                                    area,
+                                );
+                                let text_x = area.x + CARD_PAD;
+                                let text_clip = panel_rect.intersect(area);
+                                for (i, line) in layout.memory_lines.iter().enumerate() {
+                                    if line.is_empty() {
+                                        continue;
+                                    }
+                                    let row = Rect::new(
+                                        text_x,
+                                        panel_top + SIDEBAR_LIST_GAP + i as f32 * ROW,
+                                        (panel_rect.right() - CARD_PAD - text_x).max(0.0),
+                                        ROW,
+                                    );
+                                    if row.y >= text_clip.bottom() {
+                                        break;
+                                    }
+                                    let color = if line.starts_with('[') {
+                                        p.text
+                                    } else {
+                                        p.text_muted
+                                    };
+                                    ui_text_small(
+                                        actions.frame,
+                                        app,
+                                        text_x,
+                                        row,
+                                        line,
+                                        color,
+                                        text_clip,
+                                    );
+                                }
+                            }
                         }
                     }
                     Body::Plan(plan) => {

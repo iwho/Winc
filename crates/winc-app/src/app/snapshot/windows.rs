@@ -133,6 +133,64 @@ fn the_project_windows_header_collapses_the_list() {
     let _ = std::fs::remove_dir_all(&into);
 }
 
+/// 搜索和提交视图也在侧栏底部展示「已打开项目」，且可点击切换窗口、展开收起。
+#[test]
+fn open_project_rows_show_in_search_and_commit_views() {
+    let (mut winc, first, second, from, into) = two_folders("windows-project-views");
+    let row = crate::app::workspace::project_windows::PROJECT_ROW;
+    let header = crate::app::workspace::project_windows::PROJECT_HEADER;
+
+    for view in [SidebarView::Search, SidebarView::Commit] {
+        {
+            let app = winc.app(first);
+            app.set_sidebar_view(view);
+            paint(app);
+            let section = app.layout.project_windows;
+            let list = app.project_window_list();
+            assert_eq!(section.bottom(), app.layout.sidebar.bottom(), "{view:?}");
+            assert_eq!(list.h, 2.0 * row, "{view:?}");
+            assert_eq!(section.h, header + 2.0 * row, "{view:?}");
+            assert_eq!(app.panel_rect().bottom(), section.y, "{view:?}");
+            match view {
+                SidebarView::Search => {
+                    assert!(app.panel_parts().results.bottom() <= section.y);
+                }
+                SidebarView::Commit => {
+                    let parts = app.commit_parts();
+                    assert!(parts.list.bottom() <= section.y);
+                    if let Some(card) = parts.card {
+                        assert!(card.bottom() <= section.y);
+                    }
+                    if let Some((undo, ..)) = parts.undo {
+                        assert!(undo.bottom() <= section.y);
+                    }
+                }
+                SidebarView::Files => unreachable!(),
+            }
+            click(app, (list.x + 20.0, list.y + 1.5 * row));
+            assert_eq!(app.pointer.hover, Hover::ProjectWindow(second), "{view:?}");
+        }
+        assert_eq!(winc.settle_for_test().0, vec![Request::Focus(second, None)]);
+
+        let app = winc.app(first);
+        let band = app.project_windows_header_band();
+        click(app, (band.x + band.w / 2.0, band.y + band.h / 2.0));
+        assert_eq!(app.pointer.hover, Hover::ProjectWindowsHeader, "{view:?}");
+        paint(app);
+        assert!(!app.panels.sidebar.project_open);
+        assert_eq!(app.layout.project_windows.h, header);
+
+        let band = app.project_windows_header_band();
+        click(app, (band.x + band.w / 2.0, band.y + band.h / 2.0));
+        paint(app);
+        assert!(app.panels.sidebar.project_open);
+        assert_eq!(app.layout.project_windows.h, header + 2.0 * row);
+    }
+
+    let _ = std::fs::remove_dir_all(&from);
+    let _ = std::fs::remove_dir_all(&into);
+}
+
 #[test]
 fn agent_notifications_prefer_their_source_window_and_fall_back_by_workspace() {
     let (mut winc, a, b, dir) = two_windows("windows-agent-notification");

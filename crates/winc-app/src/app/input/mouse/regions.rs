@@ -33,6 +33,11 @@ impl App {
             return Some(hit(&self.hits.outline, x, y).map_or(Hover::None, Hover::Outline));
         }
 
+        // 已打开项目列表（三个视图都有）交给 `target.rs` 判定，避免被下面的搜索面板或提交视图吞掉。
+        if self.layout.project_windows.contains(x, y) {
+            return None;
+        }
+
         // 提交视图：输入框之外按绘制时记下的位置找。
         if self.commit_shown() && y >= self.panel_rect().y {
             // 分隔条由 `Target::Splitter` 处理，写全名的那一行除外（见 `on_sidebar_splitter`）。
@@ -519,6 +524,10 @@ impl App {
             }
             self.click_outline(x, y);
             return true;
+        }
+
+        if self.layout.project_windows.contains(x, y) {
+            return false;
         }
 
         if self.commit_shown() && y >= self.panel_rect().y {

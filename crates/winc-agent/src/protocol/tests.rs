@@ -90,6 +90,7 @@ fn turn_start_applies_the_selected_permissions() {
                 Command::Send {
                     session: "thread".into(),
                     text: "Hello".into(),
+                    context: None,
                     images: Vec::new(),
                     model: None,
                     effort: None,
@@ -244,6 +245,7 @@ fn p0_codex_commands_encode_plan_compact_review_rename_archive_and_fork() {
             Command::Send {
                 session: "t1".into(),
                 text: String::new(),
+                context: None,
                 images: Vec::new(),
                 model: None,
                 effort: None,
@@ -493,6 +495,7 @@ fn follow_up_uses_an_ephemeral_read_only_thread_and_denies_escalation() {
             Command::Send {
                 session: "question".into(),
                 text: "Why was this changed?".into(),
+                context: None,
                 images: Vec::new(),
                 model: None,
                 effort: None,
@@ -597,4 +600,31 @@ fn command_execution_and_approval_extract_structured_metadata() {
         }
         other => panic!("unexpected event: {other:?}"),
     }
+}
+
+#[test]
+fn codex_injects_memory_context_as_separate_leading_input_without_mutating_user_text() {
+    let mut protocol = Protocol::default();
+    protocol.loaded.insert("t-mem".into());
+    let ctx = crate::harness::format_memory_context("## Relevant\n- Prefer small traits.").unwrap();
+    let (req, _) = protocol
+        .command(
+            1,
+            Command::Send {
+                session: "t-mem".into(),
+                text: "Design a module".into(),
+                context: Some(ctx.clone()),
+                images: Vec::new(),
+                model: None,
+                effort: None,
+                permissions: PermissionMode::Ask,
+                plan_mode: false,
+            },
+            Path::new("/workspace"),
+        )
+        .unwrap();
+    let input = req["params"]["input"].as_array().unwrap();
+    assert_eq!(input.len(), 2);
+    assert_eq!(input[0]["text"], ctx);
+    assert_eq!(input[1]["text"], "Design a module");
 }

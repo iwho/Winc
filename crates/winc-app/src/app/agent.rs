@@ -9,6 +9,7 @@ mod composer;
 mod editor;
 mod events;
 mod follow_up;
+pub(crate) mod harness;
 mod heights;
 mod keyboard;
 mod management;
@@ -227,6 +228,12 @@ impl App {
         }
         self.flash(t!("agent-review-locked"));
         true
+    }
+
+    pub(in crate::app) fn sync_harness_config(&mut self) {
+        if let Ok(mut guard) = self.harness.lock() {
+            guard.sync_config(&self.config);
+        }
     }
 
     pub(in crate::app) fn on_agent_event(&mut self, event: AgentEvent) {
@@ -696,6 +703,14 @@ impl App {
             let wake = move || {
                 let _ = proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
             };
+            let harness_proxy = self.link.proxy.clone();
+            let harness_wake: Option<harness::HarnessWake> = harness_proxy.map(|proxy| {
+                let cb: harness::HarnessWake = std::sync::Arc::new(move || {
+                    let _ = proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
+                });
+                cb
+            });
+            panel.set_harness(std::sync::Arc::clone(&self.harness), harness_wake);
             let resolve_path = move || {
                 shell.resolve();
                 shell.path_now()
@@ -876,6 +891,9 @@ impl App {
     }
 
     fn poll_agent_pane(&mut self, focused: bool) {
+        if let Some(panel) = &mut self.agent {
+            panel.drain_harness_events();
+        }
         if self
             .agent
             .as_ref()
@@ -885,6 +903,7 @@ impl App {
             return;
         }
         let animations_on = self.animations_on();
+        let harness_runtime = std::sync::Arc::clone(&self.harness);
         let Some(panel) = &mut self.agent else { return };
         let Some(events) = panel.provider.as_mut().map(|provider| provider.drain()) else {
             return;
@@ -899,12 +918,16 @@ impl App {
         let mut notices = Vec::new();
         let mut checkpoints = Vec::new();
         let mut ended = Vec::new();
+        let mut learn_snapshots = Vec::new();
         for event in events {
-            if let Event::TurnEnded(turn, _) = &event
+            let ended_turn = if let Event::TurnEnded(turn, status) = &event
                 && panel.follow_up.as_ref() != Some(&turn.session)
             {
                 ended.push(turn.session.clone());
-            }
+                Some((turn.clone(), *status))
+            } else {
+                None
+            };
             notices.extend(panel.completion_notice(&event, focused));
             notices.extend(panel.attention_notice(&event, focused));
             if !panel.shown && matches!(event, Event::Approval(_) | Event::Elicitation(_)) {
@@ -928,6 +951,21 @@ impl App {
                 touched.extend(editor::reported_files(panel.root.as_deref(), &item.files));
             }
             panel.ingest_event(event, smooth);
+            if let Some((turn, status)) = ended_turn
+                && let Some(conversation) = panel.conversations.get(&turn.session)
+                && let Some(snapshot) =
+                    harness::collect_session_snapshot(panel.backend, conversation, &turn, status)
+            {
+                learn_snapshots.push(snapshot);
+            }
+        }
+        let harness_wake = panel.harness_wake.clone();
+        for snapshot in learn_snapshots {
+            harness::HarnessRuntime::submit_learn(
+                &harness_runtime,
+                snapshot,
+                harness_wake.clone(),
+            );
         }
         panel.poll_follow_up();
         let queued_sessions: Vec<_> = panel
@@ -1655,6 +1693,17 @@ impl App {
                         if card.item.kind == ItemKind::User {
                             chat.anchor = Some((index, 0.0));
                         }
+                    }
+                }
+                Hit::ToggleMemory(index) => {
+                    panel.selection = None;
+                    if let Some(chat) = panel.transcript()
+                        && let Some(card) = chat.card_mut(index)
+                        && !card.memories.is_empty()
+                    {
+                        card.memories_expanded = !card.memories_expanded;
+                        card.dirty = true;
+                        chat.anchor = Some((index, 0.0));
                     }
                 }
                 Hit::ToggleProcess(index) => {

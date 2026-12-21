@@ -38,6 +38,10 @@ pub(crate) struct Card {
     pub(crate) stream_fade_until: Option<Instant>,
     pub(crate) dirty: bool,
     pub(crate) layout: Option<crate::view::agent::CardLayout>,
+    /// 本轮用户消息注入的 Personal Harness 记忆列表（用于内容区展示与展开）。
+    pub(crate) memories: Vec<winc_agent::harness::RecallMemory>,
+    /// 注入记忆卡片当前是否处于展开状态。
+    pub(crate) memories_expanded: bool,
 }
 
 impl Card {
@@ -66,6 +70,8 @@ impl Card {
             stream_fade_until: None,
             dirty: true,
             layout: None,
+            memories: Vec::new(),
+            memories_expanded: false,
         }
     }
 

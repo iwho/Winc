@@ -35,7 +35,7 @@ impl App {
     pub(in crate::app) fn place_project_windows(&mut self) {
         let count = self.link.shared.projects.borrow().len();
         self.layout.project_windows = Rect::default();
-        if count == 0 || self.panels.sidebar.view != SidebarView::Files {
+        if count == 0 {
             self.panels.sidebar.project_scroll = 0.0;
             return;
         }

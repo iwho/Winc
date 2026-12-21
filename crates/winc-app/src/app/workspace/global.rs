@@ -378,10 +378,15 @@ impl GlobalSearch {
 }
 
 impl App {
-    /// 返回侧栏中顶栏以下的区域，搜索面板绘制在这里。
+    /// 返回侧栏中顶栏以下、已打开项目列表以上的区域，搜索面板和提交视图绘制在这里。
     pub(crate) fn panel_rect(&self) -> Rect {
         let s = self.layout.sidebar;
-        Rect::new(s.x, TOP_BAR_END, s.w, (s.bottom() - TOP_BAR_END).max(0.0))
+        let bottom = if self.layout.project_windows.h > 0.0 {
+            self.layout.project_windows.y
+        } else {
+            s.bottom()
+        };
+        Rect::new(s.x, TOP_BAR_END, s.w, (bottom - TOP_BAR_END).max(0.0))
     }
 
     /// 返回搜索面板各部分的布局。

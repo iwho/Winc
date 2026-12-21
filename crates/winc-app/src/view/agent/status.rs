@@ -11,7 +11,15 @@ pub(super) fn draw_session_usage(
 ) -> f32 {
     let summary = panel.token_summary();
     let tier = panel.account_tier.as_deref();
-    if summary.is_none() && tier.is_none() {
+    let harness_line = panel
+        .harness
+        .as_ref()
+        .and_then(|runtime| runtime.lock().ok())
+        .map(|guard| {
+            let (enabled, recall, learn) = guard.status_summary();
+            format!("{enabled} · {recall} · {learn}")
+        });
+    if summary.is_none() && tier.is_none() && harness_line.is_none() {
         return top + SIDEBAR_GAP;
     }
     let p = &*app.palette;
@@ -195,6 +203,12 @@ pub(super) fn draw_session_usage(
                 bottom += detail_line_height;
             }
         }
+    }
+    if let Some(line) = harness_line {
+        let clipped = ellipsize(frame, &line, app.fonts.ui_small, body.w);
+        let row = Rect::new(body.x, bottom, body.w, detail_line_height);
+        ui_text_small(frame, app, row.x, row, &clipped, p.text_muted, row);
+        bottom += detail_line_height;
     }
     bottom + SIDEBAR_GAP
 }

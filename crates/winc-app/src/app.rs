@@ -948,6 +948,7 @@ pub struct App {
     /// 终端面板（终端模块）。
     pub(crate) terminal: terminal::TerminalPanel,
     pub(crate) agent: Option<Box<agent::Panel>>,
+    pub(crate) harness: std::sync::Arc<std::sync::Mutex<agent::harness::HarnessRuntime>>,
     pub(crate) agent_pet: agent::pet::Pet,
     pub(crate) agent_worktrees: agent::WorktreeChannel,
     /// 当前目录的运行配置。

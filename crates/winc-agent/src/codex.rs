@@ -189,7 +189,11 @@ impl AgentProvider for CodexProvider {
 
 impl AgentProvider for Transport {
     fn submit(&mut self, command: Command) -> Result<u64, SubmitError> {
-        if matches!(&command, Command::Send { text, .. } | Command::Steer { text, .. } if text.len() > MAX_PROMPT)
+        if matches!(
+            &command,
+            Command::Send { text, context, .. }
+                if text.len().saturating_add(context.as_deref().map_or(0, str::len)) > MAX_PROMPT
+        ) || matches!(&command, Command::Steer { text, .. } if text.len() > MAX_PROMPT)
         {
             return Err(SubmitError::PromptTooLarge);
         }

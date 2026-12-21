@@ -714,6 +714,10 @@ pub(crate) struct CardLayout {
     show_all_output: bool,
     user_overflow: bool,
     user_preview_rows: usize,
+    memories_count: usize,
+    memories_expanded: bool,
+    memory_height: f32,
+    memory_lines: Vec<String>,
     body: Body,
 }
 
@@ -847,6 +851,7 @@ fn content_top(kind: ItemKind) -> f32 {
 
 fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
     let pad_x = card_pad_x(card.item.kind);
+    let full_width = width;
     let width = if card.item.kind == ItemKind::User {
         let limit = if width < 360.0 {
             width - 12.0
@@ -881,7 +886,10 @@ fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
     if same_geometry
         && !card.dirty
         && layout.is_some_and(|layout| {
-            layout.expanded == card.expanded && layout.show_all_output == card.show_all_output
+            layout.expanded == card.expanded
+                && layout.show_all_output == card.show_all_output
+                && layout.memories_count == card.memories.len()
+                && layout.memories_expanded == card.memories_expanded
         })
     {
         return;
@@ -973,8 +981,42 @@ fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
     } else {
         0.0
     };
+    let (memory_height, memory_lines) = if card.item.kind == ItemKind::User && !card.memories.is_empty() {
+        let mut lines = Vec::new();
+        if card.memories_expanded {
+            let mem_inner = (full_width - 2.0 * CARD_PAD).max(4.0);
+            for (idx, mem) in card.memories.iter().enumerate() {
+                if idx > 0 {
+                    lines.push(String::new());
+                }
+                let layer = if mem.layer == "general" {
+                    t!("agent-memory-layer-general")
+                } else {
+                    t!("agent-memory-layer-personal")
+                };
+                let heading = format!("[{layer}] {} ({:.2})", mem.title, mem.score);
+                for wrapped in wrap_lines(frame, app, &heading, mem_inner, AgentFont::Ui) {
+                    lines.push(wrapped.text);
+                }
+                if !mem.body.trim().is_empty() {
+                    for wrapped in wrap_lines(frame, app, mem.body.trim(), mem_inner, AgentFont::Ui) {
+                        lines.push(wrapped.text);
+                    }
+                }
+            }
+        }
+        let expanded_h = if lines.is_empty() {
+            0.0
+        } else {
+            lines.len() as f32 * ROW + 2.0 * SIDEBAR_LIST_GAP
+        };
+        (ROW + SIDEBAR_LIST_GAP + expanded_h, lines)
+    } else {
+        (0.0, Vec::new())
+    };
     card.height = card_header_height(card.item.kind)
         + footer
+        + memory_height
         + if user_overflow { ROW } else { 0.0 }
         + if compact {
             BUTTON_GAP
@@ -999,6 +1041,10 @@ fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
         show_all_output: card.show_all_output,
         user_overflow,
         user_preview_rows,
+        memories_count: card.memories.len(),
+        memories_expanded: card.memories_expanded,
+        memory_height,
+        memory_lines,
         body,
     });
 }

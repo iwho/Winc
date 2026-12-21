@@ -239,9 +239,21 @@ impl Panel {
                             session.note_change(&turn, file, true, stat);
                         }
                     }
+                    let attached_memories = if item.kind == ItemKind::User
+                        && !turn_finished
+                        && !session.pending_memories.is_empty()
+                    {
+                        std::mem::take(&mut session.pending_memories)
+                    } else {
+                        Vec::new()
+                    };
                     session
                         .transcript
                         .update(turn, item.id.clone(), item.kind, |card| {
+                            if !attached_memories.is_empty() && card.memories.is_empty() {
+                                card.memories = attached_memories;
+                                card.dirty = true;
+                            }
                             let mut item = item;
                             let was_done = card.done;
                             let kind_changed = card.item.kind != item.kind;

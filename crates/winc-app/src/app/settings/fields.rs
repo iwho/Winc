@@ -183,6 +183,8 @@ impl App {
                         winc_core::movement::set_word_separators(
                             self.config.word_separators.as_deref(),
                         );
+                    } else if matches!(setting, Setting::HarnessExecutable | Setting::HarnessDir) {
+                        self.sync_harness_config();
                     }
                     self.save_config();
                 }
@@ -239,6 +241,8 @@ fn plain_text(config: &mut Config, setting: Setting) -> &mut Option<String> {
         Setting::MarkdownImageName => &mut config.markdown_image_name,
         Setting::TerminalStartFolder => &mut config.terminal_start_folder,
         Setting::WordSeparators => &mut config.word_separators,
+        Setting::HarnessExecutable => &mut config.harness_executable,
+        Setting::HarnessDir => &mut config.harness_dir,
         _ => &mut config.ai_api_key,
     }
 }

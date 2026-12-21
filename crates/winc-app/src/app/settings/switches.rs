@@ -109,6 +109,11 @@ impl App {
             Setting::TerminalModule => self.terminal_enabled(),
             Setting::AgentExpandProcess => self.config.agent_expand_process.unwrap_or(true),
             Setting::AgentShowPet => self.agent_pet_enabled(),
+            Setting::HarnessEnabled => self.config.harness_enabled(),
+            Setting::HarnessGeneralEnabled => self.config.harness_general_enabled(),
+            Setting::HarnessPersonalEnabled => self.config.harness_personal_enabled(),
+            Setting::HarnessRecallEnabled => self.config.harness_recall_enabled(),
+            Setting::HarnessLearnEnabled => self.config.harness_learn_enabled(),
             Setting::RemoteModule => self.remote_enabled(),
             Setting::LspModule => self.lsp_enabled(),
             Setting::PluginsModule => self.plugins_enabled(),
@@ -293,6 +298,26 @@ impl App {
             Setting::TerminalModule => self.config.terminal_enabled = Some(on),
             Setting::AgentExpandProcess => self.config.agent_expand_process = Some(on),
             Setting::AgentShowPet => self.config.agent_show_pet = Some(on),
+            Setting::HarnessEnabled => {
+                self.config.harness_enabled = Some(on);
+                self.sync_harness_config();
+            }
+            Setting::HarnessGeneralEnabled => {
+                self.config.harness_general_enabled = Some(on);
+                self.sync_harness_config();
+            }
+            Setting::HarnessPersonalEnabled => {
+                self.config.harness_personal_enabled = Some(on);
+                self.sync_harness_config();
+            }
+            Setting::HarnessRecallEnabled => {
+                self.config.harness_recall_enabled = Some(on);
+                self.sync_harness_config();
+            }
+            Setting::HarnessLearnEnabled => {
+                self.config.harness_learn_enabled = Some(on);
+                self.sync_harness_config();
+            }
             Setting::RemoteModule => self.config.remote_enabled = Some(on),
             Setting::LspModule => self.config.lsp_enabled = Some(on),
             Setting::PluginsModule => self.config.plugins_enabled = Some(on),

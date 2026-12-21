@@ -90,6 +90,8 @@ pub(crate) struct Conversation {
     pub(crate) pending_restore: PendingRestore,
     pub(crate) last_used: u64,
     pub(crate) history_trimmed: Option<(usize, usize)>,
+    pub(crate) pending_recall: Option<u64>,
+    pub(crate) pending_memories: Vec<winc_agent::harness::RecallMemory>,
 }
 
 impl Conversation {
@@ -150,6 +152,8 @@ impl Conversation {
             pending_restore: PendingRestore::default(),
             last_used: 0,
             history_trimmed: None,
+            pending_recall: None,
+            pending_memories: Vec::new(),
         }
     }
 
@@ -396,6 +400,7 @@ pub(crate) enum Hit {
     Complete(usize),
     CopyApproval,
     Expand(usize),
+    ToggleMemory(usize),
     ToggleProcess(usize),
     DragTableScrollbar([usize; 3], f32),
     Decide(u64, ApprovalDecision),
@@ -564,6 +569,10 @@ pub(crate) struct Panel {
     pub(crate) timer_wake: Option<Instant>,
     /// 复制成功后哪个按钮正在短暂显示 ✓。
     pub(crate) copied: Option<CopiedFeedback>,
+    pub(crate) harness: Option<std::sync::Arc<std::sync::Mutex<harness::HarnessRuntime>>>,
+    pub(crate) harness_wake: Option<harness::HarnessWake>,
+    pub(super) pending_recalls: HashMap<u64, harness::PendingRecall>,
+    pub(super) next_recall_token: u64,
 }
 
 impl Panel {
@@ -640,6 +649,10 @@ impl Panel {
             timer_wake: None,
             copied: None,
             access_seq: 0,
+            harness: None,
+            harness_wake: None,
+            pending_recalls: HashMap::new(),
+            next_recall_token: 1,
         }
     }
 
@@ -1115,6 +1128,7 @@ impl Panel {
             && self.elicitation().is_none()
             && self.current().is_none_or(|session| {
                 session.send_request.is_none()
+                    && session.pending_recall.is_none()
                     && session.stop_request.is_none()
                     && session.compact_request.is_none()
                     && !session.pending_restore.send_after_restore
@@ -1304,6 +1318,7 @@ impl Panel {
         if self.connection != Connection::Ready
             || !session.loaded
             || session.send_request.is_some()
+            || session.pending_recall.is_some()
             || session.stop_request.is_some()
             || session.compact_request.is_some()
             || self
@@ -1348,6 +1363,7 @@ impl Panel {
         }
         let images = draft.images.iter().map(|image| image.png.clone()).collect();
         let steer = session.running.is_some();
+        let raw_user_text = draft.text.clone();
         let command = if let Some(turn) = session.running.clone() {
             Command::Steer {
                 turn,
@@ -1358,6 +1374,7 @@ impl Panel {
             Command::Send {
                 session: session_id.to_owned(),
                 text: prompt,
+                context: None,
                 images,
                 model: self.model_for(Some(session)).map(|model| model.id.clone()),
                 effort: self.effort_for(Some(session)).map(str::to_owned),
@@ -1373,6 +1390,34 @@ impl Panel {
             attachments: draft.attachments,
             images: draft.images,
         };
+        let (command, submission) = if !steer {
+            match self.try_dispatch_recall(
+                session_id,
+                &raw_user_text,
+                command,
+                submission,
+                queue_index,
+            ) {
+                Some(pair) => pair,
+                None => return,
+            }
+        } else {
+            (command, submission)
+        };
+        self.finish_send_message(session_id, command, submission, queue_index);
+    }
+
+    pub(super) fn finish_send_message(
+        &mut self,
+        session_id: &str,
+        command: Command,
+        submission: Submission,
+        queue_index: Option<usize>,
+    ) {
+        let Some(session) = self.conversations.get(session_id) else {
+            return;
+        };
+        let steer = submission.steer;
         let usage_before = session.tokens;
         if !steer
             && !submission.text.trim().eq_ignore_ascii_case("/compact")
@@ -1433,6 +1478,7 @@ impl Panel {
             .then(|| Command::Send {
                 session: session.session.id.clone(),
                 text: "/compact".into(),
+                context: None,
                 images: Vec::new(),
                 model: None,
                 effort: None,

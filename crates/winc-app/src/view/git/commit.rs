@@ -902,7 +902,7 @@ fn draw_compose(
     wrap: AreaWrap,
     hits: &mut Vec<(Rect, CommitTarget)>,
 ) -> Option<Rect> {
-    let panel = app.layout.sidebar;
+    let panel = app.panel_rect();
     let mut leaving = Vec::new();
     let hits = if app.commit_compose_shown() {
         hits
@@ -922,7 +922,7 @@ fn draw_card(
 ) -> Option<Rect> {
     let card = parts.card?;
     let p = &*app.palette;
-    let panel = app.layout.sidebar;
+    let panel = app.panel_rect();
     let focused = app.focus == Focus::CommitMessage;
     field_box(app, frame, card, p.sidebar_bg, focused, false);
     // 框高过渡途中文字按过渡结束后的高度排版，只绘制在当前的框内，行的位置和滚动量不随框高变化。

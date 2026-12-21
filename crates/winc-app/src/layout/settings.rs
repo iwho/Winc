@@ -450,6 +450,15 @@ pub enum Setting {
     AgentExpandProcess,
     AgentShowPet,
     AgentUserMessagePreviewLines,
+    HarnessEnabled,
+    HarnessGeneralEnabled,
+    HarnessPersonalEnabled,
+    HarnessRecallEnabled,
+    HarnessLearnEnabled,
+    HarnessMaxMemories,
+    HarnessMaxTokens,
+    HarnessExecutable,
+    HarnessDir,
     /// 远程模块的开关。
     RemoteModule,
     /// 语言服务器模块的开关（`lsp.enabled`）。

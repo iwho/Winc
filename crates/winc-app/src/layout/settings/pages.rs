@@ -540,6 +540,20 @@ impl SettingsPage {
                         S::AgentShowPet,
                     ],
                 ),
+                group(
+                    t!("settings-harness-section"),
+                    vec![
+                        S::HarnessEnabled,
+                        S::HarnessGeneralEnabled,
+                        S::HarnessPersonalEnabled,
+                        S::HarnessRecallEnabled,
+                        S::HarnessLearnEnabled,
+                        S::HarnessMaxMemories,
+                        S::HarnessMaxTokens,
+                        S::HarnessExecutable,
+                        S::HarnessDir,
+                    ],
+                ),
             ],
             SettingsPage::Format => {
                 let tools = |ids: &[&'static str], make: fn(&'static str) -> Setting, add| {
@@ -836,7 +850,16 @@ impl Setting {
             | S::PluginsModule
             | S::AgentExpandProcess
             | S::AgentShowPet
-            | S::AgentUserMessagePreviewLines => SettingsPage::Modules,
+            | S::AgentUserMessagePreviewLines
+            | S::HarnessEnabled
+            | S::HarnessGeneralEnabled
+            | S::HarnessPersonalEnabled
+            | S::HarnessRecallEnabled
+            | S::HarnessLearnEnabled
+            | S::HarnessMaxMemories
+            | S::HarnessMaxTokens
+            | S::HarnessExecutable
+            | S::HarnessDir => SettingsPage::Modules,
             S::RemoteRememberPasswords | S::RemoteGitIdentity => SettingsPage::Remote,
             S::RemoteServerDir
             | S::RemoteEnv(_)

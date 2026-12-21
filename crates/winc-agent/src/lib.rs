@@ -3,9 +3,14 @@
 mod acp;
 mod codex;
 mod diff;
+pub mod harness;
 mod protocol;
 
 pub use codex::CodexProvider;
+pub use harness::{
+    CliHarnessConfig, CliHarnessProvider, HarnessError, HarnessProvider, HarnessStats, LearnQueue,
+    LearnResult, PendingLearnJob, RecallMemory, RecallRequest, RecallResult, SessionSnapshot,
+};
 pub use winc_config::PermissionMode;
 
 use std::path::PathBuf;
@@ -166,6 +171,8 @@ pub enum Command {
         session: String,
         /// User prompt with optional editor context.
         text: String,
+        /// Optional non-authoritative background memory context injected separately from `text`.
+        context: Option<String>,
         /// Optional attached images, encoded as PNG.
         images: Vec<std::sync::Arc<[u8]>>,
         /// Model ID from discovery.

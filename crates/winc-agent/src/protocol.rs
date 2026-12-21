@@ -475,6 +475,7 @@ impl Protocol {
             Command::Send {
                 session,
                 text,
+                context,
                 images,
                 model,
                 effort,
@@ -514,13 +515,18 @@ impl Protocol {
                     };
                     (approval, reviewer, sandbox, text)
                 };
+                let mut input = Vec::new();
+                if let Some(ctx) = context.filter(|c| !c.trim().is_empty()) {
+                    input.push(json!({"type": "text", "text": ctx, "text_elements": []}));
+                }
+                input.extend(turn_input(wire_text, &images));
                 (
                     "turn/start",
                     json!({
                         "threadId": session, "cwd": root, "model": model, "effort": effort,
                         "approvalPolicy": approval, "approvalsReviewer": reviewer,
                         "sandboxPolicy": sandbox,
-                        "input": turn_input(wire_text, &images),
+                        "input": input,
                     }),
                     Reply::Send(session),
                 )

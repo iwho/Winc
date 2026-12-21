@@ -61,6 +61,7 @@ fn handles_approval_and_interrupt_over_stdio() {
         .submit(Command::Send {
             session: "s".into(),
             text: "你好".into(),
+            context: None,
             images: Vec::new(),
             model: None,
             effort: None,
@@ -195,6 +196,7 @@ fn live_codex_turn() {
         .submit(Command::Send {
             session: session.clone(),
             text: "Create result.txt in the current directory containing WINC_OK on its own line, and then reply WINC_OK. Only modify that file.".into(),
+            context: None,
             images: Vec::new(),
             model,
             effort: None,
