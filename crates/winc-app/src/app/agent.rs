@@ -634,6 +634,8 @@ impl App {
         panel.accepts_images = panel.backend == Backend::Codex;
         panel.capabilities = winc_agent::Capabilities::default();
         panel.connection = Connection::Unavailable;
+        panel.connecting_since = None;
+        panel.last_stall = None;
         if let Some(ws_root) = &workspace_root {
             if winc_backend::is_remote(ws_root) {
                 panel.root = None;
@@ -687,6 +689,7 @@ impl App {
             panel.catalog = Catalog::default();
             panel.conversations.clear();
             panel.clear_follow_up();
+            panel.pending_retry = None;
             panel.selected = None;
             panel.attachments.clear();
             panel.images.clear();
@@ -729,6 +732,7 @@ impl App {
                 Ok(provider) => {
                     panel.provider = Some(provider);
                     panel.connection = Connection::Connecting;
+                    panel.connecting_since = Some(Instant::now());
                     panel.error = None;
                     for session in panel.conversations.values_mut() {
                         session.loaded = false;
@@ -742,6 +746,14 @@ impl App {
         if refresh_repo.is_some() {
             self.refresh_agent_worktrees();
         }
+    }
+
+    pub(super) fn force_reconnect_agent(&mut self) {
+        if let Some(panel) = &mut self.agent {
+            panel.prepare_force_reconnect();
+        }
+        self.connect_agent();
+        self.request_redraw();
     }
 
     pub(super) fn agent_timer_tick(&mut self, now: Instant) -> Option<Instant> {
@@ -783,7 +795,12 @@ impl App {
         if scrollbar_redraw {
             self.request_redraw();
         }
+        let stall_timeout = self.config.agent_stall_timeout();
         let panel = self.agent.as_mut()?;
+        let current_stall = panel.stall_state(now, stall_timeout);
+        let stall_changed = current_stall != panel.last_stall;
+        panel.last_stall = current_stall;
+        let stall_wake = panel.next_stall_wake(now, stall_timeout);
         let quota_wake = if panel.shown
             && panel.connection == Connection::Ready
             && panel.backend == Backend::Codex
@@ -804,18 +821,30 @@ impl App {
             && panel
                 .current()
                 .is_some_and(|session| session.transcript.process_animating);
-        let base_wake = quota_wake.into_iter().chain(scrollbar_wake).min();
-        if !panel.shown || !(panel.busy() || process_animating || panel.worktree_creating) {
+        let base_wake = quota_wake
+            .into_iter()
+            .chain(scrollbar_wake)
+            .chain(stall_wake)
+            .min();
+        let shown = panel.shown;
+        let busy_or_animating = panel.busy() || process_animating || panel.worktree_creating;
+        if !shown || !busy_or_animating {
             panel.timer_wake = None;
+            if stall_changed && shown {
+                self.request_redraw();
+            }
             return base_wake;
         }
         if let Some(wake) = panel.timer_wake
             && now < wake
         {
+            if stall_changed {
+                self.request_redraw();
+            }
             return Some(base_wake.map_or(wake, |base| base.min(wake)));
         }
         let next = now + Duration::from_millis(if process_animating { 16 } else { 33 });
-        let redraw = panel.timer_wake.is_some();
+        let redraw = panel.timer_wake.is_some() || stall_changed;
         panel.timer_wake = Some(next);
         if redraw {
             self.request_redraw();
@@ -1486,10 +1515,9 @@ impl App {
             match hit {
                 Hit::New => {
                     if self.agent_project_matches() {
-                        self.agent
-                            .as_mut()
-                            .expect("panel in hit area")
-                            .new_conversation(false);
+                        let panel = self.agent.as_mut().expect("panel in hit area");
+                        panel.pending_retry = None;
+                        panel.new_conversation(false);
                     }
                 }
                 Hit::Close => self.toggle_agent(),
@@ -1538,8 +1566,13 @@ impl App {
                 }
                 Hit::Complete(index) => self.agent_complete(index),
                 Hit::Stop => panel.stop(),
+                Hit::ForceReconnect => self.force_reconnect_agent(),
                 Hit::Retry => {
-                    if panel.connection != Connection::Connecting && !panel.any_active() {
+                    if panel.stall_state(Instant::now(), self.config.agent_stall_timeout())
+                        == Some(StallReason::Connecting)
+                    {
+                        self.force_reconnect_agent();
+                    } else if panel.connection != Connection::Connecting && !panel.any_active() {
                         self.connect_agent();
                     }
                 }
@@ -1820,7 +1853,10 @@ impl App {
                 Hit::ElicitCancel => panel.respond_elicitation(ElicitationResponse::Cancel),
                 Hit::ChooseBackend(backend) => self.choose_agent_backend(backend),
                 Hit::Show(tab) => panel.show_tab(if panel.tab == tab { Tab::Chat } else { tab }),
-                Hit::ChooseSession(id) => panel.choose(id),
+                Hit::ChooseSession(id) => {
+                    panel.pending_retry = None;
+                    panel.choose(id);
+                }
                 Hit::ChooseModel(id) => panel.choose_model(id),
                 Hit::ChooseEffort(effort) => panel.choose_effort(effort),
                 Hit::More => panel.next_page(),

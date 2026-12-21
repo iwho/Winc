@@ -26,6 +26,8 @@ use status::{draw_session_usage, draw_status};
 use transcript::draw_chat;
 use workspaces::draw_workspace_tabs;
 
+use std::time::Instant;
+
 use unicode_segmentation::UnicodeSegmentation;
 use winc_agent::{
     ApprovalDecision, ApprovalKind, Backend, ElicitationFieldKind, ItemKind, PermissionMode,
@@ -33,7 +35,8 @@ use winc_agent::{
 
 use crate::app::Focus;
 use crate::app::agent::{
-    Card, Connection, CopiedTarget, Hit, Link, Panel, Tab, TextHit, TextPoint, TextSelection,
+    Card, Connection, CopiedTarget, Hit, Link, Panel, StallReason, Tab, TextHit, TextPoint,
+    TextSelection,
 };
 use crate::layout::wrap_text;
 
@@ -1330,6 +1333,10 @@ pub(super) fn tooltip(app: &App) -> Option<(Rect, String)> {
                 Hit::New => t!("agent-new"),
                 Hit::Show(Tab::History) => t!("agent-history"),
                 Hit::Retry => t!("agent-reconnect"),
+                Hit::ForceReconnect if panel.connection == Connection::Connecting => {
+                    t!("agent-force-reconnect-tooltip")
+                }
+                Hit::ForceReconnect => t!("agent-force-retry-tooltip"),
                 Hit::SwitchProject => t!("agent-switch-project"),
                 Hit::ToggleWorktrees => t!("agent-worktree-tooltip"),
                 Hit::Compact => t!("agent-compact-tooltip"),

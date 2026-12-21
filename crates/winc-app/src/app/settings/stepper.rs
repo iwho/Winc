@@ -17,6 +17,9 @@ const LINE_HEIGHT_DIVISIONS: f32 = 10.0;
 /// 设置页中等待模型响应的时间每次调整的量（秒）：取自调参，逐秒调整过细。
 const AI_TIMEOUT_STEP: u64 = 10;
 
+/// 设置页中 Agent 无响应超时每次调整的量（秒）。
+const AGENT_STALL_TIMEOUT_STEP: u64 = 30;
+
 /// 把 `value` 加 1（`up` 为 `true`）或减 1，结果限制在 `range` 之内。
 pub(super) fn step(value: f32, up: bool, range: RangeInclusive<f32>) -> f32 {
     let next = if up { value + 1.0 } else { value - 1.0 };
@@ -127,6 +130,12 @@ impl App {
                 self.config.harness_max_tokens() as f32,
                 Config::HARNESS_MAX_TOKENS_RANGE,
             ),
+            Setting::AgentStallTimeout => (
+                self.config
+                    .agent_stall_timeout
+                    .unwrap_or(Config::AGENT_STALL_TIMEOUT) as f32,
+                Config::AGENT_STALL_TIMEOUT_RANGE,
+            ),
             Setting::GitScanDepth => (
                 self.repository_scan_depth() as f32,
                 Config::REPOSITORY_SCAN_DEPTH_RANGE,
@@ -147,6 +156,9 @@ impl App {
         let text = match setting {
             Setting::EditorLineHeight | Setting::TerminalLineHeight => line_height_text(value),
             Setting::MaxTabs if value == 0.0 => t!("settings-max-tabs-unlimited").to_owned(),
+            Setting::AgentStallTimeout if value == 0.0 => {
+                t!("settings-agent-stall-timeout-off").to_owned()
+            }
             _ => format!("{value:.0}"),
         };
         (text, value <= *range.start(), value >= *range.end())
@@ -251,6 +263,16 @@ impl App {
                 self.config.harness_max_tokens =
                     Some(step_u64(current, 50, Config::HARNESS_MAX_TOKENS_RANGE, up) as usize);
                 self.sync_harness_config();
+            }
+            Setting::AgentStallTimeout => {
+                self.config.agent_stall_timeout = Some(step_u64(
+                    self.config
+                        .agent_stall_timeout
+                        .unwrap_or(Config::AGENT_STALL_TIMEOUT),
+                    AGENT_STALL_TIMEOUT_STEP,
+                    Config::AGENT_STALL_TIMEOUT_RANGE,
+                    up,
+                ));
             }
             // 加深后查找新增的层；减少层数不移除已列出的仓库。
             Setting::GitScanDepth => {

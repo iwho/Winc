@@ -459,6 +459,8 @@ pub enum Setting {
     HarnessMaxTokens,
     HarnessExecutable,
     HarnessDir,
+    /// Agent 会话判定无响应的静默时长（`agent.stallTimeout`，秒；0 表示关闭）。
+    AgentStallTimeout,
     /// 远程模块的开关。
     RemoteModule,
     /// 语言服务器模块的开关（`lsp.enabled`）。

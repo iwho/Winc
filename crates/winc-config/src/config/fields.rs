@@ -690,6 +690,25 @@ const AGENT: &[Field] = &[
                 .map(|lines| Json::Number(lines as f64))
         },
     },
+    Field {
+        key: "stallTimeout",
+        hint: Hint::Number,
+        read: |config, value, name, problems| {
+            let label = t!("settings-agent-stall-timeout");
+            config.agent_stall_timeout = read_u64(
+                value,
+                name,
+                Config::AGENT_STALL_TIMEOUT_RANGE,
+                label,
+                problems,
+            );
+        },
+        write: |config| {
+            config
+                .agent_stall_timeout
+                .map(|secs| Json::Number(secs as f64))
+        },
+    },
     string_field!("executable", agent_executable),
 ];
 

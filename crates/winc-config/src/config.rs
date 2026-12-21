@@ -384,6 +384,10 @@ pub struct Config {
     pub agent_show_pet: Option<bool>,
     /// 已发送的用户消息默认展示的最大行数。
     pub agent_user_message_preview_lines: Option<usize>,
+    /// Agent 会话判定无响应的静默时长（秒），默认 [`Config::AGENT_STALL_TIMEOUT`]；0 表示关闭静默检测。
+    ///
+    /// 可用范围见 [`Config::AGENT_STALL_TIMEOUT_RANGE`]。
+    pub agent_stall_timeout: Option<u64>,
     /// Explicit path to the Codex executable, from user settings only.
     pub agent_executable: Option<String>,
     /// Whether Personal Harness integration is enabled. Defaults to `true`.
@@ -1136,6 +1140,19 @@ impl Config {
     /// Whether sending redacted session summaries to external LLMs is authorized.
     pub fn harness_allow_external(&self) -> bool {
         self.harness_allow_external.unwrap_or(false)
+    }
+
+    /// Agent 会话判定无响应的默认静默时长（秒）。
+    pub const AGENT_STALL_TIMEOUT: u64 = 180;
+
+    /// `agent.stallTimeout` 允许的取值范围（秒），0 表示关闭静默检测。
+    pub const AGENT_STALL_TIMEOUT_RANGE: std::ops::RangeInclusive<f32> = 0.0..=1800.0;
+
+    /// 当前配置的 Agent 无响应静默时长；返回 `None` 表示关闭静默检测。
+    #[must_use]
+    pub fn agent_stall_timeout(&self) -> Option<std::time::Duration> {
+        let secs = self.agent_stall_timeout.unwrap_or(Self::AGENT_STALL_TIMEOUT);
+        (secs > 0).then(|| std::time::Duration::from_secs(secs))
     }
 
     /// 编辑区字号的合法范围（点）。

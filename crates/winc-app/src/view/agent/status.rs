@@ -225,7 +225,9 @@ pub(super) fn draw_status(
         return area.bottom();
     }
     let p = &*app.palette;
-    let warning = panel.error.is_some()
+    let stall = panel.stall_state(Instant::now(), app.config.agent_stall_timeout());
+    let warning = stall.is_some()
+        || panel.error.is_some()
         || panel.connection != Connection::Ready
         || !project_matches
         || panel.approval().is_some()
@@ -234,7 +236,7 @@ pub(super) fn draw_status(
     let status = if !project_matches && panel.root.is_some() {
         t!("agent-project-changed", name = panel.backend.name()).into()
     } else {
-        panel.status()
+        panel.status_for(stall)
     };
     let elapsed = panel.turn_elapsed().map(|elapsed| {
         let seconds = elapsed.as_secs();
@@ -242,12 +244,21 @@ pub(super) fn draw_status(
         let label = t!("agent-elapsed", duration = duration.as_str());
         (duration, label)
     });
-    let stop_label = t!("agent-stop");
-    let stop_w = if panel.can_stop() {
-        button_width(app, frame, stop_label).min(area.w)
+    let action_button = if let Some(reason) = stall {
+        let label = if reason == StallReason::Connecting {
+            t!("agent-force-reconnect")
+        } else {
+            t!("agent-force-retry")
+        };
+        Some((label, Hit::ForceReconnect, true))
+    } else if panel.can_stop() {
+        Some((t!("agent-stop"), Hit::Stop, false))
     } else {
-        0.0
+        None
     };
+    let stop_w = action_button.as_ref().map_or(0.0, |(label, _, _)| {
+        button_width(app, frame, label).min(area.w)
+    });
     let elapsed_w = elapsed.as_ref().map_or(0.0, |(_, label)| {
         (frame
             .measure_compat(AgentFont::Ui, app.fonts.ui_small, label)
@@ -340,15 +351,18 @@ pub(super) fn draw_status(
             line,
         );
     }
-    if stop_w > 0.0 {
+    if let Some((action_label, action_hit, emphasize)) = action_button
+        && stop_w > 0.0
+    {
         let stop = Rect::new(area.right() - stop_w, top + 2.0, stop_w, BUTTON_SMALL - 4.0);
-        surface(frame, stop, p.group_bg, p.border, RADIUS_ROW, area);
+        let border = if emphasize { p.warning } else { p.border };
+        surface(frame, stop, p.group_bg, border, RADIUS_ROW, area);
         Actions {
             app,
             frame,
             hits: &mut panel.hits,
         }
-        .button(stop, stop_label, Hit::Stop, false, true);
+        .button(stop, action_label, action_hit, false, true);
     }
     top
 }

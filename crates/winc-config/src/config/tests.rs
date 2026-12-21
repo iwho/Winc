@@ -44,12 +44,29 @@ fn agent_and_max_loaded_tabs_round_trip_through_json() {
         agent_expand_process: Some(false),
         agent_show_pet: Some(false),
         agent_user_message_preview_lines: Some(9),
+        agent_stall_timeout: Some(300),
         agent_executable: Some("/opt/homebrew/bin/codex".to_owned()),
         ..Config::default()
     };
     let (parsed, problems) = Config::parse(&config.to_json());
     assert!(problems.is_empty(), "{problems:?}");
     assert_eq!(parsed, config);
+    assert_eq!(
+        parsed.agent_stall_timeout(),
+        Some(std::time::Duration::from_secs(300))
+    );
+
+    let (off, problems) = Config::parse(r#"{"agent":{"stallTimeout":0}}"#);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(off.agent_stall_timeout, Some(0));
+    assert_eq!(off.agent_stall_timeout(), None);
+
+    for bad in ["-1", "1.5", "1801"] {
+        let text = format!(r#"{{"agent":{{"stallTimeout":{bad}}}}}"#);
+        let (parsed, problems) = Config::parse(&text);
+        assert_eq!(parsed.agent_stall_timeout, None, "{bad}");
+        assert!(!problems.is_empty(), "{bad}");
+    }
 }
 
 /// `appIcon` 读各个款式的写法，不认识的报告并忽略。

@@ -147,6 +147,8 @@ impl Panel {
                         conversation.status = Some(turn.status);
                         if turn.status == TurnStatus::Running {
                             conversation.running = Some(turn.key);
+                            conversation.last_activity = Some(Instant::now());
+                            conversation.turn_has_output = true;
                         } else {
                             conversation.finished = Some(turn.key);
                         }
@@ -157,6 +159,8 @@ impl Panel {
                 self.limit_transcripts();
                 if send && !defer_send {
                     self.send();
+                } else {
+                    self.maybe_complete_pending_retry();
                 }
             }
             _ => unreachable!("session handler received another event"),
@@ -301,6 +305,8 @@ impl Panel {
                 }
                 if trigger_deferred_send {
                     self.send();
+                } else {
+                    self.maybe_complete_pending_retry();
                 }
             }
             _ => unreachable!("session model handler received another event"),
