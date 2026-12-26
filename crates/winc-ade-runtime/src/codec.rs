@@ -1244,6 +1244,7 @@ mod tests {
                 nav_ratio: Some(0.16),
                 right_ratio: Some(0.2),
                 diff_open: true,
+                ipc_enabled: false,
                 selected_project: Some(PathBuf::from("/repo/demo")),
                 selected_worktree: Some(PathBuf::from("/repo/demo")),
             },

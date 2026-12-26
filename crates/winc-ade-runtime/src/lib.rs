@@ -24,8 +24,8 @@ pub use bot_home::{
 };
 
 pub use ipc::{
-    DISCOVERY_VERSION, DaemonHandle, DaemonServer, DiscoveryRecord, IpcTransport,
-    default_discovery_path, read_discovery, run_dispatch_cli,
+    DISCOVERY_VERSION, DaemonHandle, DaemonServer, DiscoveryRecord, EmbeddedIpcHandle,
+    IpcTransport, default_discovery_path, read_discovery, run_dispatch_cli,
 };
 pub use quota::{
     AgentQuotaSnapshot, QuotaBucket, format_countdown, format_window_label, parse_agy_usage_json,
@@ -115,6 +115,30 @@ impl RuntimeClient {
     ) -> std::io::Result<Self> {
         let transport = IpcTransport::connect_from_discovery(discovery_path, wake)?;
         Ok(Self::with_transport(Box::new(transport)))
+    }
+
+    /// 在当前进程内运行时上启动内嵌回环 IPC 监听（供 `winc-ade dispatch` 直接连入）。
+    ///
+    /// 若当前客户端已连接到独立 `winc-aded` 守护进程或未绑定传输层，则返回 `InvalidInput` 错误。
+    ///
+    /// # Errors
+    ///
+    /// 非进程内模式、绑定端口失败或写入发现文件失败时返回 I/O 错误。
+    pub fn start_embedded_ipc(
+        &self,
+        discovery_path: Option<std::path::PathBuf>,
+    ) -> std::io::Result<EmbeddedIpcHandle> {
+        let bridge = self
+            .transport
+            .as_ref()
+            .and_then(|t| t.ipc_bridge())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "embedded ipc requires an in-process runtime",
+                )
+            })?;
+        EmbeddedIpcHandle::start(bridge, discovery_path)
     }
 
     /// 返回客户端是否已初始化。

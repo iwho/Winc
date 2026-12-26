@@ -41,6 +41,41 @@ pub trait RuntimeTransport {
 
     /// 请求优雅关闭运行时并等待后台线程落盘退出。
     fn shutdown(&mut self);
+
+    /// 返回进程内运行时用于挂载内嵌回环 IPC 的桥接句柄（独立守护进程客户端返回 `None`）。
+    fn ipc_bridge(&self) -> Option<InProcessIpcBridge> {
+        None
+    }
+}
+
+/// 进程内运行时向同进程内嵌 IPC 服务暴露的轻量桥接句柄。
+pub struct InProcessIpcBridge {
+    pub(crate) tx: Sender<InternalMsg>,
+    pub(crate) snapshot: Arc<Mutex<RuntimeSnapshot>>,
+    pub(crate) extra_event_txs: Arc<Mutex<Vec<Sender<RuntimeEvent>>>>,
+}
+
+impl InProcessIpcBridge {
+    pub(crate) fn send(&self, command: RuntimeCommand) -> Result<(), RuntimeError> {
+        self.tx
+            .send(InternalMsg::Command(command))
+            .map_err(|_| RuntimeError::Disconnected)
+    }
+
+    pub(crate) fn snapshot(&self) -> RuntimeSnapshot {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn subscribe(&self) -> Receiver<RuntimeEvent> {
+        let (tx, rx) = mpsc::channel();
+        if let Ok(mut list) = self.extra_event_txs.lock() {
+            list.push(tx);
+        }
+        rx
+    }
 }
 
 /// 创建 [`AgentProvider`] 实例的工厂接口，便于测试注入 Mock 提供商。
@@ -88,7 +123,7 @@ pub struct RuntimeConfig {
 }
 
 /// 协调线程内部消息。
-enum InternalMsg {
+pub(crate) enum InternalMsg {
     Command(RuntimeCommand),
     ProviderWake(String),
 }
@@ -112,6 +147,7 @@ struct SessionConn {
 pub struct InProcessTransport {
     tx: Sender<InternalMsg>,
     events_rx: Receiver<RuntimeEvent>,
+    extra_event_txs: Arc<Mutex<Vec<Sender<RuntimeEvent>>>>,
     snapshot: Arc<Mutex<RuntimeSnapshot>>,
     handle: Option<JoinHandle<()>>,
     stopped: bool,
@@ -133,7 +169,10 @@ impl InProcessTransport {
         let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(0);
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
         let snapshot = Arc::new(Mutex::new(RuntimeSnapshot::default()));
+        let extra_event_txs: Arc<Mutex<Vec<Sender<RuntimeEvent>>>> =
+            Arc::new(Mutex::new(Vec::new()));
         let snapshot_worker = Arc::clone(&snapshot);
+        let extra_worker = Arc::clone(&extra_event_txs);
         let tx_worker = tx.clone();
 
         let handle = thread::Builder::new()
@@ -144,6 +183,7 @@ impl InProcessTransport {
                     factory,
                     tx_worker,
                     events_tx,
+                    extra_worker,
                     snapshot_worker,
                     wake,
                 );
@@ -158,6 +198,7 @@ impl InProcessTransport {
         Self {
             tx,
             events_rx,
+            extra_event_txs,
             snapshot,
             handle: Some(handle),
             stopped: false,
@@ -204,6 +245,14 @@ impl RuntimeTransport for InProcessTransport {
             let _ = handle.join();
         }
     }
+
+    fn ipc_bridge(&self) -> Option<InProcessIpcBridge> {
+        Some(InProcessIpcBridge {
+            tx: self.tx.clone(),
+            snapshot: Arc::clone(&self.snapshot),
+            extra_event_txs: Arc::clone(&self.extra_event_txs),
+        })
+    }
 }
 
 impl Drop for InProcessTransport {
@@ -218,6 +267,7 @@ struct Engine {
     factory: Arc<dyn ProviderFactory>,
     self_tx: Sender<InternalMsg>,
     events_tx: Sender<RuntimeEvent>,
+    extra_event_txs: Arc<Mutex<Vec<Sender<RuntimeEvent>>>>,
     snapshot: Arc<Mutex<RuntimeSnapshot>>,
     wake: Arc<dyn Fn() + Send + Sync>,
     state: PersistedState,
@@ -238,6 +288,7 @@ impl Engine {
         factory: Arc<dyn ProviderFactory>,
         self_tx: Sender<InternalMsg>,
         events_tx: Sender<RuntimeEvent>,
+        extra_event_txs: Arc<Mutex<Vec<Sender<RuntimeEvent>>>>,
         snapshot: Arc<Mutex<RuntimeSnapshot>>,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
@@ -259,6 +310,7 @@ impl Engine {
             factory,
             self_tx,
             events_tx,
+            extra_event_txs,
             snapshot,
             wake,
             state,
@@ -1449,7 +1501,10 @@ fn refresh_session_wait_status(session: &mut SessionRecord, connected: bool) {
     }
 
     fn emit(&self, event: RuntimeEvent) {
-        let _ = self.events_tx.send(event);
+        let _ = self.events_tx.send(event.clone());
+        if let Ok(mut list) = self.extra_event_txs.lock() {
+            list.retain(|tx| tx.send(event.clone()).is_ok());
+        }
         (self.wake)();
     }
 }

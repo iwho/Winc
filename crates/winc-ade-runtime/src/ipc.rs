@@ -789,6 +789,244 @@ pub fn run_dispatch_cli(args: &[String]) -> Result<String, String> {
     Err("timed out waiting for winc-aded dispatch acknowledgement".to_owned())
 }
 
+/// 同进程内嵌回环 IPC 监听句柄。
+///
+/// 与 [`DaemonServer`] 共用同一套 Bearer Token 握手和 JSONL 协议，但直接桥接到当前
+/// 进程内的 [`InProcessTransport`]，不额外启动 `winc-aded` 子进程。`Drop` 时自动停监听
+/// 并仅在 PID 归属本进程时删除 `winc-aded.json`，不会关闭宿主进程内运行时。
+pub struct EmbeddedIpcHandle {
+    addr: SocketAddr,
+    token: String,
+    discovery_path: Option<PathBuf>,
+    stop: Arc<AtomicBool>,
+    accept_join: Option<JoinHandle<()>>,
+    pump_join: Option<JoinHandle<()>>,
+}
+
+impl EmbeddedIpcHandle {
+    /// 启动内嵌回环 IPC 监听线程并返回控制句柄。
+    ///
+    /// # Errors
+    ///
+    /// 绑定本地回环端口、写入发现文件或创建后台线程失败时返回 I/O 错误。
+    pub(crate) fn start(
+        bridge: crate::transport::InProcessIpcBridge,
+        discovery_path: Option<PathBuf>,
+    ) -> io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        let token = generate_token();
+        let pid = std::process::id();
+        if let Some(path) = &discovery_path {
+            write_discovery_atomic(
+                path,
+                &DiscoveryRecord {
+                    version: DISCOVERY_VERSION,
+                    port: addr.port(),
+                    token: token.clone(),
+                    pid,
+                },
+            )?;
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let clients: ClientList = Arc::new(Mutex::new(Vec::new()));
+        let event_rx = bridge.subscribe();
+        let bridge = Arc::new(bridge);
+
+        let pump_stop = Arc::clone(&stop);
+        let pump_clients = Arc::clone(&clients);
+        let pump_bridge = Arc::clone(&bridge);
+        let pump_join = thread::Builder::new()
+            .name("winc-ade-ipc-pump".into())
+            .spawn(move || {
+                while !pump_stop.load(Ordering::Acquire) {
+                    match event_rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(first) => {
+                            let mut events = vec![first];
+                            while let Ok(ev) = event_rx.try_recv() {
+                                events.push(ev);
+                            }
+                            let mut lines: Vec<String> = events
+                                .iter()
+                                .map(|ev| encode_server_message(&ServerMessage::Event(ev.clone())))
+                                .collect();
+                            lines.push(encode_server_message(&ServerMessage::Snapshot(
+                                pump_bridge.snapshot(),
+                            )));
+                            broadcast_lines(&pump_clients, &lines);
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })?;
+
+        let accept_stop = Arc::clone(&stop);
+        let accept_token = token.clone();
+        let accept_clients = Arc::clone(&clients);
+        let accept_bridge = Arc::clone(&bridge);
+        let accept_join = thread::Builder::new()
+            .name("winc-ade-ipc-accept".into())
+            .spawn(move || {
+                while !accept_stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_nodelay(true);
+                            let token = accept_token.clone();
+                            let bridge = Arc::clone(&accept_bridge);
+                            let clients = Arc::clone(&accept_clients);
+                            let stop = Arc::clone(&accept_stop);
+                            let _ = thread::Builder::new()
+                                .name("winc-ade-ipc-client".into())
+                                .spawn(move || {
+                                    handle_embedded_client(stream, token, bridge, clients, stop);
+                                });
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            addr,
+            token,
+            discovery_path,
+            stop,
+            accept_join: Some(accept_join),
+            pump_join: Some(pump_join),
+        })
+    }
+
+    /// 返回当前回环监听地址。
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// 返回当前鉴权令牌。
+    #[must_use]
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// 返回发现文件路径（若已配置）。
+    #[must_use]
+    pub fn discovery_path(&self) -> Option<&std::path::Path> {
+        self.discovery_path.as_deref()
+    }
+
+    /// 停止内嵌监听并清理归属本进程的发现文件。
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+        if let Some(join) = self.accept_join.take() {
+            let _ = join.join();
+        }
+        if let Some(join) = self.pump_join.take() {
+            let _ = join.join();
+        }
+        if let Some(path) = &self.discovery_path {
+            remove_discovery_if_owned(path, std::process::id());
+        }
+    }
+}
+
+impl Drop for EmbeddedIpcHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn handle_embedded_client(
+    mut stream: TcpStream,
+    expected_token: String,
+    bridge: Arc<crate::transport::InProcessIpcBridge>,
+    clients: ClientList,
+    stop: Arc<AtomicBool>,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let Ok(reader_stream) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(reader_stream);
+    let mut buf = Vec::new();
+
+    let Ok(Some(first)) = read_bounded_line(&mut reader, &mut buf, None) else {
+        return;
+    };
+    match decode_client_message(&first) {
+        Ok(ClientMessage::Hello { token }) if constant_time_eq(&token, &expected_token) => {}
+        _ => {
+            let _ = write_line(
+                &mut stream,
+                &encode_server_message(&ServerMessage::Error("unauthorized".to_owned())),
+            );
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
+    }
+    let _ = reader.get_ref().set_read_timeout(Some(IPC_READ_POLL));
+
+    let snapshot = bridge.snapshot();
+    if write_line(
+        &mut stream,
+        &encode_server_message(&ServerMessage::Welcome { snapshot }),
+    )
+    .is_err()
+    {
+        return;
+    }
+    let client_id = CLIENT_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let _guard = ClientGuard {
+        id: client_id,
+        clients: Arc::clone(&clients),
+    };
+    if let Ok(writer_clone) = stream.try_clone()
+        && let Ok(mut list) = clients.lock()
+    {
+        list.push((client_id, writer_clone));
+    }
+
+    while let Ok(Some(line)) = read_bounded_line(&mut reader, &mut buf, Some(&stop)) {
+        match decode_client_message(&line) {
+            Ok(ClientMessage::Command(RuntimeCommand::Shutdown))
+            | Ok(ClientMessage::Shutdown) => {
+                // 内嵌模式下拒绝外部关闭请求，避免误杀宿主 GUI 运行时。
+                let _ = write_line(
+                    &mut stream,
+                    &encode_server_message(&ServerMessage::Error(
+                        "embedded ipc ignores shutdown".to_owned(),
+                    )),
+                );
+            }
+            Ok(ClientMessage::Command(cmd)) => {
+                if let Err(err) = bridge.send(cmd) {
+                    let _ = write_line(
+                        &mut stream,
+                        &encode_server_message(&ServerMessage::Error(err.to_string())),
+                    );
+                }
+            }
+            Ok(ClientMessage::Ping) => {
+                let _ = write_line(&mut stream, &encode_server_message(&ServerMessage::Pong));
+            }
+            Ok(ClientMessage::Hello { .. }) => {}
+            Err(err) => {
+                let _ = write_line(
+                    &mut stream,
+                    &encode_server_message(&ServerMessage::Error(err)),
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -863,6 +1101,75 @@ mod tests {
         assert!(!discovery_path.exists());
         assert!(state_path.is_file());
         drop(handle);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embedded_ipc_bridges_in_process_ignores_shutdown_and_cleans_discovery() {
+        let dir = temp_dir("embedded");
+        let state_path = dir.join("ade-state.json");
+        let discovery_path = dir.join("winc-aded.json");
+
+        let mut owner = crate::RuntimeClient::start_with_factory(
+            RuntimeConfig {
+                state_path: Some(state_path),
+            },
+            Arc::new(DefaultProviderFactory),
+            || {},
+        );
+        let mut embedded = owner
+            .start_embedded_ipc(Some(discovery_path.clone()))
+            .expect("start embedded ipc");
+        assert!(discovery_path.is_file());
+
+        let rec = read_discovery(&discovery_path).expect("read discovery");
+        assert_eq!(rec.pid, std::process::id());
+        assert_eq!(rec.port, embedded.local_addr().port());
+        assert_eq!(rec.token, embedded.token());
+
+        // 外部客户端连接并发送命令：宿主进程内客户端与外部 IPC 客户端都能收到更新。
+        let mut ext =
+            IpcTransport::connect_from_discovery(&discovery_path, || {}).expect("connect ext");
+        ext.send(RuntimeCommand::AddProject {
+            root: dir.clone(),
+            name: Some("Embedded".to_owned()),
+        })
+        .expect("send add project");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while (ext.snapshot().projects.is_empty() || owner.snapshot().projects.is_empty())
+            && std::time::Instant::now() < deadline
+        {
+            let _ = ext.drain_events();
+            let _ = owner.drain_events();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(owner.snapshot().projects.len(), 1);
+        assert_eq!(owner.snapshot().projects[0].name, "Embedded");
+        assert_eq!(ext.snapshot().projects.len(), 1);
+
+        // 内嵌模式拒绝外部 Shutdown，宿主运行时保持可用。
+        ext.send(RuntimeCommand::Shutdown)
+            .expect("send shutdown command");
+        let mut saw_error = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while !saw_error && std::time::Instant::now() < deadline {
+            for ev in ext.drain_events() {
+                if matches!(ev, RuntimeEvent::Error(RuntimeError::Provider(msg)) if msg.contains("ignores shutdown")) {
+                    saw_error = true;
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_error, "expected embedded ipc to reject shutdown");
+        ext.shutdown();
+        assert!(owner.is_connected());
+
+        // 停止内嵌监听后删除发现文件，宿主进程内运行时仍然存活。
+        embedded.stop();
+        assert!(!discovery_path.exists());
+        assert!(owner.is_connected());
+        owner.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }
 }

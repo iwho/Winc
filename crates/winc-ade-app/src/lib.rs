@@ -17,9 +17,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use cpui_render::{Frame, Rect};
 use winc_ade_runtime::{
     AgentQuotaSnapshot, Backend, BotHomePaths, BotRecord, BotSessionRecord, ElicitationResponse,
-    PermissionMode, QuotaBucket, RuntimeClient, RuntimeCommand, RuntimeConfig, RuntimeEvent,
-    RuntimeSnapshot, SavedAgentTab, UiPreferences, ade_state_path, backend_from_key,
-    build_bot_context, default_bots_root, ensure_bot_home, format_window_label, probe_agy_quota,
+    EmbeddedIpcHandle, PermissionMode, QuotaBucket, RuntimeClient, RuntimeCommand, RuntimeConfig,
+    RuntimeEvent, RuntimeSnapshot, SavedAgentTab, UiPreferences, ade_state_path, backend_from_key,
+    build_bot_context, default_bots_root, default_discovery_path, ensure_bot_home,
+    format_window_label, probe_agy_quota,
 };
 use winc_app::shell::{
     EventFlow, FrameMeta, HostContext, ShellAgentAction, ShellAgentSession, ShellFactory,
@@ -165,6 +166,9 @@ pub struct WincAdeShell {
     selected_project: Option<PathBuf>,
     selected_worktree: Option<PathBuf>,
     diff_open: bool,
+    ipc_enabled: bool,
+    external_daemon: bool,
+    embedded_ipc: Option<EmbeddedIpcHandle>,
     right_mode: RightPaneMode,
     selected_diff_file: Option<PathBuf>,
     inbox_unread_only: bool,
@@ -230,21 +234,36 @@ pub struct WincAdeShell {
     last_frame_bg: cpui_render::Color,
 }
 
+fn resolve_ipc_enabled(pref: bool) -> bool {
+    match std::env::var("WINC_ADE_IPC")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("0" | "false" | "off" | "no") => false,
+        Some("1" | "true" | "on" | "yes") => true,
+        _ => pref,
+    }
+}
+
 impl WincAdeShell {
     /// 创建一个新的 ADE 实例。
     ///
-    /// 设置环境变量 `WINC_ADE_DAEMON=1` 且存在运行中的 `winc-aded` 时优先走回环 IPC，
-    /// 否则自动回退到进程内运行时。
+    /// 默认采用单进程模式并自动在同进程内启动回环 IPC 监听（可通过 `ade-state.json` 的
+    /// `ui.ipcEnabled`、底部 `IPC` 开关或环境变量 `WINC_ADE_IPC=0/1` 控制）。
+    /// 当设置 `WINC_ADE_DAEMON=1` 且存在运行中的独立 `winc-aded` 时，改为连接外部守护进程。
     #[must_use]
     pub fn new(wake: ShellWake) -> Self {
         let wake_for_runtime = wake.clone();
         if std::env::var_os("WINC_ADE_DAEMON").is_some_and(|v| v == "1")
-            && let Some(discovery) = winc_ade_runtime::default_discovery_path()
+            && let Some(discovery) = default_discovery_path()
             && let Ok(runtime) = RuntimeClient::connect_daemon(&discovery, move || {
                 wake_for_runtime.wake();
             })
         {
-            return Self::with_runtime(wake, runtime);
+            let mut shell = Self::with_runtime(wake, runtime);
+            shell.external_daemon = true;
+            return shell;
         }
         let wake_for_runtime = wake.clone();
         let config = RuntimeConfig {
@@ -253,7 +272,12 @@ impl WincAdeShell {
         let runtime = RuntimeClient::start_in_process(config, move || {
             wake_for_runtime.wake();
         });
-        Self::with_runtime(wake, runtime)
+        let mut shell = Self::with_runtime(wake, runtime);
+        shell.ipc_enabled = resolve_ipc_enabled(shell.snapshot.ui.ipc_enabled);
+        if shell.ipc_enabled {
+            shell.start_embedded_ipc();
+        }
+        shell
     }
 
     /// 使用指定的运行时客户端构建外壳（便于注入自定义传输或测试客户端）。
@@ -281,6 +305,7 @@ impl WincAdeShell {
             .right_ratio
             .map(|r| r.clamp(MIN_PANE_RATIO, MAX_PANE_RATIO));
         let diff_open = snapshot.ui.diff_open;
+        let ipc_enabled = snapshot.ui.ipc_enabled;
         let saved_agent_tabs = snapshot.agent_tabs.clone();
         let last_persisted_tabs = saved_agent_tabs.clone();
         let bot_records = snapshot.bots.clone();
@@ -304,6 +329,9 @@ impl WincAdeShell {
             selected_project,
             selected_worktree,
             diff_open,
+            ipc_enabled,
+            external_daemon: false,
+            embedded_ipc: None,
             right_mode: RightPaneMode::Tools,
             selected_diff_file: None,
             inbox_unread_only: false,
@@ -393,6 +421,18 @@ impl WincAdeShell {
         }
     }
 
+    fn start_embedded_ipc(&mut self) {
+        if self.external_daemon || self.embedded_ipc.is_some() {
+            return;
+        }
+        match self.runtime.start_embedded_ipc(default_discovery_path()) {
+            Ok(handle) => self.embedded_ipc = Some(handle),
+            Err(err) => {
+                eprintln!("winc-ade: failed to start embedded IPC listener: {err}");
+            }
+        }
+    }
+
     fn current_ui_prefs(&self) -> UiPreferences {
         UiPreferences {
             selected_project: self.selected_project.clone(),
@@ -400,6 +440,7 @@ impl WincAdeShell {
             nav_ratio: self.nav_ratio,
             right_ratio: self.right_ratio,
             diff_open: self.diff_open,
+            ipc_enabled: self.ipc_enabled,
         }
     }
 
@@ -1032,6 +1073,34 @@ impl WincAdeShell {
                     self.focus = FocusTarget::WorktreeBranch;
                     ctx.actions.agent_action = Some(ShellAgentAction::Blur);
                 }
+            }
+            HitTarget::ToggleIpc => {
+                if self.external_daemon {
+                    ctx.actions
+                        .notices
+                        .push("当前连接独立 winc-aded 守护进程".to_owned());
+                } else {
+                    self.ipc_enabled = !self.ipc_enabled;
+                    if self.ipc_enabled {
+                        self.start_embedded_ipc();
+                        if self.embedded_ipc.is_some() {
+                            ctx.actions
+                                .notices
+                                .push("已开启内嵌派工 IPC 监听".to_owned());
+                        } else {
+                            ctx.actions
+                                .notices
+                                .push("内嵌派工 IPC 启动失败".to_owned());
+                        }
+                    } else {
+                        self.embedded_ipc = None;
+                        ctx.actions
+                            .notices
+                            .push("已关闭内嵌派工 IPC 监听".to_owned());
+                    }
+                    self.save_ui_prefs();
+                }
+                ctx.actions.request_redraw = true;
             }
             HitTarget::ToggleDiff => {
                 if self.diff_open {
@@ -2070,6 +2139,7 @@ impl ShellHost for WincAdeShell {
             selected_project: self.selected_project.as_ref(),
             selected_worktree: self.selected_worktree.as_ref(),
             diff_open: self.diff_open,
+            ipc_active: self.external_daemon || self.embedded_ipc.is_some(),
             selected_diff_file: self.selected_diff_file.as_ref(),
             inbox_unread_only: self.inbox_unread_only,
             hover: self.hover,

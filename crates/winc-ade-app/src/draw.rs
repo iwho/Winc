@@ -120,6 +120,8 @@ pub struct DrawState<'a> {
     pub selected_worktree: Option<&'a PathBuf>,
     /// 是否打开右侧 Diff 面板。
     pub diff_open: bool,
+    /// 单进程内嵌 IPC（或独立 `winc-aded`）是否处于活跃监听状态。
+    pub ipc_active: bool,
     /// 当前选中的 Diff 文件路径。
     pub selected_diff_file: Option<&'a PathBuf>,
     /// 收件箱是否仅显示未读项。
@@ -2646,6 +2648,36 @@ fn draw_status_bar(
         );
         push_hit(out, git_panel_rect, right_clip, HitTarget::ToggleGitPanel);
         rx = git_panel_rect.x - 6.0;
+    }
+
+    // 单进程内嵌派工 IPC 开关（小圆点 + IPC，点击即时启停并持久化到 ade-state.json）
+    {
+        let font = Font::ui(fonts.ui_small);
+        let label = "IPC";
+        let pill_w = 16.0 + frame.measure(font, label) + 8.0;
+        let pill = Rect::new(rx - pill_w, bar.y + 3.0, pill_w, 20.0);
+        let hovered = pill.contains(state.hover.0, state.hover.1);
+        draw_winc_button(frame, p, pill, right_clip, hovered, false);
+        let dot_color = if state.ipc_active { p.accent } else { p.text_dim };
+        frame.rect_clipped(
+            Rect::new(pill.x + 7.0, pill.y + 7.0, 6.0, 6.0),
+            3.0,
+            dot_color,
+            right_clip,
+        );
+        frame.text(
+            font,
+            (pill.x + 17.0, fonts.ui_baseline(pill, fonts.ui_small)),
+            label,
+            if state.ipc_active || hovered {
+                p.text
+            } else {
+                p.text_muted
+            },
+            right_clip,
+        );
+        push_hit(out, pill, right_clip, HitTarget::ToggleIpc);
+        rx = pill.x - 6.0;
     }
 
     // Git 分支状态按钮（分支图标 + 分支名 + 领先/落后提交数 + 进行中操作 + 下拉箭头）

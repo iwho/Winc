@@ -152,7 +152,10 @@ pub fn encode_state(state: &PersistedState) -> Json {
                 ),
             )
         });
-    let mut ui_items = vec![("diffOpen", Json::Bool(state.ui.diff_open))];
+    let mut ui_items = vec![
+        ("diffOpen", Json::Bool(state.ui.diff_open)),
+        ("ipcEnabled", Json::Bool(state.ui.ipc_enabled)),
+    ];
     if let Some(p) = &state.ui.selected_project {
         ui_items.push(("selectedProject", Json::String(p.to_string_lossy().into_owned())));
     }
@@ -462,6 +465,10 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
                 .filter(|r| r.is_finite() && *r > 0.0 && *r < 1.0),
             diff_open: u
                 .get("diffOpen")
+                .and_then(Json::as_bool)
+                .unwrap_or(true),
+            ipc_enabled: u
+                .get("ipcEnabled")
                 .and_then(Json::as_bool)
                 .unwrap_or(true),
         })
@@ -774,6 +781,7 @@ mod tests {
             ui: UiPreferences {
                 nav_ratio: Some(0.18),
                 right_ratio: Some(0.22),
+                ipc_enabled: false,
                 ..UiPreferences::default()
             },
             agent_tabs: vec![SavedAgentTab {
@@ -836,6 +844,7 @@ mod tests {
         assert_eq!(loaded.projects, state.projects);
         assert_eq!(loaded.ui.nav_ratio, Some(0.18));
         assert_eq!(loaded.ui.right_ratio, Some(0.22));
+        assert!(!loaded.ui.ipc_enabled);
         assert_eq!(loaded.agent_tabs, state.agent_tabs);
         assert_eq!(loaded.bots, state.bots);
         assert_eq!(loaded.active_session, state.active_session);

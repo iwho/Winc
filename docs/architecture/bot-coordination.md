@@ -41,7 +41,15 @@ Worker 回合结束 / 失败
 
 ### 安全与可靠性设计（规避 Orca 已知问题）
 
-- **强制 Token 鉴权（规避 `#60680`）**：`winc-aded` 对所有回环连接校验
+- **默认单进程内嵌 IPC（无需额外守护进程）**：`winc-ade` 启动时默认在同进程内
+  拉起回环 TCP 监听（`EmbeddedIpcHandle`）并写出 `winc-aded.json`，外部
+  `winc-ade dispatch` / `winc-aded dispatch` 可直接连入；可通过
+  `ade-state.json` 的 `ui.ipcEnabled`、底栏 `IPC` 开关或环境变量
+  `WINC_ADE_IPC=0/1` 控制启停。若设置 `WINC_ADE_DAEMON=1` 且独立 `winc-aded`
+  在线，则改为接入外部守护进程（支持关窗口后继续运行）。
+  内嵌模式下忽略外部 `Shutdown` 命令，退出或关闭开关时仅清理归属本 PID 的
+  `winc-aded.json`。
+- **强制 Token 鉴权（规避 `#60680`）**：`winc-aded` 与内嵌监听对所有回环连接校验
   `winc-aded.json` 中的随机 Bearer Token（恒定时间比较），绝不在缺失 Token
   时退化信任环境变量。
 - **Inbox 优先回流（规避 `#46661` / `#77279`）**：Worker 完成或失败时**先写

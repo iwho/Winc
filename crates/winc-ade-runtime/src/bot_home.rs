@@ -652,7 +652,7 @@ fn render_dispatch_skill_md(rec: &BotRecord) -> String {
          说明：\n\
          - 任务 brief 必须自包含（目标、边界、验证命令），Worker 不会继承你的聊天记录。\n\
          - Worker 完成或失败后会先写入 Winc ADE `Inbox`（即使本会话已关闭也不丢结果）。\n\
-         - 执行前需确保 `winc-aded` 正在运行（发现文件位于默认 `winc-aded.json`）。\n",
+         - 执行前需确保 `winc-ade`（默认已在单进程内自动启动回环 IPC）或独立 `winc-aded` 正在运行（发现文件位于默认 `winc-aded.json`）。\n",
         bot_id = rec.id
     )
 }

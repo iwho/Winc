@@ -389,6 +389,8 @@ pub struct UiPreferences {
     pub right_ratio: Option<f32>,
     /// 右侧 Diff 卡片是否展开。
     pub diff_open: bool,
+    /// 是否在单进程模式下自动启动内嵌回环 IPC 监听（供 `winc-ade dispatch` 连接）。
+    pub ipc_enabled: bool,
 }
 
 impl Default for UiPreferences {
@@ -399,6 +401,7 @@ impl Default for UiPreferences {
             nav_ratio: None,
             right_ratio: None,
             diff_open: true,
+            ipc_enabled: true,
         }
     }
 }

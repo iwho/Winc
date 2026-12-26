@@ -123,6 +123,8 @@ pub enum HitTarget {
     ClosePopovers,
     /// 展开或折叠右侧只读 Diff 面板。
     ToggleDiff,
+    /// 开启或关闭单进程内嵌回环 IPC 监听（供 `winc-ade dispatch` 连接）。
+    ToggleIpc,
     /// 关闭审阅区 / 退出全屏编辑器，恢复功能区与主工作区。
     CloseReview,
     /// 打开宿主基础设置窗口。
