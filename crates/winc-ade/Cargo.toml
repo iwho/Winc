@@ -10,6 +10,7 @@ homepage.workspace = true
 
 [dependencies]
 winc-ade-app.workspace = true
+winc-ade-runtime.workspace = true
 winc-app.workspace = true
 
 [lints]

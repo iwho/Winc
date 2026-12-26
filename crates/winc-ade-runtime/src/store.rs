@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use winc_config::Json;
 
 use crate::types::{
-    BotRecord, BotSessionRecord, InboxItem, InboxKind, InboxState, ProjectRecord, SavedAgentTab,
-    SessionRecord, SessionStatus, UiPreferences, backend_from_key,
+    BotRecord, BotSessionRecord, DispatchRecord, DispatchStatus, InboxItem, InboxKind, InboxState,
+    ProjectRecord, SavedAgentTab, SessionRecord, SessionStatus, UiPreferences, backend_from_key,
 };
 
 /// 当前 `ade-state.json` 格式版本号。
@@ -37,6 +37,8 @@ pub struct PersistedState {
     pub agent_tabs: Vec<SavedAgentTab>,
     /// 已创建的本地 Bot 列表（默认为空）。
     pub bots: Vec<BotRecord>,
+    /// 已发起的派工记录列表（最新在前）。
+    pub dispatches: Vec<DispatchRecord>,
     /// 已记录会话（重启后活跃连接状态统一复位为 [`SessionStatus::Idle`]）。
     pub sessions: Vec<SessionRecord>,
     /// 当前激活会话 ID。
@@ -54,6 +56,7 @@ impl Default for PersistedState {
             ui: UiPreferences::default(),
             agent_tabs: Vec::new(),
             bots: Vec::new(),
+            dispatches: Vec::new(),
             sessions: Vec::new(),
             active_session: None,
             inbox: Vec::new(),
@@ -215,6 +218,35 @@ pub fn encode_state(state: &PersistedState) -> Json {
         })
         .collect();
 
+    let dispatches: Vec<Json> = state
+        .dispatches
+        .iter()
+        .map(|d| {
+            let mut items = vec![
+                ("id", Json::String(d.id.clone())),
+                ("repo", Json::String(d.repo.to_string_lossy().into_owned())),
+                ("branch", Json::String(d.branch.clone())),
+                (
+                    "worktree",
+                    Json::String(d.worktree.to_string_lossy().into_owned()),
+                ),
+                ("backend", Json::String(d.backend.key().to_owned())),
+                ("brief", Json::String(d.brief.clone())),
+                ("sessionId", Json::String(d.session_id.clone())),
+                ("status", Json::String(d.status.as_str().to_owned())),
+                ("createdAt", Json::Number(d.created_at as f64)),
+                ("updatedAt", Json::Number(d.updated_at as f64)),
+            ];
+            if let Some(bot) = &d.from_bot {
+                items.push(("fromBot", Json::String(bot.clone())));
+            }
+            if let Some(summary) = &d.summary {
+                items.push(("summary", Json::String(summary.clone())));
+            }
+            Json::object(items)
+        })
+        .collect();
+
     let mut root = vec![
         ("version", Json::Number(f64::from(state.version))),
         ("projects", Json::Array(projects)),
@@ -222,6 +254,7 @@ pub fn encode_state(state: &PersistedState) -> Json {
         ("ui", Json::object(ui_items)),
         ("agentTabs", Json::Array(agent_tabs)),
         ("bots", Json::Array(bots)),
+        ("dispatches", Json::Array(dispatches)),
         ("sessions", Json::Array(sessions)),
         ("inbox", Json::Array(inbox)),
     ];
@@ -559,6 +592,70 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
         })
         .unwrap_or_default();
 
+    let dispatches = json
+        .get("dispatches")
+        .and_then(Json::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let id = item.get("id").and_then(Json::as_str)?.to_owned();
+                    let repo = PathBuf::from(item.get("repo").and_then(Json::as_str)?);
+                    let branch = item.get("branch").and_then(Json::as_str)?.to_owned();
+                    let worktree = PathBuf::from(item.get("worktree").and_then(Json::as_str)?);
+                    let backend = backend_from_key(
+                        item.get("backend")
+                            .and_then(Json::as_str)
+                            .unwrap_or("codex"),
+                    );
+                    let brief = item
+                        .get("brief")
+                        .and_then(Json::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let from_bot = item
+                        .get("fromBot")
+                        .and_then(Json::as_str)
+                        .map(str::to_owned);
+                    let session_id = item
+                        .get("sessionId")
+                        .and_then(Json::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let status = item
+                        .get("status")
+                        .and_then(Json::as_str)
+                        .map_or(DispatchStatus::Queued, DispatchStatus::from_key);
+                    let summary = item
+                        .get("summary")
+                        .and_then(Json::as_str)
+                        .map(str::to_owned);
+                    let created_at = match item.get("createdAt") {
+                        Some(Json::Number(n)) if *n >= 0.0 => *n as u64,
+                        _ => 0,
+                    };
+                    let updated_at = match item.get("updatedAt") {
+                        Some(Json::Number(n)) if *n >= 0.0 => *n as u64,
+                        _ => created_at,
+                    };
+                    Some(DispatchRecord {
+                        id,
+                        repo,
+                        branch,
+                        worktree,
+                        backend,
+                        brief,
+                        from_bot,
+                        session_id,
+                        status,
+                        summary,
+                        created_at,
+                        updated_at,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     let active_session = json
         .get("activeSession")
         .and_then(Json::as_str)
@@ -571,6 +668,7 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
         ui,
         agent_tabs,
         bots,
+        dispatches,
         sessions,
         active_session,
         inbox,
@@ -702,6 +800,7 @@ mod tests {
                 }],
                 created_at: 1_700_000_100,
             }],
+            dispatches: Vec::new(),
             sessions: vec![SessionRecord {
                 id: "s-1".to_owned(),
                 backend: Backend::Claude,

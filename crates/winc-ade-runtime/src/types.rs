@@ -456,6 +456,89 @@ pub struct BotRecord {
     pub created_at: u64,
 }
 
+/// 派工任务状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchStatus {
+    /// 已排队等待启动或打开会话。
+    Queued,
+    /// Worker 会话执行中。
+    Running,
+    /// Worker 会话已完成本轮任务。
+    Completed,
+    /// Worker 执行失败或被中断。
+    Failed,
+}
+
+impl DispatchStatus {
+    /// 稳定 JSON 字符串键。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// 从 JSON 字符串解析。
+    #[must_use]
+    pub fn from_key(raw: &str) -> Self {
+        match raw {
+            "running" => Self::Running,
+            "completed" => Self::Completed,
+            "failed" => Self::Failed,
+            _ => Self::Queued,
+        }
+    }
+}
+
+/// 由 Bot 或外部 CLI 发起的隔离工作区派工请求。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchRequest {
+    /// 目标 Git 仓库主目录。
+    pub repo: PathBuf,
+    /// 目标新分支名（创建隔离 Worktree）。
+    pub branch: String,
+    /// Worker 使用的客户端后端。
+    pub backend: Backend,
+    /// 自包含任务说明（将作为 Worker 首条提示发送）。
+    pub brief: String,
+    /// 可选发起方 Bot ID（用于来源展示与 Inbox 回流标记）。
+    pub from_bot: Option<String>,
+    /// 可选显式 Worktree 路径（为空时按仓库与分支默认路径创建）。
+    pub worktree_path: Option<PathBuf>,
+}
+
+/// 已持久化并跟踪状态的派工记录。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchRecord {
+    /// 派工唯一 ID。
+    pub id: String,
+    /// 目标仓库主目录。
+    pub repo: PathBuf,
+    /// 工作分支名。
+    pub branch: String,
+    /// 隔离 Worktree 目录。
+    pub worktree: PathBuf,
+    /// Worker 使用的客户端后端。
+    pub backend: Backend,
+    /// 任务 brief。
+    pub brief: String,
+    /// 可选发起方 Bot ID。
+    pub from_bot: Option<String>,
+    /// 关联的运行时会话 ID。
+    pub session_id: String,
+    /// 当前派工状态。
+    pub status: DispatchStatus,
+    /// 完成/失败时的简要摘要。
+    pub summary: Option<String>,
+    /// 创建时间（Unix 秒）。
+    pub created_at: u64,
+    /// 最后更新时间（Unix 秒）。
+    pub updated_at: u64,
+}
+
 /// 界面可即时拉取的只读运行时快照。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RuntimeSnapshot {
@@ -471,6 +554,8 @@ pub struct RuntimeSnapshot {
     pub agent_tabs: Vec<SavedAgentTab>,
     /// 已创建的本地 Bot 列表（默认为空）。
     pub bots: Vec<BotRecord>,
+    /// 已发起的 Bot 派工记录列表（最新在前）。
+    pub dispatches: Vec<DispatchRecord>,
     /// 全部会话记录（按更新顺序或创建顺序排列）。
     pub sessions: Vec<SessionRecord>,
     /// 当前激活会话 ID。
@@ -634,6 +719,8 @@ pub enum RuntimeCommand {
     SaveAgentTabs(Vec<SavedAgentTab>),
     /// 保存本地 Bot 列表（增删 Bot 及子会话）。
     SaveBots(Vec<BotRecord>),
+    /// 由 Bot 或 CLI 派发隔离 Worktree Worker 任务（完成后先落盘 Inbox 再推送事件）。
+    DispatchTask(DispatchRequest),
     /// 优雅停止运行时并落盘状态。
     Shutdown,
 }
@@ -665,6 +752,10 @@ pub enum RuntimeEvent {
     DiffReportUpdated(DiffReport),
     /// 单文件只读 unified diff 已刷新。
     FileDiffUpdated(FileDiff),
+    /// 新的 Bot 派工任务已创建。
+    TaskDispatched(DispatchRecord),
+    /// 已有派工任务状态或摘要已更新。
+    DispatchUpdated(DispatchRecord),
     /// 运行时遇到可报告错误。
     Error(RuntimeError),
 }

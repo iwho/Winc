@@ -106,6 +106,8 @@
 
 ## 7. 后续可选演进
 
+- Bot 与工作区会话双向联动（`winc-aded dispatch` 派工与对话框 `@bot`）已单独
+  沉淀于 [bot-coordination.md](bot-coordination.md)。
 - 为 `append_bot_memory` / `forget_bot_memory` 提供轻量 CLI 子命令或会话内记忆
   查看/编辑面板。
 - 支持可选的跨 Bot 共享基座目录（如 `ade-bots/_shared/`），按 Bot 开关决定是否

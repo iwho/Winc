@@ -601,6 +601,17 @@ impl WincAdeShell {
                     redraw = true;
                 }
                 RuntimeEvent::Pong => {}
+                RuntimeEvent::TaskDispatched(rec) => {
+                    let from = rec.from_bot.as_deref().unwrap_or("Bot");
+                    notices.push(format!("已派工（{from} → {}）", rec.branch));
+                    redraw = true;
+                }
+                RuntimeEvent::DispatchUpdated(rec) => {
+                    if let Some(summary) = rec.summary {
+                        notices.push(summary);
+                    }
+                    redraw = true;
+                }
                 RuntimeEvent::Error(err) => {
                     notices.push(err.to_string());
                     redraw = true;
@@ -1966,6 +1977,29 @@ impl ShellHost for WincAdeShell {
 
     fn animating(&self) -> bool {
         self.nav_animating
+    }
+
+    fn bot_mentions(&self) -> Vec<winc_app::shell::ShellBotMention> {
+        self.bot_records
+            .iter()
+            .filter_map(|rec| {
+                let context = bot_session_context(rec)?;
+                let description = {
+                    let trimmed = rec.system_prompt.trim();
+                    if trimmed.is_empty() {
+                        format!("{} 角色", rec.backend.name())
+                    } else {
+                        trimmed.lines().next().unwrap_or(trimmed).to_owned()
+                    }
+                };
+                Some(winc_app::shell::ShellBotMention {
+                    id: rec.id.clone(),
+                    name: rec.name.clone(),
+                    description,
+                    context,
+                })
+            })
+            .collect()
     }
 
     fn frame_meta(&self, viewport: (f32, f32)) -> FrameMeta {

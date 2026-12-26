@@ -10,9 +10,9 @@ use winc_config::Json;
 
 use crate::store::{PersistedState, STATE_SCHEMA_VERSION, decode_state, encode_state};
 use crate::types::{
-    DiffChange, DiffFileSummary, DiffReport, FileDiff, RuntimeCommand, RuntimeError, RuntimeEvent,
-    RuntimeSnapshot, TranscriptEntry, TranscriptKind, WorktreeCheckSummary, WorktreeRecord,
-    backend_from_key,
+    DiffChange, DiffFileSummary, DiffReport, DispatchRecord, DispatchRequest, DispatchStatus,
+    FileDiff, RuntimeCommand, RuntimeError, RuntimeEvent, RuntimeSnapshot, TranscriptEntry,
+    TranscriptKind, WorktreeCheckSummary, WorktreeRecord, backend_from_key,
 };
 
 /// IPC 单帧最大 UTF-8 字节数（4 MiB）。
@@ -228,6 +228,51 @@ pub fn decode_server_message(line: &str) -> Result<ServerMessage, String> {
     }
 }
 
+fn encode_dispatch(rec: &DispatchRecord) -> Json {
+    let mut items = vec![
+        ("id", jstr(&rec.id)),
+        ("repo", jpath(&rec.repo)),
+        ("branch", jstr(&rec.branch)),
+        ("worktree", jpath(&rec.worktree)),
+        ("backend", jstr(rec.backend.key())),
+        ("brief", jstr(&rec.brief)),
+        ("sessionId", jstr(&rec.session_id)),
+        ("status", jstr(rec.status.as_str())),
+        ("createdAt", Json::Number(rec.created_at as f64)),
+        ("updatedAt", Json::Number(rec.updated_at as f64)),
+    ];
+    if let Some(bot) = &rec.from_bot {
+        items.push(("fromBot", jstr(bot)));
+    }
+    if let Some(summary) = &rec.summary {
+        items.push(("summary", jstr(summary)));
+    }
+    Json::object(items)
+}
+
+fn decode_dispatch(json: &Json) -> Result<DispatchRecord, String> {
+    let as_u64 = |k: &str| -> u64 {
+        match json.get(k) {
+            Some(Json::Number(n)) if *n >= 0.0 => *n as u64,
+            _ => 0,
+        }
+    };
+    Ok(DispatchRecord {
+        id: req_str(json, "id")?.to_owned(),
+        repo: PathBuf::from(req_str(json, "repo")?),
+        branch: req_str(json, "branch")?.to_owned(),
+        worktree: PathBuf::from(req_str(json, "worktree")?),
+        backend: backend_from_key(req_str(json, "backend")?),
+        brief: req_str(json, "brief")?.to_owned(),
+        from_bot: opt_str(json, "fromBot").map(str::to_owned),
+        session_id: req_str(json, "sessionId")?.to_owned(),
+        status: DispatchStatus::from_key(req_str(json, "status")?),
+        summary: opt_str(json, "summary").map(str::to_owned),
+        created_at: as_u64("createdAt"),
+        updated_at: as_u64("updatedAt"),
+    })
+}
+
 /// 编码 [`RuntimeSnapshot`]。
 #[must_use]
 pub fn encode_snapshot(snap: &RuntimeSnapshot) -> Json {
@@ -238,6 +283,7 @@ pub fn encode_snapshot(snap: &RuntimeSnapshot) -> Json {
         ui: snap.ui.clone(),
         agent_tabs: snap.agent_tabs.clone(),
         bots: snap.bots.clone(),
+        dispatches: snap.dispatches.clone(),
         sessions: snap.sessions.clone(),
         active_session: snap.active_session.clone(),
         inbox: snap.inbox.clone(),
@@ -322,6 +368,7 @@ pub fn decode_snapshot(json: &Json) -> Result<RuntimeSnapshot, String> {
         ui: persisted.ui,
         agent_tabs: persisted.agent_tabs,
         bots: persisted.bots,
+        dispatches: persisted.dispatches,
         sessions: persisted.sessions,
         active_session: persisted.active_session,
         inbox: persisted.inbox,
@@ -520,6 +567,22 @@ fn encode_command(cmd: &RuntimeCommand) -> Json {
             };
             Json::object([("kind", jstr("saveBots")), ("state", encode_state(&state))])
         }
+        RuntimeCommand::DispatchTask(req) => {
+            let mut items = vec![
+                ("kind", jstr("dispatchTask")),
+                ("repo", jpath(&req.repo)),
+                ("branch", jstr(&req.branch)),
+                ("backend", jstr(req.backend.key())),
+                ("brief", jstr(&req.brief)),
+            ];
+            if let Some(bot) = &req.from_bot {
+                items.push(("fromBot", jstr(bot)));
+            }
+            if let Some(wt) = &req.worktree_path {
+                items.push(("worktreePath", jpath(wt)));
+            }
+            Json::object(items)
+        }
     }
 }
 
@@ -649,6 +712,14 @@ fn decode_command(json: &Json) -> Result<RuntimeCommand, String> {
             )?;
             Ok(RuntimeCommand::SaveBots(state.bots))
         }
+        "dispatchTask" => Ok(RuntimeCommand::DispatchTask(DispatchRequest {
+            repo: PathBuf::from(req_str(json, "repo")?),
+            branch: req_str(json, "branch")?.to_owned(),
+            backend: backend_from_key(req_str(json, "backend")?),
+            brief: req_str(json, "brief")?.to_owned(),
+            from_bot: opt_str(json, "fromBot").map(str::to_owned),
+            worktree_path: opt_str(json, "worktreePath").map(PathBuf::from),
+        })),
         other => Err(format!("unknown command kind: {other}")),
     }
 }
@@ -682,6 +753,14 @@ fn encode_event(ev: &RuntimeEvent) -> Json {
         RuntimeEvent::FileDiffUpdated(diff) => Json::object([
             ("kind", jstr("fileDiffUpdated")),
             ("diff", encode_file_diff(diff)),
+        ]),
+        RuntimeEvent::TaskDispatched(rec) => Json::object([
+            ("kind", jstr("taskDispatched")),
+            ("dispatch", encode_dispatch(rec)),
+        ]),
+        RuntimeEvent::DispatchUpdated(rec) => Json::object([
+            ("kind", jstr("dispatchUpdated")),
+            ("dispatch", encode_dispatch(rec)),
         ]),
         RuntimeEvent::Error(err) => Json::object([
             ("kind", jstr("error")),
@@ -721,6 +800,14 @@ fn decode_event(json: &Json) -> Result<RuntimeEvent, String> {
         "fileDiffUpdated" => Ok(RuntimeEvent::FileDiffUpdated(decode_file_diff(
             json.get("diff")
                 .ok_or_else(|| "missing diff".to_owned())?,
+        )?)),
+        "taskDispatched" => Ok(RuntimeEvent::TaskDispatched(decode_dispatch(
+            json.get("dispatch")
+                .ok_or_else(|| "missing dispatch".to_owned())?,
+        )?)),
+        "dispatchUpdated" => Ok(RuntimeEvent::DispatchUpdated(decode_dispatch(
+            json.get("dispatch")
+                .ok_or_else(|| "missing dispatch".to_owned())?,
         )?)),
         "error" => Ok(RuntimeEvent::Error(decode_error(
             json.get("error")

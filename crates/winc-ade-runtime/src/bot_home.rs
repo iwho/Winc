@@ -176,6 +176,8 @@ pub fn ensure_bot_home(bots_root: &Path, rec: &BotRecord) -> io::Result<BotHomeP
     write_if_changed(&paths.bot_json, &render_bot_json(rec))?;
     write_if_changed(&paths.agents_md, &render_agents_md(rec, &paths))?;
     write_if_changed(&paths.claude_md, "@AGENTS.md\n")?;
+    let dispatch_skill = paths.skills_dir.join("dispatch").join("SKILL.md");
+    write_if_changed(&dispatch_skill, &render_dispatch_skill_md(rec))?;
 
     // User/Bot-owned files (create-once).
     write_if_missing(&paths.soul_md, &render_default_soul_md(rec))?;
@@ -635,6 +637,26 @@ fn render_agents_md(rec: &BotRecord, paths: &BotHomePaths) -> String {
     )
 }
 
+fn render_dispatch_skill_md(rec: &BotRecord) -> String {
+    format!(
+        "---\n\
+         name: dispatch\n\
+         description: Dispatch an isolated git worktree worker session in Winc ADE via winc-aded.\n\
+         ---\n\n\
+         # Dispatch Workspace Worker\n\n\
+         当你需要并行修改代码或把重任务交给隔离分支执行时，不要直接改动主分支，\n\
+         而是通过已鉴权的 `winc-aded` 守护进程派发隔离 Worktree Worker：\n\n\
+         ```text\n\
+         winc-aded dispatch --repo <repo-path> --branch <new-branch> --agent <codex|claude|antigravity|opencode> --from-bot {bot_id} --brief \"<自包含任务说明与验收标准>\"\n\
+         ```\n\n\
+         说明：\n\
+         - 任务 brief 必须自包含（目标、边界、验证命令），Worker 不会继承你的聊天记录。\n\
+         - Worker 完成或失败后会先写入 Winc ADE `Inbox`（即使本会话已关闭也不丢结果）。\n\
+         - 执行前需确保 `winc-aded` 正在运行（发现文件位于默认 `winc-aded.json`）。\n",
+        bot_id = rec.id
+    )
+}
+
 fn render_default_soul_md(rec: &BotRecord) -> String {
     let role = {
         let trimmed = rec.system_prompt.trim();
@@ -1068,6 +1090,7 @@ mod tests {
         assert!(paths.memory_md.is_file());
         assert!(paths.memory_dir.is_dir());
         assert!(paths.skills_dir.is_dir());
+        assert!(paths.skills_dir.join("dispatch").join("SKILL.md").is_file());
 
         // Customize SOUL.md & MEMORY.md and tamper with managed AGENTS.md.
         fs::write(&paths.soul_md, "# 自定义人格\n").unwrap();

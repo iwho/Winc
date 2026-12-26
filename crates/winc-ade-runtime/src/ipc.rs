@@ -701,6 +701,94 @@ impl Drop for IpcTransport {
     }
 }
 
+/// Parses CLI arguments for `dispatch` and submits a `DispatchTask` over authenticated `winc-aded` IPC.
+///
+/// Supported flags:
+/// `--repo <path> --branch <name> --brief <text> [--agent <codex|claude|antigravity|opencode>] [--from-bot <id>] [--worktree <path>] [--discovery <path>]`
+///
+/// # Errors
+///
+/// Returns a user-facing error message if flags are invalid, `winc-aded` is unavailable,
+/// or the runtime rejects the dispatch request.
+pub fn run_dispatch_cli(args: &[String]) -> Result<String, String> {
+    let mut repo: Option<PathBuf> = None;
+    let mut branch: Option<String> = None;
+    let mut brief: Option<String> = None;
+    let mut backend = crate::types::backend_from_key("codex");
+    let mut from_bot: Option<String> = None;
+    let mut worktree_path: Option<PathBuf> = None;
+    let mut discovery_path = default_discovery_path();
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let next = |idx: &mut usize| -> Result<String, String> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {flag}"))
+        };
+        match flag {
+            "--repo" => repo = Some(PathBuf::from(next(&mut i)?)),
+            "--branch" => branch = Some(next(&mut i)?),
+            "--brief" => brief = Some(next(&mut i)?),
+            "--agent" => backend = crate::types::backend_from_key(&next(&mut i)?),
+            "--from-bot" => from_bot = Some(next(&mut i)?),
+            "--worktree" => worktree_path = Some(PathBuf::from(next(&mut i)?)),
+            "--discovery" => discovery_path = Some(PathBuf::from(next(&mut i)?)),
+            other => return Err(format!("unknown dispatch argument: {other}")),
+        }
+        i += 1;
+    }
+
+    let req = crate::types::DispatchRequest {
+        repo: repo.ok_or_else(|| "missing --repo".to_owned())?,
+        branch: branch.ok_or_else(|| "missing --branch".to_owned())?,
+        backend,
+        brief: brief.ok_or_else(|| "missing --brief".to_owned())?,
+        from_bot,
+        worktree_path,
+    };
+
+    let discovery = discovery_path.ok_or_else(|| "cannot resolve winc-aded.json path".to_owned())?;
+    let mut transport = IpcTransport::connect_from_discovery(&discovery, || {})
+        .map_err(|e| format!("failed to connect to winc-aded ({}): {e}", discovery.display()))?;
+    transport
+        .send(RuntimeCommand::DispatchTask(req))
+        .map_err(|e| format!("failed to send dispatch task: {e}"))?;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
+        for ev in transport.drain_events() {
+            match ev {
+                RuntimeEvent::TaskDispatched(rec) => {
+                    let out = Json::object([
+                        ("dispatchId", Json::String(rec.id)),
+                        ("sessionId", Json::String(rec.session_id)),
+                        ("branch", Json::String(rec.branch)),
+                        (
+                            "worktree",
+                            Json::String(rec.worktree.to_string_lossy().into_owned()),
+                        ),
+                        ("backend", Json::String(rec.backend.key().to_owned())),
+                        ("status", Json::String(rec.status.as_str().to_owned())),
+                    ]);
+                    transport.shutdown();
+                    return Ok(out.write(0));
+                }
+                RuntimeEvent::Error(err) => {
+                    transport.shutdown();
+                    return Err(format!("dispatch rejected: {err}"));
+                }
+                _ => {}
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    transport.shutdown();
+    Err("timed out waiting for winc-aded dispatch acknowledgement".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

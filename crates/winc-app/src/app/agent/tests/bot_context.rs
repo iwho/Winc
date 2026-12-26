@@ -1,4 +1,4 @@
-//! Bot system/role context first-turn injection tests.
+//! Bot system/role context first-turn injection and inline `@bot` mention tests.
 
 use std::path::PathBuf;
 
@@ -135,4 +135,68 @@ fn bot_system_prompt_not_injected_on_resumed_session_with_history() {
         }
         other => panic!("expected Command::Send, got {other:?}"),
     }
+}
+
+#[test]
+fn inline_at_bot_mention_injects_role_context_and_ignores_emails() {
+    let (mut panel, commands) = setup_panel(Backend::Codex);
+    panel.bot_mentions = vec![
+        crate::shell::ShellBotMention {
+            id: "bot-review".into(),
+            name: "评审".into(),
+            description: "代码评审".into(),
+            context: "# 评审\n先看边界条件。".into(),
+        },
+        crate::shell::ShellBotMention {
+            id: "bot-sec".into(),
+            name: "安全".into(),
+            description: "安全检查".into(),
+            context: "# 安全\n检查密钥泄漏。".into(),
+        },
+    ];
+    panel.opening = Some(Opening {
+        request: 3,
+        is_new: true,
+        send: false,
+    });
+    panel.ingest_event(
+        Event::SessionOpened(
+            3,
+            Session {
+                id: "s-mention".into(),
+                cwd: PathBuf::from("/repo"),
+                title: String::new(),
+                model: None,
+                effort: None,
+                updated_at: None,
+            },
+            Vec::new(),
+            None,
+        ),
+        false,
+    );
+
+    panel.field.set_text("请联系 user@评审.com，然后 @评审 和 @安全 看看这段代码");
+    panel.send();
+    let borrowed = commands.borrow();
+    assert_eq!(borrowed.len(), 1);
+    match &borrowed[0].1 {
+        Command::Send { text, context, .. } => {
+            assert!(text.contains("@评审"));
+            let ctx = context.as_deref().expect("mentioned bot context");
+            assert!(ctx.contains("<mentioned_bots>"));
+            assert!(ctx.contains("<bot name=\"评审\">"));
+            assert!(ctx.contains("<bot name=\"安全\">"));
+            assert!(ctx.contains("先看边界条件。"));
+            assert!(ctx.contains("检查密钥泄漏。"));
+        }
+        other => panic!("expected Command::Send, got {other:?}"),
+    }
+    drop(borrowed);
+
+    let no_hit = crate::app::agent::panel::format_mentioned_bots_context(
+        "mail user@评审.com",
+        &panel.bot_mentions,
+    );
+    assert!(no_hit.is_none());
 }

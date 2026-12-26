@@ -3911,6 +3911,7 @@ name = "winc-ade"
 version = "0.0.0"
 dependencies = [
  "winc-ade-app",
+ "winc-ade-runtime",
  "winc-app",
 ]
 

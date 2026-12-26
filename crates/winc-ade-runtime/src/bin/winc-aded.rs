@@ -14,7 +14,21 @@ fn main() {
     let mut state_path = ade_state_path();
     let mut discovery_path = default_discovery_path();
 
-    let mut args = std::env::args().skip(1);
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.first().map(String::as_str) == Some("dispatch") {
+        match winc_ade_runtime::run_dispatch_cli(&raw_args[1..]) {
+            Ok(json) => {
+                println!("{json}");
+                return;
+            }
+            Err(err) => {
+                eprintln!("winc-aded dispatch: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let mut args = raw_args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--state" => {

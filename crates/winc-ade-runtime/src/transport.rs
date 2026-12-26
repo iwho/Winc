@@ -17,9 +17,10 @@ use winc_agent::{
 
 use crate::store::{PersistedState, default_name, load_state, save_state};
 use crate::types::{
-    InboxItem, InboxKind, InboxState, MAX_TRANSCRIPT_ITEMS, MAX_TRANSCRIPT_TEXT_BYTES,
-    ProjectRecord, RuntimeCommand, RuntimeError, RuntimeEvent, RuntimeSnapshot, SessionRecord,
-    SessionStatus, TranscriptEntry, TranscriptKind, WorktreeRecord,
+    DispatchRecord, DispatchRequest, DispatchStatus, InboxItem, InboxKind, InboxState,
+    MAX_TRANSCRIPT_ITEMS, MAX_TRANSCRIPT_TEXT_BYTES, ProjectRecord, RuntimeCommand, RuntimeError,
+    RuntimeEvent, RuntimeSnapshot, SessionRecord, SessionStatus, TranscriptEntry, TranscriptKind,
+    WorktreeRecord,
 };
 use crate::worktree;
 
@@ -104,6 +105,7 @@ struct SessionConn {
     provider: Box<dyn AgentProvider>,
     pending_open: bool,
     pending_resume_id: Option<String>,
+    pending_brief: Option<String>,
 }
 
 /// 基于单一协调线程的进程内传输实现。
@@ -500,6 +502,9 @@ impl Engine {
                 self.dirty = true;
                 self.publish_snapshot();
             }
+            RuntimeCommand::DispatchTask(req) => {
+                self.dispatch_task(req);
+            }
             RuntimeCommand::Shutdown => {
                 self.shutdown_all();
             }
@@ -549,6 +554,130 @@ impl Engine {
         self.state.ui.selected_project = Some(canonical_root);
         self.state.ui.selected_worktree = Some(root);
         self.mark_changed();
+    }
+
+    fn dispatch_task(&mut self, req: DispatchRequest) {
+        let branch = req.branch.trim().to_owned();
+        let brief = req.brief.trim().to_owned();
+        if branch.is_empty() || brief.is_empty() {
+            self.emit(RuntimeEvent::Error(RuntimeError::Provider(
+                "dispatch requires non-empty branch and brief".to_owned(),
+            )));
+            return;
+        }
+        if branch.contains("..") || branch.contains('\\') || branch.starts_with('/') {
+            self.emit(RuntimeEvent::Error(RuntimeError::Provider(format!(
+                "invalid dispatch branch: {branch}"
+            ))));
+            return;
+        }
+
+        let worktree_path = match req.worktree_path.clone() {
+            Some(p) if p.exists() => p,
+            _ => match worktree::create_worktree(&req.repo, &branch, None, true, None, &[]) {
+                Ok(created) => created.path,
+                Err(err) => {
+                    self.emit(RuntimeEvent::Error(RuntimeError::Git(err)));
+                    return;
+                }
+            },
+        };
+
+        let canonical_repo = worktree::resolve_repo_root(&req.repo);
+        self.add_project(canonical_repo.clone(), None);
+        let vis = self
+            .state
+            .visible_worktrees
+            .entry(canonical_repo.clone())
+            .or_default();
+        if !vis.iter().any(|p| same_path(p, &worktree_path)) {
+            vis.push(worktree_path.clone());
+        }
+
+        let dispatch_id = format!("dispatch-{}", self.alloc_id());
+        let session_id = format!("session-{}", self.alloc_id());
+        let now = now_secs();
+        let label_prefix = req
+            .from_bot
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("派工");
+        let title = format!("[{label_prefix}] {branch}");
+
+        let mut session = SessionRecord {
+            id: session_id.clone(),
+            backend: req.backend,
+            provider_session_id: None,
+            project_root: canonical_repo.clone(),
+            worktree_path: worktree_path.clone(),
+            title,
+            status: SessionStatus::Starting,
+            active_turn: None,
+            last_turn_status: None,
+            last_error: None,
+            pending_approvals: Vec::new(),
+            pending_elicitations: Vec::new(),
+            updated_at: now,
+        };
+
+        let mut status = DispatchStatus::Running;
+        let mut summary = None;
+        match self.connect_provider(req.backend, worktree_path.clone(), &session_id) {
+            Ok(mut provider) => {
+                if let Err(err) = provider.submit(AgentCommand::NewSession) {
+                    session.status = SessionStatus::Disconnected;
+                    session.last_error = Some(format!("{err:?}"));
+                    status = DispatchStatus::Failed;
+                    summary = Some(format!("启动失败：{err:?}"));
+                } else {
+                    self.conns.insert(
+                        session_id.clone(),
+                        SessionConn {
+                            provider,
+                            pending_open: true,
+                            pending_resume_id: None,
+                            pending_brief: Some(brief.clone()),
+                        },
+                    );
+                }
+            }
+            Err(err) => {
+                session.status = SessionStatus::Disconnected;
+                session.last_error = Some(err.to_string());
+                status = DispatchStatus::Failed;
+                summary = Some(format!("连接失败：{err}"));
+            }
+        }
+
+        let record = DispatchRecord {
+            id: dispatch_id,
+            repo: canonical_repo,
+            branch,
+            worktree: worktree_path,
+            backend: req.backend,
+            brief,
+            from_bot: req.from_bot,
+            session_id: session_id.clone(),
+            status,
+            summary,
+            created_at: now,
+            updated_at: now,
+        };
+        self.state.sessions.push(session);
+        self.state.active_session = Some(session_id.clone());
+        self.state.dispatches.insert(0, record.clone());
+        self.mark_changed();
+        if status == DispatchStatus::Failed {
+            self.push_inbox(
+                InboxKind::TurnFailed,
+                &session_id,
+                format!("派工失败：{}", record.branch),
+                record.summary.clone().unwrap_or_default(),
+                None,
+            );
+        }
+        self.emit(RuntimeEvent::TaskDispatched(record));
+        self.drain_session(&session_id);
     }
 
     fn start_session(
@@ -601,6 +730,7 @@ impl Engine {
                         provider,
                         pending_open: true,
                         pending_resume_id: None,
+                        pending_brief: None,
                     },
                 );
                 self.state.sessions.push(record);
@@ -669,6 +799,7 @@ impl Engine {
                         provider,
                         pending_open: provider_session_id.is_none(),
                         pending_resume_id: provider_session_id,
+                        pending_brief: None,
                     },
                 );
                 if let Some(s) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
@@ -900,10 +1031,13 @@ impl Engine {
                 false
             }
             AgentEvent::SessionOpened(_, info, turns, _) => {
-                if let Some(conn) = self.conns.get_mut(session_id) {
+                let pending_brief = if let Some(conn) = self.conns.get_mut(session_id) {
                     conn.pending_open = false;
                     conn.pending_resume_id = None;
-                }
+                    conn.pending_brief.take()
+                } else {
+                    None
+                };
                 if !turns.is_empty() {
                     let list = self.transcripts.entry(session_id.to_owned()).or_default();
                     if list.is_empty() {
@@ -915,16 +1049,25 @@ impl Engine {
                     }
                 }
                 if let Some(s) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
-                    s.provider_session_id = Some(info.id);
+                    s.provider_session_id = Some(info.id.clone());
                     if !info.title.trim().is_empty() {
                         s.title = info.title;
                     }
                     s.status = SessionStatus::Ready;
                     s.last_error = None;
                     s.updated_at = now;
-                    return true;
                 }
-                false
+                if let Some(brief) = pending_brief {
+                    self.send_prompt(
+                        session_id,
+                        brief,
+                        None,
+                        None,
+                        winc_agent::PermissionMode::default(),
+                        false,
+                    );
+                }
+                true
             }
             AgentEvent::SessionTitle(_, title) => {
                 if let Some(title) = title.filter(|t| !t.trim().is_empty())
@@ -965,26 +1108,64 @@ impl Engine {
                 } else {
                     session_id.to_owned()
                 };
+                let dispatch_update = self
+                    .state
+                    .dispatches
+                    .iter_mut()
+                    .find(|d| d.session_id == session_id)
+                    .map(|d| {
+                        d.status = match status {
+                            TurnStatus::Completed => DispatchStatus::Completed,
+                            TurnStatus::Failed | TurnStatus::Interrupted => DispatchStatus::Failed,
+                            TurnStatus::Running => DispatchStatus::Running,
+                        };
+                        d.summary = Some(match status {
+                            TurnStatus::Completed => format!("分支 {} 已完成（turn {}）", d.branch, key.turn),
+                            TurnStatus::Failed | TurnStatus::Interrupted => {
+                                format!("分支 {} 执行失败：{status:?}", d.branch)
+                            }
+                            TurnStatus::Running => d.summary.clone().unwrap_or_default(),
+                        });
+                        d.updated_at = now;
+                        d.clone()
+                    });
                 match status {
                     TurnStatus::Completed => {
+                        let detail = dispatch_update
+                            .as_ref()
+                            .map(|d| {
+                                let from = d.from_bot.as_deref().unwrap_or("Bot");
+                                format!("派工 {}（来自 {}）已完成，分支 {}", d.id, from, d.branch)
+                            })
+                            .unwrap_or_else(|| format!("Turn {} 已完成", key.turn));
                         self.push_inbox(
                             InboxKind::TurnCompleted,
                             session_id,
                             format!("已完成：{title}"),
-                            format!("Turn {} 已完成", key.turn),
+                            detail,
                             None,
                         );
                     }
                     TurnStatus::Failed | TurnStatus::Interrupted => {
+                        let detail = dispatch_update
+                            .as_ref()
+                            .map(|d| {
+                                let from = d.from_bot.as_deref().unwrap_or("Bot");
+                                format!("派工 {}（来自 {}）失败：{status:?}", d.id, from)
+                            })
+                            .unwrap_or_else(|| format!("Turn {} 状态：{status:?}", key.turn));
                         self.push_inbox(
                             InboxKind::TurnFailed,
                             session_id,
                             format!("执行失败：{title}"),
-                            format!("Turn {} 状态：{status:?}", key.turn),
+                            detail,
                             None,
                         );
                     }
                     TurnStatus::Running => {}
+                }
+                if let Some(updated) = dispatch_update {
+                    self.emit(RuntimeEvent::DispatchUpdated(updated));
                 }
                 true
             }
@@ -1243,6 +1424,7 @@ fn refresh_session_wait_status(session: &mut SessionRecord, connected: bool) {
             ui: self.state.ui.clone(),
             agent_tabs: self.state.agent_tabs.clone(),
             bots: self.state.bots.clone(),
+            dispatches: self.state.dispatches.clone(),
             sessions: self.state.sessions.clone(),
             active_session: self.state.active_session.clone(),
             inbox: self.state.inbox.clone(),
@@ -1738,5 +1920,83 @@ mod tests {
         drop(restarted);
 
         let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn dispatches_task_auto_sends_brief_and_writes_inbox_on_completion() {
+        let dir = std::env::temp_dir().join(format!(
+            "winc-ade-dispatch-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let worktree = dir.join("wt-feat");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let state_path = dir.join("ade-state.json");
+        let submitted = Arc::new(Mutex::new(Vec::new()));
+
+        let mut rt = InProcessTransport::start(
+            RuntimeConfig {
+                state_path: Some(state_path),
+            },
+            Arc::new(MockFactory {
+                submitted: Arc::clone(&submitted),
+            }),
+            || {},
+        );
+
+        rt.send(RuntimeCommand::DispatchTask(DispatchRequest {
+            repo: dir.clone(),
+            branch: "feat/bot-dispatch".to_owned(),
+            backend: Backend::Codex,
+            brief: "实现功能并跑测试".to_owned(),
+            from_bot: Some("bot-1".to_owned()),
+            worktree_path: Some(worktree.clone()),
+        }))
+        .unwrap();
+
+        wait_until(|| {
+            let snap = rt.snapshot();
+            snap.dispatches.len() == 1
+                && snap.sessions.len() == 1
+                && !snap.sessions[0].pending_approvals.is_empty()
+        });
+        assert!(
+            submitted
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, msg)| msg == "Send:实现功能并跑测试")
+        );
+
+        let approval_id = rt.snapshot().sessions[0].pending_approvals[0];
+        rt.send(RuntimeCommand::RespondApproval {
+            approval_id,
+            decision: winc_agent::ApprovalDecision::Accept,
+        })
+        .unwrap();
+
+        wait_until(|| {
+            let snap = rt.snapshot();
+            snap.dispatches[0].status == DispatchStatus::Completed
+                && snap
+                    .inbox
+                    .iter()
+                    .any(|i| i.kind == InboxKind::TurnCompleted && i.summary.contains("bot-1"))
+        });
+
+        let snap = rt.snapshot();
+        assert_eq!(snap.dispatches[0].branch, "feat/bot-dispatch");
+        assert_eq!(snap.dispatches[0].worktree, worktree);
+        assert!(
+            snap.dispatches[0]
+                .summary
+                .as_deref()
+                .is_some_and(|s| s.contains("已完成"))
+        );
+
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

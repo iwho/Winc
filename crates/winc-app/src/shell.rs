@@ -109,6 +109,19 @@ pub struct ShellAgentQuota {
     pub windows: Vec<ShellAgentQuotaWindow>,
 }
 
+/// 供宿主 `@bot` 补全与本轮角色上下文注入使用的 Bot 摘要。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellBotMention {
+    /// Bot 唯一 ID。
+    pub id: String,
+    /// Bot 显示名称（用于 `@<name>` 匹配与补全）。
+    pub name: String,
+    /// 简短职责描述（展示在补全弹窗副标题）。
+    pub description: String,
+    /// 组装完成的 Bot 上下文（`SOUL.md` + 预算裁剪 `MEMORY.md` + `skills/`）。
+    pub context: String,
+}
+
 /// 供外壳左侧导航栏只读展示的原生 `winc-agent` 会话摘要。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellAgentSession {
@@ -340,6 +353,10 @@ pub trait ShellHost {
     /// Whether visible shell content needs animation frames.
     fn animating(&self) -> bool {
         false
+    }
+    /// 返回可供工作区输入框 `@bot` 补全与临时角色注入的 Bot 列表。
+    fn bot_mentions(&self) -> Vec<ShellBotMention> {
+        Vec::new()
     }
     /// 进程退出前保存外壳状态。
     fn on_exit(&mut self) {}

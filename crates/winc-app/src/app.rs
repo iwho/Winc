@@ -1283,6 +1283,7 @@ impl App {
         let agent_quotas = self.collect_shell_agent_quotas();
         let editor_lock = self.shell_editor_lock();
         let git = self.shell_git_status();
+        let bot_mentions = shell.bot_mentions();
         let result = {
             let mut clipboard = ShellClipboardAdapter(&mut self.clipboard);
             let mut ctx = crate::shell::HostContext {
@@ -1300,6 +1301,9 @@ impl App {
             };
             f(shell.as_mut(), &mut ctx)
         };
+        if let Some(panel) = self.agent.as_mut() {
+            panel.bot_mentions = bot_mentions;
+        }
         self.shell = Some(shell);
         self.run_shell_actions(actions);
         Some(result)

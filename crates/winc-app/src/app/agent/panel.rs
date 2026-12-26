@@ -241,6 +241,59 @@ pub(super) fn format_bot_system_prompt(raw: &str) -> Option<String> {
     }
 }
 
+/// 扫描用户消息中显式 `@<bot_name>` 的引用（避开 `name@example.com` 邮箱），
+/// 将命中的 Bot 上下文打包为 `<mentioned_bots>` 前置上下文块，不修改可见气泡。
+pub(super) fn format_mentioned_bots_context(
+    text: &str,
+    bots: &[crate::shell::ShellBotMention],
+) -> Option<String> {
+    if bots.is_empty() || !text.contains('@') {
+        return None;
+    }
+    let mut blocks = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for bot in bots {
+        let name = bot.name.trim();
+        let ctx = bot.context.trim();
+        if name.is_empty() || ctx.is_empty() {
+            continue;
+        }
+        if contains_at_mention(text, name) && seen.insert(bot.id.as_str()) {
+            blocks.push(format!("<bot name=\"{name}\">\n{ctx}\n</bot>"));
+        }
+    }
+    if blocks.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "<mentioned_bots>\n{}\n</mentioned_bots>",
+            blocks.join("\n\n")
+        ))
+    }
+}
+
+fn contains_at_mention(text: &str, name: &str) -> bool {
+    let needle = format!("@{name}");
+    let mut search = 0usize;
+    while let Some(rel) = text[search..].find(&needle) {
+        let start = search + rel;
+        let end = start + needle.len();
+        let prev_ok = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[' | '{' | ',' | '，' | '、' | ':' | '：' | ';' | '；'));
+        let next_ok = text[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || matches!(c, ')' | ']' | '}' | ',' | '.' | '!' | '?' | '，' | '。' | '！' | '？' | ':' | '：' | ';' | '；' | '、'));
+        if prev_ok && next_ok {
+            return true;
+        }
+        search = start + 1;
+    }
+    false
+}
+
 pub(crate) struct ElicitationDraft {
     pub(crate) request: Elicitation,
     pub(crate) single: Vec<Option<String>>,
@@ -679,6 +732,8 @@ pub(crate) struct Panel {
     pub(crate) timer_wake: Option<Instant>,
     /// 复制成功后哪个按钮正在短暂显示 ✓。
     pub(crate) copied: Option<CopiedFeedback>,
+    /// 外壳同步的 Bot 列表（用于工作区 `@bot` 补全与角色上下文临时注入）。
+    pub(crate) bot_mentions: Vec<crate::shell::ShellBotMention>,
 }
 
 impl Panel {
@@ -771,6 +826,7 @@ impl Panel {
             copied: None,
             access_seq: 0,
             next_session_order: 0,
+            bot_mentions: Vec::new(),
         }
     }
 }
@@ -1783,10 +1839,17 @@ impl Panel {
             } else {
                 None
             };
+            let mentioned = format_mentioned_bots_context(&draft.text, &self.bot_mentions);
+            let context = match (bot_context, mentioned) {
+                (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
             Command::Send {
                 session: session_id.to_owned(),
                 text: prompt,
-                context: bot_context,
+                context,
                 images,
                 model: self.model_for(Some(session)).map(|model| model.id.clone()),
                 effort: self.effort_for(Some(session)).map(str::to_owned),

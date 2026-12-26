@@ -25,7 +25,7 @@ pub use bot_home::{
 
 pub use ipc::{
     DISCOVERY_VERSION, DaemonHandle, DaemonServer, DiscoveryRecord, IpcTransport,
-    default_discovery_path, read_discovery,
+    default_discovery_path, read_discovery, run_dispatch_cli,
 };
 pub use quota::{
     AgentQuotaSnapshot, QuotaBucket, format_countdown, format_window_label, parse_agy_usage_json,
@@ -36,11 +36,11 @@ pub use transport::{
     DefaultProviderFactory, InProcessTransport, ProviderFactory, RuntimeConfig, RuntimeTransport,
 };
 pub use types::{
-    BotRecord, BotSessionRecord, DiffChange, DiffFileSummary, DiffReport, FileDiff, InboxItem,
-    InboxKind, InboxState, MAX_DIFF_BYTES, MAX_TRANSCRIPT_ITEMS, MAX_TRANSCRIPT_TEXT_BYTES,
-    ProjectRecord, RuntimeCommand, RuntimeError, RuntimeEvent, RuntimeSnapshot, SavedAgentTab,
-    SessionRecord, SessionStatus, TranscriptEntry, TranscriptKind, UiPreferences,
-    WorktreeCheckSummary, WorktreeRecord, backend_from_key,
+    BotRecord, BotSessionRecord, DiffChange, DiffFileSummary, DiffReport, DispatchRecord,
+    DispatchRequest, DispatchStatus, FileDiff, InboxItem, InboxKind, InboxState, MAX_DIFF_BYTES,
+    MAX_TRANSCRIPT_ITEMS, MAX_TRANSCRIPT_TEXT_BYTES, ProjectRecord, RuntimeCommand, RuntimeError,
+    RuntimeEvent, RuntimeSnapshot, SavedAgentTab, SessionRecord, SessionStatus, TranscriptEntry,
+    TranscriptKind, UiPreferences, WorktreeCheckSummary, WorktreeRecord, backend_from_key,
 };
 pub use winc_agent::{ApprovalDecision, Backend, ElicitationResponse, PermissionMode, TurnStatus};
 

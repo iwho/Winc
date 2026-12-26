@@ -30,6 +30,7 @@ impl Slash {
 }
 
 enum Choice {
+    Bot { name: String, description: String },
     File(String),
     Slash(Slash),
     AgentCommand { label: String, description: String },
@@ -51,6 +52,10 @@ impl Completion {
     pub(crate) fn items(&self) -> impl Iterator<Item = (&str, Option<&str>, bool)> {
         self.choices.iter().enumerate().map(|(i, choice)| {
             let (label, description) = match choice {
+                Choice::Bot { name, description } => (
+                    name.as_str(),
+                    (!description.is_empty()).then_some(description.as_str()),
+                ),
                 Choice::File(path) => (path.as_str(), None),
                 Choice::Slash(command) => (command.name(), None),
                 Choice::AgentCommand { label, description }
@@ -225,27 +230,42 @@ impl App {
             }
         } else if let Some((start, query)) = file_start(panel.field.text(), panel.field.caret()) {
             let caret = panel.field.caret();
-            let Some(root) = panel
+            let q_lower = query.to_lowercase();
+            let mut choices: Vec<Choice> = panel
+                .bot_mentions
+                .iter()
+                .filter(|b| {
+                    q_lower.is_empty()
+                        || b.name.to_lowercase().contains(&q_lower)
+                        || b.id.to_lowercase().contains(&q_lower)
+                })
+                .take(4)
+                .map(|b| Choice::Bot {
+                    name: format!("@{}", b.name),
+                    description: format!("Bot · {}", b.description),
+                })
+                .collect();
+            let root = panel
                 .workspace_root
                 .clone()
                 .or_else(|| panel.root.clone())
-                .filter(|_| !panel.standalone)
-            else {
-                return;
-            };
+                .filter(|_| !panel.standalone);
             let query = query.to_owned();
-            self.prepare_index();
-            let index = &mut self.overlays.picker.index;
-            let choices: Vec<_> = index
-                .search(&query)
-                .into_iter()
-                .filter_map(|item| {
-                    let path = index.absolute(item)?;
-                    let relative = path.strip_prefix(&root).ok()?.to_str()?;
-                    Some(Choice::File(relative.to_owned()))
-                })
-                .take(6)
-                .collect();
+            if let Some(root) = root {
+                self.prepare_index();
+                let index = &mut self.overlays.picker.index;
+                choices.extend(
+                    index
+                        .search(&query)
+                        .into_iter()
+                        .filter_map(|item| {
+                            let path = index.absolute(item)?;
+                            let relative = path.strip_prefix(&root).ok()?.to_str()?;
+                            Some(Choice::File(relative.to_owned()))
+                        })
+                        .take(6),
+                );
+            }
             if !choices.is_empty()
                 && let Some(panel) = self.agent.as_mut()
             {
@@ -332,6 +352,21 @@ impl App {
             return;
         };
         match choice {
+            Choice::Bot { name, .. } => {
+                let Some(range) = completion.file_range else {
+                    return;
+                };
+                if range.end != panel.field.caret()
+                    || file_start(panel.field.text(), range.end).map(|(start, _)| start)
+                        != Some(range.start)
+                {
+                    return;
+                }
+                let insertion = format!("{name} ");
+                panel.field.set_caret(range.start, false);
+                panel.field.set_caret(range.end, true);
+                panel.field.insert(&insertion);
+            }
             Choice::File(path) => {
                 let Some(range) = completion.file_range else {
                     return;
