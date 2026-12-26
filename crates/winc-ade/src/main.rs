@@ -3,9 +3,24 @@
 // 不加时 Windows 每次启动 winc-ade 都会另开一个控制台窗口。
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(windows)]
+fn attach_parent_console() {
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    // 仅在 CLI 子命令下按需附加父控制台，避免 GUI 启动弹出黑框。
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("workspaces") {
+        #[cfg(windows)]
+        attach_parent_console();
         match winc_ade_runtime::run_workspaces_cli(&args[1..]) {
             Ok(json) => {
                 println!("{json}");
@@ -18,7 +33,14 @@ fn main() {
         }
     }
     if args.first().map(String::as_str) == Some("dispatch") {
-        match winc_ade_runtime::run_dispatch_cli(&args[1..]) {
+        #[cfg(windows)]
+        attach_parent_console();
+        let result = if args.get(1).map(String::as_str) == Some("status") {
+            winc_ade_runtime::run_dispatch_status_cli(&args[2..])
+        } else {
+            winc_ade_runtime::run_dispatch_cli(&args[1..])
+        };
+        match result {
             Ok(json) => {
                 println!("{json}");
                 return;

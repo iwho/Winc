@@ -2758,6 +2758,7 @@ fn poll_host_dispatches_on(
                 fallbacks.push(winc_ade_runtime::DispatchRequest {
                     repo: track.repo.clone(),
                     branch: track.branch.clone(),
+                    base_ref: None,
                     backend: next_backend,
                     brief: track.brief.clone(),
                     from_bot: track.from_bot.clone(),
@@ -3217,6 +3218,7 @@ mod tests {
             .send(RuntimeCommand::DispatchTask(winc_ade_runtime::DispatchRequest {
                 repo: dir.clone(),
                 branch: "feat/fb".to_owned(),
+                base_ref: None,
                 backend: Backend::Codex,
                 brief: "fix bug".to_owned(),
                 from_bot: Some("bot-2".to_owned()),

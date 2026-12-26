@@ -505,6 +505,8 @@ pub struct DispatchRequest {
     pub repo: PathBuf,
     /// 目标新分支名（创建隔离 Worktree）。
     pub branch: String,
+    /// 可选基准分支或提交（新建 Worktree 时透传给 `git worktree add -b`）。
+    pub base_ref: Option<String>,
     /// Worker 使用的客户端后端。
     pub backend: Backend,
     /// 自包含任务说明（将作为 Worker 首条提示发送）。
@@ -532,6 +534,8 @@ pub struct DispatchRecord {
     pub repo: PathBuf,
     /// 工作分支名。
     pub branch: String,
+    /// 可选基准分支或提交（仅记录新建 Worktree 时请求的基准 ref）。
+    pub base_ref: Option<String>,
     /// 隔离 Worktree 目录。
     pub worktree: PathBuf,
     /// Worker 使用的客户端后端。

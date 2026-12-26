@@ -26,7 +26,8 @@ pub use bot_home::{
 
 pub use ipc::{
     DISCOVERY_VERSION, DaemonHandle, DaemonServer, DiscoveryRecord, EmbeddedIpcHandle,
-    IpcTransport, default_discovery_path, read_discovery, run_dispatch_cli, run_workspaces_cli,
+    IpcTransport, default_discovery_path, read_discovery, run_dispatch_cli,
+    run_dispatch_status_cli, run_workspaces_cli,
 };
 pub use quota::{
     AgentQuotaSnapshot, QuotaBucket, format_countdown, format_window_label, parse_agy_usage_json,
