@@ -2295,3 +2295,73 @@ fn shell_mode_exposes_git_status_and_places_bottom_git_panel_and_branch_picker()
     assert!(app.layout.picker.h > 0.0);
     assert!(app.layout.picker.bottom() <= branch_rect.y);
 }
+
+#[test]
+fn collect_shell_agent_sessions_keeps_parked_selected_in_worktree() {
+    let (mut app, _) = test_panel(0);
+    let active_ws = PathBuf::from("/workspace-active");
+    let parked_ws = PathBuf::from("/workspace-parked");
+
+    {
+        let panel = app.agent.as_mut().unwrap();
+        panel.backend = Backend::Codex;
+        panel.root = Some(active_ws.clone());
+        panel.workspace_root = Some(active_ws.clone());
+        panel.selected_worktree = Some(active_ws.clone());
+        panel.pending_new_session = false;
+        for id in ["active-1", "active-2"] {
+            panel.conversations.insert(
+                id.into(),
+                Conversation::new(Session {
+                    id: id.into(),
+                    cwd: active_ws.clone(),
+                    title: id.into(),
+                    model: None,
+                    effort: None,
+                    updated_at: None,
+                }),
+            );
+        }
+        panel.selected = Some("active-1".into());
+    }
+
+    let (mut parked_app, _) = test_panel(0);
+    let mut parked_panel = parked_app.agent.take().unwrap();
+    parked_panel.backend = Backend::Codex;
+    parked_panel.root = Some(parked_ws.clone());
+    parked_panel.workspace_root = Some(parked_ws.clone());
+    parked_panel.selected_worktree = Some(parked_ws.clone());
+    parked_panel.pending_new_session = false;
+    for (id, order) in [("parked-1", 10), ("parked-2", 20)] {
+        let mut conv = Conversation::new(Session {
+            id: id.into(),
+            cwd: parked_ws.clone(),
+            title: id.into(),
+            model: None,
+            effort: None,
+            updated_at: None,
+        });
+        conv.order = order;
+        parked_panel.conversations.insert(id.into(), conv);
+    }
+    parked_panel.selected = Some("parked-1".into());
+    app.worktree_agents.insert(
+        parked_ws.clone(),
+        crate::app::agent::WorktreeAgentContext::new(Some(parked_panel)),
+    );
+
+    let tabs = app.collect_shell_agent_sessions();
+    let find = |id: &str| tabs.iter().find(|s| s.id == id).unwrap();
+
+    // Active workspace: only the selected tab is foreground active.
+    assert!(find("active-1").active);
+    assert!(find("active-1").selected_in_worktree);
+    assert!(!find("active-2").active);
+    assert!(!find("active-2").selected_in_worktree);
+
+    // Parked workspace: active is always false, but selected_in_worktree stays true on the selected tab.
+    assert!(!find("parked-1").active);
+    assert!(find("parked-1").selected_in_worktree);
+    assert!(!find("parked-2").active);
+    assert!(!find("parked-2").selected_in_worktree);
+}

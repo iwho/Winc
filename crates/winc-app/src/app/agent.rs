@@ -1266,6 +1266,7 @@ impl App {
                     id: item.id,
                     title: item.title,
                     active: is_active_ws && item.active,
+                    selected_in_worktree: item.active,
                     running: item.running,
                     waiting: item.waiting,
                     failed: item.failed,

@@ -583,48 +583,12 @@ impl WincAdeShell {
     }
 
     fn sync_agent_tabs(&mut self, live: &[ShellAgentSession]) {
-        let mut live_by_wt: BTreeMap<PathBuf, Vec<SavedAgentTab>> = BTreeMap::new();
-        for s in live {
-            if s.id.is_empty() || s.id.starts_with("__pending__:") {
-                continue;
-            }
-            live_by_wt
-                .entry(s.worktree.clone())
-                .or_default()
-                .push(SavedAgentTab {
-                    bot_id: s.bot_id.clone(),
-                    worktree: s.worktree.clone(),
-                    backend: backend_from_key(s.backend_key),
-                    session_id: s.id.clone(),
-                    title: s.title.clone(),
-                    active: s.active,
-                    order: s.order,
-                });
-        }
-        for wt in live_by_wt.keys() {
-            self.seen_live_worktrees.insert(wt.clone());
-            self.restored_worktrees.insert(wt.clone());
-        }
-        // 只更新本进程已出现过真实会话的工作树，避免尚未访问的工作树持久化记录被清空。
-        let mut next: Vec<SavedAgentTab> = self
-            .saved_agent_tabs
-            .iter()
-            .filter(|t| !self.seen_live_worktrees.contains(&t.worktree))
-            .cloned()
-            .collect();
-        for (_wt, mut items) in live_by_wt {
-            items.sort_by(|a, b| {
-                a.order
-                    .cmp(&b.order)
-                    .then_with(|| a.session_id.cmp(&b.session_id))
-            });
-            next.extend(items);
-        }
-        next.sort_by(|a, b| {
-            a.order
-                .cmp(&b.order)
-                .then_with(|| a.session_id.cmp(&b.session_id))
-        });
+        let next = compute_next_saved_tabs(
+            live,
+            &self.saved_agent_tabs,
+            &mut self.seen_live_worktrees,
+            &mut self.restored_worktrees,
+        );
         if next != self.saved_agent_tabs {
             self.saved_agent_tabs = next;
             self.save_agent_tabs_if_dirty();
@@ -730,27 +694,7 @@ impl WincAdeShell {
     }
 
     fn build_display_sessions(&self, live: &[ShellAgentSession]) -> Vec<ShellAgentSession> {
-        let mut out = live.to_vec();
-        for saved in &self.saved_agent_tabs {
-            if self.seen_live_worktrees.contains(&saved.worktree) {
-                continue;
-            }
-            out.push(ShellAgentSession {
-                bot_id: saved.bot_id.clone(),
-                dispatch_id: None,
-                worktree: saved.worktree.clone(),
-                backend_key: saved.backend.key(),
-                id: saved.session_id.clone(),
-                title: saved.title.clone(),
-                active: false,
-                completed_at: None,
-                running: false,
-                waiting: false,
-                failed: false,
-                order: saved.order,
-            });
-        }
-        out
+        merge_display_sessions(live, &self.saved_agent_tabs, &self.seen_live_worktrees)
     }
 
     fn save_visible_worktrees(&mut self, repo: &PathBuf) {
@@ -1123,10 +1067,11 @@ impl WincAdeShell {
             HitTarget::OpenBot(bot_id) => {
                 self.bot_menu = None;
                 let sessions = self.build_display_sessions(ctx.agent_sessions);
-                let target = sessions
-                    .iter()
-                    .filter(|s| s.bot_id.as_ref() == Some(&bot_id))
-                    .max_by_key(|s| (s.active, s.order))
+                let target = pick_preferred_session(
+                    sessions
+                        .iter()
+                        .filter(|s| s.bot_id.as_ref() == Some(&bot_id)),
+                )
                     .map_or_else(
                         || HitTarget::AddBotSession(bot_id.clone()),
                         |s| HitTarget::SelectAgentSession {
@@ -1459,10 +1404,11 @@ impl WincAdeShell {
                     .iter()
                     .any(|s| s.worktree == path && s.bot_id.is_some())
                 {
-                    let target = sessions
-                        .iter()
-                        .filter(|s| s.worktree == path && s.bot_id.is_none())
-                        .max_by_key(|s| (s.active, s.order))
+                    let target = pick_preferred_session(
+                        sessions
+                            .iter()
+                            .filter(|s| s.worktree == path && s.bot_id.is_none()),
+                    )
                         .map_or_else(
                             || HitTarget::NewSessionInWorktreeWithBackend {
                                 repo,
@@ -2606,6 +2552,91 @@ impl WincAdeShell {
     }
 }
 
+fn pick_preferred_session<'a>(
+    sessions: impl Iterator<Item = &'a ShellAgentSession>,
+) -> Option<&'a ShellAgentSession> {
+    sessions.max_by_key(|s| (s.active, s.selected_in_worktree, s.order))
+}
+
+fn compute_next_saved_tabs(
+    live: &[ShellAgentSession],
+    prev_saved: &[SavedAgentTab],
+    seen_live_worktrees: &mut BTreeSet<PathBuf>,
+    restored_worktrees: &mut BTreeSet<PathBuf>,
+) -> Vec<SavedAgentTab> {
+    let mut live_by_wt: BTreeMap<PathBuf, Vec<SavedAgentTab>> = BTreeMap::new();
+    for s in live {
+        if s.id.is_empty() || s.id.starts_with("__pending__:") {
+            continue;
+        }
+        live_by_wt
+            .entry(s.worktree.clone())
+            .or_default()
+            .push(SavedAgentTab {
+                bot_id: s.bot_id.clone(),
+                worktree: s.worktree.clone(),
+                backend: backend_from_key(s.backend_key),
+                session_id: s.id.clone(),
+                title: s.title.clone(),
+                active: s.selected_in_worktree,
+                order: s.order,
+            });
+    }
+    for wt in live_by_wt.keys() {
+        seen_live_worktrees.insert(wt.clone());
+        restored_worktrees.insert(wt.clone());
+    }
+    // 只更新本进程已出现过真实会话的工作树，避免尚未访问的工作树持久化记录被清空。
+    let mut next: Vec<SavedAgentTab> = prev_saved
+        .iter()
+        .filter(|t| !seen_live_worktrees.contains(&t.worktree))
+        .cloned()
+        .collect();
+    for (_wt, mut items) in live_by_wt {
+        items.sort_by(|a, b| {
+            a.order
+                .cmp(&b.order)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        next.extend(items);
+    }
+    next.sort_by(|a, b| {
+        a.order
+            .cmp(&b.order)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    next
+}
+
+fn merge_display_sessions(
+    live: &[ShellAgentSession],
+    saved_agent_tabs: &[SavedAgentTab],
+    seen_live_worktrees: &BTreeSet<PathBuf>,
+) -> Vec<ShellAgentSession> {
+    let mut out = live.to_vec();
+    for saved in saved_agent_tabs {
+        if seen_live_worktrees.contains(&saved.worktree) {
+            continue;
+        }
+        out.push(ShellAgentSession {
+            bot_id: saved.bot_id.clone(),
+            dispatch_id: None,
+            worktree: saved.worktree.clone(),
+            backend_key: saved.backend.key(),
+            id: saved.session_id.clone(),
+            title: saved.title.clone(),
+            active: false,
+            selected_in_worktree: saved.active,
+            completed_at: None,
+            running: false,
+            waiting: false,
+            failed: false,
+            order: saved.order,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2623,6 +2654,7 @@ mod tests {
             id: "thread".into(),
             title: String::new(),
             active: false,
+            selected_in_worktree: false,
             running: false,
             waiting: false,
             failed: false,
@@ -2781,5 +2813,123 @@ mod tests {
             Some(HitTarget::RefreshWorktrees(PathBuf::from("/repo")))
         );
         assert_eq!(layout::hit_test(&regions, 250.0, 15.0), None);
+    }
+
+    fn sample_session(
+        worktree: &Path,
+        bot_id: Option<&str>,
+        id: &str,
+        active: bool,
+        selected_in_worktree: bool,
+        order: u64,
+    ) -> ShellAgentSession {
+        ShellAgentSession {
+            bot_id: bot_id.map(str::to_owned),
+            dispatch_id: None,
+            worktree: worktree.to_path_buf(),
+            backend_key: "codex",
+            id: id.to_owned(),
+            title: id.to_owned(),
+            active,
+            selected_in_worktree,
+            running: false,
+            waiting: false,
+            failed: false,
+            completed_at: None,
+            order,
+        }
+    }
+
+    #[test]
+    fn sync_agent_tabs_persists_selected_in_worktree_when_parked() {
+        let wt_active = PathBuf::from("/wt-active");
+        let wt_parked = PathBuf::from("/wt-parked");
+        let live = vec![
+            sample_session(&wt_active, None, "a-1", true, true, 1),
+            sample_session(&wt_active, None, "a-2", false, false, 2),
+            sample_session(&wt_parked, None, "p-1", false, true, 10),
+            sample_session(&wt_parked, None, "p-2", false, false, 20),
+        ];
+        let mut seen = BTreeSet::new();
+        let mut restored = BTreeSet::new();
+
+        let next = compute_next_saved_tabs(&live, &[], &mut seen, &mut restored);
+
+        let saved = |id: &str| next.iter().find(|t| t.session_id == id).unwrap();
+        assert!(saved("a-1").active);
+        assert!(!saved("a-2").active);
+        assert!(saved("p-1").active);
+        assert!(!saved("p-2").active);
+    }
+
+    #[test]
+    fn build_display_sessions_preserves_saved_active_as_selected_in_worktree() {
+        let wt_saved = PathBuf::from("/wt-saved");
+        let saved_agent_tabs = vec![
+            SavedAgentTab {
+                bot_id: Some("bot-1".into()),
+                worktree: wt_saved.clone(),
+                backend: Backend::Codex,
+                session_id: "s-1".into(),
+                title: "s-1".into(),
+                active: true,
+                order: 10,
+            },
+            SavedAgentTab {
+                bot_id: Some("bot-1".into()),
+                worktree: wt_saved.clone(),
+                backend: Backend::Codex,
+                session_id: "s-2".into(),
+                title: "s-2".into(),
+                active: false,
+                order: 20,
+            },
+        ];
+
+        let display = merge_display_sessions(&[], &saved_agent_tabs, &BTreeSet::new());
+        let find = |id: &str| display.iter().find(|s| s.id == id).unwrap();
+        assert!(!find("s-1").active);
+        assert!(find("s-1").selected_in_worktree);
+        assert!(!find("s-2").active);
+        assert!(!find("s-2").selected_in_worktree);
+    }
+
+    #[test]
+    fn pick_preferred_session_prefers_selected_in_worktree_over_order() {
+        let bot_wt = PathBuf::from("/bot-wt");
+        let repo_wt = PathBuf::from("/repo-wt");
+        let live = vec![
+            // Older tab is selected_in_worktree; newer tab is not. Neither is foreground active.
+            sample_session(&bot_wt, Some("bot-1"), "bot-old-selected", false, true, 10),
+            sample_session(&bot_wt, Some("bot-1"), "bot-new", false, false, 20),
+            // Mixed worktree with a bot session.
+            sample_session(&repo_wt, Some("bot-x"), "wt-bot", false, false, 30),
+            sample_session(&repo_wt, None, "wt-old-selected", false, true, 15),
+            sample_session(&repo_wt, None, "wt-new", false, false, 25),
+        ];
+
+        let bot_target = pick_preferred_session(
+            live.iter()
+                .filter(|s| s.bot_id.as_deref() == Some("bot-1")),
+        )
+        .unwrap();
+        assert_eq!(bot_target.id, "bot-old-selected");
+
+        let wt_target = pick_preferred_session(
+            live.iter()
+                .filter(|s| s.worktree == repo_wt && s.bot_id.is_none()),
+        )
+        .unwrap();
+        assert_eq!(wt_target.id, "wt-old-selected");
+
+        // Foreground active still wins over parked selected_in_worktree.
+        let with_fg = vec![
+            sample_session(&bot_wt, Some("bot-1"), "parked-sel", false, true, 100),
+            sample_session(&bot_wt, Some("bot-1"), "fg-active", true, true, 1),
+        ];
+        assert_eq!(
+            pick_preferred_session(with_fg.iter()).unwrap().id,
+            "fg-active"
+        );
     }
 }
