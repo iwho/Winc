@@ -603,10 +603,10 @@ fn command_execution_and_approval_extract_structured_metadata() {
 }
 
 #[test]
-fn codex_injects_memory_context_as_separate_leading_input_without_mutating_user_text() {
+fn codex_injects_context_as_separate_leading_input_without_mutating_user_text() {
     let mut protocol = Protocol::default();
     protocol.loaded.insert("t-mem".into());
-    let ctx = crate::harness::format_memory_context("## Relevant\n- Prefer small traits.").unwrap();
+    let ctx = "<bot_system_instructions>\n## Relevant\n- Prefer small traits.\n</bot_system_instructions>".to_owned();
     let (req, _) = protocol
         .command(
             1,

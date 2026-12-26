@@ -448,7 +448,7 @@ pub struct BotRecord {
     pub workspace_dir: Option<PathBuf>,
     /// 可选系统提示词 / 角色说明。
     pub system_prompt: String,
-    /// 是否为该 Bot 启用 Personal Harness 记忆召回与学习（按 `bot-id` 隔离去重，默认 `true`）。
+    /// 是否启用该 Bot 的内置记忆（`MEMORY.md` / `memory/*.md` 召回，默认 `true`）。
     pub memory_enabled: bool,
     /// 子会话列表。
     pub sessions: Vec<BotSessionRecord>,

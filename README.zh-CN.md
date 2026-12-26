@@ -46,22 +46,24 @@
 
 **Winc Agent 的定位就是补齐这块空白**：以 AI 写代码优先，为顶级 Coding Agent 配上一套**毫秒级启动、几十 MB 内存的原生代码阅读、审查与人机协同工作台**。
 
-## Winc Agent 增量功能
+## Winc Agent 与 Winc ADE 增量功能
 
-在完整继承上游 Winc 极速编辑底座的基础上，`winc-agent` 分支新增以下原生能力：
+在完整继承上游 Winc 极速编辑底座的基础上，本仓库现同时提供经典编辑器 Agent 侧边栏（`winc`）以及独立的 **Winc ADE** 桌面工作台（`winc-ade`）：
 
-- **原生零重壳 Agent 侧边栏**：完全采用 Winc 原生 Rust + `cpui-render` CPU 渲染（无 Electron / WebView），关闭侧边栏时不驻留后台子进程，守住原版约 0.1 秒冷启动与低内存占用优势。
+- **Winc ADE 浮动卡片工作台（`winc-ade`）**：原生 Rust + `cpui-render` 打造的 Orca 式浮动岛外壳（左导航 / 主对话 / 右侧审阅与工具分栏 + 底部 Git 状态栏 + 可选 `winc-aded` 本地守护进程），零 Electron / WebView 负担，直接挂载原生 `winc-agent` 面板、Diff 审阅与文件/搜索/Git 侧栏。
+- **Bot 一等公民（Bot Home 与纯 Rust 内置记忆）**：每个 Bot 拥有独立控制目录 `<ade_state_dir>/ade-bots/<id>/`，包含托管文件（`bot.json`、`AGENTS.md`、`CLAUDE.md`、`skills/` 及 `.agents/skills` / `.claude/skills` Junction/符号链接）与用户/Bot 资产（`SOUL.md`、`MEMORY.md`、`memory/<topic>.md`）。外部项目目录（`working_dir`）严格隔离，绝不污染 Git 仓库；纯 Rust 内置记忆引擎提供敏感信息预过滤、去重、关键词/中文 bigram 召回与严格 Token 预算裁剪（已取代历史外置 `personal-harness` CLI）。
+- **原生零重壳 Agent 集成**：完全采用 Winc 原生 Rust + `cpui-render` CPU 渲染，关闭时不驻留后台子进程，守住原版约 0.1 秒冷启动与低内存占用优势。
 - **协议中立的多后端协同**：
   - 原生支持 **Codex**（`codex app-server`）；
-  - 基于 **ACP v1（Agent Client Protocol）** 原生接入 **Claude**（`claude-agent-acp`）与 **Antigravity**（`agy acp`），并可持续扩展更多支持 ACP 的 Agent CLI。
-- **多 Agent 并行与 Worktree 隔离**：支持在侧边栏内横向**分屏双会话**同时推进任务；每个窗格可按 Git 仓库独立切换或新建 **Git Worktree**，避免并行修改同一工作区互相覆盖。
+  - 基于 **ACP v1（Agent Client Protocol）** 原生接入 **Claude**（`claude-agent-acp`）、**Antigravity**（`agy acp`）与 **OpenCode**，支持跨工作树后端进程池复用。
+- **多会话标签与 Git Worktree 隔离**：支持跨后端、跨工作树并行会话与即时草稿标签、无阻塞后台预热，以及独立 **Git Worktree** 隔离避免并行写入冲突。
 - **面向代码审查的人机协同闭环**：
   - **流式 Markdown 排版**：支持语法高亮代码块、一键复制代码、表格与数学公式；
   - **细粒度权限与安全回退**：内置审批卡片（此次允许 / 会话授权 / 拒绝 / 取消）及按轮次 **Revert 检查点**，支持回退单轮改动；
-  - **无缝代码阅读与审查**：点击回复中的文件引用可直接定位编辑区行号，或直接打开 Winc 原生并排词级 **Git Diff**，同时自动保护编辑器中的未保存内容；
+  - **无缝代码阅读与审查**：点击回复中的文件引用可直接定位编辑区行号，或直接打开 Winc 原生 hunk 级 / 并排词级 **Git Diff**，同时自动保护编辑器中的未保存内容；
   - **完整会话工作流**：支持 **Plan / Review / Compact**、会话历史搜索/重命名/Fork、多文件与图片附件、`@` 项目文件索引补全以及 `/` 面板命令补全。
 
-> 详细架构、协议映射、快捷键与 Fork 同步规范请参阅 [Winc Agent 架构与配置说明](crates/winc-agent/README.md)。
+> 架构文档：[Bot Home 与内置记忆](docs/architecture/bot-home.md) · [ADE 运行时](docs/architecture/ade-runtime.md) · [ADE 界面架构](docs/architecture/ade-ui.md) · [Winc Agent 配置说明](crates/winc-agent/README.md)。
 
 ### 后续演进方向（Roadmap）
 
@@ -102,6 +104,7 @@ git clone -b winc-agent https://github.com/iwho/Winc.git
 cd Winc
 cargo build --locked --release -p winc -p winc-pty
 cargo run --locked --release -p winc -- <路径>  # 省略路径可打开空窗口
+cargo run --locked --release -p winc-ade         # 启动独立 Winc ADE 桌面工作台
 ```
 
 编译产物 `winc` 与 `winc-pty` 都在 `target/release/`，请将两个可执行文件放在同一目录以便正常启用内置终端；Windows 上如需在 `target/release/` 独立运行带 ConPTY 的终端，可执行 `./release/windows/conpty.ps1 -Destination target/release`。
@@ -194,7 +197,10 @@ cargo xtask boundary --scope agent --strict
 
 | crate | 职责 |
 | --- | --- |
-| `winc-agent` | **（Fork 增量）** 与界面无关的 Agent 客户端：Codex App Server 与 ACP v1 协议、会话、审批与事件抽象 |
+| `winc-ade` | **（Fork 增量）** 独立 Winc ADE 桌面端可执行入口 |
+| `winc-ade-app` | **（Fork 增量）** Orca 式浮动卡片 ADE 外壳、Bot 管理界面、统一搜索与审阅/工具分栏 |
+| `winc-ade-runtime` | **（Fork 增量）** 无界面 ADE 运行时：Bot Home 与纯 Rust 内置记忆引擎、`ade-state.json` 持久化、Worktree/Diff 与 `winc-aded` 守护进程 IPC |
+| `winc-agent` | **（Fork 增量）** 与界面无关的 Agent 客户端：Codex App Server、ACP v1 协议、共享进程池、会话、审批与事件抽象 |
 | `winc-core` | 文本、编辑、撤销、差异等与界面无关的基础 |
 | `winc-syntax` | 语法高亮：内置 `limn` 语法与运行时混合 DFA 语言定义 |
 | `winc-search` | 项目搜索、`.gitignore` 与 `files.exclude` 过滤、后台搜索工作线程 |

@@ -978,7 +978,6 @@ pub struct App {
     /// 终端面板（终端模块）。
     pub(crate) terminal: terminal::TerminalPanel,
     pub(crate) agent: Option<Box<agent::Panel>>,
-    pub(crate) harness: std::sync::Arc<std::sync::Mutex<agent::harness::HarnessRuntime>>,
     pub(crate) agent_pet: agent::pet::Pet,
     pub(crate) agent_worktrees: agent::WorktreeChannel,
     /// 当前目录的运行配置。
@@ -1517,9 +1516,6 @@ impl App {
         if actions.open_settings {
             self.open_settings_target(crate::winc::SettingsTarget::Default);
         }
-        if actions.open_harness_settings {
-            self.open_settings_target(crate::winc::SettingsTarget::Page(SettingsPage::Modules));
-        }
         if actions.pick_folder {
             self.choose_folder_to_open();
         }
@@ -1544,16 +1540,8 @@ impl App {
                     path,
                     backend_key,
                     system_prompt,
-                    memory_scope,
-                    memory_enabled,
                 } => {
-                    self.mount_shell_agent(
-                        path,
-                        backend_key.as_deref(),
-                        system_prompt,
-                        memory_scope,
-                        memory_enabled,
-                    );
+                    self.mount_shell_agent(path, backend_key.as_deref(), system_prompt);
                 }
                 crate::shell::ShellAgentAction::RestoreTabs { path, tabs } => {
                     self.restore_shell_tabs(path, tabs);
@@ -1576,16 +1564,8 @@ impl App {
                     path,
                     backend_key,
                     system_prompt,
-                    memory_scope,
-                    memory_enabled,
                 } => {
-                    self.new_shell_session(
-                        path,
-                        &backend_key,
-                        system_prompt,
-                        memory_scope,
-                        memory_enabled,
-                    );
+                    self.new_shell_session(path, &backend_key, system_prompt);
                 }
                 crate::shell::ShellAgentAction::Hide => {
                     self.hide_shell_agent();

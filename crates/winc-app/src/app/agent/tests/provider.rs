@@ -1774,7 +1774,7 @@ fn mount_shell_agent_does_not_auto_create_session_until_explicit_new() {
         panel.connection = Connection::Unavailable;
     }
 
-    app.mount_shell_agent(worktree.clone(), None, None, None, None);
+    app.mount_shell_agent(worktree.clone(), None, None);
 
     let (provider, commands, _) = RecordingProvider::new();
     {
@@ -1796,7 +1796,7 @@ fn mount_shell_agent_does_not_auto_create_session_until_explicit_new() {
     );
 
     // Explicit + path still creates a new session immediately when Ready.
-    app.new_shell_session(worktree, "codex", None, None, None);
+    app.new_shell_session(worktree, "codex", None);
     assert!(
         commands
             .borrow()

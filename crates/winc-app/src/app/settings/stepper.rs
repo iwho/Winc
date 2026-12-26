@@ -122,14 +122,6 @@ impl App {
                 self.config.agent_user_message_preview_lines() as f32,
                 Config::AGENT_USER_MESSAGE_PREVIEW_LINES_RANGE,
             ),
-            Setting::HarnessMaxMemories => (
-                self.config.harness_max_memories() as f32,
-                Config::HARNESS_MAX_MEMORIES_RANGE,
-            ),
-            Setting::HarnessMaxTokens => (
-                self.config.harness_max_tokens() as f32,
-                Config::HARNESS_MAX_TOKENS_RANGE,
-            ),
             Setting::AgentStallTimeout => (
                 self.config
                     .agent_stall_timeout
@@ -260,18 +252,6 @@ impl App {
                     Some(
                         step(current, up, Config::AGENT_USER_MESSAGE_PREVIEW_LINES_RANGE) as usize,
                     );
-            }
-            Setting::HarnessMaxMemories => {
-                let current = self.config.harness_max_memories() as f32;
-                self.config.harness_max_memories =
-                    Some(step(current, up, Config::HARNESS_MAX_MEMORIES_RANGE) as usize);
-                self.sync_harness_config();
-            }
-            Setting::HarnessMaxTokens => {
-                let current = self.config.harness_max_tokens() as u64;
-                self.config.harness_max_tokens =
-                    Some(step_u64(current, 50, Config::HARNESS_MAX_TOKENS_RANGE, up) as usize);
-                self.sync_harness_config();
             }
             Setting::AgentStallTimeout => {
                 self.config.agent_stall_timeout = Some(step_u64(

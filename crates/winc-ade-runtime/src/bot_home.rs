@@ -1,0 +1,1180 @@
+//! Pure-Rust Bot Home provisioning and built-in per-Bot memory engine.
+//!
+//! Each Bot owns an isolated home directory (`<bots_root>/<id>/`) containing:
+//!
+//! - Managed files (rewritten idempotently when content drifts):
+//!   - `bot.json` — metadata (`id`, `name`, `agent`, `avatar`, `color`,
+//!     `memoryEnabled`, optional external `workingDir`).
+//!   - `AGENTS.md` — identity, file layout, memory & safety conventions for CLI agents.
+//!   - `CLAUDE.md` — `@AGENTS.md` import shim for Claude Code.
+//!   - `.agents/skills` and `.claude/skills` — Directory Junction / symlink to `skills/`.
+//! - User/Bot-owned assets (created only when missing, never overwritten):
+//!   - `SOUL.md` — persona, responsibilities, and `## Never` guardrails.
+//!   - `MEMORY.md` — newest-first flat fact index (plain Markdown is the single source of truth).
+//!   - `memory/` — topic-specific notes (`memory/<topic>.md`).
+//!   - `skills/` — Bot-private skills directory.
+//!
+//! External project folders (`BotRecord::workspace_dir`) are strictly separated
+//! from `bot_home`: managed files are never written into a user's Git repository.
+
+use std::collections::HashSet;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use winc_config::Json;
+
+use crate::store::ade_state_path;
+use crate::types::BotRecord;
+
+/// Default maximum memory lines injected into a Bot session context.
+pub const DEFAULT_BOT_MEMORY_MAX_ITEMS: usize = 12;
+/// Default token budget for injected Bot memory context.
+pub const DEFAULT_BOT_MEMORY_MAX_TOKENS: usize = 600;
+/// Maximum character length for a single `SOUL.md` injected body.
+pub const MAX_BOT_SOUL_CHARS: usize = 8_000;
+/// Maximum number of skill entries listed in context.
+const MAX_SKILL_LIST: usize = 24;
+/// Maximum topic files scanned under `memory/`.
+const MAX_TOPIC_FILES: usize = 32;
+/// Maximum bytes read from a single Markdown file (`SOUL.md`, `MEMORY.md`, `memory/*.md`).
+const MAX_MD_READ_BYTES: u64 = 256 * 1024;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Resolved directory and file paths for one Bot Home.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotHomePaths {
+    /// Isolated Bot Home root (`<bots_root>/<sanitized_id>`).
+    pub home_dir: PathBuf,
+    /// Effective working directory for sessions (external `workspace_dir` if set, else `home_dir`).
+    pub working_dir: PathBuf,
+    /// Managed metadata file (`bot.json`).
+    pub bot_json: PathBuf,
+    /// Managed universal agent instructions (`AGENTS.md`).
+    pub agents_md: PathBuf,
+    /// Managed Claude Code shim (`CLAUDE.md`).
+    pub claude_md: PathBuf,
+    /// User/Bot-owned persona file (`SOUL.md`).
+    pub soul_md: PathBuf,
+    /// User/Bot-owned memory index (`MEMORY.md`).
+    pub memory_md: PathBuf,
+    /// Topic memory directory (`memory/`).
+    pub memory_dir: PathBuf,
+    /// Bot-private skills directory (`skills/`).
+    pub skills_dir: PathBuf,
+}
+
+impl BotHomePaths {
+    /// Computes paths inside `bots_root` for `rec` without touching disk.
+    #[must_use]
+    pub fn from_record(bots_root: &Path, rec: &BotRecord) -> Self {
+        let slug = sanitize_bot_id(&rec.id);
+        let home_dir = bots_root.join(slug);
+        let working_dir = rec
+            .workspace_dir
+            .clone()
+            .unwrap_or_else(|| home_dir.clone());
+        Self {
+            bot_json: home_dir.join("bot.json"),
+            agents_md: home_dir.join("AGENTS.md"),
+            claude_md: home_dir.join("CLAUDE.md"),
+            soul_md: home_dir.join("SOUL.md"),
+            memory_md: home_dir.join("MEMORY.md"),
+            memory_dir: home_dir.join("memory"),
+            skills_dir: home_dir.join("skills"),
+            home_dir,
+            working_dir,
+        }
+    }
+}
+
+/// Result of recalling entries from a Bot's `MEMORY.md` and `memory/*.md`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BotMemoryRecall {
+    /// Selected plain Markdown lines (newest / highest relevance first).
+    pub lines: Vec<String>,
+    /// Formatted Markdown body (empty when nothing selected).
+    pub formatted: String,
+    /// Estimated token count of `formatted`.
+    pub token_estimate: usize,
+    /// Number of candidate lines dropped because they matched a secret pattern.
+    pub blocked_sensitive: usize,
+}
+
+/// Outcome of writing a new memory fact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryWriteResult {
+    /// Fact was written to disk.
+    Added {
+        /// Destination Markdown file path (`MEMORY.md` or `memory/<topic>.md`).
+        path: PathBuf,
+        /// Exact bullet line appended.
+        line: String,
+    },
+    /// Equivalent fact already existed; disk unchanged.
+    Duplicate,
+}
+
+/// Errors produced by Bot memory operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotMemoryError {
+    /// Fact text was blank.
+    EmptyFact,
+    /// Text matched a high-severity secret pattern (rule name only; secret is never echoed).
+    SensitiveBlocked(&'static str),
+    /// Invalid topic file name.
+    InvalidTopic,
+    /// Filesystem I/O failure.
+    Io(String),
+}
+
+impl std::fmt::Display for BotMemoryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmptyFact => write!(f, "memory fact is empty"),
+            Self::SensitiveBlocked(rule) => write!(f, "memory blocked by secret filter ({rule})"),
+            Self::InvalidTopic => write!(f, "invalid memory topic name"),
+            Self::Io(msg) => write!(f, "memory I/O error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for BotMemoryError {}
+
+/// Returns the default root directory for all Bot Homes (`<ade_state_dir>/ade-bots`).
+#[must_use]
+pub fn default_bots_root() -> PathBuf {
+    ade_state_path()
+        .and_then(|p| p.parent().map(|d| d.join("ade-bots")))
+        .unwrap_or_else(|| std::env::temp_dir().join("winc-ade-bots"))
+}
+
+/// Ensures the Bot Home directory structure and default files exist on disk.
+///
+/// Managed files (`bot.json`, `AGENTS.md`, `CLAUDE.md`) are rewritten only when
+/// their content differs. User/Bot-owned files (`SOUL.md`, `MEMORY.md`) are
+/// created only if absent so local edits are never clobbered. External
+/// `workspace_dir` paths are never written to.
+///
+/// # Errors
+///
+/// Returns an `io::Error` if creating directories or writing core files fails.
+pub fn ensure_bot_home(bots_root: &Path, rec: &BotRecord) -> io::Result<BotHomePaths> {
+    let paths = BotHomePaths::from_record(bots_root, rec);
+    fs::create_dir_all(&paths.home_dir)?;
+    fs::create_dir_all(&paths.memory_dir)?;
+    fs::create_dir_all(&paths.skills_dir)?;
+
+    if rec.workspace_dir.is_some() {
+        let _ = fs::create_dir_all(&paths.working_dir);
+    }
+
+    // Managed files (idempotent sync).
+    write_if_changed(&paths.bot_json, &render_bot_json(rec))?;
+    write_if_changed(&paths.agents_md, &render_agents_md(rec, &paths))?;
+    write_if_changed(&paths.claude_md, "@AGENTS.md\n")?;
+
+    // User/Bot-owned files (create-once).
+    write_if_missing(&paths.soul_md, &render_default_soul_md(rec))?;
+    write_if_missing(&paths.memory_md, &render_default_memory_md())?;
+
+    // Best-effort multi-agent skill links (.agents/skills & .claude/skills -> skills/).
+    ensure_skill_link(&paths.home_dir.join(".agents").join("skills"), &paths.skills_dir);
+    ensure_skill_link(&paths.home_dir.join(".claude").join("skills"), &paths.skills_dir);
+
+    Ok(paths)
+}
+
+/// Reads `SOUL.md` from `home_dir`, trimming empty content and bounding size.
+#[must_use]
+pub fn read_bot_soul(home_dir: &Path) -> Option<String> {
+    let text = read_bounded_utf8(&home_dir.join("SOUL.md"))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(truncate_chars(trimmed, MAX_BOT_SOUL_CHARS))
+    }
+}
+
+/// Lists skill directory/file names directly inside `<home_dir>/skills/`.
+#[must_use]
+pub fn list_bot_skills(home_dir: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(home_dir.join("skills")) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            (!name.starts_with('.')).then_some(name)
+        })
+        .collect();
+    names.sort();
+    names.truncate(MAX_SKILL_LIST);
+    names
+}
+
+/// Recalls relevant, non-sensitive, token-budgeted lines from `MEMORY.md` and `memory/*.md`.
+#[must_use]
+pub fn recall_bot_memory(
+    home_dir: &Path,
+    query: &str,
+    max_items: usize,
+    max_tokens: usize,
+) -> BotMemoryRecall {
+    if max_items == 0 || max_tokens == 0 {
+        return BotMemoryRecall::default();
+    }
+
+    let mut candidates: Vec<MemoryCandidate> = Vec::new();
+    let mut blocked_sensitive = 0usize;
+    let mut seen = HashSet::new();
+
+    if let Some(body) = read_bounded_utf8(&home_dir.join("MEMORY.md")) {
+        for (idx, raw_line) in body.lines().enumerate() {
+            if let Some(text) = parse_memory_bullet(raw_line) {
+                if check_text_sensitive(&text).is_err() {
+                    blocked_sensitive += 1;
+                    continue;
+                }
+                let norm = normalize_fact(&text);
+                if norm.is_empty() || !seen.insert(norm) {
+                    continue;
+                }
+                candidates.push(MemoryCandidate {
+                    text,
+                    source: None,
+                    order: idx,
+                });
+            }
+        }
+    }
+
+    let mut topic_files: Vec<PathBuf> = fs::read_dir(home_dir.join("memory"))
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("md"))
+        .collect();
+    topic_files.sort();
+    topic_files.truncate(MAX_TOPIC_FILES);
+
+    for path in topic_files {
+        let Some(topic) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(body) = read_bounded_utf8(&path) else {
+            continue;
+        };
+        for (idx, raw_line) in body.lines().enumerate() {
+            if let Some(text) = parse_memory_bullet(raw_line) {
+                if check_text_sensitive(&text).is_err() {
+                    blocked_sensitive += 1;
+                    continue;
+                }
+                let norm = normalize_fact(&text);
+                if norm.is_empty() || !seen.insert(norm) {
+                    continue;
+                }
+                candidates.push(MemoryCandidate {
+                    text,
+                    source: Some(topic.to_owned()),
+                    order: 10_000 + idx,
+                });
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        return BotMemoryRecall {
+            blocked_sensitive,
+            ..BotMemoryRecall::default()
+        };
+    }
+
+    let tokens = tokenize_query(query);
+    if !tokens.is_empty() {
+        candidates.sort_by(|a, b| {
+            let sa = score_candidate(a, &tokens);
+            let sb = score_candidate(b, &tokens);
+            sb.cmp(&sa).then_with(|| a.order.cmp(&b.order))
+        });
+    }
+
+    let mut selected = Vec::new();
+    let mut used_tokens = 0usize;
+    for cand in candidates {
+        if selected.len() >= max_items {
+            break;
+        }
+        let line = match cand.source {
+            Some(ref topic) => format!("- [{topic}] {}", cand.text),
+            None => format!("- {}", cand.text),
+        };
+        let cost = estimate_tokens(&line) + 1;
+        if !selected.is_empty() && used_tokens + cost > max_tokens {
+            continue;
+        }
+        if selected.is_empty() && cost > max_tokens {
+            let clipped = truncate_to_tokens(&line, max_tokens);
+            if !clipped.is_empty() {
+                selected.push(clipped);
+            }
+            break;
+        }
+        used_tokens += cost;
+        selected.push(line);
+    }
+
+    let formatted = selected.join("\n");
+    let token_estimate = if formatted.is_empty() {
+        0
+    } else {
+        estimate_tokens(&formatted)
+    };
+    BotMemoryRecall {
+        lines: selected,
+        formatted,
+        token_estimate,
+        blocked_sensitive,
+    }
+}
+
+/// Appends a fact to `MEMORY.md` (newest first) or `memory/<topic>.md`, rejecting secrets.
+///
+/// # Errors
+///
+/// Returns [`BotMemoryError`] if the fact is empty, contains a secret pattern,
+/// uses an invalid topic name, or fails to write.
+pub fn append_bot_memory(
+    home_dir: &Path,
+    fact: &str,
+    topic: Option<&str>,
+) -> Result<MemoryWriteResult, BotMemoryError> {
+    let trimmed = fact.trim().replace('\n', " ");
+    let trimmed = trimmed.trim().to_owned();
+    if trimmed.is_empty() {
+        return Err(BotMemoryError::EmptyFact);
+    }
+    if let Err(rule) = check_text_sensitive(&trimmed) {
+        return Err(BotMemoryError::SensitiveBlocked(rule));
+    }
+
+    let target_path = match topic {
+        Some(raw) => {
+            let clean = sanitize_topic_name(raw).ok_or(BotMemoryError::InvalidTopic)?;
+            let dir = home_dir.join("memory");
+            fs::create_dir_all(&dir).map_err(|e| BotMemoryError::Io(e.to_string()))?;
+            dir.join(format!("{clean}.md"))
+        }
+        None => home_dir.join("MEMORY.md"),
+    };
+
+    let existing = read_bounded_utf8(&target_path).unwrap_or_else(|| match topic {
+        Some(raw) => format!("# {}\n\n", raw.trim()),
+        None => render_default_memory_md(),
+    });
+
+    let norm_new = normalize_fact(&trimmed);
+    for line in existing.lines() {
+        if let Some(body) = parse_memory_bullet(line)
+            && normalize_fact(&strip_leading_date(&body)) == norm_new
+        {
+            return Ok(MemoryWriteResult::Duplicate);
+        }
+    }
+
+    let entry = format!("- {} {}", today_utc_date(), trimmed);
+    let updated = insert_newest_bullet(&existing, &entry);
+    atomic_write(&target_path, &updated).map_err(|e| BotMemoryError::Io(e.to_string()))?;
+    Ok(MemoryWriteResult::Added {
+        path: target_path,
+        line: entry,
+    })
+}
+
+/// Removes lines in `MEMORY.md` containing `needle` (case-insensitive).
+///
+/// Plain Markdown is the single source of truth — removed lines stay gone.
+///
+/// # Errors
+///
+/// Returns [`BotMemoryError`] if `needle` is empty or I/O fails.
+pub fn forget_bot_memory(home_dir: &Path, needle: &str) -> Result<usize, BotMemoryError> {
+    let target = needle.trim().to_lowercase();
+    if target.is_empty() {
+        return Err(BotMemoryError::EmptyFact);
+    }
+    let path = home_dir.join("MEMORY.md");
+    let Some(existing) = read_bounded_utf8(&path) else {
+        return Ok(0);
+    };
+    let mut removed = 0usize;
+    let mut kept = Vec::new();
+    for line in existing.lines() {
+        if parse_memory_bullet(line).is_some() && line.to_lowercase().contains(&target) {
+            removed += 1;
+        } else {
+            kept.push(line);
+        }
+    }
+    if removed > 0 {
+        let mut out = kept.join("\n");
+        out.push('\n');
+        atomic_write(&path, &out).map_err(|e| BotMemoryError::Io(e.to_string()))?;
+    }
+    Ok(removed)
+}
+
+/// Builds the leading session context block for a Bot's first turn.
+///
+/// Combines:
+/// 1. `SOUL.md` (falling back to `fallback_system_prompt` if absent/empty).
+/// 2. Budgeted recall from `MEMORY.md` + `memory/*.md` when `memory_enabled` is `true`.
+/// 3. Concise list of Bot-private `skills/` if any exist.
+/// 4. Explicit Bot Home path note when working inside an external repository.
+#[must_use]
+pub fn build_bot_context(
+    paths: &BotHomePaths,
+    fallback_system_prompt: &str,
+    query: Option<&str>,
+    memory_enabled: bool,
+) -> Option<String> {
+    let mut sections: Vec<String> = Vec::new();
+
+    let soul = read_bot_soul(&paths.home_dir).or_else(|| {
+        let trimmed = fallback_system_prompt.trim();
+        (!trimmed.is_empty()).then(|| truncate_chars(trimmed, MAX_BOT_SOUL_CHARS))
+    });
+    if let Some(soul) = soul {
+        sections.push(soul);
+    }
+
+    if paths.working_dir != paths.home_dir {
+        sections.push(format!(
+            "## Bot Home\n\n你的独立控制目录是 `{}`；当前工作目录是外部路径 `{}`。\n请勿将 Bot 托管文件（`AGENTS.md`、`CLAUDE.md`、`bot.json`）写入外部代码仓库。",
+            paths.home_dir.display(),
+            paths.working_dir.display()
+        ));
+    }
+
+    if memory_enabled {
+        let recall = recall_bot_memory(
+            &paths.home_dir,
+            query.unwrap_or(""),
+            DEFAULT_BOT_MEMORY_MAX_ITEMS,
+            DEFAULT_BOT_MEMORY_MAX_TOKENS,
+        );
+        if !recall.formatted.is_empty() {
+            sections.push(format!("## Memory\n\n{}", recall.formatted));
+        }
+    }
+
+    let skills = list_bot_skills(&paths.home_dir);
+    if !skills.is_empty() {
+        sections.push(format!(
+            "## Skills\n\n可用私有技能（位于 `{}`）：{}",
+            paths.skills_dir.display(),
+            skills.join(", ")
+        ));
+    }
+
+    if sections.is_empty() {
+        None
+    } else {
+        Some(sections.join("\n\n"))
+    }
+}
+
+/// Estimates token count conservatively (1 token per ~4 ASCII chars, ~1.5 per non-ASCII char).
+#[must_use]
+pub fn estimate_tokens(text: &str) -> usize {
+    let mut ascii = 0usize;
+    let mut non_ascii = 0usize;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii += 1;
+        } else {
+            non_ascii += 1;
+        }
+    }
+    ascii.div_ceil(4) + (non_ascii * 3).div_ceil(2)
+}
+
+/// Truncates `text` to at most `max_chars` Unicode scalar values.
+#[must_use]
+pub fn truncate_chars(text: &str, max_chars: usize) -> String {
+    match text.char_indices().nth(max_chars) {
+        Some((idx, _)) => text[..idx].to_owned(),
+        None => text.to_owned(),
+    }
+}
+
+/// Truncates `text` on character boundaries to stay within `max_tokens`.
+#[must_use]
+pub fn truncate_to_tokens(text: &str, max_tokens: usize) -> String {
+    if max_tokens == 0 {
+        return String::new();
+    }
+    let mut used = 0usize;
+    let mut ascii = 0usize;
+    let mut non_ascii = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        if ch.is_ascii() {
+            ascii += 1;
+        } else {
+            non_ascii += 1;
+        }
+        let next = ascii.div_ceil(4) + (non_ascii * 3).div_ceil(2);
+        if next > max_tokens {
+            break;
+        }
+        used = next;
+        end = idx + ch.len_utf8();
+    }
+    let _ = used;
+    text[..end].to_owned()
+}
+
+/// Fail-closed secret scanner preventing obvious credentials from entering Bot memory.
+///
+/// Never echoes matched secret values.
+///
+/// # Errors
+///
+/// Returns the matched rule name when a high-severity secret pattern is found.
+pub fn check_text_sensitive(text: &str) -> Result<(), &'static str> {
+    if text.contains("PRIVATE KEY-----") {
+        return Err("private_key");
+    }
+    if has_prefixed_token(text, "sk-", 20) {
+        return Err("openai_key");
+    }
+    if has_prefixed_token(text, "jv_live_", 12) || has_prefixed_token(text, "jv_test_", 12) {
+        return Err("typesafe_jev_key");
+    }
+    for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"] {
+        if has_prefixed_token(text, prefix, 20) {
+            return Err("github_token");
+        }
+    }
+    if has_aws_access_key(text) {
+        return Err("aws_access_key");
+    }
+    for prefix in ["xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"] {
+        if has_prefixed_token(text, prefix, 10) {
+            return Err("slack_token");
+        }
+    }
+    if has_prefixed_token(text, "AIza", 35) {
+        return Err("google_api_key");
+    }
+    if has_jwt_token(text) {
+        return Err("jwt_token");
+    }
+    if has_bearer_header(text) {
+        return Err("bearer_header");
+    }
+    if has_secret_assignment(text) {
+        return Err("secret_assignment");
+    }
+    Ok(())
+}
+
+fn render_bot_json(rec: &BotRecord) -> String {
+    let mut fields = std::collections::BTreeMap::new();
+    fields.insert("id".to_owned(), Json::String(rec.id.clone()));
+    fields.insert("name".to_owned(), Json::String(rec.name.clone()));
+    fields.insert("agent".to_owned(), Json::String(rec.backend.key().to_owned()));
+    fields.insert("memoryEnabled".to_owned(), Json::Bool(rec.memory_enabled));
+    if let Some(avatar) = &rec.avatar {
+        fields.insert("avatar".to_owned(), Json::String(avatar.clone()));
+    }
+    if let Some(color) = rec.color {
+        fields.insert("color".to_owned(), Json::Number(f64::from(color)));
+    }
+    if let Some(dir) = &rec.workspace_dir {
+        fields.insert("workingDir".to_owned(), Json::String(dir.display().to_string()));
+    }
+    let mut text = Json::Object(fields).write(0);
+    text.push('\n');
+    text
+}
+
+fn render_agents_md(rec: &BotRecord, paths: &BotHomePaths) -> String {
+    let memory_note = if rec.memory_enabled {
+        "- `MEMORY.md` 是你的长期记忆索引（每行一条事实，最新在前），长篇笔记放在 `memory/<topic>.md`。\n\
+         - 维护记忆时请附上日期（如 `2026-12-26`），绝不写入密钥、令牌或密码。以磁盘 Markdown 为唯一真相，删除或修改直接生效。"
+    } else {
+        "- 当前 Bot 已关闭自动记忆注入；除非主人明确要求，否则不要写入 `MEMORY.md`。"
+    };
+    let external_note = if paths.working_dir != paths.home_dir {
+        format!(
+            "\n- 你的独立控制目录是 `{}`，外部工作目录是 `{}`；请勿把 Bot 托管文件写入外部仓库。",
+            paths.home_dir.display(),
+            paths.working_dir.display()
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "# {name}\n\n\
+         你是 {name}，运行在 Winc ADE 中的常驻 Bot。此目录是你的独立控制目录（Bot Home）。\n\n\
+         - `SOUL.md` 定义你的角色、工作方式与行为边界；主人调整你的职责时可同步更新它。\n\
+         {memory_note}\n\
+         - `skills/` 存放你的私有技能，`.agents/skills` 与 `.claude/skills` 均链接到此目录。{external_note}\n\n\
+         Winc ADE 会自动维护此文件、`CLAUDE.md` 与 `bot.json`；对这三个文件的手动修改会被覆盖。\n",
+        name = rec.name
+    )
+}
+
+fn render_default_soul_md(rec: &BotRecord) -> String {
+    let role = {
+        let trimmed = rec.system_prompt.trim();
+        if trimmed.is_empty() {
+            format!("你是 {}，负责协助主人完成任务并保持回答清晰克制。", rec.name)
+        } else {
+            trimmed.to_owned()
+        }
+    };
+    format!(
+        "# {name}\n\n\
+         {role}\n\n\
+         ## Never\n\n\
+         - 未经主人明确确认，不要修改外部内容（如评论、标签、PR、发布消息）；先只读检查并汇报。\n",
+        name = rec.name
+    )
+}
+
+fn render_default_memory_md() -> String {
+    "# Memory\n\n每行一条事实，最新在前；长篇笔记放到 memory/<topic>.md。不要保存密钥或令牌。\n"
+        .to_owned()
+}
+
+fn sanitize_bot_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        "bot".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn sanitize_topic_name(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter_map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                Some(c.to_ascii_lowercase())
+            } else if c.is_whitespace() {
+                Some('-')
+            } else {
+                None
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn write_if_missing(path: &Path, content: &str) -> io::Result<()> {
+    if path.exists() {
+        return Ok(());
+    }
+    atomic_write(path, content)
+}
+
+fn write_if_changed(path: &Path, content: &str) -> io::Result<()> {
+    if let Ok(existing) = fs::read_to_string(path)
+        && existing == content
+    {
+        return Ok(());
+    }
+    atomic_write(path, content)
+}
+
+fn atomic_write(path: &Path, content: &str) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let tmp = path.with_file_name(format!(".{file_name}.{seq}.tmp"));
+    let mut file = fs::File::create(&tmp)?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    #[cfg(windows)]
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    fs::rename(&tmp, path)
+}
+
+fn read_bounded_utf8(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_MD_READ_BYTES {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
+fn ensure_skill_link(link: &Path, target: &Path) {
+    if link.exists() || fs::symlink_metadata(link).is_ok() {
+        return;
+    }
+    let Some(parent) = link.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::os::unix::fs::symlink(target, link);
+    }
+}
+
+struct MemoryCandidate {
+    text: String,
+    source: Option<String>,
+    order: usize,
+}
+
+fn parse_memory_bullet(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let rest = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))?;
+    let body = rest.trim();
+    (!body.is_empty()).then(|| body.to_owned())
+}
+
+fn normalize_fact(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn strip_leading_date(text: &str) -> String {
+    let bytes = text.as_bytes();
+    if bytes.len() >= 11
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b' '
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        text[11..].trim().to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+fn insert_newest_bullet(existing: &str, entry: &str) -> String {
+    let mut lines: Vec<&str> = existing.lines().collect();
+    if let Some(pos) = lines.iter().position(|l| parse_memory_bullet(l).is_some()) {
+        lines.insert(pos, entry);
+        let mut out = lines.join("\n");
+        out.push('\n');
+        return out;
+    }
+    let mut out = existing.trim_end().to_owned();
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    out.push_str(entry);
+    out.push('\n');
+    out
+}
+
+fn tokenize_query(query: &str) -> Vec<String> {
+    let mut out = HashSet::new();
+    let mut word = String::new();
+    let mut cjk: Vec<char> = Vec::new();
+
+    for ch in query.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            word.push(ch.to_ascii_lowercase());
+            flush_cjk(&mut cjk, &mut out);
+        } else if !ch.is_ascii() && ch.is_alphanumeric() {
+            flush_word(&mut word, &mut out);
+            cjk.push(ch);
+        } else {
+            flush_word(&mut word, &mut out);
+            flush_cjk(&mut cjk, &mut out);
+        }
+    }
+    flush_word(&mut word, &mut out);
+    flush_cjk(&mut cjk, &mut out);
+    out.into_iter().collect()
+}
+
+fn flush_word(word: &mut String, out: &mut HashSet<String>) {
+    if word.len() >= 2 {
+        out.insert(std::mem::take(word));
+    } else {
+        word.clear();
+    }
+}
+
+fn flush_cjk(cjk: &mut Vec<char>, out: &mut HashSet<String>) {
+    if cjk.len() == 1 {
+        out.insert(cjk[0].to_string());
+    } else if cjk.len() >= 2 {
+        for win in cjk.windows(2) {
+            let mut bigram = String::with_capacity(8);
+            bigram.push(win[0]);
+            bigram.push(win[1]);
+            out.insert(bigram);
+        }
+    }
+    cjk.clear();
+}
+
+fn score_candidate(cand: &MemoryCandidate, tokens: &[String]) -> usize {
+    let hay = match &cand.source {
+        Some(topic) => format!("{topic} {}", cand.text).to_lowercase(),
+        None => cand.text.to_lowercase(),
+    };
+    tokens.iter().filter(|tok| hay.contains(tok.as_str())).count()
+}
+
+fn today_utc_date() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let days = (secs / 86_400) as i64;
+    // Howard Hinnant civil_from_days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn has_prefixed_token(text: &str, prefix: &str, min_tail: usize) -> bool {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = text[start..].find(prefix) {
+        let idx = start + rel;
+        let boundary_ok = idx == 0 || !is_token_char(bytes[idx - 1]);
+        if boundary_ok {
+            let tail = &bytes[idx + prefix.len()..];
+            let len = tail.iter().take_while(|&&b| is_token_char(b)).count();
+            if len >= min_tail {
+                return true;
+            }
+        }
+        start = idx + prefix.len();
+    }
+    false
+}
+
+fn has_aws_access_key(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = text[start..].find("AKIA") {
+        let idx = start + rel;
+        let boundary_ok = idx == 0 || !is_token_char(bytes[idx - 1]);
+        if boundary_ok && idx + 20 <= bytes.len() {
+            let tail = &bytes[idx + 4..idx + 20];
+            let after_ok = idx + 20 == bytes.len() || !is_token_char(bytes[idx + 20]);
+            if after_ok && tail.iter().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase()) {
+                return true;
+            }
+        }
+        start = idx + 4;
+    }
+    false
+}
+
+fn has_jwt_token(text: &str) -> bool {
+    let mut start = 0;
+    while let Some(rel) = text[start..].find("eyJ") {
+        let idx = start + rel;
+        let rest = &text[idx..];
+        let mut parts = rest.split(|c: char| c.is_whitespace() || c == '"' || c == '\'');
+        if let Some(candidate) = parts.next() {
+            let segs: Vec<&str> = candidate.split('.').collect();
+            if segs.len() == 3
+                && segs
+                    .iter()
+                    .all(|s| s.len() >= 10 && s.bytes().all(is_token_char))
+            {
+                return true;
+            }
+        }
+        start = idx + 3;
+    }
+    false
+}
+
+fn has_bearer_header(text: &str) -> bool {
+    for line in text.lines() {
+        let lower = line.to_ascii_lowercase();
+        if let Some(idx) = lower.find("authorization") {
+            let rest = lower[idx + "authorization".len()..].trim_start();
+            if let Some(after_colon) = rest.strip_prefix(':') {
+                let after_colon = after_colon.trim_start();
+                if let Some(token) = after_colon.strip_prefix("bearer") {
+                    let token = token.trim_start();
+                    let len = token
+                        .bytes()
+                        .take_while(|&b| is_token_char(b) || b == b'.')
+                        .count();
+                    if len >= 16 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_secret_assignment(text: &str) -> bool {
+    const KEYS: &[&str] = &[
+        "api_key",
+        "apikey",
+        "secret",
+        "password",
+        "passwd",
+        "access_token",
+        "auth_token",
+    ];
+    for line in text.lines() {
+        let lower = line.to_ascii_lowercase();
+        for key in KEYS {
+            let mut start = 0;
+            while let Some(rel) = lower[start..].find(key) {
+                let idx = start + rel;
+                let before_ok = idx == 0 || !is_token_char(lower.as_bytes()[idx - 1]);
+                let after = idx + key.len();
+                let rest = lower[after..].trim_start();
+                if before_ok
+                    && let Some(val) = rest
+                        .strip_prefix('=')
+                        .or_else(|| rest.strip_prefix(':'))
+                        .map(str::trim_start)
+                {
+                    let bytes = val.as_bytes();
+                    if let Some(&quote) = bytes.first().filter(|&&b| b == b'"' || b == b'\'') {
+                        let inner = &bytes[1..];
+                        if let Some(end) = inner.iter().position(|&b| b == quote)
+                            && end >= 8
+                            && !inner[..end].iter().any(u8::is_ascii_whitespace)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                start = after;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winc_agent::Backend;
+
+    fn temp_root(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "winc-ade-bot-home-{name}-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample_bot(workspace_dir: Option<PathBuf>) -> BotRecord {
+        BotRecord {
+            id: "bot-1".to_owned(),
+            name: "小秘书".to_owned(),
+            avatar: Some("mascot:B1".to_owned()),
+            color: Some(2),
+            backend: Backend::Codex,
+            workspace_dir,
+            system_prompt: "负责整理会话和任务".to_owned(),
+            memory_enabled: true,
+            sessions: Vec::new(),
+            created_at: 1_700_000_000,
+        }
+    }
+
+    #[test]
+    fn ensures_default_files_and_preserves_user_edits() {
+        let root = temp_root("defaults");
+        let rec = sample_bot(None);
+        let paths = ensure_bot_home(&root, &rec).unwrap();
+
+        assert!(paths.bot_json.is_file());
+        assert!(paths.agents_md.is_file());
+        assert_eq!(fs::read_to_string(&paths.claude_md).unwrap(), "@AGENTS.md\n");
+        assert!(paths.soul_md.is_file());
+        assert!(paths.memory_md.is_file());
+        assert!(paths.memory_dir.is_dir());
+        assert!(paths.skills_dir.is_dir());
+
+        // Customize SOUL.md & MEMORY.md and tamper with managed AGENTS.md.
+        fs::write(&paths.soul_md, "# 自定义人格\n").unwrap();
+        fs::write(&paths.memory_md, "# Memory\n\n- 偏好简明结论\n").unwrap();
+        fs::write(&paths.agents_md, "tampered").unwrap();
+
+        let mut updated = rec;
+        updated.name = "新秘书".to_owned();
+        ensure_bot_home(&root, &updated).unwrap();
+
+        // Managed files update; user-owned files stay untouched.
+        assert!(fs::read_to_string(&paths.agents_md).unwrap().contains("新秘书"));
+        assert!(fs::read_to_string(&paths.bot_json).unwrap().contains("新秘书"));
+        assert_eq!(fs::read_to_string(&paths.soul_md).unwrap(), "# 自定义人格\n");
+        assert_eq!(
+            fs::read_to_string(&paths.memory_md).unwrap(),
+            "# Memory\n\n- 偏好简明结论\n"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn keeps_external_working_dir_clean() {
+        let root = temp_root("external");
+        let repo = temp_root("external-repo");
+        fs::write(repo.join("AGENTS.md"), "repo-owned rules").unwrap();
+
+        let rec = sample_bot(Some(repo.clone()));
+        let paths = ensure_bot_home(&root, &rec).unwrap();
+
+        assert_ne!(paths.home_dir, paths.working_dir);
+        assert_eq!(paths.working_dir, repo);
+        assert_eq!(
+            fs::read_to_string(repo.join("AGENTS.md")).unwrap(),
+            "repo-owned rules"
+        );
+        assert!(!repo.join("bot.json").exists());
+        assert!(!repo.join("CLAUDE.md").exists());
+        assert!(!repo.join("SOUL.md").exists());
+        assert!(paths.bot_json.is_file());
+
+        let ctx = build_bot_context(&paths, "", None, true).unwrap();
+        assert!(ctx.contains("## Bot Home"));
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn memory_append_dedup_secret_filter_recall_and_forget() {
+        let root = temp_root("memory");
+        let rec = sample_bot(None);
+        let paths = ensure_bot_home(&root, &rec).unwrap();
+
+        // Secret blocked.
+        let err = append_bot_memory(
+            &paths.home_dir,
+            "OpenAI key is sk-1234567890abcdefghijklmnop",
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err, BotMemoryError::SensitiveBlocked("openai_key"));
+
+        // Normal append + dedup.
+        assert!(matches!(
+            append_bot_memory(&paths.home_dir, "回答优先给结论再给步骤", None).unwrap(),
+            MemoryWriteResult::Added { .. }
+        ));
+        assert_eq!(
+            append_bot_memory(&paths.home_dir, "回答优先给结论再给步骤", None).unwrap(),
+            MemoryWriteResult::Duplicate
+        );
+        assert!(matches!(
+            append_bot_memory(&paths.home_dir, "Rust crate 改动前先跑定位器", Some("rust"))
+                .unwrap(),
+            MemoryWriteResult::Added { .. }
+        ));
+
+        // Manually injected secret line is skipped at recall time.
+        let mut raw = fs::read_to_string(&paths.memory_md).unwrap();
+        raw.push_str("- token ghp_1234567890abcdefghijklmnop\n");
+        fs::write(&paths.memory_md, raw).unwrap();
+
+        let recall = recall_bot_memory(&paths.home_dir, "Rust crate", 5, 200);
+        assert_eq!(recall.blocked_sensitive, 1);
+        assert!(recall.formatted.contains("[rust]"));
+        assert!(recall.formatted.contains("Rust crate"));
+        assert!(!recall.formatted.contains("ghp_"));
+        assert!(recall.token_estimate <= 200);
+
+        // Forget permanently removes line.
+        assert_eq!(forget_bot_memory(&paths.home_dir, "结论").unwrap(), 1);
+        let after = fs::read_to_string(&paths.memory_md).unwrap();
+        assert!(!after.contains("回答优先给结论再给步骤"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitizes_traversal_ids() {
+        let root = temp_root("sanitize");
+        let mut rec = sample_bot(None);
+        rec.id = "../../escape".to_owned();
+        let paths = BotHomePaths::from_record(&root, &rec);
+        assert!(paths.home_dir.starts_with(&root));
+        assert_eq!(paths.home_dir.parent(), Some(root.as_path()));
+        let _ = fs::remove_dir_all(&root);
+    }
+}

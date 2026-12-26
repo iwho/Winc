@@ -3,15 +3,10 @@
 mod acp;
 mod codex;
 mod diff;
-pub mod harness;
 mod pool;
 mod protocol;
 
 pub use codex::CodexProvider;
-pub use harness::{
-    CliHarnessConfig, CliHarnessProvider, HarnessError, HarnessProvider, HarnessStats, LearnQueue,
-    LearnResult, PendingLearnJob, RecallMemory, RecallRequest, RecallResult, SessionSnapshot,
-};
 pub use winc_config::PermissionMode;
 
 use std::path::PathBuf;

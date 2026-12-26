@@ -109,5 +109,24 @@ items are intentionally deferred until a concrete daily-use need arises:
   `WINC_ADE_DAEMON=1`, while classic `winc-agent` chats run in-process).
 - Migrating loopback TCP IPC to Windows Named Pipe / Unix Domain Socket.
 - Inline diff comments and `TurnCheckpoint` rollback (native hunk-level
-  accept/revert is already reused via `DiffView`, and Bot Personal Harness
-  isolation is documented in `docs/architecture/ade-ui.md`).
+  accept/revert is already reused via `DiffView`, and Bot Home + built-in
+  pure-Rust memory lives in `winc-ade-runtime::bot_home`).
+
+## Bot Home & built-in memory (`bot_home.rs`)
+
+- Each Bot owns an isolated home directory (`<ade_state_dir>/ade-bots/<id>/`),
+  strictly separated from any optional external `BotRecord::workspace_dir` so
+  managed files are never written into a user's Git repository.
+- Managed files (idempotently synced on content drift): `bot.json`, `AGENTS.md`,
+  `CLAUDE.md` (`@AGENTS.md`), and `.agents/skills` / `.claude/skills` links
+  pointing to `skills/` (Windows Directory Junction / Unix symlink).
+- User/Bot-owned assets (created once when missing, never overwritten):
+  `SOUL.md`, `MEMORY.md`, `memory/` (`memory/<topic>.md`), and `skills/`.
+- Pure-Rust memory engine replaces the removed legacy `personal-harness` CLI
+  integration: plain Markdown is the single source of truth, with fail-closed
+  secret filtering (`check_text_sensitive`), keyword/CJK-bigram + recency
+  scoring, deduplication, and strict token-budget truncation
+  (`recall_bot_memory`, `append_bot_memory`, `forget_bot_memory`,
+  `build_bot_context`).
+- Full design rationale, lifecycle rules, and Orca pitfalls avoided are
+  documented in [docs/architecture/bot-home.md](bot-home.md).

@@ -5,6 +5,7 @@
 //! 阶段 I 在进程内单一协调线程中运行（[`InProcessTransport`]），并预留后续拆分为
 //! 独立守护进程（`winc-aded`）的接缝。
 
+pub mod bot_home;
 pub mod codec;
 pub mod ipc;
 pub mod store;
@@ -13,6 +14,13 @@ pub mod types;
 pub mod worktree;
 
 use std::sync::Arc;
+
+pub use bot_home::{
+    BotHomePaths, BotMemoryError, BotMemoryRecall, DEFAULT_BOT_MEMORY_MAX_ITEMS,
+    DEFAULT_BOT_MEMORY_MAX_TOKENS, MemoryWriteResult, append_bot_memory, build_bot_context,
+    check_text_sensitive, default_bots_root, ensure_bot_home, estimate_tokens, forget_bot_memory,
+    list_bot_skills, read_bot_soul, recall_bot_memory,
+};
 
 pub use ipc::{
     DISCOVERY_VERSION, DaemonHandle, DaemonServer, DiscoveryRecord, IpcTransport,

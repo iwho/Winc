@@ -70,7 +70,7 @@ pub struct BotModalState<'a> {
     pub prompt: &'a TextField,
     /// 可选工作目录（未设置时默认使用独立 `ade-bots/<id>` 目录）。
     pub workspace_dir: Option<&'a PathBuf>,
-    /// 是否启用 Personal Harness 记忆召回与学习（按 `bot-id` 隔离去重）。
+    /// 是否启用该 Bot 的内置记忆（`MEMORY.md` / `memory/*.md` 召回）。
     pub memory_enabled: bool,
 }
 
@@ -2522,7 +2522,7 @@ fn draw_status_bar(
         lx += 16.0 + frame.measure(Font::ui(fonts.ui_small), name);
     }
 
-    // 右侧（从右向左）：右边栏开关、底部 Git 面板开关、Git 分支状态、锁定/解锁、记忆图标、未读角标
+    // 右侧（从右向左）：右边栏开关、底部 Git 面板开关、Git 分支状态、锁定/解锁、未读角标
     let right_clip = Rect::new(
         (lx + 6.0).min(bar.right()),
         bar.y,
@@ -2676,21 +2676,8 @@ fn draw_status_bar(
             right_clip,
         );
         push_hit(out, lock_rect, right_clip, HitTarget::ToggleEditorLock);
-        rx = lock_rect.x - 6.0;
+        rx = lock_rect.x - 8.0;
     }
-
-    // Personal Harness 记忆设置图标
-    let mem_rect = Rect::new(rx - 22.0, bar.y + 3.0, 22.0, 20.0);
-    let mem_hovered = mem_rect.contains(state.hover.0, state.hover.1);
-    draw_winc_button(frame, p, mem_rect, right_clip, mem_hovered, false);
-    icons::sparkle(
-        frame,
-        (mem_rect.x + mem_rect.w * 0.5, mem_rect.y + mem_rect.h * 0.5),
-        if mem_hovered { p.text } else { p.text_muted },
-        right_clip,
-    );
-    push_hit(out, mem_rect, right_clip, HitTarget::OpenHarnessSettings);
-    rx = mem_rect.x - 8.0;
 
     let unread = state
         .snapshot
@@ -3522,7 +3509,7 @@ fn draw_bot_modal(
     });
     y += 34.0;
 
-    // Personal Harness 记忆开关（按 bot-id 独立隔离去重）
+    // Bot 独立记忆开关（MEMORY.md / memory/*.md）
     let mem_r = Rect::new(card.x + pad, y, iw, 26.0);
     let mem_hovered = mem_r.contains(state.hover.0, state.hover.1);
     draw_surface(
@@ -3553,7 +3540,7 @@ fn draw_bot_modal(
     frame.text(
         Font::ui(fonts.ui_small),
         (box_r.right() + 8.0, fonts.ui_baseline(mem_r, fonts.ui_small)),
-        "启用 Personal Harness 记忆（按 Bot 隔离）",
+        "启用 Bot 独立记忆（MEMORY.md）",
         if modal.memory_enabled { p.text } else { p.text_muted },
         mem_r,
     );
@@ -3604,7 +3591,7 @@ fn draw_bot_context_menu(
     let mw = 156.0_f32.min((nav.w - 12.0).max(120.0));
     let row_h = 28.0;
     let sep_h = 9.0;
-    let mh = row_h * 5.0 + sep_h + 8.0;
+    let mh = row_h * 6.0 + sep_h + 8.0;
     let max_x = (nav.right() - mw - 6.0).max(nav.x + 4.0);
     let mx = menu.pos.0.clamp(nav.x + 4.0, max_x);
     let my = menu.pos.1.clamp(nav.y + 4.0, (bounds.bottom() - mh - 28.0).max(nav.y + 4.0));
@@ -3638,6 +3625,11 @@ fn draw_bot_context_menu(
         v.push((
             "重命名 / 编辑".to_owned(),
             HitTarget::EditBot(bot.id.clone()),
+            false,
+        ));
+        v.push((
+            "打开 Bot 目录".to_owned(),
+            HitTarget::OpenBotFolder(bot.id.clone()),
             false,
         ));
         v.push((

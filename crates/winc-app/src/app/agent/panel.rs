@@ -120,8 +120,6 @@ pub(crate) struct Conversation {
     pub(crate) pending_restore: PendingRestore,
     pub(crate) last_used: u64,
     pub(crate) history_trimmed: Option<(usize, usize)>,
-    pub(crate) pending_recall: Option<u64>,
-    pub(crate) pending_memories: Vec<winc_agent::harness::RecallMemory>,
     /// 创建顺序号，用于外壳会话标签稳定排序。
     pub(crate) order: u64,
     /// 可选 Bot 系统提示词（仅在该会话首轮发送时作为独立前置上下文块注入）。
@@ -195,8 +193,6 @@ impl Conversation {
             pending_restore: PendingRestore::default(),
             last_used: 0,
             history_trimmed: None,
-            pending_recall: None,
-            pending_memories: Vec::new(),
             order: 0,
             system_prompt: None,
             system_prompt_sent: false,
@@ -242,19 +238,6 @@ pub(super) fn format_bot_system_prompt(raw: &str) -> Option<String> {
         Some(format!(
             "<bot_system_instructions>\n{trimmed}\n</bot_system_instructions>"
         ))
-    }
-}
-
-/// 合并前置上下文块（如 Bot 系统提示词与记忆召回结果）。
-pub(super) fn merge_prompt_context(
-    leading: Option<String>,
-    extra: Option<String>,
-) -> Option<String> {
-    match (leading, extra) {
-        (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
     }
 }
 
@@ -487,7 +470,6 @@ pub(crate) enum Hit {
     Complete(usize),
     CopyApproval,
     Expand(usize),
-    ToggleMemory(usize),
     ToggleProcess(usize),
     /// 展开或收起输入框上方的任务进度卡片。
     ToggleTaskDock,
@@ -697,14 +679,6 @@ pub(crate) struct Panel {
     pub(crate) timer_wake: Option<Instant>,
     /// 复制成功后哪个按钮正在短暂显示 ✓。
     pub(crate) copied: Option<CopiedFeedback>,
-    pub(crate) harness: Option<std::sync::Arc<std::sync::Mutex<harness::HarnessRuntime>>>,
-    pub(crate) harness_wake: Option<harness::HarnessWake>,
-    /// 可选 Bot 记忆作用域键（如 `bot:<id>`），使不同 Bot 的召回与去重互不串扰。
-    pub(crate) memory_scope: Option<String>,
-    /// 是否为当前面板（例如特定 Bot）启用 Personal Harness 记忆召回与学习。
-    pub(crate) memory_enabled: bool,
-    pub(super) pending_recalls: HashMap<u64, harness::PendingRecall>,
-    pub(super) next_recall_token: u64,
 }
 
 impl Panel {
@@ -797,12 +771,6 @@ impl Panel {
             copied: None,
             access_seq: 0,
             next_session_order: 0,
-            harness: None,
-            harness_wake: None,
-            memory_scope: None,
-            memory_enabled: true,
-            pending_recalls: HashMap::new(),
-            next_recall_token: 1,
         }
     }
 }
@@ -1457,7 +1425,6 @@ impl Panel {
             && self.elicitation().is_none()
             && self.current().is_none_or(|session| {
                 session.send_request.is_none()
-                    && session.pending_recall.is_none()
                     && session.stop_request.is_none()
                     && session.compact_request.is_none()
                     && !session.pending_restore.send_after_restore
@@ -1736,7 +1703,6 @@ impl Panel {
         if self.connection != Connection::Ready
             || !session.loaded
             || session.send_request.is_some()
-            || session.pending_recall.is_some()
             || session.stop_request.is_some()
             || session.compact_request.is_some()
             || self
@@ -1799,7 +1765,6 @@ impl Panel {
         }
         let images = draft.images.iter().map(|image| image.png.clone()).collect();
         let steer = session.running.is_some();
-        let raw_user_text = draft.text.clone();
         let command = if let Some(turn) = session.running.clone() {
             Command::Steer {
                 turn,
@@ -1836,20 +1801,6 @@ impl Panel {
             text: draft.text,
             attachments: draft.attachments,
             images: draft.images,
-        };
-        let (command, submission) = if !steer {
-            match self.try_dispatch_recall(
-                session_id,
-                &raw_user_text,
-                command,
-                submission,
-                queue_index,
-            ) {
-                Some(pair) => pair,
-                None => return,
-            }
-        } else {
-            (command, submission)
         };
         self.finish_send_message(session_id, command, submission, queue_index);
     }

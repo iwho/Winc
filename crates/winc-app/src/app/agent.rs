@@ -10,7 +10,6 @@ mod editor;
 mod events;
 pub(crate) mod execution;
 mod follow_up;
-pub(crate) mod harness;
 mod heights;
 mod keyboard;
 mod management;
@@ -261,12 +260,6 @@ impl App {
         }
         self.flash(t!("agent-review-locked"));
         true
-    }
-
-    pub(in crate::app) fn sync_harness_config(&mut self) {
-        if let Ok(mut guard) = self.harness.lock() {
-            guard.sync_config(&self.config);
-        }
     }
 
     pub(in crate::app) fn on_agent_event(&mut self, event: AgentEvent) {
@@ -674,8 +667,6 @@ impl App {
         worktree: PathBuf,
         backend_key: Option<&str>,
         system_prompt: Option<String>,
-        memory_scope: Option<String>,
-        memory_enabled: Option<bool>,
     ) {
         if !self.agent_enabled() {
             return;
@@ -715,8 +706,6 @@ impl App {
         panel.shown = true;
         panel.auto_create_session = false;
         panel.permissions = self.state.agent_permissions;
-        panel.memory_scope = memory_scope.clone();
-        panel.memory_enabled = memory_enabled.unwrap_or(true);
         panel.apply_saved_preferences(&self.state);
         // 若已有会话或停放后端，切换后端必须走 choose_agent_backend 正确换入/换出停放面板，
         // 避免直接覆盖 panel.backend 导致会话列表错配或误触发新建会话。
@@ -757,8 +746,6 @@ impl App {
                 panel.shown = true;
                 panel.auto_create_session = false;
                 panel.permissions = self.state.agent_permissions;
-                panel.memory_scope = memory_scope;
-                panel.memory_enabled = memory_enabled.unwrap_or(true);
                 panel.apply_saved_preferences(&self.state);
             }
         }
@@ -825,7 +812,7 @@ impl App {
             return;
         }
         if tabs.is_empty() {
-            self.mount_shell_agent(worktree, None, None, None, None);
+            self.mount_shell_agent(worktree, None, None);
             return;
         }
         let active_tab = tabs
@@ -856,7 +843,7 @@ impl App {
         let panel = self.agent.get_or_insert_with(|| Box::new(Panel::new()));
         // 若该工作树已有实时会话，不覆盖。
         if !panel.conversations.is_empty() || !panel.parked_backends.is_empty() {
-            self.mount_shell_agent(worktree, Some(active_backend.key()), None, None, None);
+            self.mount_shell_agent(worktree, Some(active_backend.key()), None);
             return;
         }
         panel.backend = active_backend;
@@ -968,11 +955,6 @@ impl App {
             let wake = move || {
                 let _ = wake_proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
             };
-            let harness_proxy = proxy.clone();
-            let harness_wake: Option<harness::HarnessWake> = Some(std::sync::Arc::new(move || {
-                let _ = harness_proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
-            }));
-            parked.set_harness(std::sync::Arc::clone(&self.harness), harness_wake);
             let shell = self.format.formatter.shell().clone();
             let resolve_path = move || {
                 shell.resolve();
@@ -1002,7 +984,7 @@ impl App {
         backend_key: &str,
         session_id: String,
     ) {
-        self.mount_shell_agent(worktree, Some(backend_key), None, None, None);
+        self.mount_shell_agent(worktree, Some(backend_key), None);
         if let Some(panel) = &mut self.agent {
             panel.pending_retry = None;
             panel.client_picker_open = false;
@@ -1027,8 +1009,6 @@ impl App {
         worktree: PathBuf,
         backend_key: &str,
         system_prompt: Option<String>,
-        memory_scope: Option<String>,
-        memory_enabled: Option<bool>,
     ) {
         let backend = backend_from_key(backend_key);
         let cleaned_prompt = system_prompt.filter(|s| !s.trim().is_empty());
@@ -1037,13 +1017,7 @@ impl App {
             .as_ref()
             .is_some_and(|p| p.workspace_root.as_ref() == Some(&worktree));
         if !same_ws {
-            self.mount_shell_agent(
-                worktree,
-                Some(backend_key),
-                cleaned_prompt.clone(),
-                memory_scope,
-                memory_enabled,
-            );
+            self.mount_shell_agent(worktree, Some(backend_key), cleaned_prompt.clone());
             if let Some(panel) = &mut self.agent {
                 panel.pending_session_order = Some(next_global_session_order());
                 panel.pending_system_prompt = cleaned_prompt;
@@ -1056,10 +1030,6 @@ impl App {
             }
             self.request_redraw();
             return;
-        }
-        if let Some(panel) = &mut self.agent {
-            panel.memory_scope = memory_scope;
-            panel.memory_enabled = memory_enabled.unwrap_or(true);
         }
         self.start_new_session_with_backend(backend, cleaned_prompt);
     }
@@ -1259,14 +1229,6 @@ impl App {
             let wake = move || {
                 let _ = proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
             };
-            let harness_proxy = self.link.proxy.clone();
-            let harness_wake: Option<harness::HarnessWake> = harness_proxy.map(|proxy| {
-                let cb: harness::HarnessWake = std::sync::Arc::new(move || {
-                    let _ = proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
-                });
-                cb
-            });
-            panel.set_harness(std::sync::Arc::clone(&self.harness), harness_wake);
             let resolve_path = move || {
                 shell.resolve();
                 shell.path_now()
@@ -1485,9 +1447,6 @@ impl App {
     }
 
     fn poll_agent_pane(&mut self, focused: bool) {
-        if let Some(panel) = &mut self.agent {
-            panel.drain_harness_events();
-        }
         if self
             .agent
             .as_ref()
@@ -1498,7 +1457,6 @@ impl App {
         }
         let in_shell = self.shell.is_some();
         let animations_on = self.animations_on();
-        let harness_runtime = std::sync::Arc::clone(&self.harness);
         let Some(panel) = &mut self.agent else { return };
         let Some(events) = panel.provider.as_mut().map(|provider| provider.drain()) else {
             return;
@@ -1513,16 +1471,12 @@ impl App {
         let mut notices = Vec::new();
         let mut checkpoints = Vec::new();
         let mut ended = Vec::new();
-        let mut learn_snapshots = Vec::new();
         for event in events {
-            let ended_turn = if let Event::TurnEnded(turn, status) = &event
+            if let Event::TurnEnded(turn, _) = &event
                 && panel.follow_up.as_ref() != Some(&turn.session)
             {
                 ended.push(turn.session.clone());
-                Some((turn.clone(), *status))
-            } else {
-                None
-            };
+            }
             notices.extend(panel.completion_notice(&event, focused));
             notices.extend(panel.attention_notice(&event, focused));
             if !panel.shown && matches!(event, Event::Approval(_) | Event::Elicitation(_)) {
@@ -1546,27 +1500,6 @@ impl App {
                 touched.extend(editor::reported_files(panel.root.as_deref(), &item.files));
             }
             panel.ingest_event(event, smooth);
-            if panel.memory_enabled
-                && let Some((turn, status)) = ended_turn
-                && let Some(conversation) = panel.conversations.get(&turn.session)
-                && let Some(snapshot) = harness::collect_session_snapshot_scoped(
-                    panel.backend,
-                    panel.memory_scope.as_deref(),
-                    conversation,
-                    &turn,
-                    status,
-                )
-            {
-                learn_snapshots.push(snapshot);
-            }
-        }
-        let harness_wake = panel.harness_wake.clone();
-        for snapshot in learn_snapshots {
-            harness::HarnessRuntime::submit_learn(
-                &harness_runtime,
-                snapshot,
-                harness_wake.clone(),
-            );
         }
         panel.poll_follow_up();
         let queued_sessions: Vec<_> = panel
@@ -2417,17 +2350,6 @@ impl App {
                         }
                     }
                 }
-                Hit::ToggleMemory(index) => {
-                    panel.selection = None;
-                    if let Some(chat) = panel.transcript()
-                        && let Some(card) = chat.card_mut(index)
-                        && !card.memories.is_empty()
-                    {
-                        card.memories_expanded = !card.memories_expanded;
-                        card.dirty = true;
-                        chat.anchor = Some((index, 0.0));
-                    }
-                }
                 Hit::ToggleTaskDock => {
                     if let Some(session) = panel.current_mut() {
                         session.task_dock_open = !session.task_dock_open;
@@ -2985,10 +2907,6 @@ impl App {
             let wake = move || {
                 let _ = wake_proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
             };
-            let harness_wake: Option<harness::HarnessWake> = Some(std::sync::Arc::new(move || {
-                let _ = proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
-            }));
-            parked.set_harness(std::sync::Arc::clone(&self.harness), harness_wake);
             let resolve_path = move || {
                 shell.resolve();
                 shell.path_now()

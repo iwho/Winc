@@ -127,8 +127,6 @@ pub enum HitTarget {
     CloseReview,
     /// 打开宿主基础设置窗口。
     OpenSettings,
-    /// 打开宿主设置并直达模块页（Personal Harness 配置与统计）。
-    OpenHarnessSettings,
     /// 切换当前编辑/审阅区的锁定（只读）状态。
     ToggleEditorLock,
     /// 打开或关闭状态栏 Git 分支选择器。
@@ -157,12 +155,14 @@ pub enum HitTarget {
     PickBotBackend(Backend),
     /// 为新建 Bot 选择可选工作目录。
     PickBotFolder,
-    /// 切换 Bot 的 Personal Harness 记忆开关。
+    /// 切换 Bot 的独立记忆开关（`MEMORY.md` / `memory/*.md`）。
     ToggleBotMemory,
     /// 确认创建 Bot 并持久化。
     ConfirmCreateBot,
     /// 打开编辑 Bot 弹窗（支持重命名、切换默认客户端、修改提示词与目录）。
     EditBot(String),
+    /// 在系统文件管理器中打开指定 Bot 的独立控制目录（`SOUL.md` / `MEMORY.md` / `skills/`）。
+    OpenBotFolder(String),
     /// 关闭 Bot 右键菜单。
     CloseBotMenu,
     /// 删除指定 Bot。

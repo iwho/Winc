@@ -21,8 +21,6 @@ impl Setting {
                 | Setting::RemoteEnv(_)
                 | Setting::HostServerDir
                 | Setting::HostEnv(_)
-                | Setting::HarnessExecutable
-                | Setting::HarnessDir
         ) || matches!(
             self,
             Setting::PluginValue(
@@ -45,8 +43,6 @@ impl Setting {
                 self,
                 Setting::TerminalStartFolder
                     | Setting::WordSeparators
-                    | Setting::HarnessExecutable
-                    | Setting::HarnessDir
             )
     }
 
@@ -126,8 +122,6 @@ impl Setting {
             | Setting::TabWidth
             | Setting::MaxTabs
             | Setting::AgentUserMessagePreviewLines
-            | Setting::HarnessMaxMemories
-            | Setting::HarnessMaxTokens
             | Setting::AgentStallTimeout
             | Setting::AgentContentMaxWidth
             | Setting::GitScanDepth
@@ -237,11 +231,6 @@ impl Setting {
             | Setting::TerminalModule
             | Setting::AgentExpandProcess
             | Setting::AgentShowPet
-            | Setting::HarnessEnabled
-            | Setting::HarnessGeneralEnabled
-            | Setting::HarnessPersonalEnabled
-            | Setting::HarnessRecallEnabled
-            | Setting::HarnessLearnEnabled
             | Setting::RemoteModule
             | Setting::LspModule
             | Setting::PluginsModule
@@ -268,8 +257,6 @@ impl Setting {
             | Setting::Proxy
             | Setting::GitPath
             | Setting::LatexPath
-            | Setting::HarnessExecutable
-            | Setting::HarnessDir
             | Setting::DebugAdapter(_)
             | Setting::MarkdownImageFolder
             | Setting::MarkdownImageName

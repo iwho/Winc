@@ -70,19 +70,16 @@ extensions in `winc-app` and `winc-agent`.
     the click: `Panel::choose` immediately highlights the tab and promotes any
     in-flight preload request (or demotes the prior non-new `opening` request
     into `preload_requests`).
-  - Bot `systemPrompt` first-turn injection: `ShellAgentAction::OpenWorktree`
-    and `NewSession` carry an optional `system_prompt`; `winc-app` stores it on
-    the newly created `Conversation` and injects it once on the first turn via
-    the existing `Command::Send.context` leading-context channel (merged with
-    recalled `memory_context` when enabled) without mutating the user's visible
-    message bubble. Resumed sessions with history never re-inject.
-  - Bot Personal Harness isolation & quick entry: `BotRecord::memory_enabled`
-    (persisted as `memoryEnabled`, defaulting to `true`) is editable in the Bot
-    modal. `ShellAgentAction::OpenWorktree` / `NewSession` carry optional
-    `memory_scope` (`bot:<id>`) and `memory_enabled`, scoping both Recall
-    deduplication and Learn snapshots to `{backend}:bot:{id}:{session_id}` (or
-    skipping both when disabled). A compact `记忆` chip in the bottom status bar
-    opens classic Winc Settings directly on `SettingsPage::Modules`.
+  - Bot Home & first-turn context injection: `winc-ade-app` provisions each
+    Bot's isolated home (`ade-bots/<id>/`) via `winc_ade_runtime::ensure_bot_home`
+    without polluting external `workspace_dir` repositories. `ShellAgentAction::OpenWorktree`
+    and `NewSession` pass the assembled `build_bot_context` payload (`SOUL.md`,
+    optional budgeted `MEMORY.md` / `memory/*.md` recall when `memory_enabled`,
+    and `skills/` index) via `Command::Send.context` once on the first turn of
+    a new session (resumed sessions with history never re-inject). The legacy
+    global `personal-harness` CLI integration and status-bar settings chip have
+    been removed in favor of Bot-first isolation; the Bot context menu provides
+    `打开 Bot 目录`.
   - Native hunk-level diff actions in `Review`: when clicking a modified file
     link from `winc-agent` without an explicit line jump, `finish_agent_link`
     routes changed Git files straight into classic Winc's native `DiffView`
@@ -177,8 +174,8 @@ Phase 2 extends `ShellHost` / `HostContext` / `HostActions` with:
   the `新建 / 编辑 Bot` modal with client picker, optional system prompt, and
   folder picker; each Bot card defaults to collapsed, clicks directly into its
   main workspace, uses a right-side `>`/`v` chevron to toggle sub-sessions, and
-  exposes `打开主工作区` / `新建会话` / `重命名 / 编辑` / `展开/收起会话列表`
-  / `删除 Bot` via right-click context menu) and `项目` / ordered worktree
+  exposes `打开主工作区` / `新建会话` / `重命名 / 编辑` / `打开 Bot 目录` /
+  `展开/收起会话列表` / `删除 Bot` via right-click context menu) and `项目` / ordered worktree
   cards (generous padding, calm neutral-gray active highlight matching Orca
   (`p.selected_inactive` with no accent border), near-zero inactive tint
   (`p.group_bg.alpha(0.04)`), running spinner driven by `nav_animating`, subtle

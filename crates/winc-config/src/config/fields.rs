@@ -154,7 +154,6 @@ pub(super) const SECTIONS: &[(&str, &[Field])] = &[
     ("update", UPDATE),
     ("terminal", TERMINAL),
     ("agent", AGENT),
-    ("harness", HARNESS),
     ("vim", VIM),
     ("git", GIT),
     ("ai", AI),
@@ -1043,9 +1042,7 @@ mod ai;
 use ai::AI;
 mod commands;
 mod editor;
-mod harness;
 use commands::{DEBUG, commands_json, read_commands, read_server_commands, server_commands_json};
-use harness::HARNESS;
 use editor::EDITOR;
 pub(super) mod hosts;
 use hosts::{hosts_json, read_env, read_hosts, read_trimmed};

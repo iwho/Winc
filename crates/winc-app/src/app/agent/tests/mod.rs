@@ -70,7 +70,7 @@ fn click_hit(app: &mut App, predicate: impl Fn(&Hit) -> bool) {
 }
 
 mod actions;
-mod harness;
+mod bot_context;
 mod models;
 mod provider;
 mod transcript;

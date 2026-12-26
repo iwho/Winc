@@ -1552,11 +1552,11 @@ fn edit_tool_update_populates_file_change_stats_and_unified_diff() {
 }
 
 #[test]
-fn acp_injects_memory_context_as_separate_block_without_mutating_user_item() {
+fn acp_injects_context_as_separate_block_without_mutating_user_item() {
     let (wire, outbound) = std::sync::mpsc::sync_channel(16);
     let mut client = AcpClient::new(PathBuf::from("workspace"), &wire);
     client.sessions.insert("s-mem".into());
-    let ctx = crate::harness::format_memory_context("## Relevant\n- Keep adapters small.").unwrap();
+    let ctx = "<bot_system_instructions>\n## Relevant\n- Keep adapters small.\n</bot_system_instructions>".to_owned();
     let mut events = Vec::new();
     client
         .command(

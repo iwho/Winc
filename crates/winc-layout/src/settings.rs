@@ -467,24 +467,6 @@ pub enum Setting {
     AgentShowPet,
     /// 已发送用户消息折叠前的最大预览行数。
     AgentUserMessagePreviewLines,
-    /// Personal Harness 总开关。
-    HarnessEnabled,
-    /// 召回时是否包含通用 Harness 工程经验层。
-    HarnessGeneralEnabled,
-    /// 召回时是否包含个人 Harness 经验层。
-    HarnessPersonalEnabled,
-    /// 发送提示前是否自动召回相关 Harness 记忆。
-    HarnessRecallEnabled,
-    /// 回合完成后是否异步提交脱敏会话摘要以积累经验。
-    HarnessLearnEnabled,
-    /// 单次提示最多注入的 Harness 记忆条数。
-    HarnessMaxMemories,
-    /// 单次提示注入 Harness 记忆上下文的 Token 预算上限。
-    HarnessMaxTokens,
-    /// `personal-harness` CLI 可执行文件路径。
-    HarnessExecutable,
-    /// Personal Harness 仓库目录路径。
-    HarnessDir,
     /// Agent 会话判定无响应的静默时长（`agent.stallTimeout`，秒；0 表示关闭）。
     AgentStallTimeout,
     /// Agent 主内容区居中最大宽度（`agent.contentMaxWidth`，逻辑像素；0 表示不限宽）。
