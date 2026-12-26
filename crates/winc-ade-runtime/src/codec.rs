@@ -244,6 +244,15 @@ fn encode_dispatch(rec: &DispatchRecord) -> Json {
     if let Some(bot) = &rec.from_bot {
         items.push(("fromBot", jstr(bot)));
     }
+    if let Some(model) = &rec.model {
+        items.push(("model", jstr(model)));
+    }
+    if let Some(effort) = &rec.effort {
+        items.push(("effort", jstr(effort)));
+    }
+    if let Some(permissions) = &rec.permissions {
+        items.push(("permissions", jstr(permissions)));
+    }
     if let Some(summary) = &rec.summary {
         items.push(("summary", jstr(summary)));
     }
@@ -265,6 +274,9 @@ fn decode_dispatch(json: &Json) -> Result<DispatchRecord, String> {
         backend: backend_from_key(req_str(json, "backend")?),
         brief: req_str(json, "brief")?.to_owned(),
         from_bot: opt_str(json, "fromBot").map(str::to_owned),
+        model: opt_str(json, "model").map(str::to_owned),
+        effort: opt_str(json, "effort").map(str::to_owned),
+        permissions: opt_str(json, "permissions").map(str::to_owned),
         session_id: req_str(json, "sessionId")?.to_owned(),
         status: DispatchStatus::from_key(req_str(json, "status")?),
         summary: opt_str(json, "summary").map(str::to_owned),
@@ -584,6 +596,15 @@ fn encode_command(cmd: &RuntimeCommand) -> Json {
             if let Some(wt) = &req.worktree_path {
                 items.push(("worktreePath", jpath(wt)));
             }
+            if let Some(model) = &req.model {
+                items.push(("model", jstr(model)));
+            }
+            if let Some(effort) = &req.effort {
+                items.push(("effort", jstr(effort)));
+            }
+            if let Some(permissions) = &req.permissions {
+                items.push(("permissions", jstr(permissions)));
+            }
             Json::object(items)
         }
         RuntimeCommand::UpdateDispatchStatus {
@@ -744,6 +765,9 @@ fn decode_command(json: &Json) -> Result<RuntimeCommand, String> {
             brief: req_str(json, "brief")?.to_owned(),
             from_bot: opt_str(json, "fromBot").map(str::to_owned),
             worktree_path: opt_str(json, "worktreePath").map(PathBuf::from),
+            model: opt_str(json, "model").map(str::to_owned),
+            effort: opt_str(json, "effort").map(str::to_owned),
+            permissions: opt_str(json, "permissions").map(str::to_owned),
         })),
         "updateDispatchStatus" => Ok(RuntimeCommand::UpdateDispatchStatus {
             dispatch_id: req_str(json, "dispatchId")?.to_owned(),
@@ -1340,5 +1364,78 @@ mod tests {
         let huge = "a".repeat(MAX_IPC_FRAME + 1);
         assert!(decode_client_message(&huge).is_err());
         assert!(decode_server_message(&huge).is_err());
+    }
+
+    #[test]
+    fn dispatch_task_and_record_round_trip_with_optional_fields() {
+        let cmd = ClientMessage::Command(RuntimeCommand::DispatchTask(DispatchRequest {
+            repo: PathBuf::from("/repo/demo"),
+            branch: "feat/args".to_owned(),
+            backend: Backend::Codex,
+            brief: "run checks".to_owned(),
+            from_bot: Some("bot-2".to_owned()),
+            worktree_path: Some(PathBuf::from("/repo/demo.worktrees/args")),
+            model: Some("gpt-5.4".to_owned()),
+            effort: Some("high".to_owned()),
+            permissions: Some("auto".to_owned()),
+        }));
+        let line = encode_client_message(&cmd);
+        match decode_client_message(&line).expect("decode dispatchTask") {
+            ClientMessage::Command(RuntimeCommand::DispatchTask(req)) => {
+                assert_eq!(req.model.as_deref(), Some("gpt-5.4"));
+                assert_eq!(req.effort.as_deref(), Some("high"));
+                assert_eq!(req.permissions.as_deref(), Some("auto"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // 旧版 dispatchTask JSON 缺失新字段时兼容为 None。
+        let legacy_cmd = r#"{"op":"cmd","command":{"kind":"dispatchTask","repo":"/repo","branch":"b","backend":"codex","brief":"hi"}}"#;
+        match decode_client_message(legacy_cmd).expect("decode legacy dispatchTask") {
+            ClientMessage::Command(RuntimeCommand::DispatchTask(req)) => {
+                assert_eq!(req.model, None);
+                assert_eq!(req.effort, None);
+                assert_eq!(req.permissions, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // DispatchRecord 往返与旧 JSON 兼容。
+        let ev = ServerMessage::Event(RuntimeEvent::TaskDispatched(DispatchRecord {
+            id: "dispatch-8".to_owned(),
+            repo: PathBuf::from("/repo/demo"),
+            branch: "feat/args".to_owned(),
+            worktree: PathBuf::from("/repo/demo.worktrees/args"),
+            backend: Backend::Antigravity,
+            brief: "ship it".to_owned(),
+            from_bot: None,
+            model: Some("gemini-2.5-pro".to_owned()),
+            effort: Some("medium".to_owned()),
+            permissions: Some("skip".to_owned()),
+            session_id: "session-9".to_owned(),
+            status: DispatchStatus::Running,
+            summary: None,
+            created_at: 10,
+            updated_at: 11,
+        }));
+        let sline = encode_server_message(&ev);
+        match decode_server_message(&sline).expect("decode TaskDispatched") {
+            ServerMessage::Event(RuntimeEvent::TaskDispatched(rec)) => {
+                assert_eq!(rec.model.as_deref(), Some("gemini-2.5-pro"));
+                assert_eq!(rec.effort.as_deref(), Some("medium"));
+                assert_eq!(rec.permissions.as_deref(), Some("skip"));
+            }
+            other => panic!("unexpected server message: {other:?}"),
+        }
+
+        let legacy_ev = r#"{"op":"event","event":{"kind":"taskDispatched","dispatch":{"id":"dispatch-1","repo":"/r","branch":"b","worktree":"/w","backend":"codex","brief":"hi","sessionId":"session-2","status":"running","createdAt":1,"updatedAt":1}}}"#;
+        match decode_server_message(legacy_ev).expect("decode legacy TaskDispatched") {
+            ServerMessage::Event(RuntimeEvent::TaskDispatched(rec)) => {
+                assert_eq!(rec.model, None);
+                assert_eq!(rec.effort, None);
+                assert_eq!(rec.permissions, None);
+            }
+            other => panic!("unexpected server message: {other:?}"),
+        }
     }
 }

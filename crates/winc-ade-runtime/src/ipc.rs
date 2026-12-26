@@ -698,22 +698,19 @@ impl Drop for IpcTransport {
     }
 }
 
-/// Parses CLI arguments for `dispatch` and submits a `DispatchTask` over authenticated `winc-aded` IPC.
-///
-/// Supported flags:
-/// `--repo <path> --branch <name> --brief <text> [--agent <codex|claude|antigravity|opencode>] [--from-bot <id>] [--worktree <path>] [--discovery <path>]`
-///
-/// # Errors
-///
-/// Returns a user-facing error message if flags are invalid, `winc-aded` is unavailable,
-/// or the runtime rejects the dispatch request.
-pub fn run_dispatch_cli(args: &[String]) -> Result<String, String> {
+/// Parses CLI arguments for `dispatch` without connecting to `winc-aded`.
+fn parse_dispatch_cli_args(
+    args: &[String],
+) -> Result<(crate::types::DispatchRequest, Option<PathBuf>), String> {
     let mut repo: Option<PathBuf> = None;
     let mut branch: Option<String> = None;
     let mut brief: Option<String> = None;
     let mut backend = crate::types::backend_from_key("codex");
     let mut from_bot: Option<String> = None;
     let mut worktree_path: Option<PathBuf> = None;
+    let mut model: Option<String> = None;
+    let mut effort: Option<String> = None;
+    let mut permissions: Option<String> = None;
     let mut discovery_path = default_discovery_path();
 
     let mut i = 0usize;
@@ -732,6 +729,9 @@ pub fn run_dispatch_cli(args: &[String]) -> Result<String, String> {
             "--agent" => backend = crate::types::backend_from_key(&next(&mut i)?),
             "--from-bot" => from_bot = Some(next(&mut i)?),
             "--worktree" => worktree_path = Some(PathBuf::from(next(&mut i)?)),
+            "--model" => model = Some(next(&mut i)?),
+            "--effort" => effort = Some(next(&mut i)?),
+            "--permissions" => permissions = Some(parse_dispatch_permissions_flag(&next(&mut i)?)?),
             "--discovery" => discovery_path = Some(PathBuf::from(next(&mut i)?)),
             other => return Err(format!("unknown dispatch argument: {other}")),
         }
@@ -745,7 +745,34 @@ pub fn run_dispatch_cli(args: &[String]) -> Result<String, String> {
         brief: brief.ok_or_else(|| "missing --brief".to_owned())?,
         from_bot,
         worktree_path,
+        model,
+        effort,
+        permissions,
     };
+    Ok((req, discovery_path))
+}
+
+fn parse_dispatch_permissions_flag(raw: &str) -> Result<String, String> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "ask" | "auto" | "full" | "skip" => Ok(normalized),
+        other => Err(format!(
+            "invalid --permissions value '{other}': expected ask, auto, full, or skip"
+        )),
+    }
+}
+
+/// Parses CLI arguments for `dispatch` and submits a `DispatchTask` over authenticated `winc-aded` IPC.
+///
+/// Supported flags:
+/// `--repo <path> --branch <name> --brief <text> [--agent <codex|claude|antigravity|opencode>] [--from-bot <id>] [--worktree <path>] [--model <id>] [--effort <level>] [--permissions <ask|auto|full|skip>] [--discovery <path>]`
+///
+/// # Errors
+///
+/// Returns a user-facing error message if flags are invalid, `winc-aded` is unavailable,
+/// or the runtime rejects the dispatch request.
+pub fn run_dispatch_cli(args: &[String]) -> Result<String, String> {
+    let (req, discovery_path) = parse_dispatch_cli_args(args)?;
 
     let discovery =
         discovery_path.ok_or_else(|| "cannot resolve winc-aded.json path".to_owned())?;
@@ -1305,5 +1332,71 @@ mod tests {
         assert!(owner.is_connected());
         owner.shutdown();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_dispatch_cli_args_supports_optional_flags_and_validates_permissions() {
+        let full: Vec<String> = [
+            "--repo",
+            "/repo/demo",
+            "--branch",
+            "feat/x",
+            "--brief",
+            "do work",
+            "--agent",
+            "antigravity",
+            "--from-bot",
+            "bot-2",
+            "--worktree",
+            "/repo/wt",
+            "--model",
+            "gemini-2.5-pro",
+            "--effort",
+            "high",
+            "--permissions",
+            "skip",
+            "--discovery",
+            "/tmp/d.json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let (req, disc) = parse_dispatch_cli_args(&full).expect("parse full args");
+        assert_eq!(req.model.as_deref(), Some("gemini-2.5-pro"));
+        assert_eq!(req.effort.as_deref(), Some("high"));
+        assert_eq!(req.permissions.as_deref(), Some("skip"));
+        assert_eq!(disc, Some(PathBuf::from("/tmp/d.json")));
+
+        // Backward compatible with old commands missing new flags.
+        let legacy: Vec<String> = ["--repo", "/repo", "--branch", "b", "--brief", "hi"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let (req_old, _) = parse_dispatch_cli_args(&legacy).expect("parse legacy args");
+        assert_eq!(req_old.model, None);
+        assert_eq!(req_old.effort, None);
+        assert_eq!(req_old.permissions, None);
+
+        // Invalid --permissions value yields a clear error.
+        let bad: Vec<String> = [
+            "--repo",
+            "/repo",
+            "--branch",
+            "b",
+            "--brief",
+            "hi",
+            "--permissions",
+            "yolo",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let err = parse_dispatch_cli_args(&bad).expect_err("should reject invalid permissions");
+        assert!(err.contains("--permissions"), "error was: {err}");
+        assert!(err.contains("yolo"), "error was: {err}");
+        assert!(
+            err.contains("ask, auto, full, or skip"),
+            "error was: {err}"
+        );
     }
 }

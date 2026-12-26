@@ -234,6 +234,12 @@ pub enum ShellAgentAction {
         backend_key: String,
         /// 派发任务说明（会话就绪后自动作为首轮输入发出）。
         brief: String,
+        /// 可选模型 ID（透传至新会话并写入 `agent_session_preferences`）。
+        model: Option<String>,
+        /// 可选推理强度（透传至新会话并写入 `agent_session_preferences`）。
+        effort: Option<String>,
+        /// 可选权限模式（`"ask"` / `"auto"` / `"full"` / `"skip"`）。
+        permissions: Option<String>,
     },
     /// 隐藏原生 `winc-agent` 面板（例如切换到收件箱视图时）。
     Hide,

@@ -895,6 +895,10 @@ pub(crate) struct PendingDispatch {
     pub(crate) dispatch_id: String,
     pub(crate) title: String,
     pub(crate) brief: String,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
+    pub(crate) permissions: Option<PermissionMode>,
+    pub(crate) skip_permissions: Option<bool>,
 }
 
 pub(crate) struct SessionTabItem {

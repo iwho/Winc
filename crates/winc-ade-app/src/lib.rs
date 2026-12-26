@@ -642,6 +642,9 @@ impl WincAdeShell {
             path: rec.worktree,
             backend_key: rec.backend.key().to_owned(),
             brief: rec.brief,
+            model: rec.model,
+            effort: rec.effort,
+            permissions: rec.permissions,
         });
     }
 

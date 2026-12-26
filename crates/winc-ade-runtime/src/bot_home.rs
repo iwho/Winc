@@ -775,11 +775,12 @@ fn render_dispatch_skill_md(rec: &BotRecord) -> String {
          当你需要并行修改代码或把重任务交给隔离分支执行时，不要直接改动主分支，\n\
          而是通过已鉴权的 `winc-ade` / `winc-aded` IPC 派发隔离 Worktree Worker：\n\n\
          ```text\n\
-         winc-ade dispatch --repo <repo-path> --branch <branch> [--worktree <existing-path>] --agent <codex|claude|antigravity|opencode> --from-bot {bot_id} --brief \"<自包含任务说明与验收标准>\"\n\
+         winc-ade dispatch --repo <repo-path> --branch <branch> [--worktree <existing-path>] --agent <codex|claude|antigravity|opencode> [--model <id>] [--effort <level>] [--permissions <ask|auto|full|skip>] --from-bot {bot_id} --brief \"<自包含任务说明与验收标准>\"\n\
          ```\n\n\
          说明：\n\
          - 任务 brief 必须自包含（目标、边界、验证命令），Worker 不会继承你的聊天记录。\n\
          - 传入 `--worktree <existing-path>` 可直接复用已有工作树；省略时按仓库与分支创建新工作树。\n\
+         - 可选 `--model <id>`、`--effort <level>` 与 `--permissions <ask|auto|full|skip>` 用于覆盖 Worker 会话的默认模型、推理强度与权限模式（`skip` 对应免审批跳过权限）。\n\
          - Worker 完成或失败后会先写入 Winc ADE `Inbox`（即使本会话已关闭也不丢结果）。\n\
          - 执行前需确保 `winc-ade`（默认已在单进程内自动启动回环 IPC）或独立 `winc-aded` 正在运行（发现文件位于默认 `winc-aded.json`）。\n",
         bot_id = rec.id

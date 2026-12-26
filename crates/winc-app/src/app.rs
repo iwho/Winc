@@ -1633,6 +1633,9 @@ impl App {
                     path,
                     backend_key,
                     brief,
+                    model,
+                    effort,
+                    permissions,
                 } => {
                     self.dispatch_shell_session(
                         path,
@@ -1641,6 +1644,9 @@ impl App {
                         title,
                         brief,
                         restore,
+                        model,
+                        effort,
+                        permissions,
                     );
                 }
                 crate::shell::ShellAgentAction::Hide => {
