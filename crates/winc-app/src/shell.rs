@@ -137,8 +137,10 @@ pub struct ShellAgentSession {
     pub id: String,
     /// 会话标题（可能为空）。
     pub title: String,
-    /// 是否为当前选中会话。
+    /// 是否为当前前台唯一高亮会话。
     pub active: bool,
+    /// 是否为其所属工作树面板内当前选中的标签（工作树停放时仍保持）。
+    pub selected_in_worktree: bool,
     /// 是否正在运行。
     pub running: bool,
     /// 是否等待审批或用户输入。
