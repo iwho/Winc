@@ -176,8 +176,9 @@ agent-image-unsupported = This agent does not accept image attachments.
 
 agent-no-antigravity = Install Antigravity CLI from antigravity.google/docs/cli-tutorial and add agy to PATH.
 agent-antigravity-login = Run agy acp --login in a terminal, then select Reconnect.
+agent-permission-mode-instant = Applies immediately
 agent-antigravity-skip-permissions = Full auto (skip approvals)
-agent-antigravity-skip-permissions-detail = Reconnect agy with --dangerously-skip-permissions to auto-approve tool permission requests.
+agent-antigravity-skip-permissions-detail = Separate process pool (--dangerously-skip-permissions): reconnects current session and auto-allows allow_once without clearing other tabs.
 agent-no-opencode = Install OpenCode CLI and add opencode to PATH.
 agent-opencode-login = Run opencode auth login in a terminal, then select Reconnect.
 agent-backend-login = Sign in to { $name } in a terminal, then select Reconnect.

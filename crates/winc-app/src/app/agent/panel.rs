@@ -2153,6 +2153,32 @@ impl Panel {
         }
     }
 
+    /// 切换 Antigravity `skip_permissions` 独立进程池前的清理，不动其他会话状态与 `catalog`。
+    pub(crate) fn prepare_permission_pool_switch(&mut self) {
+        self.permissions_open = false;
+        self.worktree_open = false;
+        self.auto_resume_request = None;
+        self.opening = None;
+        self.preload_requests.clear();
+        self.follow_up_opening = None;
+        self.follow_up_failed = false;
+    }
+
+    /// 绑定新的 Antigravity `skip_permissions` 进程池 `provider`，仅重置当前目标会话的 `loaded`
+    /// 以触发 `Event::Ready` 自动恢复；保留 `catalog` 及其他会话的 `loaded`/`transcript`/`draft`/`queue`。
+    pub(crate) fn finish_permission_pool_switch(&mut self, provider: Box<dyn AgentProvider>) {
+        self.provider = Some(provider);
+        self.connection = Connection::Connecting;
+        self.connecting_since = Some(Instant::now());
+        self.error = None;
+        if let Some(selected) = self.selected.clone()
+            && let Some(session) = self.conversations.get_mut(&selected)
+        {
+            session.loaded = false;
+            session.older_request = None;
+        }
+    }
+
     /// 强制断开当前后端连接并记录重试上下文，随后由调用方重新建立连接。
     pub(crate) fn prepare_force_reconnect(&mut self) {
         let mut pending_retry = None;

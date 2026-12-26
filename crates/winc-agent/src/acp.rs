@@ -112,6 +112,7 @@ pub(crate) struct AcpClient<'a> {
     next_approval: u64,
     elicitations: HashMap<u64, PendingElicitation>,
     next_elicitation: u64,
+    skip_permissions: bool,
 }
 
 impl<'a> AcpClient<'a> {
@@ -138,7 +139,13 @@ impl<'a> AcpClient<'a> {
             next_approval: 0,
             elicitations: HashMap::new(),
             next_elicitation: 0,
+            skip_permissions: false,
         }
+    }
+
+    pub(crate) fn with_skip_permissions(mut self, skip_permissions: bool) -> Self {
+        self.skip_permissions = skip_permissions;
+        self
     }
 
     pub(crate) fn initialize(&self) -> Result<(), Failure> {
@@ -471,6 +478,25 @@ impl<'a> AcpClient<'a> {
                     choices.push((decision, id.to_owned()));
                 }
             }
+        }
+        // Orca fullAccessAnswersRequests parity: even when launched with
+        // `--dangerously-skip-permissions`, `agy acp` may still emit
+        // `session/request_permission` for sensitive/outside-workspace paths.
+        // Auto-answer with the first `allow_once` option; fall back to the
+        // normal approval prompt if no `allow_once` option is offered.
+        if self.skip_permissions
+            && let Some((_, option_id)) = choices
+                .iter()
+                .find(|(decision, _)| *decision == ApprovalDecision::Accept)
+        {
+            self.permission_response(
+                &wire_id,
+                json!({"outcome":"selected","optionId":option_id}),
+            )?;
+            if let Some(turn) = self.turns.get_mut(session) {
+                turn.last_activity = Instant::now();
+            }
+            return Ok(());
         }
         let tool = &params["toolCall"];
         let name = tool["title"]
