@@ -59,23 +59,34 @@ impl Panel {
                     self.next_session_order = self.next_session_order.max(assigned);
                     assigned
                 };
-                let conversation = self
-                    .conversations
-                    .entry(key.clone())
-                    .or_insert_with(|| {
-                        let mut conv = Conversation::new(session.clone());
-                        conv.order = order;
-                        conv
-                    });
+                let conversation = self.conversations.entry(key.clone()).or_insert_with(|| {
+                    let mut conv = Conversation::new(session.clone());
+                    conv.order = order;
+                    conv
+                });
                 conversation.loaded = true;
                 conversation.older_cursor = older_cursor;
                 conversation.history_trimmed = None;
                 conversation.session = session;
+                let dispatched = if is_new && self.dispatch_opening {
+                    self.dispatch_opening = false;
+                    self.dispatch_queue.pop_front()
+                } else {
+                    None
+                };
                 if is_new {
-                    conversation.bot_id = self.pending_bot_id.take();
-                    if self.pending_system_prompt.is_some() {
-                        conversation.system_prompt = self.pending_system_prompt.take();
-                        conversation.system_prompt_sent = false;
+                    if let Some(dispatch) = &dispatched {
+                        conversation.dispatch_id = Some(dispatch.dispatch_id.clone());
+                        if !dispatch.title.trim().is_empty() {
+                            conversation.session.title = dispatch.title.clone();
+                        }
+                        conversation.system_prompt_sent = true;
+                    } else {
+                        conversation.bot_id = self.pending_bot_id.take();
+                        if self.pending_system_prompt.is_some() {
+                            conversation.system_prompt = self.pending_system_prompt.take();
+                            conversation.system_prompt_sent = false;
+                        }
                     }
                     if self.capabilities.plan_mode {
                         conversation.plan_mode = self.default_plan_mode;
@@ -188,7 +199,7 @@ impl Panel {
                     return;
                 }
                 self.touch_conversation(&key);
-                self.select(key);
+                self.select(key.clone());
                 self.limit_transcripts();
                 if std::mem::take(&mut self.deferred_discover) {
                     self.refresh_history();
@@ -203,7 +214,24 @@ impl Panel {
                     }
                 }
                 self.prewarm_unloaded_tabs();
-                if send && !defer_send {
+                if let Some(dispatch) = dispatched {
+                    self.send_message(
+                        &key,
+                        QueuedMessage {
+                            text: dispatch.brief,
+                            attachments: Vec::new(),
+                            images: Vec::new(),
+                        },
+                        None,
+                    );
+                    if !self.dispatch_queue.is_empty()
+                        && self.connection == Connection::Ready
+                        && self.opening.is_none()
+                    {
+                        self.dispatch_opening = true;
+                        self.new_conversation(false);
+                    }
+                } else if send && !defer_send {
                     self.send();
                 } else {
                     self.maybe_complete_pending_retry();

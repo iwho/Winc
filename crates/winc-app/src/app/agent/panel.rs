@@ -105,6 +105,8 @@ pub(crate) struct Conversation {
     pub(crate) older_cursor: Option<String>,
     pub(crate) older_request: Option<u64>,
     pub(crate) finished: Option<TurnKey>,
+    /// 仅记录本进程收到的成功结束事件，恢复历史不产生提醒。
+    pub(crate) completed_at: Option<Instant>,
     pub(crate) changes: BTreeMap<PathBuf, editor::Change>,
     pub(crate) change_turn: Option<TurnKey>,
     pub(crate) turn_changes: HashMap<TurnKey, BTreeMap<PathBuf, editor::Change>>,
@@ -128,6 +130,8 @@ pub(crate) struct Conversation {
     pub(crate) system_prompt: Option<String>,
     /// 该会话是否已注入或跳过 Bot 系统提示词（恢复的历史会话或已发出首轮后置为 `true`）。
     pub(crate) system_prompt_sent: bool,
+    /// 关联的派工记录 ID（由外壳 `DispatchSession` 后台创建时写入，标题被改写后仍可追踪）。
+    pub(crate) dispatch_id: Option<String>,
     /// 输入框上方常驻任务进度卡片是否展开。
     pub(crate) task_dock_open: bool,
 }
@@ -180,6 +184,7 @@ impl Conversation {
             older_cursor: None,
             older_request: None,
             finished: None,
+            completed_at: None,
             changes: BTreeMap::new(),
             change_turn: None,
             turn_changes: HashMap::new(),
@@ -197,6 +202,7 @@ impl Conversation {
             history_trimmed: None,
             order: 0,
             bot_id: None,
+            dispatch_id: None,
             system_prompt: None,
             system_prompt_sent: false,
             task_dock_open: true,
@@ -281,14 +287,34 @@ fn contains_at_mention(text: &str, name: &str) -> bool {
     while let Some(rel) = text[search..].find(&needle) {
         let start = search + rel;
         let end = start + needle.len();
-        let prev_ok = text[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[' | '{' | ',' | '，' | '、' | ':' | '：' | ';' | '；'));
-        let next_ok = text[end..]
-            .chars()
-            .next()
-            .is_none_or(|c| c.is_whitespace() || matches!(c, ')' | ']' | '}' | ',' | '.' | '!' | '?' | '，' | '。' | '！' | '？' | ':' | '：' | ';' | '；' | '、'));
+        let prev_ok = text[..start].chars().next_back().is_none_or(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '(' | '[' | '{' | ',' | '，' | '、' | ':' | '：' | ';' | '；'
+                )
+        });
+        let next_ok = text[end..].chars().next().is_none_or(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ')' | ']'
+                        | '}'
+                        | ','
+                        | '.'
+                        | '!'
+                        | '?'
+                        | '，'
+                        | '。'
+                        | '！'
+                        | '？'
+                        | ':'
+                        | '：'
+                        | ';'
+                        | '；'
+                        | '、'
+                )
+        });
         if prev_ok && next_ok {
             return true;
         }
@@ -709,6 +735,10 @@ pub(crate) struct Panel {
     pub(crate) preload_requests: HashMap<u64, String>,
     /// 草稿标签在连接或建会话完成前按下发送时，暂存标志并在 `SessionOpened` 后立即发出。
     pub(crate) send_when_opened: bool,
+    /// 待在后台创建的派工会话队列（队首对应当前在途的派工新建请求）。
+    pub(crate) dispatch_queue: std::collections::VecDeque<PendingDispatch>,
+    /// 当前在途（或连接就绪后将发起）的新建请求是否属于队首派工。
+    pub(crate) dispatch_opening: bool,
     pub(crate) catalog: Catalog,
     pub(crate) default_model: Option<String>,
     pub(crate) default_effort: Option<String>,
@@ -806,6 +836,8 @@ impl Panel {
             deferred_discover: false,
             preload_requests: HashMap::new(),
             send_when_opened: false,
+            dispatch_queue: std::collections::VecDeque::new(),
+            dispatch_opening: false,
             catalog: Catalog::default(),
             default_model: None,
             default_effort: None,
@@ -837,8 +869,7 @@ impl Panel {
     }
 }
 
-static GLOBAL_SESSION_ORDER: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(1);
+static GLOBAL_SESSION_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub(crate) fn next_global_session_order() -> u64 {
     GLOBAL_SESSION_ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -850,8 +881,17 @@ pub(crate) fn bump_global_session_order(order: u64) {
     GLOBAL_SESSION_ORDER.fetch_max(next, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// 待在后台创建的派工会话（收到 `Ready` 后发 `NewSession`，收到 `SessionOpened` 后自动发 `brief`）。
+#[derive(Debug, Clone)]
+pub(crate) struct PendingDispatch {
+    pub(crate) dispatch_id: String,
+    pub(crate) title: String,
+    pub(crate) brief: String,
+}
+
 pub(crate) struct SessionTabItem {
     pub(crate) bot_id: Option<String>,
+    pub(crate) dispatch_id: Option<String>,
     pub(crate) backend: Backend,
     pub(crate) id: String,
     pub(crate) title: String,
@@ -859,6 +899,7 @@ pub(crate) struct SessionTabItem {
     pub(crate) running: bool,
     pub(crate) waiting: bool,
     pub(crate) failed: bool,
+    pub(crate) completed_at: Option<Instant>,
     pub(crate) order: u64,
 }
 
@@ -885,6 +926,7 @@ impl Panel {
                 };
                 out.push(SessionTabItem {
                     bot_id: conv.bot_id.clone(),
+                    dispatch_id: conv.dispatch_id.clone(),
                     backend: panel.backend,
                     id: id.clone(),
                     title,
@@ -892,6 +934,7 @@ impl Panel {
                     running,
                     waiting,
                     failed,
+                    completed_at: conv.completed_at,
                     order: conv.order,
                 });
             }
@@ -913,12 +956,14 @@ impl Panel {
                 out.push(SessionTabItem {
                     backend: panel.backend,
                     bot_id: panel.pending_bot_id.clone(),
+                    dispatch_id: None,
                     id: format!("__pending__:{}", panel.backend.key()),
                     title,
                     active: is_active_backend && panel.selected.is_none(),
                     running: panel.connection != Connection::Ready || panel.opening.is_some(),
                     waiting: false,
                     failed: false,
+                    completed_at: None,
                     order: panel
                         .pending_session_order
                         .unwrap_or_else(|| max_order.saturating_add(1)),
@@ -1035,7 +1080,11 @@ impl Panel {
         }
     }
 
-    pub(super) fn tick_scrollbars(&mut self, now: Instant, animate: bool) -> (Option<Instant>, bool) {
+    pub(super) fn tick_scrollbars(
+        &mut self,
+        now: Instant,
+        animate: bool,
+    ) -> (Option<Instant>, bool) {
         let (mut next_wake, mut needs_redraw) = self.scrollbar.tick(now, animate);
         if let Some(chat) = self.transcript() {
             for scroll in chat.tool_box_scrolls.values_mut() {
@@ -1819,7 +1868,7 @@ impl Panel {
         self.send_message(&session_id, self.draft_message(), None);
     }
 
-    fn send_message(&mut self, session_id: &str, draft: QueuedMessage, queue_index: Option<usize>) {
+    pub(super) fn send_message(&mut self, session_id: &str, draft: QueuedMessage, queue_index: Option<usize>) {
         let Some(session) = self.conversations.get(session_id) else {
             return;
         };

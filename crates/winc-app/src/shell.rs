@@ -127,6 +127,8 @@ pub struct ShellBotMention {
 pub struct ShellAgentSession {
     /// 所属 Bot ID，普通工作区会话为空。
     pub bot_id: Option<String>,
+    /// 关联的派工记录 ID（外壳 `DispatchSession` 后台创建时写入）。
+    pub dispatch_id: Option<String>,
     /// 会话所属工作树根目录。
     pub worktree: PathBuf,
     /// 客户端后端标识（`"codex"` / `"claude"` / `"antigravity"` / `"opencode"`）。
@@ -143,6 +145,8 @@ pub struct ShellAgentSession {
     pub waiting: bool,
     /// 最近一轮是否失败或中断。
     pub failed: bool,
+    /// 最近一次实时任务成功结束的时刻，不含历史回放。
+    pub completed_at: Option<std::time::Instant>,
     /// 创建/访问顺序号（越大越新）。
     pub order: u64,
 }
@@ -213,6 +217,21 @@ pub enum ShellAgentAction {
         backend_key: String,
         /// 可选 Bot 系统/角色上下文（`SOUL.md` + 内置 `MEMORY.md` 召回 + Skills，仅在新会话首轮前置注入）。
         system_prompt: Option<String>,
+    },
+    /// 后台在指定工作树下创建真实会话并自动发送派工提示词（不强行切换当前前台视图）。
+    DispatchSession {
+        /// 派工记录 ID（用于外壳追踪完成状态）。
+        dispatch_id: String,
+        /// 展示标题（如 `[bot-2] winc-ade`）。
+        title: String,
+        /// 新建前需要恢复的历史标签。
+        restore: Vec<ShellSavedTab>,
+        /// 目标工作树根目录。
+        path: PathBuf,
+        /// 客户端后端标识（`"codex"` / `"claude"` / `"antigravity"` / `"opencode"`）。
+        backend_key: String,
+        /// 派发任务说明（会话就绪后自动作为首轮输入发出）。
+        brief: String,
     },
     /// 隐藏原生 `winc-agent` 面板（例如切换到收件箱视图时）。
     Hide,

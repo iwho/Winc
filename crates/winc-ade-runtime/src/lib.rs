@@ -19,13 +19,14 @@ use std::sync::Arc;
 pub use bot_home::{
     BotHomePaths, BotMemoryError, BotMemoryRecall, DEFAULT_BOT_MEMORY_MAX_ITEMS,
     DEFAULT_BOT_MEMORY_MAX_TOKENS, MemoryWriteResult, append_bot_memory, build_bot_context,
-    check_text_sensitive, default_bots_root, ensure_bot_home, estimate_tokens, forget_bot_memory,
-    list_bot_skills, read_bot_soul, recall_bot_memory,
+    build_bot_context_with_workspaces, check_text_sensitive, default_bots_root, ensure_bot_home,
+    estimate_tokens, forget_bot_memory, format_workspace_context, list_bot_skills, read_bot_soul,
+    recall_bot_memory,
 };
 
 pub use ipc::{
     DISCOVERY_VERSION, DaemonHandle, DaemonServer, DiscoveryRecord, EmbeddedIpcHandle,
-    IpcTransport, default_discovery_path, read_discovery, run_dispatch_cli,
+    IpcTransport, default_discovery_path, read_discovery, run_dispatch_cli, run_workspaces_cli,
 };
 pub use quota::{
     AgentQuotaSnapshot, QuotaBucket, format_countdown, format_window_label, parse_agy_usage_json,

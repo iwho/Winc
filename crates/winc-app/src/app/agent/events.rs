@@ -34,6 +34,9 @@ impl Panel {
                         if self.pending_new_session {
                             self.pending_new_session = false;
                             self.new_conversation(send_queued);
+                        } else if !self.dispatch_queue.is_empty() && self.opening.is_none() {
+                            self.dispatch_opening = true;
+                            self.new_conversation(false);
                         } else if let Some(selected) = self.selected.clone() {
                             self.choose(selected);
                             self.auto_resume_request = self
@@ -54,7 +57,8 @@ impl Panel {
                         self.discover();
                         if self.backend == Backend::Codex {
                             self.rate_limits_request = self.submit(Command::RateLimits);
-                            self.rate_limits_refresh = Some(Instant::now() + Duration::from_secs(60));
+                            self.rate_limits_refresh =
+                                Some(Instant::now() + Duration::from_secs(60));
                         }
                     }
                 }
@@ -218,6 +222,7 @@ impl Panel {
                     session.last_activity = None;
                     session.turn_has_output = false;
                     if status == TurnStatus::Completed {
+                        session.completed_at = Some(Instant::now());
                         session.last_submission = None;
                     }
                     session.status = Some(status);

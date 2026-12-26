@@ -1215,10 +1215,7 @@ impl App {
             } else {
                 status.operation.map(|op| {
                     let operation = op.label();
-                    winc_i18n::t!(
-                        "workspace-status-branch-operation",
-                        operation = operation
-                    )
+                    winc_i18n::t!("workspace-status-branch-operation", operation = operation)
                 })
             };
         }
@@ -1445,9 +1442,14 @@ impl App {
         if let Some(tools) = self.shell_meta.tools_rect {
             self.panels.sidebar.visible = true;
             self.layout.sidebar = tools;
-            self.layout.sidebar_button =
-                Rect::new(tools.x + 8.0, tools.y + (TOP_BAR - BUTTON) * 0.5, 0.0, BUTTON);
-            self.layout.sidebar_header = Rect::new(tools.x, tools.y + TOP_BAR, tools.w, SIDEBAR_HEADER);
+            self.layout.sidebar_button = Rect::new(
+                tools.x + 8.0,
+                tools.y + (TOP_BAR - BUTTON) * 0.5,
+                0.0,
+                BUTTON,
+            );
+            self.layout.sidebar_header =
+                Rect::new(tools.x, tools.y + TOP_BAR, tools.w, SIDEBAR_HEADER);
             self.layout.tree = Rect::new(
                 tools.x,
                 self.layout.sidebar_header.bottom(),
@@ -1623,6 +1625,23 @@ impl App {
                         self.restore_shell_tabs(path.clone(), restore);
                     }
                     self.new_shell_session(path, &backend_key, system_prompt, bot_id);
+                }
+                crate::shell::ShellAgentAction::DispatchSession {
+                    dispatch_id,
+                    title,
+                    restore,
+                    path,
+                    backend_key,
+                    brief,
+                } => {
+                    self.dispatch_shell_session(
+                        path,
+                        &backend_key,
+                        dispatch_id,
+                        title,
+                        brief,
+                        restore,
+                    );
                 }
                 crate::shell::ShellAgentAction::Hide => {
                     self.hide_shell_agent();

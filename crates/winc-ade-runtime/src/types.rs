@@ -726,6 +726,17 @@ pub enum RuntimeCommand {
     SaveBots(Vec<BotRecord>),
     /// 由 Bot 或 CLI 派发隔离 Worktree Worker 任务（完成后先落盘 Inbox 再推送事件）。
     DispatchTask(DispatchRequest),
+    /// GUI 宿主在真实线程完成或失败时回写派工状态（同步落盘与 Inbox）。
+    UpdateDispatchStatus {
+        /// 派工记录 ID。
+        dispatch_id: String,
+        /// 新状态。
+        status: DispatchStatus,
+        /// 可选摘要。
+        summary: Option<String>,
+        /// 宿主真实客户端会话 ID（宿主托管模式下回填到派工记录的 session_id）。
+        provider_session_id: Option<String>,
+    },
     /// 优雅停止运行时并落盘状态。
     Shutdown,
 }

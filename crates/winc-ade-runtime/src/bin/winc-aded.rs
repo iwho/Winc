@@ -15,6 +15,18 @@ fn main() {
     let mut discovery_path = default_discovery_path();
 
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.first().map(String::as_str) == Some("workspaces") {
+        match winc_ade_runtime::run_workspaces_cli(&raw_args[1..]) {
+            Ok(json) => {
+                println!("{json}");
+                return;
+            }
+            Err(err) => {
+                eprintln!("winc-aded workspaces: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
     if raw_args.first().map(String::as_str) == Some("dispatch") {
         match winc_ade_runtime::run_dispatch_cli(&raw_args[1..]) {
             Ok(json) => {
@@ -49,7 +61,10 @@ fn main() {
     }
 
     let server = match DaemonServer::bind(
-        RuntimeConfig { state_path },
+        RuntimeConfig {
+            state_path,
+            ..RuntimeConfig::default()
+        },
         discovery_path,
         Arc::new(DefaultProviderFactory),
     ) {

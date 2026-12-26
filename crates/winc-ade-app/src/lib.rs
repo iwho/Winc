@@ -19,7 +19,7 @@ use winc_ade_runtime::{
     AgentQuotaSnapshot, Backend, BotHomePaths, BotRecord, ElicitationResponse, EmbeddedIpcHandle,
     PermissionMode, QuotaBucket, RuntimeClient, RuntimeCommand, RuntimeConfig, RuntimeEvent,
     RuntimeSnapshot, SavedAgentTab, UiPreferences, ade_state_path, backend_from_key,
-    build_bot_context, default_bots_root, default_discovery_path, ensure_bot_home,
+    build_bot_context_with_workspaces, default_bots_root, default_discovery_path, ensure_bot_home,
     format_window_label, probe_agy_quota,
 };
 use winc_app::shell::{
@@ -92,6 +92,32 @@ fn next_free_bot_color(existing: &[BotRecord]) -> u8 {
         .unwrap_or(start) as u8
 }
 
+fn unread_worktrees<'a>(
+    viewed: &mut BTreeMap<PathBuf, Instant>,
+    sessions: &'a [ShellAgentSession],
+    active: Option<&Path>,
+) -> BTreeSet<&'a Path> {
+    let mut unread = BTreeSet::new();
+    for session in sessions {
+        let Some(done) = session.completed_at else {
+            continue;
+        };
+        if session.bot_id.is_some() {
+            continue;
+        }
+        let path = session.worktree.as_path();
+        if viewed.get(path).is_some_and(|seen| *seen >= done) {
+            continue;
+        }
+        if active == Some(path) {
+            viewed.insert(path.to_owned(), done);
+        } else {
+            unread.insert(path);
+        }
+    }
+    unread
+}
+
 fn bot_entry_from_record(rec: &BotRecord) -> BotEntry {
     let preview = if rec.system_prompt.trim().is_empty() {
         format!("默认客户端：{}", rec.backend.name())
@@ -118,9 +144,12 @@ fn ensure_bot_workspace(rec: &BotRecord) -> BotHomePaths {
     })
 }
 
-fn bot_session_context(rec: &BotRecord) -> Option<String> {
+fn bot_session_context(
+    rec: &BotRecord,
+    snapshot: Option<&RuntimeSnapshot>,
+) -> Option<String> {
     let paths = ensure_bot_workspace(rec);
-    build_bot_context(&paths, &rec.system_prompt, None, rec.memory_enabled)
+    build_bot_context_with_workspaces(&paths, &rec.system_prompt, None, rec.memory_enabled, snapshot)
 }
 
 fn open_dir_in_os(dir: &Path) {
@@ -177,6 +206,7 @@ pub struct WincAdeShell {
     last_persisted_tabs: Vec<SavedAgentTab>,
     restored_worktrees: BTreeSet<PathBuf>,
     seen_live_worktrees: BTreeSet<PathBuf>,
+    viewed_completions: BTreeMap<PathBuf, Instant>,
     dragging_divider: Option<DragDivider>,
     hover_divider: Option<DragDivider>,
     focus: FocusTarget,
@@ -212,7 +242,20 @@ pub struct WincAdeShell {
     agy_probe_tx: mpsc::Sender<Result<AgentQuotaSnapshot, String>>,
     agy_probe_rx: mpsc::Receiver<Result<AgentQuotaSnapshot, String>>,
     last_git_panel_cut: f32,
+    /// 待下发给宿主 `winc-app` 创建真实 thread 的派工记录队列。
+    pending_dispatches: std::collections::VecDeque<winc_ade_runtime::DispatchRecord>,
+    /// 已下发给宿主的派工跟踪状态（`dispatch_id -> DispatchTrack`）。
+    active_host_dispatches: BTreeMap<String, DispatchTrack>,
     last_frame_bg: cpui_render::Color,
+}
+
+#[derive(Debug, Clone)]
+struct DispatchTrack {
+    last_running: bool,
+    last_failed: bool,
+    reported_terminal: bool,
+    branch: String,
+    from_bot: Option<String>,
 }
 
 fn resolve_ipc_enabled(pref: bool) -> bool {
@@ -249,6 +292,7 @@ impl WincAdeShell {
         let wake_for_runtime = wake.clone();
         let config = RuntimeConfig {
             state_path: ade_state_path(),
+            host_managed_dispatch: true,
         };
         let runtime = RuntimeClient::start_in_process(config, move || {
             wake_for_runtime.wake();
@@ -351,6 +395,7 @@ impl WincAdeShell {
             last_persisted_tabs,
             restored_worktrees: BTreeSet::new(),
             seen_live_worktrees: BTreeSet::new(),
+            viewed_completions: BTreeMap::new(),
             dragging_divider: None,
             hover_divider: None,
             focus: FocusTarget::None,
@@ -386,6 +431,8 @@ impl WincAdeShell {
             agy_probe_tx,
             agy_probe_rx,
             last_git_panel_cut: 0.0,
+            pending_dispatches: std::collections::VecDeque::new(),
+            active_host_dispatches: BTreeMap::new(),
             last_frame_bg: cpui_render::Color::hex(0x161616),
         }
     }
@@ -566,13 +613,119 @@ impl WincAdeShell {
             .cloned()
             .collect();
         for (_wt, mut items) in live_by_wt {
-            items.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.session_id.cmp(&b.session_id)));
+            items.sort_by(|a, b| {
+                a.order
+                    .cmp(&b.order)
+                    .then_with(|| a.session_id.cmp(&b.session_id))
+            });
             next.extend(items);
         }
-        next.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.session_id.cmp(&b.session_id)));
+        next.sort_by(|a, b| {
+            a.order
+                .cmp(&b.order)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
         if next != self.saved_agent_tabs {
             self.saved_agent_tabs = next;
             self.save_agent_tabs_if_dirty();
+        }
+    }
+
+    fn flush_pending_dispatches(&mut self, ctx: &mut HostContext<'_>) {
+        if ctx.actions.agent_action.is_some() {
+            return;
+        }
+        let Some(rec) = self.pending_dispatches.pop_front() else {
+            return;
+        };
+        let restore = if self.restored_worktrees.contains(&rec.worktree) {
+            Vec::new()
+        } else {
+            self.restored_worktrees.insert(rec.worktree.clone());
+            self.saved_agent_tabs
+                .iter()
+                .filter(|t| t.worktree == rec.worktree)
+                .map(|t| ShellSavedTab {
+                    bot_id: t.bot_id.clone(),
+                    backend_key: t.backend.key().to_owned(),
+                    session_id: t.session_id.clone(),
+                    title: t.title.clone(),
+                    active: t.active,
+                    order: t.order,
+                })
+                .collect()
+        };
+        let label_prefix = rec
+            .from_bot
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("派工");
+        let title = format!("[{label_prefix}] {}", rec.branch);
+        self.active_host_dispatches.insert(
+            rec.id.clone(),
+            DispatchTrack {
+                last_running: false,
+                last_failed: false,
+                reported_terminal: false,
+                branch: rec.branch,
+                from_bot: rec.from_bot,
+            },
+        );
+        ctx.actions.agent_action = Some(ShellAgentAction::DispatchSession {
+            dispatch_id: rec.id,
+            title,
+            restore,
+            path: rec.worktree,
+            backend_key: rec.backend.key().to_owned(),
+            brief: rec.brief,
+        });
+    }
+
+    fn poll_host_dispatches(&mut self, live: &[ShellAgentSession]) {
+        let mut updates = Vec::new();
+        for (dispatch_id, track) in &mut self.active_host_dispatches {
+            if track.reported_terminal {
+                continue;
+            }
+            let Some(session) = live
+                .iter()
+                .find(|s| s.dispatch_id.as_deref() == Some(dispatch_id.as_str()))
+            else {
+                continue;
+            };
+            if session.running {
+                track.last_running = true;
+            }
+            let provider_id = (!session.id.starts_with("__pending__:")).then(|| session.id.clone());
+            let from = track.from_bot.as_deref().unwrap_or("Bot");
+            if session.failed && !track.last_failed {
+                track.last_failed = true;
+                track.reported_terminal = true;
+                updates.push((
+                    dispatch_id.clone(),
+                    winc_ade_runtime::DispatchStatus::Failed,
+                    format!("派工 {dispatch_id}（来自 {from}）执行失败：{}", track.branch),
+                    provider_id,
+                ));
+            } else if track.last_running && !session.running && !session.waiting {
+                track.reported_terminal = true;
+                updates.push((
+                    dispatch_id.clone(),
+                    winc_ade_runtime::DispatchStatus::Completed,
+                    format!("派工 {dispatch_id}（来自 {from}）已完成，分支 {}", track.branch),
+                    provider_id,
+                ));
+            }
+        }
+        for (dispatch_id, status, summary, provider_session_id) in updates {
+            let _ = self
+                .runtime
+                .send(RuntimeCommand::UpdateDispatchStatus {
+                    dispatch_id,
+                    status,
+                    summary: Some(summary),
+                    provider_session_id,
+                });
         }
     }
 
@@ -584,11 +737,13 @@ impl WincAdeShell {
             }
             out.push(ShellAgentSession {
                 bot_id: saved.bot_id.clone(),
+                dispatch_id: None,
                 worktree: saved.worktree.clone(),
                 backend_key: saved.backend.key(),
                 id: saved.session_id.clone(),
                 title: saved.title.clone(),
                 active: false,
+                completed_at: None,
                 running: false,
                 waiting: false,
                 failed: false,
@@ -611,23 +766,30 @@ impl WincAdeShell {
     }
 
     fn ensure_visible_worktree(&mut self, repo: &Path, path: &Path) {
-        let list = self.visible_worktrees.entry(repo.to_path_buf()).or_default();
+        let list = self
+            .visible_worktrees
+            .entry(repo.to_path_buf())
+            .or_default();
         if !list.iter().any(|p| p == path) {
             list.push(path.to_path_buf());
         }
     }
 
-    fn pump_runtime(&mut self) -> (bool, Vec<String>) {
+    fn pump_runtime(&mut self, ctx: &mut HostContext<'_>) -> (bool, Vec<String>) {
         let events = self.runtime.drain_events();
         if events.is_empty() {
             return (false, Vec::new());
         }
         let mut redraw = false;
         let mut notices = Vec::new();
+        let mut refreshed = BTreeSet::new();
         for event in events {
             match event {
+                RuntimeEvent::WorktreesUpdated { repo, .. } => {
+                    refreshed.insert(repo);
+                    redraw = true;
+                }
                 RuntimeEvent::StateChanged
-                | RuntimeEvent::WorktreesUpdated { .. }
                 | RuntimeEvent::DiffReportUpdated(_)
                 | RuntimeEvent::FileDiffUpdated(_) => {
                     redraw = true;
@@ -648,6 +810,13 @@ impl WincAdeShell {
                 RuntimeEvent::Pong => {}
                 RuntimeEvent::TaskDispatched(rec) => {
                     let from = rec.from_bot.as_deref().unwrap_or("Bot");
+                    self.ensure_visible_worktree(&rec.repo, &rec.worktree);
+                    self.expanded_worktrees.insert(rec.worktree.clone());
+                    if !self.external_daemon
+                        && !self.active_host_dispatches.contains_key(&rec.id)
+                    {
+                        self.pending_dispatches.push_back(rec.clone());
+                    }
                     notices.push(format!("已派工（{from} → {}）", rec.branch));
                     redraw = true;
                 }
@@ -664,7 +833,7 @@ impl WincAdeShell {
             }
         }
         if redraw {
-            self.snapshot = self.runtime.snapshot();
+            let previous = std::mem::replace(&mut self.snapshot, self.runtime.snapshot());
             // 同步运行时已归一化后的项目与工作区顺序（例如附属工作树归并回主仓库后）。
             for (repo, saved_list) in &self.snapshot.visible_worktrees {
                 self.visible_worktrees
@@ -672,9 +841,22 @@ impl WincAdeShell {
                     .or_insert_with(|| saved_list.clone());
             }
             // 仅对尚未有持久化显隐记录的仓库进行首次初始化（主工作树 + 已有会话的工作树）。
-            let worktrees_copy = self.snapshot.worktrees.clone();
-            let mut newly_seeded = Vec::new();
-            for (repo, wts) in &worktrees_copy {
+            let mut changed = Vec::new();
+            let mut fallback = None;
+            for repo in &refreshed {
+                let Some(wts) = self.snapshot.worktrees.get(repo) else {
+                    continue;
+                };
+                let registered =
+                    |path: &PathBuf| path == repo || wts.iter().any(|wt| wt.path == *path);
+                let mut removed = BTreeSet::new();
+                if let Some(old) = previous.worktrees.get(repo) {
+                    removed.extend(
+                        old.iter()
+                            .filter(|wt| !registered(&wt.path))
+                            .map(|wt| wt.path.clone()),
+                    );
+                }
                 if !self.visible_worktrees.contains_key(repo) {
                     let mut list = vec![repo.clone()];
                     for s in &self.snapshot.sessions {
@@ -682,15 +864,67 @@ impl WincAdeShell {
                             list.push(s.worktree_path.clone());
                         }
                     }
-                    list.retain(|p| p == repo || wts.iter().any(|w| &w.path == p));
+                    list.retain(registered);
                     self.visible_worktrees.insert(repo.clone(), list);
-                    newly_seeded.push(repo.clone());
+                    changed.push(repo.clone());
                 } else if let Some(entry) = self.visible_worktrees.get_mut(repo) {
-                    entry.retain(|p| p == repo || wts.iter().any(|w| &w.path == p));
+                    let before = entry.len();
+                    entry.retain(|path| {
+                        if registered(path) {
+                            return true;
+                        }
+                        removed.insert(path.clone());
+                        false
+                    });
+                    if entry.len() != before {
+                        changed.push(repo.clone());
+                    }
+                }
+                for path in removed {
+                    self.expanded_worktrees.remove(&path);
+                    if self
+                        .wt_client_picker
+                        .as_ref()
+                        .is_some_and(|(_, wt)| wt == &path)
+                    {
+                        self.wt_client_picker = None;
+                    }
+                    if self
+                        .pending_remove
+                        .as_ref()
+                        .is_some_and(|item| item.path == path)
+                    {
+                        self.pending_remove = None;
+                    }
+                    if self.selected_worktree.as_ref() == Some(&path)
+                        && !ctx
+                            .agent_sessions
+                            .iter()
+                            .any(|s| s.active && s.bot_id.is_some())
+                    {
+                        fallback = Some(repo.clone());
+                    }
                 }
             }
-            for repo in newly_seeded {
+            for repo in changed {
                 self.save_visible_worktrees(&repo);
+            }
+            if let Some(repo) = fallback {
+                self.selected_project = Some(repo.clone());
+                self.selected_worktree = Some(repo.clone());
+                self.selected_diff_file = None;
+                self.diff_scroll = 0.0;
+                self.save_ui_prefs();
+                if self.view == MainView::Session {
+                    ctx.actions.agent_action = Some(self.open_or_restore_worktree(repo.clone()));
+                    self.send_cmd(
+                        RuntimeCommand::LoadDiffFiles {
+                            root: repo,
+                            base_ref: None,
+                        },
+                        ctx,
+                    );
+                }
             }
             // 若选中项目被归一化归并，同步刷新选中项目指针。
             if let Some(sel) = &self.selected_project
@@ -848,7 +1082,13 @@ impl WincAdeShell {
                 };
                 let paths = ensure_bot_workspace(rec);
                 let system_prompt =
-                    build_bot_context(&paths, &rec.system_prompt, None, rec.memory_enabled);
+                    build_bot_context_with_workspaces(
+                        &paths,
+                        &rec.system_prompt,
+                        None,
+                        rec.memory_enabled,
+                        Some(&self.snapshot),
+                    );
                 let backend_key = rec.backend.key().to_owned();
                 if let Some(bot) = self.bots.iter_mut().find(|b| b.id == bot_id) {
                     bot.collapsed = false;
@@ -1054,9 +1294,7 @@ impl WincAdeShell {
                                 .notices
                                 .push("已开启内嵌派工 IPC 监听".to_owned());
                         } else {
-                            ctx.actions
-                                .notices
-                                .push("内嵌派工 IPC 启动失败".to_owned());
+                            ctx.actions.notices.push("内嵌派工 IPC 启动失败".to_owned());
                         }
                     } else {
                         self.embedded_ipc = None;
@@ -1259,16 +1497,6 @@ impl WincAdeShell {
             }
             HitTarget::ConfirmRemoveWorktree { repo, path, force } => {
                 self.pending_remove = None;
-                if self
-                    .wt_client_picker
-                    .as_ref()
-                    .is_some_and(|(_, wt)| wt == &path)
-                {
-                    self.wt_client_picker = None;
-                }
-                if self.selected_worktree.as_ref() == Some(&path) {
-                    self.selected_worktree = Some(repo.clone());
-                }
                 self.send_cmd(RuntimeCommand::RemoveWorktree { repo, path, force }, ctx);
             }
             HitTarget::CancelRemoveWorktree => {
@@ -1313,12 +1541,13 @@ impl WincAdeShell {
                 if !self.restored_worktrees.contains(&worktree) {
                     for tab in &mut self.saved_agent_tabs {
                         if tab.worktree == worktree {
-                            tab.active = tab.session_id == session_id
-                                && tab.backend.key() == backend_key;
+                            tab.active =
+                                tab.session_id == session_id && tab.backend.key() == backend_key;
                         }
                     }
                     self.save_agent_tabs_if_dirty();
-                    ctx.actions.agent_action = Some(self.open_or_restore_worktree(worktree.clone()));
+                    ctx.actions.agent_action =
+                        Some(self.open_or_restore_worktree(worktree.clone()));
                 } else {
                     ctx.actions.agent_action = Some(ShellAgentAction::OpenSession {
                         path: worktree.clone(),
@@ -1751,9 +1980,14 @@ impl ShellHost for WincAdeShell {
     fn on_resumed(&mut self, ctx: &mut HostContext<'_>) {
         self.scale_factor = ctx.scale_factor;
         self.last_frame_bg = ctx.palette.frame_bg;
-        let (_redraw, notices) = self.pump_runtime();
+        let (_redraw, notices) = self.pump_runtime(ctx);
         ctx.actions.notices.extend(notices);
-        let repos: Vec<PathBuf> = self.snapshot.projects.iter().map(|p| p.root.clone()).collect();
+        let repos: Vec<PathBuf> = self
+            .snapshot
+            .projects
+            .iter()
+            .map(|p| p.root.clone())
+            .collect();
         for repo in repos {
             self.send_cmd(RuntimeCommand::ListWorktrees { repo }, ctx);
         }
@@ -1775,7 +2009,7 @@ impl ShellHost for WincAdeShell {
     }
 
     fn on_wake(&mut self, ctx: &mut HostContext<'_>) {
-        let (mut redraw, notices) = self.pump_runtime();
+        let (mut redraw, notices) = self.pump_runtime(ctx);
         if self.drain_agy_quota_probe() {
             redraw = true;
         }
@@ -1862,24 +2096,33 @@ impl ShellHost for WincAdeShell {
                 let (x, y) = ((position.x / s) as f32, (position.y / s) as f32);
                 self.hover = (x, y);
                 if let Some(div) = self.dragging_divider {
-                    let inner_w = (self.last_layout.bounds.w - winc_theme::ISLAND_MARGIN * 2.0).max(1.0);
+                    let inner_w =
+                        (self.last_layout.bounds.w - winc_theme::ISLAND_MARGIN * 2.0).max(1.0);
                     let half_gap = winc_theme::ISLAND_GAP * 0.5;
                     match div {
                         DragDivider::Nav => {
-                            let new_w = (x - half_gap - self.last_layout.nav.x).clamp(NAV_MIN_WIDTH, NAV_MAX_WIDTH);
-                            self.nav_ratio = Some((new_w / inner_w).clamp(MIN_PANE_RATIO, MAX_PANE_RATIO));
+                            let new_w = (x - half_gap - self.last_layout.nav.x)
+                                .clamp(NAV_MIN_WIDTH, NAV_MAX_WIDTH);
+                            self.nav_ratio =
+                                Some((new_w / inner_w).clamp(MIN_PANE_RATIO, MAX_PANE_RATIO));
                         }
                         DragDivider::Diff => {
-                            let right_edge = self.last_layout.bounds.right() - winc_theme::ISLAND_MARGIN;
+                            let right_edge =
+                                self.last_layout.bounds.right() - winc_theme::ISLAND_MARGIN;
                             if self.right_mode == RightPaneMode::Review {
-                                let rest_w = (right_edge - (self.last_layout.nav.right() + winc_theme::ISLAND_GAP)).max(1.0);
+                                let rest_w = (right_edge
+                                    - (self.last_layout.nav.right() + winc_theme::ISLAND_GAP))
+                                    .max(1.0);
                                 let usable = (rest_w - winc_theme::ISLAND_GAP).max(1.0);
                                 let min_pane = DIFF_MIN_WIDTH.min(usable * 0.5);
-                                let new_w = (right_edge - (x + half_gap)).clamp(min_pane, (usable - min_pane).max(min_pane));
+                                let new_w = (right_edge - (x + half_gap))
+                                    .clamp(min_pane, (usable - min_pane).max(min_pane));
                                 self.review_ratio = Some((new_w / usable).clamp(0.15, 0.85));
                             } else {
-                                let new_w = (right_edge - (x + half_gap)).clamp(DIFF_MIN_WIDTH, DIFF_MAX_WIDTH);
-                                self.right_ratio = Some((new_w / inner_w).clamp(MIN_PANE_RATIO, MAX_PANE_RATIO));
+                                let new_w = (right_edge - (x + half_gap))
+                                    .clamp(DIFF_MIN_WIDTH, DIFF_MAX_WIDTH);
+                                self.right_ratio =
+                                    Some((new_w / inner_w).clamp(MIN_PANE_RATIO, MAX_PANE_RATIO));
                             }
                         }
                     }
@@ -1999,7 +2242,9 @@ impl ShellHost for WincAdeShell {
                 EventFlow::Handled
             }
             WindowEvent::CursorLeft { .. } => {
-                if self.dragging_divider.is_none() && (self.hover_divider.take().is_some() || self.hover != (-1.0, -1.0)) {
+                if self.dragging_divider.is_none()
+                    && (self.hover_divider.take().is_some() || self.hover != (-1.0, -1.0))
+                {
                     self.hover = (-1.0, -1.0);
                     ctx.actions.request_redraw = true;
                 }
@@ -2024,7 +2269,7 @@ impl ShellHost for WincAdeShell {
         self.bot_records
             .iter()
             .filter_map(|rec| {
-                let context = bot_session_context(rec)?;
+                let context = bot_session_context(rec, Some(&self.snapshot))?;
                 let description = {
                     let trimmed = rec.system_prompt.trim();
                     if trimmed.is_empty() {
@@ -2067,7 +2312,12 @@ impl ShellHost for WincAdeShell {
             DRAG_STRIP_HEIGHT,
         ));
         if let Some(d) = self.last_layout.diff_divider {
-            caption_exclude_rects.push(Rect::new(d.x - slop, 0.0, d.w + slop * 2.0, DRAG_STRIP_HEIGHT));
+            caption_exclude_rects.push(Rect::new(
+                d.x - slop,
+                0.0,
+                d.w + slop * 2.0,
+                DRAG_STRIP_HEIGHT,
+            ));
         }
         FrameMeta {
             base_rects: vec![(Rect::new(0.0, 0.0, w, h), self.last_frame_bg)],
@@ -2089,10 +2339,25 @@ impl ShellHost for WincAdeShell {
         self.last_git_panel_cut = ctx.git.panel_cut;
         let _ = self.drain_agy_quota_probe();
         self.maybe_spawn_agy_quota_probe(ctx.agent_sessions, false);
-        self.last_quota_snapshots = self.build_connected_quotas(ctx.agent_sessions, ctx.agent_quotas);
+        self.last_quota_snapshots =
+            self.build_connected_quotas(ctx.agent_sessions, ctx.agent_quotas);
 
         self.sync_agent_tabs(ctx.agent_sessions);
+        self.flush_pending_dispatches(ctx);
+        self.poll_host_dispatches(ctx.agent_sessions);
         let display_sessions = self.build_display_sessions(ctx.agent_sessions);
+        let active_worktree = self.selected_worktree.as_deref().filter(|_| {
+            self.view == MainView::Session
+                && !ctx
+                    .agent_sessions
+                    .iter()
+                    .any(|s| s.active && s.bot_id.is_some())
+        });
+        let unread = unread_worktrees(
+            &mut self.viewed_completions,
+            ctx.agent_sessions,
+            active_worktree,
+        );
         let layout = AdeLayout::compute_with_bottom_cut(
             bounds,
             self.diff_open,
@@ -2158,6 +2423,8 @@ impl ShellHost for WincAdeShell {
             editor_lock: ctx.editor_lock,
             git: &ctx.git,
             agent_sessions: &display_sessions,
+            unread_worktrees: &unread,
+            active_worktree,
             agent_quotas: &self.last_quota_snapshots,
             quota_popover_open: self.quota_popover_open,
             quota_refreshing: self.agy_probe_in_flight,
@@ -2216,7 +2483,9 @@ const AGY_QUOTA_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 
 impl WincAdeShell {
     fn has_connected_backend(sessions: &[ShellAgentSession], backend: Backend) -> bool {
-        sessions.iter().any(|s| backend_from_key(s.backend_key) == backend)
+        sessions
+            .iter()
+            .any(|s| backend_from_key(s.backend_key) == backend)
     }
 
     fn drain_agy_quota_probe(&mut self) -> bool {
@@ -2248,7 +2517,8 @@ impl WincAdeShell {
     }
 
     fn maybe_spawn_agy_quota_probe(&mut self, sessions: &[ShellAgentSession], force: bool) {
-        if self.agy_probe_in_flight || !Self::has_connected_backend(sessions, Backend::Antigravity) {
+        if self.agy_probe_in_flight || !Self::has_connected_backend(sessions, Backend::Antigravity)
+        {
             return;
         }
         let due = force
@@ -2341,6 +2611,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn background_completion_stays_until_visited_and_rearms() {
+        let path = Path::new("repo");
+        let done = Instant::now();
+        let mut seen = BTreeMap::new();
+        let mut tabs = [ShellAgentSession {
+            worktree: path.to_owned(),
+            bot_id: None,
+            dispatch_id: None,
+            backend_key: "codex",
+            id: "thread".into(),
+            title: String::new(),
+            active: false,
+            running: false,
+            waiting: false,
+            failed: false,
+            order: 1,
+            completed_at: None,
+        }];
+        assert!(unread_worktrees(&mut seen, &tabs, None).is_empty());
+        tabs[0].completed_at = Some(done);
+        assert!(unread_worktrees(&mut seen, &tabs, None).contains(path));
+        assert!(unread_worktrees(&mut seen, &tabs, Some(Path::new("other"))).contains(path));
+        assert!(unread_worktrees(&mut seen, &tabs, Some(path)).is_empty());
+        assert!(unread_worktrees(&mut seen, &tabs, None).is_empty());
+        tabs[0].completed_at = Some(done + Duration::from_secs(1));
+        assert!(unread_worktrees(&mut seen, &tabs, None).contains(path));
+        tabs[0].bot_id = Some("bot".into());
+        assert!(unread_worktrees(&mut seen, &tabs, None).is_empty());
+    }
+
+    #[test]
     fn shell_options_isolate_from_classic_winc() {
         let opts = shell_options();
         assert_eq!(opts.title, APP_TITLE);
@@ -2395,14 +2696,16 @@ mod tests {
         assert!((custom.nav.w / custom_total - 0.18).abs() < 0.01);
         assert!((custom_r.w / custom_total - 0.22).abs() < 0.01);
 
-        let review = AdeLayout::compute_with_mode(bounds, true, RightPaneMode::Review, None, Some(0.22));
+        let review =
+            AdeLayout::compute_with_mode(bounds, true, RightPaneMode::Review, None, Some(0.22));
         assert!(review.main_visible);
         let rev_r = review.review.expect("review mode shows review pane");
         assert!(review.diff.is_none());
         // 审阅区默认与主工作区平分导航栏右侧空间（忽略常驻 right_ratio）。
         assert!((review.main.w - rev_r.w).abs() < 0.5);
 
-        let restored = AdeLayout::compute_with_mode(bounds, true, RightPaneMode::Tools, None, Some(0.22));
+        let restored =
+            AdeLayout::compute_with_mode(bounds, true, RightPaneMode::Tools, None, Some(0.22));
         let restored_r = restored.diff.expect("closing review restores tools pane");
         let restored_total = restored.nav.w + restored.main.w + restored_r.w;
         assert!((restored_r.w / restored_total - 0.22).abs() < 0.01);
@@ -2419,13 +2722,8 @@ mod tests {
         let usable = dragged_review.main.w + dragged_r.w;
         assert!((dragged_r.w / usable - 0.35).abs() < 0.01);
 
-        let full = AdeLayout::compute_with_mode(
-            bounds,
-            true,
-            RightPaneMode::FullscreenEditor,
-            None,
-            None,
-        );
+        let full =
+            AdeLayout::compute_with_mode(bounds, true, RightPaneMode::FullscreenEditor, None, None);
         assert!(!full.main_visible);
         assert!(full.review.is_some());
         assert!(full.diff.is_some());

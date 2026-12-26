@@ -538,7 +538,10 @@ fn encode_command(cmd: &RuntimeCommand) -> Json {
         RuntimeCommand::SetVisibleWorktrees { repo, paths } => Json::object([
             ("kind", jstr("setVisibleWorktrees")),
             ("repo", jpath(repo)),
-            ("paths", Json::Array(paths.iter().map(|p| jpath(p)).collect())),
+            (
+                "paths",
+                Json::Array(paths.iter().map(|p| jpath(p)).collect()),
+            ),
         ]),
         RuntimeCommand::SaveUiPreferences(ui) => {
             let state = PersistedState {
@@ -580,6 +583,25 @@ fn encode_command(cmd: &RuntimeCommand) -> Json {
             }
             if let Some(wt) = &req.worktree_path {
                 items.push(("worktreePath", jpath(wt)));
+            }
+            Json::object(items)
+        }
+        RuntimeCommand::UpdateDispatchStatus {
+            dispatch_id,
+            status,
+            summary,
+            provider_session_id,
+        } => {
+            let mut items = vec![
+                ("kind", jstr("updateDispatchStatus")),
+                ("dispatchId", jstr(dispatch_id)),
+                ("status", jstr(status.as_str())),
+            ];
+            if let Some(s) = summary {
+                items.push(("summary", jstr(s)));
+            }
+            if let Some(p) = provider_session_id {
+                items.push(("providerSessionId", jstr(p)));
             }
             Json::object(items)
         }
@@ -644,7 +666,10 @@ fn decode_command(json: &Json) -> Result<RuntimeCommand, String> {
             model: opt_str(json, "model").map(str::to_owned),
             effort: opt_str(json, "effort").map(str::to_owned),
             permissions: parse_permission(opt_str(json, "permissions").unwrap_or("ask")),
-            plan_mode: json.get("planMode").and_then(Json::as_bool).unwrap_or(false),
+            plan_mode: json
+                .get("planMode")
+                .and_then(Json::as_bool)
+                .unwrap_or(false),
         }),
         "stopTurn" => Ok(RuntimeCommand::StopTurn {
             session_id: req_str(json, "sessionId")?.to_owned(),
@@ -720,6 +745,12 @@ fn decode_command(json: &Json) -> Result<RuntimeCommand, String> {
             from_bot: opt_str(json, "fromBot").map(str::to_owned),
             worktree_path: opt_str(json, "worktreePath").map(PathBuf::from),
         })),
+        "updateDispatchStatus" => Ok(RuntimeCommand::UpdateDispatchStatus {
+            dispatch_id: req_str(json, "dispatchId")?.to_owned(),
+            status: DispatchStatus::from_key(req_str(json, "status")?),
+            summary: opt_str(json, "summary").map(str::to_owned),
+            provider_session_id: opt_str(json, "providerSessionId").map(str::to_owned),
+        }),
         other => Err(format!("unknown command kind: {other}")),
     }
 }
@@ -762,10 +793,9 @@ fn encode_event(ev: &RuntimeEvent) -> Json {
             ("kind", jstr("dispatchUpdated")),
             ("dispatch", encode_dispatch(rec)),
         ]),
-        RuntimeEvent::Error(err) => Json::object([
-            ("kind", jstr("error")),
-            ("error", encode_error(err)),
-        ]),
+        RuntimeEvent::Error(err) => {
+            Json::object([("kind", jstr("error")), ("error", encode_error(err))])
+        }
     }
 }
 
@@ -798,8 +828,7 @@ fn decode_event(json: &Json) -> Result<RuntimeEvent, String> {
                 .ok_or_else(|| "missing report".to_owned())?,
         )?)),
         "fileDiffUpdated" => Ok(RuntimeEvent::FileDiffUpdated(decode_file_diff(
-            json.get("diff")
-                .ok_or_else(|| "missing diff".to_owned())?,
+            json.get("diff").ok_or_else(|| "missing diff".to_owned())?,
         )?)),
         "taskDispatched" => Ok(RuntimeEvent::TaskDispatched(decode_dispatch(
             json.get("dispatch")
@@ -850,7 +879,9 @@ fn encode_error(err: &RuntimeError) -> Json {
 fn decode_error(json: &Json) -> Result<RuntimeError, String> {
     match req_str(json, "kind")? {
         "disconnected" => Ok(RuntimeError::Disconnected),
-        "sessionNotFound" => Ok(RuntimeError::SessionNotFound(req_str(json, "id")?.to_owned())),
+        "sessionNotFound" => Ok(RuntimeError::SessionNotFound(
+            req_str(json, "id")?.to_owned(),
+        )),
         "projectNotFound" => Ok(RuntimeError::ProjectNotFound(PathBuf::from(req_str(
             json, "path",
         )?))),
@@ -960,7 +991,12 @@ fn decode_transcript(json: &Json) -> Result<TranscriptEntry, String> {
         files: json
             .get("files")
             .and_then(Json::as_array)
-            .map(|a| a.iter().filter_map(Json::as_str).map(str::to_owned).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(Json::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
             .unwrap_or_default(),
     })
 }
@@ -1104,9 +1140,9 @@ fn decode_elicitation_response(json: &Json) -> Result<ElicitationResponse, Strin
                         .get("val")
                         .ok_or_else(|| "missing elicitation value".to_owned())?;
                     let parsed = match req_str(val, "t")? {
-                        "s" => {
-                            ElicitationValue::String(opt_str(val, "v").unwrap_or_default().to_owned())
-                        }
+                        "s" => ElicitationValue::String(
+                            opt_str(val, "v").unwrap_or_default().to_owned(),
+                        ),
                         "ss" => ElicitationValue::Strings(
                             val.get("v")
                                 .and_then(Json::as_array)
@@ -1198,8 +1234,8 @@ fn req_u64(json: &Json, key: &str) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use winc_agent::Backend;
     use crate::types::{BotRecord, BotSessionRecord, ProjectRecord, SavedAgentTab, UiPreferences};
+    use winc_agent::Backend;
 
     #[test]
     fn client_and_server_messages_round_trip_single_line() {
@@ -1275,6 +1311,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn update_dispatch_status_round_trips() {
+        let cmd = ClientMessage::Command(RuntimeCommand::UpdateDispatchStatus {
+            dispatch_id: "dispatch-7".to_owned(),
+            status: DispatchStatus::Completed,
+            summary: Some("完成".to_owned()),
+            provider_session_id: Some("thread-1".to_owned()),
+        });
+        let line = encode_client_message(&cmd);
+        match decode_client_message(&line).expect("decode") {
+            ClientMessage::Command(RuntimeCommand::UpdateDispatchStatus {
+                dispatch_id,
+                status,
+                summary,
+                provider_session_id,
+            }) => {
+                assert_eq!(dispatch_id, "dispatch-7");
+                assert_eq!(status, DispatchStatus::Completed);
+                assert_eq!(summary.as_deref(), Some("完成"));
+                assert_eq!(provider_session_id.as_deref(), Some("thread-1"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
     #[test]
     fn rejects_oversized_ipc_frame() {
         let huge = "a".repeat(MAX_IPC_FRAME + 1);

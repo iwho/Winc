@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use winc_agent::{
     AgentProvider, Backend, Command as AgentCommand, DeltaKind, Event as AgentEvent, Item,
@@ -120,6 +120,8 @@ impl ProviderFactory for DefaultProviderFactory {
 pub struct RuntimeConfig {
     /// `ade-state.json` 持久化路径；为 `None` 时仅在内存运行（测试常用）。
     pub state_path: Option<PathBuf>,
+    /// 为 `true` 时由 GUI 宿主（`winc-app`）接管派工线程执行，运行时仅记录状态与广播事件。
+    pub host_managed_dispatch: bool,
 }
 
 /// 协调线程内部消息。
@@ -138,6 +140,8 @@ struct PendingRequestRef {
 /// 单个运行中会话的连接状态。
 struct SessionConn {
     provider: Box<dyn AgentProvider>,
+    /// 等待 `AgentEvent::Ready` 后再提交 `NewSession` / `Resume`，避免握手前被拒绝（-32000）。
+    pending_new_session: bool,
     pending_open: bool,
     pending_resume_id: Option<String>,
     pending_brief: Option<String>,
@@ -273,6 +277,7 @@ struct Engine {
     state: PersistedState,
     conns: HashMap<String, SessionConn>,
     worktrees: BTreeMap<PathBuf, Vec<WorktreeRecord>>,
+    worktree_watches: BTreeMap<PathBuf, (PathBuf, Option<SystemTime>)>,
     transcripts: BTreeMap<String, Vec<TranscriptEntry>>,
     diff_report: Option<crate::types::DiffReport>,
     file_diff: Option<crate::types::FileDiff>,
@@ -316,6 +321,7 @@ impl Engine {
             state,
             conns: HashMap::new(),
             worktrees: BTreeMap::new(),
+            worktree_watches: BTreeMap::new(),
             transcripts: BTreeMap::new(),
             diff_report: None,
             file_diff: None,
@@ -332,7 +338,27 @@ impl Engine {
     }
 
     fn run(&mut self, rx: Receiver<InternalMsg>) {
-        while let Ok(msg) = rx.recv() {
+        let interval = Duration::from_secs(2);
+        let mut next_check = Instant::now() + interval;
+        loop {
+            if Instant::now() >= next_check {
+                // 仅轮询 Git 登记目录，外部删除后工作区目录本身可能仍被占用。
+                let changed: Vec<_> = self
+                    .worktree_watches
+                    .iter()
+                    .filter(|(_, (dir, stamp))| registry_stamp(dir).is_ok_and(|now| &now != stamp))
+                    .map(|(repo, _)| repo.clone())
+                    .collect();
+                for repo in changed {
+                    self.refresh_worktrees(repo, true);
+                }
+                next_check = Instant::now() + interval;
+            }
+            let msg = match rx.recv_timeout(next_check.saturating_duration_since(Instant::now())) {
+                Ok(msg) => msg,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
             match msg {
                 InternalMsg::Command(RuntimeCommand::Shutdown) => {
                     self.shutdown_all();
@@ -353,6 +379,34 @@ impl Engine {
         if self.dirty {
             self.dirty = false;
             self.persist();
+        }
+    }
+
+    fn refresh_worktrees(&mut self, repo: PathBuf, background: bool) {
+        let registry = winc_editor::git::git_common_dir(&repo).map(|dir| dir.join("worktrees"));
+        if background && registry.is_none() {
+            return;
+        }
+        // 先取时间戳再读 Git，避免漏掉查询期间发生的增删。
+        let watch = registry.and_then(|dir| registry_stamp(&dir).ok().map(|stamp| (dir, stamp)));
+        match worktree::list_worktrees(&repo) {
+            Ok(list) => {
+                if let Some(watch) = watch {
+                    self.worktree_watches.insert(repo.clone(), watch);
+                }
+                if background && self.worktrees.get(&repo) == Some(&list) {
+                    return;
+                }
+                self.worktrees.insert(repo.clone(), list.clone());
+                self.publish_snapshot();
+                self.emit(RuntimeEvent::WorktreesUpdated {
+                    repo,
+                    worktrees: list,
+                });
+                self.emit(RuntimeEvent::StateChanged);
+            }
+            Err(err) if !background => self.emit(RuntimeEvent::Error(RuntimeError::Git(err))),
+            Err(_) => {} // 保留上次成功的快照及时间戳，下次重试。
         }
     }
 
@@ -378,18 +432,7 @@ impl Engine {
             RuntimeCommand::AddProject { root, name } => {
                 self.add_project(root, name);
             }
-            RuntimeCommand::ListWorktrees { repo } => match worktree::list_worktrees(&repo) {
-                Ok(list) => {
-                    self.worktrees.insert(repo.clone(), list.clone());
-                    self.publish_snapshot();
-                    self.emit(RuntimeEvent::WorktreesUpdated {
-                        repo,
-                        worktrees: list,
-                    });
-                    self.emit(RuntimeEvent::StateChanged);
-                }
-                Err(err) => self.emit(RuntimeEvent::Error(RuntimeError::Git(err))),
-            },
+            RuntimeCommand::ListWorktrees { repo } => self.refresh_worktrees(repo, false),
             RuntimeCommand::CreateWorktree {
                 repo,
                 branch,
@@ -405,18 +448,7 @@ impl Engine {
                 root_override.as_deref(),
                 &copy_ignored,
             ) {
-                Ok(_) => match worktree::list_worktrees(&repo) {
-                    Ok(list) => {
-                        self.worktrees.insert(repo.clone(), list.clone());
-                        self.publish_snapshot();
-                        self.emit(RuntimeEvent::WorktreesUpdated {
-                            repo,
-                            worktrees: list,
-                        });
-                        self.emit(RuntimeEvent::StateChanged);
-                    }
-                    Err(err) => self.emit(RuntimeEvent::Error(RuntimeError::Git(err))),
-                },
+                Ok(_) => self.refresh_worktrees(repo, false),
                 Err(err) => self.emit(RuntimeEvent::Error(RuntimeError::Git(err))),
             },
             RuntimeCommand::CheckWorktree { repo, path } => {
@@ -431,18 +463,7 @@ impl Engine {
             }
             RuntimeCommand::RemoveWorktree { repo, path, force } => {
                 match worktree::remove_worktree(&repo, &path, force) {
-                    Ok(()) => match worktree::list_worktrees(&repo) {
-                        Ok(list) => {
-                            self.worktrees.insert(repo.clone(), list.clone());
-                            self.publish_snapshot();
-                            self.emit(RuntimeEvent::WorktreesUpdated {
-                                repo,
-                                worktrees: list,
-                            });
-                            self.emit(RuntimeEvent::StateChanged);
-                        }
-                        Err(err) => self.emit(RuntimeEvent::Error(RuntimeError::Git(err))),
-                    },
+                    Ok(()) => self.refresh_worktrees(repo, false),
                     Err(err) => self.emit(RuntimeEvent::Error(RuntimeError::Git(err))),
                 }
             }
@@ -556,6 +577,14 @@ impl Engine {
             }
             RuntimeCommand::DispatchTask(req) => {
                 self.dispatch_task(req);
+            }
+            RuntimeCommand::UpdateDispatchStatus {
+                dispatch_id,
+                status,
+                summary,
+                provider_session_id,
+            } => {
+                self.update_dispatch_status(&dispatch_id, status, summary, provider_session_id);
             }
             RuntimeCommand::Shutdown => {
                 self.shutdown_all();
@@ -674,30 +703,30 @@ impl Engine {
 
         let mut status = DispatchStatus::Running;
         let mut summary = None;
-        match self.connect_provider(req.backend, worktree_path.clone(), &session_id) {
-            Ok(mut provider) => {
-                if let Err(err) = provider.submit(AgentCommand::NewSession) {
-                    session.status = SessionStatus::Disconnected;
-                    session.last_error = Some(format!("{err:?}"));
-                    status = DispatchStatus::Failed;
-                    summary = Some(format!("启动失败：{err:?}"));
-                } else {
+        let host_managed = self.config.host_managed_dispatch;
+        if host_managed {
+            // 宿主托管：由 GUI 在目标工作树创建真实线程，运行时不启动影子 provider。
+        } else {
+            match self.connect_provider(req.backend, worktree_path.clone(), &session_id) {
+                Ok(provider) => {
+                    // 握手完成（Ready）后才提交 NewSession，SessionOpened 后再发送 brief。
                     self.conns.insert(
                         session_id.clone(),
                         SessionConn {
                             provider,
+                            pending_new_session: true,
                             pending_open: true,
                             pending_resume_id: None,
                             pending_brief: Some(brief.clone()),
                         },
                     );
                 }
-            }
-            Err(err) => {
-                session.status = SessionStatus::Disconnected;
-                session.last_error = Some(err.to_string());
-                status = DispatchStatus::Failed;
-                summary = Some(format!("连接失败：{err}"));
+                Err(err) => {
+                    session.status = SessionStatus::Disconnected;
+                    session.last_error = Some(err.to_string());
+                    status = DispatchStatus::Failed;
+                    summary = Some(format!("连接失败：{err}"));
+                }
             }
         }
 
@@ -715,8 +744,10 @@ impl Engine {
             created_at: now,
             updated_at: now,
         };
-        self.state.sessions.push(session);
-        self.state.active_session = Some(session_id.clone());
+        if !host_managed {
+            self.state.sessions.push(session);
+            self.state.active_session = Some(session_id.clone());
+        }
         self.state.dispatches.insert(0, record.clone());
         self.mark_changed();
         if status == DispatchStatus::Failed {
@@ -730,6 +761,68 @@ impl Engine {
         }
         self.emit(RuntimeEvent::TaskDispatched(record));
         self.drain_session(&session_id);
+    }
+
+    fn update_dispatch_status(
+        &mut self,
+        dispatch_id: &str,
+        status: DispatchStatus,
+        summary: Option<String>,
+        provider_session_id: Option<String>,
+    ) {
+        let host_managed = self.config.host_managed_dispatch;
+        let Some(d) = self
+            .state
+            .dispatches
+            .iter_mut()
+            .find(|d| d.id == dispatch_id)
+        else {
+            self.emit(RuntimeEvent::Error(RuntimeError::Provider(format!(
+                "dispatch not found: {dispatch_id}"
+            ))));
+            return;
+        };
+        let was_terminal = matches!(d.status, DispatchStatus::Completed | DispatchStatus::Failed);
+        let previous = d.status;
+        d.status = status;
+        if summary.is_some() {
+            d.summary = summary;
+        }
+        if host_managed && let Some(pid) = provider_session_id.filter(|p| !p.trim().is_empty()) {
+            d.session_id = pid;
+        }
+        d.updated_at = now_secs();
+        let updated = d.clone();
+        if !(was_terminal && previous == status) {
+            let from = updated.from_bot.as_deref().unwrap_or("Bot");
+            match status {
+                DispatchStatus::Completed => self.push_inbox(
+                    InboxKind::TurnCompleted,
+                    &updated.session_id,
+                    format!("已完成：{}", updated.branch),
+                    updated.summary.clone().unwrap_or_else(|| {
+                        format!(
+                            "派工 {}（来自 {from}）已完成，分支 {}",
+                            updated.id, updated.branch
+                        )
+                    }),
+                    None,
+                ),
+                DispatchStatus::Failed => self.push_inbox(
+                    InboxKind::TurnFailed,
+                    &updated.session_id,
+                    format!("派工失败：{}", updated.branch),
+                    updated
+                        .summary
+                        .clone()
+                        .unwrap_or_else(|| format!("派工 {}（来自 {from}）失败", updated.id)),
+                    None,
+                ),
+                DispatchStatus::Queued | DispatchStatus::Running => {}
+            }
+        }
+        self.mark_changed();
+        self.emit(RuntimeEvent::DispatchUpdated(updated));
     }
 
     fn start_session(
@@ -764,22 +857,12 @@ impl Engine {
         };
 
         match self.connect_provider(backend, worktree_path, &session_id) {
-            Ok(mut provider) => {
-                if let Err(err) = provider.submit(AgentCommand::NewSession) {
-                    record.status = SessionStatus::Disconnected;
-                    record.last_error = Some(format!("{err:?}"));
-                    self.state.sessions.push(record);
-                    self.state.active_session = Some(session_id);
-                    self.mark_changed();
-                    self.emit(RuntimeEvent::Error(RuntimeError::Provider(format!(
-                        "{err:?}"
-                    ))));
-                    return;
-                }
+            Ok(provider) => {
                 self.conns.insert(
                     session_id.clone(),
                     SessionConn {
                         provider,
+                        pending_new_session: true,
                         pending_open: true,
                         pending_resume_id: None,
                         pending_brief: None,
@@ -828,27 +911,13 @@ impl Engine {
         }
 
         match self.connect_provider(backend, worktree_path, session_id) {
-            Ok(mut provider) => {
-                let cmd = match &provider_session_id {
-                    Some(pid) => AgentCommand::Resume(pid.clone()),
-                    None => AgentCommand::NewSession,
-                };
-                if let Err(err) = provider.submit(cmd) {
-                    if let Some(s) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
-                        s.status = SessionStatus::Disconnected;
-                        s.last_error = Some(format!("{err:?}"));
-                        s.updated_at = now_secs();
-                    }
-                    self.mark_changed();
-                    self.emit(RuntimeEvent::Error(RuntimeError::Provider(format!(
-                        "{err:?}"
-                    ))));
-                    return;
-                }
+            Ok(provider) => {
+                // Resume / NewSession 均在 Ready 之后提交。
                 self.conns.insert(
                     session_id.to_owned(),
                     SessionConn {
                         provider,
+                        pending_new_session: true,
                         pending_open: provider_session_id.is_none(),
                         pending_resume_id: provider_session_id,
                         pending_brief: None,
@@ -957,10 +1026,9 @@ impl Engine {
             return;
         };
         if let Some(conn) = self.conns.get_mut(session_id) {
-            let _ = conn.provider.submit(AgentCommand::Stop(TurnKey {
-                session,
-                turn,
-            }));
+            let _ = conn
+                .provider
+                .submit(AgentCommand::Stop(TurnKey { session, turn }));
         }
         self.drain_session(session_id);
     }
@@ -1073,14 +1141,38 @@ impl Engine {
         let now = now_secs();
         match event {
             AgentEvent::Ready { .. } => {
+                let mut changed = false;
                 if let Some(s) = self.state.sessions.iter_mut().find(|s| s.id == session_id)
                     && s.status == SessionStatus::Starting
                 {
                     s.status = SessionStatus::Ready;
                     s.updated_at = now;
-                    return true;
+                    changed = true;
                 }
-                false
+                let submit_result = match self.conns.get_mut(session_id) {
+                    Some(conn) if conn.pending_new_session => {
+                        conn.pending_new_session = false;
+                        let cmd = match conn.pending_resume_id.clone() {
+                            Some(pid) => AgentCommand::Resume(pid),
+                            None => AgentCommand::NewSession,
+                        };
+                        Some(conn.provider.submit(cmd))
+                    }
+                    _ => None,
+                };
+                if let Some(Err(err)) = submit_result {
+                    let reason = format!("{err:?}");
+                    if let Some(s) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+                        s.status = SessionStatus::Disconnected;
+                        s.last_error = Some(reason.clone());
+                        s.updated_at = now;
+                    }
+                    self.conns.remove(session_id);
+                    self.fail_dispatch_for_session(session_id, format!("启动失败：{reason}"));
+                    self.emit(RuntimeEvent::Error(RuntimeError::Provider(reason)));
+                    changed = true;
+                }
+                changed
             }
             AgentEvent::SessionOpened(_, info, turns, _) => {
                 let pending_brief = if let Some(conn) = self.conns.get_mut(session_id) {
@@ -1148,13 +1240,12 @@ impl Engine {
                         s.active_turn = None;
                     }
                     s.last_turn_status = Some(status);
-                    s.status = if s.pending_approvals.is_empty()
-                        && s.pending_elicitations.is_empty()
-                    {
-                        SessionStatus::Ready
-                    } else {
-                        SessionStatus::WaitingInput
-                    };
+                    s.status =
+                        if s.pending_approvals.is_empty() && s.pending_elicitations.is_empty() {
+                            SessionStatus::Ready
+                        } else {
+                            SessionStatus::WaitingInput
+                        };
                     s.updated_at = now;
                     s.title.clone()
                 } else {
@@ -1172,7 +1263,9 @@ impl Engine {
                             TurnStatus::Running => DispatchStatus::Running,
                         };
                         d.summary = Some(match status {
-                            TurnStatus::Completed => format!("分支 {} 已完成（turn {}）", d.branch, key.turn),
+                            TurnStatus::Completed => {
+                                format!("分支 {} 已完成（turn {}）", d.branch, key.turn)
+                            }
                             TurnStatus::Failed | TurnStatus::Interrupted => {
                                 format!("分支 {} 执行失败：{status:?}", d.branch)
                             }
@@ -1309,6 +1402,8 @@ impl Engine {
                     s.last_error = Some(format!("{failure:?}"));
                     s.updated_at = now;
                 }
+                // 连接断开时，未完结的派工一律标记失败。
+                self.fail_dispatch_for_session(session_id, format!("连接断开：{failure:?}"));
                 true
             }
             AgentEvent::Item(_, item, done) => {
@@ -1373,15 +1468,63 @@ impl Engine {
                 true
             }
             AgentEvent::RequestFailed(_, failure) => {
+                let in_flight = self
+                    .conns
+                    .get(session_id)
+                    .is_some_and(|c| c.pending_open || c.pending_brief.is_some())
+                    || self
+                        .state
+                        .sessions
+                        .iter()
+                        .any(|s| s.id == session_id && s.active_turn.is_some());
+                let mut changed = false;
                 if let Some(s) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
                     s.last_error = Some(format!("{failure:?}"));
                     s.updated_at = now;
-                    return true;
+                    changed = true;
                 }
-                false
+                if in_flight {
+                    if let Some(conn) = self.conns.get_mut(session_id) {
+                        conn.pending_brief = None;
+                    }
+                    changed |= self
+                        .fail_dispatch_for_session(session_id, format!("请求失败：{failure:?}"));
+                }
+                changed
             }
             _ => false,
         }
+    }
+
+    /// 将该会话关联的未完结派工标记为失败，写入 Inbox 并广播；返回是否有派工被更新。
+    fn fail_dispatch_for_session(&mut self, session_id: &str, reason: String) -> bool {
+        let now = now_secs();
+        let Some(updated) = self
+            .state
+            .dispatches
+            .iter_mut()
+            .find(|d| {
+                d.session_id == session_id
+                    && matches!(d.status, DispatchStatus::Queued | DispatchStatus::Running)
+            })
+            .map(|d| {
+                d.status = DispatchStatus::Failed;
+                d.summary = Some(reason.clone());
+                d.updated_at = now;
+                d.clone()
+            })
+        else {
+            return false;
+        };
+        self.push_inbox(
+            InboxKind::TurnFailed,
+            session_id,
+            format!("派工失败：{}", updated.branch),
+            reason,
+            None,
+        );
+        self.emit(RuntimeEvent::DispatchUpdated(updated));
+        true
     }
 
     fn resolve_pending_approval(&mut self, session_id: &str, approval_id: u64) {
@@ -1405,26 +1548,25 @@ impl Engine {
             s.updated_at = now_secs();
         }
         self.state.inbox.retain(|item| {
-            !(item.kind == InboxKind::ElicitationPending
-                && item.request_id == Some(elicitation_id))
+            !(item.kind == InboxKind::ElicitationPending && item.request_id == Some(elicitation_id))
         });
         self.mark_changed();
     }
 
-fn refresh_session_wait_status(session: &mut SessionRecord, connected: bool) {
-    if session.status == SessionStatus::WaitingInput
-        && session.pending_approvals.is_empty()
-        && session.pending_elicitations.is_empty()
-    {
-        session.status = if session.active_turn.is_some() {
-            SessionStatus::Running
-        } else if connected {
-            SessionStatus::Ready
-        } else {
-            SessionStatus::Idle
-        };
+    fn refresh_session_wait_status(session: &mut SessionRecord, connected: bool) {
+        if session.status == SessionStatus::WaitingInput
+            && session.pending_approvals.is_empty()
+            && session.pending_elicitations.is_empty()
+        {
+            session.status = if session.active_turn.is_some() {
+                SessionStatus::Running
+            } else if connected {
+                SessionStatus::Ready
+            } else {
+                SessionStatus::Idle
+            };
+        }
     }
-}
 
     fn push_inbox(
         &mut self,
@@ -1485,10 +1627,7 @@ fn refresh_session_wait_status(session: &mut SessionRecord, connected: bool) {
             file_diff: self.file_diff.clone(),
             initialized: true,
         };
-        *self
-            .snapshot
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = snap;
+        *self.snapshot.lock().unwrap_or_else(PoisonError::into_inner) = snap;
     }
 
     fn persist(&mut self) {
@@ -1506,6 +1645,14 @@ fn refresh_session_wait_status(session: &mut SessionRecord, connected: bool) {
             list.retain(|tx| tx.send(event.clone()).is_ok());
         }
         (self.wake)();
+    }
+}
+
+fn registry_stamp(dir: &std::path::Path) -> std::io::Result<Option<SystemTime>> {
+    match std::fs::metadata(dir) {
+        Ok(meta) => meta.modified().map(Some),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
     }
 }
 
@@ -1551,7 +1698,10 @@ fn normalize_projects_and_worktrees(state: &mut PersistedState) {
             });
         }
         if is_linked {
-            let vis = state.visible_worktrees.entry(main_root.clone()).or_default();
+            let vis = state
+                .visible_worktrees
+                .entry(main_root.clone())
+                .or_default();
             if !vis.iter().any(|p| same_path(p, &proj.root)) {
                 vis.push(proj.root.clone());
             }
@@ -1661,6 +1811,7 @@ mod tests {
         queue: VecDeque<AgentEvent>,
         submitted: Arc<Mutex<Vec<(PathBuf, String)>>>,
         wake: Arc<dyn Fn() + Send + Sync>,
+        control: Option<Arc<MockControl>>,
     }
 
     impl AgentProvider for MockProvider {
@@ -1697,7 +1848,8 @@ mod tests {
                         session: session.clone(),
                         turn: "t-1".to_owned(),
                     };
-                    self.queue.push_back(AgentEvent::TurnStarted(Some(2), key.clone()));
+                    self.queue
+                        .push_back(AgentEvent::TurnStarted(Some(2), key.clone()));
                     // 每个 MockProvider 都故意返回相同的局部 ID=1，验证运行时全局 ID 隔离。
                     self.queue.push_back(AgentEvent::Approval(Approval {
                         id: 1,
@@ -1754,12 +1906,31 @@ mod tests {
         }
 
         fn drain(&mut self) -> Vec<AgentEvent> {
+            if let Some(control) = &self.control {
+                let injected: Vec<_> = control.inject.lock().unwrap().drain(..).collect();
+                self.queue.extend(injected);
+            }
             self.queue.drain(..).collect()
+        }
+    }
+
+    /// 手动驱动的 Mock 连接：测试可向其注入事件并触发唤醒。
+    struct MockControl {
+        inject: Mutex<VecDeque<AgentEvent>>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    }
+
+    impl MockControl {
+        fn push(&self, event: AgentEvent) {
+            self.inject.lock().unwrap().push_back(event);
+            (self.wake)();
         }
     }
 
     struct MockFactory {
         submitted: Arc<Mutex<Vec<(PathBuf, String)>>>,
+        /// 为 `Some` 时不自动发出 `Ready`，由测试通过 `MockControl` 手动注入。
+        controls: Option<Arc<Mutex<Vec<Arc<MockControl>>>>>,
     }
 
     impl ProviderFactory for MockFactory {
@@ -1769,11 +1940,29 @@ mod tests {
             root: PathBuf,
             wake: Arc<dyn Fn() + Send + Sync>,
         ) -> std::io::Result<Box<dyn AgentProvider>> {
+            let mut queue = VecDeque::new();
+            let control = match &self.controls {
+                Some(list) => {
+                    let control = Arc::new(MockControl {
+                        inject: Mutex::new(VecDeque::new()),
+                        wake: Arc::clone(&wake),
+                    });
+                    list.lock().unwrap().push(Arc::clone(&control));
+                    Some(control)
+                }
+                None => {
+                    queue.push_back(AgentEvent::Ready {
+                        login_required: false,
+                    });
+                    None
+                }
+            };
             Ok(Box::new(MockProvider {
                 root,
-                queue: VecDeque::new(),
+                queue,
                 submitted: Arc::clone(&self.submitted),
                 wake,
+                control,
             }))
         }
     }
@@ -1791,10 +1980,8 @@ mod tests {
     #[test]
     fn routes_concurrent_sessions_and_isolates_approval_ids_and_persists() {
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let state_dir = std::env::temp_dir().join(format!(
-            "winc-ade-rt-test-{}-{seq}",
-            std::process::id()
-        ));
+        let state_dir =
+            std::env::temp_dir().join(format!("winc-ade-rt-test-{}-{seq}", std::process::id()));
         let state_path = state_dir.join("ade-state.json");
         let submitted = Arc::new(Mutex::new(Vec::new()));
         let wakes = Arc::new(AtomicUsize::new(0));
@@ -1803,9 +1990,11 @@ mod tests {
         let mut rt = InProcessTransport::start(
             RuntimeConfig {
                 state_path: Some(state_path.clone()),
+                ..RuntimeConfig::default()
             },
             Arc::new(MockFactory {
                 submitted: Arc::clone(&submitted),
+                controls: None,
             }),
             move || {
                 wakes_cb.fetch_add(1, Ordering::Relaxed);
@@ -1950,7 +2139,12 @@ mod tests {
         let loaded = load_state(&state_path).expect("persisted ade-state.json should load");
         assert_eq!(loaded.projects.len(), 2);
         assert_eq!(loaded.sessions.len(), 2);
-        assert!(loaded.sessions.iter().all(|s| s.status == SessionStatus::Idle));
+        assert!(
+            loaded
+                .sessions
+                .iter()
+                .all(|s| s.status == SessionStatus::Idle)
+        );
         assert!(
             loaded
                 .inbox
@@ -1962,9 +2156,11 @@ mod tests {
         let restarted = InProcessTransport::start(
             RuntimeConfig {
                 state_path: Some(state_path),
+                ..RuntimeConfig::default()
             },
             Arc::new(MockFactory {
                 submitted: Arc::clone(&submitted),
+                controls: None,
             }),
             || {},
         );
@@ -1994,9 +2190,11 @@ mod tests {
         let mut rt = InProcessTransport::start(
             RuntimeConfig {
                 state_path: Some(state_path),
+                ..RuntimeConfig::default()
             },
             Arc::new(MockFactory {
                 submitted: Arc::clone(&submitted),
+                controls: None,
             }),
             || {},
         );
@@ -2050,6 +2248,256 @@ mod tests {
                 .as_deref()
                 .is_some_and(|s| s.contains("已完成"))
         );
+
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_dispatch_dir(tag: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "winc-ade-{tag}-{}-{seq}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ))
+    }
+
+    fn dispatch_req(
+        dir: &std::path::Path,
+        worktree: &std::path::Path,
+        branch: &str,
+        brief: &str,
+    ) -> RuntimeCommand {
+        RuntimeCommand::DispatchTask(DispatchRequest {
+            repo: dir.to_path_buf(),
+            branch: branch.to_owned(),
+            backend: Backend::Codex,
+            brief: brief.to_owned(),
+            from_bot: Some("bot-2".to_owned()),
+            worktree_path: Some(worktree.to_path_buf()),
+        })
+    }
+
+    #[test]
+    fn dispatch_waits_for_ready_before_new_session_and_sends_brief() {
+        let dir = temp_dispatch_dir("dispatch-ready");
+        let worktree = dir.join("wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let submitted = Arc::new(Mutex::new(Vec::new()));
+        let controls = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = InProcessTransport::start(
+            RuntimeConfig::default(),
+            Arc::new(MockFactory {
+                submitted: Arc::clone(&submitted),
+                controls: Some(Arc::clone(&controls)),
+            }),
+            || {},
+        );
+
+        rt.send(dispatch_req(&dir, &worktree, "feat/ready", "do it"))
+            .unwrap();
+        wait_until(|| rt.snapshot().dispatches.len() == 1 && controls.lock().unwrap().len() == 1);
+        // 给协调线程留出处理时间，确认 Ready 前确实没有提交 NewSession。
+        rt.send(RuntimeCommand::Ping).unwrap();
+        wait_until(|| rt.drain_events().contains(&RuntimeEvent::Pong));
+        assert!(
+            submitted.lock().unwrap().is_empty(),
+            "NewSession sent before Ready"
+        );
+        assert_eq!(rt.snapshot().dispatches[0].status, DispatchStatus::Running);
+
+        let control = Arc::clone(&controls.lock().unwrap()[0]);
+        control.push(AgentEvent::Ready {
+            login_required: false,
+        });
+        wait_until(|| {
+            submitted
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, m)| m == "Send:do it")
+        });
+        let log: Vec<String> = submitted
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, m)| m.clone())
+            .collect();
+        assert_eq!(log[0], "NewSession");
+        assert_eq!(log[1], "Send:do it");
+        assert_eq!(log.iter().filter(|m| *m == "NewSession").count(), 1);
+
+        // 重复 Ready 不应再次提交 NewSession。
+        control.push(AgentEvent::Ready {
+            login_required: false,
+        });
+        rt.send(RuntimeCommand::Ping).unwrap();
+        wait_until(|| rt.drain_events().contains(&RuntimeEvent::Pong));
+        assert_eq!(
+            submitted
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, m)| m == "NewSession")
+                .count(),
+            1
+        );
+
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dispatch_marks_failed_and_pushes_inbox_on_request_failed_or_disconnect() {
+        let dir = temp_dispatch_dir("dispatch-fail");
+        let wt_a = dir.join("wt-a");
+        let wt_b = dir.join("wt-b");
+        std::fs::create_dir_all(&wt_a).unwrap();
+        std::fs::create_dir_all(&wt_b).unwrap();
+        let submitted = Arc::new(Mutex::new(Vec::new()));
+        let controls = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = InProcessTransport::start(
+            RuntimeConfig::default(),
+            Arc::new(MockFactory {
+                submitted: Arc::clone(&submitted),
+                controls: Some(Arc::clone(&controls)),
+            }),
+            || {},
+        );
+
+        rt.send(dispatch_req(&dir, &wt_a, "feat/a", "brief a"))
+            .unwrap();
+        rt.send(dispatch_req(&dir, &wt_b, "feat/b", "brief b"))
+            .unwrap();
+        wait_until(|| rt.snapshot().dispatches.len() == 2 && controls.lock().unwrap().len() == 2);
+        let (ctl_a, ctl_b) = {
+            let list = controls.lock().unwrap();
+            (Arc::clone(&list[0]), Arc::clone(&list[1]))
+        };
+
+        ctl_a.push(AgentEvent::RequestFailed(
+            1,
+            winc_agent::Failure::Rejected(-32000),
+        ));
+        ctl_b.push(AgentEvent::Disconnected(winc_agent::Failure::Exited));
+
+        wait_until(|| {
+            let snap = rt.snapshot();
+            snap.dispatches
+                .iter()
+                .all(|d| d.status == DispatchStatus::Failed)
+                && snap
+                    .inbox
+                    .iter()
+                    .filter(|i| i.kind == InboxKind::TurnFailed)
+                    .count()
+                    == 2
+        });
+        let snap = rt.snapshot();
+        assert!(snap.dispatches.iter().all(|d| d.summary.is_some()));
+        assert!(
+            snap.inbox
+                .iter()
+                .any(|i| i.kind == InboxKind::TurnFailed && i.title.contains("feat/a"))
+        );
+        assert!(
+            snap.inbox
+                .iter()
+                .any(|i| i.kind == InboxKind::TurnFailed && i.title.contains("feat/b"))
+        );
+        // 失败后再次到达的事件不应重复写入 Inbox。
+        ctl_a.push(AgentEvent::RequestFailed(
+            2,
+            winc_agent::Failure::Rejected(-32000),
+        ));
+        rt.send(RuntimeCommand::Ping).unwrap();
+        wait_until(|| rt.drain_events().contains(&RuntimeEvent::Pong));
+        assert_eq!(
+            rt.snapshot()
+                .inbox
+                .iter()
+                .filter(|i| i.kind == InboxKind::TurnFailed)
+                .count(),
+            2
+        );
+        assert!(submitted.lock().unwrap().is_empty());
+
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_managed_dispatch_skips_provider_and_accepts_status_updates() {
+        let dir = temp_dispatch_dir("dispatch-host");
+        let worktree = dir.join("wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let submitted = Arc::new(Mutex::new(Vec::new()));
+        let controls = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = InProcessTransport::start(
+            RuntimeConfig {
+                state_path: None,
+                host_managed_dispatch: true,
+            },
+            Arc::new(MockFactory {
+                submitted: Arc::clone(&submitted),
+                controls: Some(Arc::clone(&controls)),
+            }),
+            || {},
+        );
+
+        rt.send(dispatch_req(&dir, &worktree, "feat/host", "host brief"))
+            .unwrap();
+        wait_until(|| {
+            rt.drain_events()
+                .iter()
+                .any(|e| matches!(e, RuntimeEvent::TaskDispatched(_)))
+        });
+        let snap = rt.snapshot();
+        assert_eq!(snap.dispatches.len(), 1);
+        assert_eq!(snap.dispatches[0].status, DispatchStatus::Running);
+        assert!(snap.sessions.is_empty(), "no shadow runtime session");
+        assert!(controls.lock().unwrap().is_empty(), "no provider connected");
+        assert!(
+            snap.visible_worktrees
+                .values()
+                .any(|v| v.iter().any(|p| same_path(p, &worktree)))
+        );
+        let dispatch_id = snap.dispatches[0].id.clone();
+
+        rt.send(RuntimeCommand::UpdateDispatchStatus {
+            dispatch_id: dispatch_id.clone(),
+            status: DispatchStatus::Completed,
+            summary: Some("done".to_owned()),
+            provider_session_id: Some("thread-9".to_owned()),
+        })
+        .unwrap();
+        wait_until(|| rt.snapshot().dispatches[0].status == DispatchStatus::Completed);
+        let snap = rt.snapshot();
+        assert_eq!(snap.dispatches[0].session_id, "thread-9");
+        assert_eq!(snap.dispatches[0].summary.as_deref(), Some("done"));
+        assert_eq!(
+            snap.inbox
+                .iter()
+                .filter(|i| i.kind == InboxKind::TurnCompleted && i.session_id == "thread-9")
+                .count(),
+            1
+        );
+
+        // 重复回写同一终态不应重复写入 Inbox。
+        rt.send(RuntimeCommand::UpdateDispatchStatus {
+            dispatch_id,
+            status: DispatchStatus::Completed,
+            summary: None,
+            provider_session_id: None,
+        })
+        .unwrap();
+        rt.send(RuntimeCommand::Ping).unwrap();
+        wait_until(|| rt.drain_events().contains(&RuntimeEvent::Pong));
+        assert_eq!(rt.snapshot().inbox.len(), 1);
+        assert!(submitted.lock().unwrap().is_empty());
 
         rt.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

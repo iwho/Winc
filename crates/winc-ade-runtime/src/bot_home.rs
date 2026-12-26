@@ -184,8 +184,14 @@ pub fn ensure_bot_home(bots_root: &Path, rec: &BotRecord) -> io::Result<BotHomeP
     write_if_missing(&paths.memory_md, &render_default_memory_md())?;
 
     // Best-effort multi-agent skill links (.agents/skills & .claude/skills -> skills/).
-    ensure_skill_link(&paths.home_dir.join(".agents").join("skills"), &paths.skills_dir);
-    ensure_skill_link(&paths.home_dir.join(".claude").join("skills"), &paths.skills_dir);
+    ensure_skill_link(
+        &paths.home_dir.join(".agents").join("skills"),
+        &paths.skills_dir,
+    );
+    ensure_skill_link(
+        &paths.home_dir.join(".claude").join("skills"),
+        &paths.skills_dir,
+    );
 
     Ok(paths)
 }
@@ -441,12 +447,117 @@ pub fn forget_bot_memory(home_dir: &Path, needle: &str) -> Result<usize, BotMemo
 /// 2. Budgeted recall from `MEMORY.md` + `memory/*.md` when `memory_enabled` is `true`.
 /// 3. Concise list of Bot-private `skills/` if any exist.
 /// 4. Explicit Bot Home path note when working inside an external repository.
+/// 最多注入到 Bot 首轮上下文的项目数。
+const MAX_CONTEXT_PROJECTS: usize = 16;
+/// 每个项目最多注入的 worktree 数。
+const MAX_CONTEXT_WORKTREES_PER_PROJECT: usize = 16;
+/// 工作区上下文块整体 token 上限。
+const MAX_WORKSPACE_CONTEXT_TOKENS: usize = 500;
+
+/// 将当前运行时快照中的已登记项目与工作树格式化为紧凑的只读上下文块（上限 500 tokens）。
+#[must_use]
+pub fn format_workspace_context(snapshot: &crate::types::RuntimeSnapshot) -> Option<String> {
+    if snapshot.projects.is_empty() {
+        return None;
+    }
+    let selected_project = snapshot.ui.selected_project.as_deref();
+    let selected_worktree = snapshot.ui.selected_worktree.as_deref();
+    let mut lines = Vec::new();
+    lines.push("以下是当前 Winc ADE 已登记的项目与工作树（供 `dispatch` 查询与派工参考）：".to_owned());
+
+    let shown_projects = snapshot.projects.len().min(MAX_CONTEXT_PROJECTS);
+    for proj in snapshot.projects.iter().take(shown_projects) {
+        let proj_mark = if selected_project.is_some_and(|p| p == proj.root.as_path()) {
+            " [current]"
+        } else {
+            ""
+        };
+        lines.push(format!("- **{}** (`{}`){proj_mark}", proj.name, proj.root.display()));
+
+        if let Some(wts) = snapshot.worktrees.get(&proj.root).filter(|v| !v.is_empty()) {
+            for wt in wts.iter().take(MAX_CONTEXT_WORKTREES_PER_PROJECT) {
+                let mut tags = Vec::new();
+                if wt.path == proj.root {
+                    tags.push("main");
+                }
+                if selected_worktree.is_some_and(|p| p == wt.path.as_path()) {
+                    tags.push("current");
+                }
+                let branch = wt.branch.as_deref().unwrap_or("detached");
+                let tag_str = if tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", tags.join(", "))
+                };
+                lines.push(format!(
+                    "  - `{}` ({branch}){tag_str}",
+                    wt.path.display()
+                ));
+            }
+            if wts.len() > MAX_CONTEXT_WORKTREES_PER_PROJECT {
+                lines.push(format!(
+                    "  - ...（其余 {} 个工作树省略，可运行 `winc-ade workspaces` 查看）",
+                    wts.len() - MAX_CONTEXT_WORKTREES_PER_PROJECT
+                ));
+            }
+        } else if let Some(vis) = snapshot
+            .visible_worktrees
+            .get(&proj.root)
+            .filter(|v| !v.is_empty())
+        {
+            for path in vis.iter().take(MAX_CONTEXT_WORKTREES_PER_PROJECT) {
+                let mut tags = Vec::new();
+                if path == &proj.root {
+                    tags.push("main");
+                }
+                if selected_worktree.is_some_and(|p| p == path.as_path()) {
+                    tags.push("current");
+                }
+                let tag_str = if tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", tags.join(", "))
+                };
+                lines.push(format!("  - `{}`{tag_str}", path.display()));
+            }
+        } else {
+            let tag_str = if selected_worktree.is_some_and(|p| p == proj.root.as_path()) {
+                " [main, current]"
+            } else {
+                " [main]"
+            };
+            lines.push(format!("  - `{}`{tag_str}", proj.root.display()));
+        }
+    }
+    if snapshot.projects.len() > shown_projects {
+        lines.push(format!(
+            "- ...（其余 {} 个项目省略，可运行 `winc-ade workspaces` 查看）",
+            snapshot.projects.len() - shown_projects
+        ));
+    }
+    let body = lines.join("\n");
+    Some(truncate_to_tokens(&body, MAX_WORKSPACE_CONTEXT_TOKENS))
+}
+
+/// 构建 Bot 首轮会话上下文（不包含工作区快照）。
 #[must_use]
 pub fn build_bot_context(
     paths: &BotHomePaths,
     fallback_system_prompt: &str,
     query: Option<&str>,
     memory_enabled: bool,
+) -> Option<String> {
+    build_bot_context_with_workspaces(paths, fallback_system_prompt, query, memory_enabled, None)
+}
+
+/// 与 [`build_bot_context`] 相同，但在提供 `snapshot` 时额外注入只读 `## Workspaces` 章节。
+#[must_use]
+pub fn build_bot_context_with_workspaces(
+    paths: &BotHomePaths,
+    fallback_system_prompt: &str,
+    query: Option<&str>,
+    memory_enabled: bool,
+    snapshot: Option<&crate::types::RuntimeSnapshot>,
 ) -> Option<String> {
     let mut sections: Vec<String> = Vec::new();
 
@@ -485,6 +596,10 @@ pub fn build_bot_context(
             paths.skills_dir.display(),
             skills.join(", ")
         ));
+    }
+
+    if let Some(ws) = snapshot.and_then(format_workspace_context) {
+        sections.push(format!("## Workspaces\n\n{ws}"));
     }
 
     if sections.is_empty() {
@@ -594,7 +709,10 @@ fn render_bot_json(rec: &BotRecord) -> String {
     let mut fields = std::collections::BTreeMap::new();
     fields.insert("id".to_owned(), Json::String(rec.id.clone()));
     fields.insert("name".to_owned(), Json::String(rec.name.clone()));
-    fields.insert("agent".to_owned(), Json::String(rec.backend.key().to_owned()));
+    fields.insert(
+        "agent".to_owned(),
+        Json::String(rec.backend.key().to_owned()),
+    );
     fields.insert("memoryEnabled".to_owned(), Json::Bool(rec.memory_enabled));
     if let Some(avatar) = &rec.avatar {
         fields.insert("avatar".to_owned(), Json::String(avatar.clone()));
@@ -603,7 +721,10 @@ fn render_bot_json(rec: &BotRecord) -> String {
         fields.insert("color".to_owned(), Json::Number(f64::from(color)));
     }
     if let Some(dir) = &rec.workspace_dir {
-        fields.insert("workingDir".to_owned(), Json::String(dir.display().to_string()));
+        fields.insert(
+            "workingDir".to_owned(),
+            Json::String(dir.display().to_string()),
+        );
     }
     let mut text = Json::Object(fields).write(0);
     text.push('\n');
@@ -644,13 +765,21 @@ fn render_dispatch_skill_md(rec: &BotRecord) -> String {
          description: Dispatch an isolated git worktree worker session in Winc ADE via winc-aded.\n\
          ---\n\n\
          # Dispatch Workspace Worker\n\n\
-         当你需要并行修改代码或把重任务交给隔离分支执行时，不要直接改动主分支，\n\
-         而是通过已鉴权的 `winc-aded` 守护进程派发隔离 Worktree Worker：\n\n\
+         ## 1. 查询当前已登记项目与工作树\n\n\
          ```text\n\
-         winc-aded dispatch --repo <repo-path> --branch <new-branch> --agent <codex|claude|antigravity|opencode> --from-bot {bot_id} --brief \"<自包含任务说明与验收标准>\"\n\
+         winc-ade workspaces [--refresh] [--discovery <path>]\n\
+         winc-aded workspaces [--refresh] [--discovery <path>]\n\
+         ```\n\n\
+         返回包含 `selectedProject`、`selectedWorktree` 与 `projects[].{{name, root, worktrees[{{path, branch, isMain, visible}}]}}` 的 JSON。\n\n\
+         ## 2. 派发隔离 Worktree Worker\n\n\
+         当你需要并行修改代码或把重任务交给隔离分支执行时，不要直接改动主分支，\n\
+         而是通过已鉴权的 `winc-ade` / `winc-aded` IPC 派发隔离 Worktree Worker：\n\n\
+         ```text\n\
+         winc-ade dispatch --repo <repo-path> --branch <branch> [--worktree <existing-path>] --agent <codex|claude|antigravity|opencode> --from-bot {bot_id} --brief \"<自包含任务说明与验收标准>\"\n\
          ```\n\n\
          说明：\n\
          - 任务 brief 必须自包含（目标、边界、验证命令），Worker 不会继承你的聊天记录。\n\
+         - 传入 `--worktree <existing-path>` 可直接复用已有工作树；省略时按仓库与分支创建新工作树。\n\
          - Worker 完成或失败后会先写入 Winc ADE `Inbox`（即使本会话已关闭也不丢结果）。\n\
          - 执行前需确保 `winc-ade`（默认已在单进程内自动启动回环 IPC）或独立 `winc-aded` 正在运行（发现文件位于默认 `winc-aded.json`）。\n",
         bot_id = rec.id
@@ -661,7 +790,10 @@ fn render_default_soul_md(rec: &BotRecord) -> String {
     let role = {
         let trimmed = rec.system_prompt.trim();
         if trimmed.is_empty() {
-            format!("你是 {}，负责协助主人完成任务并保持回答清晰克制。", rec.name)
+            format!(
+                "你是 {}，负责协助主人完成任务并保持回答清晰克制。",
+                rec.name
+            )
         } else {
             trimmed.to_owned()
         }
@@ -738,10 +870,7 @@ fn atomic_write(path: &Path, content: &str) -> io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
+    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     let tmp = path.with_file_name(format!(".{file_name}.{seq}.tmp"));
     let mut file = fs::File::create(&tmp)?;
     file.write_all(content.as_bytes())?;
@@ -894,7 +1023,10 @@ fn score_candidate(cand: &MemoryCandidate, tokens: &[String]) -> usize {
         Some(topic) => format!("{topic} {}", cand.text).to_lowercase(),
         None => cand.text.to_lowercase(),
     };
-    tokens.iter().filter(|tok| hay.contains(tok.as_str())).count()
+    tokens
+        .iter()
+        .filter(|tok| hay.contains(tok.as_str()))
+        .count()
 }
 
 fn today_utc_date() -> String {
@@ -948,7 +1080,11 @@ fn has_aws_access_key(text: &str) -> bool {
         if boundary_ok && idx + 20 <= bytes.len() {
             let tail = &bytes[idx + 4..idx + 20];
             let after_ok = idx + 20 == bytes.len() || !is_token_char(bytes[idx + 20]);
-            if after_ok && tail.iter().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase()) {
+            if after_ok
+                && tail
+                    .iter()
+                    .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+            {
                 return true;
             }
         }
@@ -1085,7 +1221,10 @@ mod tests {
 
         assert!(paths.bot_json.is_file());
         assert!(paths.agents_md.is_file());
-        assert_eq!(fs::read_to_string(&paths.claude_md).unwrap(), "@AGENTS.md\n");
+        assert_eq!(
+            fs::read_to_string(&paths.claude_md).unwrap(),
+            "@AGENTS.md\n"
+        );
         assert!(paths.soul_md.is_file());
         assert!(paths.memory_md.is_file());
         assert!(paths.memory_dir.is_dir());
@@ -1102,9 +1241,20 @@ mod tests {
         ensure_bot_home(&root, &updated).unwrap();
 
         // Managed files update; user-owned files stay untouched.
-        assert!(fs::read_to_string(&paths.agents_md).unwrap().contains("新秘书"));
-        assert!(fs::read_to_string(&paths.bot_json).unwrap().contains("新秘书"));
-        assert_eq!(fs::read_to_string(&paths.soul_md).unwrap(), "# 自定义人格\n");
+        assert!(
+            fs::read_to_string(&paths.agents_md)
+                .unwrap()
+                .contains("新秘书")
+        );
+        assert!(
+            fs::read_to_string(&paths.bot_json)
+                .unwrap()
+                .contains("新秘书")
+        );
+        assert_eq!(
+            fs::read_to_string(&paths.soul_md).unwrap(),
+            "# 自定义人格\n"
+        );
         assert_eq!(
             fs::read_to_string(&paths.memory_md).unwrap(),
             "# Memory\n\n- 偏好简明结论\n"

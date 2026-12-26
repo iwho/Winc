@@ -677,10 +677,7 @@ impl RuntimeTransport for IpcTransport {
     }
 
     fn snapshot(&self) -> RuntimeSnapshot {
-        self.snapshot
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or_default()
+        self.snapshot.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
     /// 仅断开客户端连接，不停止 `winc-aded` 守护进程。
@@ -750,9 +747,14 @@ pub fn run_dispatch_cli(args: &[String]) -> Result<String, String> {
         worktree_path,
     };
 
-    let discovery = discovery_path.ok_or_else(|| "cannot resolve winc-aded.json path".to_owned())?;
-    let mut transport = IpcTransport::connect_from_discovery(&discovery, || {})
-        .map_err(|e| format!("failed to connect to winc-aded ({}): {e}", discovery.display()))?;
+    let discovery =
+        discovery_path.ok_or_else(|| "cannot resolve winc-aded.json path".to_owned())?;
+    let mut transport = IpcTransport::connect_from_discovery(&discovery, || {}).map_err(|e| {
+        format!(
+            "failed to connect to winc-aded ({}): {e}",
+            discovery.display()
+        )
+    })?;
     transport
         .send(RuntimeCommand::DispatchTask(req))
         .map_err(|e| format!("failed to send dispatch task: {e}"))?;
@@ -787,6 +789,136 @@ pub fn run_dispatch_cli(args: &[String]) -> Result<String, String> {
     }
     transport.shutdown();
     Err("timed out waiting for winc-aded dispatch acknowledgement".to_owned())
+}
+
+/// 只读查询当前 Winc ADE 已登记项目与工作树列表，返回 JSON 字符串。
+///
+/// 支持参数：
+/// - `--discovery <path>`：覆盖默认的 `winc-aded.json` 发现文件路径；
+/// - `--refresh`：向服务端发送 `ListWorktrees` 并短暂等待缓存刷新后再输出。
+///
+/// # Errors
+///
+/// 参数无效、未找到运行中的 `winc-ade` / `winc-aded` 或连接失败时返回错误描述。
+pub fn run_workspaces_cli(args: &[String]) -> Result<String, String> {
+    let mut discovery_override: Option<PathBuf> = None;
+    let mut refresh = false;
+
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--discovery" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --discovery".to_owned())?;
+                discovery_override = Some(PathBuf::from(val));
+            }
+            "--refresh" => refresh = true,
+            other => return Err(format!("unknown workspaces argument: {other}")),
+        }
+    }
+
+    let discovery = discovery_override
+        .or_else(default_discovery_path)
+        .ok_or_else(|| "could not resolve winc-aded discovery path".to_owned())?;
+    let mut transport = IpcTransport::connect_from_discovery(&discovery, || {}).map_err(|e| {
+        format!(
+            "failed to connect to winc-aded via {}: {e}",
+            discovery.display()
+        )
+    })?;
+
+    if refresh {
+        let initial = transport.snapshot();
+        let repos: Vec<PathBuf> = initial.projects.iter().map(|p| p.root.clone()).collect();
+        for repo in &repos {
+            let _ = transport.send(RuntimeCommand::ListWorktrees { repo: repo.clone() });
+        }
+        let mut pending = repos.len();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while pending > 0 && std::time::Instant::now() < deadline {
+            for ev in transport.drain_events() {
+                if matches!(ev, RuntimeEvent::WorktreesUpdated { .. }) {
+                    pending = pending.saturating_sub(1);
+                }
+            }
+            if pending > 0 {
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+
+    let snap = transport.snapshot();
+    transport.shutdown();
+
+    let projects: Vec<Json> = snap
+        .projects
+        .iter()
+        .map(|proj| {
+            let visible_set = snap.visible_worktrees.get(&proj.root);
+            let wts: Vec<Json> = if let Some(list) =
+                snap.worktrees.get(&proj.root).filter(|v| !v.is_empty())
+            {
+                list.iter()
+                    .map(|wt| {
+                        let visible = visible_set.is_some_and(|v| v.iter().any(|p| p == &wt.path));
+                        let mut fields = vec![
+                            ("path", Json::String(wt.path.to_string_lossy().into_owned())),
+                            ("isMain", Json::Bool(wt.path == proj.root)),
+                            ("visible", Json::Bool(visible)),
+                        ];
+                        if let Some(branch) = &wt.branch {
+                            fields.push(("branch", Json::String(branch.clone())));
+                        }
+                        Json::object(fields)
+                    })
+                    .collect()
+            } else if let Some(vis) = visible_set.filter(|v| !v.is_empty()) {
+                vis.iter()
+                    .map(|path| {
+                        Json::object([
+                            ("path", Json::String(path.to_string_lossy().into_owned())),
+                            ("isMain", Json::Bool(path == &proj.root)),
+                            ("visible", Json::Bool(true)),
+                        ])
+                    })
+                    .collect()
+            } else {
+                vec![Json::object([
+                    (
+                        "path",
+                        Json::String(proj.root.to_string_lossy().into_owned()),
+                    ),
+                    ("isMain", Json::Bool(true)),
+                    ("visible", Json::Bool(true)),
+                ])]
+            };
+            Json::object([
+                ("name", Json::String(proj.name.clone())),
+                (
+                    "root",
+                    Json::String(proj.root.to_string_lossy().into_owned()),
+                ),
+                ("worktrees", Json::Array(wts)),
+            ])
+        })
+        .collect();
+
+    let mut root = Vec::new();
+    if let Some(p) = &snap.ui.selected_project {
+        root.push((
+            "selectedProject",
+            Json::String(p.to_string_lossy().into_owned()),
+        ));
+    }
+    if let Some(w) = &snap.ui.selected_worktree {
+        root.push((
+            "selectedWorktree",
+            Json::String(w.to_string_lossy().into_owned()),
+        ));
+    }
+    root.push(("projects", Json::Array(projects)));
+    Ok(Json::object(root).write(0))
 }
 
 /// 同进程内嵌回环 IPC 监听句柄。
@@ -995,8 +1127,7 @@ fn handle_embedded_client(
 
     while let Ok(Some(line)) = read_bounded_line(&mut reader, &mut buf, Some(&stop)) {
         match decode_client_message(&line) {
-            Ok(ClientMessage::Command(RuntimeCommand::Shutdown))
-            | Ok(ClientMessage::Shutdown) => {
+            Ok(ClientMessage::Command(RuntimeCommand::Shutdown)) | Ok(ClientMessage::Shutdown) => {
                 // 内嵌模式下拒绝外部关闭请求，避免误杀宿主 GUI 运行时。
                 let _ = write_line(
                     &mut stream,
@@ -1054,6 +1185,7 @@ mod tests {
         let server = DaemonServer::bind(
             RuntimeConfig {
                 state_path: Some(state_path.clone()),
+                ..RuntimeConfig::default()
             },
             Some(discovery_path.clone()),
             Arc::new(DefaultProviderFactory),
@@ -1113,6 +1245,7 @@ mod tests {
         let mut owner = crate::RuntimeClient::start_with_factory(
             RuntimeConfig {
                 state_path: Some(state_path),
+                ..RuntimeConfig::default()
             },
             Arc::new(DefaultProviderFactory),
             || {},
@@ -1155,7 +1288,8 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
         while !saw_error && std::time::Instant::now() < deadline {
             for ev in ext.drain_events() {
-                if matches!(ev, RuntimeEvent::Error(RuntimeError::Provider(msg)) if msg.contains("ignores shutdown")) {
+                if matches!(ev, RuntimeEvent::Error(RuntimeError::Provider(msg)) if msg.contains("ignores shutdown"))
+                {
                     saw_error = true;
                 }
             }

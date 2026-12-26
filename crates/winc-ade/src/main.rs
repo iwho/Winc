@@ -5,6 +5,18 @@
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("workspaces") {
+        match winc_ade_runtime::run_workspaces_cli(&args[1..]) {
+            Ok(json) => {
+                println!("{json}");
+                return;
+            }
+            Err(err) => {
+                eprintln!("winc-ade workspaces: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
     if args.first().map(String::as_str) == Some("dispatch") {
         match winc_ade_runtime::run_dispatch_cli(&args[1..]) {
             Ok(json) => {
