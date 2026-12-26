@@ -14,8 +14,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use cpui_render::{Frame, Rect};
 use winc_ade_runtime::{
-    Backend, ElicitationResponse, PermissionMode, RuntimeClient, RuntimeCommand, RuntimeConfig,
-    RuntimeEvent, RuntimeSnapshot, SavedAgentTab, UiPreferences, ade_state_path, backend_from_key,
+    Backend, BotRecord, BotSessionRecord, ElicitationResponse, PermissionMode, RuntimeClient,
+    RuntimeCommand, RuntimeConfig, RuntimeEvent, RuntimeSnapshot, SavedAgentTab, UiPreferences,
+    ade_state_path, backend_from_key,
 };
 use winc_app::shell::{
     EventFlow, FrameMeta, HostContext, ShellAgentAction, ShellAgentSession, ShellFactory,
@@ -26,7 +27,9 @@ use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::CursorIcon;
 
-use crate::draw::{BotEntry, BotSessionEntry, DrawState, PendingWorktreeRemoval};
+use crate::draw::{
+    BotEntry, BotMenuState, BotModalState, BotSessionEntry, DrawState, PendingWorktreeRemoval,
+};
 use crate::layout::{
     AdeLayout, DIFF_MAX_WIDTH, DIFF_MIN_WIDTH, DRAG_STRIP_HEIGHT, DragDivider, FocusTarget,
     HitRegion, HitTarget, MAX_PANE_RATIO, MIN_PANE_RATIO, MainView, NAV_MAX_WIDTH, NAV_MIN_WIDTH,
@@ -58,6 +61,55 @@ pub fn shell_factory() -> ShellFactory {
     Box::new(|wake| Box::new(WincAdeShell::new(wake)))
 }
 
+struct BotModalDraft {
+    editing_bot_id: Option<String>,
+    name: TextField,
+    backend: Backend,
+    prompt: TextField,
+    workspace_dir: Option<PathBuf>,
+}
+
+fn bot_entry_from_record(rec: &BotRecord) -> BotEntry {
+    let updated_at = rec
+        .sessions
+        .iter()
+        .map(|s| s.updated_at)
+        .max()
+        .unwrap_or(rec.created_at);
+    let preview = if rec.system_prompt.trim().is_empty() {
+        format!("默认客户端：{}", rec.backend.name())
+    } else {
+        rec.system_prompt.trim().to_owned()
+    };
+    BotEntry {
+        id: rec.id.clone(),
+        name: rec.name.clone(),
+        preview,
+        backend: rec.backend,
+        updated_at,
+        collapsed: true,
+        sessions: rec
+            .sessions
+            .iter()
+            .map(|s| BotSessionEntry {
+                id: s.id.clone(),
+                title: s.title.clone(),
+                updated_at: s.updated_at,
+            })
+            .collect(),
+    }
+}
+
+fn resolve_bot_workspace(rec: &BotRecord) -> PathBuf {
+    let dir = rec.workspace_dir.clone().unwrap_or_else(|| {
+        ade_state_path()
+            .and_then(|p| p.parent().map(|d| d.join("ade-bots").join(&rec.id)))
+            .unwrap_or_else(|| std::env::temp_dir().join("winc-ade-bots").join(&rec.id))
+    });
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
 /// ADE 主窗口外壳状态。
 pub struct WincAdeShell {
     wake: ShellWake,
@@ -76,6 +128,10 @@ pub struct WincAdeShell {
     projects_collapsed: bool,
     collapsed_projects: BTreeSet<PathBuf>,
     bots: Vec<BotEntry>,
+    bot_records: Vec<BotRecord>,
+    bot_modal: Option<BotModalDraft>,
+    bot_menu: Option<(String, (f32, f32))>,
+    picking_bot_folder: bool,
     active_bot_session: Option<(String, String)>,
     next_bot_seq: u64,
     wt_input_project: Option<PathBuf>,
@@ -158,6 +214,14 @@ impl WincAdeShell {
         let diff_open = snapshot.ui.diff_open;
         let saved_agent_tabs = snapshot.agent_tabs.clone();
         let last_persisted_tabs = saved_agent_tabs.clone();
+        let bot_records = snapshot.bots.clone();
+        let bots = bot_records.iter().map(bot_entry_from_record).collect();
+        let next_bot_seq = bot_records
+            .iter()
+            .filter_map(|b| b.id.strip_prefix("bot-")?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0)
+            + 1;
         Self {
             wake,
             runtime,
@@ -174,9 +238,13 @@ impl WincAdeShell {
             bots_collapsed: false,
             projects_collapsed: false,
             collapsed_projects: BTreeSet::new(),
-            bots: Vec::new(),
+            bots,
+            bot_records,
+            bot_modal: None,
+            bot_menu: None,
+            picking_bot_folder: false,
             active_bot_session: None,
-            next_bot_seq: 1,
+            next_bot_seq,
             wt_input_project: None,
             visible_worktrees,
             expanded_worktrees: BTreeSet::new(),
@@ -248,6 +316,39 @@ impl WincAdeShell {
             right_ratio: self.right_ratio,
             diff_open: self.diff_open,
         }
+    }
+
+    fn sync_layout_rects(&mut self) {
+        let layout = AdeLayout::compute_with_review_ratio(
+            self.last_layout.bounds,
+            self.diff_open,
+            self.right_mode,
+            self.nav_ratio,
+            self.right_ratio,
+            self.review_ratio,
+        );
+        self.last_layout = layout;
+        self.last_agent_rect = (layout.main_visible
+            && self.view == MainView::Session
+            && self.selected_worktree.is_some())
+        .then(|| layout.main.inset(6.0, 6.0));
+        self.last_editor_rect = layout.review.map(|rev| {
+            let hh = 30.0_f32.min(rev.h);
+            Rect::new(
+                rev.x + 4.0,
+                rev.y + hh,
+                (rev.w - 6.0).max(0.0),
+                (rev.h - hh - 2.0).max(0.0),
+            )
+        });
+        self.last_tools_rect = layout.diff.map(|tr| {
+            Rect::new(
+                tr.x + 4.0,
+                tr.y + 2.0,
+                (tr.w - 6.0).max(0.0),
+                (tr.h - 4.0).max(0.0),
+            )
+        });
     }
 
     fn save_ui_prefs(&mut self) {
@@ -502,34 +603,147 @@ impl WincAdeShell {
                 self.bots_collapsed = !self.bots_collapsed;
             }
             HitTarget::AddBot => {
-                let id_num = self.next_bot_seq;
-                self.next_bot_seq += 1;
-                let now = now_secs();
-                self.bots.push(BotEntry {
-                    id: format!("bot-{id_num}"),
-                    name: format!("助手 {id_num}"),
-                    preview: "新建助手（阶段 III 接入运行时）".to_owned(),
-                    updated_at: now,
-                    collapsed: false,
-                    sessions: vec![BotSessionEntry {
-                        id: format!("bot-{id_num}-main"),
-                        title: "主聊天".to_owned(),
-                        updated_at: now,
-                    }],
+                self.bot_menu = None;
+                self.bot_modal = Some(BotModalDraft {
+                    editing_bot_id: None,
+                    name: TextField::default(),
+                    backend: self.backend,
+                    prompt: TextField::default(),
+                    workspace_dir: None,
                 });
-                self.bots_collapsed = false;
+                self.picking_bot_folder = false;
+                self.focus = FocusTarget::BotName;
+                ctx.actions.agent_action = Some(ShellAgentAction::Blur);
+            }
+            HitTarget::EditBot(bot_id) => {
+                self.bot_menu = None;
+                if let Some(rec) = self.bot_records.iter().find(|b| b.id == bot_id) {
+                    let mut name = TextField::default();
+                    name.set_text(&rec.name);
+                    let mut prompt = TextField::default();
+                    prompt.set_text(&rec.system_prompt);
+                    self.bot_modal = Some(BotModalDraft {
+                        editing_bot_id: Some(rec.id.clone()),
+                        name,
+                        backend: rec.backend,
+                        prompt,
+                        workspace_dir: rec.workspace_dir.clone(),
+                    });
+                    self.picking_bot_folder = false;
+                    self.focus = FocusTarget::BotName;
+                    ctx.actions.agent_action = Some(ShellAgentAction::Blur);
+                }
+            }
+            HitTarget::CloseBotMenu => {
+                self.bot_menu = None;
+            }
+            HitTarget::CloseBotModal => {
+                self.bot_modal = None;
+                self.picking_bot_folder = false;
+                if matches!(self.focus, FocusTarget::BotName | FocusTarget::BotPrompt) {
+                    self.focus = FocusTarget::None;
+                }
+            }
+            HitTarget::FocusBotName => {
+                self.focus = FocusTarget::BotName;
+            }
+            HitTarget::FocusBotPrompt => {
+                self.focus = FocusTarget::BotPrompt;
+            }
+            HitTarget::PickBotBackend(backend) => {
+                if let Some(modal) = self.bot_modal.as_mut() {
+                    modal.backend = backend;
+                }
+            }
+            HitTarget::PickBotFolder => {
+                self.picking_bot_folder = true;
+                ctx.actions.pick_folder = true;
+            }
+            HitTarget::ConfirmCreateBot => {
+                self.confirm_create_bot(ctx);
+            }
+            HitTarget::DeleteBot(bot_id) => {
+                self.bot_menu = None;
+                self.bot_records.retain(|b| b.id != bot_id);
+                self.bots.retain(|b| b.id != bot_id);
+                if self
+                    .active_bot_session
+                    .as_ref()
+                    .is_some_and(|(b, _)| b == &bot_id)
+                {
+                    self.active_bot_session = None;
+                }
+                let _ = self
+                    .runtime
+                    .send(RuntimeCommand::SaveBots(self.bot_records.clone()));
+            }
+            HitTarget::AddBotSession(bot_id) => {
+                self.bot_menu = None;
+                let now = now_secs();
+                let mut open_action = None;
+                if let Some(rec) = self.bot_records.iter_mut().find(|b| b.id == bot_id) {
+                    let next = rec.sessions.len() + 1;
+                    let sid = format!("{}-s-{next}-{now}", rec.id);
+                    rec.sessions.push(BotSessionRecord {
+                        id: sid.clone(),
+                        title: format!("会话 {next}"),
+                        updated_at: now,
+                    });
+                    let dir = resolve_bot_workspace(rec);
+                    let backend = rec.backend;
+                    let updated_entry = bot_entry_from_record(rec);
+                    if let Some(entry) = self.bots.iter_mut().find(|b| b.id == bot_id) {
+                        *entry = updated_entry;
+                    }
+                    self.active_bot_session = Some((bot_id, sid));
+                    self.view = MainView::Session;
+                    open_action = Some(ShellAgentAction::NewSession {
+                        path: dir,
+                        backend_key: backend.key().to_owned(),
+                    });
+                }
+                if let Some(action) = open_action {
+                    let _ = self
+                        .runtime
+                        .send(RuntimeCommand::SaveBots(self.bot_records.clone()));
+                    ctx.actions.agent_action = Some(action);
+                }
             }
             HitTarget::ToggleBot(bot_id) => {
+                self.bot_menu = None;
                 if let Some(bot) = self.bots.iter_mut().find(|b| b.id == bot_id) {
                     bot.collapsed = !bot.collapsed;
                 }
             }
             HitTarget::SelectBotSession { bot_id, session_id } => {
-                self.active_bot_session = Some((bot_id, session_id));
+                self.bot_menu = None;
+                self.active_bot_session = Some((bot_id.clone(), session_id));
                 self.view = MainView::Session;
-                ctx.actions
-                    .notices
-                    .push("Bot 会话界面占位已就绪，将在阶段 III 接入 Bot 运行时".to_owned());
+                self.focus = FocusTarget::None;
+                if let Some((dir, backend_key)) = self
+                    .bot_records
+                    .iter()
+                    .find(|b| b.id == bot_id)
+                    .map(|rec| (resolve_bot_workspace(rec), rec.backend.key().to_owned()))
+                {
+                    let action = self.open_or_restore_worktree(dir.clone());
+                    ctx.actions.agent_action = Some(match action {
+                        ShellAgentAction::OpenWorktree { path, .. } => {
+                            ShellAgentAction::OpenWorktree {
+                                path,
+                                backend_key: Some(backend_key),
+                            }
+                        }
+                        other => other,
+                    });
+                    self.send_cmd(
+                        RuntimeCommand::LoadDiffFiles {
+                            root: dir,
+                            base_ref: None,
+                        },
+                        ctx,
+                    );
+                }
             }
             HitTarget::ToggleProjectsSection => {
                 self.projects_collapsed = !self.projects_collapsed;
@@ -660,7 +874,9 @@ impl WincAdeShell {
                 self.right_mode = RightPaneMode::Tools;
                 self.review_ratio = None;
                 self.diff_open = true;
+                self.sync_layout_rects();
                 self.save_ui_prefs();
+                ctx.actions.request_redraw = true;
             }
             HitTarget::OpenSettings => {
                 ctx.actions.open_settings = true;
@@ -968,11 +1184,80 @@ impl WincAdeShell {
         );
     }
 
+    fn confirm_create_bot(&mut self, ctx: &mut HostContext<'_>) {
+        let Some(draft) = self.bot_modal.take() else {
+            return;
+        };
+        let raw_name = draft.name.text().trim().to_owned();
+        let name = if raw_name.is_empty() {
+            "小秘书".to_owned()
+        } else {
+            raw_name
+        };
+        if let Some(edit_id) = draft.editing_bot_id {
+            if let Some(rec) = self.bot_records.iter_mut().find(|b| b.id == edit_id) {
+                rec.name = name;
+                rec.backend = draft.backend;
+                rec.workspace_dir = draft.workspace_dir;
+                rec.system_prompt = draft.prompt.text().trim().to_owned();
+                let updated = bot_entry_from_record(rec);
+                if let Some(entry) = self.bots.iter_mut().find(|b| b.id == edit_id) {
+                    let prev_collapsed = entry.collapsed;
+                    *entry = updated;
+                    entry.collapsed = prev_collapsed;
+                }
+            }
+            self.picking_bot_folder = false;
+            self.focus = FocusTarget::None;
+            let _ = self
+                .runtime
+                .send(RuntimeCommand::SaveBots(self.bot_records.clone()));
+            ctx.actions.request_redraw = true;
+            return;
+        }
+        let id_num = self.next_bot_seq;
+        self.next_bot_seq += 1;
+        let now = now_secs();
+        let bot_id = format!("bot-{id_num}");
+        let main_sid = format!("{bot_id}-main");
+        let rec = BotRecord {
+            id: bot_id.clone(),
+            name,
+            backend: draft.backend,
+            workspace_dir: draft.workspace_dir,
+            system_prompt: draft.prompt.text().trim().to_owned(),
+            sessions: vec![BotSessionRecord {
+                id: main_sid.clone(),
+                title: "主聊天".to_owned(),
+                updated_at: now,
+            }],
+            created_at: now,
+        };
+        let dir = resolve_bot_workspace(&rec);
+        self.bots.push(bot_entry_from_record(&rec));
+        self.bot_records.push(rec);
+        self.bots_collapsed = false;
+        self.picking_bot_folder = false;
+        self.active_bot_session = Some((bot_id, main_sid));
+        self.view = MainView::Session;
+        self.focus = FocusTarget::None;
+        let _ = self
+            .runtime
+            .send(RuntimeCommand::SaveBots(self.bot_records.clone()));
+        ctx.actions.agent_action = Some(ShellAgentAction::OpenWorktree {
+            path: dir,
+            backend_key: Some(draft.backend.key().to_owned()),
+        });
+        ctx.actions.request_redraw = true;
+    }
+
     fn active_field_mut(&mut self) -> Option<&mut TextField> {
         match self.focus {
             FocusTarget::Search => Some(&mut self.search),
             FocusTarget::Composer => Some(&mut self.composer),
             FocusTarget::WorktreeBranch => Some(&mut self.wt_branch),
+            FocusTarget::BotName => self.bot_modal.as_mut().map(|m| &mut m.name),
+            FocusTarget::BotPrompt => self.bot_modal.as_mut().map(|m| &mut m.prompt),
             FocusTarget::None => None,
         }
     }
@@ -1001,6 +1286,18 @@ impl WincAdeShell {
             if self.client_picker_open || self.wt_menu_project.is_some() {
                 self.client_picker_open = false;
                 self.wt_menu_project = None;
+                ctx.actions.request_redraw = true;
+                return EventFlow::Handled;
+            }
+            if self.bot_menu.is_some() {
+                self.bot_menu = None;
+                ctx.actions.request_redraw = true;
+                return EventFlow::Handled;
+            }
+            if self.bot_modal.is_some() {
+                self.bot_modal = None;
+                self.picking_bot_folder = false;
+                self.focus = FocusTarget::None;
                 ctx.actions.request_redraw = true;
                 return EventFlow::Handled;
             }
@@ -1049,6 +1346,10 @@ impl WincAdeShell {
 
         match &event.logical_key {
             Key::Named(NamedKey::Enter) => {
+                if self.focus == FocusTarget::BotName || self.focus == FocusTarget::BotPrompt {
+                    self.confirm_create_bot(ctx);
+                    return EventFlow::Handled;
+                }
                 if self.focus == FocusTarget::Composer {
                     if shift {
                         self.composer.insert("\n");
@@ -1188,6 +1489,7 @@ impl ShellHost for WincAdeShell {
         }
         self.diff_open = true;
         self.right_mode = next_mode;
+        self.sync_layout_rects();
         if self.right_mode == RightPaneMode::FullscreenEditor {
             ctx.actions.agent_action = Some(ShellAgentAction::Blur);
         }
@@ -1195,7 +1497,29 @@ impl ShellHost for WincAdeShell {
         ctx.actions.request_redraw = true;
     }
 
+    fn on_review_empty(&mut self, ctx: &mut HostContext<'_>) {
+        if matches!(
+            self.right_mode,
+            RightPaneMode::Review | RightPaneMode::FullscreenEditor
+        ) {
+            self.right_mode = RightPaneMode::Tools;
+            self.review_ratio = None;
+            self.diff_open = true;
+            self.sync_layout_rects();
+            self.save_ui_prefs();
+            ctx.actions.request_redraw = true;
+        }
+    }
+
     fn on_folder_picked(&mut self, ctx: &mut HostContext<'_>, path: Option<PathBuf>) {
+        if self.picking_bot_folder {
+            self.picking_bot_folder = false;
+            if let (Some(picked), Some(modal)) = (path, self.bot_modal.as_mut()) {
+                modal.workspace_dir = Some(picked);
+            }
+            ctx.actions.request_redraw = true;
+            return;
+        }
         let Some(picked) = path else {
             return;
         };
@@ -1263,32 +1587,36 @@ impl ShellHost for WincAdeShell {
                         }
                     }
                     // 立即同步几何与原生面板区域，避免快速拖动时上一帧边界滞后。
-                    let layout = AdeLayout::compute_with_review_ratio(
-                        self.last_layout.bounds,
-                        self.diff_open,
-                        self.right_mode,
-                        self.nav_ratio,
-                        self.right_ratio,
-                        self.review_ratio,
-                    );
-                    self.last_layout = layout;
-                    self.last_agent_rect = (layout.main_visible
-                        && self.view == MainView::Session
-                        && self.selected_worktree.is_some())
-                    .then(|| layout.main.inset(6.0, 6.0));
-                    self.last_editor_rect = layout.review.map(|rev| {
-                        let hh = 30.0_f32.min(rev.h);
-                        Rect::new(rev.x + 4.0, rev.y + hh, (rev.w - 6.0).max(0.0), (rev.h - hh - 2.0).max(0.0))
-                    });
-                    self.last_tools_rect = layout.diff.map(|tr| {
-                        Rect::new(tr.x + 4.0, tr.y + 2.0, (tr.w - 6.0).max(0.0), (tr.h - 4.0).max(0.0))
-                    });
+                    self.sync_layout_rects();
                     ctx.actions.request_redraw = true;
                     return EventFlow::Handled;
                 }
                 let prev_divider = self.hover_divider;
                 self.hover_divider = self.last_layout.divider_at(x, y);
                 if self.hover_divider != prev_divider {
+                    ctx.actions.request_redraw = true;
+                }
+                EventFlow::PassToHost
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } => {
+                let (x, y) = self.hover;
+                if let Some(target) = layout::hit_test(&self.last_hits, x, y) {
+                    let bot_id = match target {
+                        HitTarget::SelectBotSession { bot_id, .. }
+                        | HitTarget::ToggleBot(bot_id) => Some(bot_id),
+                        _ => None,
+                    };
+                    if let Some(bot_id) = bot_id {
+                        self.bot_menu = Some((bot_id, (x, y)));
+                        ctx.actions.request_redraw = true;
+                        return EventFlow::Handled;
+                    }
+                }
+                if self.bot_menu.take().is_some() {
                     ctx.actions.request_redraw = true;
                 }
                 EventFlow::PassToHost
@@ -1469,6 +1797,17 @@ impl ShellHost for WincAdeShell {
             visible_worktrees: &self.visible_worktrees,
             wt_menu_project: self.wt_menu_project.as_ref(),
             client_picker_open: self.client_picker_open,
+            bot_modal: self.bot_modal.as_ref().map(|m| BotModalState {
+                editing: m.editing_bot_id.is_some(),
+                name: &m.name,
+                backend: m.backend,
+                prompt: &m.prompt,
+                workspace_dir: m.workspace_dir.as_ref(),
+            }),
+            bot_menu: self.bot_menu.as_ref().map(|(id, pos)| BotMenuState {
+                bot_id: id.as_str(),
+                pos: *pos,
+            }),
             expanded_worktrees: &self.expanded_worktrees,
             active_divider: self.dragging_divider.or(self.hover_divider),
             mount_real_agent: true,

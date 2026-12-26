@@ -501,6 +501,11 @@ impl App {
                     if flow == Some(crate::shell::EventFlow::Handled) {
                         self.sync_window_input();
                     }
+                    if flow == Some(crate::shell::EventFlow::Handled)
+                        && matches!(event, WindowEvent::MouseInput { .. })
+                    {
+                        self.apply_shell_layout();
+                    }
                     if self.shell_meta.cursor_icon != prev_cursor
                         && let Some(window) = &self.window.handle
                     {

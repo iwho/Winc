@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use winc_config::Json;
 
 use crate::types::{
-    InboxItem, InboxKind, InboxState, ProjectRecord, SavedAgentTab, SessionRecord, SessionStatus,
-    UiPreferences, backend_from_key,
+    BotRecord, BotSessionRecord, InboxItem, InboxKind, InboxState, ProjectRecord, SavedAgentTab,
+    SessionRecord, SessionStatus, UiPreferences, backend_from_key,
 };
 
 /// 当前 `ade-state.json` 格式版本号。
@@ -35,6 +35,8 @@ pub struct PersistedState {
     pub ui: UiPreferences,
     /// 已打开的原生 `winc-agent` 会话标签快照（关联真实客户端 session ID）。
     pub agent_tabs: Vec<SavedAgentTab>,
+    /// 已创建的本地 Bot 列表（默认为空）。
+    pub bots: Vec<BotRecord>,
     /// 已记录会话（重启后活跃连接状态统一复位为 [`SessionStatus::Idle`]）。
     pub sessions: Vec<SessionRecord>,
     /// 当前激活会话 ID。
@@ -51,6 +53,7 @@ impl Default for PersistedState {
             visible_worktrees: BTreeMap::new(),
             ui: UiPreferences::default(),
             agent_tabs: Vec::new(),
+            bots: Vec::new(),
             sessions: Vec::new(),
             active_session: None,
             inbox: Vec::new(),
@@ -171,12 +174,43 @@ pub fn encode_state(state: &PersistedState) -> Json {
         })
         .collect();
 
+    let bots: Vec<Json> = state
+        .bots
+        .iter()
+        .map(|b| {
+            let bs: Vec<Json> = b
+                .sessions
+                .iter()
+                .map(|s| {
+                    Json::object(vec![
+                        ("id", Json::String(s.id.clone())),
+                        ("title", Json::String(s.title.clone())),
+                        ("updatedAt", Json::Number(s.updated_at as f64)),
+                    ])
+                })
+                .collect();
+            let mut items = vec![
+                ("id", Json::String(b.id.clone())),
+                ("name", Json::String(b.name.clone())),
+                ("backend", Json::String(b.backend.key().to_owned())),
+                ("systemPrompt", Json::String(b.system_prompt.clone())),
+                ("sessions", Json::Array(bs)),
+                ("createdAt", Json::Number(b.created_at as f64)),
+            ];
+            if let Some(dir) = &b.workspace_dir {
+                items.push(("workspaceDir", Json::String(dir.to_string_lossy().into_owned())));
+            }
+            Json::object(items)
+        })
+        .collect();
+
     let mut root = vec![
         ("version", Json::Number(f64::from(state.version))),
         ("projects", Json::Array(projects)),
         ("visibleWorktrees", Json::object(visible_wt)),
         ("ui", Json::object(ui_items)),
         ("agentTabs", Json::Array(agent_tabs)),
+        ("bots", Json::Array(bots)),
         ("sessions", Json::Array(sessions)),
         ("inbox", Json::Array(inbox)),
     ];
@@ -425,6 +459,72 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
         })
         .unwrap_or_default();
 
+    let bots = json
+        .get("bots")
+        .and_then(Json::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let id = item.get("id").and_then(Json::as_str)?;
+                    let name = item.get("name").and_then(Json::as_str)?;
+                    let backend = item
+                        .get("backend")
+                        .and_then(Json::as_str)
+                        .map(backend_from_key)
+                        .unwrap_or(winc_agent::Backend::Codex);
+                    let workspace_dir = item
+                        .get("workspaceDir")
+                        .and_then(Json::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from);
+                    let system_prompt = item
+                        .get("systemPrompt")
+                        .and_then(Json::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let created_at = item
+                        .get("createdAt")
+                        .and_then(Json::as_number)
+                        .map_or(0, |n| n.max(0.0) as u64);
+                    let sessions = item
+                        .get("sessions")
+                        .and_then(Json::as_array)
+                        .map(|list| {
+                            list.iter()
+                                .filter_map(|s| {
+                                    let sid = s.get("id").and_then(Json::as_str)?;
+                                    let title = s
+                                        .get("title")
+                                        .and_then(Json::as_str)
+                                        .unwrap_or_default()
+                                        .to_owned();
+                                    let updated_at = s
+                                        .get("updatedAt")
+                                        .and_then(Json::as_number)
+                                        .map_or(0, |n| n.max(0.0) as u64);
+                                    Some(BotSessionRecord {
+                                        id: sid.to_owned(),
+                                        title,
+                                        updated_at,
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some(BotRecord {
+                        id: id.to_owned(),
+                        name: name.to_owned(),
+                        backend,
+                        workspace_dir,
+                        system_prompt,
+                        sessions,
+                        created_at,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     let active_session = json
         .get("activeSession")
         .and_then(Json::as_str)
@@ -436,6 +536,7 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
         visible_worktrees,
         ui,
         agent_tabs,
+        bots,
         sessions,
         active_session,
         inbox,
@@ -550,6 +651,19 @@ mod tests {
                 active: true,
                 order: 7,
             }],
+            bots: vec![BotRecord {
+                id: "bot-1".to_owned(),
+                name: "小秘书".to_owned(),
+                backend: Backend::Codex,
+                workspace_dir: Some(PathBuf::from("/bots/assistant")),
+                system_prompt: "帮助整理任务".to_owned(),
+                sessions: vec![BotSessionRecord {
+                    id: "bot-s-1".to_owned(),
+                    title: "主聊天".to_owned(),
+                    updated_at: 1_700_000_200,
+                }],
+                created_at: 1_700_000_100,
+            }],
             sessions: vec![SessionRecord {
                 id: "s-1".to_owned(),
                 backend: Backend::Claude,
@@ -586,6 +700,7 @@ mod tests {
         assert_eq!(loaded.ui.nav_ratio, Some(0.18));
         assert_eq!(loaded.ui.right_ratio, Some(0.22));
         assert_eq!(loaded.agent_tabs, state.agent_tabs);
+        assert_eq!(loaded.bots, state.bots);
         assert_eq!(loaded.active_session, state.active_session);
         assert_eq!(loaded.inbox, state.inbox);
         assert_eq!(loaded.sessions.len(), 1);

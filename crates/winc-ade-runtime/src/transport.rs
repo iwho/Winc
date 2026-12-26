@@ -495,6 +495,11 @@ impl Engine {
                 self.dirty = true;
                 self.publish_snapshot();
             }
+            RuntimeCommand::SaveBots(bots) => {
+                self.state.bots = bots;
+                self.dirty = true;
+                self.publish_snapshot();
+            }
             RuntimeCommand::Shutdown => {
                 self.shutdown_all();
             }
@@ -1236,6 +1241,7 @@ fn refresh_session_wait_status(session: &mut SessionRecord, connected: bool) {
             visible_worktrees: self.state.visible_worktrees.clone(),
             ui: self.state.ui.clone(),
             agent_tabs: self.state.agent_tabs.clone(),
+            bots: self.state.bots.clone(),
             sessions: self.state.sessions.clone(),
             active_session: self.state.active_session.clone(),
             inbox: self.state.inbox.clone(),

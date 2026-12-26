@@ -217,7 +217,7 @@ pub(super) fn draw_session_header(
 ) -> (f32, bool) {
     let project_matches = app.agent_matches_workspace(panel);
     if app.shell.is_some() {
-        // TODO(ade): 客户端已由顶部 `+` 菜单选择，这里隐藏客户端下拉；历史会话按钮也暂隐，后续再规划入口位置。
+        // ADE 模式下客户端下拉由顶部 `+` 菜单取代，历史会话入口已移至顶部 `+` 右侧按钮。
         return (app.layout.top_bar.bottom(), project_matches);
     }
     let p = &*app.palette;

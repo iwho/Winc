@@ -39,12 +39,36 @@ pub struct BotEntry {
     pub name: String,
     /// 最近消息预览文本。
     pub preview: String,
+    /// 默认使用的客户端后端。
+    pub backend: Backend,
     /// 最近活跃时间戳（Unix 秒）。
     pub updated_at: u64,
     /// 是否收起该 Bot 下的子会话列表。
     pub collapsed: bool,
     /// 嵌套的子会话列表（如 `主聊天`）。
     pub sessions: Vec<BotSessionEntry>,
+}
+
+/// 「新建 / 编辑 Bot」模态弹窗的只读视图状态。
+pub struct BotModalState<'a> {
+    /// 是否处于编辑（重命名/修改）模式。
+    pub editing: bool,
+    /// Bot 名称输入框。
+    pub name: &'a TextField,
+    /// 默认客户端后端。
+    pub backend: Backend,
+    /// 可选系统提示词输入框。
+    pub prompt: &'a TextField,
+    /// 可选工作目录（未设置时默认使用独立 `ade-bots/<id>` 目录）。
+    pub workspace_dir: Option<&'a PathBuf>,
+}
+
+/// Bot 卡片右键上下文菜单的只读视图状态。
+pub struct BotMenuState<'a> {
+    /// 目标 Bot ID。
+    pub bot_id: &'a str,
+    /// 触发时的逻辑像素坐标。
+    pub pos: (f32, f32),
 }
 
 /// 某个 Bot 下嵌套的子会话条目。
@@ -129,6 +153,10 @@ pub struct DrawState<'a> {
     pub wt_menu_project: Option<&'a PathBuf>,
     /// 是否打开了工作区顶部 `+` 新建会话的客户端选择浮层。
     pub client_picker_open: bool,
+    /// 「新建 / 编辑 Bot」弹窗状态（为 `Some` 时在顶层渲染并遮蔽原生面板）。
+    pub bot_modal: Option<BotModalState<'a>>,
+    /// Bot 卡片右键上下文菜单状态。
+    pub bot_menu: Option<BotMenuState<'a>>,
     /// 已向下展开会话列表的工作树路径集合。
     pub expanded_worktrees: &'a BTreeSet<PathBuf>,
     /// 当前正在拖动/悬停的分隔条。
@@ -238,10 +266,10 @@ pub fn draw_shell(
             close_rect.contains(state.hover.0, state.hover.1),
             false,
         );
-        icons::close(
+        icons::collapse(
             frame,
             (close_rect.x + close_rect.w * 0.5, close_rect.y + close_rect.h * 0.5),
-            7.5,
+            icons::Direction::Right,
             if close_rect.contains(state.hover.0, state.hover.1) {
                 p.text
             } else {
@@ -294,6 +322,16 @@ pub fn draw_shell(
         }
     }
     draw_status_bar(frame, p, fonts, state, &mut out);
+    if let Some(menu) = &state.bot_menu {
+        draw_bot_context_menu(frame, p, fonts, state, menu, &mut out);
+    }
+    if let Some(modal) = &state.bot_modal {
+        // 弹窗打开时隐藏原生挂载矩形，避免宿主在壳层之后绘制并覆盖弹窗。
+        out.agent_rect = None;
+        out.editor_rect = None;
+        out.tools_rect = None;
+        draw_bot_modal(frame, p, fonts, state, modal, &mut out);
+    }
     out
 }
 
@@ -359,33 +397,111 @@ fn draw_nav_card(
     let query = search_text.trim().to_ascii_lowercase();
     let mut y = list.y - state.nav_scroll;
 
-    // 2. Bots 分区（可整体收起；每个 Bot 也可收起子会话，收起后 Bot 本身保持可见）
-    let bots_hdr = Rect::new(list.x + pad, y, inner_w, 24.0);
+    // 2. Bots 分区（收起时隐藏列表与操作按钮，同行显示 `>` 胶囊与 Bot 圆形缩略头像，点头像直达主会话）
+    let bots_hdr = Rect::new(list.x + pad, y, inner_w, 26.0);
     if bots_hdr.bottom() >= list.y && bots_hdr.y <= list.bottom() {
-        let title_w = frame.measure(Font::ui(fonts.ui_small).bold(), "Bots") + 8.0;
-        let title_rect = Rect::new(bots_hdr.x, bots_hdr.y, title_w, bots_hdr.h);
+        let title_w = frame.measure(Font::ui(fonts.ui_small).bold(), "Bots") + 6.0;
+        let hdr_hovered = bots_hdr.contains(state.hover.0, state.hover.1);
         frame.text(
             Font::ui(fonts.ui_small).bold(),
             (bots_hdr.x + 2.0, fonts.ui_baseline(bots_hdr, fonts.ui_small)),
             "Bots",
-            if bots_hdr.contains(state.hover.0, state.hover.1) { p.text } else { p.text_muted },
+            if hdr_hovered { p.text } else { p.text_muted },
             list,
         );
-        push_hit(out, title_rect, list, HitTarget::ToggleBotsSection);
+        if state.bots_collapsed {
+            // 整行点击展开 `Bots`；右侧 Bot 缩略头像后注册命中，优先切换至该 Bot 主工作区。
+            push_hit(out, bots_hdr, list, HitTarget::ToggleBotsSection);
+            let pill = Rect::new(bots_hdr.x + title_w + 4.0, bots_hdr.y + 3.0, 20.0, 20.0);
+            frame.rect_clipped(
+                pill,
+                pill.h * 0.5,
+                if pill.contains(state.hover.0, state.hover.1) {
+                    p.hover
+                } else {
+                    p.selected_inactive
+                },
+                list,
+            );
+            icons::chevron(
+                frame,
+                (pill.x + pill.w * 0.5, pill.y + pill.h * 0.5),
+                4.0,
+                icons::Direction::Right,
+                if hdr_hovered { p.text } else { p.text_muted },
+                list,
+            );
 
-        let add_bot = Rect::new(bots_hdr.right() - 22.0, bots_hdr.y + 2.0, 20.0, 20.0);
-        draw_tiny_icon(frame, p, add_bot, state.hover, list, |f, c, col, cl| {
-            icons::plus(f, c, 9.0, col, cl);
-        });
-        push_hit(out, add_bot, list, HitTarget::AddBot);
+            let thumb = 22.0;
+            let gap = 6.0;
+            let start_x = pill.right() + 10.0;
+            let max_x = bots_hdr.right() - 2.0;
+            let mut tx = start_x;
+            for bot in state.bots {
+                if tx + thumb > max_x {
+                    break;
+                }
+                let tr = Rect::new(tx, bots_hdr.y + (bots_hdr.h - thumb) * 0.5, thumb, thumb);
+                let is_active_bot = state
+                    .active_bot_session
+                    .is_some_and(|(active_id, _)| active_id == bot.id);
+                let thovered = tr.contains(state.hover.0, state.hover.1);
+                if is_active_bot || thovered {
+                    let ring = if is_active_bot {
+                        p.text
+                    } else {
+                        p.border
+                    };
+                    frame.rect_clipped(tr, thumb * 0.5, ring, list);
+                } else {
+                    frame.rect_clipped(tr, thumb * 0.5, p.border.alpha(0.6), list);
+                }
+                let inner = tr.inset(1.5, 1.5);
+                let (abg, afg) = badge_colors(p, &bot.name);
+                frame.rect_clipped(inner, inner.h * 0.5, abg, list);
+                let glyph = monogram(&bot.name);
+                let gw = frame.measure(Font::ui(fonts.ui_small).bold(), &glyph);
+                frame.text(
+                    Font::ui(fonts.ui_small).bold(),
+                    (
+                        inner.x + (inner.w - gw) * 0.5,
+                        fonts.ui_baseline(inner, fonts.ui_small),
+                    ),
+                    &glyph,
+                    afg,
+                    list,
+                );
+                if let Some(main_s) = bot.sessions.first() {
+                    push_hit(
+                        out,
+                        tr,
+                        list,
+                        HitTarget::SelectBotSession {
+                            bot_id: bot.id.clone(),
+                            session_id: main_s.id.clone(),
+                        },
+                    );
+                }
+                tx += thumb + gap;
+            }
+        } else {
+            let title_rect = Rect::new(bots_hdr.x, bots_hdr.y, title_w, bots_hdr.h);
+            push_hit(out, title_rect, list, HitTarget::ToggleBotsSection);
 
-        let search_btn = Rect::new(add_bot.x - 24.0, bots_hdr.y + 2.0, 20.0, 20.0);
-        draw_tiny_icon(frame, p, search_btn, state.hover, list, |f, c, col, cl| {
-            icons::magnifier(f, c, col, cl);
-        });
-        push_hit(out, search_btn, list, HitTarget::FocusSearch);
+            let add_bot = Rect::new(bots_hdr.right() - 22.0, bots_hdr.y + 3.0, 20.0, 20.0);
+            draw_tiny_icon(frame, p, add_bot, state.hover, list, |f, c, col, cl| {
+                icons::plus(f, c, 9.0, col, cl);
+            });
+            push_hit(out, add_bot, list, HitTarget::AddBot);
+
+            let search_btn = Rect::new(add_bot.x - 24.0, bots_hdr.y + 3.0, 20.0, 20.0);
+            draw_tiny_icon(frame, p, search_btn, state.hover, list, |f, c, col, cl| {
+                icons::magnifier(f, c, col, cl);
+            });
+            push_hit(out, search_btn, list, HitTarget::FocusSearch);
+        }
     }
-    y += 28.0;
+    y += 30.0;
 
     if !state.bots_collapsed {
         if state.bots.is_empty() {
@@ -394,7 +510,7 @@ fn draw_nav_card(
                 frame.text(
                     Font::ui(fonts.ui_small),
                     (hint.x, fonts.ui_baseline(hint, fonts.ui_small)),
-                    "暂无 Bot（待后续阶段支持新建）",
+                    "点击 + 新建 Bot（如小秘书）",
                     p.text_dim,
                     list,
                 );
@@ -405,13 +521,23 @@ fn draw_nav_card(
             let bot_match = query.is_empty()
                 || bot.name.to_ascii_lowercase().contains(&query)
                 || bot.preview.to_ascii_lowercase().contains(&query)
-                || bot.sessions.iter().any(|s| s.title.to_ascii_lowercase().contains(&query));
+                || bot.backend.name().to_ascii_lowercase().contains(&query)
+                || bot
+                    .sessions
+                    .iter()
+                    .any(|s| s.title.to_ascii_lowercase().contains(&query));
             if !bot_match {
                 continue;
             }
             let row = Rect::new(list.x + pad - 4.0, y, inner_w + 8.0, 44.0);
             if row.bottom() >= list.y && row.y <= list.bottom() {
-                if row.contains(state.hover.0, state.hover.1) {
+                let hovered = row.contains(state.hover.0, state.hover.1);
+                let is_active_bot = state
+                    .active_bot_session
+                    .is_some_and(|(active_id, _)| active_id == bot.id);
+                if is_active_bot {
+                    frame.rect_clipped(row, RADIUS_TAB, p.selected_inactive, list);
+                } else if hovered {
                     frame.rect_clipped(row, RADIUS_TAB, p.hover, list);
                 }
                 // 圆角方形头像
@@ -428,16 +554,17 @@ fn draw_nav_card(
                     list,
                 );
 
-                let time_txt = format_relative_time(bot.updated_at, state.now_secs);
-                let tw = frame.measure(Font::ui(fonts.ui_small), &time_txt);
-                frame.text(
-                    Font::ui(fonts.ui_small),
-                    (row.right() - tw - 8.0, row.y + 17.0),
-                    &time_txt,
-                    p.text_dim,
-                    list,
+                // 右侧展开/收起箭头按钮（默认收起，点击才展开子会话列表）
+                let arrow_rect = Rect::new(row.right() - 24.0, row.y + 12.0, 20.0, 20.0);
+                let arrow_hovered = arrow_rect.contains(state.hover.0, state.hover.1);
+                let right_reserve = 26.0;
+
+                let name = ellipsize(
+                    frame,
+                    &bot.name,
+                    fonts.ui,
+                    (row.w - right_reserve - 54.0).max(20.0),
                 );
-                let name = ellipsize(frame, &bot.name, fonts.ui, (row.w - tw - 60.0).max(20.0));
                 frame.text(
                     Font::ui(fonts.ui),
                     (avatar.right() + 10.0, row.y + 17.0),
@@ -445,19 +572,66 @@ fn draw_nav_card(
                     p.text,
                     list,
                 );
-                let preview = ellipsize(frame, &bot.preview, fonts.ui_small, (row.w - 58.0).max(20.0));
+                draw_client_icon(
+                    frame,
+                    bot.backend.key(),
+                    (avatar.right() + 16.0, row.y + 30.0),
+                    11.0,
+                    p.text_muted,
+                    list,
+                );
+                let preview = ellipsize(
+                    frame,
+                    &bot.preview,
+                    fonts.ui_small,
+                    (row.w - right_reserve - 70.0).max(20.0),
+                );
                 frame.text(
                     Font::ui(fonts.ui_small),
-                    (avatar.right() + 10.0, row.y + 34.0),
+                    (avatar.right() + 26.0, row.y + 34.0),
                     &preview,
                     p.text_muted,
                     list,
                 );
-                push_hit(out, row, list, HitTarget::ToggleBot(bot.id.clone()));
+
+                // 直接点击 Bot 卡片进入该 Bot 的主工作区
+                if let Some(main_s) = bot.sessions.first() {
+                    push_hit(
+                        out,
+                        row,
+                        list,
+                        HitTarget::SelectBotSession {
+                            bot_id: bot.id.clone(),
+                            session_id: main_s.id.clone(),
+                        },
+                    );
+                }
+
+                // 箭头按钮后注册命中，优先于整卡点击；删除/重命名等操作收进右键菜单
+                if arrow_hovered {
+                    frame.rect_clipped(arrow_rect, RADIUS_ROW, p.hover, list);
+                }
+                icons::chevron(
+                    frame,
+                    (arrow_rect.x + arrow_rect.w * 0.5, arrow_rect.y + arrow_rect.h * 0.5),
+                    4.0,
+                    if bot.collapsed {
+                        icons::Direction::Right
+                    } else {
+                        icons::Direction::Down
+                    },
+                    if arrow_hovered || is_active_bot {
+                        p.text
+                    } else {
+                        p.text_muted
+                    },
+                    list,
+                );
+                push_hit(out, arrow_rect, list, HitTarget::ToggleBot(bot.id.clone()));
             }
             y += 46.0;
 
-            if !bot.collapsed {
+            if !bot.collapsed || !query.is_empty() {
                 for bs in &bot.sessions {
                     let selected = state.active_bot_session == Some((bot.id.as_str(), bs.id.as_str()));
                     let srow = Rect::new(list.x + pad + 4.0, y, (inner_w - 4.0).max(20.0), 28.0);
@@ -551,6 +725,10 @@ fn draw_nav_card(
             for proj in &state.snapshot.projects {
                 let is_home = proj.name.eq_ignore_ascii_case("home");
                 let wts = state.snapshot.worktrees.get(&proj.root).map(Vec::as_slice).unwrap_or(&[]);
+                let session_matches_proj = |s: &ShellAgentSession| {
+                    s.title.to_ascii_lowercase().contains(&query)
+                        || s.backend_key.to_ascii_lowercase().contains(&query)
+                };
                 let proj_match = query.is_empty()
                     || proj.name.to_ascii_lowercase().contains(&query)
                     || wts.iter().any(|w| {
@@ -559,6 +737,9 @@ fn draw_nav_card(
                             .unwrap_or("")
                             .to_ascii_lowercase()
                             .contains(&query)
+                    })
+                    || state.agent_sessions.iter().any(|s| {
+                        wts.iter().any(|w| w.path == s.worktree) && session_matches_proj(s)
                     })
                     || state
                         .snapshot
@@ -569,7 +750,7 @@ fn draw_nav_card(
                     continue;
                 }
 
-                let collapsed = state.collapsed_projects.contains(&proj.root);
+                let collapsed = query.is_empty() && state.collapsed_projects.contains(&proj.root);
                 let proj_row = Rect::new(list.x + pad - 2.0, y, inner_w + 4.0, 28.0);
                 if proj_row.bottom() >= list.y && proj_row.y <= list.bottom() {
                     let hovered = proj_row.contains(state.hover.0, state.hover.1);
@@ -802,15 +983,26 @@ fn draw_nav_card(
                 };
 
                 for (wt_path, wt_title, is_main) in worktree_items {
+                    let wt_name_match = query.is_empty()
+                        || proj.name.to_ascii_lowercase().contains(&query)
+                        || wt_title.to_ascii_lowercase().contains(&query);
                     let real_sessions: Vec<&ShellAgentSession> = if state.mount_real_agent {
                         state
                             .agent_sessions
                             .iter()
-                            .filter(|s| s.worktree == wt_path)
+                            .filter(|s| {
+                                s.worktree == wt_path
+                                    && (wt_name_match
+                                        || s.title.to_ascii_lowercase().contains(&query)
+                                        || s.backend_key.to_ascii_lowercase().contains(&query))
+                            })
                             .collect()
                     } else {
                         Vec::new()
                     };
+                    if !wt_name_match && real_sessions.is_empty() {
+                        continue;
+                    }
                     let wt_sessions: Vec<&SessionRecord> = if real_sessions.is_empty() {
                         state
                             .snapshot
@@ -829,7 +1021,8 @@ fn draw_nav_card(
                     let active_wt = state.view == MainView::Session
                         && state.active_bot_session.is_none()
                         && state.selected_worktree == Some(&wt_path);
-                    let expanded = state.expanded_worktrees.contains(&wt_path) && session_count > 0;
+                    let expanded = (state.expanded_worktrees.contains(&wt_path) || !query.is_empty())
+                        && session_count > 0;
                     let card_h = if expanded {
                         48.0 + session_count as f32 * 26.0 + 8.0
                     } else {
@@ -2348,4 +2541,343 @@ fn wrap_lines(frame: &mut Frame<'_>, text: &str, size: f32, max_w: f32) -> Vec<S
         lines.push(cur);
     }
     lines
+}
+
+fn draw_bot_modal(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    state: &DrawState<'_>,
+    modal: &BotModalState<'_>,
+    out: &mut DrawOutput,
+) {
+    let bounds = state.layout.bounds;
+    // 半透明遮罩拦截背景点击
+    frame.rect_clipped(bounds, 0.0, Color::hex(0x000000).alpha(0.45), bounds);
+    out.hits.push(HitRegion {
+        rect: bounds,
+        target: HitTarget::CloseBotModal,
+    });
+
+    let mw = 420.0_f32.min((bounds.w - 32.0).max(260.0));
+    let mh = 304.0;
+    let card = Rect::new(
+        bounds.x + (bounds.w - mw) * 0.5,
+        bounds.y + (bounds.h - mh) * 0.5,
+        mw,
+        mh,
+    );
+    draw_surface(frame, card, p.editor_bg, p.border, RADIUS_ISLAND, bounds);
+    // 防止点击卡片空白处穿透关闭弹窗
+    out.hits.push(HitRegion {
+        rect: card,
+        target: HitTarget::ClosePopovers,
+    });
+
+    let pad = 18.0;
+    let iw = card.w - pad * 2.0;
+    let mut y = card.y + 14.0;
+
+    let hdr = Rect::new(card.x + pad, y, iw, 24.0);
+    frame.text(
+        Font::ui(fonts.ui + 1.0).bold(),
+        (hdr.x, fonts.ui_baseline(hdr, fonts.ui + 1.0)),
+        if modal.editing { "编辑 / 重命名 Bot" } else { "新建 Bot" },
+        p.text,
+        card,
+    );
+    let close_r = Rect::new(hdr.right() - 22.0, hdr.y + 2.0, 20.0, 20.0);
+    draw_tiny_icon(frame, p, close_r, state.hover, card, |f, c, col, cl| {
+        icons::close(f, c, 8.0, col, cl);
+    });
+    out.hits.push(HitRegion {
+        rect: close_r,
+        target: HitTarget::CloseBotModal,
+    });
+    y += 32.0;
+
+    // 名称输入框
+    frame.text(
+        Font::ui(fonts.ui_small),
+        (card.x + pad, y + 11.0),
+        "名称（如：小秘书）",
+        p.text_muted,
+        card,
+    );
+    y += 18.0;
+    let name_r = Rect::new(card.x + pad, y, iw, 30.0);
+    let name_focused = state.focus == FocusTarget::BotName;
+    let caret = draw_text_field_single(
+        frame,
+        p,
+        fonts,
+        name_r,
+        modal.name,
+        "输入 Bot 名称…",
+        name_focused,
+        if name_focused { state.ime_preedit } else { None },
+        card,
+    );
+    if name_focused {
+        out.ime_cursor = caret;
+    }
+    out.hits.push(HitRegion {
+        rect: name_r,
+        target: HitTarget::FocusBotName,
+    });
+    y += 40.0;
+
+    // 默认客户端选择
+    frame.text(
+        Font::ui(fonts.ui_small),
+        (card.x + pad, y + 11.0),
+        "默认客户端",
+        p.text_muted,
+        card,
+    );
+    y += 18.0;
+    let clients = [
+        Backend::Codex,
+        Backend::Claude,
+        Backend::Antigravity,
+        Backend::OpenCode,
+    ];
+    let gap = 6.0;
+    let pill_w = (iw - gap * 3.0) / 4.0;
+    for (i, backend) in clients.into_iter().enumerate() {
+        let r = Rect::new(card.x + pad + i as f32 * (pill_w + gap), y, pill_w, 28.0);
+        let active = modal.backend == backend;
+        let hovered = r.contains(state.hover.0, state.hover.1);
+        let bg = if active {
+            p.selected_inactive
+        } else if hovered {
+            p.hover
+        } else {
+            p.group_bg
+        };
+        let edge = if active {
+            p.accent.alpha(0.75)
+        } else {
+            p.border.alpha(0.45)
+        };
+        draw_surface(frame, r, bg, edge, RADIUS_ROW, card);
+        draw_client_icon(
+            frame,
+            backend.key(),
+            (r.x + 14.0, r.y + r.h * 0.5),
+            12.0,
+            if active { p.text } else { p.text_muted },
+            r,
+        );
+        let short_name = if backend == Backend::Antigravity {
+            "Agy"
+        } else {
+            backend.name()
+        };
+        let lbl = ellipsize(frame, short_name, fonts.ui_small, (r.w - 28.0).max(16.0));
+        frame.text(
+            Font::ui(fonts.ui_small),
+            (r.x + 24.0, fonts.ui_baseline(r, fonts.ui_small)),
+            &lbl,
+            if active { p.text } else { p.text_muted },
+            r,
+        );
+        out.hits.push(HitRegion {
+            rect: r,
+            target: HitTarget::PickBotBackend(backend),
+        });
+    }
+    y += 38.0;
+
+    // 系统提示词
+    frame.text(
+        Font::ui(fonts.ui_small),
+        (card.x + pad, y + 11.0),
+        "职责 / 系统提示词（可选）",
+        p.text_muted,
+        card,
+    );
+    y += 18.0;
+    let prompt_r = Rect::new(card.x + pad, y, iw, 30.0);
+    let prompt_focused = state.focus == FocusTarget::BotPrompt;
+    let p_caret = draw_text_field_single(
+        frame,
+        p,
+        fonts,
+        prompt_r,
+        modal.prompt,
+        "例如：帮我整理待办、总结会话进度…",
+        prompt_focused,
+        if prompt_focused { state.ime_preedit } else { None },
+        card,
+    );
+    if prompt_focused {
+        out.ime_cursor = p_caret;
+    }
+    out.hits.push(HitRegion {
+        rect: prompt_r,
+        target: HitTarget::FocusBotPrompt,
+    });
+    y += 40.0;
+
+    // 可选工作目录
+    let dir_label = modal
+        .workspace_dir
+        .and_then(|d| d.file_name())
+        .and_then(|n| n.to_str())
+        .map(|s| format!("工作目录：{s}"))
+        .unwrap_or_else(|| "工作目录：默认独立目录（点击选择）".to_owned());
+    let dir_r = Rect::new(card.x + pad, y, iw, 26.0);
+    draw_surface(
+        frame,
+        dir_r,
+        if dir_r.contains(state.hover.0, state.hover.1) { p.hover } else { p.group_bg },
+        p.border.alpha(0.35),
+        RADIUS_ROW,
+        card,
+    );
+    let dir_txt = ellipsize(frame, &dir_label, fonts.ui_small, (iw - 16.0).max(20.0));
+    frame.text(
+        Font::ui(fonts.ui_small),
+        (dir_r.x + 8.0, fonts.ui_baseline(dir_r, fonts.ui_small)),
+        &dir_txt,
+        p.text_muted,
+        dir_r,
+    );
+    out.hits.push(HitRegion {
+        rect: dir_r,
+        target: HitTarget::PickBotFolder,
+    });
+    y += 38.0;
+
+    // 底部按钮
+    let btn_w = 78.0;
+    let ok_r = Rect::new(card.right() - pad - btn_w, y, btn_w, 28.0);
+    let cancel_r = Rect::new(ok_r.x - 8.0 - btn_w, y, btn_w, 28.0);
+    draw_pill_button(frame, p, fonts, cancel_r, "取消", false, state.hover, card);
+    draw_pill_button(
+        frame,
+        p,
+        fonts,
+        ok_r,
+        if modal.editing { "保存" } else { "创建" },
+        true,
+        state.hover,
+        card,
+    );
+    out.hits.push(HitRegion {
+        rect: cancel_r,
+        target: HitTarget::CloseBotModal,
+    });
+    out.hits.push(HitRegion {
+        rect: ok_r,
+        target: HitTarget::ConfirmCreateBot,
+    });
+}
+
+fn draw_bot_context_menu(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    state: &DrawState<'_>,
+    menu: &BotMenuState<'_>,
+    out: &mut DrawOutput,
+) {
+    let Some(bot) = state.bots.iter().find(|b| b.id == menu.bot_id) else {
+        return;
+    };
+    let bounds = state.layout.bounds;
+    let nav = state.layout.nav;
+    let mw = 156.0_f32.min((nav.w - 12.0).max(120.0));
+    let row_h = 28.0;
+    let sep_h = 9.0;
+    let mh = row_h * 5.0 + sep_h + 8.0;
+    let max_x = (nav.right() - mw - 6.0).max(nav.x + 4.0);
+    let mx = menu.pos.0.clamp(nav.x + 4.0, max_x);
+    let my = menu.pos.1.clamp(nav.y + 4.0, (bounds.bottom() - mh - 28.0).max(nav.y + 4.0));
+    let card = Rect::new(mx, my, mw, mh);
+
+    // 空白处点击关闭菜单
+    out.hits.push(HitRegion {
+        rect: bounds,
+        target: HitTarget::CloseBotMenu,
+    });
+    draw_surface(frame, card, p.editor_bg, p.border, RADIUS_TAB, bounds);
+
+    let mut y = card.y + 4.0;
+    let items: Vec<(String, HitTarget, bool)> = {
+        let mut v = Vec::new();
+        if let Some(main_s) = bot.sessions.first() {
+            v.push((
+                "打开主工作区".to_owned(),
+                HitTarget::SelectBotSession {
+                    bot_id: bot.id.clone(),
+                    session_id: main_s.id.clone(),
+                },
+                false,
+            ));
+        }
+        v.push((
+            "新建会话".to_owned(),
+            HitTarget::AddBotSession(bot.id.clone()),
+            false,
+        ));
+        v.push((
+            "重命名 / 编辑".to_owned(),
+            HitTarget::EditBot(bot.id.clone()),
+            false,
+        ));
+        v.push((
+            if bot.collapsed {
+                "展开会话列表".to_owned()
+            } else {
+                "收起会话列表".to_owned()
+            },
+            HitTarget::ToggleBot(bot.id.clone()),
+            false,
+        ));
+        v
+    };
+    for (label, target, danger) in items {
+        let r = Rect::new(card.x + 4.0, y, card.w - 8.0, row_h);
+        let hovered = r.contains(state.hover.0, state.hover.1);
+        if hovered {
+            frame.rect_clipped(r, RADIUS_ROW, p.hover, card);
+        }
+        let col = if danger { p.error } else { p.text };
+        frame.text(
+            Font::ui(fonts.ui_small),
+            (r.x + 10.0, fonts.ui_baseline(r, fonts.ui_small)),
+            &label,
+            col,
+            r,
+        );
+        out.hits.push(HitRegion { rect: r, target });
+        y += row_h;
+    }
+
+    // 分隔线
+    frame.rect_clipped(
+        Rect::new(card.x + 8.0, y + 4.0, (card.w - 16.0).max(0.0), 1.0),
+        0.0,
+        p.border.alpha(0.45),
+        card,
+    );
+    y += sep_h;
+
+    let del_r = Rect::new(card.x + 4.0, y, card.w - 8.0, row_h);
+    if del_r.contains(state.hover.0, state.hover.1) {
+        frame.rect_clipped(del_r, RADIUS_ROW, p.hover, card);
+    }
+    frame.text(
+        Font::ui(fonts.ui_small),
+        (del_r.x + 10.0, fonts.ui_baseline(del_r, fonts.ui_small)),
+        "删除 Bot",
+        p.error,
+        del_r,
+    );
+    out.hits.push(HitRegion {
+        rect: del_r,
+        target: HitTarget::DeleteBot(bot.id.clone()),
+    });
 }

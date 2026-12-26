@@ -22,13 +22,16 @@ impl Panel {
                     self.error = None;
                     self.opening = None;
                     self.pending_new_session = false;
+                    self.send_when_opened = false;
+                    self.deferred_discover = false;
                     self.auto_resume_request = None;
                     self.catalog_reset_pending();
                 } else {
+                    let send_queued = std::mem::take(&mut self.send_when_opened);
                     if !self.in_follow_up() {
                         if self.pending_new_session {
                             self.pending_new_session = false;
-                            self.new_conversation(false);
+                            self.new_conversation(send_queued);
                         } else if let Some(selected) = self.selected.clone() {
                             self.choose(selected);
                             self.auto_resume_request = self
@@ -36,13 +39,21 @@ impl Panel {
                                 .filter(|opening| !opening.is_new)
                                 .map(|opening| opening.request);
                         } else {
-                            self.new_conversation(false);
+                            self.new_conversation(send_queued);
                         }
                     }
-                    self.discover();
-                    if self.backend == Backend::Codex {
-                        self.rate_limits_request = self.submit(Command::RateLimits);
-                        self.rate_limits_refresh = Some(Instant::now() + Duration::from_secs(60));
+                    // 优先让 NewSession / Resume 独占通道；模型列表仍立即拉取以保持选择可用，
+                    // 较重的 History / Skills / RateLimits 延后到 SessionOpened 后再异步刷新。
+                    if self.opening.is_some() {
+                        self.deferred_discover = true;
+                        self.discover_models();
+                    } else {
+                        self.deferred_discover = false;
+                        self.discover();
+                        if self.backend == Backend::Codex {
+                            self.rate_limits_request = self.submit(Command::RateLimits);
+                            self.rate_limits_refresh = Some(Instant::now() + Duration::from_secs(60));
+                        }
                     }
                 }
             }

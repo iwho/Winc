@@ -1272,6 +1272,15 @@ impl App {
         }
     }
 
+    pub(in crate::app) fn notify_shell_review_empty(&mut self) {
+        if self.shell.is_some() {
+            self.with_shell(|shell, ctx| shell.on_review_empty(ctx));
+            self.refresh_shell_meta((self.layout.window.w, self.layout.window.h));
+            self.apply_shell_layout();
+            self.request_redraw();
+        }
+    }
+
     /// 按外壳当前帧上报的 `tools_rect` 与 `editor_rect` 映射经典侧栏与编辑区布局矩形。
     pub(crate) fn apply_shell_layout(&mut self) {
         if self.shell.is_none() {

@@ -1178,7 +1178,7 @@ impl Config {
     }
 
     /// `agent.contentMaxWidth` 默认值（逻辑像素）：宽屏居中留白，小于该宽度时自动铺满主工作区。
-    pub const AGENT_CONTENT_MAX_WIDTH: u64 = 960;
+    pub const AGENT_CONTENT_MAX_WIDTH: u64 = 860;
 
     /// `agent.contentMaxWidth` 允许的取值范围（逻辑像素），0 表示不限宽铺满。
     pub const AGENT_CONTENT_MAX_WIDTH_RANGE: std::ops::RangeInclusive<f32> = 0.0..=2400.0;

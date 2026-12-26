@@ -52,7 +52,9 @@ wake callback (`ShellWake::wake` in `winc-ade-app`).
 - Persists `projects`, `visibleWorktrees`, `ui` (`selectedProject`,
   `selectedWorktree`, `navRatio`, `rightRatio`, `diffOpen`), `agentTabs`
   (real `winc-agent` tab `sessionId`, `backend`, `worktree`, `title`, `active`,
-  `order`), `sessions`, `activeSession`, and `inbox`.
+  `order`), `bots` (`BotRecord` list with optional `workspaceDir`, default
+  `backend`, `systemPrompt`, and nested sub-sessions), `sessions`,
+  `activeSession`, and `inbox`.
 - `InProcessTransport::start` waits on a one-shot readiness channel until the
   initial snapshot is loaded and published so the first UI frame restores saved
   state synchronously.

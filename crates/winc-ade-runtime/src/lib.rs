@@ -17,11 +17,11 @@ pub use transport::{
     DefaultProviderFactory, InProcessTransport, ProviderFactory, RuntimeConfig, RuntimeTransport,
 };
 pub use types::{
-    DiffChange, DiffFileSummary, DiffReport, FileDiff, InboxItem, InboxKind, InboxState,
-    MAX_DIFF_BYTES, MAX_TRANSCRIPT_ITEMS, MAX_TRANSCRIPT_TEXT_BYTES, ProjectRecord, RuntimeCommand,
-    RuntimeError, RuntimeEvent, RuntimeSnapshot, SavedAgentTab, SessionRecord, SessionStatus,
-    TranscriptEntry, TranscriptKind, UiPreferences, WorktreeCheckSummary, WorktreeRecord,
-    backend_from_key,
+    BotRecord, BotSessionRecord, DiffChange, DiffFileSummary, DiffReport, FileDiff, InboxItem,
+    InboxKind, InboxState, MAX_DIFF_BYTES, MAX_TRANSCRIPT_ITEMS, MAX_TRANSCRIPT_TEXT_BYTES,
+    ProjectRecord, RuntimeCommand, RuntimeError, RuntimeEvent, RuntimeSnapshot, SavedAgentTab,
+    SessionRecord, SessionStatus, TranscriptEntry, TranscriptKind, UiPreferences,
+    WorktreeCheckSummary, WorktreeRecord, backend_from_key,
 };
 pub use winc_agent::{ApprovalDecision, Backend, ElicitationResponse, PermissionMode, TurnStatus};
 

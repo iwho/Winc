@@ -254,6 +254,8 @@ pub trait ShellHost {
     fn on_folder_picked(&mut self, _ctx: &mut HostContext<'_>, _path: Option<PathBuf>) {}
     /// 宿主打开文件/Diff 时通知外壳切换右栏审阅区或全屏编辑器。
     fn on_file_opened(&mut self, _ctx: &mut HostContext<'_>, _source: ShellFileOpenSource) {}
+    /// 宿主关闭最后一个已打开文件标签时通知外壳自动收起审阅区/编辑器。
+    fn on_review_empty(&mut self, _ctx: &mut HostContext<'_>) {}
     /// 指针离开外壳区域（滑入原生挂载面板且未处于拖拽捕获中）时清除悬停状态。
     fn on_pointer_leave(&mut self) {}
     /// 返回当前帧的底色矩形、拖动区、IME 光标与鼠标指针形状。

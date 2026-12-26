@@ -418,6 +418,36 @@ pub struct SavedAgentTab {
     pub order: u64,
 }
 
+/// 持久化保存的 Bot 子会话记录。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotSessionRecord {
+    /// 子会话唯一 ID（或关联的客户端真实 `session_id`）。
+    pub id: String,
+    /// 子会话标题。
+    pub title: String,
+    /// 最后更新时间（Unix 秒）。
+    pub updated_at: u64,
+}
+
+/// 持久化保存的 Bot 配置（如「小秘书」），不强制绑定 Git 仓库。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotRecord {
+    /// Bot 唯一 ID。
+    pub id: String,
+    /// Bot 显示名称。
+    pub name: String,
+    /// 默认使用的客户端后端。
+    pub backend: Backend,
+    /// 可选工作目录（未指定时默认使用独立 `ade-bots/<id>` 目录）。
+    pub workspace_dir: Option<PathBuf>,
+    /// 可选系统提示词 / 角色说明。
+    pub system_prompt: String,
+    /// 子会话列表。
+    pub sessions: Vec<BotSessionRecord>,
+    /// 创建时间（Unix 秒）。
+    pub created_at: u64,
+}
+
 /// 界面可即时拉取的只读运行时快照。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RuntimeSnapshot {
@@ -431,6 +461,8 @@ pub struct RuntimeSnapshot {
     pub ui: UiPreferences,
     /// 已打开的原生 `winc-agent` 会话标签快照（关联真实客户端 session ID）。
     pub agent_tabs: Vec<SavedAgentTab>,
+    /// 已创建的本地 Bot 列表（默认为空）。
+    pub bots: Vec<BotRecord>,
     /// 全部会话记录（按更新顺序或创建顺序排列）。
     pub sessions: Vec<SessionRecord>,
     /// 当前激活会话 ID。
@@ -592,6 +624,8 @@ pub enum RuntimeCommand {
     SaveUiPreferences(UiPreferences),
     /// 保存已打开的原生 `winc-agent` 会话标签列表（关联真实客户端 session ID）。
     SaveAgentTabs(Vec<SavedAgentTab>),
+    /// 保存本地 Bot 列表（增删 Bot 及子会话）。
+    SaveBots(Vec<BotRecord>),
     /// 优雅停止运行时并落盘状态。
     Shutdown,
 }

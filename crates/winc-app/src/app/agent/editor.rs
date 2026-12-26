@@ -431,6 +431,21 @@ impl App {
             self.flash(t!("agent-invalid-path"));
             return;
         };
+        if self.shell.is_some() {
+            // ADE 审阅区每次只打开一个文件：打开新文件前关闭其它未修改的标签（保留未保存修改与同文件复用）。
+            let stale_ids: Vec<_> = self
+                .editor
+                .documents
+                .iter()
+                .filter(|doc| {
+                    !doc.is_dirty() && (diff || doc.path.as_deref() != Some(path.as_path()))
+                })
+                .map(|doc| doc.id)
+                .collect();
+            if !stale_ids.is_empty() {
+                self.close_documents(&stale_ids);
+            }
+        }
         if diff {
             self.fetch_changes(&path, super::super::git::Target::Open);
         } else {

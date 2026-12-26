@@ -29,11 +29,17 @@ const MACOS_BIN_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
 type Job = (u64, Command);
 pub(crate) type PathResolver = Box<dyn FnOnce() -> Option<OsString> + Send + 'static>;
 
+enum SupervisorMsg {
+    Job(Job),
+    Wire(Result<Value, Failure>),
+}
+
 /// A lazily launched connection to the locally installed Codex App Server.
 pub struct CodexProvider(Transport);
 
 struct Transport {
-    commands: SyncSender<Job>,
+    inbox: SyncSender<SupervisorMsg>,
+    job_count: Arc<std::sync::atomic::AtomicUsize>,
     events: Option<Receiver<Vec<Event>>>,
     wake_pending: Arc<AtomicBool>,
     shutdown: Arc<Shutdown>,
@@ -98,7 +104,10 @@ impl Transport {
         skip_permissions: bool,
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
-        let (commands, jobs) = mpsc::sync_channel(32);
+        let (inbox_tx, inbox_rx) = mpsc::sync_channel(64);
+        let job_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_job_count = Arc::clone(&job_count);
+        let wire_inbox = inbox_tx.clone();
         let (out, events) = mpsc::sync_channel(4);
         let wake_pending = Arc::new(AtomicBool::new(false));
         let wake_flag = Arc::clone(&wake_pending);
@@ -132,7 +141,9 @@ impl Transport {
                     executable,
                     resolve_path,
                     skip_permissions,
-                    jobs,
+                    inbox_rx,
+                    wire_inbox,
+                    worker_job_count,
                     &process_shutdown,
                     &publish,
                 ) {
@@ -140,7 +151,8 @@ impl Transport {
                 }
             })?;
         Ok(Self {
-            commands,
+            inbox: inbox_tx,
+            job_count,
             events: Some(events),
             wake_pending,
             shutdown,
@@ -151,10 +163,11 @@ impl Transport {
 
     #[cfg(test)]
     fn with_supervisor(supervisor: thread::JoinHandle<()>) -> Self {
-        let (commands, _jobs) = mpsc::sync_channel(1);
+        let (inbox, _rx) = mpsc::sync_channel(1);
         let (_events, events) = mpsc::sync_channel(1);
         Self {
-            commands,
+            inbox,
+            job_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             events: Some(events),
             wake_pending: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(Shutdown::default()),
@@ -198,12 +211,17 @@ impl AgentProvider for Transport {
             return Err(SubmitError::PromptTooLarge);
         }
         let id = self.next_id;
-        self.commands
-            .try_send((id, command))
-            .map_err(|error| match error {
+        if self.job_count.load(Ordering::Acquire) >= MAX_PENDING / 2 {
+            return Err(SubmitError::Busy);
+        }
+        self.job_count.fetch_add(1, Ordering::AcqRel);
+        if let Err(error) = self.inbox.try_send(SupervisorMsg::Job((id, command))) {
+            self.job_count.fetch_sub(1, Ordering::AcqRel);
+            return Err(match error {
                 TrySendError::Full(_) => SubmitError::Busy,
                 TrySendError::Disconnected(_) => SubmitError::Disconnected,
-            })?;
+            });
+        }
         self.next_id += 1;
         Ok(id)
     }
@@ -248,7 +266,9 @@ fn supervise(
     executable: Option<PathBuf>,
     resolve_path: Option<PathResolver>,
     skip_permissions: bool,
-    jobs: Receiver<Job>,
+    inbox: Receiver<SupervisorMsg>,
+    wire_inbox: SyncSender<SupervisorMsg>,
+    job_count: Arc<std::sync::atomic::AtomicUsize>,
     shutdown: &Shutdown,
     publish: &impl Fn(Vec<Event>) -> Result<(), ()>,
 ) -> Result<(), Failure> {
@@ -312,8 +332,8 @@ fn supervise(
     let stdout = child.0.stdout.take().ok_or(Failure::Start)?;
     let mut stderr = child.0.stderr.take().ok_or(Failure::Start)?;
     let (wire_out, outgoing) = mpsc::sync_channel::<Value>(32);
-    let (incoming, wire_in) = mpsc::sync_channel(8);
-    let incoming_writer = incoming.clone();
+    let incoming_writer = wire_inbox.clone();
+    let incoming_reader = wire_inbox;
     let mut workers = Vec::new();
     let result = (|| {
         workers.push(
@@ -325,7 +345,7 @@ fn supervise(
                         if serde_json::to_writer(&mut pipe, &value).is_err()
                             || pipe.write_all(b"\n").and_then(|()| pipe.flush()).is_err()
                         {
-                            let _ = incoming_writer.send(Err(Failure::Exited));
+                            let _ = incoming_writer.send(SupervisorMsg::Wire(Err(Failure::Exited)));
                             break;
                         }
                     }
@@ -341,7 +361,7 @@ fn supervise(
                     loop {
                         let frame = read_frame(&mut pipe, &mut line);
                         let done = frame.is_err();
-                        if incoming.send(frame).is_err() || done {
+                        if incoming_reader.send(SupervisorMsg::Wire(frame)).is_err() || done {
                             break;
                         }
                     }
@@ -380,31 +400,49 @@ fn supervise(
         };
         loop {
             let mut events = Vec::new();
-            let deadline = Instant::now() + BATCH_INTERVAL;
-            for _ in 0..32 {
-                match jobs.try_recv() {
-                    Ok((id, cmd)) if client.ready() => client.command(id, cmd, &mut events)?,
-                    Ok((id, _)) => events.push(Event::RequestFailed(id, Failure::Rejected(-32000))),
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => return Ok(()),
-                }
-            }
             let mut failure = None;
-            for _ in 0..64 {
-                match wire_in.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                    Ok(Ok(value)) => client.receive(value, &mut events)?,
-                    Ok(Err(error)) => {
-                        failure = Some(error);
+            let mut first = match inbox.recv_timeout(Duration::from_millis(250)) {
+                Ok(msg) => Some(msg),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            };
+            if first.is_some() {
+                let deadline = Instant::now() + BATCH_INTERVAL;
+                for _ in 0..96 {
+                    let msg = if let Some(msg) = first.take() {
+                        msg
+                    } else if events.iter().any(|e| !matches!(e, Event::Delta(..))) {
+                        // 控制与生命周期事件（如 Ready / SessionOpened）立即推送，不等待流式合批窗口。
+                        match inbox.try_recv() {
+                            Ok(msg) => msg,
+                            Err(TryRecvError::Empty) => break,
+                            Err(TryRecvError::Disconnected) => return Ok(()),
+                        }
+                    } else {
+                        match inbox.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                            Ok(msg) => msg,
+                            Err(mpsc::RecvTimeoutError::Timeout) => break,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                        }
+                    };
+                    match msg {
+                        SupervisorMsg::Job((id, cmd)) => {
+                            job_count.fetch_sub(1, Ordering::AcqRel);
+                            if client.ready() {
+                                client.command(id, cmd, &mut events)?;
+                            } else {
+                                events.push(Event::RequestFailed(id, Failure::Rejected(-32000)));
+                            }
+                        }
+                        SupervisorMsg::Wire(Ok(value)) => client.receive(value, &mut events)?,
+                        SupervisorMsg::Wire(Err(error)) => {
+                            failure = Some(error);
+                            break;
+                        }
+                    }
+                    if Instant::now() >= deadline {
                         break;
                     }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        failure = Some(Failure::Exited);
-                        break;
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => break,
-                }
-                if Instant::now() >= deadline {
-                    break;
                 }
             }
             client.expire(&mut events)?;
@@ -418,7 +456,7 @@ fn supervise(
     })();
     drop(child);
     drop(wire_out);
-    drop(wire_in);
+    drop(inbox);
     // The supervisor reaps the process and joins the pipe workers outside the event loop.
     for worker in workers {
         if cfg!(any(unix, windows)) || worker.is_finished() {

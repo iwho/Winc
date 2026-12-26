@@ -88,6 +88,10 @@ pub enum FocusTarget {
     Composer,
     /// 左侧 Worktree 新建分支名输入框。
     WorktreeBranch,
+    /// 新建 Bot 弹窗中的名称输入框。
+    BotName,
+    /// 新建 Bot 弹窗中的系统提示词输入框。
+    BotPrompt,
 }
 
 /// 界面可点击元素的逻辑目标。
@@ -122,8 +126,28 @@ pub enum HitTarget {
     FocusSearch,
     /// 展开/折叠整个 `Bots` 分区。
     ToggleBotsSection,
-    /// 新建一个本地 Bot 占位项。
+    /// 打开新建 Bot 弹窗（如「小秘书」）。
     AddBot,
+    /// 关闭新建 Bot 弹窗。
+    CloseBotModal,
+    /// 聚焦新建 Bot 弹窗中的名称输入框。
+    FocusBotName,
+    /// 聚焦新建 Bot 弹窗中的系统提示词输入框。
+    FocusBotPrompt,
+    /// 选择新建 Bot 的默认客户端。
+    PickBotBackend(Backend),
+    /// 为新建 Bot 选择可选工作目录。
+    PickBotFolder,
+    /// 确认创建 Bot 并持久化。
+    ConfirmCreateBot,
+    /// 打开编辑 Bot 弹窗（支持重命名、切换默认客户端、修改提示词与目录）。
+    EditBot(String),
+    /// 关闭 Bot 右键菜单。
+    CloseBotMenu,
+    /// 删除指定 Bot。
+    DeleteBot(String),
+    /// 在指定 Bot 下新建子会话。
+    AddBotSession(String),
     /// 展开/折叠某个 Bot 下的子会话。
     ToggleBot(String),
     /// 打开某个 Bot 下的会话。

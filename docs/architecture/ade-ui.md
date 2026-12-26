@@ -1,7 +1,8 @@
-# Winc ADE UI Architecture (Phase 2)
+# Winc ADE UI Architecture (Phase 2–3)
 
-This document describes the Phase 2 interactive desktop shell implemented in
-`winc-ade-app` and the minimal adapter extensions in `winc-app`.
+This document describes the interactive desktop shell implemented in
+`winc-ade-app`, the `winc-ade` executable packaging, and the adapter/agent
+extensions in `winc-app` and `winc-agent`.
 
 ## Strategy and boundary
 
@@ -27,16 +28,24 @@ This document describes the Phase 2 interactive desktop shell implemented in
   `winc` behavior is unchanged):
   - Collapse, maximize, and worktree switcher buttons are omitted from the
     mounted panel header; the sub-header backend dropdown and history button are
-    hidden (`TODO(ade)` for future history placement); worktree selection is
-    owned by the left navigation island.
+    hidden; worktree selection is owned by the left navigation island.
   - Top tabs operate strictly at session granularity across all backends
     (active + parked), showing each client's official SVG icon and ellipsized
-    session title (max width `180px`), with a `+` button right after the tabs
-    opening the client picker (`Codex`, `Claude`, `Antigravity`, `OpenCode`).
-  - Creating a session or opening a new worktree shows an **optimistic pending
-    tab** immediately before ACP connects, ordered with a global monotonic
-    sequence (`next_global_session_order`) so new tabs always appear on the far
-    right and stay in place once connected.
+    session title (max width `180px`), followed by a `+` button (client picker:
+    `Codex`, `Claude`, `Antigravity`, `OpenCode`) and a history icon button
+    (toggling the native `Tab::History` browser).
+  - Creating a session or opening a new worktree shows an **instant draft tab**
+    (client name without a `(连接中)` suffix) immediately before ACP connects,
+    ordered with a global monotonic sequence (`next_global_session_order`).
+    Pressing Send before `Ready` / `SessionOpened` queues the draft via
+    `send_when_opened` and dispatches it automatically once opened.
+  - Connection latency optimizations: `winc-agent/src/codex.rs` merges `jobs`
+    and `wire_in` into a single `SupervisorMsg` channel (preserving bounded
+    backpressure) and flushes non-`Delta` control events (`Ready`,
+    `SessionOpened`) immediately without waiting for the `12ms` delta batch
+    window. `Event::Ready` submits `NewSession` / `Resume` (plus `Models`)
+    first, deferring `History`, `Skills`, and `RateLimits` until
+    `SessionOpened`.
   - Parallel sessions inside the same worktree are unrestricted in ADE mode
     (multi-write warnings and backend-switch blocking are disabled; parked
     backend providers are polled alongside the active backend).
@@ -46,7 +55,7 @@ This document describes the Phase 2 interactive desktop shell implemented in
     connecting so `connect_agent()` never binds a panel to the previous
     worktree.
   - Conversation body and composer are horizontally centered with
-    `agent.contentMaxWidth` (default **`960px`**, range `0..=2400`, `0` =
+    `agent.contentMaxWidth` (default **`860px`**, range `0..=2400`, `0` =
     unlimited; fluidly fills narrower panes). The top usage/compact bar moves
     to a circular progress ring button left of the composer send area with a
     hover/click popover showing token usage, progress bar, reset times, cost,
@@ -76,8 +85,11 @@ Phase 2 extends `ShellHost` / `HostContext` / `HostActions` with:
   are persisted in `ade-state.json` under `agentTabs`; on restart or first
   visit, `restore_shell_tabs` populates unloaded stubs and auto-resumes the
   active session's transcript via `Command::Resume`.
-- `ShellFileOpenSource` (`Agent`, `Tools`) and `ShellHost::on_file_opened`:
-  automatically transitions `RightPaneMode` when opening a file/diff.
+- `ShellFileOpenSource` (`Agent`, `Tools`), `ShellHost::on_file_opened`, and
+  `ShellHost::on_review_empty`: automatically transitions `RightPaneMode` when
+  opening a file/diff, and collapses back to `Tools` when the last open tab is
+  closed. In ADE mode, `finish_agent_link` closes other clean open tabs so
+  `Review` keeps a single file open at a time (preserving unsaved edits).
 - `FrameMeta`: `agent_rect`, `editor_rect`, `tools_rect`, and
   `capturing_pointer` (prevents native islands from stealing pointer events
   during divider drags).
@@ -108,35 +120,50 @@ Phase 2 extends `ShellHost` / `HostContext` / `HostActions` with:
     sidebar with left-aligned `Files` / `Search` / `Git` tabs on the top row
     aligned with window controls and no project-switcher chevron).
   - **`Review`** (entered when clicking a file/diff in `main`): `nav` + `main` +
-    `review` (editor/diff/preview with `×` close button); `tools` hidden.
-    `review` and `main` split the space right of `nav` **`50% / 50%`** by
-    default (dragging adjusts a transient `review_ratio` without overwriting
-    `rightRatio`).
+    `review` (editor/diff/preview with a right-collapse `icons::collapse`
+    `→|` button); `tools` hidden. `review` and `main` split the space right of
+    `nav` **`50% / 50%`** by default (dragging adjusts a transient
+    `review_ratio` without overwriting `rightRatio`). Clicking a new file
+    replaces clean existing review tabs; closing the last tab auto-collapses
+    back to `Tools`.
   - **`FullscreenEditor`** (entered when clicking a file in `tools`): `nav` +
     `review` + `tools`; `main` hidden for full-featured editing.
-  - Closing `review` returns to `Tools`, restores `main`, and brings back the
-    previous `rightRatio` width.
+  - Collapsing `review` calls `sync_layout_rects()` and `apply_shell_layout()`
+    immediately (same-frame switch), returning to `Tools`, restoring `main`,
+    and bringing back the previous `rightRatio` width.
   - Default column ratios are **`15% : 70% : 15%`** (`navRatio` / `rightRatio`
     in `ade-state.json`); dragged ratios are persisted and restored across
     launches and window resizes.
 - `draw.rs`: renders the native Winc backdrop (`p.frame_bg`), floating islands
-  with draggable `ISLAND_GAP = 6px` dividers, collapsible `Bots` (empty by
-  default) and `项目` / ordered worktree cards (generous padding, calm
-  neutral-gray active highlight matching Orca (`p.selected_inactive` with no
-  accent border), near-zero inactive tint (`p.group_bg.alpha(0.04)`), running
-  spinner driven by `nav_animating`, subtle neutral-gray active session pill
-  (`p.hover`, keeping the theme's built-in alpha rather than overriding it) only
-  inside the active worktree), and the `26px` bottom status bar.
+  with draggable `ISLAND_GAP = 6px` dividers, unified left-nav search across
+  Bots, projects, worktrees, and live/saved `agent_sessions` (auto-expanding
+  matching rows), collapsible `Bots` (empty by default; collapsing hides the
+  list and header buttons and renders a `>` pill plus circular Bot avatar
+  thumbnails inline to jump straight to each Bot's main workspace; `+` opens
+  the `新建 / 编辑 Bot` modal with client picker, optional system prompt, and
+  folder picker; each Bot card defaults to collapsed, clicks directly into its
+  main workspace, uses a right-side `>`/`v` chevron to toggle sub-sessions, and
+  exposes `打开主工作区` / `新建会话` / `重命名 / 编辑` / `展开/收起会话列表`
+  / `删除 Bot` via right-click context menu) and `项目` / ordered worktree
+  cards (generous padding, calm neutral-gray active highlight matching Orca
+  (`p.selected_inactive` with no accent border), near-zero inactive tint
+  (`p.group_bg.alpha(0.04)`), running spinner driven by `nav_animating`, subtle
+  neutral-gray active session pill (`p.hover`, keeping the theme's built-in
+  alpha rather than overriding it) only inside the active worktree), and the
+  `26px` bottom status bar.
+- `crates/winc-ade/build.rs`: reuses `crates/winc/build_icon.rs` to embed
+  `crates/winc-app/assets/winc.ico` into Windows `winc-ade.exe` (while keeping
+  the binary name isolated from classic `winc.exe`).
 - `lib.rs`: connects pointer, real-time divider capture, scroll wheel,
-  keyboard, clipboard, IME preedit/commit, folder picker callback, file-open
-  mode transitions, and `RuntimeClient` via `ShellWake`.
+  keyboard, clipboard, IME preedit/commit, folder picker callback, Bot modal and
+  right-click menu lifecycle, immediate `sync_layout_rects()` panel switches,
+  and `RuntimeClient` via `ShellWake`.
 
 ## Deferred / TODO
 
-- **Bots creation (`小秘书` / custom bots)**: `Bots` starts empty by default;
-  UI flow and runtime lifecycle for creating/managing bots are deferred.
-- **History button entry**: hidden from the mounted `winc-agent` sub-header
-  (`TODO(ade)` in `view/agent/header.rs`) pending placement design.
+- **Bot system prompt injection**: `systemPrompt` is persisted and displayed on
+  the Bot row; automatic prompt injection into the first turn of each Bot
+  provider session is planned next.
 - **Out-of-process daemon (`winc-aded`)**, Personal Harness (`Recall` /
   `LearnQueue`), hunk-level diff actions, and `TurnCheckpoint` rollback belong
   to later phases.

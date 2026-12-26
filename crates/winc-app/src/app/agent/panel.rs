@@ -606,6 +606,10 @@ pub(crate) struct Panel {
     pub(crate) pending_session_order: Option<u64>,
     /// 连接就绪后是否立即新建会话（而非恢复上次选中会话）。
     pub(crate) pending_new_session: bool,
+    /// 连接就绪时为避免阻塞建会话/恢复会话而延后的目录发现（`History` / `Skills` / `RateLimits`）。
+    pub(crate) deferred_discover: bool,
+    /// 草稿标签在连接或建会话完成前按下发送时，暂存标志并在 `SessionOpened` 后立即发出。
+    pub(crate) send_when_opened: bool,
     pub(crate) catalog: Catalog,
     pub(crate) default_model: Option<String>,
     pub(crate) default_effort: Option<String>,
@@ -696,6 +700,8 @@ impl Panel {
             usage_popover_rect: Rect::default(),
             pending_session_order: None,
             pending_new_session: false,
+            deferred_discover: false,
+            send_when_opened: false,
             catalog: Catalog::default(),
             default_model: None,
             default_effort: None,
@@ -798,17 +804,13 @@ impl Panel {
             if !creating {
                 return;
             }
-            let title = if panel.connection == Connection::Ready {
-                panel.backend.name().to_owned()
-            } else {
-                format!("{} (连接中)", panel.backend.name())
-            };
+            let title = panel.backend.name().to_owned();
             out.push(SessionTabItem {
                 backend: panel.backend,
                 id: format!("__pending__:{}", panel.backend.key()),
                 title,
                 active: is_active_backend && panel.selected.is_none(),
-                running: true,
+                running: panel.connection != Connection::Ready || panel.opening.is_some(),
                 waiting: false,
                 failed: false,
                 order: panel
@@ -839,6 +841,7 @@ impl Panel {
             };
             target.pending_new_session = false;
             target.pending_session_order = None;
+            target.send_when_opened = false;
             if target.opening.is_some_and(|opening| opening.is_new) {
                 target.opening = None;
             }
@@ -1648,7 +1651,25 @@ impl Panel {
     }
 
     pub(crate) fn send(&mut self) {
-        if !self.can_send() || self.workspace_prompt.is_some() {
+        if self.workspace_prompt.is_some() {
+            return;
+        }
+        let has_draft = !self.field.text().trim().is_empty()
+            || !self.attachments.is_empty()
+            || !self.images.is_empty();
+        // 即时草稿 Tab：正在连接或创建新会话时允许直接按发送，就绪后自动发出。
+        if has_draft
+            && (self.pending_new_session || self.opening.is_some_and(|o| o.is_new))
+            && (self.connection != Connection::Ready || self.opening.is_some())
+        {
+            if let Some(opening) = self.opening.as_mut().filter(|o| o.is_new) {
+                opening.send = true;
+            } else {
+                self.send_when_opened = true;
+            }
+            return;
+        }
+        if !self.can_send() {
             return;
         }
         if self.needs_workspace_prompt() {

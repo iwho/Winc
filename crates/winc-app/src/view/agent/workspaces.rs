@@ -31,7 +31,7 @@ pub(super) fn draw_session_tabs(
 
     let p = &*app.palette;
     let items = panel.session_tabs();
-    let plus_reserve = BUTTON_SMALL + TAB_GAP;
+    let plus_reserve = BUTTON_SMALL * 2.0 + TAB_GAP * 2.0;
     let tabs_budget = (area.w - plus_reserve).max(0.0);
     let gaps = TAB_GAP * items.len().saturating_sub(1) as f32;
     let equal = if items.is_empty() {
@@ -137,7 +137,7 @@ pub(super) fn draw_session_tabs(
     }
 
     let plus = Rect::new(
-        x.min(area.right() - BUTTON_SMALL),
+        x.min(area.right() - BUTTON_SMALL * 2.0 - TAB_GAP),
         tab_y,
         BUTTON_SMALL,
         tab_h,
@@ -151,6 +151,23 @@ pub(super) fn draw_session_tabs(
     };
     icons::plus(frame, center(plus), 9.0, plus_color, plus);
     panel.hits.push((plus, Hit::ToggleClientPicker));
+
+    let history = Rect::new(
+        (plus.right() + TAB_GAP).min(area.right() - BUTTON_SMALL),
+        tab_y,
+        BUTTON_SMALL,
+        tab_h,
+    );
+    let history_active = panel.tab == Tab::History;
+    let history_hovered = hover_enabled && history.contains(mx, my);
+    draw_button(frame, p, history, area, history_hovered, history_active);
+    let history_color = if history_hovered || history_active {
+        p.accent
+    } else {
+        p.text_muted
+    };
+    icons::history(frame, center(history), history_color, history);
+    panel.hits.push((history, Hit::Show(Tab::History)));
     Some(plus)
 }
 

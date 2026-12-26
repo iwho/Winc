@@ -186,12 +186,23 @@ impl Panel {
     pub(super) fn discover(&mut self) {
         self.refresh_history();
         if self.backend == Backend::Codex {
-            if self.catalog.model_request.is_none() {
-                self.catalog.model_request = self.submit(Command::Models(None));
-            }
-            if self.catalog.skills_request.is_none() {
-                self.catalog.skills_request = self.submit(Command::Skills);
-            }
+            self.discover_models();
+            self.discover_skills();
+        }
+    }
+
+    pub(super) fn discover_models(&mut self) {
+        if self.backend == Backend::Codex
+            && self.catalog.model_request.is_none()
+            && self.catalog.models.is_empty()
+        {
+            self.catalog.model_request = self.submit(Command::Models(None));
+        }
+    }
+
+    pub(super) fn discover_skills(&mut self) {
+        if self.backend == Backend::Codex && self.catalog.skills_request.is_none() {
+            self.catalog.skills_request = self.submit(Command::Skills);
         }
     }
 

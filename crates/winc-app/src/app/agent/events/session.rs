@@ -172,6 +172,18 @@ impl Panel {
                 self.touch_conversation(&key);
                 self.select(key);
                 self.limit_transcripts();
+                if std::mem::take(&mut self.deferred_discover) {
+                    self.refresh_history();
+                    if self.backend == Backend::Codex {
+                        self.discover_models();
+                        self.discover_skills();
+                        if self.rate_limits_request.is_none() {
+                            self.rate_limits_request = self.submit(Command::RateLimits);
+                            self.rate_limits_refresh =
+                                Some(Instant::now() + Duration::from_secs(60));
+                        }
+                    }
+                }
                 if send && !defer_send {
                     self.send();
                 } else {
