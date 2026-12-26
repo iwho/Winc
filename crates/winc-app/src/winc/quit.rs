@@ -135,6 +135,14 @@ impl Winc {
 
     /// 记下各窗口退出时的现场并写入磁盘。
     pub(super) fn record_exit(&mut self) {
+        // 独立外壳（如 `winc-ade`）自行管理持久化，不覆写经典 `winc` 的现场状态。
+        if self
+            .windows
+            .iter()
+            .any(|slot| slot.app.shell_skip_classic_restore)
+        {
+            return;
+        }
         // 当前窗口最后记现场：下次启动打开的是它的目录（`State::last`）。
         let active = self.active_key();
         self.windows.sort_by_key(|slot| Some(slot.key) == active);

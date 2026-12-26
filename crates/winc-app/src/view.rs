@@ -235,6 +235,16 @@ fn draw_contents(app: &mut App, frame: &mut Frame<'_>) {
         draw_over_settings(app, frame);
         return;
     }
+    if app.shell.is_some() {
+        app.hits.clear();
+        if !app.shell_meta.base_rects.is_empty() {
+            frame.base(&app.shell_meta.base_rects);
+        }
+        let bounds = app.layout.window;
+        app.shell_draw(frame, bounds);
+        draw_window_controls(app, frame);
+        return;
+    }
     let partial = app.frame.incremental.partial;
     if !partial {
         // 上一帧没有绘制或内容已改变的语言提示卡片回到顶部，其中的选区清除。

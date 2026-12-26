@@ -49,8 +49,11 @@ impl ApplicationHandler<UserEvent> for App {
                 min_h,
             )
         } else {
-            let title =
-                (self.window_title()).unwrap_or_else(|| winc_layout::PRODUCT_NAME.to_owned());
+            let title = self
+                .shell_title
+                .clone()
+                .or_else(|| self.window_title())
+                .unwrap_or_else(|| winc_layout::PRODUCT_NAME.to_owned());
             let saved = self.saved_window_frame();
             // 从已有窗口打开的新窗口使用记录的大小（没有记录时使用默认大小），位置相对来源窗口向
             // 右下方偏移。偏移后的位置与记录的位置都按当前显示器校验，不在任何显示器上时由系统决定。
@@ -359,6 +362,9 @@ impl ApplicationHandler<UserEvent> for App {
             );
         }
 
+        if self.shell.is_some() {
+            self.with_shell(|shell, ctx| shell.on_resumed(ctx));
+        }
         window.request_redraw();
     }
 
@@ -402,6 +408,21 @@ impl App {
         } = &event
         {
             self.rescale_window(*scale_factor, inner_size_writer.clone());
+        }
+        // 宿主兜底窗口关闭、重绘、移动与缩放，其余事件先交由反转控制外壳判定。
+        if self.shell.is_some()
+            && !matches!(
+                event,
+                WindowEvent::CloseRequested
+                    | WindowEvent::RedrawRequested
+                    | WindowEvent::Moved(_)
+                    | WindowEvent::Resized(_)
+                    | WindowEvent::ScaleFactorChanged { .. }
+            )
+            && self.with_shell(|shell, ctx| shell.on_window_event(ctx, &event))
+                == Some(crate::shell::EventFlow::Handled)
+        {
+            return;
         }
         match event {
             WindowEvent::CloseRequested => self.request_close_window(),
@@ -698,6 +719,9 @@ impl App {
     /// 提示框由窗口自行绘制时，选中按钮的事件同样直接交给此处。
     pub(in crate::app) fn handle_event(&mut self, event: UserEvent) {
         match event {
+            UserEvent::ShellWake => {
+                self.with_shell(|shell, ctx| shell.on_wake(ctx));
+            }
             UserEvent::ThemeImportReady => self.finish_theme_import(),
             UserEvent::Picked(kind, path) => self.on_picked(kind, path),
             UserEvent::ProjectIconSaved(result) => self.project_icon_saved(result),

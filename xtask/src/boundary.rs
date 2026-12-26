@@ -73,16 +73,20 @@ enum Category {
 /// changes to that comparison.
 pub fn run(args: &[String]) -> Result<bool, String> {
     let options = Options::parse(args)?;
-    if options.scope != "agent" {
-        return Err(format!("当前只定义了 agent 作用域，收到 {}", options.scope));
-    }
+    let scope = match options.scope.as_str() {
+        "agent" => Scope::Agent,
+        "ade" => Scope::Ade,
+        other => {
+            return Err(format!("当前只定义了 agent 或 ade 作用域，收到 {other}"));
+        }
+    };
     let root = root();
     let merge_base = git_line(&root, &["merge-base", &options.base, "HEAD"])?;
     let files = changed_files(&root, &merge_base)?;
     let mut groups: BTreeMap<Category, Vec<&str>> = BTreeMap::new();
     for path in &files {
         groups
-            .entry(classify(path))
+            .entry(classify_for(scope, path))
             .or_default()
             .push(path.as_str());
     }
@@ -93,7 +97,8 @@ pub fn run(args: &[String]) -> Result<bool, String> {
     let shared = get(Category::Shared);
     let cross = get(Category::Cross);
     println!(
-        "boundary: scope=agent base={} merge-base={} changed={}",
+        "boundary: scope={} base={} merge-base={} changed={}",
+        options.scope,
         options.base,
         &merge_base[..merge_base.len().min(12)],
         files.len()
@@ -139,7 +144,11 @@ pub fn run(args: &[String]) -> Result<bool, String> {
         if cross_rejected {
             reasons.push("存在未显式允许的跨 crate 修改");
         }
-        return Err(format!("Agent 边界检查失败：{}", reasons.join("；")));
+        return Err(format!(
+            "{} 边界检查失败：{}",
+            options.scope,
+            reasons.join("；")
+        ));
     }
     if adapters.is_empty() && cross.is_empty() {
         println!("boundary: PASS");
@@ -150,7 +159,7 @@ pub fn run(args: &[String]) -> Result<bool, String> {
 }
 
 fn boundary_usage() -> String {
-    "用法：cargo xtask boundary --scope agent [--base HEAD|提交] [--strict] [--allow-adapter] [--allow-cross-crate] [--verbose]".into()
+    "用法：cargo xtask boundary --scope agent|ade [--base HEAD|提交] [--strict] [--allow-adapter] [--allow-cross-crate] [--verbose]".into()
 }
 
 fn rejected(adapter_count: usize, cross_count: usize, options: &Options) -> (bool, bool) {
@@ -201,6 +210,64 @@ fn git_paths(root: &Path, args: &[&str]) -> Result<BTreeSet<String>, String> {
         .filter_map(|part| std::str::from_utf8(part).ok())
         .map(str::to_owned)
         .collect())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    Agent,
+    Ade,
+}
+
+fn classify_for(scope: Scope, path: &str) -> Category {
+    match scope {
+        Scope::Agent => classify(path),
+        Scope::Ade => classify_ade(path),
+    }
+}
+
+fn classify_ade(path: &str) -> Category {
+    if ade_owned(path) {
+        Category::Owned
+    } else if shared(path) {
+        Category::Shared
+    } else if ade_adapter(path) {
+        Category::Adapter
+    } else {
+        Category::Cross
+    }
+}
+
+fn ade_owned(path: &str) -> bool {
+    [
+        "crates/winc-ade/",
+        "crates/winc-ade-app/",
+        "crates/winc-ade-runtime/",
+        "crates/winc-agent/",
+        "docs/architecture/ade-",
+        "docs/architecture/agent-runtime.md",
+    ]
+    .iter()
+    .any(|prefix| path == *prefix || path.starts_with(prefix))
+}
+
+fn ade_adapter(path: &str) -> bool {
+    matches!(
+        path,
+        "crates/winc-app/src/shell.rs"
+            | "crates/winc-app/src/ui_kit.rs"
+            | "crates/winc-app/src/lib.rs"
+            | "crates/winc-app/src/app.rs"
+            | "crates/winc-app/src/winc.rs"
+            | "crates/winc-app/src/winc/quit.rs"
+            | "crates/winc-app/src/view.rs"
+            | "crates/winc-app/src/app/lifecycle/events.rs"
+            | "crates/winc-app/src/app/lifecycle/window.rs"
+            | "crates/winc-app/src/app/lifecycle/startup.rs"
+            | "crates/winc-app/src/app/input/mouse/target.rs"
+            | "crates/winc-app/src/windows.rs"
+            | "crates/winc-app/src/instance.rs"
+            | "crates/winc-app/Cargo.toml"
+    )
 }
 
 fn classify(path: &str) -> Category {
@@ -307,6 +374,51 @@ mod tests {
             classify("crates/winc-i18n/locales/en-US/agent.ftl"),
             Category::Owned
         );
+    }
+
+    #[test]
+    fn ade_paths_enforce_thin_adapter_whitelist() {
+        assert_eq!(
+            classify_for(Scope::Ade, "crates/winc-ade/src/main.rs"),
+            Category::Owned
+        );
+        assert_eq!(
+            classify_for(Scope::Ade, "crates/winc-ade-app/src/lib.rs"),
+            Category::Owned
+        );
+        assert_eq!(
+            classify_for(Scope::Ade, "crates/winc-ade-runtime/src/lib.rs"),
+            Category::Owned
+        );
+        assert_eq!(
+            classify_for(Scope::Ade, "crates/winc-agent/src/lib.rs"),
+            Category::Owned
+        );
+        assert_eq!(
+            classify_for(Scope::Ade, "crates/winc-app/src/shell.rs"),
+            Category::Adapter
+        );
+        assert_eq!(
+            classify_for(Scope::Ade, "crates/winc-app/src/ui_kit.rs"),
+            Category::Adapter
+        );
+        assert_eq!(
+            classify_for(Scope::Ade, "crates/winc-app/src/winc.rs"),
+            Category::Adapter
+        );
+        assert_eq!(
+            classify_for(Scope::Ade, "crates/winc-config/src/config/fields.rs"),
+            Category::Cross
+        );
+        assert_eq!(
+            classify_for(Scope::Ade, "crates/winc-layout/src/settings.rs"),
+            Category::Cross
+        );
+        assert_eq!(
+            classify_for(Scope::Ade, "crates/winc-app/src/app/editor/editing.rs"),
+            Category::Cross
+        );
+        assert_eq!(classify_for(Scope::Ade, "Cargo.toml"), Category::Shared);
     }
 
     #[test]

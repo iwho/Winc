@@ -160,6 +160,8 @@ type OrderedTask = Box<dyn FnOnce() + Send>;
 /// 后台线程和系统回调（面板、菜单、提示框）送回事件循环的事件。
 #[derive(Debug)]
 pub enum UserEvent {
+    /// Wake the active shell host (e.g. `winc-ade-runtime`) to drain async events.
+    ShellWake,
     /// Background events for the Agent sidebar.
     Agent(agent::AgentEvent),
     /// The user activated a completed Agent task notification.
@@ -1133,6 +1135,97 @@ pub struct App {
     pub(crate) link: lifecycle::AppLink,
     /// 创建窗口时使用一次的参数：位置、是否全屏、共用的字形缓存和激活令牌。
     pub(crate) opening: lifecycle::Opening,
+    /// 可选的反转控制外壳（如 `winc-ade`）；为空时按经典编辑器运行。
+    pub(crate) shell: Option<Box<dyn crate::shell::ShellHost>>,
+    /// 上一帧由 [`crate::shell::ShellHost::frame_meta`] 上报的平台铬与交互元数据。
+    pub(crate) shell_meta: crate::shell::FrameMeta,
+    /// 外壳指定的窗口标题；为空时沿用默认标题。
+    pub(crate) shell_title: Option<String>,
+    /// 退出时是否跳过经典编辑器的现场写回。
+    pub(crate) shell_skip_classic_restore: bool,
+}
+
+impl App {
+    /// 临时取出 `shell` 执行回调并归还，避免与 `HostContext` 借用产生冲突。
+    pub(crate) fn with_shell<R>(
+        &mut self,
+        f: impl FnOnce(&mut dyn crate::shell::ShellHost, &mut crate::shell::HostContext<'_>) -> R,
+    ) -> Option<R> {
+        let mut shell = self.shell.take()?;
+        let viewport = (self.layout.window.w, self.layout.window.h);
+        let scale_factor = self
+            .window
+            .handle
+            .as_ref()
+            .map_or(1.0, |w| w.scale_factor());
+        let mut actions = crate::shell::HostActions::default();
+        let palette = Arc::clone(&self.palette);
+        let result = {
+            let mut ctx = crate::shell::HostContext {
+                viewport,
+                scale_factor,
+                palette: &palette,
+                actions: &mut actions,
+            };
+            f(shell.as_mut(), &mut ctx)
+        };
+        self.shell = Some(shell);
+        self.run_shell_actions(actions);
+        Some(result)
+    }
+
+    /// 刷新并缓存外壳的当前帧 [`crate::shell::FrameMeta`]。
+    pub(crate) fn refresh_shell_meta(&mut self, viewport: (f32, f32)) {
+        if let Some(shell) = self.shell.as_ref() {
+            self.shell_meta = shell.frame_meta(viewport);
+        }
+    }
+
+    /// 在 `frame` 上绘制挂载的外壳主内容区。
+    pub(crate) fn shell_draw(&mut self, frame: &mut cpui_render::Frame<'_>, bounds: Rect) {
+        let Some(mut shell) = self.shell.take() else {
+            return;
+        };
+        let viewport = (bounds.w, bounds.h);
+        let scale_factor = self
+            .window
+            .handle
+            .as_ref()
+            .map_or(1.0, |w| w.scale_factor());
+        let mut actions = crate::shell::HostActions::default();
+        let palette = Arc::clone(&self.palette);
+        {
+            let mut ctx = crate::shell::HostContext {
+                viewport,
+                scale_factor,
+                palette: &palette,
+                actions: &mut actions,
+            };
+            shell.draw(&mut ctx, frame, bounds);
+        }
+        self.shell = Some(shell);
+        self.run_shell_actions(actions);
+    }
+
+    /// 通知外壳进程即将退出。
+    pub(crate) fn shell_exit(&mut self) {
+        if let Some(shell) = self.shell.as_mut() {
+            shell.on_exit();
+        }
+    }
+
+    /// 执行外壳在回调中上报的轻量宿主动作。
+    fn run_shell_actions(&mut self, actions: crate::shell::HostActions) {
+        if actions.open_settings {
+            self.open_settings_target(crate::winc::SettingsTarget::Default);
+        }
+        for notice in actions.notices {
+            self.notify(NoticeKind::Info, notice);
+        }
+        if actions.request_redraw {
+            self.request_redraw();
+        }
+    }
 }
 
 impl App {

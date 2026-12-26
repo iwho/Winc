@@ -1,0 +1,20 @@
+[package]
+name = "winc-ade-runtime"
+description = "Winc ADE 无界面运行时层：会话调度、Worktree 管理、收件箱、Diff 审阅与 ade 状态持久化。"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+winc-agent.workspace = true
+winc-backend.workspace = true
+winc-config.workspace = true
+winc-core.workspace = true
+winc-editor.workspace = true
+winc-version.workspace = true
+
+[lints]
+workspace = true

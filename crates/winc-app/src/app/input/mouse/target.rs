@@ -35,6 +35,25 @@ impl App {
                 ..Default::default()
             };
         }
+        if self.shell.is_some() {
+            let caption_height = self
+                .shell_meta
+                .caption_drag_rect
+                .map_or(0.0, |r| r.bottom() * zoom);
+            let client = self
+                .shell_meta
+                .caption_exclude_rects
+                .iter()
+                .map(|r| cpui_render::Rect::new(r.x * zoom, r.y * zoom, r.w * zoom, r.h * zoom))
+                .collect();
+            return crate::windows::WindowHitTest {
+                caption_height,
+                resize_border,
+                control_gap: TAB_GAP * zoom,
+                client,
+                new_file_area: None,
+            };
+        }
         let new_file_area = (self.config.new_file_on_double_click == Some(true))
             .then_some(self.layout.tabs)
             .filter(|r| r.w > 0.0 && r.h > 0.0)

@@ -1653,6 +1653,9 @@ impl ApplicationHandler<Envelope> for Winc {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        for slot in &mut self.windows {
+            slot.app.shell_exit();
+        }
         // 隐藏窗口时已经记过现场的不再写入：其间启动的新进程可能已经更新状态文件。
         if !self.left_screen {
             self.record_exit();

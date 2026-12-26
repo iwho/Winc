@@ -3907,6 +3907,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "winc-ade"
+version = "0.0.0"
+dependencies = [
+ "winc-ade-app",
+ "winc-app",
+]
+
+[[package]]
+name = "winc-ade-app"
+version = "0.0.0"
+dependencies = [
+ "cpui-render",
+ "winc-ade-runtime",
+ "winc-app",
+ "winc-theme",
+ "winit",
+]
+
+[[package]]
+name = "winc-ade-runtime"
+version = "0.0.0"
+dependencies = [
+ "winc-agent",
+ "winc-backend",
+ "winc-config",
+ "winc-core",
+ "winc-editor",
+ "winc-version",
+]
+
+[[package]]
 name = "winc-agent"
 version = "0.0.0"
 dependencies = [

@@ -33,11 +33,13 @@ mod portal;
 mod recents;
 mod relaunch;
 mod release_notes;
+pub mod shell;
 mod shell_command;
 mod shell_integration;
 mod system;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod trash;
+pub mod ui_kit;
 #[cfg(not(target_os = "macos"))]
 mod updates;
 mod view;
@@ -70,6 +72,26 @@ use winc::{Envelope, Winc};
 ///
 /// 无需窗口的情形（输出用法或版本、把目标交给已在运行的 winc、参数有误）直接返回或退出进程。
 pub fn run() {
+    run_with_shell(None, None);
+}
+
+/// 使用可选的反转控制外壳运行应用宿主。
+///
+/// 传 `None, None` 时与 [`run`] 行为完全一致；独立 ADE 二进制通过 `options` 与 `factory`
+/// 覆盖进程身份、单实例锁与主窗口内容区，并跳过经典编辑器的会话恢复与退出写回。
+pub fn run_with_shell(options: Option<shell::ShellOptions>, factory: Option<shell::ShellFactory>) {
+    if let Some(name) = options
+        .as_ref()
+        .and_then(|opt| opt.instance_name.as_deref())
+    {
+        instance::set_instance_name(name);
+    }
+    let skip_classic_restore = options
+        .as_ref()
+        .is_some_and(|opt| opt.skip_classic_restore);
+    let shell_title = options.as_ref().map(|opt| opt.title.clone());
+    let shell_app_id = options.and_then(|opt| opt.app_id);
+
     // 作为 `git`、`ssh` 的 askpass 程序启动时不创建窗口。
     if let Some(code) = askpass::helper() {
         std::process::exit(code);
@@ -96,9 +118,11 @@ pub fn run() {
     });
     #[cfg(windows)]
     {
-        windows::set_app_user_model_id();
+        windows::set_app_user_model_id_with(shell_app_id.as_deref());
         windows::attach_console();
     }
+    #[cfg(not(windows))]
+    let _ = shell_app_id;
     // `--help` 和无法识别的选项不需要窗口，先处理参数。用法与错误信息写到终端，按终端的语言
     // 环境变量选择语言。
     winc_i18n::set_locale(winc_i18n::Locale::terminal());
@@ -294,8 +318,10 @@ pub fn run() {
     let standalone = (home.is_none())
         .then(|| standalone_at_launch(&state, &config, &args, &editor, &opened))
         .flatten();
-    let restore =
-        (args.targets.is_empty() || home.is_some()) && !args.one_off() && standalone.is_none();
+    let restore = !skip_classic_restore
+        && (args.targets.is_empty() || home.is_some())
+        && !args.one_off()
+        && standalone.is_none();
     let last = home.as_deref().or(state.last.as_deref());
     let last_project = last
         .filter(|last| restore && app::workspace::project::is_project(last))
@@ -315,15 +341,15 @@ pub fn run() {
     }
     let restored_folder = session.is_some();
     let restored_standalone = standalone.is_some();
-    // 从命令行打开的目录没有现场，只恢复其未保存的内容；临时打开时不恢复任何内容。
-    let restored = if args.one_off() {
+    // 从命令行打开的目录没有现场，只恢复其未保存的内容；临时打开或自定义外壳跳过恢复。
+    let restored = if args.one_off() || skip_classic_restore {
         Default::default()
     } else {
         app::restore_at_launch(&mut editor, standalone.or(session), backup_root.as_deref())
     };
     let silent = bench.silent();
     // 上次退出时其他窗口开着的目录：没有命令行目标时与恢复上次的现场一样全部打开，各占一个窗口。
-    let others = if args.targets.is_empty() && !args.one_off() {
+    let others = if args.targets.is_empty() && !args.one_off() && !skip_classic_restore {
         state.others.clone()
     } else {
         Vec::new()
@@ -429,7 +455,12 @@ pub fn run() {
             std::process::exit(1);
         }
     };
-    let mut app = App::new(editor, proxy, bench, config, fonts, themes);
+    let mut app = App::new(editor, proxy.clone(), bench, config, fonts, themes);
+    app.shell_title = shell_title;
+    app.shell_skip_classic_restore = skip_classic_restore;
+    if let (Some(factory), Some(proxy)) = (factory, proxy) {
+        app.shell = Some(factory(shell::ShellWake::new(proxy)));
+    }
     // 第一个窗口出示启动本进程时给出的激活令牌，合成器随之结束启动通知。
     app.set_activation(tokens.for_window(is_wayland(&event_loop)));
     app.watch_git_output();
@@ -459,7 +490,9 @@ pub fn run() {
     }
     // 临时打开（`--wait`、`-`）时不记录现场、不加入最近列表、不备份，下次启动的状态不受影响。
     // `--diff` 的各对在后台比较，`--wait` 等待其结果（见 `App::diff_resolved`）。
-    if args.one_off() {
+    if skip_classic_restore {
+        // 自定义外壳自行管理工作区与持久化状态，仅保留配置路径供独立基础设置窗口读写。
+    } else if args.one_off() {
         app.start_one_off(&args);
         app.open_diffs(&args.diffs);
         app.start_merges(&args.merges);

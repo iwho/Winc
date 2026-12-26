@@ -539,6 +539,13 @@ impl App {
             .sync_fonts(renderer.font_system().revision());
         self.sync_wallpaper(renderer);
         let (window, scale) = (self.layout.window, renderer.scale());
+        if self.shell.is_some() {
+            self.refresh_shell_meta((window.w, window.h));
+            if !self.shell_meta.base_rects.is_empty() {
+                renderer.base_next_frame(&self.shell_meta.base_rects);
+            }
+            return;
+        }
         if self.settings_reuses_base(window, scale) {
             // 滚动设置页时由保存的快照覆盖整个窗口，无需先填充背景。
             renderer.cover_next_frame(window);
@@ -678,6 +685,17 @@ impl App {
             (self.frame.frame_log).record(elapsed, refresh, size, reclaimed);
         }
         self.refresh_hover();
+        if self.shell.is_some() {
+            self.ime.cursor = self.shell_meta.ime_cursor;
+            if let Some(icon) = self.shell_meta.cursor_icon
+                && self.pointer.cursor_icon != icon
+            {
+                self.pointer.cursor_icon = icon;
+                if let Some(window) = &self.window.handle {
+                    window.set_cursor(icon);
+                }
+            }
+        }
         if let Some(then) = self.frame.after_paint.take() {
             then(self);
         }

@@ -1,0 +1,16 @@
+[package]
+name = "winc-ade"
+description = "Winc ADE 可执行文件的入口，程序的实现在 winc-ade-app 与 winc-app 中。"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+winc-ade-app.workspace = true
+winc-app.workspace = true
+
+[lints]
+workspace = true
