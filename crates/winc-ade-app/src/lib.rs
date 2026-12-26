@@ -175,9 +175,21 @@ pub struct WincAdeShell {
 }
 
 impl WincAdeShell {
-    /// 创建一个新的 ADE 实例，并启动进程内运行时。
+    /// 创建一个新的 ADE 实例。
+    ///
+    /// 设置环境变量 `WINC_ADE_DAEMON=1` 且存在运行中的 `winc-aded` 时优先走回环 IPC，
+    /// 否则自动回退到进程内运行时。
     #[must_use]
     pub fn new(wake: ShellWake) -> Self {
+        let wake_for_runtime = wake.clone();
+        if std::env::var_os("WINC_ADE_DAEMON").is_some_and(|v| v == "1")
+            && let Some(discovery) = winc_ade_runtime::default_discovery_path()
+            && let Ok(runtime) = RuntimeClient::connect_daemon(&discovery, move || {
+                wake_for_runtime.wake();
+            })
+        {
+            return Self::with_runtime(wake, runtime);
+        }
         let wake_for_runtime = wake.clone();
         let config = RuntimeConfig {
             state_path: ade_state_path(),

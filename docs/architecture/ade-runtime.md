@@ -43,6 +43,23 @@ wake callback (`ShellWake::wake` in `winc-ade-app`).
 - On restart, persisted sessions are loaded with `SessionStatus::Idle` and live
   request handles cleared because provider processes do not survive exit.
 
+## Daemon & IPC (`winc-aded`, Phase 6)
+
+- Zero new workspace dependencies: `codec.rs` encodes/decodes `RuntimeCommand`,
+  `RuntimeEvent`, and `RuntimeSnapshot` as single-line bounded NDJSON frames
+  (`MAX_IPC_FRAME = 4 MiB`) using `winc_config::Json`.
+- `ipc.rs` implements `DaemonServer` (single writer of `ade-state.json` bound
+  to `127.0.0.1:0`, advertising `{ version, port, token, pid }` atomically in
+  `winc-aded.json` with `0o600` permissions on Unix and constant-time token
+  verification) and `IpcTransport` (implements `RuntimeTransport`; normal
+  `shutdown()` / `Drop` detaches cleanly without stopping the daemon, while
+  `shutdown_daemon()` stops it gracefully and cleans up `winc-aded.json`).
+- Standalone binary: `crates/winc-ade-runtime/src/bin/winc-aded.rs` accepts
+  optional `--state <path>` and `--discovery <path>`.
+- GUI opt-in: setting `WINC_ADE_DAEMON=1` lets `WincAdeShell::new` connect via
+  `RuntimeClient::connect_daemon`, falling back seamlessly to
+  `InProcessTransport` when no daemon is running.
+
 ## Persistence (`ade-state.json`)
 
 - Zero new workspace dependencies: encodes and decodes using `winc_config::Json`.

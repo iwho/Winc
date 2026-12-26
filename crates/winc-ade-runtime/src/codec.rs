@@ -1,0 +1,1190 @@
+//! `winc-aded` 回环 NDJSON IPC 编解码（零新依赖，复用 `winc_config::Json`）。
+//!
+//! 每条消息严格序列化为单行 UTF-8 JSON，并以 `\n` 结尾；单帧上限为 [`MAX_IPC_FRAME`]。
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use winc_agent::{ApprovalDecision, ElicitationResponse, ElicitationValue, PermissionMode};
+use winc_config::Json;
+
+use crate::store::{PersistedState, STATE_SCHEMA_VERSION, decode_state, encode_state};
+use crate::types::{
+    DiffChange, DiffFileSummary, DiffReport, FileDiff, RuntimeCommand, RuntimeError, RuntimeEvent,
+    RuntimeSnapshot, TranscriptEntry, TranscriptKind, WorktreeCheckSummary, WorktreeRecord,
+    backend_from_key,
+};
+
+/// IPC 单帧最大 UTF-8 字节数（4 MiB）。
+pub const MAX_IPC_FRAME: usize = 4 * 1024 * 1024;
+
+/// 客户端发往 `winc-aded` 的协议消息。
+#[derive(Debug, Clone)]
+pub enum ClientMessage {
+    /// 握手鉴权消息。
+    Hello {
+        /// 发现文件中签发的随机令牌。
+        token: String,
+    },
+    /// 投递一条 [`RuntimeCommand`]。
+    Command(RuntimeCommand),
+    /// 心跳保活。
+    Ping,
+    /// 显式请求守护进程优雅落盘退出。
+    Shutdown,
+}
+
+/// `winc-aded` 发往客户端的协议消息。
+#[derive(Debug, Clone)]
+pub enum ServerMessage {
+    /// 握手成功并返回当前最新快照。
+    Welcome {
+        /// 守护进程当前快照。
+        snapshot: RuntimeSnapshot,
+    },
+    /// 广播运行时事件。
+    Event(RuntimeEvent),
+    /// 推送最新快照。
+    Snapshot(RuntimeSnapshot),
+    /// 错误提示。
+    Error(String),
+    /// 心跳回应。
+    Pong,
+}
+
+/// 将 [`Json`] 编码为不含未转义换行的单行紧凑 JSON 字符串。
+#[must_use]
+pub fn to_compact_json(value: &Json) -> String {
+    let mut out = String::new();
+    write_compact(value, &mut out);
+    out
+}
+
+fn write_compact(value: &Json, out: &mut String) {
+    match value {
+        Json::Null => out.push_str("null"),
+        Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Json::Number(n) => {
+            if n.is_finite() {
+                out.push_str(&n.to_string());
+            } else {
+                out.push_str("null");
+            }
+        }
+        Json::String(s) => write_escaped_str(s, out),
+        Json::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_compact(item, out);
+            }
+            out.push(']');
+        }
+        Json::Object(map) => {
+            out.push('{');
+            for (i, (k, v)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_escaped_str(k, out);
+                out.push(':');
+                write_compact(v, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn write_escaped_str(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            c if c.is_control() => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// 将 [`ClientMessage`] 编码为单行 JSON（不含末尾 `\n`）。
+#[must_use]
+pub fn encode_client_message(msg: &ClientMessage) -> String {
+    let json = match msg {
+        ClientMessage::Hello { token } => Json::object([
+            ("op", Json::String("hello".to_owned())),
+            ("token", Json::String(token.clone())),
+        ]),
+        ClientMessage::Command(cmd) => Json::object([
+            ("op", Json::String("cmd".to_owned())),
+            ("command", encode_command(cmd)),
+        ]),
+        ClientMessage::Ping => Json::object([("op", Json::String("ping".to_owned()))]),
+        ClientMessage::Shutdown => Json::object([("op", Json::String("shutdown".to_owned()))]),
+    };
+    to_compact_json(&json)
+}
+
+/// 从单行 JSON 解码 [`ClientMessage`]。
+///
+/// # Errors
+///
+/// 当帧超限、JSON 非法或字段缺失时返回错误说明。
+pub fn decode_client_message(line: &str) -> Result<ClientMessage, String> {
+    if line.len() > MAX_IPC_FRAME {
+        return Err("ipc frame exceeds limit".to_owned());
+    }
+    let json = Json::parse(line).ok_or_else(|| "invalid client json".to_owned())?;
+    let op = req_str(&json, "op")?;
+    match op {
+        "hello" => Ok(ClientMessage::Hello {
+            token: req_str(&json, "token")?.to_owned(),
+        }),
+        "cmd" => {
+            let cmd = json
+                .get("command")
+                .ok_or_else(|| "missing command".to_owned())?;
+            Ok(ClientMessage::Command(decode_command(cmd)?))
+        }
+        "ping" => Ok(ClientMessage::Ping),
+        "shutdown" => Ok(ClientMessage::Shutdown),
+        other => Err(format!("unknown client op: {other}")),
+    }
+}
+
+/// 将 [`ServerMessage`] 编码为单行 JSON（不含末尾 `\n`）。
+#[must_use]
+pub fn encode_server_message(msg: &ServerMessage) -> String {
+    let json = match msg {
+        ServerMessage::Welcome { snapshot } => Json::object([
+            ("op", Json::String("welcome".to_owned())),
+            ("snapshot", encode_snapshot(snapshot)),
+        ]),
+        ServerMessage::Event(ev) => Json::object([
+            ("op", Json::String("event".to_owned())),
+            ("event", encode_event(ev)),
+        ]),
+        ServerMessage::Snapshot(snapshot) => Json::object([
+            ("op", Json::String("snapshot".to_owned())),
+            ("snapshot", encode_snapshot(snapshot)),
+        ]),
+        ServerMessage::Error(message) => Json::object([
+            ("op", Json::String("error".to_owned())),
+            ("message", Json::String(message.clone())),
+        ]),
+        ServerMessage::Pong => Json::object([("op", Json::String("pong".to_owned()))]),
+    };
+    to_compact_json(&json)
+}
+
+/// 从单行 JSON 解码 [`ServerMessage`]。
+///
+/// # Errors
+///
+/// 当帧超限、JSON 非法或字段缺失时返回错误说明。
+pub fn decode_server_message(line: &str) -> Result<ServerMessage, String> {
+    if line.len() > MAX_IPC_FRAME {
+        return Err("ipc frame exceeds limit".to_owned());
+    }
+    let json = Json::parse(line).ok_or_else(|| "invalid server json".to_owned())?;
+    let op = req_str(&json, "op")?;
+    match op {
+        "welcome" => {
+            let snap = json
+                .get("snapshot")
+                .ok_or_else(|| "missing snapshot".to_owned())?;
+            Ok(ServerMessage::Welcome {
+                snapshot: decode_snapshot(snap)?,
+            })
+        }
+        "event" => {
+            let ev = json
+                .get("event")
+                .ok_or_else(|| "missing event".to_owned())?;
+            Ok(ServerMessage::Event(decode_event(ev)?))
+        }
+        "snapshot" => {
+            let snap = json
+                .get("snapshot")
+                .ok_or_else(|| "missing snapshot".to_owned())?;
+            Ok(ServerMessage::Snapshot(decode_snapshot(snap)?))
+        }
+        "error" => Ok(ServerMessage::Error(
+            opt_str(&json, "message").unwrap_or_default().to_owned(),
+        )),
+        "pong" => Ok(ServerMessage::Pong),
+        other => Err(format!("unknown server op: {other}")),
+    }
+}
+
+/// 编码 [`RuntimeSnapshot`]。
+#[must_use]
+pub fn encode_snapshot(snap: &RuntimeSnapshot) -> Json {
+    let persisted = PersistedState {
+        version: STATE_SCHEMA_VERSION,
+        projects: snap.projects.clone(),
+        visible_worktrees: snap.visible_worktrees.clone(),
+        ui: snap.ui.clone(),
+        agent_tabs: snap.agent_tabs.clone(),
+        bots: snap.bots.clone(),
+        sessions: snap.sessions.clone(),
+        active_session: snap.active_session.clone(),
+        inbox: snap.inbox.clone(),
+    };
+    let worktrees: Vec<(String, Json)> = snap
+        .worktrees
+        .iter()
+        .map(|(repo, list)| {
+            let items = list.iter().map(encode_worktree).collect();
+            (repo.to_string_lossy().into_owned(), Json::Array(items))
+        })
+        .collect();
+    let transcripts: Vec<(String, Json)> = snap
+        .transcripts
+        .iter()
+        .map(|(sid, items)| {
+            let list = items.iter().map(encode_transcript).collect();
+            (sid.clone(), Json::Array(list))
+        })
+        .collect();
+    let mut pairs = vec![
+        ("state", encode_state(&persisted)),
+        ("worktrees", Json::object(worktrees)),
+        ("transcripts", Json::object(transcripts)),
+        ("initialized", Json::Bool(snap.initialized)),
+    ];
+    if let Some(report) = &snap.diff_report {
+        pairs.push(("diffReport", encode_diff_report(report)));
+    }
+    if let Some(file_diff) = &snap.file_diff {
+        pairs.push(("fileDiff", encode_file_diff(file_diff)));
+    }
+    Json::object(pairs)
+}
+
+/// 解码 [`RuntimeSnapshot`]。
+///
+/// # Errors
+///
+/// 字段类型不匹配或内嵌状态非法时返回错误。
+pub fn decode_snapshot(json: &Json) -> Result<RuntimeSnapshot, String> {
+    let state_json = json
+        .get("state")
+        .ok_or_else(|| "missing snapshot state".to_owned())?;
+    let persisted = decode_state(state_json)?;
+    let mut worktrees = BTreeMap::new();
+    if let Some(map) = json.get("worktrees").and_then(Json::as_object) {
+        for (repo, list) in map {
+            if let Some(items) = list.as_array() {
+                let mut parsed = Vec::with_capacity(items.len());
+                for item in items {
+                    parsed.push(decode_worktree(item)?);
+                }
+                worktrees.insert(PathBuf::from(repo), parsed);
+            }
+        }
+    }
+    let mut transcripts = BTreeMap::new();
+    if let Some(map) = json.get("transcripts").and_then(Json::as_object) {
+        for (sid, list) in map {
+            if let Some(items) = list.as_array() {
+                let mut parsed = Vec::with_capacity(items.len());
+                for item in items {
+                    parsed.push(decode_transcript(item)?);
+                }
+                transcripts.insert(sid.clone(), parsed);
+            }
+        }
+    }
+    let diff_report = match json.get("diffReport") {
+        Some(v) => Some(decode_diff_report(v)?),
+        None => None,
+    };
+    let file_diff = match json.get("fileDiff") {
+        Some(v) => Some(decode_file_diff(v)?),
+        None => None,
+    };
+    Ok(RuntimeSnapshot {
+        projects: persisted.projects,
+        worktrees,
+        visible_worktrees: persisted.visible_worktrees,
+        ui: persisted.ui,
+        agent_tabs: persisted.agent_tabs,
+        bots: persisted.bots,
+        sessions: persisted.sessions,
+        active_session: persisted.active_session,
+        inbox: persisted.inbox,
+        transcripts,
+        diff_report,
+        file_diff,
+        initialized: json
+            .get("initialized")
+            .and_then(Json::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+fn encode_command(cmd: &RuntimeCommand) -> Json {
+    match cmd {
+        RuntimeCommand::Ping => Json::object([("kind", jstr("ping"))]),
+        RuntimeCommand::Shutdown => Json::object([("kind", jstr("shutdown"))]),
+        RuntimeCommand::AddProject { root, name } => {
+            let mut v = vec![("kind", jstr("addProject")), ("root", jpath(root))];
+            if let Some(name) = name {
+                v.push(("name", jstr(name)));
+            }
+            Json::object(v)
+        }
+        RuntimeCommand::ListWorktrees { repo } => {
+            Json::object([("kind", jstr("listWorktrees")), ("repo", jpath(repo))])
+        }
+        RuntimeCommand::CreateWorktree {
+            repo,
+            branch,
+            base_ref,
+            create_branch,
+            root_override,
+            copy_ignored,
+        } => {
+            let mut v = vec![
+                ("kind", jstr("createWorktree")),
+                ("repo", jpath(repo)),
+                ("branch", jstr(branch)),
+                ("createBranch", Json::Bool(*create_branch)),
+                (
+                    "copyIgnored",
+                    Json::Array(copy_ignored.iter().map(|s| jstr(s)).collect()),
+                ),
+            ];
+            if let Some(b) = base_ref {
+                v.push(("baseRef", jstr(b)));
+            }
+            if let Some(r) = root_override {
+                v.push(("rootOverride", jstr(r)));
+            }
+            Json::object(v)
+        }
+        RuntimeCommand::CheckWorktree { repo, path } => Json::object([
+            ("kind", jstr("checkWorktree")),
+            ("repo", jpath(repo)),
+            ("path", jpath(path)),
+        ]),
+        RuntimeCommand::RemoveWorktree { repo, path, force } => Json::object([
+            ("kind", jstr("removeWorktree")),
+            ("repo", jpath(repo)),
+            ("path", jpath(path)),
+            ("force", Json::Bool(*force)),
+        ]),
+        RuntimeCommand::StartSession {
+            backend,
+            project_root,
+            worktree_path,
+            title,
+        } => {
+            let mut v = vec![
+                ("kind", jstr("startSession")),
+                ("backend", jstr(backend.key())),
+                ("projectRoot", jpath(project_root)),
+                ("worktreePath", jpath(worktree_path)),
+            ];
+            if let Some(t) = title {
+                v.push(("title", jstr(t)));
+            }
+            Json::object(v)
+        }
+        RuntimeCommand::ResumeSession { session_id } => Json::object([
+            ("kind", jstr("resumeSession")),
+            ("sessionId", jstr(session_id)),
+        ]),
+        RuntimeCommand::SelectSession { session_id } => {
+            let mut v = vec![("kind", jstr("selectSession"))];
+            if let Some(id) = session_id {
+                v.push(("sessionId", jstr(id)));
+            }
+            Json::object(v)
+        }
+        RuntimeCommand::SendPrompt {
+            session_id,
+            text,
+            model,
+            effort,
+            permissions,
+            plan_mode,
+        } => {
+            let mut v = vec![
+                ("kind", jstr("sendPrompt")),
+                ("sessionId", jstr(session_id)),
+                ("text", jstr(text)),
+                ("permissions", jstr(permission_key(*permissions))),
+                ("planMode", Json::Bool(*plan_mode)),
+            ];
+            if let Some(m) = model {
+                v.push(("model", jstr(m)));
+            }
+            if let Some(e) = effort {
+                v.push(("effort", jstr(e)));
+            }
+            Json::object(v)
+        }
+        RuntimeCommand::StopTurn { session_id } => {
+            Json::object([("kind", jstr("stopTurn")), ("sessionId", jstr(session_id))])
+        }
+        RuntimeCommand::RespondApproval {
+            approval_id,
+            decision,
+        } => Json::object([
+            ("kind", jstr("respondApproval")),
+            ("approvalId", Json::Number(*approval_id as f64)),
+            ("decision", jstr(approval_key(*decision))),
+        ]),
+        RuntimeCommand::RespondElicitation {
+            elicitation_id,
+            response,
+        } => Json::object([
+            ("kind", jstr("respondElicitation")),
+            ("elicitationId", Json::Number(*elicitation_id as f64)),
+            ("response", encode_elicitation_response(response)),
+        ]),
+        RuntimeCommand::CloseSession { session_id } => Json::object([
+            ("kind", jstr("closeSession")),
+            ("sessionId", jstr(session_id)),
+        ]),
+        RuntimeCommand::MarkInboxRead { id } => {
+            Json::object([("kind", jstr("markInboxRead")), ("id", jstr(id))])
+        }
+        RuntimeCommand::ArchiveInboxItem { id } => {
+            Json::object([("kind", jstr("archiveInboxItem")), ("id", jstr(id))])
+        }
+        RuntimeCommand::LoadDiffFiles { root, base_ref } => {
+            let mut v = vec![("kind", jstr("loadDiffFiles")), ("root", jpath(root))];
+            if let Some(b) = base_ref {
+                v.push(("baseRef", jstr(b)));
+            }
+            Json::object(v)
+        }
+        RuntimeCommand::LoadFileDiff {
+            root,
+            path,
+            base_ref,
+        } => {
+            let mut v = vec![
+                ("kind", jstr("loadFileDiff")),
+                ("root", jpath(root)),
+                ("path", jpath(path)),
+            ];
+            if let Some(b) = base_ref {
+                v.push(("baseRef", jstr(b)));
+            }
+            Json::object(v)
+        }
+        RuntimeCommand::SetVisibleWorktrees { repo, paths } => Json::object([
+            ("kind", jstr("setVisibleWorktrees")),
+            ("repo", jpath(repo)),
+            ("paths", Json::Array(paths.iter().map(|p| jpath(p)).collect())),
+        ]),
+        RuntimeCommand::SaveUiPreferences(ui) => {
+            let state = PersistedState {
+                ui: ui.clone(),
+                ..PersistedState::default()
+            };
+            Json::object([
+                ("kind", jstr("saveUiPreferences")),
+                ("state", encode_state(&state)),
+            ])
+        }
+        RuntimeCommand::SaveAgentTabs(tabs) => {
+            let state = PersistedState {
+                agent_tabs: tabs.clone(),
+                ..PersistedState::default()
+            };
+            Json::object([
+                ("kind", jstr("saveAgentTabs")),
+                ("state", encode_state(&state)),
+            ])
+        }
+        RuntimeCommand::SaveBots(bots) => {
+            let state = PersistedState {
+                bots: bots.clone(),
+                ..PersistedState::default()
+            };
+            Json::object([("kind", jstr("saveBots")), ("state", encode_state(&state))])
+        }
+    }
+}
+
+fn decode_command(json: &Json) -> Result<RuntimeCommand, String> {
+    match req_str(json, "kind")? {
+        "ping" => Ok(RuntimeCommand::Ping),
+        "shutdown" => Ok(RuntimeCommand::Shutdown),
+        "addProject" => Ok(RuntimeCommand::AddProject {
+            root: PathBuf::from(req_str(json, "root")?),
+            name: opt_str(json, "name").map(str::to_owned),
+        }),
+        "listWorktrees" => Ok(RuntimeCommand::ListWorktrees {
+            repo: PathBuf::from(req_str(json, "repo")?),
+        }),
+        "createWorktree" => Ok(RuntimeCommand::CreateWorktree {
+            repo: PathBuf::from(req_str(json, "repo")?),
+            branch: req_str(json, "branch")?.to_owned(),
+            base_ref: opt_str(json, "baseRef").map(str::to_owned),
+            create_branch: json
+                .get("createBranch")
+                .and_then(Json::as_bool)
+                .unwrap_or(true),
+            root_override: opt_str(json, "rootOverride").map(str::to_owned),
+            copy_ignored: json
+                .get("copyIgnored")
+                .and_then(Json::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Json::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }),
+        "checkWorktree" => Ok(RuntimeCommand::CheckWorktree {
+            repo: PathBuf::from(req_str(json, "repo")?),
+            path: PathBuf::from(req_str(json, "path")?),
+        }),
+        "removeWorktree" => Ok(RuntimeCommand::RemoveWorktree {
+            repo: PathBuf::from(req_str(json, "repo")?),
+            path: PathBuf::from(req_str(json, "path")?),
+            force: json.get("force").and_then(Json::as_bool).unwrap_or(false),
+        }),
+        "startSession" => Ok(RuntimeCommand::StartSession {
+            backend: backend_from_key(req_str(json, "backend")?),
+            project_root: PathBuf::from(req_str(json, "projectRoot")?),
+            worktree_path: PathBuf::from(req_str(json, "worktreePath")?),
+            title: opt_str(json, "title").map(str::to_owned),
+        }),
+        "resumeSession" => Ok(RuntimeCommand::ResumeSession {
+            session_id: req_str(json, "sessionId")?.to_owned(),
+        }),
+        "selectSession" => Ok(RuntimeCommand::SelectSession {
+            session_id: opt_str(json, "sessionId").map(str::to_owned),
+        }),
+        "sendPrompt" => Ok(RuntimeCommand::SendPrompt {
+            session_id: req_str(json, "sessionId")?.to_owned(),
+            text: req_str(json, "text")?.to_owned(),
+            model: opt_str(json, "model").map(str::to_owned),
+            effort: opt_str(json, "effort").map(str::to_owned),
+            permissions: parse_permission(opt_str(json, "permissions").unwrap_or("ask")),
+            plan_mode: json.get("planMode").and_then(Json::as_bool).unwrap_or(false),
+        }),
+        "stopTurn" => Ok(RuntimeCommand::StopTurn {
+            session_id: req_str(json, "sessionId")?.to_owned(),
+        }),
+        "respondApproval" => Ok(RuntimeCommand::RespondApproval {
+            approval_id: req_u64(json, "approvalId")?,
+            decision: parse_approval(req_str(json, "decision")?),
+        }),
+        "respondElicitation" => Ok(RuntimeCommand::RespondElicitation {
+            elicitation_id: req_u64(json, "elicitationId")?,
+            response: decode_elicitation_response(
+                json.get("response")
+                    .ok_or_else(|| "missing response".to_owned())?,
+            )?,
+        }),
+        "closeSession" => Ok(RuntimeCommand::CloseSession {
+            session_id: req_str(json, "sessionId")?.to_owned(),
+        }),
+        "markInboxRead" => Ok(RuntimeCommand::MarkInboxRead {
+            id: req_str(json, "id")?.to_owned(),
+        }),
+        "archiveInboxItem" => Ok(RuntimeCommand::ArchiveInboxItem {
+            id: req_str(json, "id")?.to_owned(),
+        }),
+        "loadDiffFiles" => Ok(RuntimeCommand::LoadDiffFiles {
+            root: PathBuf::from(req_str(json, "root")?),
+            base_ref: opt_str(json, "baseRef").map(str::to_owned),
+        }),
+        "loadFileDiff" => Ok(RuntimeCommand::LoadFileDiff {
+            root: PathBuf::from(req_str(json, "root")?),
+            path: PathBuf::from(req_str(json, "path")?),
+            base_ref: opt_str(json, "baseRef").map(str::to_owned),
+        }),
+        "setVisibleWorktrees" => Ok(RuntimeCommand::SetVisibleWorktrees {
+            repo: PathBuf::from(req_str(json, "repo")?),
+            paths: json
+                .get("paths")
+                .and_then(Json::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Json::as_str)
+                        .map(PathBuf::from)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }),
+        "saveUiPreferences" => {
+            let state = decode_state(
+                json.get("state")
+                    .ok_or_else(|| "missing state".to_owned())?,
+            )?;
+            Ok(RuntimeCommand::SaveUiPreferences(state.ui))
+        }
+        "saveAgentTabs" => {
+            let state = decode_state(
+                json.get("state")
+                    .ok_or_else(|| "missing state".to_owned())?,
+            )?;
+            Ok(RuntimeCommand::SaveAgentTabs(state.agent_tabs))
+        }
+        "saveBots" => {
+            let state = decode_state(
+                json.get("state")
+                    .ok_or_else(|| "missing state".to_owned())?,
+            )?;
+            Ok(RuntimeCommand::SaveBots(state.bots))
+        }
+        other => Err(format!("unknown command kind: {other}")),
+    }
+}
+
+fn encode_event(ev: &RuntimeEvent) -> Json {
+    match ev {
+        RuntimeEvent::StateChanged => Json::object([("kind", jstr("stateChanged"))]),
+        RuntimeEvent::Pong => Json::object([("kind", jstr("pong"))]),
+        RuntimeEvent::WorktreesUpdated { repo, worktrees } => Json::object([
+            ("kind", jstr("worktreesUpdated")),
+            ("repo", jpath(repo)),
+            (
+                "worktrees",
+                Json::Array(worktrees.iter().map(encode_worktree).collect()),
+            ),
+        ]),
+        RuntimeEvent::WorktreeChecked {
+            repo,
+            path,
+            summary,
+        } => Json::object([
+            ("kind", jstr("worktreeChecked")),
+            ("repo", jpath(repo)),
+            ("path", jpath(path)),
+            ("summary", encode_worktree_check(summary)),
+        ]),
+        RuntimeEvent::DiffReportUpdated(report) => Json::object([
+            ("kind", jstr("diffReportUpdated")),
+            ("report", encode_diff_report(report)),
+        ]),
+        RuntimeEvent::FileDiffUpdated(diff) => Json::object([
+            ("kind", jstr("fileDiffUpdated")),
+            ("diff", encode_file_diff(diff)),
+        ]),
+        RuntimeEvent::Error(err) => Json::object([
+            ("kind", jstr("error")),
+            ("error", encode_error(err)),
+        ]),
+    }
+}
+
+fn decode_event(json: &Json) -> Result<RuntimeEvent, String> {
+    match req_str(json, "kind")? {
+        "stateChanged" => Ok(RuntimeEvent::StateChanged),
+        "pong" => Ok(RuntimeEvent::Pong),
+        "worktreesUpdated" => {
+            let mut worktrees = Vec::new();
+            if let Some(arr) = json.get("worktrees").and_then(Json::as_array) {
+                for item in arr {
+                    worktrees.push(decode_worktree(item)?);
+                }
+            }
+            Ok(RuntimeEvent::WorktreesUpdated {
+                repo: PathBuf::from(req_str(json, "repo")?),
+                worktrees,
+            })
+        }
+        "worktreeChecked" => Ok(RuntimeEvent::WorktreeChecked {
+            repo: PathBuf::from(req_str(json, "repo")?),
+            path: PathBuf::from(req_str(json, "path")?),
+            summary: decode_worktree_check(
+                json.get("summary")
+                    .ok_or_else(|| "missing summary".to_owned())?,
+            )?,
+        }),
+        "diffReportUpdated" => Ok(RuntimeEvent::DiffReportUpdated(decode_diff_report(
+            json.get("report")
+                .ok_or_else(|| "missing report".to_owned())?,
+        )?)),
+        "fileDiffUpdated" => Ok(RuntimeEvent::FileDiffUpdated(decode_file_diff(
+            json.get("diff")
+                .ok_or_else(|| "missing diff".to_owned())?,
+        )?)),
+        "error" => Ok(RuntimeEvent::Error(decode_error(
+            json.get("error")
+                .ok_or_else(|| "missing error".to_owned())?,
+        )?)),
+        other => Err(format!("unknown event kind: {other}")),
+    }
+}
+
+fn encode_error(err: &RuntimeError) -> Json {
+    match err {
+        RuntimeError::Disconnected => Json::object([("kind", jstr("disconnected"))]),
+        RuntimeError::SessionNotFound(id) => {
+            Json::object([("kind", jstr("sessionNotFound")), ("id", jstr(id))])
+        }
+        RuntimeError::ProjectNotFound(p) => {
+            Json::object([("kind", jstr("projectNotFound")), ("path", jpath(p))])
+        }
+        RuntimeError::ApprovalNotFound(id) => Json::object([
+            ("kind", jstr("approvalNotFound")),
+            ("id", Json::Number(*id as f64)),
+        ]),
+        RuntimeError::ElicitationNotFound(id) => Json::object([
+            ("kind", jstr("elicitationNotFound")),
+            ("id", Json::Number(*id as f64)),
+        ]),
+        RuntimeError::Provider(msg) => {
+            Json::object([("kind", jstr("provider")), ("message", jstr(msg))])
+        }
+        RuntimeError::Git(msg) => Json::object([("kind", jstr("git")), ("message", jstr(msg))]),
+        RuntimeError::Persistence(msg) => {
+            Json::object([("kind", jstr("persistence")), ("message", jstr(msg))])
+        }
+        RuntimeError::InvalidArgument(msg) => {
+            Json::object([("kind", jstr("invalidArgument")), ("message", jstr(msg))])
+        }
+    }
+}
+
+fn decode_error(json: &Json) -> Result<RuntimeError, String> {
+    match req_str(json, "kind")? {
+        "disconnected" => Ok(RuntimeError::Disconnected),
+        "sessionNotFound" => Ok(RuntimeError::SessionNotFound(req_str(json, "id")?.to_owned())),
+        "projectNotFound" => Ok(RuntimeError::ProjectNotFound(PathBuf::from(req_str(
+            json, "path",
+        )?))),
+        "approvalNotFound" => Ok(RuntimeError::ApprovalNotFound(req_u64(json, "id")?)),
+        "elicitationNotFound" => Ok(RuntimeError::ElicitationNotFound(req_u64(json, "id")?)),
+        "provider" => Ok(RuntimeError::Provider(
+            opt_str(json, "message").unwrap_or_default().to_owned(),
+        )),
+        "git" => Ok(RuntimeError::Git(
+            opt_str(json, "message").unwrap_or_default().to_owned(),
+        )),
+        "persistence" => Ok(RuntimeError::Persistence(
+            opt_str(json, "message").unwrap_or_default().to_owned(),
+        )),
+        "invalidArgument" => Ok(RuntimeError::InvalidArgument(
+            opt_str(json, "message").unwrap_or_default().to_owned(),
+        )),
+        other => Err(format!("unknown error kind: {other}")),
+    }
+}
+
+fn encode_worktree(w: &WorktreeRecord) -> Json {
+    let mut v = vec![
+        ("path", jpath(&w.path)),
+        ("locked", Json::Bool(w.locked)),
+        ("prunable", Json::Bool(w.prunable)),
+    ];
+    if let Some(b) = &w.branch {
+        v.push(("branch", jstr(b)));
+    }
+    if let Some(o) = &w.oid {
+        v.push(("oid", jstr(o)));
+    }
+    Json::object(v)
+}
+
+fn decode_worktree(json: &Json) -> Result<WorktreeRecord, String> {
+    Ok(WorktreeRecord {
+        path: PathBuf::from(req_str(json, "path")?),
+        branch: opt_str(json, "branch").map(str::to_owned),
+        oid: opt_str(json, "oid").map(str::to_owned),
+        locked: json.get("locked").and_then(Json::as_bool).unwrap_or(false),
+        prunable: json
+            .get("prunable")
+            .and_then(Json::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+fn encode_worktree_check(s: &WorktreeCheckSummary) -> Json {
+    Json::object([
+        ("changed", Json::Number(s.changed as f64)),
+        ("untracked", Json::Number(s.untracked as f64)),
+        ("merged", Json::Bool(s.merged)),
+        ("unreachable", Json::Number(s.unreachable as f64)),
+    ])
+}
+
+fn decode_worktree_check(json: &Json) -> Result<WorktreeCheckSummary, String> {
+    Ok(WorktreeCheckSummary {
+        changed: req_u64(json, "changed")? as usize,
+        untracked: req_u64(json, "untracked")? as usize,
+        merged: json.get("merged").and_then(Json::as_bool).unwrap_or(false),
+        unreachable: req_u64(json, "unreachable")? as usize,
+    })
+}
+
+fn encode_transcript(t: &TranscriptEntry) -> Json {
+    let kind = match t.kind {
+        TranscriptKind::User => "user",
+        TranscriptKind::Message => "message",
+        TranscriptKind::Commentary => "commentary",
+        TranscriptKind::Command => "command",
+        TranscriptKind::FileChange => "fileChange",
+        TranscriptKind::Tool => "tool",
+        TranscriptKind::Error => "error",
+    };
+    Json::object([
+        ("id", jstr(&t.id)),
+        ("kind", jstr(kind)),
+        ("text", jstr(&t.text)),
+        ("output", jstr(&t.output)),
+        ("done", Json::Bool(t.done)),
+        (
+            "files",
+            Json::Array(t.files.iter().map(|s| jstr(s)).collect()),
+        ),
+    ])
+}
+
+fn decode_transcript(json: &Json) -> Result<TranscriptEntry, String> {
+    let kind = match req_str(json, "kind")? {
+        "user" => TranscriptKind::User,
+        "message" => TranscriptKind::Message,
+        "commentary" => TranscriptKind::Commentary,
+        "command" => TranscriptKind::Command,
+        "fileChange" => TranscriptKind::FileChange,
+        "tool" => TranscriptKind::Tool,
+        _ => TranscriptKind::Error,
+    };
+    Ok(TranscriptEntry {
+        id: req_str(json, "id")?.to_owned(),
+        kind,
+        text: opt_str(json, "text").unwrap_or_default().to_owned(),
+        output: opt_str(json, "output").unwrap_or_default().to_owned(),
+        done: json.get("done").and_then(Json::as_bool).unwrap_or(false),
+        files: json
+            .get("files")
+            .and_then(Json::as_array)
+            .map(|a| a.iter().filter_map(Json::as_str).map(str::to_owned).collect())
+            .unwrap_or_default(),
+    })
+}
+
+fn encode_diff_report(r: &DiffReport) -> Json {
+    let files = r
+        .files
+        .iter()
+        .map(|f| {
+            let change = match f.change {
+                DiffChange::Added => "added",
+                DiffChange::Modified => "modified",
+                DiffChange::Deleted => "deleted",
+                DiffChange::Renamed => "renamed",
+                DiffChange::Untracked => "untracked",
+                DiffChange::Conflicted => "conflicted",
+            };
+            let mut v = vec![
+                ("path", jstr(&f.path)),
+                ("fullPath", jpath(&f.full_path)),
+                ("change", jstr(change)),
+            ];
+            if let Some(from) = &f.from {
+                v.push(("from", jstr(from)));
+            }
+            if let Some(a) = f.added {
+                v.push(("added", Json::Number(a as f64)));
+            }
+            if let Some(rm) = f.removed {
+                v.push(("removed", Json::Number(rm as f64)));
+            }
+            Json::object(v)
+        })
+        .collect();
+    Json::object([
+        ("root", jpath(&r.root)),
+        ("baseRef", jstr(&r.base_ref)),
+        ("files", Json::Array(files)),
+    ])
+}
+
+fn decode_diff_report(json: &Json) -> Result<DiffReport, String> {
+    let mut files = Vec::new();
+    if let Some(arr) = json.get("files").and_then(Json::as_array) {
+        for f in arr {
+            let change = match opt_str(f, "change").unwrap_or("modified") {
+                "added" => DiffChange::Added,
+                "deleted" => DiffChange::Deleted,
+                "renamed" => DiffChange::Renamed,
+                "untracked" => DiffChange::Untracked,
+                "conflicted" => DiffChange::Conflicted,
+                _ => DiffChange::Modified,
+            };
+            files.push(DiffFileSummary {
+                path: req_str(f, "path")?.to_owned(),
+                full_path: PathBuf::from(req_str(f, "fullPath")?),
+                from: opt_str(f, "from").map(str::to_owned),
+                change,
+                added: f.get("added").and_then(Json::as_number).map(|n| n as usize),
+                removed: f
+                    .get("removed")
+                    .and_then(Json::as_number)
+                    .map(|n| n as usize),
+            });
+        }
+    }
+    Ok(DiffReport {
+        root: PathBuf::from(req_str(json, "root")?),
+        base_ref: opt_str(json, "baseRef").unwrap_or("HEAD").to_owned(),
+        files,
+    })
+}
+
+fn encode_file_diff(d: &FileDiff) -> Json {
+    Json::object([
+        ("root", jpath(&d.root)),
+        ("baseRef", jstr(&d.base_ref)),
+        ("path", jpath(&d.path)),
+        ("patch", jstr(&d.patch)),
+        ("truncated", Json::Bool(d.truncated)),
+    ])
+}
+
+fn decode_file_diff(json: &Json) -> Result<FileDiff, String> {
+    Ok(FileDiff {
+        root: PathBuf::from(req_str(json, "root")?),
+        base_ref: opt_str(json, "baseRef").unwrap_or("HEAD").to_owned(),
+        path: PathBuf::from(req_str(json, "path")?),
+        patch: opt_str(json, "patch").unwrap_or_default().to_owned(),
+        truncated: json
+            .get("truncated")
+            .and_then(Json::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+fn encode_elicitation_response(resp: &ElicitationResponse) -> Json {
+    match resp {
+        ElicitationResponse::Decline => Json::object([("kind", jstr("decline"))]),
+        ElicitationResponse::Cancel => Json::object([("kind", jstr("cancel"))]),
+        ElicitationResponse::Accept(pairs) => {
+            let entries = pairs
+                .iter()
+                .map(|(k, v)| {
+                    let val = match v {
+                        ElicitationValue::String(s) => {
+                            Json::object([("t", jstr("s")), ("v", jstr(s))])
+                        }
+                        ElicitationValue::Strings(list) => Json::object([
+                            ("t", jstr("ss")),
+                            ("v", Json::Array(list.iter().map(|s| jstr(s)).collect())),
+                        ]),
+                        ElicitationValue::Bool(b) => {
+                            Json::object([("t", jstr("b")), ("v", Json::Bool(*b))])
+                        }
+                        ElicitationValue::Integer(i) => {
+                            Json::object([("t", jstr("i")), ("v", Json::Number(*i as f64))])
+                        }
+                        ElicitationValue::Number(n) => {
+                            Json::object([("t", jstr("n")), ("v", Json::Number(*n))])
+                        }
+                    };
+                    Json::object([("k", jstr(k)), ("val", val)])
+                })
+                .collect();
+            Json::object([("kind", jstr("accept")), ("values", Json::Array(entries))])
+        }
+    }
+}
+
+fn decode_elicitation_response(json: &Json) -> Result<ElicitationResponse, String> {
+    match req_str(json, "kind")? {
+        "decline" => Ok(ElicitationResponse::Decline),
+        "cancel" => Ok(ElicitationResponse::Cancel),
+        "accept" => {
+            let mut pairs = Vec::new();
+            if let Some(arr) = json.get("values").and_then(Json::as_array) {
+                for entry in arr {
+                    let key = req_str(entry, "k")?.to_owned();
+                    let val = entry
+                        .get("val")
+                        .ok_or_else(|| "missing elicitation value".to_owned())?;
+                    let parsed = match req_str(val, "t")? {
+                        "s" => {
+                            ElicitationValue::String(opt_str(val, "v").unwrap_or_default().to_owned())
+                        }
+                        "ss" => ElicitationValue::Strings(
+                            val.get("v")
+                                .and_then(Json::as_array)
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(Json::as_str)
+                                        .map(str::to_owned)
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
+                        ),
+                        "b" => ElicitationValue::Bool(
+                            val.get("v").and_then(Json::as_bool).unwrap_or(false),
+                        ),
+                        "i" => ElicitationValue::Integer(
+                            val.get("v").and_then(Json::as_number).unwrap_or(0.0) as i64,
+                        ),
+                        "n" => ElicitationValue::Number(
+                            val.get("v").and_then(Json::as_number).unwrap_or(0.0),
+                        ),
+                        other => return Err(format!("unknown elicitation value type: {other}")),
+                    };
+                    pairs.push((key, parsed));
+                }
+            }
+            Ok(ElicitationResponse::Accept(pairs))
+        }
+        other => Err(format!("unknown elicitation response kind: {other}")),
+    }
+}
+
+fn permission_key(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Ask => "ask",
+        PermissionMode::AutoReview => "autoReview",
+        PermissionMode::FullAccess => "fullAccess",
+    }
+}
+
+fn parse_permission(key: &str) -> PermissionMode {
+    match key {
+        "autoReview" => PermissionMode::AutoReview,
+        "fullAccess" => PermissionMode::FullAccess,
+        _ => PermissionMode::Ask,
+    }
+}
+
+fn approval_key(decision: ApprovalDecision) -> &'static str {
+    match decision {
+        ApprovalDecision::Accept => "accept",
+        ApprovalDecision::AcceptForSession => "acceptForSession",
+        ApprovalDecision::Decline => "decline",
+        ApprovalDecision::Cancel => "cancel",
+    }
+}
+
+fn parse_approval(key: &str) -> ApprovalDecision {
+    match key {
+        "accept" => ApprovalDecision::Accept,
+        "acceptForSession" => ApprovalDecision::AcceptForSession,
+        "decline" => ApprovalDecision::Decline,
+        _ => ApprovalDecision::Cancel,
+    }
+}
+
+fn jstr(s: &str) -> Json {
+    Json::String(s.to_owned())
+}
+
+fn jpath(p: &std::path::Path) -> Json {
+    Json::String(p.to_string_lossy().into_owned())
+}
+
+fn opt_str<'a>(json: &'a Json, key: &str) -> Option<&'a str> {
+    json.get(key).and_then(Json::as_str)
+}
+
+fn req_str<'a>(json: &'a Json, key: &str) -> Result<&'a str, String> {
+    opt_str(json, key).ok_or_else(|| format!("missing string field: {key}"))
+}
+
+fn req_u64(json: &Json, key: &str) -> Result<u64, String> {
+    json.get(key)
+        .and_then(Json::as_number)
+        .map(|n| n.max(0.0) as u64)
+        .ok_or_else(|| format!("missing number field: {key}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winc_agent::Backend;
+    use crate::types::{BotRecord, BotSessionRecord, ProjectRecord, SavedAgentTab, UiPreferences};
+
+    #[test]
+    fn client_and_server_messages_round_trip_single_line() {
+        let cmd = ClientMessage::Command(RuntimeCommand::SaveBots(vec![BotRecord {
+            id: "bot-1".to_owned(),
+            name: "小秘书".to_owned(),
+            backend: Backend::Codex,
+            workspace_dir: Some(PathBuf::from("/bots/bot-1")),
+            system_prompt: "第一行\n第二行 \"引用\"".to_owned(),
+            memory_enabled: false,
+            sessions: vec![BotSessionRecord {
+                id: "s-1".to_owned(),
+                title: "主聊天".to_owned(),
+                updated_at: 42,
+            }],
+            created_at: 10,
+        }]));
+        let line = encode_client_message(&cmd);
+        assert!(!line.contains('\n'));
+        let decoded = decode_client_message(&line).expect("decode client msg");
+        match decoded {
+            ClientMessage::Command(RuntimeCommand::SaveBots(bots)) => {
+                assert_eq!(bots.len(), 1);
+                assert_eq!(bots[0].system_prompt, "第一行\n第二行 \"引用\"");
+                assert!(!bots[0].memory_enabled);
+            }
+            other => panic!("unexpected decoded command: {other:?}"),
+        }
+
+        let snap = RuntimeSnapshot {
+            projects: vec![ProjectRecord {
+                root: PathBuf::from("/repo/demo"),
+                name: "demo".to_owned(),
+                last_opened_at: 99,
+            }],
+            ui: UiPreferences {
+                nav_ratio: Some(0.16),
+                right_ratio: Some(0.2),
+                diff_open: true,
+                selected_project: Some(PathBuf::from("/repo/demo")),
+                selected_worktree: Some(PathBuf::from("/repo/demo")),
+            },
+            agent_tabs: vec![SavedAgentTab {
+                worktree: PathBuf::from("/repo/demo"),
+                backend: Backend::Antigravity,
+                session_id: "agy-1".to_owned(),
+                title: "测试标签".to_owned(),
+                active: true,
+                order: 3,
+            }],
+            initialized: true,
+            ..RuntimeSnapshot::default()
+        };
+        let sline = encode_server_message(&ServerMessage::Welcome {
+            snapshot: snap.clone(),
+        });
+        assert!(!sline.contains('\n'));
+        match decode_server_message(&sline).expect("decode server msg") {
+            ServerMessage::Welcome { snapshot } => {
+                assert_eq!(snapshot.projects, snap.projects);
+                assert_eq!(snapshot.agent_tabs, snap.agent_tabs);
+                assert_eq!(snapshot.ui.nav_ratio, Some(0.16));
+                assert!(snapshot.initialized);
+            }
+            other => panic!("unexpected server message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_oversized_ipc_frame() {
+        let huge = "a".repeat(MAX_IPC_FRAME + 1);
+        assert!(decode_client_message(&huge).is_err());
+        assert!(decode_server_message(&huge).is_err());
+    }
+}

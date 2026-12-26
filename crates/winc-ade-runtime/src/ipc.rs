@@ -1,0 +1,780 @@
+//! `winc-aded` 回环 IPC 服务端与客户端传输实现（`127.0.0.1:0` + 随机令牌发现文件）。
+//!
+//! 零新依赖，跨 Windows / macOS / Linux 一致工作：
+//! - [`DaemonServer`] 作为 `ade-state.json` 的唯一写者，托管单个 [`InProcessTransport`]，
+//!   在本地回环端口监听并向所有已鉴权客户端广播 [`RuntimeEvent`] 与最新 [`RuntimeSnapshot`]。
+//! - [`IpcTransport`] 实现 [`RuntimeTransport`]，普通 `shutdown()` / `Drop` 仅断开客户端连接，
+//!   不会杀掉 `winc-aded`（保证关闭 GUI 窗口后会话继续保活）；显式调用
+//!   [`IpcTransport::shutdown_daemon`] 才请求守护进程优雅落盘退出。
+
+use std::collections::VecDeque;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use winc_config::Json;
+
+use crate::codec::{
+    ClientMessage, MAX_IPC_FRAME, ServerMessage, decode_client_message, decode_server_message,
+    encode_client_message, encode_server_message, to_compact_json,
+};
+use crate::store::ade_state_path;
+use crate::transport::{InProcessTransport, ProviderFactory, RuntimeConfig, RuntimeTransport};
+use crate::types::{RuntimeCommand, RuntimeError, RuntimeEvent, RuntimeSnapshot};
+
+/// 发现文件格式版本号。
+pub const DISCOVERY_VERSION: u32 = 1;
+
+static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+static DISCOVERY_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static CLIENT_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const IPC_READ_POLL: Duration = Duration::from_millis(100);
+
+type ClientList = Arc<Mutex<Vec<(u64, TcpStream)>>>;
+
+/// 写入 `winc-aded.json` 的本地发现信息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveryRecord {
+    /// 协议版本号。
+    pub version: u32,
+    /// 回环监听端口。
+    pub port: u16,
+    /// 每次启动生成的随机鉴权令牌。
+    pub token: String,
+    /// 守护进程 PID。
+    pub pid: u32,
+}
+
+/// 返回默认的 `winc-aded.json` 发现文件路径（与 `ade-state.json` 同目录）。
+#[must_use]
+pub fn default_discovery_path() -> Option<PathBuf> {
+    Some(ade_state_path()?.parent()?.join("winc-aded.json"))
+}
+
+/// 读取并解析本地发现文件。
+///
+/// # Errors
+///
+/// 当文件不存在、无法读取或格式非法时返回 I/O 错误。
+pub fn read_discovery(path: &Path) -> io::Result<DiscoveryRecord> {
+    let text = fs::read_to_string(path)?;
+    let json =
+        Json::parse(&text).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad json"))?;
+    let version = json
+        .get("version")
+        .and_then(Json::as_number)
+        .map_or(0, |n| n.max(0.0) as u32);
+    if version != DISCOVERY_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported discovery version",
+        ));
+    }
+    let port = json
+        .get("port")
+        .and_then(Json::as_number)
+        .and_then(|n| u16::try_from(n.max(0.0) as u32).ok())
+        .filter(|&p| p > 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad port"))?;
+    let token = json
+        .get("token")
+        .and_then(Json::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing token"))?
+        .to_owned();
+    let pid = json
+        .get("pid")
+        .and_then(Json::as_number)
+        .map_or(0, |n| n.max(0.0) as u32);
+    Ok(DiscoveryRecord {
+        version,
+        port,
+        token,
+        pid,
+    })
+}
+
+fn write_discovery_atomic(path: &Path, rec: &DiscoveryRecord) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = Json::object([
+        ("version", Json::Number(f64::from(rec.version))),
+        ("port", Json::Number(f64::from(rec.port))),
+        ("token", Json::String(rec.token.clone())),
+        ("pid", Json::Number(f64::from(rec.pid))),
+    ]);
+    let seq = DISCOVERY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
+    let body = format!("{}\n", to_compact_json(&json));
+    let mut file = fs::File::create(&tmp)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    file.write_all(body.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&tmp, path)
+}
+
+fn remove_discovery_if_owned(path: &Path, pid: u32) {
+    if let Ok(existing) = read_discovery(path)
+        && existing.pid == pid
+    {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn generate_token() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let pid = u128::from(std::process::id());
+    let seq = u128::from(TOKEN_SEQ.fetch_add(1, Ordering::Relaxed));
+    // 混合时间、进程 ID 与序号，防止可预测令牌；仅用于本机 127.0.0.1 发现校验。
+    let a = nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15_u128) ^ (pid << 32) ^ seq;
+    let b = (nanos.rotate_left(37)).wrapping_add(seq.wrapping_mul(0xBF58_476D_1CE4_E5B9_u128));
+    format!("{a:032x}{b:032x}")
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    stop: Option<&AtomicBool>,
+) -> io::Result<Option<String>> {
+    buf.clear();
+    loop {
+        if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Ok(None);
+        }
+        let chunk = match reader.fill_buf() {
+            Ok(c) => c,
+            Err(err)
+                if stop.is_some()
+                    && matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        if chunk.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated ipc frame",
+            ));
+        }
+        let nl = chunk.iter().position(|&b| b == b'\n');
+        let take = nl.map_or(chunk.len(), |i| i + 1);
+        if buf.len() + take > MAX_IPC_FRAME + 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ipc frame too large",
+            ));
+        }
+        buf.extend_from_slice(&chunk[..take]);
+        reader.consume(take);
+        if nl.is_some() {
+            while buf.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
+                buf.pop();
+            }
+            let text = String::from_utf8(buf.clone())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf8"))?;
+            return Ok(Some(text));
+        }
+    }
+}
+
+fn write_line(stream: &mut TcpStream, line: &str) -> io::Result<()> {
+    stream.write_all(line.as_bytes())?;
+    stream.write_all(b"\n")?;
+    stream.flush()
+}
+
+/// 独立运行的 `winc-aded` 回环守护进程服务。
+pub struct DaemonServer {
+    listener: TcpListener,
+    addr: SocketAddr,
+    token: String,
+    discovery_path: Option<PathBuf>,
+    runtime: Arc<Mutex<InProcessTransport>>,
+    clients: ClientList,
+    stop: Arc<AtomicBool>,
+}
+
+/// 后台运行的守护进程句柄（主要用于单元测试）。
+pub struct DaemonHandle {
+    addr: SocketAddr,
+    token: String,
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl DaemonHandle {
+    /// 返回监听地址。
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// 返回当前鉴权令牌。
+    #[must_use]
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// 请求停止并等待线程退出。
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for DaemonHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl DaemonServer {
+    /// 绑定本地 `127.0.0.1:0`，可选写入 `winc-aded.json` 发现文件并启动内部单一协调运行时。
+    ///
+    /// # Errors
+    ///
+    /// 绑定回环端口或写入发现文件失败时返回 I/O 错误。
+    pub fn bind(
+        config: RuntimeConfig,
+        discovery_path: Option<PathBuf>,
+        factory: Arc<dyn ProviderFactory>,
+    ) -> io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        let token = generate_token();
+        let pid = std::process::id();
+        if let Some(path) = &discovery_path {
+            write_discovery_atomic(
+                path,
+                &DiscoveryRecord {
+                    version: DISCOVERY_VERSION,
+                    port: addr.port(),
+                    token: token.clone(),
+                    pid,
+                },
+            )?;
+        }
+        let clients: ClientList = Arc::new(Mutex::new(Vec::new()));
+        let wake_flag = Arc::new(AtomicBool::new(false));
+        let wake_flag_cb = Arc::clone(&wake_flag);
+        let runtime = InProcessTransport::start(config, factory, move || {
+            wake_flag_cb.store(true, Ordering::Release);
+        });
+        let runtime = Arc::new(Mutex::new(runtime));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // 后台事件广播线程：只要有新事件就向全部已鉴权客户端推送事件与最新快照。
+        let pump_runtime = Arc::clone(&runtime);
+        let pump_clients = Arc::clone(&clients);
+        let pump_stop = Arc::clone(&stop);
+        let pump_wake = wake_flag;
+        thread::Builder::new()
+            .name("winc-aded-pump".into())
+            .spawn(move || {
+                while !pump_stop.load(Ordering::Acquire) {
+                    let woke = pump_wake.swap(false, Ordering::AcqRel);
+                    let (events, snapshot) = {
+                        let Ok(mut rt) = pump_runtime.lock() else {
+                            break;
+                        };
+                        let evs = rt.drain_events();
+                        let snap = (!evs.is_empty()).then(|| rt.snapshot());
+                        (evs, snap)
+                    };
+                    if !events.is_empty() {
+                        let mut lines: Vec<String> = events
+                            .iter()
+                            .map(|ev| encode_server_message(&ServerMessage::Event(ev.clone())))
+                            .collect();
+                        if let Some(snap) = snapshot {
+                            lines.push(encode_server_message(&ServerMessage::Snapshot(snap)));
+                        }
+                        broadcast_lines(&pump_clients, &lines);
+                    } else if !woke {
+                        thread::sleep(Duration::from_millis(12));
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            listener,
+            addr,
+            token,
+            discovery_path,
+            runtime,
+            clients,
+            stop,
+        })
+    }
+
+    /// 返回监听地址。
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// 返回鉴权令牌。
+    #[must_use]
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// 在后台线程启动接收循环并返回控制句柄。
+    ///
+    /// # Errors
+    ///
+    /// 当后台线程无法创建时返回 I/O 错误。
+    pub fn spawn(self) -> io::Result<DaemonHandle> {
+        let addr = self.addr;
+        let token = self.token.clone();
+        let stop = Arc::clone(&self.stop);
+        let join = thread::Builder::new()
+            .name("winc-aded-accept".into())
+            .spawn(move || {
+                self.run_until_shutdown();
+            })?;
+        Ok(DaemonHandle {
+            addr,
+            token,
+            stop,
+            join: Some(join),
+        })
+    }
+
+    /// 阻塞运行接收循环直到收到 `Shutdown` 命令或停止标志置位。
+    pub fn run_until_shutdown(self) {
+        while !self.stop.load(Ordering::Acquire) {
+            match self.listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_nodelay(true);
+                    let token = self.token.clone();
+                    let runtime = Arc::clone(&self.runtime);
+                    let clients = Arc::clone(&self.clients);
+                    let stop = Arc::clone(&self.stop);
+                    let _ = thread::Builder::new()
+                        .name("winc-aded-client".into())
+                        .spawn(move || {
+                            handle_client(stream, token, runtime, clients, stop);
+                        });
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+        self.stop.store(true, Ordering::Release);
+        if let Some(path) = &self.discovery_path {
+            remove_discovery_if_owned(path, std::process::id());
+        }
+        if let Ok(mut rt) = self.runtime.lock() {
+            rt.shutdown();
+        }
+    }
+}
+
+fn broadcast_lines(clients: &ClientList, lines: &[String]) {
+    let Ok(mut list) = clients.lock() else {
+        return;
+    };
+    list.retain_mut(|(_, stream)| {
+        for line in lines {
+            if write_line(stream, line).is_err() {
+                return false;
+            }
+        }
+        true
+    });
+}
+
+struct ClientGuard {
+    id: u64,
+    clients: ClientList,
+}
+
+impl Drop for ClientGuard {
+    fn drop(&mut self) {
+        if let Ok(mut list) = self.clients.lock() {
+            list.retain(|(id, _)| *id != self.id);
+        }
+    }
+}
+
+fn handle_client(
+    mut stream: TcpStream,
+    expected_token: String,
+    runtime: Arc<Mutex<InProcessTransport>>,
+    clients: ClientList,
+    stop: Arc<AtomicBool>,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let Ok(reader_stream) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(reader_stream);
+    let mut buf = Vec::new();
+
+    // 首帧必须完成令牌握手，否则立即断开。
+    let Ok(Some(first)) = read_bounded_line(&mut reader, &mut buf, None) else {
+        return;
+    };
+    match decode_client_message(&first) {
+        Ok(ClientMessage::Hello { token }) if constant_time_eq(&token, &expected_token) => {}
+        _ => {
+            let _ = write_line(
+                &mut stream,
+                &encode_server_message(&ServerMessage::Error("unauthorized".to_owned())),
+            );
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
+    }
+    let _ = reader.get_ref().set_read_timeout(Some(IPC_READ_POLL));
+
+    let snapshot = match runtime.lock() {
+        Ok(rt) => rt.snapshot(),
+        Err(_) => return,
+    };
+    if write_line(
+        &mut stream,
+        &encode_server_message(&ServerMessage::Welcome { snapshot }),
+    )
+    .is_err()
+    {
+        return;
+    }
+    let client_id = CLIENT_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let _guard = ClientGuard {
+        id: client_id,
+        clients: Arc::clone(&clients),
+    };
+    if let Ok(writer_clone) = stream.try_clone()
+        && let Ok(mut list) = clients.lock()
+    {
+        list.push((client_id, writer_clone));
+    }
+
+    while let Ok(Some(line)) = read_bounded_line(&mut reader, &mut buf, Some(&stop)) {
+        match decode_client_message(&line) {
+            Ok(ClientMessage::Command(cmd)) => {
+                let is_shutdown = matches!(cmd, RuntimeCommand::Shutdown);
+                let result = runtime
+                    .lock()
+                    .map_err(|_| RuntimeError::Disconnected)
+                    .and_then(|mut rt| rt.send(cmd));
+                if let Err(err) = result {
+                    let _ = write_line(
+                        &mut stream,
+                        &encode_server_message(&ServerMessage::Error(err.to_string())),
+                    );
+                }
+                if is_shutdown {
+                    stop.store(true, Ordering::Release);
+                    break;
+                }
+            }
+            Ok(ClientMessage::Ping) => {
+                let _ = write_line(&mut stream, &encode_server_message(&ServerMessage::Pong));
+            }
+            Ok(ClientMessage::Shutdown) => {
+                stop.store(true, Ordering::Release);
+                break;
+            }
+            Ok(ClientMessage::Hello { .. }) => {}
+            Err(err) => {
+                let _ = write_line(
+                    &mut stream,
+                    &encode_server_message(&ServerMessage::Error(err)),
+                );
+            }
+        }
+    }
+}
+
+/// 通过回环 TCP 连接 `winc-aded` 的客户端传输实现。
+pub struct IpcTransport {
+    writer: Option<TcpStream>,
+    events: Arc<Mutex<VecDeque<RuntimeEvent>>>,
+    snapshot: Arc<Mutex<RuntimeSnapshot>>,
+    reader: Option<JoinHandle<()>>,
+    closed: Arc<AtomicBool>,
+}
+
+impl IpcTransport {
+    /// 从发现文件读取端口与令牌并连接 `winc-aded`。
+    ///
+    /// # Errors
+    ///
+    /// 当发现文件缺失/非法或守护进程不可达时返回 I/O 错误。
+    pub fn connect_from_discovery(
+        discovery_path: &Path,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        let rec = read_discovery(discovery_path)?;
+        let addr = SocketAddr::from(([127, 0, 0, 1], rec.port));
+        Self::connect(addr, &rec.token, wake)
+    }
+
+    /// 连接到指定地址的 `winc-aded` 并完成令牌握手。
+    ///
+    /// # Errors
+    ///
+    /// 连接失败、鉴权失败或首帧非法时返回 I/O 错误。
+    pub fn connect(
+        addr: SocketAddr,
+        token: &str,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        write_line(
+            &mut stream,
+            &encode_client_message(&ClientMessage::Hello {
+                token: token.to_owned(),
+            }),
+        )?;
+
+        let reader_stream = stream.try_clone()?;
+        let mut reader = BufReader::new(reader_stream);
+        let mut buf = Vec::new();
+        let welcome = read_bounded_line(&mut reader, &mut buf, None)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "daemon closed"))?;
+        let initial = match decode_server_message(&welcome) {
+            Ok(ServerMessage::Welcome { snapshot }) => snapshot,
+            Ok(ServerMessage::Error(msg)) => {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, msg));
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid daemon welcome",
+                ));
+            }
+        };
+        let _ = reader.get_ref().set_read_timeout(Some(IPC_READ_POLL));
+
+        let events: Arc<Mutex<VecDeque<RuntimeEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let snapshot = Arc::new(Mutex::new(initial));
+        let closed = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(wake);
+
+        let rx_events = Arc::clone(&events);
+        let rx_snapshot = Arc::clone(&snapshot);
+        let rx_closed = Arc::clone(&closed);
+        let join = thread::Builder::new()
+            .name("winc-aded-rx".into())
+            .spawn(move || {
+                while !rx_closed.load(Ordering::Acquire) {
+                    let Ok(Some(line)) = read_bounded_line(&mut reader, &mut buf, Some(&rx_closed))
+                    else {
+                        break;
+                    };
+                    match decode_server_message(&line) {
+                        Ok(ServerMessage::Event(ev)) => {
+                            if let Ok(mut q) = rx_events.lock() {
+                                q.push_back(ev);
+                            }
+                            wake();
+                        }
+                        Ok(ServerMessage::Snapshot(snap)) => {
+                            if let Ok(mut guard) = rx_snapshot.lock() {
+                                *guard = snap;
+                            }
+                            wake();
+                        }
+                        Ok(ServerMessage::Welcome { snapshot }) => {
+                            if let Ok(mut guard) = rx_snapshot.lock() {
+                                *guard = snapshot;
+                            }
+                            wake();
+                        }
+                        Ok(ServerMessage::Error(msg)) => {
+                            if let Ok(mut q) = rx_events.lock() {
+                                q.push_back(RuntimeEvent::Error(RuntimeError::Provider(msg)));
+                            }
+                            wake();
+                        }
+                        Ok(ServerMessage::Pong) => {}
+                        Err(_) => break,
+                    }
+                }
+                rx_closed.store(true, Ordering::Release);
+            })?;
+
+        Ok(Self {
+            writer: Some(stream),
+            events,
+            snapshot,
+            reader: Some(join),
+            closed,
+        })
+    }
+
+    /// 显式请求远端 `winc-aded` 优雅落盘并退出。
+    pub fn shutdown_daemon(&mut self) {
+        if let Some(stream) = self.writer.as_mut() {
+            let _ = write_line(stream, &encode_client_message(&ClientMessage::Shutdown));
+        }
+        self.shutdown();
+    }
+}
+
+impl RuntimeTransport for IpcTransport {
+    fn send(&mut self, command: RuntimeCommand) -> Result<(), RuntimeError> {
+        let Some(stream) = self.writer.as_mut() else {
+            return Err(RuntimeError::Disconnected);
+        };
+        let line = encode_client_message(&ClientMessage::Command(command));
+        write_line(stream, &line).map_err(|_| RuntimeError::Disconnected)
+    }
+
+    fn drain_events(&mut self) -> Vec<RuntimeEvent> {
+        self.events
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    fn snapshot(&self) -> RuntimeSnapshot {
+        self.snapshot
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
+    /// 仅断开客户端连接，不停止 `winc-aded` 守护进程。
+    fn shutdown(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        if let Some(stream) = self.writer.take() {
+            let _ = stream.shutdown(Shutdown::Write);
+        }
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+impl Drop for IpcTransport {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::DefaultProviderFactory;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "winc-aded-ipc-{name}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn daemon_rejects_bad_token_persists_state_and_survives_client_detach() {
+        let dir = temp_dir("roundtrip");
+        let state_path = dir.join("ade-state.json");
+        let discovery_path = dir.join("winc-aded.json");
+
+        let server = DaemonServer::bind(
+            RuntimeConfig {
+                state_path: Some(state_path.clone()),
+            },
+            Some(discovery_path.clone()),
+            Arc::new(DefaultProviderFactory),
+        )
+        .expect("bind daemon");
+        let handle = server.spawn().expect("spawn daemon");
+        assert!(discovery_path.is_file());
+
+        // 错误令牌必须被拒绝。
+        let bad = IpcTransport::connect(handle.local_addr(), "wrong-token", || {});
+        assert!(bad.is_err());
+
+        // 第一个客户端连接、写入项目与偏好，然后正常断开（不关闭守护进程）。
+        {
+            let mut client1 =
+                IpcTransport::connect_from_discovery(&discovery_path, || {}).expect("client1");
+            client1
+                .send(RuntimeCommand::AddProject {
+                    root: dir.clone(),
+                    name: Some("Demo".to_owned()),
+                })
+                .expect("send add project");
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while client1.snapshot().projects.is_empty() && std::time::Instant::now() < deadline {
+                let _ = client1.drain_events();
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(client1.snapshot().projects.len(), 1);
+            assert_eq!(client1.snapshot().projects[0].name, "Demo");
+            client1.shutdown();
+        }
+
+        // 第二个客户端重连后仍可读取守护进程内存与持久化状态。
+        let mut client2 =
+            IpcTransport::connect_from_discovery(&discovery_path, || {}).expect("client2");
+        assert_eq!(client2.snapshot().projects.len(), 1);
+        assert_eq!(client2.snapshot().projects[0].name, "Demo");
+        client2.shutdown_daemon();
+
+        // 优雅退出后应清理发现文件并保留 ade-state.json。
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while discovery_path.exists() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(!discovery_path.exists());
+        assert!(state_path.is_file());
+        drop(handle);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

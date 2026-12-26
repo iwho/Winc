@@ -1,4 +1,4 @@
-# Winc ADE UI Architecture (Phase 2–5)
+# Winc ADE UI Architecture (Phase 2–6)
 
 This document describes the interactive desktop shell implemented in
 `winc-ade-app`, the `winc-ade` executable packaging, and the adapter/agent
@@ -195,5 +195,6 @@ Phase 2 extends `ShellHost` / `HostContext` / `HostActions` with:
 
 ## Deferred / TODO
 
-- **Out-of-process daemon (`winc-aded`)** and cross-restart GUI detachment
-  belong to a future phase.
+- Default auto-spawn of `winc-aded` (currently opt-in via `WINC_ADE_DAEMON=1`
+  with automatic fallback to `InProcessTransport`) and native Windows Named
+  Pipe / Unix Domain Socket transport migration remain future options.

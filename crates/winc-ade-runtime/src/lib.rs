@@ -5,6 +5,8 @@
 //! 阶段 I 在进程内单一协调线程中运行（[`InProcessTransport`]），并预留后续拆分为
 //! 独立守护进程（`winc-aded`）的接缝。
 
+pub mod codec;
+pub mod ipc;
 pub mod store;
 pub mod transport;
 pub mod types;
@@ -12,6 +14,10 @@ pub mod worktree;
 
 use std::sync::Arc;
 
+pub use ipc::{
+    DISCOVERY_VERSION, DaemonHandle, DaemonServer, DiscoveryRecord, IpcTransport,
+    default_discovery_path, read_discovery,
+};
 pub use store::{PersistedState, STATE_SCHEMA_VERSION, ade_state_path, load_state, save_state};
 pub use transport::{
     DefaultProviderFactory, InProcessTransport, ProviderFactory, RuntimeConfig, RuntimeTransport,
@@ -83,6 +89,19 @@ impl RuntimeClient {
             transport: Some(transport),
             initialized: true,
         }
+    }
+
+    /// 尝试通过发现文件连接已运行的 `winc-aded` 守护进程。
+    ///
+    /// # Errors
+    ///
+    /// 发现文件缺失、非法或握手失败时返回 I/O 错误。
+    pub fn connect_daemon(
+        discovery_path: &std::path::Path,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
+        let transport = IpcTransport::connect_from_discovery(discovery_path, wake)?;
+        Ok(Self::with_transport(Box::new(transport)))
     }
 
     /// 返回客户端是否已初始化。
