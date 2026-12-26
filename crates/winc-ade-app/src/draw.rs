@@ -159,6 +159,8 @@ pub struct DrawState<'a> {
     pub ime_preedit: Option<&'a str>,
     /// 左栏搜索输入框。
     pub search: &'a TextField,
+    /// 左栏搜索框是否处于展开状态（有内容时也会自动保持展开）。
+    pub search_open: bool,
     /// `Bots` 分区是否整体收起。
     pub bots_collapsed: bool,
     /// `项目` 分区是否整体收起。
@@ -534,6 +536,38 @@ fn draw_thread_row(
     }
 }
 
+struct NavTopGeometry {
+    inbox: Rect,
+    search: Option<Rect>,
+    clear: Option<Rect>,
+    list: Rect,
+}
+
+fn nav_top_geometry(clip: Rect, pad: f32, show_search: bool, has_query: bool) -> NavTopGeometry {
+    let inner_w = (clip.w - pad * 2.0).max(0.0);
+    let inbox = Rect::new(clip.x + pad, clip.y + 5.0, inner_w, 30.0);
+    let (search, clear, list_top) = if show_search {
+        let search_rect = Rect::new(clip.x + pad, inbox.bottom() + 6.0, inner_w, 30.0);
+        let clear_rect =
+            has_query.then(|| Rect::new(search_rect.right() - 24.0, search_rect.y + 6.0, 18.0, 18.0));
+        (Some(search_rect), clear_rect, search_rect.bottom() + 8.0)
+    } else {
+        (None, None, inbox.bottom() + 8.0)
+    };
+    let list = Rect::new(
+        clip.x,
+        list_top,
+        clip.w,
+        (clip.bottom() - list_top - 4.0).max(0.0),
+    );
+    NavTopGeometry {
+        inbox,
+        search,
+        clear,
+        list,
+    }
+}
+
 fn draw_nav_card(
     frame: &mut Frame<'_>,
     p: &Palette,
@@ -547,80 +581,154 @@ fn draw_nav_card(
     let inner_w = (clip.w - pad * 2.0).max(0.0);
     let mut wt_picker_anchor = None;
 
-    // 1. 顶部搜索框（对齐截图：无硬边框、圆角浅底色 `p.group_bg`）
-    let search_rect = Rect::new(clip.x + pad, clip.y + 5.0, inner_w, 30.0);
-    let search_focused = state.focus == FocusTarget::Search;
-    draw_surface(
-        frame,
-        search_rect,
-        p.group_bg,
-        if search_focused {
-            p.accent.alpha(0.55)
-        } else {
-            p.border.alpha(0.18)
-        },
-        RADIUS_TAB,
-        clip,
-    );
-    icons::magnifier(
-        frame,
-        (search_rect.x + 14.0, search_rect.y + search_rect.h * 0.5),
-        p.text_dim,
-        search_rect,
-    );
     let search_text = state.search.text();
-    let s_baseline = fonts.ui_baseline(search_rect, fonts.ui);
-    let sx = search_rect.x + 28.0;
-    if search_text.is_empty() && !(search_focused && state.ime_preedit.is_some()) {
+    let has_query = !search_text.is_empty();
+    let show_search = state.search_open || has_query;
+    let top_geo = nav_top_geometry(clip, pad, show_search, has_query);
+
+    // 1. 顶部常驻 Inbox 入口（无未读时也可点击进入，有未读时右侧显示计数角标）
+    let inbox_rect = top_geo.inbox;
+    let inbox_active = state.view == MainView::Inbox;
+    let inbox_hovered = inbox_rect.contains(state.hover.0, state.hover.1);
+    if inbox_active {
+        frame.rect_clipped(inbox_rect, RADIUS_TAB, p.selected_inactive, clip);
+    } else if inbox_hovered {
+        frame.rect_clipped(inbox_rect, RADIUS_TAB, p.hover, clip);
+    }
+    let inbox_fg = if inbox_active || inbox_hovered {
+        p.text
+    } else {
+        p.text_muted
+    };
+    icons::bell(
+        frame,
+        (inbox_rect.x + 14.0, inbox_rect.y + inbox_rect.h * 0.5),
+        inbox_fg,
+        inbox_rect,
+    );
+    frame.text(
+        Font::ui(fonts.ui),
+        (inbox_rect.x + 28.0, fonts.ui_baseline(inbox_rect, fonts.ui)),
+        "Inbox",
+        inbox_fg,
+        inbox_rect,
+    );
+    let unread = state
+        .snapshot
+        .inbox
+        .iter()
+        .filter(|i| i.state == InboxState::Unread)
+        .count();
+    if unread > 0 {
+        let badge_text = unread.to_string();
+        let bw = (frame.measure(Font::ui(fonts.ui_small), &badge_text) + 10.0).max(18.0);
+        let bh = 18.0;
+        let badge_rect = Rect::new(
+            inbox_rect.right() - bw - 6.0,
+            inbox_rect.y + (inbox_rect.h - bh) * 0.5,
+            bw,
+            bh,
+        );
+        frame.rect_clipped(badge_rect, bh * 0.5, p.accent_fill, inbox_rect);
+        let tw = frame.measure(Font::ui(fonts.ui_small), &badge_text);
         frame.text(
-            Font::ui(fonts.ui),
-            (sx, s_baseline),
-            "搜索",
+            Font::ui(fonts.ui_small),
+            (
+                badge_rect.x + (badge_rect.w - tw) * 0.5,
+                fonts.ui_baseline(badge_rect, fonts.ui_small),
+            ),
+            &badge_text,
+            p.text_on_accent,
+            badge_rect,
+        );
+    }
+    push_top_hit(out, inbox_rect, HitTarget::SelectView(MainView::Inbox));
+
+    // 按需展开的搜索框（默认收起不占高度；有查询内容时保持展开并显示清除按钮）
+    if let Some(search_rect) = top_geo.search {
+        let search_focused = state.focus == FocusTarget::Search;
+        draw_surface(
+            frame,
+            search_rect,
+            p.group_bg,
+            if search_focused {
+                p.accent.alpha(0.55)
+            } else {
+                p.border.alpha(0.18)
+            },
+            RADIUS_TAB,
+            clip,
+        );
+        icons::magnifier(
+            frame,
+            (search_rect.x + 14.0, search_rect.y + search_rect.h * 0.5),
             p.text_dim,
             search_rect,
         );
-        if search_focused {
-            let caret = Rect::new(sx, search_rect.y + 8.0, 1.5, 14.0);
-            frame.rect_clipped(caret, 0.0, p.accent, search_rect);
-            out.ime_cursor = Some(caret);
-        }
-    } else {
-        let _ = frame.text(
-            Font::ui(fonts.ui),
-            (sx, s_baseline),
-            search_text,
-            p.text,
-            search_rect,
-        );
-        if search_focused {
-            let mut cx = sx
-                + frame.measure(
-                    Font::ui(fonts.ui),
-                    &search_text[..state.search.caret().min(search_text.len())],
-                );
-            if let Some(ime) = state.ime_preedit {
-                cx = frame.text(
-                    Font::ui(fonts.ui),
-                    (cx, s_baseline),
-                    ime,
-                    p.accent,
-                    search_rect,
-                );
+        let text_clip = if has_query {
+            Rect::new(
+                search_rect.x,
+                search_rect.y,
+                (search_rect.w - 26.0).max(0.0),
+                search_rect.h,
+            )
+        } else {
+            search_rect
+        };
+        let s_baseline = fonts.ui_baseline(search_rect, fonts.ui);
+        let sx = search_rect.x + 28.0;
+        if !has_query && !(search_focused && state.ime_preedit.is_some()) {
+            frame.text(
+                Font::ui(fonts.ui),
+                (sx, s_baseline),
+                "搜索",
+                p.text_dim,
+                text_clip,
+            );
+            if search_focused {
+                let caret = Rect::new(sx, search_rect.y + 8.0, 1.5, 14.0);
+                frame.rect_clipped(caret, 0.0, p.accent, text_clip);
+                out.ime_cursor = Some(caret);
             }
-            let caret = Rect::new(cx, search_rect.y + 8.0, 1.5, 14.0);
-            frame.rect_clipped(caret, 0.0, p.accent, search_rect);
-            out.ime_cursor = Some(caret);
+        } else {
+            let _ = frame.text(
+                Font::ui(fonts.ui),
+                (sx, s_baseline),
+                search_text,
+                p.text,
+                text_clip,
+            );
+            if search_focused {
+                let mut cx = sx
+                    + frame.measure(
+                        Font::ui(fonts.ui),
+                        &search_text[..state.search.caret().min(search_text.len())],
+                    );
+                if let Some(ime) = state.ime_preedit {
+                    cx = frame.text(
+                        Font::ui(fonts.ui),
+                        (cx, s_baseline),
+                        ime,
+                        p.accent,
+                        text_clip,
+                    );
+                }
+                let caret = Rect::new(cx, search_rect.y + 8.0, 1.5, 14.0);
+                frame.rect_clipped(caret, 0.0, p.accent, text_clip);
+                out.ime_cursor = Some(caret);
+            }
+        }
+        push_top_hit(out, search_rect, HitTarget::FocusSearch);
+        if let Some(clear_rect) = top_geo.clear {
+            draw_tiny_icon(frame, p, clear_rect, state.hover, search_rect, |f, c, col, cl| {
+                icons::close(f, c, 7.5, col, cl);
+            });
+            push_top_hit(out, clear_rect, HitTarget::ClearSearch);
         }
     }
-    push_top_hit(out, search_rect, HitTarget::FocusSearch);
 
     // 滚动列表区
-    let list = Rect::new(
-        clip.x,
-        search_rect.bottom() + 8.0,
-        clip.w,
-        (clip.bottom() - search_rect.bottom() - 12.0).max(0.0),
-    );
+    let list = top_geo.list;
     let query = search_text.trim().to_ascii_lowercase();
     let mut y = list.y - state.nav_scroll;
 
@@ -711,10 +819,33 @@ fn draw_nav_card(
             push_hit(out, add_bot, list, HitTarget::AddBot);
 
             let search_btn = Rect::new(add_bot.x - 24.0, bots_hdr.y + 3.0, 20.0, 20.0);
-            draw_tiny_icon(frame, p, search_btn, state.hover, list, |f, c, col, cl| {
-                icons::magnifier(f, c, col, cl);
-            });
-            push_hit(out, search_btn, list, HitTarget::FocusSearch);
+            if show_search {
+                let s_hovered = search_btn.contains(state.hover.0, state.hover.1);
+                frame.rect_clipped(
+                    search_btn,
+                    RADIUS_ROW - 1.0,
+                    if s_hovered {
+                        p.hover
+                    } else {
+                        p.selected_inactive
+                    },
+                    list,
+                );
+                icons::magnifier(
+                    frame,
+                    (
+                        search_btn.x + search_btn.w * 0.5,
+                        search_btn.y + search_btn.h * 0.5,
+                    ),
+                    p.text,
+                    list,
+                );
+            } else {
+                draw_tiny_icon(frame, p, search_btn, state.hover, list, |f, c, col, cl| {
+                    icons::magnifier(f, c, col, cl);
+                });
+            }
+            push_hit(out, search_btn, list, HitTarget::ToggleSearch);
         }
     }
     y += 30.0;
@@ -3514,30 +3645,6 @@ fn draw_status_bar(
             right_clip,
         );
         push_hit(out, lock_rect, right_clip, HitTarget::ToggleEditorLock);
-        rx = lock_rect.x - 8.0;
-    }
-
-    let unread = state
-        .snapshot
-        .inbox
-        .iter()
-        .filter(|i| i.state == InboxState::Unread)
-        .count();
-    if unread > 0 {
-        let lbl = format!("Inbox {unread}");
-        let iw = frame.measure(Font::ui(fonts.ui_small), &lbl) + 12.0;
-        let ir = Rect::new(rx - iw, bar.y + 3.0, iw, 20.0);
-        draw_ghost_chip(
-            frame,
-            p,
-            fonts,
-            ir,
-            &lbl,
-            state.view == MainView::Inbox,
-            state.hover,
-            right_clip,
-        );
-        push_hit(out, ir, right_clip, HitTarget::SelectView(MainView::Inbox));
     }
 }
 
@@ -3630,43 +3737,6 @@ fn draw_pill_button(
         ),
         label,
         fg,
-        clip,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_ghost_chip(
-    frame: &mut Frame<'_>,
-    p: &Palette,
-    fonts: ShellFonts,
-    rect: Rect,
-    label: &str,
-    active: bool,
-    hover: (f32, f32),
-    clip: Rect,
-) {
-    let hovered = rect.contains(hover.0, hover.1);
-    if active || hovered {
-        frame.rect_clipped(
-            rect,
-            RADIUS_ROW - 1.0,
-            if active { p.selected } else { p.hover },
-            clip,
-        );
-    }
-    let tw = frame.measure(Font::ui(fonts.ui_small), label);
-    frame.text(
-        Font::ui(fonts.ui_small),
-        (
-            rect.x + (rect.w - tw) * 0.5,
-            fonts.ui_baseline(rect, fonts.ui_small),
-        ),
-        label,
-        if active || hovered {
-            p.text
-        } else {
-            p.text_muted
-        },
         clip,
     );
 }
@@ -5015,5 +5085,29 @@ mod tests {
             Path::new("G:/code/Winc.worktrees/ade-fix-1"),
             Path::new("G:/code/Winc.worktrees/ade-fix-2")
         ));
+    }
+
+    #[test]
+    fn nav_top_geometry_keeps_inbox_pinned_and_collapses_search() {
+        let clip = Rect::new(7.0, 7.0, 238.0, 700.0);
+        let collapsed = nav_top_geometry(clip, 10.0, false, false);
+        assert!(collapsed.search.is_none());
+        assert!(collapsed.clear.is_none());
+        assert_eq!(collapsed.list.y, collapsed.inbox.bottom() + 8.0);
+
+        let expanded_empty = nav_top_geometry(clip, 10.0, true, false);
+        let search_rect = expanded_empty.search.expect("search should be visible");
+        assert_eq!(expanded_empty.inbox, collapsed.inbox);
+        assert!(expanded_empty.clear.is_none());
+        assert!(search_rect.y >= expanded_empty.inbox.bottom());
+        assert_eq!(expanded_empty.list.y, search_rect.bottom() + 8.0);
+        assert!(expanded_empty.list.y > collapsed.list.y);
+
+        let expanded_query = nav_top_geometry(clip, 10.0, true, true);
+        let clear_rect = expanded_query.clear.expect("clear button should be visible");
+        assert!(clear_rect.x >= search_rect.x);
+        assert!(clear_rect.right() <= search_rect.right());
+        assert!(clear_rect.y >= search_rect.y);
+        assert!(clear_rect.bottom() <= search_rect.bottom());
     }
 }
