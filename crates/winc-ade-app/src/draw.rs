@@ -46,12 +46,8 @@ pub struct BotEntry {
     pub preview: String,
     /// 默认使用的客户端后端。
     pub backend: Backend,
-    /// 最近活跃时间戳（Unix 秒）。
-    pub updated_at: u64,
     /// 是否收起该 Bot 下的子会话列表。
     pub collapsed: bool,
-    /// 嵌套的子会话列表（如 `主聊天`）。
-    pub sessions: Vec<BotSessionEntry>,
 }
 
 /// 「新建 / 编辑 Bot」模态弹窗的只读视图状态。
@@ -82,16 +78,6 @@ pub struct BotMenuState<'a> {
     pub pos: (f32, f32),
 }
 
-/// 某个 Bot 下嵌套的子会话条目。
-#[derive(Debug, Clone)]
-pub struct BotSessionEntry {
-    /// 子会话 ID。
-    pub id: String,
-    /// 子会话显示名（如 `主聊天`）。
-    pub title: String,
-    /// 最近活跃时间戳（Unix 秒）。
-    pub updated_at: u64,
-}
 
 /// 待确认移除的 Worktree 状态。
 #[derive(Debug, Clone)]
@@ -156,8 +142,6 @@ pub struct DrawState<'a> {
     pub collapsed_projects: &'a BTreeSet<PathBuf>,
     /// `Bots` 列表。
     pub bots: &'a [BotEntry],
-    /// 当前选中的 Bot 会话 `(bot_id, session_id)`。
-    pub active_bot_session: Option<(&'a str, &'a str)>,
     /// 正在展开内联分支输入框的项目路径。
     pub wt_input_project: Option<&'a PathBuf>,
     /// 每个项目在侧栏中设为可见的工作树路径列表（严格保持打开顺序，未出现的默认隐藏）。
@@ -382,6 +366,99 @@ pub fn draw_shell(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_thread_row(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    state: &DrawState<'_>,
+    out: &mut DrawOutput,
+    list: Rect,
+    srow: Rect,
+    s: &ShellAgentSession,
+    is_active_s: bool,
+) {
+    if srow.bottom() >= list.y && srow.y <= list.bottom() {
+        let shover = srow.contains(state.hover.0, state.hover.1);
+        if is_active_s || shover {
+            frame.rect_clipped(srow, RADIUS_ROW, p.hover, list);
+        }
+        if s.waiting {
+            frame.rect_clipped(
+                Rect::new(srow.x + 6.0, srow.y + 9.0, 6.0, 6.0),
+                3.0,
+                p.warning,
+                list,
+            );
+        } else if s.running {
+            frame.rect_clipped(
+                Rect::new(srow.x + 6.0, srow.y + 9.0, 6.0, 6.0),
+                3.0,
+                p.accent,
+                list,
+            );
+        } else if s.failed {
+            frame.rect_clipped(
+                Rect::new(srow.x + 6.0, srow.y + 9.0, 6.0, 6.0),
+                3.0,
+                p.error,
+                list,
+            );
+        } else {
+            icons::check(frame, (srow.x + 9.0, srow.y + 12.0), 8.5, p.text_dim, list);
+        }
+        draw_client_icon(
+            frame,
+            s.backend_key,
+            (srow.x + 28.0, srow.y + 12.0),
+            13.0,
+            if is_active_s { p.text } else { p.text_muted },
+            list,
+        );
+        let show_close = shover || is_active_s;
+        let right_pad = if show_close { 24.0 } else { 8.0 };
+        let stitle = ellipsize(
+            frame,
+            &s.title,
+            fonts.ui_small,
+            (srow.w - right_pad - 42.0).max(16.0),
+        );
+        frame.text(
+            Font::ui(fonts.ui_small),
+            (srow.x + 41.0, fonts.ui_baseline(srow, fonts.ui_small)),
+            &stitle,
+            if is_active_s { p.text } else { p.text_muted },
+            list,
+        );
+        push_hit(
+            out,
+            srow,
+            list,
+            HitTarget::SelectAgentSession {
+                worktree: s.worktree.clone(),
+                backend_key: s.backend_key.to_owned(),
+                session_id: s.id.clone(),
+            },
+        );
+        if show_close {
+            let close_rect = Rect::new(srow.right() - 20.0, srow.y + 3.0, 18.0, 18.0);
+            draw_tiny_icon(frame, p, close_rect, state.hover, list, |f, c, col, cl| {
+                icons::close(f, c, 7.5, col, cl);
+            });
+            push_hit(
+                out,
+                close_rect,
+                list,
+                HitTarget::CloseAgentSession {
+                    worktree: s.worktree.clone(),
+                    backend_key: s.backend_key.to_owned(),
+                    session_id: s.id.clone(),
+                },
+            );
+        }
+    }
+}
+
 fn draw_nav_card(
     frame: &mut Frame<'_>,
     p: &Palette,
@@ -490,9 +567,11 @@ fn draw_nav_card(
                     break;
                 }
                 let tr = Rect::new(tx, bots_hdr.y + (bots_hdr.h - thumb) * 0.5, thumb, thumb);
-                let is_active_bot = state
-                    .active_bot_session
-                    .is_some_and(|(active_id, _)| active_id == bot.id);
+                let is_active_bot = state.view == MainView::Session
+                    && state
+                        .agent_sessions
+                        .iter()
+                        .any(|s| s.active && s.bot_id.as_deref() == Some(bot.id.as_str()));
                 let thovered = tr.contains(state.hover.0, state.hover.1);
                 if is_active_bot || thovered {
                     let ring = if is_active_bot {
@@ -517,17 +596,7 @@ fn draw_nav_card(
                     fonts.ui_small,
                     list,
                 );
-                if let Some(main_s) = bot.sessions.first() {
-                    push_hit(
-                        out,
-                        tr,
-                        list,
-                        HitTarget::SelectBotSession {
-                            bot_id: bot.id.clone(),
-                            session_id: main_s.id.clone(),
-                        },
-                    );
-                }
+                push_hit(out, tr, list, HitTarget::OpenBot(bot.id.clone()));
                 tx += thumb + gap;
             }
         } else {
@@ -564,23 +633,32 @@ fn draw_nav_card(
             y += TREE_ROW;
         }
         for bot in state.bots {
+            let bot_sessions = state
+                .agent_sessions
+                .iter()
+                .filter(|s| s.bot_id.as_deref() == Some(bot.id.as_str()));
             let bot_match = query.is_empty()
                 || bot.name.to_ascii_lowercase().contains(&query)
                 || bot.preview.to_ascii_lowercase().contains(&query)
-                || bot.backend.name().to_ascii_lowercase().contains(&query)
-                || bot
-                    .sessions
-                    .iter()
-                    .any(|s| s.title.to_ascii_lowercase().contains(&query));
-            if !bot_match {
+                || bot.backend.name().to_ascii_lowercase().contains(&query);
+            let sessions: Vec<_> = bot_sessions
+                .filter(|s| {
+                    bot_match
+                        || s.title.to_ascii_lowercase().contains(&query)
+                        || s.backend_key.to_ascii_lowercase().contains(&query)
+                })
+                .collect();
+            if !bot_match && sessions.is_empty() {
                 continue;
             }
             let row = Rect::new(list.x + pad - 4.0, y, inner_w + 8.0, 44.0);
             if row.bottom() >= list.y && row.y <= list.bottom() {
                 let hovered = row.contains(state.hover.0, state.hover.1);
-                let is_active_bot = state
-                    .active_bot_session
-                    .is_some_and(|(active_id, _)| active_id == bot.id);
+                let is_active_bot = state.view == MainView::Session
+                    && state
+                        .agent_sessions
+                        .iter()
+                        .any(|s| s.active && s.bot_id.as_deref() == Some(bot.id.as_str()));
                 if is_active_bot {
                     frame.rect_clipped(row, RADIUS_TAB, p.selected_inactive, list);
                 } else if hovered {
@@ -642,17 +720,7 @@ fn draw_nav_card(
                 );
 
                 // 直接点击 Bot 卡片进入该 Bot 的主工作区
-                if let Some(main_s) = bot.sessions.first() {
-                    push_hit(
-                        out,
-                        row,
-                        list,
-                        HitTarget::SelectBotSession {
-                            bot_id: bot.id.clone(),
-                            session_id: main_s.id.clone(),
-                        },
-                    );
-                }
+                push_hit(out, row, list, HitTarget::OpenBot(bot.id.clone()));
 
                 // 箭头按钮后注册命中，优先于整卡点击；删除/重命名等操作收进右键菜单
                 if arrow_hovered {
@@ -679,48 +747,20 @@ fn draw_nav_card(
             y += 46.0;
 
             if !bot.collapsed || !query.is_empty() {
-                for bs in &bot.sessions {
-                    let selected = state.active_bot_session == Some((bot.id.as_str(), bs.id.as_str()));
-                    let srow = Rect::new(list.x + pad + 4.0, y, (inner_w - 4.0).max(20.0), 28.0);
-                    if srow.bottom() >= list.y && srow.y <= list.bottom() {
-                        let hovered = srow.contains(state.hover.0, state.hover.1);
-                        if selected || hovered {
-                            frame.rect_clipped(srow, RADIUS_ROW, if selected { p.selected } else { p.hover }, list);
-                        }
-                        draw_home_icon(
-                            frame,
-                            (srow.x + 12.0, srow.y + srow.h * 0.5),
-                            if selected { p.text } else { p.text_muted },
-                            list,
-                        );
-                        let ttxt = format_relative_time(bs.updated_at, state.now_secs);
-                        let tw = frame.measure(Font::ui(fonts.ui_small), &ttxt);
-                        frame.text(
-                            Font::ui(fonts.ui_small),
-                            (srow.right() - tw - 6.0, fonts.ui_baseline(srow, fonts.ui_small)),
-                            &ttxt,
-                            p.text_dim,
-                            list,
-                        );
-                        let title = ellipsize(frame, &bs.title, fonts.ui, (srow.w - tw - 38.0).max(20.0));
-                        frame.text(
-                            Font::ui(fonts.ui),
-                            (srow.x + 26.0, fonts.ui_baseline(srow, fonts.ui)),
-                            &title,
-                            if selected { p.text } else { p.text_muted },
-                            list,
-                        );
-                        push_hit(
-                            out,
-                            srow,
-                            list,
-                            HitTarget::SelectBotSession {
-                                bot_id: bot.id.clone(),
-                                session_id: bs.id.clone(),
-                            },
-                        );
-                    }
-                    y += 30.0;
+                for s in sessions {
+                    let srow = Rect::new(row.x + 8.0, y, (row.w - 16.0).max(20.0), 24.0);
+                    draw_thread_row(
+                        frame,
+                        p,
+                        fonts,
+                        state,
+                        out,
+                        list,
+                        srow,
+                        s,
+                        state.view == MainView::Session && s.active,
+                    );
+                    y += 26.0;
                 }
             }
         }
@@ -788,7 +828,9 @@ fn draw_nav_card(
                             .contains(&query)
                     })
                     || state.agent_sessions.iter().any(|s| {
-                        wts.iter().any(|w| w.path == s.worktree) && session_matches_proj(s)
+                        s.bot_id.is_none()
+                            && wts.iter().any(|w| w.path == s.worktree)
+                            && session_matches_proj(s)
                     })
                     || state
                         .snapshot
@@ -1040,7 +1082,8 @@ fn draw_nav_card(
                             .agent_sessions
                             .iter()
                             .filter(|s| {
-                                s.worktree == wt_path
+                                s.bot_id.is_none()
+                                    && s.worktree == wt_path
                                     && (wt_name_match
                                         || s.title.to_ascii_lowercase().contains(&query)
                                         || s.backend_key.to_ascii_lowercase().contains(&query))
@@ -1068,7 +1111,10 @@ fn draw_nav_card(
                         wt_sessions.len()
                     };
                     let active_wt = state.view == MainView::Session
-                        && state.active_bot_session.is_none()
+                        && !state
+                            .agent_sessions
+                            .iter()
+                            .any(|s| s.active && s.bot_id.is_some())
                         && state.selected_worktree == Some(&wt_path);
                     let expanded = (state.expanded_worktrees.contains(&wt_path) || !query.is_empty())
                         && session_count > 0;
@@ -1354,70 +1400,17 @@ fn draw_nav_card(
                                 for s in &real_sessions {
                                     let is_active_s = active_wt && s.active;
                                     let srow = Rect::new(card.x + 8.0, sy, (card.w - 16.0).max(20.0), 24.0);
-                                    if srow.bottom() >= list.y && srow.y <= list.bottom() {
-                                        let shover = srow.contains(state.hover.0, state.hover.1);
-                                        if is_active_s || shover {
-                                            frame.rect_clipped(srow, RADIUS_ROW, p.hover, list);
-                                        }
-                                        if s.waiting {
-                                            frame.rect_clipped(Rect::new(srow.x + 6.0, srow.y + 9.0, 6.0, 6.0), 3.0, p.warning, list);
-                                        } else if s.running {
-                                            frame.rect_clipped(Rect::new(srow.x + 6.0, srow.y + 9.0, 6.0, 6.0), 3.0, p.accent, list);
-                                        } else if s.failed {
-                                            frame.rect_clipped(Rect::new(srow.x + 6.0, srow.y + 9.0, 6.0, 6.0), 3.0, p.error, list);
-                                        } else {
-                                            icons::check(frame, (srow.x + 9.0, srow.y + 12.0), 8.5, p.text_dim, list);
-                                        }
-                                        draw_client_icon(
-                                            frame,
-                                            s.backend_key,
-                                            (srow.x + 28.0, srow.y + 12.0),
-                                            13.0,
-                                            if is_active_s { p.text } else { p.text_muted },
-                                            list,
-                                        );
-                                        let show_close = shover || is_active_s;
-                                        let right_pad = if show_close { 24.0 } else { 8.0 };
-                                        let stitle = ellipsize(
-                                            frame,
-                                            &s.title,
-                                            fonts.ui_small,
-                                            (srow.w - right_pad - 42.0).max(16.0),
-                                        );
-                                        frame.text(
-                                            Font::ui(fonts.ui_small),
-                                            (srow.x + 41.0, fonts.ui_baseline(srow, fonts.ui_small)),
-                                            &stitle,
-                                            if is_active_s { p.text } else { p.text_muted },
-                                            list,
-                                        );
-                                        push_hit(
-                                            out,
-                                            srow,
-                                            list,
-                                            HitTarget::SelectAgentSession {
-                                                worktree: s.worktree.clone(),
-                                                backend_key: s.backend_key.to_owned(),
-                                                session_id: s.id.clone(),
-                                            },
-                                        );
-                                        if show_close {
-                                            let close_rect = Rect::new(srow.right() - 20.0, srow.y + 3.0, 18.0, 18.0);
-                                            draw_tiny_icon(frame, p, close_rect, state.hover, list, |f, c, col, cl| {
-                                                icons::close(f, c, 7.5, col, cl);
-                                            });
-                                            push_hit(
-                                                out,
-                                                close_rect,
-                                                list,
-                                                HitTarget::CloseAgentSession {
-                                                    worktree: s.worktree.clone(),
-                                                    backend_key: s.backend_key.to_owned(),
-                                                    session_id: s.id.clone(),
-                                                },
-                                            );
-                                        }
-                                    }
+                                    draw_thread_row(
+                                        frame,
+                                        p,
+                                        fonts,
+                                        state,
+                                        out,
+                                        list,
+                                        srow,
+                                        s,
+                                        is_active_s,
+                                    );
                                     sy += 26.0;
                                 }
                             } else {
@@ -3709,16 +3702,11 @@ fn draw_bot_context_menu(
     let mut y = card.y + 4.0;
     let items: Vec<(String, HitTarget, bool)> = {
         let mut v = Vec::new();
-        if let Some(main_s) = bot.sessions.first() {
-            v.push((
-                "打开主工作区".to_owned(),
-                HitTarget::SelectBotSession {
-                    bot_id: bot.id.clone(),
-                    session_id: main_s.id.clone(),
-                },
-                false,
-            ));
-        }
+        v.push((
+            "打开聊天".to_owned(),
+            HitTarget::OpenBot(bot.id.clone()),
+            false,
+        ));
         v.push((
             "新建会话".to_owned(),
             HitTarget::AddBotSession(bot.id.clone()),

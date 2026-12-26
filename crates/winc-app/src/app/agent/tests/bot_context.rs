@@ -19,6 +19,7 @@ fn setup_panel(backend: Backend) -> (Panel, std::rc::Rc<std::cell::RefCell<Vec<(
 #[test]
 fn bot_system_prompt_injects_only_on_first_turn_without_mutating_user_text() {
     let (mut panel, commands) = setup_panel(Backend::Codex);
+    panel.pending_bot_id = Some("bot-a".into());
     panel.pending_system_prompt = Some("你是小秘书，回答简明扼要。".into());
     panel.opening = Some(Opening {
         request: 1,
@@ -42,6 +43,8 @@ fn bot_system_prompt_injects_only_on_first_turn_without_mutating_user_text() {
         false,
     );
     assert!(panel.pending_system_prompt.is_none());
+    assert!(panel.pending_bot_id.is_none());
+    assert_eq!(panel.session_tabs()[0].bot_id.as_deref(), Some("bot-a"));
 
     panel.field.set_text("你好");
     panel.send();

@@ -125,6 +125,8 @@ pub struct ShellBotMention {
 /// 供外壳左侧导航栏只读展示的原生 `winc-agent` 会话摘要。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellAgentSession {
+    /// 所属 Bot ID，普通工作区会话为空。
+    pub bot_id: Option<String>,
     /// 会话所属工作树根目录。
     pub worktree: PathBuf,
     /// 客户端后端标识（`"codex"` / `"claude"` / `"antigravity"` / `"opencode"`）。
@@ -148,6 +150,8 @@ pub struct ShellAgentSession {
 /// 持久化后交由宿主在启动或切换工作树时恢复的原生 `winc-agent` 标签记录。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellSavedTab {
+    /// 所属 Bot ID，普通工作区会话为空。
+    pub bot_id: Option<String>,
     /// 客户端后端标识（`"codex"` / `"claude"` / `"antigravity"` / `"opencode"`）。
     pub backend_key: String,
     /// 客户端真实会话 ID。
@@ -199,6 +203,10 @@ pub enum ShellAgentAction {
     },
     /// 在指定工作树下使用指定客户端新建会话。
     NewSession {
+        /// 新会话所属 Bot。
+        bot_id: Option<String>,
+        /// 新建前需要恢复的历史标签。
+        restore: Vec<ShellSavedTab>,
         /// 工作树根目录。
         path: PathBuf,
         /// 客户端后端标识。

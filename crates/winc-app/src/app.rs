@@ -1613,11 +1613,16 @@ impl App {
                     self.close_shell_session(path, &backend_key, &session_id);
                 }
                 crate::shell::ShellAgentAction::NewSession {
+                    bot_id,
+                    restore,
                     path,
                     backend_key,
                     system_prompt,
                 } => {
-                    self.new_shell_session(path, &backend_key, system_prompt);
+                    if !restore.is_empty() {
+                        self.restore_shell_tabs(path.clone(), restore);
+                    }
+                    self.new_shell_session(path, &backend_key, system_prompt, bot_id);
                 }
                 crate::shell::ShellAgentAction::Hide => {
                     self.hide_shell_agent();

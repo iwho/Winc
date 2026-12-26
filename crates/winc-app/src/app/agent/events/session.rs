@@ -72,6 +72,7 @@ impl Panel {
                 conversation.history_trimmed = None;
                 conversation.session = session;
                 if is_new {
+                    conversation.bot_id = self.pending_bot_id.take();
                     if self.pending_system_prompt.is_some() {
                         conversation.system_prompt = self.pending_system_prompt.take();
                         conversation.system_prompt_sent = false;

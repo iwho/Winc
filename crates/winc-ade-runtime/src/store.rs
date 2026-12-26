@@ -176,6 +176,7 @@ pub fn encode_state(state: &PersistedState) -> Json {
             Json::object(vec![
                 ("worktree", Json::String(t.worktree.to_string_lossy().into_owned())),
                 ("backend", Json::String(t.backend.key().to_owned())),
+                ("botId", t.bot_id.clone().map_or(Json::Null, Json::String)),
                 ("sessionId", Json::String(t.session_id.clone())),
                 ("title", Json::String(t.title.clone())),
                 ("active", Json::Bool(t.active)),
@@ -504,6 +505,7 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
                         .and_then(Json::as_number)
                         .map_or(0, |n| n.max(0.0) as u64);
                     Some(SavedAgentTab {
+                        bot_id: item.get("botId").and_then(Json::as_str).map(str::to_owned),
                         worktree: PathBuf::from(worktree),
                         backend,
                         session_id: session_id.to_owned(),
@@ -785,6 +787,7 @@ mod tests {
                 ..UiPreferences::default()
             },
             agent_tabs: vec![SavedAgentTab {
+                bot_id: Some("bot-a".into()),
                 worktree: PathBuf::from("/repo/demo.worktrees/feat"),
                 backend: Backend::Codex,
                 session_id: "01a2b155-real-id".to_owned(),

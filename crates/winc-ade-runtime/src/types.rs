@@ -409,6 +409,8 @@ impl Default for UiPreferences {
 /// 持久化保存的原生 `winc-agent` 会话标签快照（关联真实客户端 session ID）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedAgentTab {
+    /// 所属 Bot ID，普通工作区会话为空。
+    pub bot_id: Option<String>,
     /// 所属工作树根目录。
     pub worktree: PathBuf,
     /// 客户端后端。

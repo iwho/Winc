@@ -182,12 +182,7 @@ pub enum HitTarget {
     /// 展开/折叠某个 Bot 下的子会话。
     ToggleBot(String),
     /// 打开某个 Bot 下的会话。
-    SelectBotSession {
-        /// Bot ID。
-        bot_id: String,
-        /// 子会话 ID。
-        session_id: String,
-    },
+    OpenBot(String),
     /// 展开/折叠整个 `项目` 分区。
     ToggleProjectsSection,
     /// 切换主区视图（会话 / 收件箱）。

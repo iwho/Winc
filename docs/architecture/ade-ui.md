@@ -113,7 +113,13 @@ Phase 2 extends `ShellHost` / `HostContext` / `HostActions` with:
 - `ShellAgentAction`: `OpenWorktree`, `RestoreTabs`, `OpenSession`,
   `CloseSession`, `NewSession`, `Hide`, and `Blur`. Real open `winc-agent` tabs
   (with provider `sessionId`, `backend`, `worktree`, `title`, `active`, `order`)
-  are persisted in `ade-state.json` under `agentTabs`; on restart or first
+  are persisted in `ade-state.json` under `agentTabs`. Bot chats use the same
+  thread rows and open/close actions as worktree chats. An optional `botId`
+  follows a new session from the pending panel through `SessionOpened`, saved
+  tabs and restoration. Ordinary worktree lists exclude owned tabs even when
+  several Bots share their working directory. Legacy untagged tabs in a
+  dedicated Bot Home inherit its owner. External paths remain unassigned.
+  Legacy Bot placeholder IDs are never sent to providers. On restart or first
   visit, `restore_shell_tabs` populates unloaded stubs and auto-resumes the
   active session's transcript via `Command::Resume`.
 - `ShellFileOpenSource` (`Agent`, `Tools`), `ShellHost::on_file_opened`, and
@@ -170,11 +176,10 @@ Phase 2 extends `ShellHost` / `HostContext` / `HostActions` with:
   Bots, projects, worktrees, and live/saved `agent_sessions` (auto-expanding
   matching rows), collapsible `Bots` (empty by default; collapsing hides the
   list and header buttons and renders a `>` pill plus circular Bot avatar
-  thumbnails inline to jump straight to each Bot's main workspace; `+` opens
+  thumbnails inline to open each Bot's active or newest chat; `+` opens
   the `新建 / 编辑 Bot` modal with client picker, optional system prompt, and
-  folder picker; each Bot card defaults to collapsed, clicks directly into its
-  main workspace, uses a right-side `>`/`v` chevron to toggle sub-sessions, and
-  exposes `打开主工作区` / `新建会话` / `重命名 / 编辑` / `打开 Bot 目录` /
+  folder picker; each Bot card defaults to collapsed, opens a new chat if empty, uses a right-side `>`/`v` chevron to toggle sub-sessions, and
+  exposes `打开聊天` / `新建会话` / `重命名 / 编辑` / `打开 Bot 目录` /
   `展开/收起会话列表` / `删除 Bot` via right-click context menu) and `项目` / ordered worktree
   cards (generous padding, calm neutral-gray active highlight matching Orca
   (`p.selected_inactive` with no accent border), near-zero inactive tint

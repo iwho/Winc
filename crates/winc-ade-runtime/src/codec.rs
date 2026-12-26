@@ -1249,6 +1249,7 @@ mod tests {
                 selected_worktree: Some(PathBuf::from("/repo/demo")),
             },
             agent_tabs: vec![SavedAgentTab {
+                bot_id: Some("bot-a".into()),
                 worktree: PathBuf::from("/repo/demo"),
                 backend: Backend::Antigravity,
                 session_id: "agy-1".to_owned(),

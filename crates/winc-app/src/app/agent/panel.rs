@@ -122,6 +122,8 @@ pub(crate) struct Conversation {
     pub(crate) history_trimmed: Option<(usize, usize)>,
     /// 创建顺序号，用于外壳会话标签稳定排序。
     pub(crate) order: u64,
+    /// 会话所属 Bot，独立于工作目录。
+    pub(crate) bot_id: Option<String>,
     /// 可选 Bot 系统提示词（仅在该会话首轮发送时作为独立前置上下文块注入）。
     pub(crate) system_prompt: Option<String>,
     /// 该会话是否已注入或跳过 Bot 系统提示词（恢复的历史会话或已发出首轮后置为 `true`）。
@@ -194,6 +196,7 @@ impl Conversation {
             last_used: 0,
             history_trimmed: None,
             order: 0,
+            bot_id: None,
             system_prompt: None,
             system_prompt_sent: false,
             task_dock_open: true,
@@ -691,6 +694,8 @@ pub(crate) struct Panel {
     pub(crate) usage_popover_rect: Rect,
     /// ADE 模式下正在创建/连接中的乐观占位标签顺序号（连接完成后沿用，确保不跳位）。
     pub(crate) pending_session_order: Option<u64>,
+    /// 会话所属 Bot，独立于工作目录。
+    pub(crate) pending_bot_id: Option<String>,
     /// ADE 模式下待写入下一个新建 Bot 会话的系统提示词（消费于 `SessionOpened`）。
     pub(crate) pending_system_prompt: Option<String>,
     /// 连接就绪后是否立即新建会话（而非恢复上次选中会话）。
@@ -794,6 +799,7 @@ impl Panel {
             usage_popover_open: false,
             usage_popover_rect: Rect::default(),
             pending_session_order: None,
+            pending_bot_id: None,
             pending_system_prompt: None,
             pending_new_session: false,
             auto_create_session: true,
@@ -845,6 +851,7 @@ pub(crate) fn bump_global_session_order(order: u64) {
 }
 
 pub(crate) struct SessionTabItem {
+    pub(crate) bot_id: Option<String>,
     pub(crate) backend: Backend,
     pub(crate) id: String,
     pub(crate) title: String,
@@ -877,6 +884,7 @@ impl Panel {
                     conv.session.title.clone()
                 };
                 out.push(SessionTabItem {
+                    bot_id: conv.bot_id.clone(),
                     backend: panel.backend,
                     id: id.clone(),
                     title,
@@ -894,26 +902,28 @@ impl Panel {
         }
         // 乐观占位标签：使用全局单调顺序号参与统一排序，始终排在最右侧且连接完成后不跳位。
         let max_order = items.iter().map(|i| i.order).max().unwrap_or(0);
-        let push_pending = |panel: &Panel, is_active_backend: bool, out: &mut Vec<SessionTabItem>| {
-            let creating =
-                panel.pending_new_session || panel.opening.is_some_and(|opening| opening.is_new);
-            if !creating {
-                return;
-            }
-            let title = panel.backend.name().to_owned();
-            out.push(SessionTabItem {
-                backend: panel.backend,
-                id: format!("__pending__:{}", panel.backend.key()),
-                title,
-                active: is_active_backend && panel.selected.is_none(),
-                running: panel.connection != Connection::Ready || panel.opening.is_some(),
-                waiting: false,
-                failed: false,
-                order: panel
-                    .pending_session_order
-                    .unwrap_or_else(|| max_order.saturating_add(1)),
-            });
-        };
+        let push_pending =
+            |panel: &Panel, is_active_backend: bool, out: &mut Vec<SessionTabItem>| {
+                let creating = panel.pending_new_session
+                    || panel.opening.is_some_and(|opening| opening.is_new);
+                if !creating {
+                    return;
+                }
+                let title = panel.backend.name().to_owned();
+                out.push(SessionTabItem {
+                    backend: panel.backend,
+                    bot_id: panel.pending_bot_id.clone(),
+                    id: format!("__pending__:{}", panel.backend.key()),
+                    title,
+                    active: is_active_backend && panel.selected.is_none(),
+                    running: panel.connection != Connection::Ready || panel.opening.is_some(),
+                    waiting: false,
+                    failed: false,
+                    order: panel
+                        .pending_session_order
+                        .unwrap_or_else(|| max_order.saturating_add(1)),
+                });
+            };
         push_pending(self, true, &mut items);
         for parked in self.parked_backends.values() {
             push_pending(parked, false, &mut items);
@@ -937,6 +947,8 @@ impl Panel {
             };
             target.pending_new_session = false;
             target.pending_session_order = None;
+            target.pending_bot_id = None;
+            target.pending_system_prompt = None;
             target.send_when_opened = false;
             if target.opening.is_some_and(|opening| opening.is_new) {
                 target.opening = None;

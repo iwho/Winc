@@ -893,6 +893,7 @@ impl App {
             let mut conv = Conversation::new(session);
             conv.loaded = false;
             conv.system_prompt_sent = true;
+            conv.bot_id = tab.bot_id;
             conv.order = tab.order;
             target.conversations.insert(tab.session_id.clone(), conv);
             if backend == active_backend && tab.session_id == active_tab.session_id {
@@ -1009,29 +1010,24 @@ impl App {
         worktree: PathBuf,
         backend_key: &str,
         system_prompt: Option<String>,
+        bot_id: Option<String>,
     ) {
-        let backend = backend_from_key(backend_key);
-        let cleaned_prompt = system_prompt.filter(|s| !s.trim().is_empty());
-        let same_ws = self
-            .agent
-            .as_ref()
-            .is_some_and(|p| p.workspace_root.as_ref() == Some(&worktree));
-        if !same_ws {
-            self.mount_shell_agent(worktree, Some(backend_key), cleaned_prompt.clone());
-            if let Some(panel) = &mut self.agent {
-                panel.pending_session_order = Some(next_global_session_order());
-                panel.pending_system_prompt = cleaned_prompt;
-                if panel.connection == Connection::Ready {
-                    panel.pending_retry = None;
-                    panel.new_conversation(false);
-                } else {
-                    panel.pending_new_session = true;
-                }
-            }
-            self.request_redraw();
+        if !self.agent_enabled() {
             return;
         }
-        self.start_new_session_with_backend(backend, cleaned_prompt);
+        let backend = backend_from_key(backend_key);
+        if !self
+            .agent
+            .as_ref()
+            .is_some_and(|p| p.workspace_root.as_ref() == Some(&worktree))
+        {
+            self.mount_shell_agent(worktree, Some(backend_key), None);
+        }
+        self.start_new_session_with_backend(
+            backend,
+            system_prompt.filter(|s| !s.trim().is_empty()),
+            bot_id,
+        );
     }
 
     /// 供反转控制外壳关闭指定工作树下的单个会话标签。
@@ -1074,6 +1070,7 @@ impl App {
         let push_panel = |panel: &Panel, wt: &Path, is_active_ws: bool, out: &mut Vec<crate::shell::ShellAgentSession>| {
             for item in panel.session_tabs() {
                 out.push(crate::shell::ShellAgentSession {
+                    bot_id: item.bot_id,
                     worktree: wt.to_path_buf(),
                     backend_key: item.backend.key(),
                     id: item.id,
@@ -1153,13 +1150,19 @@ impl App {
         &mut self,
         backend: Backend,
         system_prompt: Option<String>,
+        bot_id: Option<String>,
     ) {
         self.choose_agent_backend(backend);
         if let Some(panel) = &mut self.agent {
+            // 每个后端只有一个新建请求槽，不能用下一次点击覆盖在途会话的归属与提示词。
+            if panel.opening.is_some_and(|opening| opening.is_new) || panel.pending_new_session {
+                return;
+            }
             panel.client_picker_open = false;
             panel.pending_retry = None;
             panel.selected = None;
             panel.pending_session_order = Some(next_global_session_order());
+            panel.pending_bot_id = bot_id;
             panel.pending_system_prompt = system_prompt;
             panel.pending_new_session = true;
             panel.show_tab(Tab::Chat);
@@ -2059,7 +2062,7 @@ impl App {
                     None
                 }
             }) {
-                self.start_new_session_with_backend(backend, None);
+                self.start_new_session_with_backend(backend, None, None);
                 return true;
             }
             self.request_redraw();
@@ -2137,7 +2140,7 @@ impl App {
                     self.focus = Focus::Agent;
                 }
                 Hit::NewSessionWithBackend(backend) => {
-                    self.start_new_session_with_backend(backend, None);
+                    self.start_new_session_with_backend(backend, None, None);
                     return true;
                 }
                 Hit::SessionTab(backend, id) => {

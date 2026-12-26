@@ -1591,6 +1591,7 @@ fn restore_shell_tabs_populates_stubs_and_resumes_active_on_ready() {
         worktree.clone(),
         vec![
             crate::shell::ShellSavedTab {
+                bot_id: Some("bot-a".into()),
                 backend_key: "codex".to_owned(),
                 session_id: "codex-real-1".to_owned(),
                 title: "Restored Codex".to_owned(),
@@ -1598,6 +1599,7 @@ fn restore_shell_tabs_populates_stubs_and_resumes_active_on_ready() {
                 order: 10,
             },
             crate::shell::ShellSavedTab {
+                bot_id: None,
                 backend_key: "claude".to_owned(),
                 session_id: "claude-real-2".to_owned(),
                 title: "Restored Claude".to_owned(),
@@ -1605,6 +1607,22 @@ fn restore_shell_tabs_populates_stubs_and_resumes_active_on_ready() {
                 order: 20,
             },
         ],
+    );
+    let tabs = app.collect_shell_agent_sessions();
+    assert_eq!(
+        tabs.iter()
+            .find(|s| s.id == "codex-real-1")
+            .unwrap()
+            .bot_id
+            .as_deref(),
+        Some("bot-a")
+    );
+    assert!(
+        tabs.iter()
+            .find(|s| s.id == "claude-real-2")
+            .unwrap()
+            .bot_id
+            .is_none()
     );
 
     let (provider, commands, _) = RecordingProvider::new();
@@ -1796,7 +1814,7 @@ fn mount_shell_agent_does_not_auto_create_session_until_explicit_new() {
     );
 
     // Explicit + path still creates a new session immediately when Ready.
-    app.new_shell_session(worktree, "codex", None);
+    app.new_shell_session(worktree, "codex", None, None);
     assert!(
         commands
             .borrow()
@@ -1804,6 +1822,68 @@ fn mount_shell_agent_does_not_auto_create_session_until_explicit_new() {
             .any(|(_, cmd)| matches!(cmd, Command::NewSession)),
         "explicit new_shell_session (+) must create a new session"
     );
+}
+
+#[test]
+fn shell_bot_threads_keep_owner_when_sharing_a_worktree() {
+    struct TestShell;
+    impl crate::shell::ShellHost for TestShell {}
+    let (mut app, _) = test_panel(0);
+    app.shell = Some(Box::new(TestShell));
+    app.config.agent_enabled = Some(true);
+    let path = PathBuf::from("/shared");
+    let panel = app.agent.as_mut().unwrap();
+    panel.workspace_root = Some(path.clone());
+    panel.root = Some(path.clone());
+    panel.connection = Connection::Ready;
+    panel.provider = Some(Box::new(RecordingProvider::new().0));
+    panel.conversations.clear();
+    panel.selected = None;
+    for (id, owner) in [("first", Some("a")), ("second", Some("b")), ("plain", None)] {
+        app.new_shell_session(path.clone(), "codex", None, owner.map(str::to_owned));
+        let panel = app.agent.as_mut().unwrap();
+        let request = panel.opening.unwrap().request;
+        assert_eq!(
+            panel
+                .session_tabs()
+                .iter()
+                .find(|s| s.active)
+                .unwrap()
+                .bot_id
+                .as_deref(),
+            owner
+        );
+        panel.event(Event::SessionOpened(
+            request,
+            Session {
+                id: id.into(),
+                cwd: path.clone(),
+                title: id.into(),
+                model: None,
+                effort: None,
+                updated_at: None,
+            },
+            Vec::new(),
+            None,
+        ));
+    }
+    let tabs = app.collect_shell_agent_sessions();
+    assert_eq!(tabs.len(), 3);
+    for (id, owner) in [("first", Some("a")), ("second", Some("b")), ("plain", None)] {
+        assert_eq!(
+            tabs.iter().find(|s| s.id == id).unwrap().bot_id.as_deref(),
+            owner
+        );
+    }
+    app.open_shell_session(path.clone(), "codex", "first".into());
+    assert_eq!(
+        app.agent.as_ref().unwrap().selected.as_deref(),
+        Some("first")
+    );
+    app.close_shell_session(path, "codex", "second");
+    let remaining = app.collect_shell_agent_sessions();
+    assert_eq!(remaining.len(), 2);
+    assert!(!remaining.iter().any(|s| s.id == "second"));
 }
 
 #[test]
@@ -1925,6 +2005,7 @@ fn restore_shell_tabs_failed_auto_resume_does_not_create_new_session() {
     app.restore_shell_tabs(
         worktree,
         vec![crate::shell::ShellSavedTab {
+            bot_id: None,
             backend_key: "codex".to_owned(),
             session_id: "stale-id".to_owned(),
             title: "Stale".to_owned(),
