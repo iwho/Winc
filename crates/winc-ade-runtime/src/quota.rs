@@ -200,6 +200,86 @@ pub fn probe_agy_quota(executable: Option<&Path>) -> Result<AgentQuotaSnapshot, 
     parse_agy_usage_json(&text, now)
 }
 
+/// Evaluates whether a quota snapshot is exhausted, scoped by model group when applicable.
+///
+/// Buckets are evaluated per `group`: a group is exhausted when at least one bucket in that group
+/// has `remaining_pct <= 0.0` and a future `resets_at`, and its recovery time is the latest
+/// exhausted reset timestamp within that group.
+///
+/// When `model` clearly maps to a group (currently for `Backend::Antigravity`), only that group's
+/// exhaustion state is checked. Otherwise the backend is treated as exhausted only when every
+/// group is exhausted, returning the earliest group recovery countdown.
+#[must_use]
+pub fn exhausted_retry_at(
+    snap: &AgentQuotaSnapshot,
+    model: Option<&str>,
+    now: u64,
+) -> Option<String> {
+    if snap.buckets.is_empty() {
+        return None;
+    }
+
+    // Group buckets while preserving insertion order: (group_name, latest_exhausted_reset).
+    let mut groups: Vec<(&str, Option<u64>)> = Vec::new();
+    for bucket in &snap.buckets {
+        let exhausted_reset = if bucket.remaining_pct <= 0.0 {
+            bucket.resets_at.filter(|&ts| ts > now)
+        } else {
+            None
+        };
+        if let Some(entry) = groups.iter_mut().find(|(g, _)| *g == bucket.group.as_str()) {
+            if let Some(ts) = exhausted_reset {
+                entry.1 = Some(entry.1.map_or(ts, |prev| prev.max(ts)));
+            }
+        } else {
+            groups.push((bucket.group.as_str(), exhausted_reset));
+        }
+    }
+
+    // For Antigravity, scope exhaustion checks to the matching model pool when specified.
+    if snap.backend == Backend::Antigravity
+        && let Some(model_name) = model.map(str::trim).filter(|s| !s.is_empty())
+    {
+        let matched: Vec<Option<u64>> = groups
+            .iter()
+            .filter(|(group, _)| agy_model_matches_group(model_name, group))
+            .map(|(_, reset)| *reset)
+            .collect();
+        if !matched.is_empty() {
+            return matched
+                .into_iter()
+                .collect::<Option<Vec<u64>>>()
+                .and_then(|resets| resets.into_iter().min())
+                .map(|ts| format!("{} 后恢复", format_countdown(ts, now)));
+        }
+    }
+
+    // Otherwise only block when every group is exhausted; suggest the earliest recovery time.
+    let earliest_reset = groups
+        .into_iter()
+        .map(|(_, reset)| reset)
+        .collect::<Option<Vec<u64>>>()
+        .and_then(|resets| resets.into_iter().min())?;
+    Some(format!("{} 后恢复", format_countdown(earliest_reset, now)))
+}
+
+fn agy_model_matches_group(model: &str, group: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    let g = group.to_ascii_lowercase();
+    if m.contains("claude")
+        || m.contains("gpt")
+        || m.contains("opus")
+        || m.contains("sonnet")
+        || m.contains("3p")
+    {
+        g.contains("claude") || g.contains("gpt") || g.contains("3p")
+    } else if m.contains("gemini") || m.contains("orchestrator") {
+        g.contains("gemini")
+    } else {
+        false
+    }
+}
+
 /// Formats a compact countdown until `resets_at` (e.g. `"3h1m"`, `"6d12h"`, `"<1m"`, `"已重置"`).
 #[must_use]
 pub fn format_countdown(resets_at: u64, now: u64) -> String {
@@ -394,5 +474,165 @@ mod tests {
         assert_eq!(format_countdown(ts, ts - 561_600), "6d12h");
         assert_eq!(format_countdown(ts, ts - 30), "<1m");
         assert_eq!(format_countdown(ts, ts + 1), "已重置");
+    }
+
+    fn agy_dual_group_snapshot(
+        now: u64,
+        gem_weekly_pct: f64,
+        gem_5h_pct: f64,
+        gem_5h_reset: Option<u64>,
+        tp_weekly_pct: f64,
+        tp_5h_pct: f64,
+        tp_5h_reset: Option<u64>,
+    ) -> AgentQuotaSnapshot {
+        AgentQuotaSnapshot {
+            backend: Backend::Antigravity,
+            tier: None,
+            buckets: vec![
+                QuotaBucket {
+                    group: "Gemini Models".to_owned(),
+                    label: "周".to_owned(),
+                    window_minutes: 10_080,
+                    remaining_pct: gem_weekly_pct,
+                    resets_at: Some(now + 86_400),
+                    note: None,
+                },
+                QuotaBucket {
+                    group: "Gemini Models".to_owned(),
+                    label: "5h".to_owned(),
+                    window_minutes: 300,
+                    remaining_pct: gem_5h_pct,
+                    resets_at: gem_5h_reset,
+                    note: None,
+                },
+                QuotaBucket {
+                    group: "Claude and GPT models".to_owned(),
+                    label: "周".to_owned(),
+                    window_minutes: 10_080,
+                    remaining_pct: tp_weekly_pct,
+                    resets_at: Some(now + 86_400),
+                    note: None,
+                },
+                QuotaBucket {
+                    group: "Claude and GPT models".to_owned(),
+                    label: "5h".to_owned(),
+                    window_minutes: 300,
+                    remaining_pct: tp_5h_pct,
+                    resets_at: tp_5h_reset,
+                    note: None,
+                },
+            ],
+            updated_at: now,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn exhausted_retry_at_scopes_antigravity_by_group_and_model() {
+        let now = 1_798_294_400;
+        let tp_reset = now + 2 * 3_600 + 18 * 60;
+        let snap = agy_dual_group_snapshot(now, 27.0, 39.0, Some(now + 3_600), 50.0, 0.0, Some(tp_reset));
+
+        // 未指定 model 时 Gemini 组仍可用，应放行。
+        assert_eq!(exhausted_retry_at(&snap, None, now), None);
+        // 指定 Gemini / Orchestrator 模型时放行。
+        assert_eq!(exhausted_retry_at(&snap, Some("gemini-2.5-pro"), now), None);
+        assert_eq!(exhausted_retry_at(&snap, Some("Gemini Helium"), now), None);
+        assert_eq!(exhausted_retry_at(&snap, Some("Orchestrator (Neon)"), now), None);
+        // 指定 Claude / GPT 模型时命中耗尽分组并返回倒计时。
+        assert_eq!(
+            exhausted_retry_at(&snap, Some("claude-sonnet-4-5"), now),
+            Some("2h18m 后恢复".to_owned())
+        );
+        assert_eq!(
+            exhausted_retry_at(&snap, Some("Claude Sonnet 5.5"), now),
+            Some("2h18m 后恢复".to_owned())
+        );
+    }
+
+    #[test]
+    fn exhausted_retry_at_reports_earliest_group_when_all_groups_exhausted() {
+        let now = 1_798_294_400;
+        let gem_5h_reset = now + 3_600;
+        let tp_5h_reset = now + 2 * 3_600 + 18 * 60;
+        let snap = agy_dual_group_snapshot(
+            now,
+            27.0,
+            0.0,
+            Some(gem_5h_reset),
+            50.0,
+            0.0,
+            Some(tp_5h_reset),
+        );
+
+        assert_eq!(
+            exhausted_retry_at(&snap, None, now),
+            Some("1h0m 后恢复".to_owned())
+        );
+        assert_eq!(
+            exhausted_retry_at(&snap, Some("claude-opus"), now),
+            Some("2h18m 后恢复".to_owned())
+        );
+
+        // 同组内多个窗口耗尽时，该组恢复时间取最晚的 resets_at；跨组仍取最早恢复的 group。
+        let gem_both_exhausted = agy_dual_group_snapshot(
+            now,
+            0.0,
+            0.0,
+            Some(gem_5h_reset),
+            50.0,
+            0.0,
+            Some(tp_5h_reset),
+        );
+        assert_eq!(
+            exhausted_retry_at(&gem_both_exhausted, Some("gemini-pro"), now),
+            Some("1d0h 后恢复".to_owned())
+        );
+        assert_eq!(
+            exhausted_retry_at(&gem_both_exhausted, None, now),
+            Some("2h18m 后恢复".to_owned())
+        );
+    }
+
+    #[test]
+    fn exhausted_retry_at_preserves_single_group_backend_behavior() {
+        let now = 1_798_294_400;
+        let snap = AgentQuotaSnapshot {
+            backend: Backend::Codex,
+            tier: None,
+            buckets: vec![
+                QuotaBucket {
+                    group: "Codex".to_owned(),
+                    label: "5h".to_owned(),
+                    window_minutes: 300,
+                    remaining_pct: 0.0,
+                    resets_at: Some(now + 1_800),
+                    note: None,
+                },
+                QuotaBucket {
+                    group: "Codex".to_owned(),
+                    label: "周".to_owned(),
+                    window_minutes: 10_080,
+                    remaining_pct: 60.0,
+                    resets_at: Some(now + 86_400),
+                    note: None,
+                },
+            ],
+            updated_at: now,
+            error: None,
+        };
+        assert_eq!(
+            exhausted_retry_at(&snap, None, now),
+            Some("30m 后恢复".to_owned())
+        );
+
+        let empty = AgentQuotaSnapshot {
+            backend: Backend::Codex,
+            tier: None,
+            buckets: Vec::new(),
+            updated_at: now,
+            error: None,
+        };
+        assert_eq!(exhausted_retry_at(&empty, None, now), None);
     }
 }
