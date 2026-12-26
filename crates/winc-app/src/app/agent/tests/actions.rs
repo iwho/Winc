@@ -1490,9 +1490,18 @@ fn new_session_records_preferences_and_reopen_restores_via_pending_restore() {
 
 #[test]
 fn restore_shell_tabs_restores_per_session_preferences_and_falls_back_when_missing() {
+    struct TestShell;
+    impl crate::shell::ShellHost for TestShell {}
+
     let (mut app, _) = test_panel(0);
+    app.shell = Some(Box::new(TestShell));
     app.config.agent_enabled = Some(true);
     app.config.agent_executable = Some("winc-nonexistent-test-cli".to_owned());
+    let root = app
+        .agent
+        .as_ref()
+        .and_then(|p| p.root.clone())
+        .unwrap_or_else(|| PathBuf::from("/workspace"));
     if let Some(panel) = app.agent.as_mut() {
         panel.root = None;
         panel.workspace_root = None;
@@ -1503,7 +1512,6 @@ fn restore_shell_tabs_restores_per_session_preferences_and_falls_back_when_missi
         panel.provider = None;
         panel.connection = Connection::Unavailable;
     }
-    let root = PathBuf::from("/project");
     app.state.agent_permissions = PermissionMode::AutoReview;
     app.state.remember_agent_session_preferences(
         "codex:tab-a".into(),

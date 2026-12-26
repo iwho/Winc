@@ -364,7 +364,7 @@ fn codex_remembers_previous_session_model_across_new_resumed_and_reopened_sessio
         })
     );
 
-    // Switching back to s1 preserves o3 / medium and updates remembered preference to s1.
+    // Switching back to s1 preserves o3 / medium without overwriting backend defaults.
     click(&mut app, &|h| matches!(h, Hit::Show(Tab::History)));
     click(
         &mut app,
@@ -380,9 +380,23 @@ fn codex_remembers_previous_session_model_across_new_resumed_and_reopened_sessio
         app.state.agent_preferences.get("codex"),
         Some(&winc_config::AgentPreferences {
             mode: None,
-            model: Some("o3".into()),
-            effort: Some("medium".into()),
+            model: Some("gpt-5".into()),
+            effort: Some("low".into()),
         })
+    );
+    assert_eq!(
+        app.state
+            .agent_session_preferences
+            .get("codex:s1")
+            .and_then(|p| p.model.as_deref()),
+        Some("o3")
+    );
+    assert_eq!(
+        app.state
+            .agent_session_preferences
+            .get("codex:s1")
+            .and_then(|p| p.effort.as_deref()),
+        Some("medium")
     );
 
     // Queued send in s1 uses s1's pinned model & effort, not s2's.
@@ -407,7 +421,7 @@ fn codex_remembers_previous_session_model_across_new_resumed_and_reopened_sessio
                 && effort.as_deref() == Some("medium")
     )));
 
-    // Opening s3 after s1 inherits s1's o3 / medium.
+    // Opening s3 inherits the backend default gpt-5 / low (not s1's o3 / medium).
     click(&mut app, &|h| matches!(h, Hit::New));
     let s3_req = app.agent.as_ref().unwrap().opening.unwrap().request;
     events.borrow_mut().push(Event::SessionOpened(
@@ -427,11 +441,11 @@ fn codex_remembers_previous_session_model_across_new_resumed_and_reopened_sessio
     {
         let panel = app.agent.as_ref().unwrap();
         assert_eq!(panel.selected_id(), Some("s3"));
-        assert_eq!(panel.model().map(|m| m.id.as_str()), Some("o3"));
-        assert_eq!(panel.effort(), Some("medium"));
+        assert_eq!(panel.model().map(|m| m.id.as_str()), Some("gpt-5"));
+        assert_eq!(panel.effort(), Some("low"));
     }
 
-    // Resuming a historical Codex thread (even with empty turns) remembers its model & effort.
+    // Resuming a historical Codex thread keeps its own model & effort without overwriting defaults.
     app.agent.as_mut().unwrap().choose("hist-1".into());
     let hist_req = app.agent.as_ref().unwrap().opening.unwrap().request;
     events.borrow_mut().push(Event::SessionOpened(
@@ -458,7 +472,7 @@ fn codex_remembers_previous_session_model_across_new_resumed_and_reopened_sessio
         Some(&winc_config::AgentPreferences {
             mode: None,
             model: Some("gpt-5".into()),
-            effort: Some("high".into()),
+            effort: Some("low".into()),
         })
     );
 
@@ -506,7 +520,7 @@ fn codex_remembers_previous_session_model_across_new_resumed_and_reopened_sessio
     reopened.poll_agent();
     let panel = reopened.agent.as_ref().unwrap();
     assert_eq!(panel.model().map(|m| m.id.as_str()), Some("gpt-5"));
-    assert_eq!(panel.effort(), Some("high"));
+    assert_eq!(panel.effort(), Some("low"));
 }
 
 #[test]
@@ -630,16 +644,17 @@ fn acp_remembers_previous_session_model_from_history_switch_mid_session_and_defe
         },
     ]);
     app.poll_agent();
-    assert_eq!(
-        app.state.agent_preferences.get("antigravity"),
-        Some(&winc_config::AgentPreferences {
-            mode: Some("default".into()),
-            model: Some("gemini-3-flash".into()),
-            effort: Some("medium".into()),
-        })
-    );
+    assert_eq!(app.state.agent_preferences.get("antigravity"), None);
+    let s1_prefs = app
+        .state
+        .agent_session_preferences
+        .get("antigravity:s1")
+        .expect("s1 session prefs should be stored");
+    assert_eq!(s1_prefs.mode.as_deref(), Some("default"));
+    assert_eq!(s1_prefs.model.as_deref(), Some("gemini-3-flash"));
+    assert_eq!(s1_prefs.effort.as_deref(), Some("medium"));
 
-    // Mid-session server config_option_update (e.g. via /model) automatically updates memory.
+    // Mid-session server config_option_update (e.g. via /model) updates only s1's session memory.
     events.borrow_mut().extend([
         Event::SessionModes("s1".into(), modes(), Some("auto".into())),
         Event::SessionModels {
@@ -650,16 +665,17 @@ fn acp_remembers_previous_session_model_from_history_switch_mid_session_and_defe
         },
     ]);
     app.poll_agent();
-    assert_eq!(
-        app.state.agent_preferences.get("antigravity"),
-        Some(&winc_config::AgentPreferences {
-            mode: Some("auto".into()),
-            model: Some("gemini-4-neon".into()),
-            effort: Some("high".into()),
-        })
-    );
+    assert_eq!(app.state.agent_preferences.get("antigravity"), None);
+    let s1_prefs = app
+        .state
+        .agent_session_preferences
+        .get("antigravity:s1")
+        .expect("s1 session prefs should be updated");
+    assert_eq!(s1_prefs.mode.as_deref(), Some("auto"));
+    assert_eq!(s1_prefs.model.as_deref(), Some("gemini-4-neon"));
+    assert_eq!(s1_prefs.effort.as_deref(), Some("high"));
 
-    // Resuming a historical session updates remembered preference to that session's config.
+    // Resuming a historical session updates only hist-1's session memory, not s1 or backend defaults.
     commands.borrow_mut().clear();
     app.agent.as_mut().unwrap().choose("hist-1".into());
     let hist_req = app.agent.as_ref().unwrap().opening.unwrap().request;
@@ -690,33 +706,43 @@ fn acp_remembers_previous_session_model_from_history_switch_mid_session_and_defe
         cmd,
         Command::SetMode { .. } | Command::SetModel { .. } | Command::SetEffort { .. }
     )));
-    assert_eq!(
-        app.state.agent_preferences.get("antigravity"),
-        Some(&winc_config::AgentPreferences {
-            mode: Some("default".into()),
-            model: Some("gemini-3-flash".into()),
-            effort: Some("low".into()),
-        })
-    );
+    assert_eq!(app.state.agent_preferences.get("antigravity"), None);
+    let hist_prefs = app
+        .state
+        .agent_session_preferences
+        .get("antigravity:hist-1")
+        .expect("hist-1 session prefs should be stored");
+    assert_eq!(hist_prefs.mode.as_deref(), Some("default"));
+    assert_eq!(hist_prefs.model.as_deref(), Some("gemini-3-flash"));
+    assert_eq!(hist_prefs.effort.as_deref(), Some("low"));
 
-    // Switching back to loaded s1 remembers s1's config again.
+    // Switching back to loaded s1 keeps s1's config without overwriting hist-1 or backend defaults.
     click(&mut app, &|h| matches!(h, Hit::Show(Tab::History)));
     click(
         &mut app,
         &|h| matches!(h, Hit::ChooseSession(_, id) if id == "s1"),
     );
-    assert_eq!(
-        app.state.agent_preferences.get("antigravity"),
-        Some(&winc_config::AgentPreferences {
+    assert_eq!(app.state.agent_preferences.get("antigravity"), None);
+    let s1_prefs = app
+        .state
+        .agent_session_preferences
+        .get("antigravity:s1")
+        .expect("s1 session prefs should remain intact");
+    assert_eq!(s1_prefs.mode.as_deref(), Some("auto"));
+    assert_eq!(s1_prefs.model.as_deref(), Some("gemini-4-neon"));
+    assert_eq!(s1_prefs.effort.as_deref(), Some("high"));
+
+    // Reopen Winc with backend defaults and send a prompt before a session opens: send waits until restore finishes.
+    let mut reopened = blank_app(false);
+    reopened.state = winc_config::State::parse(&app.state.to_json());
+    reopened.state.agent_preferences.insert(
+        "antigravity".into(),
+        winc_config::AgentPreferences {
             mode: Some("auto".into()),
             model: Some("gemini-4-neon".into()),
             effort: Some("high".into()),
-        })
+        },
     );
-
-    // Reopen Winc and send a prompt before a session opens: send waits until restore finishes.
-    let mut reopened = blank_app(false);
-    reopened.state = winc_config::State::parse(&app.state.to_json());
     reopened.toggle_agent();
     reopened.choose_agent_backend(Backend::Antigravity);
     let reopened_cmds = Rc::new(RefCell::new(Vec::new()));

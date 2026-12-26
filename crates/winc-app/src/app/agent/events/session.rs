@@ -348,6 +348,7 @@ impl Panel {
                 let mut apply_model = None;
                 let mut apply_effort = None;
                 let mut trigger_deferred_send = false;
+                let mut should_record = false;
                 let mut effective_model = current_model.clone();
                 let mut effective_effort = current_effort.clone();
                 if let Some(conv) = self.conversations.get_mut(&session) {
@@ -421,6 +422,12 @@ impl Panel {
 
                     effective_model.clone_from(&conv.model);
                     effective_effort.clone_from(&conv.effort);
+                    should_record = apply_model.is_none()
+                        && apply_effort.is_none()
+                        && conv.pending_restore.model.is_none()
+                        && conv.pending_restore.awaiting_model.is_none()
+                        && conv.pending_restore.effort.is_none()
+                        && conv.pending_restore.awaiting_effort.is_none();
 
                     if is_selected_session
                         && conv.pending_restore.send_after_restore
@@ -429,6 +436,9 @@ impl Panel {
                         conv.pending_restore.send_after_restore = false;
                         trigger_deferred_send = true;
                     }
+                }
+                if should_record {
+                    self.record_conversation_session_preferences(&session);
                 }
                 if !is_selected_session && self.selected.is_none() && update_catalog {
                     self.default_model = effective_model;

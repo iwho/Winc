@@ -462,6 +462,7 @@ impl Panel {
             Event::SessionModes(session, modes, current) => {
                 let mut apply_mode = None;
                 let mut trigger_deferred_send = false;
+                let mut should_record = false;
                 let is_selected = self.selected.as_deref() == Some(session.as_str());
                 if let Some(conv) = self.conversations.get_mut(&session) {
                     conv.modes = modes;
@@ -497,6 +498,10 @@ impl Panel {
                             conv.mode = Some(expected);
                         }
                     }
+                    should_record = !self.plan_only
+                        && apply_mode.is_none()
+                        && conv.pending_restore.mode.is_none()
+                        && conv.pending_restore.awaiting_mode.is_none();
                     if is_selected
                         && conv.pending_restore.send_after_restore
                         && !conv.pending_restore.has_pending_work()
@@ -504,6 +509,9 @@ impl Panel {
                         conv.pending_restore.send_after_restore = false;
                         trigger_deferred_send = true;
                     }
+                }
+                if should_record {
+                    self.record_conversation_session_preferences(&session);
                 }
                 if let Some(mode) = apply_mode {
                     if let Some(req_id) = self.submit(Command::SetMode {
