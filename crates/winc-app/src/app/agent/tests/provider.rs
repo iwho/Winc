@@ -1570,6 +1570,127 @@ fn status_bar_switches_to_force_retry_button_when_stalled() {
 }
 
 #[test]
+fn stall_state_relaxes_idle_timeout_while_tool_is_active() {
+    assert_eq!(
+        effective_idle_timeout(Duration::from_secs(180), false),
+        Duration::from_secs(180)
+    );
+    assert_eq!(
+        effective_idle_timeout(Duration::from_secs(180), true),
+        ACTIVE_TOOL_IDLE_MIN_TIMEOUT
+    );
+    assert_eq!(
+        effective_idle_timeout(Duration::from_secs(600), true),
+        Duration::from_secs(1200)
+    );
+    assert_eq!(
+        effective_idle_timeout(Duration::from_secs(1200), true),
+        ACTIVE_TOOL_IDLE_MAX_TIMEOUT
+    );
+    assert_eq!(
+        effective_idle_timeout(Duration::from_secs(2400), true),
+        Duration::from_secs(2400)
+    );
+
+    let (mut app, turn) = test_panel(0);
+    let panel = app.agent.as_mut().unwrap();
+    panel.event(Event::TurnStarted(None, turn.clone()));
+    let base = Duration::from_secs(180);
+    let started = panel.current().unwrap().last_activity.unwrap();
+    assert!(!panel.current().unwrap().has_active_tool());
+    assert_eq!(panel.next_stall_wake(started, Some(base)), Some(started + base));
+    assert_eq!(panel.stall_state(started + base, Some(base)), Some(StallReason::Idle));
+
+    let cmd = Item {
+        id: "cmd-1".into(),
+        kind: ItemKind::Command,
+        text: "cargo test --workspace".into(),
+        output: String::new(),
+        files: Vec::new(),
+        file_stats: Vec::new(),
+        status: "in_progress".into(),
+        cwd: None,
+        exit_code: None,
+        duration_ms: None,
+    };
+    panel.event(Event::Item(turn.clone(), cmd.clone(), false));
+    let tool_started = panel.current().unwrap().last_activity.unwrap();
+    assert!(panel.current().unwrap().has_active_tool());
+    assert_eq!(panel.stall_state(tool_started + base, Some(base)), None);
+    assert_eq!(
+        panel.stall_state(
+            tool_started + ACTIVE_TOOL_IDLE_MIN_TIMEOUT - Duration::from_secs(1),
+            Some(base)
+        ),
+        None
+    );
+    assert_eq!(
+        panel.next_stall_wake(tool_started, Some(base)),
+        Some(tool_started + ACTIVE_TOOL_IDLE_MIN_TIMEOUT)
+    );
+    assert_eq!(
+        panel.stall_state(tool_started + ACTIVE_TOOL_IDLE_MIN_TIMEOUT, Some(base)),
+        Some(StallReason::Idle)
+    );
+    assert_eq!(
+        panel.stall_state(tool_started + ACTIVE_TOOL_IDLE_MIN_TIMEOUT, None),
+        None
+    );
+
+    // 工具完成后恢复按基础阈值判定静默。
+    let mut cmd_done = cmd;
+    cmd_done.status = "completed".into();
+    panel.event(Event::Item(turn, cmd_done, true));
+    let finished = panel.current().unwrap().last_activity.unwrap();
+    assert!(!panel.current().unwrap().has_active_tool());
+    assert_eq!(
+        panel.next_stall_wake(finished, Some(base)),
+        Some(finished + base)
+    );
+    assert_eq!(
+        panel.stall_state(finished + base, Some(base)),
+        Some(StallReason::Idle)
+    );
+}
+
+#[test]
+fn force_reconnect_does_not_auto_send_with_active_tool() {
+    let (mut app, turn) = test_panel(0);
+    let (provider, commands, _) = RecordingProvider::new();
+    let panel = app.agent.as_mut().unwrap();
+    panel.provider = Some(Box::new(provider));
+    panel.field.set_text("Run long build");
+    panel.send();
+    let send_id = commands
+        .borrow()
+        .iter()
+        .find_map(|(id, cmd)| matches!(cmd, Command::Send { .. }).then_some(*id))
+        .expect("initial send");
+    panel.event(Event::TurnStarted(Some(send_id), turn.clone()));
+    panel.event(Event::Item(
+        turn,
+        Item {
+            id: "cmd-long".into(),
+            kind: ItemKind::Command,
+            text: "cargo build --release".into(),
+            output: String::new(),
+            files: Vec::new(),
+            file_stats: Vec::new(),
+            status: "in_progress".into(),
+            cwd: None,
+            exit_code: None,
+            duration_ms: None,
+        },
+        false,
+    ));
+    // 即使标记为尚无文本输出，只要存在活跃工具调用也不应自动重发。
+    panel.current_mut().unwrap().turn_has_output = false;
+
+    panel.prepare_force_reconnect();
+    assert!(panel.pending_retry.as_ref().is_some_and(|r| !r.auto_send));
+}
+
+#[test]
 fn restore_shell_tabs_populates_stubs_and_resumes_active_on_ready() {
     struct TestShell;
     impl crate::shell::ShellHost for TestShell {}
