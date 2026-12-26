@@ -196,6 +196,7 @@ pub struct WincAdeShell {
     wt_input_project: Option<PathBuf>,
     visible_worktrees: BTreeMap<PathBuf, Vec<PathBuf>>,
     expanded_worktrees: BTreeSet<PathBuf>,
+    auto_expanded_running: BTreeSet<PathBuf>,
     wt_menu_project: Option<PathBuf>,
     wt_client_picker: Option<(PathBuf, PathBuf)>,
     client_picker_open: bool,
@@ -393,6 +394,7 @@ impl WincAdeShell {
             wt_input_project: None,
             visible_worktrees,
             expanded_worktrees: BTreeSet::new(),
+            auto_expanded_running: BTreeSet::new(),
             wt_menu_project: None,
             wt_client_picker: None,
             client_picker_open: false,
@@ -779,6 +781,7 @@ impl WincAdeShell {
                 }
                 for path in removed {
                     self.expanded_worktrees.remove(&path);
+                    self.auto_expanded_running.remove(&path);
                     if self
                         .wt_client_picker
                         .as_ref()
@@ -1160,8 +1163,13 @@ impl WincAdeShell {
                 self.save_visible_worktrees(&repo);
             }
             HitTarget::ToggleWorktreeSessions(wt_path) => {
-                if self.expanded_worktrees.contains(&wt_path) {
-                    self.expanded_worktrees.remove(&wt_path);
+                if self
+                    .expanded_worktrees
+                    .iter()
+                    .any(|p| draw::same_path(p, &wt_path))
+                {
+                    self.expanded_worktrees
+                        .retain(|p| !draw::same_path(p, &wt_path));
                 } else {
                     self.expanded_worktrees.insert(wt_path);
                 }
@@ -2250,6 +2258,11 @@ impl ShellHost for WincAdeShell {
         self.flush_pending_dispatches(ctx);
         self.poll_host_dispatches(ctx.agent_sessions);
         let display_sessions = self.build_display_sessions(ctx.agent_sessions);
+        sync_auto_expanded_worktrees(
+            &mut self.expanded_worktrees,
+            &mut self.auto_expanded_running,
+            &display_sessions,
+        );
         let active_worktree = self.selected_worktree.as_deref().filter(|_| {
             self.view == MainView::Session
                 && !ctx
@@ -2804,6 +2817,35 @@ fn poll_host_dispatches_on(
     }
 }
 
+/// 当工作树出现运行中或等待中的会话时自动展开一次，且用户手动折叠后不会在同一轮运行期间被强行弹回。
+fn sync_auto_expanded_worktrees(
+    expanded_worktrees: &mut BTreeSet<PathBuf>,
+    auto_expanded_running: &mut BTreeSet<PathBuf>,
+    sessions: &[ShellAgentSession],
+) {
+    let active_worktrees: Vec<&Path> = sessions
+        .iter()
+        .filter(|s| s.bot_id.is_none() && (s.running || s.waiting))
+        .map(|s| s.worktree.as_path())
+        .collect();
+    auto_expanded_running
+        .retain(|wt| active_worktrees.iter().any(|active| draw::same_path(wt, active)));
+    for wt in active_worktrees {
+        if !auto_expanded_running
+            .iter()
+            .any(|seen| draw::same_path(seen, wt))
+        {
+            auto_expanded_running.insert(wt.to_path_buf());
+            if !expanded_worktrees
+                .iter()
+                .any(|open| draw::same_path(open, wt))
+            {
+                expanded_worktrees.insert(wt.to_path_buf());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3350,5 +3392,58 @@ mod tests {
             "plain failed must not trigger fallback"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_expand_running_worktree_once_and_respects_manual_collapse() {
+        let mut expanded = BTreeSet::new();
+        let mut auto_expanded = BTreeSet::new();
+        let wt = PathBuf::from("G:/code/Winc.worktrees/ade-task");
+        let running_session = ShellAgentSession {
+            bot_id: None,
+            dispatch_id: Some("d-1".to_owned()),
+            worktree: wt.clone(),
+            backend_key: "codex",
+            id: "t-1".to_owned(),
+            title: "task".to_owned(),
+            active: false,
+            selected_in_worktree: false,
+            running: true,
+            waiting: false,
+            failed: false,
+            error_code: None,
+            retry_at: None,
+            completed_at: None,
+            order: 1,
+        };
+
+        // 首次出现 running 会话时自动展开。
+        sync_auto_expanded_worktrees(
+            &mut expanded,
+            &mut auto_expanded,
+            std::slice::from_ref(&running_session),
+        );
+        assert!(expanded.contains(&wt));
+        assert!(auto_expanded.contains(&wt));
+
+        // 用户手动收起后，只要该轮任务仍在运行，就不会被强行弹回。
+        expanded.remove(&wt);
+        sync_auto_expanded_worktrees(
+            &mut expanded,
+            &mut auto_expanded,
+            std::slice::from_ref(&running_session),
+        );
+        assert!(!expanded.contains(&wt));
+        assert!(auto_expanded.contains(&wt));
+
+        // 任务全部完成后清理 auto_expanded 记录，下一轮新任务可再次自动展开。
+        let mut idle_session = running_session.clone();
+        idle_session.running = false;
+        sync_auto_expanded_worktrees(&mut expanded, &mut auto_expanded, &[idle_session]);
+        assert!(!auto_expanded.contains(&wt));
+        assert!(!expanded.contains(&wt));
+
+        sync_auto_expanded_worktrees(&mut expanded, &mut auto_expanded, &[running_session]);
+        assert!(expanded.contains(&wt));
     }
 }

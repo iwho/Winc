@@ -1034,6 +1034,41 @@ impl Panel {
             |panel: &Panel, is_active_backend: bool, out: &mut Vec<SessionTabItem>| {
                 let creating = panel.pending_new_session
                     || panel.opening.is_some_and(|opening| opening.is_new);
+                let base_order = panel
+                    .pending_session_order
+                    .unwrap_or_else(|| max_order.saturating_add(1));
+                if !panel.dispatch_queue.is_empty() {
+                    for (idx, dispatch) in panel.dispatch_queue.iter().enumerate() {
+                        let title = if dispatch.title.trim().is_empty() {
+                            panel.backend.name().to_owned()
+                        } else {
+                            dispatch.title.clone()
+                        };
+                        out.push(SessionTabItem {
+                            backend: panel.backend,
+                            bot_id: None,
+                            dispatch_id: Some(dispatch.dispatch_id.clone()),
+                            id: format!(
+                                "__pending__:{}:dispatch:{}",
+                                panel.backend.key(),
+                                dispatch.dispatch_id
+                            ),
+                            title,
+                            active: is_active_backend
+                                && panel.selected.is_none()
+                                && idx == 0
+                                && creating,
+                            running: true,
+                            waiting: false,
+                            failed: false,
+                            error_code: None,
+                            retry_at: None,
+                            completed_at: None,
+                            order: base_order.saturating_add(idx as u64),
+                        });
+                    }
+                    return;
+                }
                 if !creating {
                     return;
                 }
@@ -1051,9 +1086,7 @@ impl Panel {
                     error_code: None,
                     retry_at: None,
                     completed_at: None,
-                    order: panel
-                        .pending_session_order
-                        .unwrap_or_else(|| max_order.saturating_add(1)),
+                    order: base_order,
                 });
             };
         push_pending(self, true, &mut items);
@@ -1077,6 +1110,25 @@ impl Panel {
             } else {
                 self.parked_backends.get_mut(&backend)?
             };
+            let dispatch_prefix = format!("__pending__:{}:dispatch:", backend.key());
+            if let Some(dispatch_id) = id.strip_prefix(&dispatch_prefix) {
+                let was_head = target
+                    .dispatch_queue
+                    .front()
+                    .is_some_and(|d| d.dispatch_id == dispatch_id);
+                target
+                    .dispatch_queue
+                    .retain(|d| d.dispatch_id != dispatch_id);
+                if was_head && target.dispatch_opening {
+                    target.dispatch_opening = false;
+                    if target.opening.is_some_and(|opening| opening.is_new) {
+                        target.opening = None;
+                    }
+                    target.pending_new_session = false;
+                    target.pending_session_order = None;
+                }
+                return None;
+            }
             target.pending_new_session = false;
             target.pending_session_order = None;
             target.pending_bot_id = None;

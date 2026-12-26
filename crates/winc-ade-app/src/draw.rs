@@ -89,6 +89,32 @@ pub struct PendingWorktreeRemoval {
     pub check: Option<WorktreeCheckSummary>,
 }
 
+/// 判断两个工作区路径是否指向同一目录（兼容 Windows 大小写与斜杠差异）。
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let normalize = |p: &Path| {
+            p.to_string_lossy()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase()
+        };
+        let na = normalize(a);
+        let nb = normalize(b);
+        !na.is_empty() && na == nb
+    }
+    #[cfg(not(windows))]
+    {
+        let normalize = |p: &Path| p.to_string_lossy().trim_end_matches('/').to_owned();
+        let na = normalize(a);
+        let nb = normalize(b);
+        !na.is_empty() && na == nb
+    }
+}
+
 /// 绘制一帧所需的只读视图状态。
 pub struct DrawState<'a> {
     /// 当前计算好的布局。
@@ -1291,7 +1317,7 @@ fn draw_nav_card(
                             .iter()
                             .filter(|s| {
                                 s.bot_id.is_none()
-                                    && s.worktree == wt_path
+                                    && same_path(&s.worktree, &wt_path)
                                     && (wt_name_match
                                         || s.title.to_ascii_lowercase().contains(&query)
                                         || s.backend_key.to_ascii_lowercase().contains(&query))
@@ -1308,7 +1334,7 @@ fn draw_nav_card(
                             .snapshot
                             .sessions
                             .iter()
-                            .filter(|s| s.worktree_path == wt_path)
+                            .filter(|s| same_path(&s.worktree_path, &wt_path))
                             .collect()
                     } else {
                         Vec::new()
@@ -1319,7 +1345,10 @@ fn draw_nav_card(
                         wt_sessions.len()
                     };
                     let active_wt = state.active_worktree == Some(wt_path.as_path());
-                    let expanded = (state.expanded_worktrees.contains(&wt_path)
+                    let expanded = (state
+                        .expanded_worktrees
+                        .iter()
+                        .any(|p| same_path(p, &wt_path))
                         || !query.is_empty())
                         && session_count > 0;
                     let card_h = if expanded {
@@ -4967,5 +4996,22 @@ mod tests {
             + BOT_MODAL_ACTIONS_H;
         assert!((modal_h - actions_bottom - BOT_MODAL_BOTTOM_PAD).abs() < 0.01);
         assert!(modal_h > 438.0);
+    }
+
+    #[test]
+    fn same_path_handles_slashes_and_case() {
+        assert!(same_path(
+            Path::new("G:/code/Winc.worktrees/ade-fix"),
+            Path::new("G:\\code\\Winc.worktrees\\ade-fix\\")
+        ));
+        #[cfg(windows)]
+        assert!(same_path(
+            Path::new("g:\\code\\winc.worktrees\\ade-fix"),
+            Path::new("G:/code/Winc.worktrees/ADE-FIX")
+        ));
+        assert!(!same_path(
+            Path::new("G:/code/Winc.worktrees/ade-fix-1"),
+            Path::new("G:/code/Winc.worktrees/ade-fix-2")
+        ));
     }
 }
