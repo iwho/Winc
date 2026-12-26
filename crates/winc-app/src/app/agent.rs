@@ -1364,8 +1364,23 @@ impl App {
             by_backend
                 .entry(key)
                 .and_modify(|existing| {
-                    if existing.windows.is_empty() && has_limits {
-                        existing.windows = windows.clone();
+                    if has_limits {
+                        let existing_min = existing
+                            .windows
+                            .iter()
+                            .map(|w| w.remaining)
+                            .reduce(f64::min);
+                        let new_min = windows.iter().map(|w| w.remaining).reduce(f64::min);
+                        let should_replace = match (existing_min, new_min) {
+                            (None, Some(_)) => true,
+                            (Some(old), Some(new)) => {
+                                new < old || (new == old && windows.len() > existing.windows.len())
+                            }
+                            _ => false,
+                        };
+                        if should_replace {
+                            existing.windows = windows.clone();
+                        }
                     }
                     if existing.tier.is_none() && tier.is_some() {
                         existing.tier = tier.clone();
@@ -1723,10 +1738,8 @@ impl App {
         let stall_changed = current_stall != panel.last_stall;
         panel.last_stall = current_stall;
         let stall_wake = panel.next_stall_wake(now, stall_timeout);
-        let quota_wake = if panel.shown
-            && panel.connection == Connection::Ready
-            && panel.backend == Backend::Codex
-        {
+        let quota_wake =
+            if panel.connection == Connection::Ready && panel.backend == Backend::Codex {
             let due = panel.rate_limits_refresh.unwrap_or(now);
             if now >= due {
                 if panel.rate_limits_request.is_none() {

@@ -20,7 +20,7 @@ use winc_ade_runtime::{
     PermissionMode, QuotaBucket, RuntimeClient, RuntimeCommand, RuntimeConfig, RuntimeEvent,
     RuntimeSnapshot, SavedAgentTab, SessionRecord, UiPreferences, WorktreeRecord, ade_state_path,
     backend_from_key, build_bot_context_with_workspaces, default_bots_root, default_discovery_path,
-    ensure_bot_home, format_window_label, probe_agy_quota,
+    ensure_bot_home, format_window_label, probe_agy_quota, probe_codex_quota,
 };
 use winc_app::shell::{
     EventFlow, FrameMeta, HostContext, ShellAgentAction, ShellAgentSession, ShellFactory,
@@ -243,6 +243,11 @@ pub struct WincAdeShell {
     agy_last_probe_at: Option<Instant>,
     agy_probe_tx: mpsc::Sender<Result<AgentQuotaSnapshot, String>>,
     agy_probe_rx: mpsc::Receiver<Result<AgentQuotaSnapshot, String>>,
+    codex_quota_cache: Option<AgentQuotaSnapshot>,
+    codex_probe_in_flight: bool,
+    codex_last_probe_at: Option<Instant>,
+    codex_probe_tx: mpsc::Sender<Result<AgentQuotaSnapshot, String>>,
+    codex_probe_rx: mpsc::Receiver<Result<AgentQuotaSnapshot, String>>,
     last_git_panel_cut: f32,
     /// 待下发给宿主 `winc-app` 创建真实 thread 的派工记录队列。
     pending_dispatches: std::collections::VecDeque<winc_ade_runtime::DispatchRecord>,
@@ -367,6 +372,7 @@ impl WincAdeShell {
             .unwrap_or(0)
             + 1;
         let (agy_probe_tx, agy_probe_rx) = mpsc::channel();
+        let (codex_probe_tx, codex_probe_rx) = mpsc::channel();
         Self {
             wake,
             runtime,
@@ -442,6 +448,11 @@ impl WincAdeShell {
             agy_last_probe_at: None,
             agy_probe_tx,
             agy_probe_rx,
+            codex_quota_cache: None,
+            codex_probe_in_flight: false,
+            codex_last_probe_at: None,
+            codex_probe_tx,
+            codex_probe_rx,
             last_git_panel_cut: 0.0,
             pending_dispatches: std::collections::VecDeque::new(),
             active_host_dispatches: BTreeMap::new(),
@@ -1300,6 +1311,7 @@ impl WincAdeShell {
                 self.quota_popover_open = !self.quota_popover_open;
                 if self.quota_popover_open {
                     self.maybe_spawn_agy_quota_probe(ctx.agent_sessions, false);
+                    self.maybe_spawn_codex_quota_probe(ctx.agent_quotas, false);
                 }
             }
             HitTarget::CloseQuotaPopover => {
@@ -1307,6 +1319,7 @@ impl WincAdeShell {
             }
             HitTarget::RefreshAgentQuotas => {
                 self.maybe_spawn_agy_quota_probe(ctx.agent_sessions, true);
+                self.maybe_spawn_codex_quota_probe(ctx.agent_quotas, true);
             }
             HitTarget::ConsumeOverlay => {}
             HitTarget::SelectView(view) => {
@@ -2279,7 +2292,9 @@ impl ShellHost for WincAdeShell {
         self.last_frame_bg = ctx.palette.frame_bg;
         self.last_git_panel_cut = ctx.git.panel_cut;
         let _ = self.drain_agy_quota_probe();
+        let _ = self.drain_codex_quota_probe();
         self.maybe_spawn_agy_quota_probe(ctx.agent_sessions, false);
+        self.maybe_spawn_codex_quota_probe(ctx.agent_quotas, false);
         let client_order = Backend::ordered(ctx.agent_client_order);
         let next_quotas = self.build_connected_quotas(ctx.agent_sessions, ctx.agent_quotas, client_order);
         if next_quotas != self.last_quota_snapshots {
@@ -2380,7 +2395,7 @@ impl ShellHost for WincAdeShell {
             active_worktree,
             agent_quotas: &self.last_quota_snapshots,
             quota_popover_open: self.quota_popover_open,
-            quota_refreshing: self.agy_probe_in_flight,
+            quota_refreshing: self.agy_probe_in_flight || self.codex_probe_in_flight,
             client_order,
             now_secs: now_secs(),
         };
@@ -2415,7 +2430,7 @@ impl ShellHost for WincAdeShell {
             self.last_quota_anchor_rect,
             self.hover,
             &self.last_quota_snapshots,
-            self.agy_probe_in_flight,
+            self.agy_probe_in_flight || self.codex_probe_in_flight,
             now_secs(),
         );
     }
@@ -2493,6 +2508,66 @@ impl WincAdeShell {
         });
     }
 
+    fn drain_codex_quota_probe(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(res) = self.codex_probe_rx.try_recv() {
+            self.codex_probe_in_flight = false;
+            match res {
+                Ok(snap) => {
+                    self.codex_quota_cache = Some(snap);
+                }
+                Err(err) => {
+                    let existing_buckets = self
+                        .codex_quota_cache
+                        .as_ref()
+                        .map(|s| s.buckets.clone())
+                        .unwrap_or_default();
+                    self.codex_quota_cache = Some(AgentQuotaSnapshot {
+                        backend: Backend::Codex,
+                        tier: None,
+                        buckets: existing_buckets,
+                        updated_at: now_secs(),
+                        error: Some(err),
+                    });
+                }
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    fn maybe_spawn_codex_quota_probe(
+        &mut self,
+        host_quotas: &[winc_app::shell::ShellAgentQuota],
+        force: bool,
+    ) {
+        if self.codex_probe_in_flight {
+            return;
+        }
+        let host_has_live = host_quotas
+            .iter()
+            .any(|q| q.backend_key == Backend::Codex.key() && !q.windows.is_empty());
+        if !force && host_has_live {
+            return;
+        }
+        let due = force
+            || self
+                .codex_last_probe_at
+                .is_none_or(|t| t.elapsed() >= AGY_QUOTA_REFRESH_INTERVAL);
+        if !due {
+            return;
+        }
+        self.codex_probe_in_flight = true;
+        self.codex_last_probe_at = Some(Instant::now());
+        let tx = self.codex_probe_tx.clone();
+        let wake = self.wake.clone();
+        std::thread::spawn(move || {
+            let result = probe_codex_quota(None);
+            let _ = tx.send(result);
+            wake.wake();
+        });
+    }
+
     fn build_connected_quotas(
         &self,
         sessions: &[ShellAgentSession],
@@ -2507,6 +2582,13 @@ impl WincAdeShell {
             if !q.windows.is_empty() || q.tier.is_some() {
                 connected.insert(q.backend_key);
             }
+        }
+        if self
+            .codex_quota_cache
+            .as_ref()
+            .is_some_and(|s| !s.buckets.is_empty())
+        {
+            connected.insert(Backend::Codex.key());
         }
         let now = now_secs();
         let mut out = Vec::new();
@@ -2533,6 +2615,12 @@ impl WincAdeShell {
                         note: None,
                     })
                     .collect();
+                if buckets.is_empty()
+                    && backend == Backend::Codex
+                    && let Some(cached) = &self.codex_quota_cache
+                {
+                    buckets = cached.buckets.clone();
+                }
                 buckets.sort_by_key(|b| b.window_minutes);
                 out.push(AgentQuotaSnapshot {
                     backend,
@@ -2541,6 +2629,10 @@ impl WincAdeShell {
                     updated_at: now,
                     error: None,
                 });
+            } else if backend == Backend::Codex
+                && let Some(cached) = &self.codex_quota_cache
+            {
+                out.push(cached.clone());
             } else {
                 out.push(AgentQuotaSnapshot {
                     backend,

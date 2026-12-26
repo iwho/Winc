@@ -200,15 +200,209 @@ pub fn probe_agy_quota(executable: Option<&Path>) -> Result<AgentQuotaSnapshot, 
     parse_agy_usage_json(&text, now)
 }
 
+/// Probe timeout for `codex app-server` `account/rateLimits/read`.
+const CODEX_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Parses a JSON-RPC `account/rateLimits/read` response (or raw result object) into an
+/// [`AgentQuotaSnapshot`] for [`Backend::Codex`].
+///
+/// # Errors
+///
+/// Returns a short error message when the JSON is malformed or contains a JSON-RPC error.
+pub fn parse_codex_rate_limits_json(raw: &str, now: u64) -> Result<AgentQuotaSnapshot, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty codex rateLimits output".to_owned());
+    }
+    let root = Json::parse(trimmed).ok_or_else(|| "invalid codex rateLimits JSON".to_owned())?;
+    if let Some(err) = root.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(Json::as_str)
+            .unwrap_or("codex rateLimits error");
+        return Err(msg.to_owned());
+    }
+    let result = root.get("result").unwrap_or(&root);
+    let bucket_obj = result
+        .get("rateLimitsByLimitId")
+        .and_then(|m| m.get("codex"))
+        .or_else(|| result.get("rateLimits"));
+    let Some(bucket_obj) = bucket_obj else {
+        return Ok(AgentQuotaSnapshot {
+            backend: Backend::Codex,
+            tier: None,
+            buckets: Vec::new(),
+            updated_at: now,
+            error: None,
+        });
+    };
+
+    let mut buckets = Vec::new();
+    for key in ["primary", "secondary"] {
+        let Some(window) = bucket_obj.get(key) else {
+            continue;
+        };
+        let Some(used_pct) = window.get("usedPercent").and_then(|v| match v {
+            Json::Number(n) => Some(*n),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let Some(window_minutes) = window.get("windowDurationMins").and_then(|v| match v {
+            Json::Number(n) if *n >= 0.0 => Some(*n as u64),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let resets_at = window
+            .get("resetsAt")
+            .and_then(|v| match v {
+                Json::Number(n) if *n >= 0.0 => Some(*n as u64),
+                _ => None,
+            })
+            .filter(|&ts| ts >= MIN_VALID_RESET_EPOCH);
+        let label = match window_minutes {
+            300 => "5h".to_owned(),
+            10_080 => "周".to_owned(),
+            m if m >= 1440 && m % 1440 == 0 => format!("{}d", m / 1440),
+            m if m >= 60 && m % 60 == 0 => format!("{}h", m / 60),
+            m => format!("{m}m"),
+        };
+        buckets.push(QuotaBucket {
+            group: "Codex".to_owned(),
+            label,
+            window_minutes,
+            remaining_pct: (100.0 - used_pct).clamp(0.0, 100.0),
+            resets_at,
+            note: None,
+        });
+    }
+    buckets.sort_by_key(|b| b.window_minutes);
+    Ok(AgentQuotaSnapshot {
+        backend: Backend::Codex,
+        tier: None,
+        buckets,
+        updated_at: now,
+        error: None,
+    })
+}
+
+/// Probes Codex quota via `codex app-server` `account/rateLimits/read` (non-billed metadata query).
+///
+/// # Errors
+///
+/// Returns a short error message when `codex` cannot be launched, times out, or returns invalid JSON.
+pub fn probe_codex_quota(executable: Option<&Path>) -> Result<AgentQuotaSnapshot, String> {
+    use std::io::{BufRead, BufReader, Write};
+
+    let program = executable
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("codex"));
+    let mut cmd = Command::new(program);
+    cmd.arg("app-server")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to launch codex: {e}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "missing codex stdin".to_owned())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "missing codex stdout".to_owned())?;
+
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"winc\",\"title\":\"Winc\",\"version\":\"1\"}}}\n";
+    let initialized = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n";
+    let rate_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"account/rateLimits/read\",\"params\":{}}\n";
+
+    let cleanup = |mut child: std::process::Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+
+    if let Err(e) = stdin.write_all(init_req.as_bytes()).and_then(|_| stdin.flush()) {
+        cleanup(child);
+        return Err(format!("codex initialize write failed: {e}"));
+    }
+
+    let deadline = Instant::now() + CODEX_PROBE_TIMEOUT;
+    let mut init_ok = false;
+    let rate_line = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            cleanup(child);
+            return Err("codex rateLimits timed out".to_owned());
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(line) => {
+                let Some(val) = Json::parse(line.trim()) else {
+                    continue;
+                };
+                let id = val.get("id").and_then(|v| match v {
+                    Json::Number(n) => Some(*n as i64),
+                    _ => None,
+                });
+                if id == Some(1) && !init_ok {
+                    init_ok = true;
+                    if let Err(e) = stdin
+                        .write_all(initialized.as_bytes())
+                        .and_then(|_| stdin.write_all(rate_req.as_bytes()))
+                        .and_then(|_| stdin.flush())
+                    {
+                        cleanup(child);
+                        return Err(format!("codex rateLimits write failed: {e}"));
+                    }
+                } else if id == Some(2) {
+                    break line;
+                }
+            }
+            Err(_) => {
+                cleanup(child);
+                return Err("codex rateLimits timed out".to_owned());
+            }
+        }
+    };
+
+    drop(stdin);
+    cleanup(child);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    parse_codex_rate_limits_json(&rate_line, now)
+}
+
 /// Evaluates whether a quota snapshot is exhausted, scoped by model group when applicable.
 ///
 /// Buckets are evaluated per `group`: a group is exhausted when at least one bucket in that group
-/// has `remaining_pct <= 0.0` and a future `resets_at`, and its recovery time is the latest
-/// exhausted reset timestamp within that group.
+/// has `remaining_pct <= 0.0` and either has a future `resets_at` or omits `resets_at` altogether.
+/// A bucket with `resets_at <= now` is treated as stale (already reset). A group's recovery time
+/// is the latest known future `resets_at` within that group (or `None` when omitted).
 ///
 /// When `model` clearly maps to a group (currently for `Backend::Antigravity`), only that group's
 /// exhaustion state is checked. Otherwise the backend is treated as exhausted only when every
-/// group is exhausted, returning the earliest group recovery countdown.
+/// group is exhausted, returning the earliest group recovery countdown (or `"恢复时间未知"` when
+/// no reset timestamp is available).
 #[must_use]
 pub fn exhausted_retry_at(
     snap: &AgentQuotaSnapshot,
@@ -219,48 +413,57 @@ pub fn exhausted_retry_at(
         return None;
     }
 
-    // Group buckets while preserving insertion order: (group_name, latest_exhausted_reset).
-    let mut groups: Vec<(&str, Option<u64>)> = Vec::new();
+    // Group buckets while preserving insertion order:
+    // outer Some = exhausted, inner Some(ts) = latest known future reset timestamp.
+    let mut groups: Vec<(&str, Option<Option<u64>>)> = Vec::new();
     for bucket in &snap.buckets {
-        let exhausted_reset = if bucket.remaining_pct <= 0.0 {
-            bucket.resets_at.filter(|&ts| ts > now)
+        let exhausted = if bucket.remaining_pct <= 0.0 {
+            match bucket.resets_at {
+                Some(ts) if ts > now => Some(Some(ts)),
+                Some(_) => None,
+                None => Some(None),
+            }
         } else {
             None
         };
         if let Some(entry) = groups.iter_mut().find(|(g, _)| *g == bucket.group.as_str()) {
-            if let Some(ts) = exhausted_reset {
-                entry.1 = Some(entry.1.map_or(ts, |prev| prev.max(ts)));
+            if let Some(reset) = exhausted {
+                entry.1 = Some(match (entry.1, reset) {
+                    (Some(Some(prev)), Some(ts)) => Some(prev.max(ts)),
+                    (Some(Some(prev)), None) => Some(prev),
+                    (_, next) => next,
+                });
             }
         } else {
-            groups.push((bucket.group.as_str(), exhausted_reset));
+            groups.push((bucket.group.as_str(), exhausted));
         }
     }
+
+    let format_exhausted = |states: Vec<Option<Option<u64>>>| -> Option<String> {
+        let exhausted_groups: Vec<Option<u64>> = states.into_iter().collect::<Option<_>>()?;
+        if let Some(earliest_reset) = exhausted_groups.into_iter().flatten().min() {
+            Some(format!("{} 后恢复", format_countdown(earliest_reset, now)))
+        } else {
+            Some("恢复时间未知".to_owned())
+        }
+    };
 
     // For Antigravity, scope exhaustion checks to the matching model pool when specified.
     if snap.backend == Backend::Antigravity
         && let Some(model_name) = model.map(str::trim).filter(|s| !s.is_empty())
     {
-        let matched: Vec<Option<u64>> = groups
+        let matched: Vec<Option<Option<u64>>> = groups
             .iter()
             .filter(|(group, _)| agy_model_matches_group(model_name, group))
-            .map(|(_, reset)| *reset)
+            .map(|(_, state)| *state)
             .collect();
         if !matched.is_empty() {
-            return matched
-                .into_iter()
-                .collect::<Option<Vec<u64>>>()
-                .and_then(|resets| resets.into_iter().min())
-                .map(|ts| format!("{} 后恢复", format_countdown(ts, now)));
+            return format_exhausted(matched);
         }
     }
 
     // Otherwise only block when every group is exhausted; suggest the earliest recovery time.
-    let earliest_reset = groups
-        .into_iter()
-        .map(|(_, reset)| reset)
-        .collect::<Option<Vec<u64>>>()
-        .and_then(|resets| resets.into_iter().min())?;
-    Some(format!("{} 后恢复", format_countdown(earliest_reset, now)))
+    format_exhausted(groups.into_iter().map(|(_, state)| state).collect())
 }
 
 fn agy_model_matches_group(model: &str, group: &str) -> bool {
@@ -634,5 +837,62 @@ mod tests {
             error: None,
         };
         assert_eq!(exhausted_retry_at(&empty, None, now), None);
+    }
+
+    #[test]
+    fn exhausted_retry_at_blocks_zero_remaining_without_reset_time_and_skips_stale_reset() {
+        let now = 1_798_294_400;
+        let no_reset = AgentQuotaSnapshot {
+            backend: Backend::Codex,
+            tier: None,
+            buckets: vec![QuotaBucket {
+                group: "Codex".to_owned(),
+                label: "5h".to_owned(),
+                window_minutes: 300,
+                remaining_pct: 0.0,
+                resets_at: None,
+                note: None,
+            }],
+            updated_at: now,
+            error: None,
+        };
+        assert_eq!(
+            exhausted_retry_at(&no_reset, None, now),
+            Some("恢复时间未知".to_owned())
+        );
+
+        let stale_reset = AgentQuotaSnapshot {
+            backend: Backend::Codex,
+            tier: None,
+            buckets: vec![QuotaBucket {
+                group: "Codex".to_owned(),
+                label: "5h".to_owned(),
+                window_minutes: 300,
+                remaining_pct: 0.0,
+                resets_at: Some(now - 60),
+                note: None,
+            }],
+            updated_at: now,
+            error: None,
+        };
+        assert_eq!(exhausted_retry_at(&stale_reset, None, now), None);
+    }
+
+    #[test]
+    fn parse_codex_rate_limits_json_reads_zero_and_missing_reset() {
+        let now = 1_798_294_400;
+        let raw = r#"{"jsonrpc":"2.0","id":2,"result":{"rateLimitsByLimitId":{"codex":{"primary":{"usedPercent":100,"windowDurationMins":300,"resetsAt":null},"secondary":{"usedPercent":40,"windowDurationMins":10080,"resetsAt":1798380800}}}}}"#;
+        let snap = parse_codex_rate_limits_json(raw, now).expect("valid codex json");
+        assert_eq!(snap.backend, Backend::Codex);
+        assert_eq!(snap.buckets.len(), 2);
+        assert_eq!(snap.buckets[0].label, "5h");
+        assert!((snap.buckets[0].remaining_pct - 0.0).abs() < 0.001);
+        assert_eq!(snap.buckets[0].resets_at, None);
+        assert_eq!(snap.buckets[1].label, "周");
+        assert!((snap.buckets[1].remaining_pct - 60.0).abs() < 0.001);
+        assert_eq!(
+            exhausted_retry_at(&snap, None, now),
+            Some("恢复时间未知".to_owned())
+        );
     }
 }

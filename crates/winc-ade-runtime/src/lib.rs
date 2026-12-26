@@ -32,7 +32,7 @@ pub use ipc::{
 };
 pub use quota::{
     AgentQuotaSnapshot, QuotaBucket, format_countdown, format_window_label, parse_agy_usage_json,
-    parse_iso8601_utc, probe_agy_quota,
+    parse_codex_rate_limits_json, parse_iso8601_utc, probe_agy_quota, probe_codex_quota,
 };
 pub use store::{PersistedState, STATE_SCHEMA_VERSION, ade_state_path, load_state, save_state};
 pub use transport::{
