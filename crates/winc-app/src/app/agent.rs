@@ -907,6 +907,8 @@ impl App {
                     p.standalone = false;
                     p.shown = true;
                     p.auto_create_session = false;
+                    p.permissions = self.state.agent_permissions;
+                    p.apply_saved_preferences(&self.state);
                     Box::new(p)
                 });
                 &mut **entry
@@ -925,6 +927,26 @@ impl App {
             conv.system_prompt_sent = true;
             conv.bot_id = tab.bot_id;
             conv.order = tab.order;
+            conv.permissions = target.permissions;
+            conv.skip_permissions = target.antigravity_skip_permissions;
+            let pref_key = format!("{}:{}", backend.key(), tab.session_id);
+            if let Some(saved) = self.state.agent_session_preferences.get(&pref_key) {
+                if let Some(permissions) = saved.permissions {
+                    conv.permissions = permissions;
+                }
+                if let Some(skip_permissions) = saved.skip_permissions {
+                    conv.skip_permissions = skip_permissions;
+                }
+                if !target.plan_only && saved.mode.is_some() {
+                    conv.mode.clone_from(&saved.mode);
+                }
+                if saved.model.is_some() {
+                    conv.model.clone_from(&saved.model);
+                }
+                if saved.effort.is_some() {
+                    conv.effort.clone_from(&saved.effort);
+                }
+            }
             target.conversations.insert(tab.session_id.clone(), conv);
             if backend == active_backend && tab.session_id == active_tab.session_id {
                 target.selected = Some(tab.session_id);
@@ -2215,8 +2237,9 @@ impl App {
             }) {
                 match hit {
                     Hit::SetPermissions(mode) => {
-                        panel.permissions = mode;
+                        panel.choose_permissions(mode);
                         self.update_state(move |state| state.agent_permissions = mode);
+                        self.persist_agent_preferences();
                     }
                     Hit::ToggleAntigravitySkipPermissions => {
                         panel.antigravity_skip_permissions = !panel.antigravity_skip_permissions;
@@ -2919,12 +2942,28 @@ impl App {
 
     pub(in crate::app) fn sync_agent_preferences(&mut self) {
         let sync_panel = |panel: &mut Panel, state: &winc_config::State| {
-            if !panel.preferences_dirty {
-                panel.apply_saved_preferences(state);
+            let saved = panel.saved_preferences.clone();
+            let default_model = panel.default_model.clone();
+            let default_effort = panel.default_effort.clone();
+            let dirty = panel.preferences_dirty;
+            panel.apply_saved_preferences(state);
+            if dirty {
+                panel.saved_preferences = saved;
+                panel.default_model = default_model;
+                panel.default_effort = default_effort;
+                panel.preferences_dirty = true;
             }
             for parked in panel.parked_backends.values_mut() {
-                if !parked.preferences_dirty {
-                    parked.apply_saved_preferences(state);
+                let saved = parked.saved_preferences.clone();
+                let default_model = parked.default_model.clone();
+                let default_effort = parked.default_effort.clone();
+                let dirty = parked.preferences_dirty;
+                parked.apply_saved_preferences(state);
+                if dirty {
+                    parked.saved_preferences = saved;
+                    parked.default_model = default_model;
+                    parked.default_effort = default_effort;
+                    parked.preferences_dirty = true;
                 }
             }
         };
@@ -2935,13 +2974,19 @@ impl App {
 
     pub(in crate::app) fn persist_agent_preferences(&mut self) {
         let mut updates = Vec::new();
+        let mut session_updates = Vec::new();
         let collect =
-            |panel: &mut Panel, updates: &mut Vec<(String, winc_config::AgentPreferences)>| {
+            |panel: &mut Panel,
+             updates: &mut Vec<(String, winc_config::AgentPreferences)>,
+             session_updates: &mut Vec<(String, winc_config::AgentSessionPreferences)>| {
                 if std::mem::take(&mut panel.preferences_dirty) {
                     updates.push((
                         panel.backend.key().to_owned(),
                         panel.saved_preferences.clone(),
                     ));
+                }
+                for (key, prefs) in std::mem::take(&mut panel.dirty_session_preferences) {
+                    session_updates.push((key, prefs));
                 }
                 for parked in panel.parked_backends.values_mut() {
                     if std::mem::take(&mut parked.preferences_dirty) {
@@ -2950,12 +2995,15 @@ impl App {
                             parked.saved_preferences.clone(),
                         ));
                     }
+                    for (key, prefs) in std::mem::take(&mut parked.dirty_session_preferences) {
+                        session_updates.push((key, prefs));
+                    }
                 }
             };
         if let Some(panel) = &mut self.agent {
-            collect(panel, &mut updates);
+            collect(panel, &mut updates, &mut session_updates);
         }
-        if updates.is_empty() {
+        if updates.is_empty() && session_updates.is_empty() {
             return;
         }
         self.update_state(move |state| {
@@ -2965,6 +3013,9 @@ impl App {
                 } else {
                     state.agent_preferences.insert(key, prefs);
                 }
+            }
+            for (key, prefs) in session_updates {
+                state.remember_agent_session_preferences(key, prefs);
             }
         });
         self.sync_agent_preferences();

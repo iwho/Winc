@@ -95,7 +95,16 @@ impl Panel {
                     conversation.system_prompt_sent = true;
                 }
                 let mut defer_send = false;
+                let saved_session_prefs = if is_new {
+                    None
+                } else {
+                    self.saved_session_preferences
+                        .get(&format!("{}:{key}", self.backend.key()))
+                        .cloned()
+                };
                 if is_new {
+                    conversation.permissions = self.permissions;
+                    conversation.skip_permissions = self.antigravity_skip_permissions;
                     if self.backend == Backend::Codex {
                         let seed_model = self
                             .saved_preferences
@@ -143,7 +152,86 @@ impl Panel {
                             ..PendingRestore::default()
                         };
                     }
+                } else if let Some(saved) = saved_session_prefs {
+                    if let Some(permissions) = saved.permissions {
+                        conversation.permissions = permissions;
+                    } else if !is_existing {
+                        conversation.permissions = self.permissions;
+                    }
+                    if let Some(skip_permissions) = saved.skip_permissions {
+                        conversation.skip_permissions = skip_permissions;
+                    } else if !is_existing {
+                        conversation.skip_permissions = self.antigravity_skip_permissions;
+                    }
+                    if self.backend == Backend::Codex {
+                        conversation.pending_restore = PendingRestore::default();
+                        if let Some(seed_model) = saved.model.as_deref() {
+                            let seed_effort = saved.effort.as_deref();
+                            if !self.catalog.models.is_empty() && self.catalog.model_cursor.is_none()
+                            {
+                                conversation.model =
+                                    sessions::resolve_model(&self.catalog.models, Some(seed_model), None)
+                                        .map(|model| model.id.clone());
+                                conversation.effort = sessions::resolve_effort(
+                                    &self.catalog.models,
+                                    Some(seed_model),
+                                    seed_effort,
+                                    None,
+                                    None,
+                                )
+                                .map(str::to_owned);
+                            } else {
+                                conversation.model = Some(seed_model.to_owned());
+                                conversation.effort = seed_effort.map(str::to_owned);
+                            }
+                        } else if let Some(seed_effort) = saved.effort {
+                            conversation.effort = Some(seed_effort);
+                        } else if conversation.model.is_none()
+                            && conversation.session.model.is_some()
+                        {
+                            conversation.model = conversation.session.model.clone();
+                            conversation.effort = conversation.session.effort.clone();
+                        }
+                    } else {
+                        let preferred_mode = if self.plan_only {
+                            None
+                        } else {
+                            saved.mode
+                        };
+                        if let Some(mode) = &preferred_mode {
+                            conversation.mode = Some(mode.clone());
+                        }
+                        if let Some(model) = &saved.model {
+                            conversation.model = Some(model.clone());
+                        }
+                        if let Some(effort) = &saved.effort {
+                            conversation.effort = Some(effort.clone());
+                        }
+                        let has_restore = preferred_mode.is_some()
+                            || saved.model.is_some()
+                            || saved.effort.is_some();
+                        defer_send = send && has_restore;
+                        conversation.pending_restore = if has_restore {
+                            PendingRestore {
+                                mode: preferred_mode,
+                                model: saved.model,
+                                effort: saved.effort,
+                                send_after_restore: defer_send,
+                                ..PendingRestore::default()
+                            }
+                        } else {
+                            PendingRestore::default()
+                        };
+                        if conversation.model.is_none() && conversation.session.model.is_some() {
+                            conversation.model = conversation.session.model.clone();
+                            conversation.effort = conversation.session.effort.clone();
+                        }
+                    }
                 } else {
+                    if !is_existing {
+                        conversation.permissions = self.permissions;
+                        conversation.skip_permissions = self.antigravity_skip_permissions;
+                    }
                     conversation.pending_restore = PendingRestore::default();
                     if conversation.model.is_none() && conversation.session.model.is_some() {
                         conversation.model = conversation.session.model.clone();
@@ -193,6 +281,9 @@ impl Panel {
                             conversation.finished = Some(turn.key);
                         }
                     }
+                }
+                if is_new {
+                    self.record_conversation_session_preferences(&key);
                 }
                 if is_preload {
                     self.limit_transcripts();
@@ -339,9 +430,7 @@ impl Panel {
                         trigger_deferred_send = true;
                     }
                 }
-                if is_selected_session {
-                    self.remember_active_preferences();
-                } else if self.selected.is_none() && update_catalog {
+                if !is_selected_session && self.selected.is_none() && update_catalog {
                     self.default_model = effective_model;
                     self.default_effort = effective_effort;
                 }

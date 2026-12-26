@@ -505,9 +505,6 @@ impl Panel {
                         trigger_deferred_send = true;
                     }
                 }
-                if is_selected {
-                    self.remember_active_preferences();
-                }
                 if let Some(mode) = apply_mode {
                     if let Some(req_id) = self.submit(Command::SetMode {
                         session: session.clone(),

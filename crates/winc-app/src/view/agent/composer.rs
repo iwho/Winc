@@ -159,7 +159,7 @@ pub(super) fn draw_composer(
             t!("agent-side-plan-unavailable").into()
         }
     } else if native_controls {
-        std::borrow::Cow::Borrowed(permission_label(panel.permissions))
+        std::borrow::Cow::Borrowed(permission_label(panel.current_permissions()))
     } else if panel.backend == Backend::Antigravity && panel.antigravity_skip_permissions {
         std::borrow::Cow::Borrowed(t!("agent-antigravity-skip-permissions"))
     } else {
@@ -224,7 +224,7 @@ pub(super) fn draw_composer(
     };
     let full_access = !follow_up
         && !panel.plan_only
-        && ((native_controls && panel.permissions == PermissionMode::FullAccess)
+        && ((native_controls && panel.current_permissions() == PermissionMode::FullAccess)
             || (panel.backend == Backend::Antigravity && panel.antigravity_skip_permissions));
     let shield_gutter = 15.0;
     let permission_width = if has_permissions {

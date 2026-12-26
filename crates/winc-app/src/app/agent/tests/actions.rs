@@ -1191,3 +1191,381 @@ fn history_tab_merges_all_clients_sorts_by_updated_at_and_routes_cross_client_ac
         Command::Resume(id) if id == "claude-new"
     )));
 }
+
+#[test]
+fn session_preferences_isolate_tabs_and_do_not_clobber_defaults_on_select() {
+    let (mut app, _) = test_panel(0);
+    let (provider, commands, _) = RecordingProvider::new();
+    {
+        let panel = app.agent.as_mut().unwrap();
+        panel.backend = Backend::Codex;
+        panel.provider = Some(Box::new(provider));
+        panel.connection = Connection::Ready;
+        panel.conversations.insert(
+            "s1".into(),
+            Conversation::new(Session {
+                id: "s1".into(),
+                cwd: PathBuf::from("/project"),
+                title: "One".into(),
+                model: None,
+                effort: None,
+                updated_at: None,
+            }),
+        );
+        panel.conversations.insert(
+            "s2".into(),
+            Conversation::new(Session {
+                id: "s2".into(),
+                cwd: PathBuf::from("/project"),
+                title: "Two".into(),
+                model: None,
+                effort: None,
+                updated_at: None,
+            }),
+        );
+
+        panel.select("s1".into());
+        panel.choose_permissions(PermissionMode::FullAccess);
+        panel.choose_model("model-a".into());
+        panel.choose_effort("high".into());
+
+        panel.select("s2".into());
+        panel.choose_permissions(PermissionMode::Ask);
+        panel.choose_model("model-b".into());
+        panel.choose_effort("low".into());
+
+        // Switching back to s1 must not clobber defaults (which stay at s2's latest explicit choice)
+        // or contaminate s2's per-session record.
+        panel.select("s1".into());
+        assert_eq!(panel.current_permissions(), PermissionMode::FullAccess);
+        assert_eq!(panel.conversations["s1"].model.as_deref(), Some("model-a"));
+        assert_eq!(panel.conversations["s1"].effort.as_deref(), Some("high"));
+        assert_eq!(panel.conversations["s2"].permissions, PermissionMode::Ask);
+        assert_eq!(panel.conversations["s2"].model.as_deref(), Some("model-b"));
+        assert_eq!(panel.conversations["s2"].effort.as_deref(), Some("low"));
+        assert_eq!(panel.default_model.as_deref(), Some("model-b"));
+        assert_eq!(panel.default_effort.as_deref(), Some("low"));
+        assert_eq!(panel.saved_preferences.model.as_deref(), Some("model-b"));
+        assert_eq!(panel.saved_preferences.effort.as_deref(), Some("low"));
+
+        panel.field.set_text("hello s1");
+        panel.send();
+        panel.select("s2".into());
+        panel.field.set_text("hello s2");
+        panel.send();
+    }
+    app.persist_agent_preferences();
+
+    let sent_permissions: Vec<(String, PermissionMode)> = commands
+        .borrow()
+        .iter()
+        .filter_map(|(_, cmd)| match cmd {
+            Command::Send {
+                session,
+                permissions,
+                ..
+            } => Some((session.clone(), *permissions)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sent_permissions,
+        vec![
+            ("s1".into(), PermissionMode::FullAccess),
+            ("s2".into(), PermissionMode::Ask),
+        ]
+    );
+    assert_eq!(
+        app.state
+            .agent_session_preferences
+            .get("codex:s1")
+            .and_then(|p| p.permissions),
+        Some(PermissionMode::FullAccess)
+    );
+    assert_eq!(
+        app.state
+            .agent_session_preferences
+            .get("codex:s2")
+            .and_then(|p| p.permissions),
+        Some(PermissionMode::Ask)
+    );
+}
+
+#[test]
+fn new_session_records_preferences_and_reopen_restores_via_pending_restore() {
+    let (mut app, _) = test_panel(0);
+    let (codex_provider, _, _) = RecordingProvider::new();
+    {
+        let panel = app.agent.as_mut().unwrap();
+        panel.backend = Backend::Codex;
+        panel.provider = Some(Box::new(codex_provider));
+        panel.connection = Connection::Ready;
+        panel.permissions = PermissionMode::AutoReview;
+        panel.default_model = Some("gpt-5".into());
+        panel.default_effort = Some("medium".into());
+        panel.saved_preferences = winc_config::AgentPreferences {
+            mode: None,
+            model: Some("gpt-5".into()),
+            effort: Some("medium".into()),
+        };
+        panel.opening = Some(Opening {
+            request: 42,
+            send: false,
+            is_new: true,
+        });
+        panel.event(Event::SessionOpened(
+            42,
+            Session {
+                id: "codex-new".into(),
+                cwd: PathBuf::from("/project"),
+                title: String::new(),
+                model: None,
+                effort: None,
+                updated_at: None,
+            },
+            Vec::new(),
+            None,
+        ));
+    }
+    app.persist_agent_preferences();
+    assert_eq!(
+        app.state
+            .agent_session_preferences
+            .get("codex:codex-new")
+            .and_then(|p| p.permissions),
+        Some(PermissionMode::AutoReview)
+    );
+
+    // ACP existing session restore: dispatches SetMode / SetModel / SetEffort asynchronously.
+    let (acp_provider, acp_cmds, _) = RecordingProvider::new();
+    {
+        let panel = app.agent.as_mut().unwrap();
+        panel.backend = Backend::Claude;
+        panel.provider = Some(Box::new(acp_provider));
+        panel.connection = Connection::Ready;
+        panel.saved_session_preferences.insert(
+            "claude:ses-saved".into(),
+            winc_config::AgentSessionPreferences {
+                mode: Some("plan".into()),
+                model: Some("sonnet".into()),
+                effort: Some("high".into()),
+                permissions: None,
+                skip_permissions: None,
+                updated: 100,
+            },
+        );
+        panel.opening = Some(Opening {
+            request: 51,
+            send: false,
+            is_new: false,
+        });
+        panel.event(Event::SessionOpened(
+            51,
+            Session {
+                id: "ses-saved".into(),
+                cwd: PathBuf::from("/project"),
+                title: "Saved".into(),
+                model: Some("haiku".into()),
+                effort: Some("low".into()),
+                updated_at: None,
+            },
+            Vec::new(),
+            None,
+        ));
+        assert_eq!(
+            panel.conversations["ses-saved"].mode.as_deref(),
+            Some("plan")
+        );
+        assert_eq!(
+            panel.conversations["ses-saved"].model.as_deref(),
+            Some("sonnet")
+        );
+        assert_eq!(
+            panel.conversations["ses-saved"].effort.as_deref(),
+            Some("high")
+        );
+        panel.event(Event::SessionModes(
+            "ses-saved".into(),
+            vec![
+                ModeOption {
+                    id: "default".into(),
+                    name: "Default".into(),
+                    description: String::new(),
+                },
+                ModeOption {
+                    id: "plan".into(),
+                    name: "Plan".into(),
+                    description: String::new(),
+                },
+            ],
+            Some("default".into()),
+        ));
+        panel.event(Event::SessionModels {
+            session: "ses-saved".into(),
+            models: vec![
+                winc_agent::Model {
+                    id: "haiku".into(),
+                    name: "Haiku".into(),
+                    efforts: vec!["low".into()],
+                    default_effort: Some("low".into()),
+                    is_default: false,
+                },
+                winc_agent::Model {
+                    id: "sonnet".into(),
+                    name: "Sonnet".into(),
+                    efforts: vec!["low".into(), "high".into()],
+                    default_effort: Some("low".into()),
+                    is_default: false,
+                },
+            ],
+            current_model: Some("haiku".into()),
+            current_effort: Some("low".into()),
+        });
+        panel.event(Event::SessionModels {
+            session: "ses-saved".into(),
+            models: vec![
+                winc_agent::Model {
+                    id: "haiku".into(),
+                    name: "Haiku".into(),
+                    efforts: vec!["low".into()],
+                    default_effort: Some("low".into()),
+                    is_default: false,
+                },
+                winc_agent::Model {
+                    id: "sonnet".into(),
+                    name: "Sonnet".into(),
+                    efforts: vec!["low".into(), "high".into()],
+                    default_effort: Some("low".into()),
+                    is_default: false,
+                },
+            ],
+            current_model: Some("sonnet".into()),
+            current_effort: Some("low".into()),
+        });
+
+        // Existing session without saved preferences keeps backend-reported values.
+        panel.opening = Some(Opening {
+            request: 52,
+            send: false,
+            is_new: false,
+        });
+        panel.event(Event::SessionOpened(
+            52,
+            Session {
+                id: "ses-unrecorded".into(),
+                cwd: PathBuf::from("/project"),
+                title: "Fresh".into(),
+                model: Some("haiku".into()),
+                effort: Some("low".into()),
+                updated_at: None,
+            },
+            Vec::new(),
+            None,
+        ));
+        assert_eq!(
+            panel.conversations["ses-unrecorded"].model.as_deref(),
+            Some("haiku")
+        );
+        assert_eq!(
+            panel.conversations["ses-unrecorded"].effort.as_deref(),
+            Some("low")
+        );
+        assert!(!panel.conversations["ses-unrecorded"].pending_restore.has_pending_work());
+    }
+
+    let cmds = acp_cmds.borrow();
+    assert!(cmds.iter().any(|(_, c)| matches!(
+        c,
+        Command::SetMode { session, mode } if session == "ses-saved" && mode == "plan"
+    )));
+    assert!(cmds.iter().any(|(_, c)| matches!(
+        c,
+        Command::SetModel { session, model } if session == "ses-saved" && model == "sonnet"
+    )));
+    assert!(cmds.iter().any(|(_, c)| matches!(
+        c,
+        Command::SetEffort { session, effort } if session == "ses-saved" && effort == "high"
+    )));
+}
+
+#[test]
+fn restore_shell_tabs_restores_per_session_preferences_and_falls_back_when_missing() {
+    let (mut app, _) = test_panel(0);
+    app.config.agent_enabled = Some(true);
+    app.config.agent_executable = Some("winc-nonexistent-test-cli".to_owned());
+    if let Some(panel) = app.agent.as_mut() {
+        panel.root = None;
+        panel.workspace_root = None;
+        panel.selected_worktree = None;
+        panel.conversations.clear();
+        panel.parked_backends.clear();
+        panel.selected = None;
+        panel.provider = None;
+        panel.connection = Connection::Unavailable;
+    }
+    let root = PathBuf::from("/project");
+    app.state.agent_permissions = PermissionMode::AutoReview;
+    app.state.remember_agent_session_preferences(
+        "codex:tab-a".into(),
+        winc_config::AgentSessionPreferences {
+            permissions: Some(PermissionMode::FullAccess),
+            model: Some("model-a".into()),
+            effort: Some("high".into()),
+            updated: 1,
+            ..winc_config::AgentSessionPreferences::default()
+        },
+    );
+    app.state.remember_agent_session_preferences(
+        "codex:tab-b".into(),
+        winc_config::AgentSessionPreferences {
+            permissions: Some(PermissionMode::Ask),
+            model: Some("model-b".into()),
+            effort: Some("low".into()),
+            updated: 2,
+            ..winc_config::AgentSessionPreferences::default()
+        },
+    );
+    app.restore_shell_tabs(
+        root,
+        vec![
+            crate::shell::ShellSavedTab {
+                session_id: "tab-a".into(),
+                backend_key: "codex".into(),
+                title: "A".into(),
+                bot_id: None,
+                order: 1,
+                active: true,
+            },
+            crate::shell::ShellSavedTab {
+                session_id: "tab-b".into(),
+                backend_key: "codex".into(),
+                title: "B".into(),
+                bot_id: None,
+                order: 2,
+                active: false,
+            },
+            crate::shell::ShellSavedTab {
+                session_id: "tab-c".into(),
+                backend_key: "codex".into(),
+                title: "C".into(),
+                bot_id: None,
+                order: 3,
+                active: false,
+            },
+        ],
+    );
+    let panel = app.agent.as_ref().unwrap();
+    assert_eq!(
+        panel.conversations["tab-a"].permissions,
+        PermissionMode::FullAccess
+    );
+    assert_eq!(panel.conversations["tab-a"].model.as_deref(), Some("model-a"));
+    assert_eq!(panel.conversations["tab-a"].effort.as_deref(), Some("high"));
+    assert_eq!(panel.conversations["tab-b"].permissions, PermissionMode::Ask);
+    assert_eq!(panel.conversations["tab-b"].model.as_deref(), Some("model-b"));
+    assert_eq!(panel.conversations["tab-b"].effort.as_deref(), Some("low"));
+    assert_eq!(
+        panel.conversations["tab-c"].permissions,
+        PermissionMode::AutoReview
+    );
+}
