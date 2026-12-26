@@ -1,7 +1,7 @@
 # Winc ADE Runtime Architecture
 
-This document defines the Phase 1 headless runtime contract for `winc-ade-runtime`
-and its shell wiring in `winc-ade-app`.
+This document defines the headless runtime contract for `winc-ade-runtime`
+and its shell wiring in `winc-ade-app` (Phase 1–6).
 
 ## Boundary and ownership
 
@@ -99,10 +99,15 @@ updates the session status.
 - Single-file diff patches are bounded by `MAX_DIFF_BYTES` (512 KiB) and
   truncated on UTF-8 character boundaries with `truncated = true`.
 
-## Deferred to later phases
+## Deferred / optional future work
 
-- Personal Harness (`Recall` / `LearnQueue`) hooks are deferred to Phase 2/3.
-- Interactive UI migration is documented in
-  `docs/architecture/ade-ui.md` (Phase 2).
-- Hunk-level accept/revert, inline diff comments, and `TurnCheckpoint` rollback
-  are outside Phase 1.
+Phase 0–6 are complete and form a self-contained desktop build. The following
+items are intentionally deferred until a concrete daily-use need arises:
+
+- Auto-spawning `winc-aded` by default and moving the mounted `winc-agent`
+  backend pool out of the GUI process (today `winc-aded` stays opt-in via
+  `WINC_ADE_DAEMON=1`, while classic `winc-agent` chats run in-process).
+- Migrating loopback TCP IPC to Windows Named Pipe / Unix Domain Socket.
+- Inline diff comments and `TurnCheckpoint` rollback (native hunk-level
+  accept/revert is already reused via `DiffView`, and Bot Personal Harness
+  isolation is documented in `docs/architecture/ade-ui.md`).

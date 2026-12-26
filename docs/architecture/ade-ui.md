@@ -195,6 +195,11 @@ Phase 2 extends `ShellHost` / `HostContext` / `HostActions` with:
 
 ## Deferred / TODO
 
-- Default auto-spawn of `winc-aded` (currently opt-in via `WINC_ADE_DAEMON=1`
-  with automatic fallback to `InProcessTransport`) and native Windows Named
-  Pipe / Unix Domain Socket transport migration remain future options.
+Phase 0–6 are complete. These items are intentionally deferred until a concrete
+daily-use need arises:
+
+- Default auto-spawn of `winc-aded` and migrating the mounted `winc-agent`
+  backend pool into `winc-aded` (`WINC_ADE_DAEMON=1` remains opt-in with
+  automatic fallback to `InProcessTransport`).
+- Native Windows Named Pipe / Unix Domain Socket IPC transport.
+- Inline diff comments and `TurnCheckpoint` rollback.
