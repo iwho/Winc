@@ -2123,9 +2123,10 @@ fn session_tabs_emit_queued_dispatches_before_ready_without_duplicates() {
     // 即使 opening 已发起或 pending_new_session 为 true，也不能重复发射两条占位行。
     panel.pending_new_session = true;
     panel.dispatch_opening = true;
-    panel.opening = Some(OpeningSession {
+    panel.opening = Some(Opening {
+        request: 99,
+        send: false,
         is_new: true,
-        target: None,
     });
     let tabs_opening = panel.session_tabs();
     assert_eq!(tabs_opening.len(), 2);
