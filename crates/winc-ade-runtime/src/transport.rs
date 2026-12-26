@@ -671,15 +671,14 @@ impl Engine {
         self.mark_changed();
     }
 
-    fn quota_exhausted_retry_at(&self, backend: Backend, now: u64) -> Option<Option<String>> {
+    fn quota_exhausted_retry_at(
+        &self,
+        backend: Backend,
+        model: Option<&str>,
+        now: u64,
+    ) -> Option<String> {
         let snap = self.agent_quotas.iter().find(|q| q.backend == backend)?;
-        let exhausted = snap.buckets.iter().find(|b| {
-            b.remaining_pct <= 0.0 && b.resets_at.is_some_and(|ts| ts > now)
-        })?;
-        let retry_at = exhausted
-            .resets_at
-            .map(|ts| format!("{} 后恢复", crate::quota::format_countdown(ts, now)));
-        Some(retry_at)
+        crate::quota::exhausted_retry_at(snap, model, now)
     }
 
     fn dispatch_task(&mut self, req: DispatchRequest) {
@@ -709,26 +708,26 @@ impl Engine {
             .copied()
             .filter(|b| *b != req.backend)
             .collect();
-        if let Some(retry_at) = self.quota_exhausted_retry_at(req.backend, now) {
+        if let Some(retry_at) =
+            self.quota_exhausted_retry_at(req.backend, req.model.as_deref(), now)
+        {
             if let Some(pos) = remaining_fallbacks
                 .iter()
-                .position(|b| self.quota_exhausted_retry_at(*b, now).is_none())
+                .position(|b| self.quota_exhausted_retry_at(*b, None, now).is_none())
             {
                 let next_backend = remaining_fallbacks.remove(pos);
                 selected_backend = next_backend;
                 requested_backend = Some(req.backend);
                 fallback_reason = Some("quota_exceeded".to_owned());
             } else {
-                let mut fields = vec![
+                let fields = vec![
                     ("error", winc_config::Json::String("quota_exceeded".to_owned())),
                     (
                         "backend",
                         winc_config::Json::String(req.backend.key().to_owned()),
                     ),
+                    ("retryAt", winc_config::Json::String(retry_at)),
                 ];
-                if let Some(hint) = retry_at {
-                    fields.push(("retryAt", winc_config::Json::String(hint)));
-                }
                 let err_json = winc_config::Json::object(fields).write(0);
                 self.emit(RuntimeEvent::Error(RuntimeError::Provider(err_json)));
                 return;
@@ -3033,6 +3032,155 @@ mod tests {
                 .as_deref()
                 .is_some_and(|s| s.contains("codex") && s.contains("claude"))
         );
+
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dispatch_evaluates_antigravity_quota_per_model_group() {
+        let dir = temp_dispatch_dir("quota-agy-group");
+        let worktree = dir.join("wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let submitted = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = InProcessTransport::start(
+            RuntimeConfig {
+                state_path: None,
+                host_managed_dispatch: true,
+            },
+            Arc::new(MockFactory {
+                submitted: Arc::clone(&submitted),
+                controls: None,
+            }),
+            || {},
+        );
+
+        let now = now_secs();
+        let tp_reset = now + 2 * 3_600 + 18 * 60;
+        rt.send(RuntimeCommand::ReportAgentQuotas(vec![
+            crate::quota::AgentQuotaSnapshot {
+                backend: Backend::Antigravity,
+                tier: None,
+                buckets: vec![
+                    crate::quota::QuotaBucket {
+                        group: "Gemini Models".to_owned(),
+                        label: "周".to_owned(),
+                        window_minutes: 10_080,
+                        remaining_pct: 27.0,
+                        resets_at: Some(now + 86_400),
+                        note: None,
+                    },
+                    crate::quota::QuotaBucket {
+                        group: "Gemini Models".to_owned(),
+                        label: "5h".to_owned(),
+                        window_minutes: 300,
+                        remaining_pct: 39.0,
+                        resets_at: Some(now + 3_600),
+                        note: None,
+                    },
+                    crate::quota::QuotaBucket {
+                        group: "Claude and GPT models".to_owned(),
+                        label: "周".to_owned(),
+                        window_minutes: 10_080,
+                        remaining_pct: 50.0,
+                        resets_at: Some(now + 86_400),
+                        note: None,
+                    },
+                    crate::quota::QuotaBucket {
+                        group: "Claude and GPT models".to_owned(),
+                        label: "5h".to_owned(),
+                        window_minutes: 300,
+                        remaining_pct: 0.0,
+                        resets_at: Some(tp_reset),
+                        note: None,
+                    },
+                ],
+                updated_at: now,
+                error: None,
+            },
+        ]))
+        .unwrap();
+
+        // 1) 未指定 model：Gemini 组仍可用，应放行入队。
+        rt.send(RuntimeCommand::DispatchTask(DispatchRequest {
+            repo: dir.clone(),
+            branch: "feat/agy-default".to_owned(),
+            base_ref: None,
+            backend: Backend::Antigravity,
+            brief: "default model".to_owned(),
+            from_bot: None,
+            worktree_path: Some(worktree.clone()),
+            model: None,
+            effort: None,
+            permissions: None,
+            fallback_backends: Vec::new(),
+        }))
+        .unwrap();
+        wait_until(|| rt.snapshot().dispatches.len() == 1);
+
+        // 2) 指定 Gemini 模型：应放行入队。
+        rt.send(RuntimeCommand::DispatchTask(DispatchRequest {
+            repo: dir.clone(),
+            branch: "feat/agy-gemini".to_owned(),
+            base_ref: None,
+            backend: Backend::Antigravity,
+            brief: "gemini model".to_owned(),
+            from_bot: None,
+            worktree_path: Some(worktree.clone()),
+            model: Some("Gemini Helium".to_owned()),
+            effort: None,
+            permissions: None,
+            fallback_backends: Vec::new(),
+        }))
+        .unwrap();
+        wait_until(|| rt.snapshot().dispatches.len() == 2);
+
+        // 3) 指定 Claude 模型：命中耗尽分组，应拒绝并返回该组倒计时。
+        let _ = rt.drain_events();
+        rt.send(RuntimeCommand::DispatchTask(DispatchRequest {
+            repo: dir.clone(),
+            branch: "feat/agy-claude".to_owned(),
+            base_ref: None,
+            backend: Backend::Antigravity,
+            brief: "claude model".to_owned(),
+            from_bot: None,
+            worktree_path: Some(worktree.clone()),
+            model: Some("Claude Sonnet 5.5".to_owned()),
+            effort: None,
+            permissions: None,
+            fallback_backends: Vec::new(),
+        }))
+        .unwrap();
+
+        let mut error_payload = None;
+        wait_until(|| {
+            for ev in rt.drain_events() {
+                if let RuntimeEvent::Error(RuntimeError::Provider(msg)) = ev {
+                    error_payload = Some(msg);
+                    return true;
+                }
+            }
+            false
+        });
+        let msg = error_payload.expect("expected quota error for claude group");
+        let parsed = winc_config::Json::parse(&msg).expect("error should be valid JSON");
+        assert_eq!(
+            parsed.get("error").and_then(winc_config::Json::as_str),
+            Some("quota_exceeded")
+        );
+        assert_eq!(
+            parsed.get("backend").and_then(winc_config::Json::as_str),
+            Some("antigravity")
+        );
+        let retry_at = parsed
+            .get("retryAt")
+            .and_then(winc_config::Json::as_str)
+            .expect("expected retryAt");
+        assert!(
+            retry_at == "2h18m 后恢复" || retry_at == "2h17m 后恢复",
+            "unexpected retryAt: {retry_at}"
+        );
+        assert_eq!(rt.snapshot().dispatches.len(), 2);
 
         rt.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
