@@ -704,7 +704,9 @@ fn parse_dispatch_cli_args(
 ) -> Result<(crate::types::DispatchRequest, Option<PathBuf>), String> {
     let mut repo: Option<PathBuf> = None;
     let mut branch: Option<String> = None;
+    let mut base_ref: Option<String> = None;
     let mut brief: Option<String> = None;
+    let mut brief_file: Option<PathBuf> = None;
     let mut backend = crate::types::backend_from_key("codex");
     let mut from_bot: Option<String> = None;
     let mut worktree_path: Option<PathBuf> = None;
@@ -726,7 +728,9 @@ fn parse_dispatch_cli_args(
         match flag {
             "--repo" => repo = Some(PathBuf::from(next(&mut i)?)),
             "--branch" => branch = Some(next(&mut i)?),
+            "--base" => base_ref = Some(next(&mut i)?),
             "--brief" => brief = Some(next(&mut i)?),
+            "--brief-file" => brief_file = Some(PathBuf::from(next(&mut i)?)),
             "--agent" => backend = crate::types::backend_from_key(&next(&mut i)?),
             "--fallback" => fallback_raw = Some(next(&mut i)?),
             "--from-bot" => from_bot = Some(next(&mut i)?),
@@ -740,16 +744,30 @@ fn parse_dispatch_cli_args(
         i += 1;
     }
 
+    let resolved_brief = match (brief, brief_file) {
+        (Some(_), Some(_)) => {
+            return Err("cannot specify both --brief and --brief-file".to_owned());
+        }
+        (Some(text), None) => text,
+        (None, Some(path)) => read_brief_file(&path)?,
+        (None, None) => return Err("missing --brief or --brief-file".to_owned()),
+    };
+
     let fallback_backends = fallback_raw
         .as_deref()
         .map(|raw| parse_dispatch_fallback_flag(raw, backend))
         .unwrap_or_default();
 
+    let base_ref = base_ref
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
     let req = crate::types::DispatchRequest {
         repo: repo.ok_or_else(|| "missing --repo".to_owned())?,
         branch: branch.ok_or_else(|| "missing --branch".to_owned())?,
+        base_ref,
         backend,
-        brief: brief.ok_or_else(|| "missing --brief".to_owned())?,
+        brief: resolved_brief,
         from_bot,
         worktree_path,
         model,
@@ -758,6 +776,16 @@ fn parse_dispatch_cli_args(
         fallback_backends,
     };
     Ok((req, discovery_path))
+}
+
+fn read_brief_file(path: &Path) -> Result<String, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|err| format!("failed to read --brief-file {}: {err}", path.display()))?;
+    let content = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    if content.trim().is_empty() {
+        return Err(format!("--brief-file {} is empty", path.display()));
+    }
+    Ok(content.to_owned())
 }
 
 fn parse_dispatch_fallback_flag(raw: &str, primary: winc_agent::Backend) -> Vec<winc_agent::Backend> {
@@ -788,7 +816,7 @@ fn parse_dispatch_permissions_flag(raw: &str) -> Result<String, String> {
 /// Parses CLI arguments for `dispatch` and submits a `DispatchTask` over authenticated `winc-aded` IPC.
 ///
 /// Supported flags:
-/// `--repo <path> --branch <name> --brief <text> [--agent <codex|claude|antigravity|opencode>] [--fallback <b1,b2>] [--from-bot <id>] [--worktree <path>] [--model <id>] [--effort <level>] [--permissions <ask|auto|full|skip>] [--discovery <path>]`
+/// `--repo <path> --branch <name> [--base <ref>] (--brief <text> | --brief-file <path>) [--agent <codex|claude|antigravity|opencode>] [--fallback <b1,b2>] [--from-bot <id>] [--worktree <path>] [--model <id>] [--effort <level>] [--permissions <ask|auto|full|skip>] [--discovery <path>]`
 ///
 /// # Errors
 ///
@@ -845,6 +873,103 @@ pub fn run_dispatch_cli(args: &[String]) -> Result<String, String> {
     }
     transport.shutdown();
     Err("timed out waiting for winc-aded dispatch acknowledgement".to_owned())
+}
+
+/// Parses CLI arguments for `dispatch status [id] [--discovery <path>]`.
+fn parse_dispatch_status_cli_args(args: &[String]) -> Result<(Option<String>, Option<PathBuf>), String> {
+    let mut id: Option<String> = None;
+    let mut discovery_path = default_discovery_path();
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--discovery" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --discovery".to_owned())?;
+                discovery_path = Some(PathBuf::from(val));
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown dispatch status argument: {flag}"));
+            }
+            positional => {
+                if id.is_some() {
+                    return Err(format!("unexpected extra dispatch status argument: {positional}"));
+                }
+                id = Some(positional.to_owned());
+            }
+        }
+        i += 1;
+    }
+
+    Ok((id, discovery_path))
+}
+
+fn encode_dispatch_status_item(rec: &crate::types::DispatchRecord) -> Json {
+    let mut fields = vec![
+        ("id", Json::String(rec.id.clone())),
+        ("branch", Json::String(rec.branch.clone())),
+        (
+            "worktree",
+            Json::String(rec.worktree.to_string_lossy().into_owned()),
+        ),
+        ("backend", Json::String(rec.backend.key().to_owned())),
+        ("sessionId", Json::String(rec.session_id.clone())),
+        ("status", Json::String(rec.status.as_str().to_owned())),
+        ("updatedAt", Json::Number(rec.updated_at as f64)),
+    ];
+    if let Some(base) = &rec.base_ref {
+        fields.push(("baseRef", Json::String(base.clone())));
+    }
+    if let Some(summary) = &rec.summary {
+        fields.push(("summary", Json::String(summary.clone())));
+    }
+    if let Some(code) = &rec.error_code {
+        fields.push(("errorCode", Json::String(code.clone())));
+    }
+    if let Some(retry_at) = &rec.retry_at {
+        fields.push(("retryAt", Json::String(retry_at.clone())));
+    }
+    Json::object(fields)
+}
+
+fn format_dispatch_status_json(
+    dispatches: &[crate::types::DispatchRecord],
+    id: Option<&str>,
+) -> Result<String, String> {
+    if let Some(target_id) = id {
+        let rec = dispatches
+            .iter()
+            .find(|d| d.id == target_id)
+            .ok_or_else(|| format!("dispatch not found: {target_id}"))?;
+        return Ok(encode_dispatch_status_item(rec).write(0));
+    }
+    let items: Vec<Json> = dispatches.iter().map(encode_dispatch_status_item).collect();
+    Ok(Json::object([("dispatches", Json::Array(items))]).write(0))
+}
+
+/// 只读查询当前 Winc ADE 的派工记录状态（单条或全部列表），返回简洁 JSON。
+///
+/// 支持参数：`[id] [--discovery <path>]`。
+///
+/// # Errors
+///
+/// 参数无效、未找到运行中的 `winc-ade` / `winc-aded`、连接失败或指定 `id` 不存在时返回错误。
+pub fn run_dispatch_status_cli(args: &[String]) -> Result<String, String> {
+    let (id, discovery_path) = parse_dispatch_status_cli_args(args)?;
+    let discovery =
+        discovery_path.ok_or_else(|| "cannot resolve winc-aded.json path".to_owned())?;
+    let mut transport = IpcTransport::connect_from_discovery(&discovery, || {}).map_err(|e| {
+        format!(
+            "failed to connect to winc-aded ({}): {e}",
+            discovery.display()
+        )
+    })?;
+    let snap = transport.snapshot();
+    transport.shutdown();
+    format_dispatch_status_json(&snap.dispatches, id.as_deref())
 }
 
 /// 只读查询当前 Winc ADE 已登记项目与工作树列表，返回 JSON 字符串。
@@ -1455,5 +1580,170 @@ mod tests {
                 winc_agent::Backend::OpenCode,
             ]
         );
+    }
+
+    #[test]
+    fn parse_dispatch_cli_args_supports_base_and_brief_file_utf8() {
+        let dir = temp_dir("brief-file");
+        let brief_path = dir.join("task.md");
+        let content = "\u{feff}第一行：实现 --base\n第二行：中文 UTF-8 验收";
+        fs::write(&brief_path, content).expect("write brief file");
+
+        let args: Vec<String> = [
+            "--repo",
+            "/repo/demo",
+            "--branch",
+            "feat/dx",
+            "--base",
+            "winc-ade",
+            "--brief-file",
+            brief_path.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let (req, _) = parse_dispatch_cli_args(&args).expect("parse brief-file args");
+        assert_eq!(req.base_ref.as_deref(), Some("winc-ade"));
+        assert_eq!(req.brief, "第一行：实现 --base\n第二行：中文 UTF-8 验收");
+
+        // --brief 与 --brief-file 互斥
+        let conflict: Vec<String> = [
+            "--repo",
+            "/repo/demo",
+            "--branch",
+            "feat/dx",
+            "--brief",
+            "inline",
+            "--brief-file",
+            brief_path.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let err = parse_dispatch_cli_args(&conflict).expect_err("should reject conflict");
+        assert!(err.contains("both --brief and --brief-file"), "err: {err}");
+
+        // 文件缺失报错
+        let missing_path = dir.join("missing.md");
+        let missing: Vec<String> = [
+            "--repo",
+            "/repo/demo",
+            "--branch",
+            "feat/dx",
+            "--brief-file",
+            missing_path.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let err = parse_dispatch_cli_args(&missing).expect_err("should reject missing file");
+        assert!(err.contains("--brief-file"), "err: {err}");
+
+        // 空文件报错
+        let empty_path = dir.join("empty.md");
+        fs::write(&empty_path, "  \n\t").expect("write empty file");
+        let empty: Vec<String> = [
+            "--repo",
+            "/repo/demo",
+            "--branch",
+            "feat/dx",
+            "--brief-file",
+            empty_path.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let err = parse_dispatch_cli_args(&empty).expect_err("should reject empty file");
+        assert!(err.contains("empty"), "err: {err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_dispatch_status_json_handles_all_single_and_missing() {
+        let records = vec![
+            crate::types::DispatchRecord {
+                id: "dispatch-1".to_owned(),
+                repo: PathBuf::from("/repo/demo"),
+                branch: "feat/a".to_owned(),
+                base_ref: Some("winc-ade".to_owned()),
+                worktree: PathBuf::from("/repo/demo.worktrees/a"),
+                backend: winc_agent::Backend::Codex,
+                brief: "a".to_owned(),
+                from_bot: Some("bot-2".to_owned()),
+                model: None,
+                effort: None,
+                permissions: None,
+                fallback_backends: Vec::new(),
+                session_id: "session-1".to_owned(),
+                status: crate::types::DispatchStatus::Running,
+                summary: None,
+                error_code: None,
+                retry_at: None,
+                requested_backend: None,
+                fallback_reason: None,
+                created_at: 100,
+                updated_at: 101,
+            },
+            crate::types::DispatchRecord {
+                id: "dispatch-2".to_owned(),
+                repo: PathBuf::from("/repo/demo"),
+                branch: "feat/b".to_owned(),
+                base_ref: None,
+                worktree: PathBuf::from("/repo/demo.worktrees/b"),
+                backend: winc_agent::Backend::Claude,
+                brief: "b".to_owned(),
+                from_bot: None,
+                model: None,
+                effort: None,
+                permissions: None,
+                fallback_backends: Vec::new(),
+                session_id: "session-2".to_owned(),
+                status: crate::types::DispatchStatus::Completed,
+                summary: Some("已完成".to_owned()),
+                error_code: None,
+                retry_at: None,
+                requested_backend: None,
+                fallback_reason: None,
+                created_at: 200,
+                updated_at: 210,
+            },
+        ];
+
+        // 全部列表
+        let all_raw = format_dispatch_status_json(&records, None).expect("all status json");
+        let all_json = Json::parse(&all_raw).expect("parse all json");
+        let arr = all_json
+            .get("dispatches")
+            .and_then(Json::as_array)
+            .expect("dispatches array");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0].get("id").and_then(Json::as_str), Some("dispatch-1"));
+        assert_eq!(
+            arr[0].get("baseRef").and_then(Json::as_str),
+            Some("winc-ade")
+        );
+        assert_eq!(
+            arr[1].get("summary").and_then(Json::as_str),
+            Some("已完成")
+        );
+
+        // 单条查询
+        let one_raw =
+            format_dispatch_status_json(&records, Some("dispatch-2")).expect("single status json");
+        let one_json = Json::parse(&one_raw).expect("parse single json");
+        assert_eq!(
+            one_json.get("status").and_then(Json::as_str),
+            Some("completed")
+        );
+        assert_eq!(
+            one_json.get("backend").and_then(Json::as_str),
+            Some("claude")
+        );
+
+        // 不存在 ID
+        let err = format_dispatch_status_json(&records, Some("dispatch-999"))
+            .expect_err("missing id should error");
+        assert!(err.contains("dispatch-999"), "err: {err}");
     }
 }

@@ -241,6 +241,9 @@ fn encode_dispatch(rec: &DispatchRecord) -> Json {
         ("createdAt", Json::Number(rec.created_at as f64)),
         ("updatedAt", Json::Number(rec.updated_at as f64)),
     ];
+    if let Some(base_ref) = &rec.base_ref {
+        items.push(("baseRef", jstr(base_ref)));
+    }
     if let Some(bot) = &rec.from_bot {
         items.push(("fromBot", jstr(bot)));
     }
@@ -293,6 +296,7 @@ fn decode_dispatch(json: &Json) -> Result<DispatchRecord, String> {
         id: req_str(json, "id")?.to_owned(),
         repo: PathBuf::from(req_str(json, "repo")?),
         branch: req_str(json, "branch")?.to_owned(),
+        base_ref: opt_str(json, "baseRef").map(str::to_owned),
         worktree: PathBuf::from(req_str(json, "worktree")?),
         backend: backend_from_key(req_str(json, "backend")?),
         brief: req_str(json, "brief")?.to_owned(),
@@ -627,6 +631,9 @@ fn encode_command(cmd: &RuntimeCommand) -> Json {
                 ("backend", jstr(req.backend.key())),
                 ("brief", jstr(&req.brief)),
             ];
+            if let Some(base_ref) = &req.base_ref {
+                items.push(("baseRef", jstr(base_ref)));
+            }
             if let Some(bot) = &req.from_bot {
                 items.push(("fromBot", jstr(bot)));
             }
@@ -859,6 +866,7 @@ fn decode_command(json: &Json) -> Result<RuntimeCommand, String> {
         "dispatchTask" => Ok(RuntimeCommand::DispatchTask(DispatchRequest {
             repo: PathBuf::from(req_str(json, "repo")?),
             branch: req_str(json, "branch")?.to_owned(),
+            base_ref: opt_str(json, "baseRef").map(str::to_owned),
             backend: backend_from_key(req_str(json, "backend")?),
             brief: req_str(json, "brief")?.to_owned(),
             from_bot: opt_str(json, "fromBot").map(str::to_owned),
@@ -1548,6 +1556,7 @@ mod tests {
         let cmd = ClientMessage::Command(RuntimeCommand::DispatchTask(DispatchRequest {
             repo: PathBuf::from("/repo/demo"),
             branch: "feat/args".to_owned(),
+            base_ref: Some("winc-ade".to_owned()),
             backend: Backend::Codex,
             brief: "run checks".to_owned(),
             from_bot: Some("bot-2".to_owned()),
@@ -1560,6 +1569,7 @@ mod tests {
         let line = encode_client_message(&cmd);
         match decode_client_message(&line).expect("decode dispatchTask") {
             ClientMessage::Command(RuntimeCommand::DispatchTask(req)) => {
+                assert_eq!(req.base_ref.as_deref(), Some("winc-ade"));
                 assert_eq!(req.model.as_deref(), Some("gpt-5.4"));
                 assert_eq!(req.effort.as_deref(), Some("high"));
                 assert_eq!(req.permissions.as_deref(), Some("auto"));
@@ -1572,6 +1582,7 @@ mod tests {
         let legacy_cmd = r#"{"op":"cmd","command":{"kind":"dispatchTask","repo":"/repo","branch":"b","backend":"codex","brief":"hi"}}"#;
         match decode_client_message(legacy_cmd).expect("decode legacy dispatchTask") {
             ClientMessage::Command(RuntimeCommand::DispatchTask(req)) => {
+                assert_eq!(req.base_ref, None);
                 assert_eq!(req.model, None);
                 assert_eq!(req.effort, None);
                 assert_eq!(req.permissions, None);
@@ -1585,6 +1596,7 @@ mod tests {
             id: "dispatch-8".to_owned(),
             repo: PathBuf::from("/repo/demo"),
             branch: "feat/args".to_owned(),
+            base_ref: Some("winc-ade".to_owned()),
             worktree: PathBuf::from("/repo/demo.worktrees/args"),
             backend: Backend::Antigravity,
             brief: "ship it".to_owned(),
@@ -1606,6 +1618,7 @@ mod tests {
         let sline = encode_server_message(&ev);
         match decode_server_message(&sline).expect("decode TaskDispatched") {
             ServerMessage::Event(RuntimeEvent::TaskDispatched(rec)) => {
+                assert_eq!(rec.base_ref.as_deref(), Some("winc-ade"));
                 assert_eq!(rec.model.as_deref(), Some("gemini-2.5-pro"));
                 assert_eq!(rec.effort.as_deref(), Some("medium"));
                 assert_eq!(rec.permissions.as_deref(), Some("skip"));
@@ -1621,6 +1634,7 @@ mod tests {
         let legacy_ev = r#"{"op":"event","event":{"kind":"taskDispatched","dispatch":{"id":"dispatch-1","repo":"/r","branch":"b","worktree":"/w","backend":"codex","brief":"hi","sessionId":"session-2","status":"running","createdAt":1,"updatedAt":1}}}"#;
         match decode_server_message(legacy_ev).expect("decode legacy TaskDispatched") {
             ServerMessage::Event(RuntimeEvent::TaskDispatched(rec)) => {
+                assert_eq!(rec.base_ref, None);
                 assert_eq!(rec.model, None);
                 assert_eq!(rec.effort, None);
                 assert_eq!(rec.permissions, None);

@@ -775,16 +775,23 @@ fn render_dispatch_skill_md(rec: &BotRecord) -> String {
          当你需要并行修改代码或把重任务交给隔离分支执行时，不要直接改动主分支，\n\
          而是通过已鉴权的 `winc-ade` / `winc-aded` IPC 派发隔离 Worktree Worker：\n\n\
          ```text\n\
-         winc-ade dispatch --repo <repo-path> --branch <branch> [--worktree <existing-path>] --agent <codex|claude|antigravity|opencode> [--fallback <b1,b2>] [--model <id>] [--effort <level>] [--permissions <ask|auto|full|skip>] --from-bot {bot_id} --brief \"<自包含任务说明与验收标准>\"\n\
+         winc-ade dispatch --repo <repo-path> --branch <branch> [--base <base-ref>] [--worktree <existing-path>] --agent <codex|claude|antigravity|opencode> [--fallback <b1,b2>] [--model <id>] [--effort <level>] [--permissions <ask|auto|full|skip>] --from-bot {bot_id} (--brief \"<自包含任务说明与验收标准>\" | --brief-file <utf8-path>)\n\
          ```\n\n\
          说明：\n\
          - 任务 brief 必须自包含（目标、边界、验证命令），Worker 不会继承你的聊天记录。\n\
+         - 多行或包含中文的任务说明推荐使用 `--brief-file <utf8-path>`（与 `--brief` 互斥），避免 PowerShell 转义与编码乱码。\n\
+         - 新建工作树时推荐显式传入 `--base <base-ref>`，避免误从主仓当前 `HEAD` 切分支；未传时默认基于主仓 `HEAD`。\n\
          - 传入 `--worktree <existing-path>` 可直接复用已有工作树；省略时按仓库与分支创建新工作树。\n\
          - 可选 `--fallback <b1,b2>` 显式指定降级候选后端（逗号分隔，去重去空）。未配置 `--fallback` 时绝不默认静默切换。\n\
          - 派发前会检查已知额度窗口；若目标后端额度已耗尽且未配可用 `--fallback`，将拒绝入队并返回非 0 退出码与结构化错误 JSON：`{{\"error\":\"quota_exceeded\",\"backend\":\"...\",\"retryAt\":\"...\"}}`。\n\
          - 可选 `--model <id>`、`--effort <level>` 与 `--permissions <ask|auto|full|skip>` 用于覆盖 Worker 会话的默认模型、推理强度与权限模式（`skip` 对应免审批跳过权限）。\n\
          - Worker 完成或失败后会先写入 Winc ADE `Inbox`（即使本会话已关闭也不丢结果）。\n\
-         - 执行前需确保 `winc-ade`（默认已在单进程内自动启动回环 IPC）或独立 `winc-aded` 正在运行（发现文件位于默认 `winc-aded.json`）。\n",
+         - 执行前需确保 `winc-ade`（默认已在单进程内自动启动回环 IPC）或独立 `winc-aded` 正在运行（发现文件位于默认 `winc-aded.json`）。\n\n\
+         ## 3. 查询派工状态（只读）\n\n\
+         ```text\n\
+         winc-ade dispatch status [dispatch-id] [--discovery <path>]\n\
+         ```\n\n\
+         仅读取当前 `RuntimeSnapshot.dispatches` 并输出简洁 JSON（指定 `id` 输出单条对象，省略则输出 `{{\"dispatches\":[...]}}`）。\n",
         bot_id = rec.id
     )
 }

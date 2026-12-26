@@ -250,6 +250,9 @@ pub fn encode_state(state: &PersistedState) -> Json {
                 ("createdAt", Json::Number(d.created_at as f64)),
                 ("updatedAt", Json::Number(d.updated_at as f64)),
             ];
+            if let Some(base_ref) = &d.base_ref {
+                items.push(("baseRef", Json::String(base_ref.clone())));
+            }
             if let Some(bot) = &d.from_bot {
                 items.push(("fromBot", Json::String(bot.clone())));
             }
@@ -642,6 +645,10 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
                     let id = item.get("id").and_then(Json::as_str)?.to_owned();
                     let repo = PathBuf::from(item.get("repo").and_then(Json::as_str)?);
                     let branch = item.get("branch").and_then(Json::as_str)?.to_owned();
+                    let base_ref = item
+                        .get("baseRef")
+                        .and_then(Json::as_str)
+                        .map(str::to_owned);
                     let worktree = PathBuf::from(item.get("worktree").and_then(Json::as_str)?);
                     let backend = backend_from_key(
                         item.get("backend")
@@ -720,6 +727,7 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
                         id,
                         repo,
                         branch,
+                        base_ref,
                         worktree,
                         backend,
                         brief,
@@ -961,6 +969,7 @@ mod tests {
                 id: "dispatch-9".to_owned(),
                 repo: PathBuf::from("/repo/demo"),
                 branch: "feat/args".to_owned(),
+                base_ref: Some("winc-ade".to_owned()),
                 worktree: PathBuf::from("/repo/demo.worktrees/args"),
                 backend: Backend::Codex,
                 brief: "do work".to_owned(),
@@ -1006,6 +1015,7 @@ mod tests {
         .expect("parse legacy json");
         let decoded = decode_state(&legacy).expect("decode legacy state");
         assert_eq!(decoded.dispatches.len(), 1);
+        assert_eq!(decoded.dispatches[0].base_ref, None);
         assert_eq!(decoded.dispatches[0].model, None);
         assert_eq!(decoded.dispatches[0].effort, None);
         assert_eq!(decoded.dispatches[0].permissions, None);

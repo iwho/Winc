@@ -716,9 +716,23 @@ impl Engine {
             }
         }
 
+        let base_ref = req
+            .base_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let worktree_path = match req.worktree_path.clone() {
             Some(p) if p.exists() => p,
-            _ => match worktree::create_worktree(&req.repo, &branch, None, true, None, &[]) {
+            // 未传 --base 时保持兼容，默认基于主仓 HEAD 创建。
+            _ => match worktree::create_worktree(
+                &req.repo,
+                &branch,
+                base_ref.as_deref(),
+                true,
+                None,
+                &[],
+            ) {
                 Ok(created) => created.path,
                 Err(err) => {
                     self.emit(RuntimeEvent::Error(RuntimeError::Git(err)));
@@ -803,6 +817,7 @@ impl Engine {
             id: dispatch_id,
             repo: canonical_repo,
             branch,
+            base_ref,
             worktree: worktree_path,
             backend: selected_backend,
             brief,
@@ -2287,6 +2302,7 @@ mod tests {
         rt.send(RuntimeCommand::DispatchTask(DispatchRequest {
             repo: dir.clone(),
             branch: "feat/bot-dispatch".to_owned(),
+            base_ref: None,
             backend: Backend::Codex,
             brief: "实现功能并跑测试".to_owned(),
             from_bot: Some("bot-1".to_owned()),
@@ -2363,6 +2379,7 @@ mod tests {
         RuntimeCommand::DispatchTask(DispatchRequest {
             repo: dir.to_path_buf(),
             branch: branch.to_owned(),
+            base_ref: None,
             backend: Backend::Codex,
             brief: brief.to_owned(),
             from_bot: Some("bot-2".to_owned()),
@@ -2613,6 +2630,7 @@ mod tests {
                 id: "dispatch-3".to_owned(),
                 repo: dir.clone(),
                 branch: "feat/old".to_owned(),
+                base_ref: None,
                 worktree: worktree.clone(),
                 backend: Backend::Codex,
                 brief: "old".to_owned(),
@@ -2724,6 +2742,7 @@ mod tests {
         rt.send(RuntimeCommand::DispatchTask(DispatchRequest {
             repo: dir.clone(),
             branch: "feat/quota-reject".to_owned(),
+            base_ref: None,
             backend: Backend::Codex,
             brief: "do work".to_owned(),
             from_bot: None,
@@ -2803,6 +2822,7 @@ mod tests {
         rt.send(RuntimeCommand::DispatchTask(DispatchRequest {
             repo: dir.clone(),
             branch: "feat/quota-fb".to_owned(),
+            base_ref: None,
             backend: Backend::Codex,
             brief: "do work".to_owned(),
             from_bot: Some("bot-2".to_owned()),
