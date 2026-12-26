@@ -513,6 +513,12 @@ pub struct DispatchRequest {
     pub from_bot: Option<String>,
     /// 可选显式 Worktree 路径（为空时按仓库与分支默认路径创建）。
     pub worktree_path: Option<PathBuf>,
+    /// 可选模型 ID（透传至 Worker 会话）。
+    pub model: Option<String>,
+    /// 可选推理强度（透传至 Worker 会话）。
+    pub effort: Option<String>,
+    /// 可选权限模式（`"ask"` / `"auto"` / `"full"` / `"skip"`）。
+    pub permissions: Option<String>,
 }
 
 /// 已持久化并跟踪状态的派工记录。
@@ -532,6 +538,12 @@ pub struct DispatchRecord {
     pub brief: String,
     /// 可选发起方 Bot ID。
     pub from_bot: Option<String>,
+    /// 可选模型 ID（透传至 Worker 会话）。
+    pub model: Option<String>,
+    /// 可选推理强度（透传至 Worker 会话）。
+    pub effort: Option<String>,
+    /// 可选权限模式（`"ask"` / `"auto"` / `"full"` / `"skip"`）。
+    pub permissions: Option<String>,
     /// 关联的运行时会话 ID。
     pub session_id: String,
     /// 当前派工状态。

@@ -309,6 +309,7 @@ impl Engine {
             None => PersistedState::default(),
         };
         normalize_projects_and_worktrees(&mut state);
+        let next_id = next_id_from_state(&state);
 
         let engine = Self {
             config,
@@ -327,7 +328,7 @@ impl Engine {
             file_diff: None,
             approvals: HashMap::new(),
             elicitations: HashMap::new(),
-            next_id: 1,
+            next_id,
             dirty: false,
         };
         engine.publish_snapshot();
@@ -738,6 +739,9 @@ impl Engine {
             backend: req.backend,
             brief,
             from_bot: req.from_bot,
+            model: req.model,
+            effort: req.effort,
+            permissions: req.permissions,
             session_id: session_id.clone(),
             status,
             summary,
@@ -2206,6 +2210,9 @@ mod tests {
             brief: "实现功能并跑测试".to_owned(),
             from_bot: Some("bot-1".to_owned()),
             worktree_path: Some(worktree.clone()),
+            model: None,
+            effort: None,
+            permissions: None,
         }))
         .unwrap();
 
@@ -2278,6 +2285,9 @@ mod tests {
             brief: brief.to_owned(),
             from_bot: Some("bot-2".to_owned()),
             worktree_path: Some(worktree.to_path_buf()),
+            model: None,
+            effort: None,
+            permissions: None,
         })
     }
 
@@ -2502,4 +2512,127 @@ mod tests {
         rt.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn restart_initializes_next_id_past_existing_persisted_ids() {
+        let dir = temp_dispatch_dir("restart-id");
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("ade-state.json");
+        let worktree = dir.join("wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+
+        let persisted = PersistedState {
+            dispatches: vec![DispatchRecord {
+                id: "dispatch-3".to_owned(),
+                repo: dir.clone(),
+                branch: "feat/old".to_owned(),
+                worktree: worktree.clone(),
+                backend: Backend::Codex,
+                brief: "old".to_owned(),
+                from_bot: None,
+                model: None,
+                effort: None,
+                permissions: None,
+                session_id: "session-2".to_owned(),
+                status: DispatchStatus::Completed,
+                summary: None,
+                created_at: 1,
+                updated_at: 1,
+            }],
+            sessions: vec![SessionRecord {
+                id: "session-7".to_owned(),
+                backend: Backend::Codex,
+                provider_session_id: None,
+                project_root: dir.clone(),
+                worktree_path: worktree.clone(),
+                title: "old".to_owned(),
+                status: SessionStatus::Idle,
+                active_turn: None,
+                last_turn_status: None,
+                last_error: None,
+                pending_approvals: Vec::new(),
+                pending_elicitations: Vec::new(),
+                updated_at: 1,
+            }],
+            inbox: vec![InboxItem {
+                id: "inbox-5".to_owned(),
+                kind: InboxKind::TurnCompleted,
+                session_id: "session-7".to_owned(),
+                title: "done".to_owned(),
+                summary: "ok".to_owned(),
+                request_id: None,
+                state: InboxState::Unread,
+                created_at: 1,
+            }],
+            ..PersistedState::default()
+        };
+        assert_eq!(next_id_from_state(&persisted), 8);
+        save_state(&state_path, &persisted).unwrap();
+
+        let submitted = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = InProcessTransport::start(
+            RuntimeConfig {
+                state_path: Some(state_path),
+                host_managed_dispatch: true,
+            },
+            Arc::new(MockFactory {
+                submitted,
+                controls: None,
+            }),
+            || {},
+        );
+        rt.send(dispatch_req(&dir, &worktree, "feat/new", "new task"))
+            .unwrap();
+        wait_until(|| rt.snapshot().dispatches.len() == 2);
+        let newest = &rt.snapshot().dispatches[0];
+        let num: u64 = newest
+            .id
+            .strip_prefix("dispatch-")
+            .expect("dispatch- prefix")
+            .parse()
+            .expect("numeric dispatch id");
+        assert!(num >= 8, "expected new dispatch id >= 8, got {}", newest.id);
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+fn parse_prefixed_id(id: &str, prefix: &str) -> Option<u64> {
+    id.strip_prefix(prefix)?.parse::<u64>().ok()
+}
+
+fn next_id_from_state(state: &PersistedState) -> u64 {
+    let mut max_id = 0u64;
+    for d in &state.dispatches {
+        if let Some(n) = parse_prefixed_id(&d.id, "dispatch-") {
+            max_id = max_id.max(n);
+        }
+        if let Some(n) = parse_prefixed_id(&d.session_id, "session-") {
+            max_id = max_id.max(n);
+        }
+    }
+    for s in &state.sessions {
+        if let Some(n) = parse_prefixed_id(&s.id, "session-") {
+            max_id = max_id.max(n);
+        }
+    }
+    for item in &state.inbox {
+        if let Some(n) = parse_prefixed_id(&item.id, "inbox-") {
+            max_id = max_id.max(n);
+        }
+        if let Some(n) = parse_prefixed_id(&item.session_id, "session-") {
+            max_id = max_id.max(n);
+        }
+    }
+    for bot in &state.bots {
+        if let Some(n) = parse_prefixed_id(&bot.id, "bot-") {
+            max_id = max_id.max(n);
+        }
+        for s in &bot.sessions {
+            if let Some(n) = parse_prefixed_id(&s.id, "session-") {
+                max_id = max_id.max(n);
+            }
+        }
+    }
+    max_id.saturating_add(1)
 }

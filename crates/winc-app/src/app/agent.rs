@@ -184,6 +184,16 @@ impl WorktreeAgentContext {
     }
 }
 
+fn parse_dispatch_permissions(raw: &str) -> (Option<PermissionMode>, Option<bool>) {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ask" => (Some(PermissionMode::Ask), Some(false)),
+        "auto" => (Some(PermissionMode::AutoReview), Some(false)),
+        "full" => (Some(PermissionMode::FullAccess), Some(false)),
+        "skip" => (Some(PermissionMode::FullAccess), Some(true)),
+        _ => (None, None),
+    }
+}
+
 impl App {
     /// 当前面板和后台工作树中是否有尚未结束的 Agent 操作。
     pub(in crate::app) fn agent_busy_on_quit(&self) -> bool {
@@ -1083,6 +1093,7 @@ impl App {
     }
 
     /// 供反转控制外壳在指定工作树下后台创建派工线程并自动发送 `brief`（不强行切换前台视图）。
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::app) fn dispatch_shell_session(
         &mut self,
         worktree: PathBuf,
@@ -1091,6 +1102,9 @@ impl App {
         title: String,
         brief: String,
         restore: Vec<crate::shell::ShellSavedTab>,
+        model: Option<String>,
+        effort: Option<String>,
+        permissions: Option<String>,
     ) {
         if !self.agent_enabled() {
             return;
@@ -1190,11 +1204,19 @@ impl App {
                 })
                 .as_mut()
         };
+        let (dispatch_permissions, dispatch_skip_permissions) = permissions
+            .as_deref()
+            .map(parse_dispatch_permissions)
+            .unwrap_or((None, None));
         slot.pending_session_order = Some(next_global_session_order());
         slot.dispatch_queue.push_back(PendingDispatch {
             dispatch_id,
             title,
             brief,
+            model,
+            effort,
+            permissions: dispatch_permissions,
+            skip_permissions: dispatch_skip_permissions,
         });
 
         let needs_connect = slot.provider.is_none() && !winc_backend::is_remote(&worktree);
@@ -1215,8 +1237,8 @@ impl App {
             let wake = move || {
                 let _ = wake_proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
             };
-            let skip_permissions =
-                slot.backend == Backend::Antigravity && slot.antigravity_skip_permissions;
+            let skip_permissions = slot.backend == Backend::Antigravity
+                && dispatch_skip_permissions.unwrap_or(slot.antigravity_skip_permissions);
             if let Ok(provider) = slot.backend.connect_pooled(
                 worktree,
                 executable,

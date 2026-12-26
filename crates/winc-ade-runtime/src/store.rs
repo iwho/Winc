@@ -253,6 +253,15 @@ pub fn encode_state(state: &PersistedState) -> Json {
             if let Some(bot) = &d.from_bot {
                 items.push(("fromBot", Json::String(bot.clone())));
             }
+            if let Some(model) = &d.model {
+                items.push(("model", Json::String(model.clone())));
+            }
+            if let Some(effort) = &d.effort {
+                items.push(("effort", Json::String(effort.clone())));
+            }
+            if let Some(permissions) = &d.permissions {
+                items.push(("permissions", Json::String(permissions.clone())));
+            }
             if let Some(summary) = &d.summary {
                 items.push(("summary", Json::String(summary.clone())));
             }
@@ -625,6 +634,18 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
                         .get("fromBot")
                         .and_then(Json::as_str)
                         .map(str::to_owned);
+                    let model = item
+                        .get("model")
+                        .and_then(Json::as_str)
+                        .map(str::to_owned);
+                    let effort = item
+                        .get("effort")
+                        .and_then(Json::as_str)
+                        .map(str::to_owned);
+                    let permissions = item
+                        .get("permissions")
+                        .and_then(Json::as_str)
+                        .map(str::to_owned);
                     let session_id = item
                         .get("sessionId")
                         .and_then(Json::as_str)
@@ -654,6 +675,9 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
                         backend,
                         brief,
                         from_bot,
+                        model,
+                        effort,
+                        permissions,
                         session_id,
                         status,
                         summary,
@@ -873,5 +897,60 @@ mod tests {
         assert!(load_state(&bad).is_err());
 
         let _ = fs::remove_dir_all(bad.parent().unwrap());
+    }
+
+    #[test]
+    fn dispatch_optional_fields_round_trip_and_missing_fields_default_none() {
+        let path = temp_file("ade-state-dispatch.json");
+        let state = PersistedState {
+            dispatches: vec![DispatchRecord {
+                id: "dispatch-9".to_owned(),
+                repo: PathBuf::from("/repo/demo"),
+                branch: "feat/args".to_owned(),
+                worktree: PathBuf::from("/repo/demo.worktrees/args"),
+                backend: Backend::Codex,
+                brief: "do work".to_owned(),
+                from_bot: Some("bot-2".to_owned()),
+                model: Some("gpt-5.4".to_owned()),
+                effort: Some("high".to_owned()),
+                permissions: Some("full".to_owned()),
+                session_id: "session-10".to_owned(),
+                status: DispatchStatus::Running,
+                summary: None,
+                created_at: 1_700_000_001,
+                updated_at: 1_700_000_002,
+            }],
+            ..PersistedState::default()
+        };
+        save_state(&path, &state).expect("save dispatch state");
+        let loaded = load_state(&path).expect("load dispatch state");
+        assert_eq!(loaded.dispatches, state.dispatches);
+
+        // 旧 JSON 缺失 model / effort / permissions 时应向后兼容为 None。
+        let legacy = Json::parse(
+            r#"{
+                "version": 1,
+                "dispatches": [{
+                    "id": "dispatch-3",
+                    "repo": "/repo/demo",
+                    "branch": "feat/old",
+                    "worktree": "/repo/demo.worktrees/old",
+                    "backend": "codex",
+                    "brief": "old task",
+                    "sessionId": "session-7",
+                    "status": "completed",
+                    "createdAt": 100,
+                    "updatedAt": 101
+                }]
+            }"#,
+        )
+        .expect("parse legacy json");
+        let decoded = decode_state(&legacy).expect("decode legacy state");
+        assert_eq!(decoded.dispatches.len(), 1);
+        assert_eq!(decoded.dispatches[0].model, None);
+        assert_eq!(decoded.dispatches[0].effort, None);
+        assert_eq!(decoded.dispatches[0].permissions, None);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

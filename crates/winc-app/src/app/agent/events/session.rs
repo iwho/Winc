@@ -105,16 +105,22 @@ impl Panel {
                 if is_new {
                     conversation.permissions = self.permissions;
                     conversation.skip_permissions = self.antigravity_skip_permissions;
+                    if let Some(dispatch) = &dispatched {
+                        if let Some(permissions) = dispatch.permissions {
+                            conversation.permissions = permissions;
+                        }
+                        if let Some(skip_permissions) = dispatch.skip_permissions {
+                            conversation.skip_permissions = skip_permissions;
+                        }
+                    }
+                    let dispatch_model = dispatched.as_ref().and_then(|d| d.model.as_deref());
+                    let dispatch_effort = dispatched.as_ref().and_then(|d| d.effort.as_deref());
                     if self.backend == Backend::Codex {
-                        let seed_model = self
-                            .saved_preferences
-                            .model
-                            .as_deref()
+                        let seed_model = dispatch_model
+                            .or(self.saved_preferences.model.as_deref())
                             .or(self.default_model.as_deref());
-                        let seed_effort = self
-                            .saved_preferences
-                            .effort
-                            .as_deref()
+                        let seed_effort = dispatch_effort
+                            .or(self.saved_preferences.effort.as_deref())
                             .or(self.default_effort.as_deref());
                         if !self.catalog.models.is_empty() && self.catalog.model_cursor.is_none() {
                             conversation.model =
@@ -138,16 +144,20 @@ impl Panel {
                         } else {
                             self.saved_preferences.mode.clone()
                         };
+                        let seed_model = dispatch_model
+                            .map(str::to_owned)
+                            .or_else(|| self.saved_preferences.model.clone());
+                        let seed_effort = dispatch_effort
+                            .map(str::to_owned)
+                            .or_else(|| self.saved_preferences.effort.clone());
                         conversation.mode.clone_from(&preferred_mode);
-                        conversation.model.clone_from(&self.saved_preferences.model);
-                        conversation
-                            .effort
-                            .clone_from(&self.saved_preferences.effort);
+                        conversation.model.clone_from(&seed_model);
+                        conversation.effort.clone_from(&seed_effort);
                         defer_send = send && !self.saved_preferences.is_empty();
                         conversation.pending_restore = PendingRestore {
                             mode: preferred_mode,
-                            model: self.saved_preferences.model.clone(),
-                            effort: self.saved_preferences.effort.clone(),
+                            model: seed_model,
+                            effort: seed_effort,
                             send_after_restore: defer_send,
                             ..PendingRestore::default()
                         };
