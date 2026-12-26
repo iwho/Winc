@@ -78,6 +78,25 @@ pub(crate) enum StallReason {
 pub(crate) const CONNECT_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// 发送停止请求后允许升级为强制断开的等待时长。
 pub(crate) const STOP_STALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// 存在活跃工具调用时，`Idle` 静默判定阈值的最小放宽时长。
+pub(crate) const ACTIVE_TOOL_IDLE_MIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// 存在活跃工具调用时，`Idle` 静默判定阈值的放宽上限。
+pub(crate) const ACTIVE_TOOL_IDLE_MAX_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// 根据是否存在活跃工具调用计算生效的 `Idle` 静默判定阈值。
+///
+/// 无活跃工具时保持原配置阈值；有活跃工具时放宽为至少
+/// `max(2×base, 10min)` 并以 `30min` 为上限，同时尊重更高的用户显式配置。
+pub(crate) fn effective_idle_timeout(base: Duration, has_active_tool: bool) -> Duration {
+    if !has_active_tool {
+        return base;
+    }
+    let relaxed = base
+        .saturating_mul(2)
+        .max(ACTIVE_TOOL_IDLE_MIN_TIMEOUT)
+        .min(ACTIVE_TOOL_IDLE_MAX_TIMEOUT);
+    relaxed.max(base)
+}
 
 pub(crate) struct Conversation {
     pub(crate) queue: VecDeque<QueuedMessage>,
@@ -157,6 +176,18 @@ impl Conversation {
             }
             self.status = Some(TurnStatus::Failed);
         }
+    }
+
+    /// 当前活跃回合是否存在尚未完成的工具或命令调用。
+    pub(crate) fn has_active_tool(&self) -> bool {
+        let Some(turn) = self.running.as_ref() else {
+            return false;
+        };
+        self.transcript.cards.iter().rev().any(|card| {
+            card.turn == *turn
+                && !card.done
+                && execution::ToolCategory::is_groupable(card.item.kind)
+        })
     }
 
     pub(crate) fn new(session: Session) -> Self {
@@ -1692,7 +1723,8 @@ impl Panel {
             || session.send_request.is_some()
             || session.compact_request.is_some();
         if active
-            && let Some(limit) = idle_timeout
+            && let Some(limit) =
+                idle_timeout.map(|base| effective_idle_timeout(base, session.has_active_tool()))
             && session
                 .last_activity
                 .is_some_and(|last| now.saturating_duration_since(last) >= limit)
@@ -1731,7 +1763,9 @@ impl Panel {
                 || session.send_request.is_some()
                 || session.compact_request.is_some())
         {
-            idle_timeout.and_then(|limit| session.last_activity.map(|last| last + limit))
+            idle_timeout
+                .map(|base| effective_idle_timeout(base, session.has_active_tool()))
+                .and_then(|limit| session.last_activity.map(|last| last + limit))
         } else {
             None
         };
@@ -2318,7 +2352,7 @@ impl Panel {
             {
                 pending_retry = Some(PendingRetry {
                     message: last,
-                    auto_send: !session.turn_has_output,
+                    auto_send: !session.turn_has_output && !session.has_active_tool(),
                 });
             }
         }
