@@ -1319,24 +1319,23 @@ impl Winc {
             .map(|slot| slot.key)
     }
 
-    /// The source window when it retains the task workspace; otherwise any window that does.
+    /// Prefer the conversation itself, then an open project over a cached worktree.
     fn agent_notification_window(
         &self,
         source: Option<WindowKey>,
-        workspace: &Path,
+        notice: &crate::app::agent::AgentNotification,
     ) -> Option<WindowKey> {
-        source
-            .filter(|key| {
-                self.windows
-                    .iter()
-                    .any(|slot| slot.key == *key && slot.app.owns_agent_workspace(workspace))
+        self.windows
+            .iter()
+            .filter(|slot| slot.app.owns_agent_workspace(&notice.workspace))
+            .max_by_key(|slot| {
+                (
+                    slot.app.retains_agent_session(notice),
+                    slot.app.current_agent_workspace_is(&notice.workspace),
+                    Some(slot.key) == source,
+                )
             })
-            .or_else(|| {
-                self.windows
-                    .iter()
-                    .find(|slot| slot.app.owns_agent_workspace(workspace))
-                    .map(|slot| slot.key)
-            })
+            .map(|slot| slot.key)
     }
 
     /// Brings the workspace and Agent conversation referenced by a notification to the front.
@@ -1353,7 +1352,7 @@ impl Winc {
             Recipient::Window(key) => Some(key),
             Recipient::Active => self.active_key(),
         };
-        let mut key = self.agent_notification_window(source, &notification.workspace);
+        let mut key = self.agent_notification_window(source, &notification);
         if key.is_none() {
             self.new_window(
                 event_loop,
@@ -1361,7 +1360,7 @@ impl Winc {
                 None,
                 false,
             );
-            key = self.agent_notification_window(None, &notification.workspace);
+            key = self.agent_notification_window(None, &notification);
         }
         let Some(key) = key else {
             return;

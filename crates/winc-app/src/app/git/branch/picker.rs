@@ -642,7 +642,7 @@ impl App {
     }
 
     /// 面板从状态栏展开时，返回它依附的状态栏项：分支选择器依附分支名，工作树选择器依附工作树名。
-    fn status_anchor_item(&self) -> Option<crate::app::StatusItem> {
+    pub(in crate::app) fn status_anchor_item(&self) -> Option<crate::app::StatusItem> {
         match self.overlays.picker.anchor {
             GitAnchor::Status => Some(crate::app::StatusItem::Branch),
             GitAnchor::StatusWorktree => Some(crate::app::StatusItem::Worktree),

@@ -104,13 +104,15 @@ fn completion_notification_restores_its_worktree_backend_and_session() {
     app.worktree_agents
         .insert(workspace.clone(), WorktreeAgentContext::new(Some(panel)));
 
-    app.focus_agent_notification(&AgentNotification {
+    let notice = AgentNotification {
         kind: AgentNotificationKind::Completed,
         body: "Finished task completed".into(),
-        workspace: workspace.clone(),
+        workspace: base.join("..").join(workspace.file_name().unwrap()),
         session: "finished".into(),
         backend: Backend::Claude,
-    });
+    };
+    assert!(app.retains_agent_session(&notice));
+    app.focus_agent_notification(&notice);
 
     assert_eq!(app.editor.root(), Some(workspace.as_path()));
     assert!(app.owns_agent_workspace(&workspace));
