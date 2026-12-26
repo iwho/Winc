@@ -164,6 +164,7 @@ pub(super) const SECTIONS: &[(&str, &[Field])] = &[
     ("format", FORMAT),
     ("files", FILES),
     ("lsp", LSP),
+    ("debug", DEBUG),
     ("plugins", super::plugins::PLUGINS),
 ];
 
@@ -226,7 +227,7 @@ pub(super) const TOP_LEVEL: &[Field] = &[
                 problems.push(t!("config-language-invalid", name = name));
             }
         },
-        write: |config| Some(Json::String(config.language?.key().to_owned())),
+        write: |config| Some(Json::String(config.language.as_ref()?.key().to_owned())),
     },
 ];
 
@@ -750,6 +751,7 @@ const TERMINAL: &[Field] = &[
         write: |config| config.terminal_line_height.map(number),
     },
     weight_field!(terminal_font_weight),
+    string_field!("fontFeatures", terminal_font_features),
     Field {
         key: "theme",
         hint: Hint::String,
@@ -1023,8 +1025,8 @@ use ai::AI;
 mod commands;
 mod editor;
 mod harness;
+use commands::{DEBUG, commands_json, read_commands, read_server_commands, server_commands_json};
 use harness::HARNESS;
-use commands::{commands_json, read_commands, read_server_commands, server_commands_json};
 use editor::EDITOR;
 pub(super) mod hosts;
 use hosts::{hosts_json, read_env, read_hosts, read_trimmed};

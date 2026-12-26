@@ -972,7 +972,7 @@ pub(super) fn draw_tool_heading(
         if all_done {
             icons::done(frame, glyph, p.git_added, hit);
         } else if has_in_progress {
-            let seconds = icons::spin_turn() / crate::theme::SPIN_SPEED;
+            let seconds = icons::spin_turn() / winc_theme::SPIN_SPEED;
             let phase = seconds * std::f32::consts::TAU / 2.4;
             let opacity = 0.65 + 0.35 * phase.cos();
             icons::play_solid(frame, glyph, p.accent.alpha(opacity), hit);
@@ -990,7 +990,7 @@ pub(super) fn draw_tool_heading(
         } else if card.item.status == "completed" || card.done {
             icons::done(frame, glyph, p.git_added, hit);
         } else if !card.done {
-            let seconds = icons::spin_turn() / crate::theme::SPIN_SPEED;
+            let seconds = icons::spin_turn() / winc_theme::SPIN_SPEED;
             let phase = seconds * std::f32::consts::TAU / 2.4;
             let opacity = 0.6 + 0.35 * phase.cos();
             icons::play_solid(frame, glyph, p.accent.alpha(opacity), hit);
@@ -1007,7 +1007,7 @@ pub(super) fn draw_tool_heading(
             "completed" => icons::done(frame, glyph, p.text_muted, hit),
             "failed" => icons::error(frame, glyph, p.error, hit),
             _ if !card.done => {
-                let seconds = icons::spin_turn() / crate::theme::SPIN_SPEED;
+                let seconds = icons::spin_turn() / winc_theme::SPIN_SPEED;
                 let phase = seconds * std::f32::consts::TAU / 2.4;
                 let opacity = 0.6 + 0.35 * phase.cos();
                 icons::play_solid(frame, glyph, p.text_muted.alpha(opacity), hit);

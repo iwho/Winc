@@ -204,7 +204,7 @@ pub(super) fn draw(
             match status {
                 StepStatus::Completed => icons::done(actions.frame, icon_pos, p.git_added, clip),
                 StepStatus::InProgress => {
-                    let seconds = icons::spin_turn() / crate::theme::SPIN_SPEED;
+                    let seconds = icons::spin_turn() / winc_theme::SPIN_SPEED;
                     let phase = seconds * std::f32::consts::TAU / 2.4;
                     let opacity = 0.65 + 0.35 * phase.cos();
                     icons::play_solid(actions.frame, icon_pos, p.accent.alpha(opacity), clip);

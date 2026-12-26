@@ -12,7 +12,7 @@ use super::*;
 use crate::app::Focus;
 use crate::app::agent::{Hit, WorktreeAgentState};
 use crate::app::diff::DiffState;
-use crate::layout::SidebarView;
+use winc_layout::SidebarView;
 
 /// 列表中显示的一个工作树。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,7 +174,7 @@ impl App {
         let mut name = crate::app::TextField::default();
         name.set_text(&item.label);
         let kind = crate::app::git::form::FormKind::RenameWorkspace(path);
-        self.show_form_dialog(kind, name, crate::layout::DialogPart::Branch);
+        self.show_form_dialog(kind, name, winc_layout::DialogPart::Branch);
     }
 
     pub(in crate::app) fn rename_workspace_tab(&mut self, path: PathBuf, name: String) {

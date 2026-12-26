@@ -406,7 +406,7 @@ fn thinking_stays_visible_until_the_first_message_text() {
 #[test]
 fn agent_running_layout_keeps_stop_above_the_composer() {
     let (mut app, turn) = test_panel(0);
-    app.palette = Arc::clone(&app.themes.list(true)[0].palette);
+    app.palette = Arc::clone(&app.appearance.themes.list(true)[0].palette);
     let panel = app.agent.as_mut().unwrap();
     panel.catalog.models.push(winc_agent::Model {
         id: "gpt-6.2-sol".into(),

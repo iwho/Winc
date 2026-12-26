@@ -18,7 +18,7 @@ pub(super) struct ChatStyle {
 }
 
 impl ChatStyle {
-    pub(super) fn from_palette(p: &crate::theme::Palette) -> Self {
+    pub(super) fn from_palette(p: &winc_theme::Palette) -> Self {
         let dark = p.dark;
         Self {
             dark,
@@ -772,7 +772,7 @@ impl ChatTypeset<'_, '_> {
         let mut cx = Cx {
             frame: self.frame,
             base: self.base,
-            prose: crate::theme::PROSE_FONT,
+            prose: winc_theme::PROSE_FONT,
             token: &|kind| p.token(kind),
             surface: p.editor_bg,
             accent: p.accent,
