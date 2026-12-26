@@ -208,11 +208,11 @@ pub(super) fn parse_elicitation_fields(schema: &Value) -> Vec<ElicitationField> 
 }
 
 impl AcpClient<'_> {
-    pub(super) fn session(&self, id: String) -> Session {
+    pub(super) fn session(&self, id: String, root: &Path) -> Session {
         let title = self.titles.get(&id).cloned().unwrap_or_default();
         Session {
             id,
-            cwd: self.root.clone(),
+            cwd: root.to_path_buf(),
             title,
             model: None,
             effort: None,

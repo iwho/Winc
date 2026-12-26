@@ -1587,3 +1587,38 @@ fn acp_injects_memory_context_as_separate_block_without_mutating_user_item() {
     });
     assert_eq!(user_item.map(String::as_str), Some("Refactor agent"));
 }
+
+#[test]
+fn acp_command_in_uses_per_request_root_for_session_new_and_list() {
+    let (wire, outbound) = std::sync::mpsc::sync_channel(16);
+    let wt_a = PathBuf::from("/wt-a");
+    let wt_b = PathBuf::from("/wt-b");
+    let mut client = AcpClient::new(wt_a, &wire);
+    client.can_list = true;
+    let mut events = Vec::new();
+    client
+        .command_in(2, Command::NewSession, &wt_b, &mut events)
+        .unwrap();
+    let new_req = outbound.recv().unwrap();
+    assert_eq!(new_req["method"], "session/new");
+    assert_eq!(new_req["params"]["cwd"], "/wt-b");
+
+    client
+        .receive_impl(
+            json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-b"}}),
+            &mut events,
+        )
+        .unwrap();
+    let opened = events.iter().find_map(|e| match e {
+        Event::SessionOpened(2, session, _, _) => Some(session),
+        _ => None,
+    });
+    assert_eq!(opened.map(|s| s.cwd.as_path()), Some(wt_b.as_path()));
+
+    client
+        .command_in(3, Command::History(None), &wt_b, &mut events)
+        .unwrap();
+    let list_req = outbound.recv().unwrap();
+    assert_eq!(list_req["method"], "session/list");
+    assert_eq!(list_req["params"]["cwd"], "/wt-b");
+}

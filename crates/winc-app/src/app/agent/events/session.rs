@@ -10,15 +10,19 @@ impl Panel {
                     self.finish_follow_up_session(session);
                     return;
                 }
-                let Some(opening) = self.opening.filter(|opening| opening.request == id) else {
-                    return;
+                let is_preload = self.preload_requests.remove(&id).is_some();
+                let (send, is_new) = if is_preload {
+                    (false, false)
+                } else {
+                    let Some(opening) = self.opening.filter(|opening| opening.request == id) else {
+                        return;
+                    };
+                    self.opening = None;
+                    if self.auto_resume_request == Some(id) {
+                        self.auto_resume_request = None;
+                    }
+                    (opening.send, opening.is_new)
                 };
-                self.opening = None;
-                if self.auto_resume_request == Some(id) {
-                    self.auto_resume_request = None;
-                }
-                let send = opening.send;
-                let is_new = opening.is_new;
                 let key = session.id.clone();
                 if session.title.trim().is_empty() {
                     session.title = self
@@ -67,8 +71,16 @@ impl Panel {
                 conversation.older_cursor = older_cursor;
                 conversation.history_trimmed = None;
                 conversation.session = session;
-                if is_new && self.capabilities.plan_mode {
-                    conversation.plan_mode = self.default_plan_mode;
+                if is_new {
+                    if self.pending_system_prompt.is_some() {
+                        conversation.system_prompt = self.pending_system_prompt.take();
+                        conversation.system_prompt_sent = false;
+                    }
+                    if self.capabilities.plan_mode {
+                        conversation.plan_mode = self.default_plan_mode;
+                    }
+                } else {
+                    conversation.system_prompt_sent = true;
                 }
                 let mut defer_send = false;
                 if is_new {
@@ -127,6 +139,7 @@ impl Panel {
                     }
                 }
                 if !history.is_empty() && conversation.running.is_none() {
+                    conversation.system_prompt_sent = true;
                     conversation.transcript.clear();
                     conversation.changes.clear();
                     conversation.change_turn = None;
@@ -169,6 +182,10 @@ impl Panel {
                         }
                     }
                 }
+                if is_preload {
+                    self.limit_transcripts();
+                    return;
+                }
                 self.touch_conversation(&key);
                 self.select(key);
                 self.limit_transcripts();
@@ -184,6 +201,7 @@ impl Panel {
                         }
                     }
                 }
+                self.prewarm_unloaded_tabs();
                 if send && !defer_send {
                     self.send();
                 } else {

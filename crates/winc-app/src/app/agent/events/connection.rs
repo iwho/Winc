@@ -15,7 +15,24 @@ impl Panel {
                     if self.opening.is_some_and(|opening| opening.request == id) {
                         self.opening = None;
                     }
-                    self.selected = None;
+                    // 若自动恢复失败的是从未加载出历史、且无草稿/队列/运行任务的空占位会话
+                    // （例如重启前未发过消息、provider 未落盘的空会话），直接原地移除并继承其排序号，
+                    // 避免每次重启或切换都不断堆积多个空会话 Tab。
+                    if let Some(dead_id) = self.selected.take()
+                        && let Some(dead) = self.conversations.get(&dead_id)
+                        && !dead.loaded
+                        && dead.transcript.cards.is_empty()
+                        && dead.running.is_none()
+                        && dead.send_request.is_none()
+                        && dead.queue.is_empty()
+                        && dead.editing.is_none()
+                        && dead.draft.text().is_empty()
+                        && dead.attachments.is_empty()
+                        && dead.images.is_empty()
+                        && let Some(removed) = self.conversations.remove(&dead_id)
+                    {
+                        self.pending_session_order = Some(removed.order);
+                    }
                     self.error = None;
                     if self.connection == Connection::Ready {
                         self.new_conversation(false);
@@ -24,6 +41,10 @@ impl Panel {
                 }
                 if self.catalog.skills_request == Some(id) {
                     self.catalog.skills_request = None;
+                    return;
+                }
+                if self.preload_requests.remove(&id).is_some() {
+                    // 后台静默预热失败不打扰当前会话，等待用户点击时再重试。
                     return;
                 }
                 self.error = Some(failure(self.backend, error));

@@ -134,6 +134,8 @@ pub enum ShellAgentAction {
         path: PathBuf,
         /// 可选后端标识（`"codex"` / `"claude"` / `"antigravity"` / `"opencode"`）。
         backend_key: Option<String>,
+        /// 可选 Bot 系统提示词（仅在新会话首轮发送时前置注入）。
+        system_prompt: Option<String>,
     },
     /// 恢复指定工作树下已持久化的会话标签并自动连接恢复激活会话的历史记录。
     RestoreTabs {
@@ -166,6 +168,8 @@ pub enum ShellAgentAction {
         path: PathBuf,
         /// 客户端后端标识。
         backend_key: String,
+        /// 可选 Bot 系统提示词（仅在新会话首轮发送时前置注入）。
+        system_prompt: Option<String>,
     },
     /// 隐藏原生 `winc-agent` 面板（例如切换到收件箱视图时）。
     Hide,

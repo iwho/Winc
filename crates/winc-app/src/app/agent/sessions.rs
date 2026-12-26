@@ -376,19 +376,97 @@ impl Panel {
 
     pub(super) fn choose(&mut self, id: String) {
         self.auto_resume_request = None;
-        if self.opening.is_some() {
+        // 1. 已加载会话：把任何进行中的非新建恢复降级为后台预热，然后立即切换（0ms）。
+        if self.conversations.get(&id).is_some_and(|s| s.loaded) {
+            if let Some(prev) = self.opening.take()
+                && !prev.is_new
+            {
+                let prev_sid = self.selected.clone().unwrap_or_default();
+                self.preload_requests.insert(prev.request, prev_sid);
+            }
+            self.select(id);
             return;
         }
-        if self.conversations.get(&id).is_some_and(|s| s.loaded) {
-            self.select(id);
-        } else if self.connection == Connection::Ready
-            && let Some(request) = self.submit(Command::Resume(id))
+        // 2. 该会话正在后台预热中：立即高亮 Tab 并把预热请求提升为当前 opening，避免重复 RPC。
+        if let Some(req_id) = self
+            .preload_requests
+            .iter()
+            .find_map(|(&req, sid)| (sid == &id).then_some(req))
         {
+            self.preload_requests.remove(&req_id);
+            if let Some(prev) = self.opening.take()
+                && !prev.is_new
+            {
+                let prev_sid = self.selected.clone().unwrap_or_default();
+                self.preload_requests.insert(prev.request, prev_sid);
+            }
+            if self.conversations.contains_key(&id) {
+                self.selected = Some(id);
+            }
+            self.opening = Some(Opening {
+                request: req_id,
+                send: false,
+                is_new: false,
+            });
+            return;
+        }
+        // 3. 若已有其他新建会话正在打开，不抢占它；若只是旧会话在恢复，则降级为后台预热并立即响应新点击。
+        if let Some(prev) = self.opening {
+            if prev.is_new {
+                return;
+            }
+            let prev_sid = self.selected.clone().unwrap_or_default();
+            self.opening = None;
+            self.preload_requests.insert(prev.request, prev_sid);
+        }
+        if self.connection == Connection::Ready
+            && let Some(request) = self.submit(Command::Resume(id.clone()))
+        {
+            if self.conversations.contains_key(&id) {
+                self.selected = Some(id);
+            }
             self.opening = Some(Opening {
                 request,
                 send: false,
                 is_new: false,
             });
+        }
+    }
+
+    /// 在当前激活会话打开后，静默预热最多 `MAX_INACTIVE_LOADED` 个未加载的历史会话标签，
+    /// 使首次启动后点击同后端的其他标签能够秒开（不抢占焦点、不超出 LRU 预算）。
+    pub(super) fn prewarm_unloaded_tabs(&mut self) {
+        if self.connection != Connection::Ready {
+            return;
+        }
+        let loaded_inactive = self
+            .conversations
+            .iter()
+            .filter(|(id, c)| c.loaded && self.selected.as_deref() != Some(id.as_str()))
+            .count();
+        let in_flight = self.preload_requests.len();
+        let budget = memory::MAX_INACTIVE_LOADED.saturating_sub(loaded_inactive + in_flight);
+        if budget == 0 {
+            return;
+        }
+        let mut candidates: Vec<(u64, String)> = self
+            .conversations
+            .iter()
+            .filter(|(id, c)| {
+                !c.loaded
+                    && !id.is_empty()
+                    && !id.starts_with("__pending__:")
+                    && self.selected.as_deref() != Some(id.as_str())
+                    && !self.preload_requests.values().any(|s| s == *id)
+            })
+            .map(|(id, c)| (c.order, id.clone()))
+            .collect();
+        // 按标签顺序倒序（优先预热用户最近打开的标签）。
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, id) in candidates.into_iter().take(budget) {
+            if let Some(request) = self.submit(Command::Resume(id.clone())) {
+                self.preload_requests.insert(request, id);
+            }
         }
     }
 

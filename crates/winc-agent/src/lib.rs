@@ -4,6 +4,7 @@ mod acp;
 mod codex;
 mod diff;
 pub mod harness;
+mod pool;
 mod protocol;
 
 pub use codex::CodexProvider;
@@ -87,6 +88,33 @@ impl Backend {
             self,
             root,
             standalone,
+            codex_executable,
+            Some(Box::new(resolve_path)),
+            skip_permissions,
+            wake,
+        )
+    }
+
+    /// 连接到跨工作树共享的常驻后端进程池。
+    ///
+    /// 按 `(Backend, skip_permissions, executable)` 复用同一个常驻子进程，
+    /// 各个工作树的请求级 `cwd` 相互隔离，空闲 30 分钟自动回收，崩溃或配置变更时自动重建。
+    ///
+    /// # Errors
+    ///
+    /// 当后台进程池监督线程无法启动时返回 I/O 错误。
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_pooled(
+        self,
+        root: PathBuf,
+        codex_executable: Option<PathBuf>,
+        resolve_path: impl FnOnce() -> Option<std::ffi::OsString> + Send + 'static,
+        skip_permissions: bool,
+        wake: impl Fn() + Send + 'static,
+    ) -> std::io::Result<Box<dyn AgentProvider>> {
+        pool::connect_pooled(
+            self,
+            root,
             codex_executable,
             Some(Box::new(resolve_path)),
             skip_permissions,

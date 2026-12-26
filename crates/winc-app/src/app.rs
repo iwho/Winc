@@ -1353,8 +1353,12 @@ impl App {
         }
         if let Some(cmd) = actions.agent_action {
             match cmd {
-                crate::shell::ShellAgentAction::OpenWorktree { path, backend_key } => {
-                    self.mount_shell_agent(path, backend_key.as_deref());
+                crate::shell::ShellAgentAction::OpenWorktree {
+                    path,
+                    backend_key,
+                    system_prompt,
+                } => {
+                    self.mount_shell_agent(path, backend_key.as_deref(), system_prompt);
                 }
                 crate::shell::ShellAgentAction::RestoreTabs { path, tabs } => {
                     self.restore_shell_tabs(path, tabs);
@@ -1373,8 +1377,12 @@ impl App {
                 } => {
                     self.close_shell_session(path, &backend_key, &session_id);
                 }
-                crate::shell::ShellAgentAction::NewSession { path, backend_key } => {
-                    self.new_shell_session(path, &backend_key);
+                crate::shell::ShellAgentAction::NewSession {
+                    path,
+                    backend_key,
+                    system_prompt,
+                } => {
+                    self.new_shell_session(path, &backend_key, system_prompt);
                 }
                 crate::shell::ShellAgentAction::Hide => {
                     self.hide_shell_agent();

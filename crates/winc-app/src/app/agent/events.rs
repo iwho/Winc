@@ -24,6 +24,7 @@ impl Panel {
                     self.pending_new_session = false;
                     self.send_when_opened = false;
                     self.deferred_discover = false;
+                    self.preload_requests.clear();
                     self.auto_resume_request = None;
                     self.catalog_reset_pending();
                 } else {
@@ -79,6 +80,7 @@ impl Panel {
                 self.follow_up_opening = None;
                 self.error = Some(failure(self.backend, error));
                 self.opening = None;
+                self.preload_requests.clear();
                 self.approvals.clear();
                 self.elicitations.clear();
                 for session in self.conversations.values_mut() {

@@ -391,7 +391,7 @@ fn draw_panel(
     }
     let (x, y) = app.mouse();
     let raw_body = area.inset(SIDEBAR_GAP, SIDEBAR_GAP);
-    // 超过配置的最大宽度（默认 860 逻辑像素）时，仅将正文与输入区水平居中并在两侧留白，顶部 Tab 栏仍保持全宽。
+    // 超过配置的最大宽度（默认 800 逻辑像素）时，仅将正文与输入区水平居中并在两侧留白，顶部 Tab 栏仍保持全宽。
     let body = match app.config.agent_content_max_width() {
         Some(max_w) if raw_body.w > max_w => Rect::new(
             raw_body.x + ((raw_body.w - max_w) * 0.5).floor(),

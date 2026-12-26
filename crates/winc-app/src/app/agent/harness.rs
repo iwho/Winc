@@ -553,7 +553,7 @@ impl Panel {
                 session.pending_memories = injected_memories;
             }
             if let Command::Send { context, .. } = &mut pending.command {
-                *context = framed_context;
+                *context = super::panel::merge_prompt_context(context.take(), framed_context);
             }
             self.finish_send_message(
                 &pending.session_id,

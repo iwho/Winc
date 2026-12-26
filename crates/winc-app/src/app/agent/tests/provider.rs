@@ -84,6 +84,7 @@ fn reconnect_resume_failure_falls_back_to_a_new_session() {
         effort: None,
     });
     conversation.loaded = false;
+    conversation.order = 42;
     panel.conversations.insert("old".into(), conversation);
     panel.selected = Some("old".into());
 
@@ -106,6 +107,11 @@ fn reconnect_resume_failure_falls_back_to_a_new_session() {
     assert!(panel.error.is_none());
     assert!(matches!(panel.connection, Connection::Ready));
     assert_eq!(panel.selected, None);
+    assert!(
+        !panel.conversations.contains_key("old"),
+        "dead empty stub should be removed in place when auto-resume fails"
+    );
+    assert_eq!(panel.pending_session_order, Some(42));
     assert!(
         commands.borrow().iter().any(|(id, command)| {
             *id == opening.request && matches!(command, Command::NewSession)
@@ -1624,4 +1630,106 @@ fn restore_shell_tabs_populates_stubs_and_resumes_active_on_ready() {
             .any(|(_, cmd)| matches!(cmd, Command::Resume(id) if id == "codex-real-1")),
         "Ready after restore_shell_tabs should resume active session ID"
     );
+}
+
+#[test]
+fn prewarm_loads_inactive_tabs_silently_and_promotes_on_click() {
+    let (provider, commands, _) = RecordingProvider::new();
+    let mut panel = Panel::new();
+    panel.backend = Backend::Codex;
+    panel.connection = Connection::Ready;
+    panel.provider = Some(Box::new(provider));
+    for (id, order) in [("s1", 10), ("s2", 20), ("s3", 30)] {
+        let mut conv = Conversation::new(Session {
+            id: id.into(),
+            cwd: PathBuf::from("/wt"),
+            title: id.into(),
+            model: None,
+            effort: None,
+        });
+        conv.loaded = false;
+        conv.order = order;
+        panel.conversations.insert(id.into(), conv);
+    }
+    panel.selected = Some("s1".into());
+    let resume_s1 = panel.submit(Command::Resume("s1".into())).unwrap();
+    panel.opening = Some(Opening {
+        request: resume_s1,
+        send: false,
+        is_new: false,
+    });
+
+    // 激活会话 s1 打开后，应自动静默预热 s3、s2（按 order 倒序）。
+    panel.event(Event::SessionOpened(
+        resume_s1,
+        Session {
+            id: "s1".into(),
+            cwd: PathBuf::from("/wt"),
+            title: "s1".into(),
+            model: None,
+            effort: None,
+        },
+        Vec::new(),
+        None,
+    ));
+    assert_eq!(panel.selected.as_deref(), Some("s1"));
+    assert_eq!(panel.preload_requests.len(), 2);
+    let s3_req = panel
+        .preload_requests
+        .iter()
+        .find_map(|(&req, sid)| (sid == "s3").then_some(req))
+        .expect("s3 preloaded");
+    let s2_req = panel
+        .preload_requests
+        .iter()
+        .find_map(|(&req, sid)| (sid == "s2").then_some(req))
+        .expect("s2 preloaded");
+
+    // s3 预热完成：标记 loaded=true，但不能抢走当前选中的 s1。
+    panel.event(Event::SessionOpened(
+        s3_req,
+        Session {
+            id: "s3".into(),
+            cwd: PathBuf::from("/wt"),
+            title: "s3".into(),
+            model: None,
+            effort: None,
+        },
+        Vec::new(),
+        None,
+    ));
+    assert_eq!(panel.selected.as_deref(), Some("s1"));
+    assert!(panel.conversations["s3"].loaded);
+
+    // 用户点击仍在预热中的 s2：立即高亮 s2 并提升请求，不重复发送 Resume。
+    let resume_count_before = commands
+        .borrow()
+        .iter()
+        .filter(|(_, cmd)| matches!(cmd, Command::Resume(id) if id == "s2"))
+        .count();
+    panel.choose("s2".into());
+    assert_eq!(panel.selected.as_deref(), Some("s2"));
+    assert_eq!(panel.opening.map(|o| o.request), Some(s2_req));
+    let resume_count_after = commands
+        .borrow()
+        .iter()
+        .filter(|(_, cmd)| matches!(cmd, Command::Resume(id) if id == "s2"))
+        .count();
+    assert_eq!(resume_count_before, resume_count_after);
+
+    // s2 完成响应后正常变成 loaded 且保持选中。
+    panel.event(Event::SessionOpened(
+        s2_req,
+        Session {
+            id: "s2".into(),
+            cwd: PathBuf::from("/wt"),
+            title: "s2".into(),
+            model: None,
+            effort: None,
+        },
+        Vec::new(),
+        None,
+    ));
+    assert_eq!(panel.selected.as_deref(), Some("s2"));
+    assert!(panel.conversations["s2"].loaded);
 }

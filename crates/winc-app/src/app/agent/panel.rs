@@ -124,6 +124,10 @@ pub(crate) struct Conversation {
     pub(crate) pending_memories: Vec<winc_agent::harness::RecallMemory>,
     /// 创建顺序号，用于外壳会话标签稳定排序。
     pub(crate) order: u64,
+    /// 可选 Bot 系统提示词（仅在该会话首轮发送时作为独立前置上下文块注入）。
+    pub(crate) system_prompt: Option<String>,
+    /// 该会话是否已注入或跳过 Bot 系统提示词（恢复的历史会话或已发出首轮后置为 `true`）。
+    pub(crate) system_prompt_sent: bool,
 }
 
 impl Conversation {
@@ -192,6 +196,8 @@ impl Conversation {
             pending_recall: None,
             pending_memories: Vec::new(),
             order: 0,
+            system_prompt: None,
+            system_prompt_sent: false,
         }
     }
 
@@ -207,6 +213,31 @@ impl Conversation {
 
     pub(crate) fn advance_stream(&mut self, now: Instant) -> bool {
         self.transcript.advance_stream(now, self.finished.as_ref())
+    }
+}
+
+/// 将 Bot `systemPrompt` 包装为独立的前置上下文块（不修改用户可见消息气泡）。
+pub(super) fn format_bot_system_prompt(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "<bot_system_instructions>\n{trimmed}\n</bot_system_instructions>"
+        ))
+    }
+}
+
+/// 合并前置上下文块（如 Bot 系统提示词与记忆召回结果）。
+pub(super) fn merge_prompt_context(
+    leading: Option<String>,
+    extra: Option<String>,
+) -> Option<String> {
+    match (leading, extra) {
+        (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
     }
 }
 
@@ -604,10 +635,14 @@ pub(crate) struct Panel {
     pub(crate) usage_popover_rect: Rect,
     /// ADE 模式下正在创建/连接中的乐观占位标签顺序号（连接完成后沿用，确保不跳位）。
     pub(crate) pending_session_order: Option<u64>,
+    /// ADE 模式下待写入下一个新建 Bot 会话的系统提示词（消费于 `SessionOpened`）。
+    pub(crate) pending_system_prompt: Option<String>,
     /// 连接就绪后是否立即新建会话（而非恢复上次选中会话）。
     pub(crate) pending_new_session: bool,
     /// 连接就绪时为避免阻塞建会话/恢复会话而延后的目录发现（`History` / `Skills` / `RateLimits`）。
     pub(crate) deferred_discover: bool,
+    /// 后台静默预热中的 `Command::Resume` 请求（`request_id -> session_id`），完成后不抢占焦点。
+    pub(crate) preload_requests: HashMap<u64, String>,
     /// 草稿标签在连接或建会话完成前按下发送时，暂存标志并在 `SessionOpened` 后立即发出。
     pub(crate) send_when_opened: bool,
     pub(crate) catalog: Catalog,
@@ -699,8 +734,10 @@ impl Panel {
             usage_popover_open: false,
             usage_popover_rect: Rect::default(),
             pending_session_order: None,
+            pending_system_prompt: None,
             pending_new_session: false,
             deferred_discover: false,
+            preload_requests: HashMap::new(),
             send_when_opened: false,
             catalog: Catalog::default(),
             default_model: None,
@@ -1705,10 +1742,21 @@ impl Panel {
                 images,
             }
         } else {
+            let bot_context = if !session.system_prompt_sent
+                && session.transcript.cards.is_empty()
+                && session.finished.is_none()
+            {
+                session
+                    .system_prompt
+                    .as_deref()
+                    .and_then(format_bot_system_prompt)
+            } else {
+                None
+            };
             Command::Send {
                 session: session_id.to_owned(),
                 text: prompt,
-                context: None,
+                context: bot_context,
                 images,
                 model: self.model_for(Some(session)).map(|model| model.id.clone()),
                 effort: self.effort_for(Some(session)).map(str::to_owned),
@@ -1848,6 +1896,7 @@ impl Panel {
             session.turn_has_output = false;
             session.stop_failed = false;
             session.stop_requested_at = None;
+            session.system_prompt_sent = true;
         }
         let show_chat = !submission.queued && self.selected.as_deref() == Some(session_id);
         session.send_request = Some(submission);

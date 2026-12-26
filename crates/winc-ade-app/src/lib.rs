@@ -387,6 +387,30 @@ impl WincAdeShell {
         ShellAgentAction::OpenWorktree {
             path: wt,
             backend_key: None,
+            system_prompt: None,
+        }
+    }
+
+    fn bot_system_prompt(&self, bot_id: &str) -> Option<String> {
+        self.bot_records
+            .iter()
+            .find(|b| b.id == bot_id)
+            .map(|b| b.system_prompt.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// 退出审阅预览或全屏编辑器模式，立即切回对话 + 右侧功能栏模式并恢复原栏宽比例。
+    fn exit_review_or_editor(&mut self, ctx: &mut HostContext<'_>) {
+        if matches!(
+            self.right_mode,
+            RightPaneMode::Review | RightPaneMode::FullscreenEditor
+        ) {
+            self.right_mode = RightPaneMode::Tools;
+            self.review_ratio = None;
+            self.diff_open = true;
+            self.sync_layout_rects();
+            self.save_ui_prefs();
+            ctx.actions.request_redraw = true;
         }
     }
 
@@ -691,15 +715,21 @@ impl WincAdeShell {
                     });
                     let dir = resolve_bot_workspace(rec);
                     let backend = rec.backend;
+                    let system_prompt = {
+                        let trimmed = rec.system_prompt.trim();
+                        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                    };
                     let updated_entry = bot_entry_from_record(rec);
                     if let Some(entry) = self.bots.iter_mut().find(|b| b.id == bot_id) {
                         *entry = updated_entry;
                     }
                     self.active_bot_session = Some((bot_id, sid));
                     self.view = MainView::Session;
+                    self.exit_review_or_editor(ctx);
                     open_action = Some(ShellAgentAction::NewSession {
                         path: dir,
                         backend_key: backend.key().to_owned(),
+                        system_prompt,
                     });
                 }
                 if let Some(action) = open_action {
@@ -720,11 +750,22 @@ impl WincAdeShell {
                 self.active_bot_session = Some((bot_id.clone(), session_id));
                 self.view = MainView::Session;
                 self.focus = FocusTarget::None;
-                if let Some((dir, backend_key)) = self
+                self.exit_review_or_editor(ctx);
+                if let Some((dir, backend_key, system_prompt)) = self
                     .bot_records
                     .iter()
                     .find(|b| b.id == bot_id)
-                    .map(|rec| (resolve_bot_workspace(rec), rec.backend.key().to_owned()))
+                    .map(|rec| {
+                        let prompt = {
+                            let trimmed = rec.system_prompt.trim();
+                            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                        };
+                        (
+                            resolve_bot_workspace(rec),
+                            rec.backend.key().to_owned(),
+                            prompt,
+                        )
+                    })
                 {
                     let action = self.open_or_restore_worktree(dir.clone());
                     ctx.actions.agent_action = Some(match action {
@@ -732,6 +773,7 @@ impl WincAdeShell {
                             ShellAgentAction::OpenWorktree {
                                 path,
                                 backend_key: Some(backend_key),
+                                system_prompt,
                             }
                         }
                         other => other,
@@ -770,9 +812,11 @@ impl WincAdeShell {
                 self.active_bot_session = None;
                 self.view = MainView::Session;
                 self.focus = FocusTarget::None;
+                self.exit_review_or_editor(ctx);
                 ctx.actions.agent_action = Some(ShellAgentAction::NewSession {
                     path: wt,
                     backend_key: self.backend.key().to_owned(),
+                    system_prompt: None,
                 });
             }
             HitTarget::ToggleClientPicker => {
@@ -797,9 +841,11 @@ impl WincAdeShell {
                 self.active_bot_session = None;
                 self.view = MainView::Session;
                 self.focus = FocusTarget::None;
+                self.exit_review_or_editor(ctx);
                 ctx.actions.agent_action = Some(ShellAgentAction::NewSession {
                     path: worktree_path,
                     backend_key: backend.key().to_owned(),
+                    system_prompt: None,
                 });
             }
             HitTarget::ClosePopovers => {
@@ -871,12 +917,7 @@ impl WincAdeShell {
                 }
             }
             HitTarget::CloseReview => {
-                self.right_mode = RightPaneMode::Tools;
-                self.review_ratio = None;
-                self.diff_open = true;
-                self.sync_layout_rects();
-                self.save_ui_prefs();
-                ctx.actions.request_redraw = true;
+                self.exit_review_or_editor(ctx);
             }
             HitTarget::OpenSettings => {
                 ctx.actions.open_settings = true;
@@ -887,6 +928,7 @@ impl WincAdeShell {
                 if view == MainView::Inbox {
                     ctx.actions.agent_action = Some(ShellAgentAction::Hide);
                 } else if let Some(wt) = self.selected_worktree.clone() {
+                    self.exit_review_or_editor(ctx);
                     ctx.actions.agent_action = Some(self.open_or_restore_worktree(wt));
                 }
             }
@@ -956,6 +998,7 @@ impl WincAdeShell {
                 self.save_ui_prefs();
                 self.view = MainView::Session;
                 self.focus = FocusTarget::None;
+                self.exit_review_or_editor(ctx);
                 ctx.actions.agent_action = Some(self.open_or_restore_worktree(path.clone()));
                 self.send_cmd(
                     RuntimeCommand::LoadDiffFiles {
@@ -999,6 +1042,7 @@ impl WincAdeShell {
                     ctx.actions.agent_action = Some(ShellAgentAction::OpenWorktree {
                         path,
                         backend_key: Some(key),
+                        system_prompt: None,
                     });
                 }
                 self.send_cmd(RuntimeCommand::ResumeSession { session_id }, ctx);
@@ -1017,6 +1061,7 @@ impl WincAdeShell {
                 self.selected_worktree = Some(worktree.clone());
                 self.view = MainView::Session;
                 self.focus = FocusTarget::None;
+                self.exit_review_or_editor(ctx);
                 if !self.restored_worktrees.contains(&worktree) {
                     for tab in &mut self.saved_agent_tabs {
                         if tab.worktree == worktree {
@@ -1238,6 +1283,7 @@ impl WincAdeShell {
         self.bot_records.push(rec);
         self.bots_collapsed = false;
         self.picking_bot_folder = false;
+        let system_prompt = self.bot_system_prompt(&bot_id);
         self.active_bot_session = Some((bot_id, main_sid));
         self.view = MainView::Session;
         self.focus = FocusTarget::None;
@@ -1247,6 +1293,7 @@ impl WincAdeShell {
         ctx.actions.agent_action = Some(ShellAgentAction::OpenWorktree {
             path: dir,
             backend_key: Some(draft.backend.key().to_owned()),
+            system_prompt,
         });
         ctx.actions.request_redraw = true;
     }
@@ -1498,17 +1545,7 @@ impl ShellHost for WincAdeShell {
     }
 
     fn on_review_empty(&mut self, ctx: &mut HostContext<'_>) {
-        if matches!(
-            self.right_mode,
-            RightPaneMode::Review | RightPaneMode::FullscreenEditor
-        ) {
-            self.right_mode = RightPaneMode::Tools;
-            self.review_ratio = None;
-            self.diff_open = true;
-            self.sync_layout_rects();
-            self.save_ui_prefs();
-            ctx.actions.request_redraw = true;
-        }
+        self.exit_review_or_editor(ctx);
     }
 
     fn on_folder_picked(&mut self, ctx: &mut HostContext<'_>, path: Option<PathBuf>) {
@@ -1542,6 +1579,7 @@ impl ShellHost for WincAdeShell {
         ctx.actions.agent_action = Some(ShellAgentAction::OpenWorktree {
             path: picked.clone(),
             backend_key: None,
+            system_prompt: None,
         });
         self.send_cmd(
             RuntimeCommand::LoadDiffFiles {

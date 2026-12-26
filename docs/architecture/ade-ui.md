@@ -1,4 +1,4 @@
-# Winc ADE UI Architecture (Phase 2–3)
+# Winc ADE UI Architecture (Phase 2–4)
 
 This document describes the interactive desktop shell implemented in
 `winc-ade-app`, the `winc-ade` executable packaging, and the adapter/agent
@@ -54,8 +54,30 @@ extensions in `winc-app` and `winc-agent`.
     without reconnecting; `restore_agent_context` assigns `workspace_root` before
     connecting so `connect_agent()` never binds a panel to the previous
     worktree.
+  - Cross-worktree shared backend process pool (`crates/winc-agent/src/pool.rs`):
+    non-standalone ADE connections call `Backend::connect_pooled`, sharing one
+    persistent CLI subprocess per `(Backend, skip_permissions, executable)`.
+    Requests isolate `cwd` per worktree via `WireClient::command_in`, events
+    and `wire_id`s are routed per handle by `EventRouter`, late attachers
+    immediately receive cached handshake events (`ImageInput`, `Capabilities`,
+    `AccountTier`, `Ready`), idle pools evict after **`30 minutes`**, and
+    crashes or config key changes rebuild cleanly.
+  - Cold-start tab prewarm & non-blocking switch: `restore_shell_tabs` connects
+    parked backends in parallel via `prewarm_parked_backends`. Once the active
+    tab opens, `prewarm_unloaded_tabs` silently resumes up to
+    `MAX_INACTIVE_LOADED` (`3`) remaining unloaded tabs ordered by recency
+    without stealing focus. Clicking an unloaded or preloading tab never drops
+    the click: `Panel::choose` immediately highlights the tab and promotes any
+    in-flight preload request (or demotes the prior non-new `opening` request
+    into `preload_requests`).
+  - Bot `systemPrompt` first-turn injection: `ShellAgentAction::OpenWorktree`
+    and `NewSession` carry an optional `system_prompt`; `winc-app` stores it on
+    the newly created `Conversation` and injects it once on the first turn via
+    the existing `Command::Send.context` leading-context channel (merged with
+    recalled `memory_context` when enabled) without mutating the user's visible
+    message bubble. Resumed sessions with history never re-inject.
   - Conversation body and composer are horizontally centered with
-    `agent.contentMaxWidth` (default **`860px`**, range `0..=2400`, `0` =
+    `agent.contentMaxWidth` (default **`800px`**, range `0..=2400`, `0` =
     unlimited; fluidly fills narrower panes). The top usage/compact bar moves
     to a circular progress ring button left of the composer send area with a
     hover/click popover showing token usage, progress bar, reset times, cost,
@@ -161,9 +183,6 @@ Phase 2 extends `ShellHost` / `HostContext` / `HostActions` with:
 
 ## Deferred / TODO
 
-- **Bot system prompt injection**: `systemPrompt` is persisted and displayed on
-  the Bot row; automatic prompt injection into the first turn of each Bot
-  provider session is planned next.
 - **Out-of-process daemon (`winc-aded`)**, Personal Harness (`Recall` /
   `LearnQueue`), hunk-level diff actions, and `TurnCheckpoint` rollback belong
   to later phases.

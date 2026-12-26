@@ -13,7 +13,7 @@ type Job = std::os::windows::io::OwnedHandle;
 type Job = ();
 
 #[derive(Default)]
-pub(super) struct Shutdown {
+pub(crate) struct Shutdown {
     stopping: AtomicBool,
     job: Mutex<Option<Job>>,
 }

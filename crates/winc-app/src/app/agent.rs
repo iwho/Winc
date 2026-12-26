@@ -655,7 +655,12 @@ impl App {
 
     /// 供反转控制外壳（如 `winc-ade`）将原生 `winc-agent` 面板完整挂载到指定工作树，
     /// 保留原有会话、流式输出、审批、附件、记忆召回、历史与全部功能。
-    pub(in crate::app) fn mount_shell_agent(&mut self, worktree: PathBuf, backend_key: Option<&str>) {
+    pub(in crate::app) fn mount_shell_agent(
+        &mut self,
+        worktree: PathBuf,
+        backend_key: Option<&str>,
+        system_prompt: Option<String>,
+    ) {
         if !self.agent_enabled() {
             return;
         }
@@ -700,9 +705,14 @@ impl App {
         panel.apply_saved_preferences(&self.state);
         let needs_connect = root_mismatch || backend_changed || panel.provider.is_none();
         // 先立即初始化乐观会话 Tab，再启动连接；切换回已保活工作树时直接秒开，绝不重连。
-        if needs_connect && panel.conversations.is_empty() && !panel.pending_new_session {
+        if needs_connect
+            && panel.conversations.is_empty()
+            && !panel.pending_new_session
+            && !panel.opening.is_some_and(|o| o.is_new)
+        {
             panel.selected = None;
             panel.pending_session_order = Some(next_global_session_order());
+            panel.pending_system_prompt = system_prompt.filter(|s| !s.trim().is_empty());
             panel.pending_new_session = true;
         }
         // 先同步经典 Winc 右侧功能栏（文件树 / 全局搜索 / Git 提交）到当前工作树，
@@ -765,7 +775,7 @@ impl App {
             return;
         }
         if tabs.is_empty() {
-            self.mount_shell_agent(worktree, None);
+            self.mount_shell_agent(worktree, None, None);
             return;
         }
         let active_tab = tabs
@@ -796,7 +806,7 @@ impl App {
         let panel = self.agent.get_or_insert_with(|| Box::new(Panel::new()));
         // 若该工作树已有实时会话，不覆盖。
         if !panel.conversations.is_empty() || !panel.parked_backends.is_empty() {
-            self.mount_shell_agent(worktree, Some(active_backend.key()));
+            self.mount_shell_agent(worktree, Some(active_backend.key()), None);
             return;
         }
         panel.backend = active_backend;
@@ -842,6 +852,7 @@ impl App {
             };
             let mut conv = Conversation::new(session);
             conv.loaded = false;
+            conv.system_prompt_sent = true;
             conv.order = tab.order;
             target.conversations.insert(tab.session_id.clone(), conv);
             if backend == active_backend && tab.session_id == active_tab.session_id {
@@ -869,9 +880,66 @@ impl App {
             }
         }
         self.connect_agent();
+        self.prewarm_parked_backends(&worktree);
         self.focus = Focus::Agent;
         self.reset_blink();
         self.request_redraw();
+    }
+
+    /// 首次恢复多客户端标签后，并行在后台为停放后端建立共享进程池连接，避免点击跨客户端标签时冷启动等待。
+    fn prewarm_parked_backends(&mut self, worktree: &Path) {
+        if self.shell.is_none() || self.link.proxy.is_none() {
+            return;
+        }
+        let executable = self.config.agent_executable.as_deref().map(PathBuf::from);
+        let Some(proxy) = self.link.proxy.clone() else {
+            return;
+        };
+        let Some(panel) = &mut self.agent else {
+            return;
+        };
+        for parked in panel.parked_backends.values_mut() {
+            if parked.provider.is_some() || parked.conversations.is_empty() {
+                continue;
+            }
+            if winc_backend::is_remote(worktree) {
+                continue;
+            }
+            parked.root = Some(worktree.to_path_buf());
+            parked.workspace_root = Some(worktree.to_path_buf());
+            parked.selected_worktree = Some(worktree.to_path_buf());
+            parked.standalone = false;
+            parked.permissions = self.state.agent_permissions;
+            parked.apply_saved_preferences(&self.state);
+            let wake_proxy = proxy.clone();
+            let wake = move || {
+                let _ = wake_proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
+            };
+            let harness_proxy = proxy.clone();
+            let harness_wake: Option<harness::HarnessWake> = Some(std::sync::Arc::new(move || {
+                let _ = harness_proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
+            }));
+            parked.set_harness(std::sync::Arc::clone(&self.harness), harness_wake);
+            let shell = self.format.formatter.shell().clone();
+            let resolve_path = move || {
+                shell.resolve();
+                shell.path_now()
+            };
+            let skip_permissions =
+                parked.backend == Backend::Antigravity && parked.antigravity_skip_permissions;
+            if let Ok(provider) = parked.backend.connect_pooled(
+                worktree.to_path_buf(),
+                executable.clone(),
+                resolve_path,
+                skip_permissions,
+                wake,
+            ) {
+                parked.provider = Some(provider);
+                parked.connection = Connection::Connecting;
+                parked.connecting_since = Some(Instant::now());
+                parked.error = None;
+            }
+        }
     }
 
     /// 供反转控制外壳在指定工作树下切换到指定后端与会话。
@@ -881,7 +949,7 @@ impl App {
         backend_key: &str,
         session_id: String,
     ) {
-        self.mount_shell_agent(worktree, Some(backend_key));
+        self.mount_shell_agent(worktree, Some(backend_key), None);
         if let Some(panel) = &mut self.agent {
             panel.pending_retry = None;
             panel.client_picker_open = false;
@@ -896,15 +964,22 @@ impl App {
     }
 
     /// 供反转控制外壳在指定工作树下使用指定客户端新建会话（允许与已有会话并行）。
-    pub(in crate::app) fn new_shell_session(&mut self, worktree: PathBuf, backend_key: &str) {
+    pub(in crate::app) fn new_shell_session(
+        &mut self,
+        worktree: PathBuf,
+        backend_key: &str,
+        system_prompt: Option<String>,
+    ) {
         let backend = backend_from_key(backend_key);
+        let cleaned_prompt = system_prompt.filter(|s| !s.trim().is_empty());
         let same_ws = self
             .agent
             .as_ref()
             .is_some_and(|p| p.workspace_root.as_ref() == Some(&worktree));
         if !same_ws {
-            self.mount_shell_agent(worktree, Some(backend_key));
+            self.mount_shell_agent(worktree, Some(backend_key), cleaned_prompt.clone());
             if let Some(panel) = &mut self.agent {
+                panel.pending_system_prompt = cleaned_prompt;
                 if panel.connection == Connection::Ready {
                     panel.pending_retry = None;
                     panel.new_conversation(false);
@@ -915,7 +990,7 @@ impl App {
             self.request_redraw();
             return;
         }
-        self.start_new_session_with_backend(backend);
+        self.start_new_session_with_backend(backend, cleaned_prompt);
     }
 
     /// 供反转控制外壳关闭指定工作树下的单个会话标签。
@@ -983,13 +1058,18 @@ impl App {
         out
     }
 
-    fn start_new_session_with_backend(&mut self, backend: Backend) {
+    fn start_new_session_with_backend(
+        &mut self,
+        backend: Backend,
+        system_prompt: Option<String>,
+    ) {
         self.choose_agent_backend(backend);
         if let Some(panel) = &mut self.agent {
             panel.client_picker_open = false;
             panel.pending_retry = None;
             panel.selected = None;
             panel.pending_session_order = Some(next_global_session_order());
+            panel.pending_system_prompt = system_prompt;
             panel.pending_new_session = true;
             panel.show_tab(Tab::Chat);
             if panel.connection == Connection::Ready && panel.opening.is_none() {
@@ -1122,14 +1202,24 @@ impl App {
             };
             let skip_permissions =
                 panel.backend == Backend::Antigravity && panel.antigravity_skip_permissions;
-            let connection = panel.backend.connect_with_path(
-                root,
-                standalone,
-                executable,
-                resolve_path,
-                skip_permissions,
-                wake,
-            );
+            let connection = if self.shell.is_some() && !standalone {
+                panel.backend.connect_pooled(
+                    root,
+                    executable,
+                    resolve_path,
+                    skip_permissions,
+                    wake,
+                )
+            } else {
+                panel.backend.connect_with_path(
+                    root,
+                    standalone,
+                    executable,
+                    resolve_path,
+                    skip_permissions,
+                    wake,
+                )
+            };
             match connection {
                 Ok(provider) => {
                     panel.provider = Some(provider);
@@ -1908,7 +1998,7 @@ impl App {
                     None
                 }
             }) {
-                self.start_new_session_with_backend(backend);
+                self.start_new_session_with_backend(backend, None);
                 return true;
             }
             self.request_redraw();
@@ -1984,7 +2074,7 @@ impl App {
                     self.focus = Focus::Agent;
                 }
                 Hit::NewSessionWithBackend(backend) => {
-                    self.start_new_session_with_backend(backend);
+                    self.start_new_session_with_backend(backend, None);
                     return true;
                 }
                 Hit::SessionTab(backend, id) => {
