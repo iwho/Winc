@@ -136,6 +136,68 @@ pub(super) fn draw(
 ) {
     let block = &rich.laid;
     block.visible(clip.y - top, clip.bottom() - top, visible);
+    // 记录代码块 / 引用块的内框范围，使框内留白与短行右侧空白同样可轻松起选。
+    let mut box_bounds: Vec<Rect> = Vec::new();
+    for item in &block.items {
+        match item {
+            Mark::Code {
+                rect,
+                diagram: false,
+                ..
+            } => {
+                let r = Rect::new(
+                    left + rect.x + 1.0,
+                    top + rect.y + CODE_HEADER,
+                    (rect.w - 2.0).max(0.0),
+                    (rect.h - CODE_HEADER - 1.0).max(0.0),
+                );
+                if r.w > 0.0 && r.h > 0.0 {
+                    box_bounds.push(r);
+                }
+            }
+            Mark::Quote { rect, .. } => {
+                let r = Rect::new(
+                    left + rect.x + 1.0,
+                    top + rect.y + 1.0,
+                    (rect.w - 2.0).max(0.0),
+                    (rect.h - 2.0).max(0.0),
+                );
+                if r.w > 0.0 && r.h > 0.0 {
+                    box_bounds.push(r);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut line_first_last: HashMap<i32, (usize, usize)> = HashMap::new();
+    if !box_bounds.is_empty() {
+        for &index in visible.iter() {
+            if let Mark::Text {
+                x,
+                baseline,
+                span: Some(_),
+                ..
+            } = &block.items[index as usize]
+            {
+                let px = left + x;
+                let py = top + baseline;
+                if box_bounds.iter().any(|b| b.contains(px, py)) {
+                    let key = py.round() as i32;
+                    line_first_last
+                        .entry(key)
+                        .and_modify(|pair| {
+                            if index as usize > pair.1 {
+                                pair.1 = index as usize;
+                            }
+                            if (index as usize) < pair.0 {
+                                pair.0 = index as usize;
+                            }
+                        })
+                        .or_insert((index as usize, index as usize));
+                }
+            }
+        }
+    }
     let mut controls = Vec::new();
     for &index in visible.iter() {
         let item = &block.items[index as usize];
@@ -166,12 +228,28 @@ pub(super) fn draw(
             } => {
                 if let Some(span) = span {
                     let metrics = actions.frame.metrics(*font);
-                    let rect = Rect::new(
-                        left + x,
-                        top + baseline - metrics.ascent,
-                        0.0,
-                        metrics.ascent + metrics.descent,
-                    );
+                    // 适当上下扩展命中高度，消除行间选择死区，同时对有边框代码块/引用块的首尾片段扩展到内框边缘。
+                    let pad_y = (font.size * 0.25).clamp(2.0, 4.0);
+                    let run_y = top + baseline - metrics.ascent - pad_y;
+                    let run_h = metrics.ascent + metrics.descent + pad_y * 2.0;
+                    let py = top + baseline;
+                    let mut hit_x = left + x;
+                    let mut hit_w = 0.0;
+                    if let Some(box_r) = box_bounds.iter().find(|b| b.contains(left + x, py))
+                        && let Some(&(first_i, last_i)) = line_first_last.get(&(py.round() as i32))
+                    {
+                        let idx = index as usize;
+                        let adv_w: f32 = span.advances.iter().sum();
+                        if idx == first_i {
+                            hit_x = box_r.x;
+                        }
+                        if idx == last_i {
+                            hit_w = (box_r.right() - hit_x).max(0.0);
+                        } else if idx == first_i {
+                            hit_w = (left + x + adv_w - hit_x).max(0.0);
+                        }
+                    }
+                    let rect = Rect::new(hit_x, run_y, hit_w, run_h);
                     selection.run(
                         actions.frame,
                         actions.app,

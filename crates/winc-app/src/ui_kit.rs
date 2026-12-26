@@ -49,9 +49,15 @@ impl ClientIconKey {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum SvgIconCacheKey {
+    Client(ClientIconKey),
+    Custom(&'static str),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ClientIconCacheKey {
-    icon: ClientIconKey,
+    icon: SvgIconCacheKey,
     px: u32,
     rgb: u32,
 }
@@ -66,10 +72,9 @@ fn color_rgb(color: Color) -> u32 {
     (ch(color.r) << 16) | (ch(color.g) << 8) | ch(color.b)
 }
 
-fn rasterize_client_icon(icon: ClientIconKey, px: u32, rgb: u32) -> Vec<u8> {
-    let raw = icon.svg();
+fn rasterize_svg(raw: &str, monochrome: bool, px: u32, rgb: u32) -> Vec<u8> {
     let owned;
-    let source = if icon.monochrome() {
+    let source = if monochrome {
         let hex = format!("#{rgb:06X}");
         owned = raw.replace("currentColor", &hex);
         owned.as_str()
@@ -79,6 +84,10 @@ fn rasterize_client_icon(icon: ClientIconKey, px: u32, rgb: u32) -> Vec<u8> {
     winc_preview::svg::load(source, None, None)
         .map(|picture| picture.render(px, px).rgba)
         .unwrap_or_default()
+}
+
+fn rasterize_client_icon(icon: ClientIconKey, px: u32, rgb: u32) -> Vec<u8> {
+    rasterize_svg(icon.svg(), icon.monochrome(), px, rgb)
 }
 
 /// 在 `(cx, cy)` 居中绘制官方 Agent 客户端图标（边长 `size` 逻辑像素）。
@@ -106,16 +115,56 @@ pub fn draw_client_icon(
     } else {
         0
     };
-    let key = ClientIconCacheKey { icon, px, rgb };
+    let key = ClientIconCacheKey {
+        icon: SvgIconCacheKey::Client(icon),
+        px,
+        rgb,
+    };
     let rect = Rect::new(cx - size * 0.5, cy - size * 0.5, size, size);
     CLIENT_ICON_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if cache.len() > 64 {
+        if cache.len() > 128 {
             cache.clear();
         }
         let rgba = cache
             .entry(key)
             .or_insert_with(|| rasterize_client_icon(icon, px, rgb));
+        if rgba.len() == px as usize * px as usize * 4 {
+            frame.pixels_scaled(rect, px, px, rgba, clip);
+        }
+    });
+}
+
+/// 在 `(cx, cy)` 居中绘制按 `color` 着色的单色 SVG 图标（将 `currentColor` 替换为指定颜色并按 DPI 缓存）。
+pub fn draw_mono_svg_icon(
+    frame: &mut Frame<'_>,
+    id: &'static str,
+    svg: &str,
+    (cx, cy): (f32, f32),
+    size: f32,
+    color: Color,
+    clip: Rect,
+) {
+    if size <= 0.0 {
+        return;
+    }
+    let scale = frame.scale().max(1.0);
+    let px = (size * scale).round().clamp(1.0, 128.0) as u32;
+    let rgb = color_rgb(color);
+    let key = ClientIconCacheKey {
+        icon: SvgIconCacheKey::Custom(id),
+        px,
+        rgb,
+    };
+    let rect = Rect::new(cx - size * 0.5, cy - size * 0.5, size, size);
+    CLIENT_ICON_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() > 128 {
+            cache.clear();
+        }
+        let rgba = cache
+            .entry(key)
+            .or_insert_with(|| rasterize_svg(svg, true, px, rgb));
         if rgba.len() == px as usize * px as usize * 4 {
             frame.pixels_scaled(rect, px, px, rgba, clip);
         }

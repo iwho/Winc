@@ -2342,6 +2342,11 @@ impl App {
                         chat.anchor = Some((index, 0.0));
                     }
                 }
+                Hit::ToggleTaskDock => {
+                    if let Some(session) = panel.current_mut() {
+                        session.task_dock_open = !session.task_dock_open;
+                    }
+                }
                 Hit::ToggleProcess(index) => {
                     panel.selection = None;
                     if let Some(chat) = panel.transcript()
@@ -2479,11 +2484,8 @@ impl App {
             self.persist_agent_preferences();
         } else if y < TOP_BAR_END {
             return false;
-        } else if let Some((card, point, words, paragraphs, section_len)) = panel
-            .text_hits
-            .iter()
-            .find(|hit| hit.rect.contains(x, y))
-            .map(|hit| {
+        } else if let Some((card, point, words, paragraphs, section_len)) =
+            agent_text_hit_at(panel, x, y).map(|hit| {
                 (
                     hit.card,
                     hit.position(x),
@@ -2510,6 +2512,78 @@ impl App {
         }
         self.request_redraw();
         true
+    }
+
+    pub(in crate::app) fn agent_cursor_icon(&self, x: f32, y: f32) -> Option<winit::window::CursorIcon> {
+        use winit::window::CursorIcon;
+        let panel = self.agent.as_ref().filter(|p| p.shown)?;
+        if matches!(self.pointer.drag, Drag::AgentText) {
+            return Some(CursorIcon::Text);
+        }
+        if matches!(self.pointer.drag, Drag::AgentTableScrollbar { .. }) {
+            return Some(CursorIcon::Default);
+        }
+        if !panel.rects.body.contains(x, y) {
+            return None;
+        }
+        if self.field_at(x, y).is_some() {
+            return Some(CursorIcon::Text);
+        }
+        if panel.workspace_prompt_open() {
+            let on_btn = panel.hits.iter().any(|(rect, hit)| {
+                rect.contains(x, y)
+                    && matches!(
+                        hit,
+                        Hit::SelectWorktree(_)
+                            | Hit::WorkspacePromptConfirm
+                            | Hit::WorkspacePromptCancel
+                    )
+            });
+            return Some(if on_btn {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            });
+        }
+        if panel.client_picker_open {
+            let on_btn = panel.hits.iter().any(|(rect, hit)| {
+                rect.contains(x, y) && matches!(hit, Hit::NewSessionWithBackend(_))
+            });
+            return Some(if on_btn {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            });
+        }
+        if panel.worktree_open {
+            let on_btn = panel.hits.iter().any(|(rect, hit)| {
+                rect.contains(x, y)
+                    && matches!(hit, Hit::SelectWorktree(_) | Hit::CreateWorktree)
+            });
+            return Some(if on_btn {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            });
+        }
+        if let Some(hit) = panel
+            .hits
+            .iter()
+            .find_map(|(rect, hit)| rect.contains(x, y).then_some(hit))
+        {
+            return Some(match hit {
+                Hit::HistorySearchFocus | Hit::HistoryRenameFocus | Hit::ElicitFocusField(_) => {
+                    CursorIcon::Text
+                }
+                Hit::DragTableScrollbar(..) | Hit::SetPermissions(_) => CursorIcon::Default,
+                Hit::TogglePermissions if panel.permissions_open => CursorIcon::Default,
+                _ => CursorIcon::Pointer,
+            });
+        }
+        if agent_text_hit_at(panel, x, y).is_some() {
+            return Some(CursorIcon::Text);
+        }
+        Some(CursorIcon::Default)
     }
 
     pub(in crate::app) fn drag_agent_text(&mut self, x: f32, y: f32) {
@@ -2870,6 +2944,28 @@ impl App {
 /// `state.json` 里一个 Agent 会话的键：Agent 标识加会话 ID，避免不同后端撞号。
 fn agent_usage_key(backend: Backend, session: &str) -> String {
     format!("{}:{session}", backend.key())
+}
+
+/// 在 `panel.text_hits` 中查找 `(x, y)` 命中的可选文字片段；
+/// 若未精确命中但位于对话视口内的行间细缝或行尾/边框内侧空白，则吸附到同行最近片段。
+fn agent_text_hit_at(panel: &Panel, x: f32, y: f32) -> Option<&TextHit> {
+    if let Some(hit) = panel.text_hits.iter().find(|hit| hit.rect.contains(x, y)) {
+        return Some(hit);
+    }
+    if !panel.viewport.contains(x, y) {
+        return None;
+    }
+    let h_dist = |rect: Rect| (rect.x - x).max(x - rect.right()).max(0.0);
+    let v_dist = |rect: Rect| (rect.y - y).max(y - rect.bottom()).max(0.0);
+    panel
+        .text_hits
+        .iter()
+        .filter(|hit| v_dist(hit.rect) <= 4.0 && h_dist(hit.rect) <= 18.0)
+        .min_by(|a, b| {
+            v_dist(a.rect)
+                .total_cmp(&v_dist(b.rect))
+                .then_with(|| h_dist(a.rect).total_cmp(&h_dist(b.rect)))
+        })
 }
 
 /// 当前时间的 Unix 秒数，用于判断 token 用量条目的新旧。

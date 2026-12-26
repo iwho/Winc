@@ -5,6 +5,7 @@
 //! 会话列表）、中间主区（会话对话与内联审批/提问/输入区，或收件箱视图）以及右侧可折叠
 //! 只读 Diff 抽屉。
 
+pub mod avatars;
 pub mod draw;
 pub mod layout;
 
@@ -64,10 +65,30 @@ pub fn shell_factory() -> ShellFactory {
 struct BotModalDraft {
     editing_bot_id: Option<String>,
     name: TextField,
+    avatar: Option<String>,
+    color: Option<u8>,
     backend: Backend,
     prompt: TextField,
     workspace_dir: Option<PathBuf>,
     memory_enabled: bool,
+}
+
+fn next_free_bot_color(existing: &[BotRecord]) -> u8 {
+    let len = draw::BADGE_COLOR_COUNT;
+    let mut taken = vec![false; len];
+    for rec in existing {
+        let slot = rec
+            .color
+            .map(usize::from)
+            .filter(|&s| s < len)
+            .unwrap_or_else(|| draw::badge_slot_hash(&rec.name, len));
+        taken[slot] = true;
+    }
+    let start = existing.len() % len;
+    (0..len)
+        .map(|offset| (start + offset) % len)
+        .find(|&candidate| !taken[candidate])
+        .unwrap_or(start) as u8
 }
 
 fn bot_entry_from_record(rec: &BotRecord) -> BotEntry {
@@ -85,6 +106,8 @@ fn bot_entry_from_record(rec: &BotRecord) -> BotEntry {
     BotEntry {
         id: rec.id.clone(),
         name: rec.name.clone(),
+        avatar: rec.avatar.clone(),
+        color: rec.color,
         preview,
         backend: rec.backend,
         updated_at,
@@ -643,9 +666,12 @@ impl WincAdeShell {
             }
             HitTarget::AddBot => {
                 self.bot_menu = None;
+                let default_color = next_free_bot_color(&self.bot_records);
                 self.bot_modal = Some(BotModalDraft {
                     editing_bot_id: None,
                     name: TextField::default(),
+                    avatar: Some("bot".to_owned()),
+                    color: Some(default_color),
                     backend: self.backend,
                     prompt: TextField::default(),
                     workspace_dir: None,
@@ -662,9 +688,14 @@ impl WincAdeShell {
                     name.set_text(&rec.name);
                     let mut prompt = TextField::default();
                     prompt.set_text(&rec.system_prompt);
+                    let resolved_color = rec.color.or_else(|| {
+                        Some(draw::badge_slot_hash(&rec.name, draw::BADGE_COLOR_COUNT) as u8)
+                    });
                     self.bot_modal = Some(BotModalDraft {
                         editing_bot_id: Some(rec.id.clone()),
                         name,
+                        avatar: rec.avatar.clone(),
+                        color: resolved_color,
                         backend: rec.backend,
                         prompt,
                         workspace_dir: rec.workspace_dir.clone(),
@@ -673,6 +704,16 @@ impl WincAdeShell {
                     self.picking_bot_folder = false;
                     self.focus = FocusTarget::BotName;
                     ctx.actions.agent_action = Some(ShellAgentAction::Blur);
+                }
+            }
+            HitTarget::PickBotAvatar(avatar) => {
+                if let Some(modal) = self.bot_modal.as_mut() {
+                    modal.avatar = avatar;
+                }
+            }
+            HitTarget::PickBotColor(color) => {
+                if let Some(modal) = self.bot_modal.as_mut() {
+                    modal.color = color;
                 }
             }
             HitTarget::ToggleBotMemory => {
@@ -1281,6 +1322,8 @@ impl WincAdeShell {
         if let Some(edit_id) = draft.editing_bot_id {
             if let Some(rec) = self.bot_records.iter_mut().find(|b| b.id == edit_id) {
                 rec.name = name;
+                rec.avatar = draft.avatar;
+                rec.color = draft.color;
                 rec.backend = draft.backend;
                 rec.workspace_dir = draft.workspace_dir;
                 rec.system_prompt = draft.prompt.text().trim().to_owned();
@@ -1308,6 +1351,8 @@ impl WincAdeShell {
         let rec = BotRecord {
             id: bot_id.clone(),
             name,
+            avatar: draft.avatar,
+            color: draft.color,
             backend: draft.backend,
             workspace_dir: draft.workspace_dir,
             system_prompt: draft.prompt.text().trim().to_owned(),
@@ -1885,6 +1930,8 @@ impl ShellHost for WincAdeShell {
             bot_modal: self.bot_modal.as_ref().map(|m| BotModalState {
                 editing: m.editing_bot_id.is_some(),
                 name: &m.name,
+                avatar: m.avatar.as_deref(),
+                color: m.color,
                 backend: m.backend,
                 prompt: &m.prompt,
                 workspace_dir: m.workspace_dir.as_ref(),

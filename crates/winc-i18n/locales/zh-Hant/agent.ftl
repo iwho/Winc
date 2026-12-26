@@ -116,6 +116,7 @@ agent-queue-now = 立即傳送
 agent-queue-delete = 刪除
 agent-queue-edit = 編輯
 agent-queue-attachment = 附件訊息
+agent-tasks = 任務
 
 agent-quota-week = 週
 agent-quota-five = 5小時

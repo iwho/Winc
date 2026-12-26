@@ -263,6 +263,209 @@ pub(super) fn draw(
     }
 }
 
+/// 从 `ItemKind::Plan` 正文中提取结构化任务步骤列表。
+pub(super) fn parse_steps(text: &str) -> Vec<(StepStatus, &str)> {
+    text.lines()
+        .filter_map(|line| parse_plan_line(line.trim()))
+        .collect()
+}
+
+/// 在输入框上方绘制可折叠的任务进度卡片，返回实际占用高度（含顶部间距；无任务时返回 `0.0`）。
+pub(super) fn draw_task_dock(
+    app: &App,
+    frame: &mut Frame<'_>,
+    panel: &mut Panel,
+    body: Rect,
+    bottom_y: f32,
+    max_h: f32,
+) -> f32 {
+    const HDR_H: f32 = 28.0;
+    const ITEM_H: f32 = 22.0;
+    const PAD_X: f32 = 12.0;
+    const PAD_BOTTOM: f32 = 8.0;
+    const MAX_VISIBLE_ROWS: usize = 6;
+    const GAP_BOTTOM: f32 = 6.0;
+
+    let Some(session) = panel.current() else {
+        return 0.0;
+    };
+    let Some(raw) = session.active_plan_text() else {
+        return 0.0;
+    };
+    let steps = parse_steps(raw);
+    if steps.is_empty() || max_h < HDR_H + GAP_BOTTOM {
+        return 0.0;
+    }
+    let open = session.task_dock_open;
+    let total = steps.len();
+    let completed = steps
+        .iter()
+        .filter(|(s, _)| *s == StepStatus::Completed)
+        .count();
+
+    let max_body_h = (max_h - HDR_H - PAD_BOTTOM - GAP_BOTTOM).max(0.0);
+    let fit_rows = (max_body_h / ITEM_H).floor().max(0.0) as usize;
+    let max_rows = fit_rows.min(MAX_VISIBLE_ROWS);
+    let show_body = open && max_rows > 0;
+    let window = if show_body {
+        if total <= max_rows {
+            0..total
+        } else if let Some(active) = steps.iter().position(|(s, _)| *s == StepStatus::InProgress) {
+            let end = (active + 2).min(total).max(max_rows);
+            end.saturating_sub(max_rows)..end
+        } else {
+            total.saturating_sub(max_rows)..total
+        }
+    } else {
+        0..0
+    };
+    let card_h = if show_body {
+        HDR_H + window.len() as f32 * ITEM_H + PAD_BOTTOM
+    } else {
+        HDR_H
+    };
+    let card = Rect::new(body.x, bottom_y - GAP_BOTTOM - card_h, body.w, card_h);
+    let p = &*app.palette;
+    surface(frame, card, p.group_bg, p.border.alpha(0.65), RADIUS_TAB, body);
+
+    // 标题行：清单图标 + 「任务」 + 进度 `5/6` + 折叠箭头
+    let hdr = Rect::new(card.x, card.y, card.w, HDR_H);
+    let (mx, my) = app.mouse();
+    let hovered = app.cursor_inside() && hdr.contains(mx, my);
+    if hovered {
+        let radii = if show_body {
+            [RADIUS_TAB - 1.0, RADIUS_TAB - 1.0, 0.0, 0.0]
+        } else {
+            [RADIUS_TAB - 1.0; 4]
+        };
+        frame.rect_corners_compat(hdr.inset(1.0, 1.0), p.hover, radii, card);
+    }
+    let hdr_fg = if hovered || open { p.text } else { p.text_muted };
+    let (icx, icy) = (hdr.x + PAD_X + 6.0, center(hdr).1);
+    draw_checklist_icon(frame, (icx, icy), hdr_fg, hdr);
+    ui_text_small(
+        frame,
+        app,
+        hdr.x + PAD_X + 18.0,
+        hdr,
+        t!("agent-tasks"),
+        hdr_fg,
+        hdr,
+    );
+
+    let progress = format!("{completed}/{total}");
+    let pw = frame.measure_compat(AgentFont::Ui, app.fonts.ui_small, &progress);
+    let chev_x = hdr.right() - PAD_X - 5.0;
+    icons::chevron(
+        frame,
+        (chev_x, icy),
+        6.0,
+        if open {
+            icons::Direction::Down
+        } else {
+            icons::Direction::Right
+        },
+        p.text_muted,
+        hdr,
+    );
+    ui_text_small(
+        frame,
+        app,
+        chev_x - 10.0 - pw,
+        hdr,
+        &progress,
+        p.text_muted,
+        hdr,
+    );
+
+    if show_body {
+        for (row_idx, &(status, content)) in steps[window].iter().enumerate() {
+            let row = Rect::new(
+                card.x + PAD_X,
+                hdr.bottom() + row_idx as f32 * ITEM_H,
+                (card.w - PAD_X * 2.0).max(0.0),
+                ITEM_H,
+            );
+            let icon_pos = (row.x + 6.0, center(row).1);
+            draw_step_badge(frame, p, status, icon_pos, card);
+
+            let text_x = row.x + 20.0;
+            let text_room = (row.right() - text_x).max(0.0);
+            let label = ellipsize(frame, content, app.fonts.ui_small, text_room);
+            let (fg, bold) = match status {
+                StepStatus::InProgress => (p.text, true),
+                StepStatus::Completed => (p.text_muted, false),
+                StepStatus::Failed => (p.error, false),
+                StepStatus::Pending => (p.text_muted, false),
+            };
+            let font_style = if bold {
+                Font::ui(app.fonts.ui_small).bold()
+            } else {
+                Font::ui(app.fonts.ui_small)
+            };
+            let baseline = ui_baseline(app, row, app.fonts.ui_small);
+            let end_x = frame.text(font_style, (text_x, baseline), &label, fg, row);
+            if status == StepStatus::Completed && end_x > text_x {
+                let strike_y = (baseline - app.fonts.ui_small * 0.34).round();
+                frame.rect_clipped_compat(
+                    Rect::new(text_x, strike_y, end_x - text_x, 1.0),
+                    fg.alpha(0.75),
+                    0.0,
+                    row,
+                );
+            }
+        }
+    }
+    panel.hits.push((hdr, Hit::ToggleTaskDock));
+
+    card_h + GAP_BOTTOM
+}
+
+fn draw_checklist_icon(frame: &mut Frame<'_>, (cx, cy): (f32, f32), color: Color, clip: Rect) {
+    let strokes = [
+        // 上行小勾 + 短横
+        cpui_render::Stroke::Line(cx - 5.2, cy - 2.6, cx - 4.0, cy - 1.4),
+        cpui_render::Stroke::Line(cx - 4.0, cy - 1.4, cx - 2.2, cy - 3.6),
+        cpui_render::Stroke::Line(cx - 0.6, cy - 2.5, cx + 5.0, cy - 2.5),
+        // 下行短横 + 左侧圆点线
+        cpui_render::Stroke::Line(cx - 5.0, cy + 2.5, cx - 2.6, cy + 2.5),
+        cpui_render::Stroke::Line(cx - 0.6, cy + 2.5, cx + 5.0, cy + 2.5),
+    ];
+    frame.stroke(&strokes, 1.2, color, clip);
+}
+
+fn draw_step_badge(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    status: StepStatus,
+    (cx, cy): (f32, f32),
+    clip: Rect,
+) {
+    let r = 5.2;
+    let ring = [
+        cpui_render::Stroke::Arc(cx, cy, r, 0.0, std::f32::consts::PI),
+        cpui_render::Stroke::Arc(cx, cy, r, std::f32::consts::PI, std::f32::consts::TAU),
+    ];
+    match status {
+        StepStatus::Completed => {
+            frame.stroke(&ring, 1.1, p.text_muted, clip);
+            let check = [
+                cpui_render::Stroke::Line(cx - 2.3, cy + 0.1, cx - 0.6, cy + 1.9),
+                cpui_render::Stroke::Line(cx - 0.6, cy + 1.9, cx + 2.6, cy - 1.7),
+            ];
+            frame.stroke(&check, 1.2, p.text_muted, clip);
+        }
+        StepStatus::InProgress => {
+            frame.stroke(&ring, 1.25, p.text, clip);
+            frame.rect_clipped_compat(Rect::new(cx - 1.8, cy - 1.8, 3.6, 3.6), p.text, 1.8, clip);
+        }
+        StepStatus::Failed => icons::error(frame, (cx, cy), p.error, clip),
+        StepStatus::Pending => {
+            frame.stroke(&ring, 1.1, p.text_dim, clip);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

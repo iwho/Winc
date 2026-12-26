@@ -2608,3 +2608,132 @@ fn tool_cards_stay_collapsed_while_running_succeeded_and_failed_until_clicked() 
     assert!(!card.expanded);
     assert!(card.height <= 36.0);
 }
+
+#[test]
+fn agent_content_area_switches_cursors_and_selects_inside_code_box_padding() {
+    let (mut app, key) = test_panel(0);
+    app.agent.as_mut().unwrap().event(Event::Delta(
+        key,
+        "code".into(),
+        DeltaKind::Message,
+        "```rust\nlet x = 1;\nlet y = 2;\n```".into(),
+    ));
+    paint(&mut app);
+    let panel = app.agent.as_ref().unwrap();
+    let copy_rect = panel
+        .hits
+        .iter()
+        .find_map(|(r, h)| matches!(h, Hit::CopyCode(_)).then_some(*r))
+        .expect("copy code button");
+    let code_line_hits: Vec<_> = panel
+        .text_hits
+        .iter()
+        .filter(|hit| hit.point.section == 0)
+        .collect();
+    assert!(!code_line_hits.is_empty());
+    let first_line_y = code_line_hits[0].rect.y;
+    let first_row_hits: Vec<_> = code_line_hits
+        .iter()
+        .copied()
+        .filter(|hit| (hit.rect.y - first_line_y).abs() < 1.0)
+        .collect();
+    let first_run = first_row_hits.first().expect("first run");
+    let last_run = first_row_hits.last().expect("last run");
+    // 代码块首尾片段应分别延伸到左右内框边缘，消除框内留白起选死区。
+    assert!(
+        first_run.rect.x < first_run.x - 4.0,
+        "expected first run on code line to extend into left padding"
+    );
+    let last_glyph_end = last_run.x + last_run.advances.iter().sum::<f32>();
+    assert!(
+        last_run.rect.right() > last_glyph_end + 20.0,
+        "expected last run on code line to extend into right padding"
+    );
+    let first_left = first_run.rect.x;
+    let text_x = last_run.rect.right() - 6.0;
+    let text_y = last_run.rect.y + last_run.rect.h * 0.5;
+    let body = panel.rects.body;
+
+    // 悬停在复制按钮上 -> 手形指针。
+    app.pointer.cursor_inside = true;
+    app.pointer.mouse = (copy_rect.x + copy_rect.w * 0.5, copy_rect.y + copy_rect.h * 0.5);
+    app.update_cursor_icon();
+    assert_eq!(app.pointer.cursor_icon, winit::window::CursorIcon::Pointer);
+
+    // 悬停在代码块行尾留白上 -> 工字形文本光标。
+    app.pointer.mouse = (text_x, text_y);
+    app.update_cursor_icon();
+    assert_eq!(app.pointer.cursor_icon, winit::window::CursorIcon::Text);
+
+    // 悬停在空白背景处 -> 默认箭头。
+    app.pointer.mouse = (body.x + 2.0, body.y + body.h * 0.5);
+    app.update_cursor_icon();
+    assert_eq!(app.pointer.cursor_icon, winit::window::CursorIcon::Default);
+
+    // 直接在代码块行尾空白按下拖动到行首留白，应成功选中整行代码。
+    assert!(app.agent_click(text_x, text_y));
+    app.drag_agent_text(first_left + 2.0, text_y);
+    let panel = app.agent.as_mut().unwrap();
+    let sel = panel.selection.expect("selection started from box padding");
+    let card = panel.transcript().unwrap().card_mut(sel.card).unwrap();
+    assert_eq!(
+        card.layout.as_ref().unwrap().selected_text(sel),
+        "let x = 1;"
+    );
+}
+
+#[test]
+fn task_dock_renders_above_composer_and_toggles_open_state() {
+    let (mut app, turn) = test_panel(0);
+    app.agent.as_mut().unwrap().event(Event::TurnStarted(None, turn.clone()));
+    app.agent.as_mut().unwrap().event(Event::Item(
+        turn,
+        Item {
+            id: "\0turn-plan".into(),
+            kind: ItemKind::Plan,
+            text: "- completed: Inspect runtime\n- completed: Add codec\n- in_progress: Verify tests\n- pending: Ship"
+                .into(),
+            output: String::new(),
+            status: String::new(),
+            files: Vec::new(),
+            file_stats: Vec::new(),
+            cwd: None,
+            exit_code: None,
+            duration_ms: None,
+        },
+        false,
+    ));
+    paint(&mut app);
+    let panel = app.agent.as_ref().unwrap();
+    let expanded_vp_h = panel.viewport.h;
+    let toggle_rect = panel
+        .hits
+        .iter()
+        .find_map(|(r, h)| matches!(h, Hit::ToggleTaskDock).then_some(*r))
+        .expect("task dock toggle hit");
+    assert!(panel.current().unwrap().task_dock_open);
+    assert!(toggle_rect.y >= panel.viewport.bottom());
+
+    // 悬停在任务栏标题上应显示手形指针。
+    app.pointer.cursor_inside = true;
+    app.pointer.mouse = (
+        toggle_rect.x + toggle_rect.w * 0.5,
+        toggle_rect.y + toggle_rect.h * 0.5,
+    );
+    app.update_cursor_icon();
+    assert_eq!(app.pointer.cursor_icon, winit::window::CursorIcon::Pointer);
+
+    // 点击折叠任务卡片后，对话视口高度应增加。
+    click_hit(&mut app, |h| matches!(h, Hit::ToggleTaskDock));
+    paint(&mut app);
+    let panel = app.agent.as_ref().unwrap();
+    assert!(!panel.current().unwrap().task_dock_open);
+    assert!(panel.viewport.h > expanded_vp_h + 40.0);
+
+    // 再次点击重新展开。
+    click_hit(&mut app, |h| matches!(h, Hit::ToggleTaskDock));
+    paint(&mut app);
+    let panel = app.agent.as_ref().unwrap();
+    assert!(panel.current().unwrap().task_dock_open);
+    assert!((panel.viewport.h - expanded_vp_h).abs() < 1.0);
+}

@@ -13,12 +13,13 @@ use std::path::PathBuf;
 
 use cpui_render::{Color, Font, Frame, Rect, Stroke};
 use winc_ade_runtime::{
-    ApprovalDecision, Backend, DiffChange, InboxItem, InboxKind, InboxState, RuntimeSnapshot,
-    SessionRecord, SessionStatus, TranscriptEntry, TranscriptKind, WorktreeCheckSummary,
+    ApprovalDecision, Backend, DiffChange, InboxItem, InboxKind, InboxState, ProjectRecord,
+    RuntimeSnapshot, SessionRecord, SessionStatus, TranscriptEntry, TranscriptKind,
+    WorktreeCheckSummary,
 };
 use winc_app::shell::{ShellAgentSession, ShellFonts};
 use winc_app::ui_kit::{
-    TextField, draw_client_icon, draw_winc_button, draw_winc_surface, icons,
+    TextField, draw_client_icon, draw_mono_svg_icon, draw_winc_button, draw_winc_surface, icons,
 };
 use winc_theme::{
     BUTTON_SMALL, ISLAND_MARGIN, Palette, RADIUS_ISLAND, RADIUS_POPUP, RADIUS_ROW, RADIUS_TAB,
@@ -37,6 +38,10 @@ pub struct BotEntry {
     pub id: String,
     /// 显示名（如 `小秘书`）。
     pub name: String,
+    /// 可选预设头像标识（`None` 时默认显示名称首字）。
+    pub avatar: Option<String>,
+    /// 可选背景色槽位下标（对应主题调色板 `badges`）。
+    pub color: Option<u8>,
     /// 最近消息预览文本。
     pub preview: String,
     /// 默认使用的客户端后端。
@@ -55,6 +60,10 @@ pub struct BotModalState<'a> {
     pub editing: bool,
     /// Bot 名称输入框。
     pub name: &'a TextField,
+    /// 当前选中的预设头像标识（`None` 表示首字）。
+    pub avatar: Option<&'a str>,
+    /// 当前选中的背景色槽位下标（对应主题调色板 `badges`）。
+    pub color: Option<u8>,
     /// 默认客户端后端。
     pub backend: Backend,
     /// 可选系统提示词输入框。
@@ -226,8 +235,8 @@ pub fn draw_shell(
         match state.view {
             MainView::Session => {
                 if state.mount_real_agent && state.selected_worktree.is_some() {
-                    // 留出圆角岛边距，把中心主工作区完整交给原生 `winc-agent` 面板渲染与交互。
-                    out.agent_rect = Some(layout.main.inset(6.0, 6.0));
+                    // 留出 4px 边距以避开 10px 圆角岛边缘，把主工作区交给原生 `winc-agent` 面板渲染与交互。
+                    out.agent_rect = Some(layout.main.inset(4.0, 4.0));
                 } else {
                     draw_session_card(frame, p, fonts, state, &mut out);
                 }
@@ -350,7 +359,7 @@ fn draw_nav_card(
     let inner_w = (clip.w - pad * 2.0).max(0.0);
 
     // 1. 顶部搜索框（对齐截图：无硬边框、圆角浅底色 `p.group_bg`）
-    let search_rect = Rect::new(clip.x + pad, clip.y + 8.0, inner_w, 28.0);
+    let search_rect = Rect::new(clip.x + pad, clip.y + 5.0, inner_w, 28.0);
     let search_focused = state.focus == FocusTarget::Search;
     draw_surface(
         frame,
@@ -459,18 +468,16 @@ fn draw_nav_card(
                     frame.rect_clipped(tr, thumb * 0.5, p.border.alpha(0.6), list);
                 }
                 let inner = tr.inset(1.5, 1.5);
-                let (abg, afg) = badge_colors(p, &bot.name);
-                frame.rect_clipped(inner, inner.h * 0.5, abg, list);
-                let glyph = monogram(&bot.name);
-                let gw = frame.measure(Font::ui(fonts.ui_small).bold(), &glyph);
-                frame.text(
-                    Font::ui(fonts.ui_small).bold(),
-                    (
-                        inner.x + (inner.w - gw) * 0.5,
-                        fonts.ui_baseline(inner, fonts.ui_small),
-                    ),
-                    &glyph,
-                    afg,
+                draw_bot_avatar(
+                    frame,
+                    p,
+                    fonts,
+                    &bot.name,
+                    bot.avatar.as_deref(),
+                    bot.color,
+                    inner,
+                    inner.h * 0.5,
+                    fonts.ui_small,
                     list,
                 );
                 if let Some(main_s) = bot.sessions.first() {
@@ -544,15 +551,16 @@ fn draw_nav_card(
                 }
                 // 圆角方形头像
                 let avatar = Rect::new(row.x + 6.0, row.y + 6.0, 32.0, 32.0);
-                let (abg, afg) = badge_colors(p, &bot.name);
-                frame.rect_clipped(avatar, 8.0, abg, list);
-                let glyph = monogram(&bot.name);
-                let gw = frame.measure(Font::ui(fonts.ui).bold(), &glyph);
-                frame.text(
-                    Font::ui(fonts.ui).bold(),
-                    (avatar.x + (avatar.w - gw) * 0.5, fonts.ui_baseline(avatar, fonts.ui)),
-                    &glyph,
-                    afg,
+                draw_bot_avatar(
+                    frame,
+                    p,
+                    fonts,
+                    &bot.name,
+                    bot.avatar.as_deref(),
+                    bot.color,
+                    avatar,
+                    8.0,
+                    fonts.ui,
                     list,
                 );
 
@@ -724,7 +732,9 @@ fn draw_nav_card(
             }
             y += TREE_ROW + 6.0;
         } else {
-            for proj in &state.snapshot.projects {
+            let project_slots =
+                resolve_project_badge_colors(&state.snapshot.projects, p.badges.len());
+            for (proj_idx, proj) in state.snapshot.projects.iter().enumerate() {
                 let is_home = proj.name.eq_ignore_ascii_case("home");
                 let wts = state.snapshot.worktrees.get(&proj.root).map(Vec::as_slice).unwrap_or(&[]);
                 let session_matches_proj = |s: &ShellAgentSession| {
@@ -765,7 +775,7 @@ fn draw_nav_card(
                         proj_row.x + 26.0
                     } else {
                         let badge = Rect::new(proj_row.x + 3.0, proj_row.y + 4.0, 20.0, 20.0);
-                        let (bg, fg) = badge_colors(p, &proj.name);
+                        let (bg, fg) = p.badges[project_slots[proj_idx] % p.badges.len()];
                         frame.rect_clipped(badge, 5.0, bg, list);
                         let mono = project_monogram(&proj.name);
                         let mw = frame.measure(Font::ui(9.0).bold(), &mono);
@@ -1045,34 +1055,39 @@ fn draw_nav_card(
                             }
                         }
 
-                        let latest_ts = wt_sessions
-                            .iter()
-                            .map(|s| s.updated_at)
-                            .max()
-                            .unwrap_or(proj.last_opened_at);
-                        let time_txt = format_relative_time(latest_ts, state.now_secs);
                         let running = real_sessions.iter().any(|session| session.running)
                             || wt_sessions.iter().any(|session| session.status == SessionStatus::Running);
                         let spinner_space = if running { 16.0 } else { 0.0 };
-                        if running && card.y + 20.0 >= list.y && card.y + 8.0 <= list.bottom() {
-                            icons::spinner(
-                                frame,
-                                (card.right() - 13.0, card.y + 14.0),
-                                4.5,
-                                icons::spin_turn(),
-                                p.accent,
+                        let tw = if running {
+                            if card.y + 20.0 >= list.y && card.y + 8.0 <= list.bottom() {
+                                icons::spinner(
+                                    frame,
+                                    (card.right() - 13.0, card.y + 14.0),
+                                    4.5,
+                                    icons::spin_turn(),
+                                    p.accent,
+                                    list,
+                                );
+                                out.nav_animating = true;
+                            }
+                            0.0
+                        } else {
+                            let latest_ts = wt_sessions
+                                .iter()
+                                .map(|s| s.updated_at)
+                                .max()
+                                .unwrap_or(proj.last_opened_at);
+                            let time_txt = format_relative_time(latest_ts, state.now_secs);
+                            let tw = frame.measure(Font::ui(fonts.ui_small), &time_txt);
+                            frame.text(
+                                Font::ui(fonts.ui_small),
+                                (card.right() - tw - 10.0, card.y + 17.0),
+                                &time_txt,
+                                p.text_dim,
                                 list,
                             );
-                            out.nav_animating = true;
-                        }
-                        let tw = frame.measure(Font::ui(fonts.ui_small), &time_txt);
-                        frame.text(
-                            Font::ui(fonts.ui_small),
-                            (card.right() - tw - 10.0 - spinner_space, card.y + 17.0),
-                            &time_txt,
-                            p.text_dim,
-                            list,
-                        );
+                            tw
+                        };
 
                         let title_x = card.x + 14.0;
                         let max_tw = (card.w - tw - spinner_space - 56.0).max(20.0);
@@ -1088,45 +1103,11 @@ fn draw_nav_card(
                             draw_home_icon(frame, (tx + 10.0, card.y + 12.0), p.text_dim, list);
                         }
 
-                        // 第二行：关联的客户端官方图标 + 展开小箭头（默认向右收起）
+                        // 第二行：每个 Tab 会话一个可点击客户端官方图标 + 展开小箭头（默认向右收起）
                         let mut ix = title_x + 2.0;
                         let iy = card.y + 32.0;
-                        if !real_sessions.is_empty() {
-                            let mut seen = Vec::new();
-                            for s in &real_sessions {
-                                if !seen.contains(&s.backend_key) {
-                                    seen.push(s.backend_key);
-                                    let col = if s.waiting || s.running {
-                                        p.text
-                                    } else {
-                                        p.text_muted
-                                    };
-                                    draw_client_icon(frame, s.backend_key, (ix + 6.0, iy), 13.0, col, list);
-                                    ix += 18.0;
-                                }
-                            }
-                        } else if wt_sessions.is_empty() {
-                            draw_backend_glyph(frame, p, fonts, state.backend, (ix + 6.0, iy), p.text_dim, list);
-                            ix += 18.0;
-                        } else {
-                            let mut seen = Vec::new();
-                            for s in &wt_sessions {
-                                if !seen.contains(&s.backend) {
-                                    seen.push(s.backend);
-                                    let col = if s.status == SessionStatus::Running {
-                                        p.warning
-                                    } else if s.status == SessionStatus::Ready {
-                                        p.text
-                                    } else {
-                                        p.text_muted
-                                    };
-                                    draw_backend_glyph(frame, p, fonts, s.backend, (ix + 6.0, iy), col, list);
-                                    ix += 18.0;
-                                }
-                            }
-                        }
-
-                        // 主点击：选中工作区（由左侧导航栏控制当前工作区切换）
+                        let max_icons_right = card.right() - if !is_main { 52.0 } else { 32.0 } - 16.0;
+                        // 先注册整张工作区头部卡片命中（后续的图标和展开箭头优先级更高）。
                         push_hit(
                             out,
                             header_card,
@@ -1134,12 +1115,137 @@ fn draw_nav_card(
                             HitTarget::SelectWorktree(proj.root.clone(), wt_path.clone()),
                         );
 
-                        // 小箭头：默认向右（›）表示收起，点一下变成向下（⌄）展开全部会话。
+                        if !real_sessions.is_empty() {
+                            let total = real_sessions.len();
+                            for (shown, s) in real_sessions.iter().enumerate() {
+                                let icon_rect = Rect::new(ix - 2.0, iy - 9.0, 18.0, 18.0);
+                                if shown > 0 && icon_rect.right() > max_icons_right {
+                                    let rest = format!("+{}", total - shown);
+                                    let rw = frame.measure(Font::ui(fonts.ui_small), &rest);
+                                    frame.text(
+                                        Font::ui(fonts.ui_small),
+                                        (ix, fonts.ui_baseline(icon_rect, fonts.ui_small)),
+                                        &rest,
+                                        p.text_dim,
+                                        list,
+                                    );
+                                    ix += rw + 4.0;
+                                    break;
+                                }
+                                let is_active_s = active_wt && s.active;
+                                let ihovered = icon_rect.contains(state.hover.0, state.hover.1);
+                                if is_active_s {
+                                    frame.rect_clipped(icon_rect, 4.0, p.selected_inactive, list);
+                                    draw_surface(
+                                        frame,
+                                        icon_rect,
+                                        p.selected_inactive,
+                                        p.accent.alpha(0.65),
+                                        4.0,
+                                        list,
+                                    );
+                                } else if ihovered {
+                                    frame.rect_clipped(icon_rect, 4.0, p.hover, list);
+                                }
+                                let col = if is_active_s || ihovered || s.waiting || s.running {
+                                    p.text
+                                } else {
+                                    p.text_muted
+                                };
+                                draw_client_icon(
+                                    frame,
+                                    s.backend_key,
+                                    (icon_rect.x + icon_rect.w * 0.5, icon_rect.y + icon_rect.h * 0.5),
+                                    13.0,
+                                    col,
+                                    list,
+                                );
+                                if s.waiting || s.running || s.failed {
+                                    let dot_col = if s.failed {
+                                        p.error
+                                    } else if s.waiting {
+                                        p.warning
+                                    } else {
+                                        p.accent
+                                    };
+                                    frame.rect_clipped(
+                                        Rect::new(icon_rect.right() - 4.0, icon_rect.y + 1.0, 4.0, 4.0),
+                                        2.0,
+                                        dot_col,
+                                        list,
+                                    );
+                                }
+                                push_hit(
+                                    out,
+                                    icon_rect,
+                                    list,
+                                    HitTarget::SelectAgentSession {
+                                        worktree: s.worktree.clone(),
+                                        backend_key: s.backend_key.to_owned(),
+                                        session_id: s.id.clone(),
+                                    },
+                                );
+                                ix += 20.0;
+                            }
+                        } else if wt_sessions.is_empty() {
+                            draw_backend_glyph(frame, p, fonts, state.backend, (ix + 6.0, iy), p.text_dim, list);
+                            ix += 18.0;
+                        } else {
+                            let total = wt_sessions.len();
+                            for (shown, s) in wt_sessions.iter().enumerate() {
+                                let icon_rect = Rect::new(ix - 2.0, iy - 9.0, 18.0, 18.0);
+                                if shown > 0 && icon_rect.right() > max_icons_right {
+                                    let rest = format!("+{}", total - shown);
+                                    let rw = frame.measure(Font::ui(fonts.ui_small), &rest);
+                                    frame.text(
+                                        Font::ui(fonts.ui_small),
+                                        (ix, fonts.ui_baseline(icon_rect, fonts.ui_small)),
+                                        &rest,
+                                        p.text_dim,
+                                        list,
+                                    );
+                                    ix += rw + 4.0;
+                                    break;
+                                }
+                                let ihovered = icon_rect.contains(state.hover.0, state.hover.1);
+                                if ihovered {
+                                    frame.rect_clipped(icon_rect, 4.0, p.hover, list);
+                                }
+                                let col = if s.status == SessionStatus::Running {
+                                    p.warning
+                                } else if s.status == SessionStatus::Ready || ihovered {
+                                    p.text
+                                } else {
+                                    p.text_muted
+                                };
+                                draw_backend_glyph(
+                                    frame,
+                                    p,
+                                    fonts,
+                                    s.backend,
+                                    (icon_rect.x + icon_rect.w * 0.5, icon_rect.y + icon_rect.h * 0.5),
+                                    col,
+                                    list,
+                                );
+                                push_hit(
+                                    out,
+                                    icon_rect,
+                                    list,
+                                    HitTarget::SelectSession(s.id.clone()),
+                                );
+                                ix += 20.0;
+                            }
+                        }
+
+                        // 小箭头：仅覆盖箭头本身，避免吞掉左侧会话图标的直接切换点击。
                         if session_count > 0 {
-                            let expand_rect = Rect::new(title_x, card.y + 22.0, (ix - title_x + 18.0).max(32.0), 20.0);
+                            let expand_rect = Rect::new(ix - 2.0, card.y + 22.0, 18.0, 20.0);
+                            if expand_rect.contains(state.hover.0, state.hover.1) {
+                                frame.rect_clipped(expand_rect, 4.0, p.hover, list);
+                            }
                             icons::chevron(
                                 frame,
-                                (ix + 4.0, iy),
+                                (expand_rect.x + expand_rect.w * 0.5, iy),
                                 6.5,
                                 if expanded {
                                     icons::Direction::Down
@@ -1384,12 +1490,89 @@ fn draw_backend_glyph(
     draw_client_icon(frame, backend.key(), (cx, cy), 13.0, color, clip);
 }
 
-fn badge_colors(p: &Palette, name: &str) -> (Color, Color) {
+/// 与 `winc_theme::Palette::badges` 对应的徽章色槽数量（绘制时始终以 `p.badges.len()` 为准）。
+pub(crate) const BADGE_COLOR_COUNT: usize = 10;
+
+pub(crate) fn badge_slot_hash(key: &str, len: usize) -> usize {
     let mut hash: usize = 0;
-    for b in name.bytes() {
+    for b in key.bytes() {
         hash = hash.wrapping_mul(31).wrapping_add(b as usize);
     }
-    p.badges[hash % p.badges.len()]
+    hash % len.max(1)
+}
+
+/// 为项目列表分配互不撞色的徽章槽位（保留显式指定的槽位，未指定时跳过 `Home` 从路径哈希起取首个空闲色槽）。
+fn resolve_project_badge_colors(projects: &[ProjectRecord], len: usize) -> Vec<usize> {
+    if len == 0 {
+        return vec![0; projects.len()];
+    }
+    let mut taken = vec![false; len];
+    let mut slots: Vec<Option<usize>> = projects
+        .iter()
+        .map(|proj| {
+            if proj.name.eq_ignore_ascii_case("home") {
+                return Some(0);
+            }
+            let slot = proj.color.map(usize::from).filter(|&c| c < len)?;
+            taken[slot] = true;
+            Some(slot)
+        })
+        .collect();
+    for (proj, slot) in projects.iter().zip(&mut slots) {
+        if slot.is_none() {
+            let key = proj.root.to_string_lossy();
+            let start = badge_slot_hash(&key, len);
+            let chosen = (0..len)
+                .map(|offset| (start + offset) % len)
+                .find(|&candidate| !taken[candidate])
+                .unwrap_or(start);
+            taken[chosen] = true;
+            *slot = Some(chosen);
+        }
+    }
+    slots.into_iter().map(|s| s.unwrap_or(0)).collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_bot_avatar(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    name: &str,
+    avatar: Option<&str>,
+    color_slot: Option<u8>,
+    rect: Rect,
+    radius: f32,
+    font_size: f32,
+    clip: Rect,
+) {
+    let slot = color_slot
+        .map(usize::from)
+        .unwrap_or_else(|| badge_slot_hash(name, p.badges.len()));
+    let (abg, afg) = p.badges[slot % p.badges.len()];
+    frame.rect_clipped(rect, radius, abg, clip);
+    if let Some(preset) = avatar.and_then(crate::avatars::find_bot_avatar) {
+        let icon_size = (rect.w.min(rect.h) * 0.62).round().max(10.0);
+        draw_mono_svg_icon(
+            frame,
+            preset.key,
+            preset.svg,
+            (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5),
+            icon_size,
+            afg,
+            clip,
+        );
+    } else {
+        let glyph = monogram(name);
+        let gw = frame.measure(Font::ui(font_size).bold(), &glyph);
+        frame.text(
+            Font::ui(font_size).bold(),
+            (rect.x + (rect.w - gw) * 0.5, fonts.ui_baseline(rect, font_size)),
+            &glyph,
+            afg,
+            clip,
+        );
+    }
 }
 
 fn project_monogram(name: &str) -> String {
@@ -2572,7 +2755,7 @@ fn draw_bot_modal(
     });
 
     let mw = 420.0_f32.min((bounds.w - 32.0).max(260.0));
-    let mh = 338.0;
+    let mh = 406.0;
     let card = Rect::new(
         bounds.x + (bounds.w - mw) * 0.5,
         bounds.y + (bounds.h - mh) * 0.5,
@@ -2608,16 +2791,40 @@ fn draw_bot_modal(
     });
     y += 32.0;
 
-    // 名称输入框
+    // 头像实时预览 + 名称输入框
+    let preview_name = if modal.name.text().trim().is_empty() {
+        "小秘书"
+    } else {
+        modal.name.text().trim()
+    };
+    let active_color_slot = modal
+        .color
+        .map(usize::from)
+        .unwrap_or_else(|| badge_slot_hash(preview_name, p.badges.len()))
+        % p.badges.len();
+    let preview_r = Rect::new(card.x + pad, y + 2.0, 44.0, 44.0);
+    draw_bot_avatar(
+        frame,
+        p,
+        fonts,
+        preview_name,
+        modal.avatar,
+        Some(active_color_slot as u8),
+        preview_r,
+        10.0,
+        fonts.ui + 4.0,
+        card,
+    );
+    let name_x = preview_r.right() + 12.0;
+    let name_w = (iw - 56.0).max(80.0);
     frame.text(
         Font::ui(fonts.ui_small),
-        (card.x + pad, y + 11.0),
+        (name_x, y + 11.0),
         "名称（如：小秘书）",
         p.text_muted,
         card,
     );
-    y += 18.0;
-    let name_r = Rect::new(card.x + pad, y, iw, 30.0);
+    let name_r = Rect::new(name_x, y + 18.0, name_w, 30.0);
     let name_focused = state.focus == FocusTarget::BotName;
     let caret = draw_text_field_single(
         frame,
@@ -2637,7 +2844,111 @@ fn draw_bot_modal(
         rect: name_r,
         target: HitTarget::FocusBotName,
     });
-    y += 40.0;
+    y += 58.0;
+
+    // 头像选择（首字 + 10 个内置单色矢量预设）
+    frame.text(
+        Font::ui(fonts.ui_small),
+        (card.x + pad, y + 11.0),
+        "头像",
+        p.text_muted,
+        card,
+    );
+    y += 18.0;
+    let av_count = 1 + crate::avatars::BOT_AVATARS.len();
+    let av_gap = 5.0;
+    let av_w = (iw - av_gap * (av_count - 1) as f32) / av_count as f32;
+    let av_h = 28.0;
+    for i in 0..av_count {
+        let r = Rect::new(card.x + pad + i as f32 * (av_w + av_gap), y, av_w, av_h);
+        let target_key: Option<&'static str> = if i == 0 {
+            None
+        } else {
+            Some(crate::avatars::BOT_AVATARS[i - 1].key)
+        };
+        let active = modal.avatar == target_key;
+        let hovered = r.contains(state.hover.0, state.hover.1);
+        let bg = if active {
+            p.selected_inactive
+        } else if hovered {
+            p.hover
+        } else {
+            p.group_bg
+        };
+        let edge = if active {
+            p.accent.alpha(0.85)
+        } else {
+            p.border.alpha(0.45)
+        };
+        draw_surface(frame, r, bg, edge, RADIUS_ROW, card);
+        let fg = if active { p.text } else { p.text_muted };
+        if let Some(key) = target_key {
+            let preset = &crate::avatars::BOT_AVATARS[i - 1];
+            draw_mono_svg_icon(
+                frame,
+                key,
+                preset.svg,
+                (r.x + r.w * 0.5, r.y + r.h * 0.5),
+                16.0,
+                fg,
+                r,
+            );
+        } else {
+            let glyph = monogram(preview_name);
+            let gw = frame.measure(Font::ui(fonts.ui).bold(), &glyph);
+            frame.text(
+                Font::ui(fonts.ui).bold(),
+                (r.x + (r.w - gw) * 0.5, fonts.ui_baseline(r, fonts.ui)),
+                &glyph,
+                fg,
+                r,
+            );
+        }
+        out.hits.push(HitRegion {
+            rect: r,
+            target: HitTarget::PickBotAvatar(target_key.map(str::to_owned)),
+        });
+    }
+    y += 38.0;
+
+    // 背景色选择（复用主题 10 色徽章调色板）
+    frame.text(
+        Font::ui(fonts.ui_small),
+        (card.x + pad, y + 11.0),
+        "背景色",
+        p.text_muted,
+        card,
+    );
+    y += 18.0;
+    let sw_size = 24.0;
+    let sw_gap = ((iw - sw_size * p.badges.len() as f32) / (p.badges.len().saturating_sub(1) as f32))
+        .clamp(4.0, 14.0);
+    for (i, &(sbg, sfg)) in p.badges.iter().enumerate() {
+        let r = Rect::new(card.x + pad + i as f32 * (sw_size + sw_gap), y, sw_size, sw_size);
+        let active = active_color_slot == i;
+        let hovered = r.contains(state.hover.0, state.hover.1);
+        if active || hovered {
+            let ring_col = if active { p.text } else { p.border };
+            frame.rect_clipped(r, sw_size * 0.5, ring_col, card);
+            let inner = r.inset(2.0, 2.0);
+            frame.rect_clipped(inner, inner.h * 0.5, sbg, card);
+        } else {
+            frame.rect_clipped(r, sw_size * 0.5, sbg, card);
+        }
+        if active {
+            let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+            let mark = [
+                Stroke::Line(cx - 4.0, cy + 0.3, cx - 1.2, cy + 3.2),
+                Stroke::Line(cx - 1.2, cy + 3.2, cx + 4.3, cy - 2.8),
+            ];
+            frame.stroke(&mark, 1.8, sfg, r);
+        }
+        out.hits.push(HitRegion {
+            rect: r,
+            target: HitTarget::PickBotColor(Some(i as u8)),
+        });
+    }
+    y += 34.0;
 
     // 默认客户端选择
     frame.text(
@@ -2933,4 +3244,56 @@ fn draw_bot_context_menu(
         rect: del_r,
         target: HitTarget::DeleteBot(bot.id.clone()),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_badge_colors_avoid_collisions_and_skip_home() {
+        let mut projects = vec![ProjectRecord {
+            root: PathBuf::from("/home"),
+            name: "Home".to_owned(),
+            last_opened_at: 1,
+            color: None,
+        }];
+        for i in 0..10 {
+            projects.push(ProjectRecord {
+                root: PathBuf::from(format!("/repo/proj-{i}")),
+                name: format!("proj-{i}"),
+                last_opened_at: i as u64,
+                color: None,
+            });
+        }
+        let slots = resolve_project_badge_colors(&projects, 10);
+        assert_eq!(slots.len(), 11);
+        let mut seen = BTreeSet::new();
+        for &slot in &slots[1..] {
+            assert!(slot < 10);
+            assert!(seen.insert(slot), "duplicate project badge slot {slot}");
+        }
+        assert_eq!(seen.len(), 10);
+    }
+
+    #[test]
+    fn project_badge_colors_preserve_explicit_slot() {
+        let projects = vec![
+            ProjectRecord {
+                root: PathBuf::from("/repo/a"),
+                name: "alpha".to_owned(),
+                last_opened_at: 1,
+                color: Some(7),
+            },
+            ProjectRecord {
+                root: PathBuf::from("/repo/b"),
+                name: "beta".to_owned(),
+                last_opened_at: 2,
+                color: None,
+            },
+        ];
+        let slots = resolve_project_badge_colors(&projects, 10);
+        assert_eq!(slots[0], 7);
+        assert_ne!(slots[1], 7);
+    }
 }

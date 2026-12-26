@@ -288,8 +288,16 @@ pub(super) fn draw_composer(
         ),
         project_matches,
     );
-    let queue = Rect::new(body.x, status_top - STATUS_PAD_Y - queue_h, body.w, queue_h);
+    let queue_bottom = status_top - STATUS_PAD_Y;
+    let queue = Rect::new(body.x, queue_bottom - queue_h, body.w, queue_h);
     panel.queue_viewport = queue;
+    let dock_bottom = if queue_count > 0 {
+        queue.y
+    } else {
+        queue_bottom
+    };
+    let dock_max_h = ((composer.y - top).max(0.0) - queue_h) * 0.48;
+    let task_dock_h = super::plan::draw_task_dock(app, frame, panel, body, dock_bottom, dock_max_h);
 
     let field = Rect::new(
         composer.x + composer_pad,
@@ -531,13 +539,15 @@ pub(super) fn draw_composer(
     if focused {
         app.ime.cursor = cursor;
     }
-    frame.rect_clipped_compat(
-        Rect::new(body.x, status_top - STATUS_PAD_Y - 1.0, body.w, 1.0),
-        p.border.alpha(0.55),
-        0.0,
-        body,
-    );
-    let chat_end = queue.y - STATUS_TOP_GAP;
+    if task_dock_h == 0.0 || queue_count > 0 {
+        frame.rect_clipped_compat(
+            Rect::new(body.x, status_top - STATUS_PAD_Y - 1.0, body.w, 1.0),
+            p.border.alpha(0.55),
+            0.0,
+            body,
+        );
+    }
+    let chat_end = queue.y - task_dock_h - STATUS_TOP_GAP;
     let area = Rect::new(body.x, top, body.w, (chat_end - top).max(0.0));
     if app.shell.is_none() && (panel.token_summary().is_some() || panel.account_tier.is_some()) {
         frame.rect_clipped_compat(

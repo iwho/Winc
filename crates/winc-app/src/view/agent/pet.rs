@@ -16,6 +16,8 @@ const SOURCE_FRAMES: [[usize; FRAMES_PER_POSE]; POSE_COUNT] = [
     [0, 1, 2, 3, 4, 7],
 ];
 const ATLAS_FRAMES: usize = FRAMES_PER_POSE * POSE_COUNT;
+/// 小螃蟹整体不透明度（半透明叠加，避免完全遮挡下方文字与控件）。
+const PET_OPACITY: f32 = 0.6;
 type PixelFrame = Vec<u8>;
 
 fn sprites() -> Option<&'static [PixelFrame; ATLAS_FRAMES]> {
@@ -67,11 +69,13 @@ pub(super) fn draw(app: &mut App, frame: &mut Frame<'_>, panel: &Panel, body: Re
     let pet = &mut app.agent_pet;
     pet.place(body, send);
     pet.update(panel.pet_activity(), std::time::Instant::now(), animated);
-    frame.pixels_scaled(
-        pet.rect,
-        FRAME as u32,
-        FRAME as u32,
-        &sprites[pet.frame],
-        body,
-    );
+    frame.with_opacity(PET_OPACITY, |frame| {
+        frame.pixels_scaled(
+            pet.rect,
+            FRAME as u32,
+            FRAME as u32,
+            &sprites[pet.frame],
+            body,
+        );
+    });
 }

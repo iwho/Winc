@@ -136,6 +136,10 @@ pub enum HitTarget {
     FocusBotName,
     /// 聚焦新建 Bot 弹窗中的系统提示词输入框。
     FocusBotPrompt,
+    /// 选择 Bot 预设头像（`None` 表示使用名称首字）。
+    PickBotAvatar(Option<String>),
+    /// 选择 Bot 头像背景色槽位下标（`None` 表示自动分配）。
+    PickBotColor(Option<u8>),
     /// 选择新建 Bot 的默认客户端。
     PickBotBackend(Backend),
     /// 为新建 Bot 选择可选工作目录。

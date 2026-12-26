@@ -748,9 +748,9 @@ fn draw_command_strip(
         }
         let lx = box_rect.x + BOX_PAD_X + body.prompt_w;
         let sel_rect = Rect::new(
-            lx,
+            box_rect.x + 1.0,
             ly,
-            (box_rect.right() - lx - BOX_PAD_X).max(0.0),
+            (box_rect.w - 2.0).max(0.0),
             body.line_h,
         );
         text.run(
@@ -955,12 +955,7 @@ pub(super) fn draw(
             if ly >= vp_clip.bottom() {
                 break;
             }
-            let sel_rect = Rect::new(
-                lx,
-                ly,
-                (vp_rect.right() - lx - BOX_PAD_X).max(0.0),
-                body.line_h,
-            );
+            let sel_rect = Rect::new(vp_rect.x, ly, vp_rect.w.max(0.0), body.line_h);
             text.run(
                 actions.frame,
                 actions.app,

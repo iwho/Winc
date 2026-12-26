@@ -1119,6 +1119,8 @@ mod tests {
         let cmd = ClientMessage::Command(RuntimeCommand::SaveBots(vec![BotRecord {
             id: "bot-1".to_owned(),
             name: "小秘书".to_owned(),
+            avatar: Some("bot".to_owned()),
+            color: Some(2),
             backend: Backend::Codex,
             workspace_dir: Some(PathBuf::from("/bots/bot-1")),
             system_prompt: "第一行\n第二行 \"引用\"".to_owned(),
@@ -1136,6 +1138,8 @@ mod tests {
         match decoded {
             ClientMessage::Command(RuntimeCommand::SaveBots(bots)) => {
                 assert_eq!(bots.len(), 1);
+                assert_eq!(bots[0].avatar.as_deref(), Some("bot"));
+                assert_eq!(bots[0].color, Some(2));
                 assert_eq!(bots[0].system_prompt, "第一行\n第二行 \"引用\"");
                 assert!(!bots[0].memory_enabled);
             }
@@ -1147,6 +1151,7 @@ mod tests {
                 root: PathBuf::from("/repo/demo"),
                 name: "demo".to_owned(),
                 last_opened_at: 99,
+                color: Some(4),
             }],
             ui: UiPreferences {
                 nav_ratio: Some(0.16),

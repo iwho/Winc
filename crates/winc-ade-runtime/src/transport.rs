@@ -533,6 +533,7 @@ impl Engine {
                 root: canonical_root.clone(),
                 name: display_name,
                 last_opened_at: now,
+                color: None,
             });
         }
 
@@ -1309,6 +1310,7 @@ fn normalize_projects_and_worktrees(state: &mut PersistedState) {
                 root: main_root.clone(),
                 name,
                 last_opened_at: proj.last_opened_at,
+                color: proj.color,
             });
         }
         if is_linked {

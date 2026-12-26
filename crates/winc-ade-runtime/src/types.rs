@@ -103,6 +103,8 @@ pub struct ProjectRecord {
     pub name: String,
     /// 最近一次活跃时间（Unix 秒）。
     pub last_opened_at: u64,
+    /// 可选徽章背景色槽位下标（对应主题调色板 `badges`；`None` 时自动去撞分配）。
+    pub color: Option<u8>,
 }
 
 /// 仓库工作树快照记录。
@@ -436,6 +438,10 @@ pub struct BotRecord {
     pub id: String,
     /// Bot 显示名称。
     pub name: String,
+    /// 可选预设头像标识（`None` 时默认显示名称首字符）。
+    pub avatar: Option<String>,
+    /// 可选头像背景色槽位下标（对应主题调色板 `badges`；`None` 时按名称/去撞自动分配）。
+    pub color: Option<u8>,
     /// 默认使用的客户端后端。
     pub backend: Backend,
     /// 可选工作目录（未指定时默认使用独立 `ade-bots/<id>` 目录）。

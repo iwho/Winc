@@ -119,6 +119,7 @@ agent-queue-now = Send now
 agent-queue-delete = Delete
 agent-queue-edit = Edit
 agent-queue-attachment = Attachment
+agent-tasks = Tasks
 
 agent-quota-week = Weekly
 agent-quota-five = 5h

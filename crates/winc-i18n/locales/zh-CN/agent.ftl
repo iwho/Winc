@@ -116,6 +116,7 @@ agent-queue-now = 立即发送
 agent-queue-delete = 删除
 agent-queue-edit = 编辑
 agent-queue-attachment = 附件消息
+agent-tasks = 任务
 
 agent-quota-week = 周
 agent-quota-five = 5小时

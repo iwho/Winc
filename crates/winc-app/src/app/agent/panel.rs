@@ -128,6 +128,8 @@ pub(crate) struct Conversation {
     pub(crate) system_prompt: Option<String>,
     /// 该会话是否已注入或跳过 Bot 系统提示词（恢复的历史会话或已发出首轮后置为 `true`）。
     pub(crate) system_prompt_sent: bool,
+    /// 输入框上方常驻任务进度卡片是否展开。
+    pub(crate) task_dock_open: bool,
 }
 
 impl Conversation {
@@ -198,7 +200,22 @@ impl Conversation {
             order: 0,
             system_prompt: None,
             system_prompt_sent: false,
+            task_dock_open: true,
         }
+    }
+
+    /// 返回当前运行轮次（或最近一轮）中最新的 `ItemKind::Plan` 任务列表正文。
+    pub(crate) fn active_plan_text(&self) -> Option<&str> {
+        let target_turn = self
+            .running
+            .as_ref()
+            .or_else(|| self.transcript.cards.back().map(|card| &card.turn))?;
+        self.transcript
+            .cards
+            .iter()
+            .rev()
+            .find(|card| card.turn == *target_turn && card.item.kind == ItemKind::Plan)
+            .map(|card| card.item.text.as_str())
     }
 
     pub(crate) fn finish_timing(&mut self) {
@@ -472,6 +489,8 @@ pub(crate) enum Hit {
     Expand(usize),
     ToggleMemory(usize),
     ToggleProcess(usize),
+    /// 展开或收起输入框上方的任务进度卡片。
+    ToggleTaskDock,
     DragTableScrollbar([usize; 3], f32),
     Decide(u64, ApprovalDecision),
     Detach(usize),

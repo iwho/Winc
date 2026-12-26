@@ -54,6 +54,15 @@ impl App {
             self.set_cursor_icon(CursorIcon::EwResize);
             return;
         }
+        // Agent 面板内部：模拟浏览器页面交互光标（链接/按钮手形、文字/输入框工字形、拖动选择保持工字形）。
+        if !self.covered_by_overlay(x, y)
+            && (matches!(self.pointer.drag, Drag::AgentText)
+                || self.agent_rects().body.contains(x, y))
+            && let Some(icon) = self.agent_cursor_icon(x, y)
+        {
+            self.set_cursor_icon(icon);
+            return;
+        }
         if let Some(picker) = &self.overlays.color_picker
             && picker
                 .parts(self.layout.window.w, self.layout.window.h)

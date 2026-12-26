@@ -499,7 +499,11 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
                                 break;
                             }
                             let chars = line.text.chars().count();
-                            let rect = Rect::new(x, y, (clip.right() - x).max(0.0), ROW);
+                            let rect = if card.item.kind == ItemKind::User {
+                                Rect::new(block.x + 1.0, y, (block.w - 2.0).max(0.0), ROW)
+                            } else {
+                                Rect::new(x, y, (clip.right() - x).max(0.0), ROW)
+                            };
                             let baseline = ui_baseline(app, rect, app.fonts.ui);
                             text.run(
                                 actions.frame,

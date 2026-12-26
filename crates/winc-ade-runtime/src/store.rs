@@ -75,11 +75,15 @@ pub fn encode_state(state: &PersistedState) -> Json {
         .projects
         .iter()
         .map(|p| {
-            Json::object([
+            let mut items = vec![
                 ("root", Json::String(p.root.to_string_lossy().into_owned())),
                 ("name", Json::String(p.name.clone())),
                 ("lastOpenedAt", Json::Number(p.last_opened_at as f64)),
-            ])
+            ];
+            if let Some(color) = p.color {
+                items.push(("color", Json::Number(f64::from(color))));
+            }
+            Json::object(items)
         })
         .collect();
 
@@ -198,6 +202,12 @@ pub fn encode_state(state: &PersistedState) -> Json {
                 ("sessions", Json::Array(bs)),
                 ("createdAt", Json::Number(b.created_at as f64)),
             ];
+            if let Some(avatar) = b.avatar.as_deref().filter(|s| !s.is_empty()) {
+                items.push(("avatar", Json::String(avatar.to_owned())));
+            }
+            if let Some(color) = b.color {
+                items.push(("color", Json::Number(f64::from(color))));
+            }
             if let Some(dir) = &b.workspace_dir {
                 items.push(("workspaceDir", Json::String(dir.to_string_lossy().into_owned())));
             }
@@ -251,10 +261,16 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
                         .get("lastOpenedAt")
                         .and_then(Json::as_number)
                         .map_or(0, |n| n.max(0.0) as u64);
+                    let color = item
+                        .get("color")
+                        .and_then(Json::as_number)
+                        .filter(|n| n.is_finite() && *n >= 0.0)
+                        .map(|n| (n.round() as u32).min(u8::MAX as u32) as u8);
                     Some(ProjectRecord {
                         root,
                         name,
                         last_opened_at,
+                        color,
                     })
                 })
                 .collect()
@@ -516,9 +532,21 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    let avatar = item
+                        .get("avatar")
+                        .and_then(Json::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let color = item
+                        .get("color")
+                        .and_then(Json::as_number)
+                        .filter(|n| n.is_finite() && *n >= 0.0)
+                        .map(|n| (n.round() as u32).min(u8::MAX as u32) as u8);
                     Some(BotRecord {
                         id: id.to_owned(),
                         name: name.to_owned(),
+                        avatar,
+                        color,
                         backend,
                         workspace_dir,
                         system_prompt,
@@ -642,6 +670,7 @@ mod tests {
                 root: PathBuf::from("/repo/demo"),
                 name: "demo".to_owned(),
                 last_opened_at: 1_700_000_000,
+                color: Some(3),
             }],
             visible_worktrees: BTreeMap::new(),
             ui: UiPreferences {
@@ -660,6 +689,8 @@ mod tests {
             bots: vec![BotRecord {
                 id: "bot-1".to_owned(),
                 name: "小秘书".to_owned(),
+                avatar: Some("sparkles".to_owned()),
+                color: Some(5),
                 backend: Backend::Codex,
                 workspace_dir: Some(PathBuf::from("/bots/assistant")),
                 system_prompt: "帮助整理任务".to_owned(),

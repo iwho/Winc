@@ -373,14 +373,17 @@ fn draw_panel(
     }
     let p = app.palette.clone();
     frame.rect(area, p.editor_bg);
+    let in_shell = app.shell.is_some();
+    let pad_rect = |r: Rect| {
+        if in_shell {
+            // ADE 模式下外层浮动卡片已有 4px 边距，内侧收紧为上 2 / 左右 4 / 下 4，与左导航栏对齐。
+            Rect::new(r.x + 4.0, r.y + 2.0, (r.w - 8.0).max(0.0), (r.h - 6.0).max(0.0))
+        } else {
+            r.inset(SIDEBAR_GAP, SIDEBAR_GAP)
+        }
+    };
     let worktree_button = whole.and_then(|whole| {
-        draw_caption(
-            app,
-            frame,
-            panel,
-            whole,
-            whole.inset(SIDEBAR_GAP, SIDEBAR_GAP),
-        )
+        draw_caption(app, frame, panel, whole, pad_rect(whole))
     });
     if area.h < 110.0 {
         if whole.is_some() {
@@ -390,7 +393,7 @@ fn draw_panel(
         return;
     }
     let (x, y) = app.mouse();
-    let raw_body = area.inset(SIDEBAR_GAP, SIDEBAR_GAP);
+    let raw_body = pad_rect(area);
     // 超过配置的最大宽度（默认 800 逻辑像素）时，仅将正文与输入区水平居中并在两侧留白，顶部 Tab 栏仍保持全宽。
     let body = match app.config.agent_content_max_width() {
         Some(max_w) if raw_body.w > max_w => Rect::new(
@@ -403,7 +406,6 @@ fn draw_panel(
     };
     let (header_bottom, project_matches) = draw_session_header(app, frame, panel, body);
 
-    let in_shell = app.shell.is_some();
     let prev_usage_popover_rect = panel.usage_popover_rect;
     panel.usage_popover_rect = Rect::default();
     let top = header_bottom + SIDEBAR_LIST_GAP;
@@ -1154,12 +1156,17 @@ impl SelectionPaint {
         text: &str,
         section_len: usize,
     ) {
-        let width = advances.iter().sum();
-        let rect = Rect::new(x, rect.y, width, rect.h);
-        let hit = rect.intersect(clip);
+        let width = advances.iter().sum::<f32>();
+        let hit_source = if rect.w > 0.0 {
+            Rect::new(rect.x, rect.y, rect.w.max(x + width - rect.x), rect.h)
+        } else {
+            Rect::new(x, rect.y, width, rect.h)
+        };
+        let hit = hit_source.intersect(clip);
         if hit.w <= 0.0 || hit.h <= 0.0 {
             return;
         }
+        let rect = Rect::new(x, rect.y, width, rect.h);
         if let Some(selection) = self.selection.filter(|s| s.card == self.card) {
             let (first, last) = selection.ordered();
             if (first.section..=last.section).contains(&section) {
