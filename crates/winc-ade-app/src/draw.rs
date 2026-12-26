@@ -1,0 +1,2350 @@
+//! Winc ADE 界面绘制逻辑（原生 Winc 圆角卡片岛 + Orca 式侧栏操作 + 底部状态栏）。
+//!
+//! 视觉原则：
+//! - 窗口底色使用 `p.frame_bg`，左/中/右三块内容以 `RADIUS_ISLAND`（10px）浮动圆角卡片呈现，
+//!   卡片间留出 `ISLAND_GAP`（6px）自然间距，避免生硬的全屏 1px 网格线。
+//! - 去掉独立通栏顶部栏：新建项目、新建会话、新建 Worktree 均以 `+` 图标按钮收敛到左导航栏，
+//!   后端切换、Diff 开关、设置入口收敛到底部状态栏。
+//! - 内部卡片使用 `p.group_bg` + 极淡描边 `p.border.alpha(0.38)`，主强调色使用
+//!   `p.accent_fill` + `p.text_on_accent`，与经典 Winc 配色语义完全一致。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use cpui_render::{Color, Font, Frame, Rect, Stroke};
+use winc_ade_runtime::{
+    ApprovalDecision, Backend, DiffChange, InboxItem, InboxKind, InboxState, RuntimeSnapshot,
+    SessionRecord, SessionStatus, TranscriptEntry, TranscriptKind, WorktreeCheckSummary,
+};
+use winc_app::shell::{ShellAgentSession, ShellFonts};
+use winc_app::ui_kit::{
+    TextField, draw_client_icon, draw_winc_button, draw_winc_surface, icons,
+};
+use winc_theme::{
+    BUTTON_SMALL, ISLAND_MARGIN, Palette, RADIUS_ISLAND, RADIUS_POPUP, RADIUS_ROW, RADIUS_TAB,
+    TAB_GAP, TAB_HEIGHT, TREE_ROW,
+};
+
+use crate::layout::{
+    AdeLayout, COMPOSER_HEIGHT, DRAG_STRIP_HEIGHT, FocusTarget, HitRegion, HitTarget, MainView,
+    PANE_HEADER_HEIGHT,
+};
+
+/// 左侧 `Bots` 分区下的单个 Bot 项（阶段 II 先为本地占位与折叠结构，阶段 III 接入 Bot 运行时）。
+#[derive(Debug, Clone)]
+pub struct BotEntry {
+    /// 稳定 Bot ID。
+    pub id: String,
+    /// 显示名（如 `小秘书`）。
+    pub name: String,
+    /// 最近消息预览文本。
+    pub preview: String,
+    /// 最近活跃时间戳（Unix 秒）。
+    pub updated_at: u64,
+    /// 是否收起该 Bot 下的子会话列表。
+    pub collapsed: bool,
+    /// 嵌套的子会话列表（如 `主聊天`）。
+    pub sessions: Vec<BotSessionEntry>,
+}
+
+/// 某个 Bot 下嵌套的子会话条目。
+#[derive(Debug, Clone)]
+pub struct BotSessionEntry {
+    /// 子会话 ID。
+    pub id: String,
+    /// 子会话显示名（如 `主聊天`）。
+    pub title: String,
+    /// 最近活跃时间戳（Unix 秒）。
+    pub updated_at: u64,
+}
+
+/// 待确认移除的 Worktree 状态。
+#[derive(Debug, Clone)]
+pub struct PendingWorktreeRemoval {
+    /// 仓库主目录。
+    pub repo: PathBuf,
+    /// 待移除的工作树路径。
+    pub path: PathBuf,
+    /// 移除前检查摘要（异步返回后填充）。
+    pub check: Option<WorktreeCheckSummary>,
+}
+
+/// 绘制一帧所需的只读视图状态。
+pub struct DrawState<'a> {
+    /// 当前计算好的布局。
+    pub layout: AdeLayout,
+    /// 运行时最新快照。
+    pub snapshot: &'a RuntimeSnapshot,
+    /// 当前主视图。
+    pub view: MainView,
+    /// 当前默认新建会话后端。
+    pub backend: Backend,
+    /// 当前选中的项目路径。
+    pub selected_project: Option<&'a PathBuf>,
+    /// 当前选中的工作树路径。
+    pub selected_worktree: Option<&'a PathBuf>,
+    /// 是否打开右侧 Diff 面板。
+    pub diff_open: bool,
+    /// 当前选中的 Diff 文件路径。
+    pub selected_diff_file: Option<&'a PathBuf>,
+    /// 收件箱是否仅显示未读项。
+    pub inbox_unread_only: bool,
+    /// 鼠标悬停坐标。
+    pub hover: (f32, f32),
+    /// 顶部右侧原生窗口控制按钮预留宽度。
+    pub controls_right_inset: f32,
+    /// 当前输入焦点。
+    pub focus: FocusTarget,
+    /// 会话多行输入框。
+    pub composer: &'a TextField,
+    /// Worktree 新建分支名输入框。
+    pub wt_branch: &'a TextField,
+    /// 主区纵向滚动偏移。
+    pub main_scroll: f32,
+    /// 左导航纵向滚动偏移。
+    pub nav_scroll: f32,
+    /// Diff 正文纵向滚动偏移。
+    pub diff_scroll: f32,
+    /// 待确认移除的 Worktree 提示状态。
+    pub pending_remove: Option<&'a PendingWorktreeRemoval>,
+    /// 本帧 IME 组合预编辑文本。
+    pub ime_preedit: Option<&'a str>,
+    /// 左栏搜索输入框。
+    pub search: &'a TextField,
+    /// `Bots` 分区是否整体收起。
+    pub bots_collapsed: bool,
+    /// `项目` 分区是否整体收起。
+    pub projects_collapsed: bool,
+    /// 已收起子项的项目根路径集合。
+    pub collapsed_projects: &'a BTreeSet<PathBuf>,
+    /// `Bots` 列表。
+    pub bots: &'a [BotEntry],
+    /// 当前选中的 Bot 会话 `(bot_id, session_id)`。
+    pub active_bot_session: Option<(&'a str, &'a str)>,
+    /// 正在展开内联分支输入框的项目路径。
+    pub wt_input_project: Option<&'a PathBuf>,
+    /// 每个项目在侧栏中设为可见的工作树路径列表（严格保持打开顺序，未出现的默认隐藏）。
+    pub visible_worktrees: &'a BTreeMap<PathBuf, Vec<PathBuf>>,
+    /// 当前打开了 `···` 工作区显隐菜单的项目路径。
+    pub wt_menu_project: Option<&'a PathBuf>,
+    /// 是否打开了工作区顶部 `+` 新建会话的客户端选择浮层。
+    pub client_picker_open: bool,
+    /// 已向下展开会话列表的工作树路径集合。
+    pub expanded_worktrees: &'a BTreeSet<PathBuf>,
+    /// 当前正在拖动/悬停的分隔条。
+    pub active_divider: Option<crate::layout::DragDivider>,
+    /// 是否将中心主工作区交给宿主挂载的真实 `winc-agent` 面板。
+    pub mount_real_agent: bool,
+    /// 当前右边栏显示模式。
+    pub right_mode: crate::layout::RightPaneMode,
+    /// 宿主当前已挂载与停放的原生 `winc-agent` 会话摘要列表（只读）。
+    pub agent_sessions: &'a [ShellAgentSession],
+    /// 当前 Unix 秒时间戳（用于相对时间展示）。
+    pub now_secs: u64,
+}
+
+/// 一帧绘制完成后的输出元数据。
+#[derive(Debug, Default)]
+pub struct DrawOutput {
+    /// 可点击命中区域列表。
+    pub hits: Vec<HitRegion>,
+    /// 顶部拖动带内需要排除拖动的按钮矩形。
+    pub caption_excludes: Vec<Rect>,
+    /// 当前聚焦输入框的 IME 光标锚点。
+    pub ime_cursor: Option<Rect>,
+    /// 主区可滚动最大范围。
+    pub main_max_scroll: f32,
+    /// 左栏可滚动最大范围。
+    pub nav_max_scroll: f32,
+    /// Whether a running worktree indicator is visible.
+    pub nav_animating: bool,
+    /// Diff 正文可滚动最大范围。
+    pub diff_max_scroll: f32,
+    /// 本帧请求宿主挂载真实 `winc-agent` 面板的逻辑矩形。
+    pub agent_rect: Option<Rect>,
+    /// 本帧请求宿主挂载原生审阅区 / 全屏编辑器的逻辑矩形。
+    pub editor_rect: Option<Rect>,
+    /// 本帧请求宿主挂载经典 Winc 功能区侧栏（文件树 / 搜索 / Git）的逻辑矩形。
+    pub tools_rect: Option<Rect>,
+}
+
+/// 绘制整个 ADE 主界面（左导航 / 主工作区 / 审阅区 / 功能区浮动圆角卡片 + 底部状态栏）。
+pub fn draw_shell(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    state: &DrawState<'_>,
+) -> DrawOutput {
+    let mut out = DrawOutput::default();
+    let layout = state.layout;
+    let island_edge = p.border.alpha(0.30);
+
+    // 浮动圆角卡片：左导航 + 可选主工作区 + 可选审阅区/编辑器 + 可选右侧功能区。
+    draw_surface(frame, layout.nav, p.sidebar_bg, island_edge, RADIUS_ISLAND, layout.bounds);
+    if layout.main_visible {
+        draw_surface(frame, layout.main, p.editor_bg, island_edge, RADIUS_ISLAND, layout.bounds);
+    }
+    if let Some(rev) = layout.review {
+        draw_surface(frame, rev, p.editor_bg, island_edge, RADIUS_ISLAND, layout.bounds);
+    }
+    if let Some(tools_rect) = layout.diff {
+        draw_surface(frame, tools_rect, p.sidebar_bg, island_edge, RADIUS_ISLAND, layout.bounds);
+    }
+
+    draw_nav_card(frame, p, fonts, state, &mut out);
+    if layout.main_visible {
+        match state.view {
+            MainView::Session => {
+                if state.mount_real_agent && state.selected_worktree.is_some() {
+                    // 留出圆角岛边距，把中心主工作区完整交给原生 `winc-agent` 面板渲染与交互。
+                    out.agent_rect = Some(layout.main.inset(6.0, 6.0));
+                } else {
+                    draw_session_card(frame, p, fonts, state, &mut out);
+                }
+            }
+            MainView::Inbox => draw_inbox_card(frame, p, fonts, state, &mut out),
+        }
+    }
+    if let Some(rev) = layout.review {
+        let header_h = 30.0_f32.min(rev.h);
+        let header = Rect::new(rev.x, rev.y, rev.w, header_h);
+        let right_inset = if layout.diff.is_none() {
+            state.controls_right_inset
+        } else {
+            0.0
+        };
+        let label = match state.right_mode {
+            crate::layout::RightPaneMode::FullscreenEditor => "编辑器（返回 Agent）",
+            _ => "审阅",
+        };
+        frame.text(
+            Font::ui(fonts.ui_small).bold(),
+            (header.x + 12.0, fonts.ui_baseline(header, fonts.ui_small)),
+            label,
+            p.text_muted,
+            header,
+        );
+        let close_rect = Rect::new(
+            (header.right() - right_inset - BUTTON_SMALL - 6.0).max(header.x),
+            header.y + (header.h - BUTTON_SMALL) * 0.5,
+            BUTTON_SMALL,
+            BUTTON_SMALL.min(header.h),
+        );
+        draw_winc_button(
+            frame,
+            p,
+            close_rect,
+            header,
+            close_rect.contains(state.hover.0, state.hover.1),
+            false,
+        );
+        icons::close(
+            frame,
+            (close_rect.x + close_rect.w * 0.5, close_rect.y + close_rect.h * 0.5),
+            7.5,
+            if close_rect.contains(state.hover.0, state.hover.1) {
+                p.text
+            } else {
+                p.text_muted
+            },
+            header,
+        );
+        out.hits.push(HitRegion {
+            rect: close_rect,
+            target: HitTarget::CloseReview,
+        });
+        out.caption_excludes.push(close_rect);
+        frame.rect_clipped(
+            Rect::new(rev.x + 1.0, header.bottom() - 1.0, (rev.w - 2.0).max(0.0), 1.0),
+            0.0,
+            p.border.alpha(0.32),
+            rev,
+        );
+        let body = Rect::new(rev.x + 2.0, header.bottom(), (rev.w - 4.0).max(0.0), (rev.bottom() - header.bottom() - 2.0).max(0.0));
+        if state.mount_real_agent {
+            out.editor_rect = Some(body);
+        } else {
+            draw_diff_card(frame, p, fonts, state, body, &mut out);
+        }
+    }
+    if let Some(tools_rect) = layout.diff {
+        if state.mount_real_agent {
+            // 与顶部窗口控制按钮（— □ ×）同一行对齐，让「文件 / 搜索 / Git」按钮紧贴右栏顶部左侧。
+            let body = Rect::new(
+                tools_rect.x + 2.0,
+                tools_rect.y + 2.0,
+                (tools_rect.w - 4.0).max(0.0),
+                (tools_rect.h - 4.0).max(0.0),
+            );
+            out.tools_rect = Some(body);
+        } else {
+            draw_diff_card(frame, p, fonts, state, tools_rect, &mut out);
+        }
+    }
+    // 悬停或拖动分隔条时给出柔和强调色指示线
+    if let Some(div) = state.active_divider {
+        let r = match div {
+            crate::layout::DragDivider::Nav => Some(layout.nav_divider),
+            crate::layout::DragDivider::Diff => layout.diff_divider,
+        };
+        if let Some(r) = r {
+            let line = Rect::new(r.x + (r.w - 2.0) * 0.5, r.y + 12.0, 2.0, (r.h - 24.0).max(0.0));
+            frame.rect_clipped(line, 1.0, p.accent.alpha(0.55), layout.bounds);
+        }
+    }
+    draw_status_bar(frame, p, fonts, state, &mut out);
+    out
+}
+
+fn draw_nav_card(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    state: &DrawState<'_>,
+    out: &mut DrawOutput,
+) {
+    let nav = state.layout.nav;
+    let clip = nav.inset(1.0, 1.0);
+    let pad = 10.0;
+    let inner_w = (clip.w - pad * 2.0).max(0.0);
+
+    // 1. 顶部搜索框（对齐截图：无硬边框、圆角浅底色 `p.group_bg`）
+    let search_rect = Rect::new(clip.x + pad, clip.y + 8.0, inner_w, 28.0);
+    let search_focused = state.focus == FocusTarget::Search;
+    draw_surface(
+        frame,
+        search_rect,
+        p.group_bg,
+        if search_focused {
+            p.accent.alpha(0.55)
+        } else {
+            p.border.alpha(0.18)
+        },
+        RADIUS_TAB,
+        clip,
+    );
+    icons::magnifier(
+        frame,
+        (search_rect.x + 14.0, search_rect.y + search_rect.h * 0.5),
+        p.text_dim,
+        search_rect,
+    );
+    let search_text = state.search.text();
+    let s_baseline = fonts.ui_baseline(search_rect, fonts.ui);
+    let sx = search_rect.x + 28.0;
+    if search_text.is_empty() && !(search_focused && state.ime_preedit.is_some()) {
+        frame.text(Font::ui(fonts.ui), (sx, s_baseline), "搜索", p.text_dim, search_rect);
+        if search_focused {
+            let caret = Rect::new(sx, search_rect.y + 7.0, 1.5, 14.0);
+            frame.rect_clipped(caret, 0.0, p.accent, search_rect);
+            out.ime_cursor = Some(caret);
+        }
+    } else {
+        let _ = frame.text(Font::ui(fonts.ui), (sx, s_baseline), search_text, p.text, search_rect);
+        if search_focused {
+            let mut cx = sx + frame.measure(Font::ui(fonts.ui), &search_text[..state.search.caret().min(search_text.len())]);
+            if let Some(ime) = state.ime_preedit {
+                cx = frame.text(Font::ui(fonts.ui), (cx, s_baseline), ime, p.accent, search_rect);
+            }
+            let caret = Rect::new(cx, search_rect.y + 7.0, 1.5, 14.0);
+            frame.rect_clipped(caret, 0.0, p.accent, search_rect);
+            out.ime_cursor = Some(caret);
+        }
+    }
+    push_top_hit(out, search_rect, HitTarget::FocusSearch);
+
+    // 滚动列表区
+    let list = Rect::new(clip.x, search_rect.bottom() + 8.0, clip.w, (clip.bottom() - search_rect.bottom() - 12.0).max(0.0));
+    let query = search_text.trim().to_ascii_lowercase();
+    let mut y = list.y - state.nav_scroll;
+
+    // 2. Bots 分区（可整体收起；每个 Bot 也可收起子会话，收起后 Bot 本身保持可见）
+    let bots_hdr = Rect::new(list.x + pad, y, inner_w, 24.0);
+    if bots_hdr.bottom() >= list.y && bots_hdr.y <= list.bottom() {
+        let title_w = frame.measure(Font::ui(fonts.ui_small).bold(), "Bots") + 8.0;
+        let title_rect = Rect::new(bots_hdr.x, bots_hdr.y, title_w, bots_hdr.h);
+        frame.text(
+            Font::ui(fonts.ui_small).bold(),
+            (bots_hdr.x + 2.0, fonts.ui_baseline(bots_hdr, fonts.ui_small)),
+            "Bots",
+            if bots_hdr.contains(state.hover.0, state.hover.1) { p.text } else { p.text_muted },
+            list,
+        );
+        push_hit(out, title_rect, list, HitTarget::ToggleBotsSection);
+
+        let add_bot = Rect::new(bots_hdr.right() - 22.0, bots_hdr.y + 2.0, 20.0, 20.0);
+        draw_tiny_icon(frame, p, add_bot, state.hover, list, |f, c, col, cl| {
+            icons::plus(f, c, 9.0, col, cl);
+        });
+        push_hit(out, add_bot, list, HitTarget::AddBot);
+
+        let search_btn = Rect::new(add_bot.x - 24.0, bots_hdr.y + 2.0, 20.0, 20.0);
+        draw_tiny_icon(frame, p, search_btn, state.hover, list, |f, c, col, cl| {
+            icons::magnifier(f, c, col, cl);
+        });
+        push_hit(out, search_btn, list, HitTarget::FocusSearch);
+    }
+    y += 28.0;
+
+    if !state.bots_collapsed {
+        if state.bots.is_empty() {
+            let hint = Rect::new(list.x + pad + 2.0, y, inner_w, TREE_ROW);
+            if hint.bottom() >= list.y && hint.y <= list.bottom() {
+                frame.text(
+                    Font::ui(fonts.ui_small),
+                    (hint.x, fonts.ui_baseline(hint, fonts.ui_small)),
+                    "暂无 Bot（待后续阶段支持新建）",
+                    p.text_dim,
+                    list,
+                );
+            }
+            y += TREE_ROW;
+        }
+        for bot in state.bots {
+            let bot_match = query.is_empty()
+                || bot.name.to_ascii_lowercase().contains(&query)
+                || bot.preview.to_ascii_lowercase().contains(&query)
+                || bot.sessions.iter().any(|s| s.title.to_ascii_lowercase().contains(&query));
+            if !bot_match {
+                continue;
+            }
+            let row = Rect::new(list.x + pad - 4.0, y, inner_w + 8.0, 44.0);
+            if row.bottom() >= list.y && row.y <= list.bottom() {
+                if row.contains(state.hover.0, state.hover.1) {
+                    frame.rect_clipped(row, RADIUS_TAB, p.hover, list);
+                }
+                // 圆角方形头像
+                let avatar = Rect::new(row.x + 6.0, row.y + 6.0, 32.0, 32.0);
+                let (abg, afg) = badge_colors(p, &bot.name);
+                frame.rect_clipped(avatar, 8.0, abg, list);
+                let glyph = monogram(&bot.name);
+                let gw = frame.measure(Font::ui(fonts.ui).bold(), &glyph);
+                frame.text(
+                    Font::ui(fonts.ui).bold(),
+                    (avatar.x + (avatar.w - gw) * 0.5, fonts.ui_baseline(avatar, fonts.ui)),
+                    &glyph,
+                    afg,
+                    list,
+                );
+
+                let time_txt = format_relative_time(bot.updated_at, state.now_secs);
+                let tw = frame.measure(Font::ui(fonts.ui_small), &time_txt);
+                frame.text(
+                    Font::ui(fonts.ui_small),
+                    (row.right() - tw - 8.0, row.y + 17.0),
+                    &time_txt,
+                    p.text_dim,
+                    list,
+                );
+                let name = ellipsize(frame, &bot.name, fonts.ui, (row.w - tw - 60.0).max(20.0));
+                frame.text(
+                    Font::ui(fonts.ui),
+                    (avatar.right() + 10.0, row.y + 17.0),
+                    &name,
+                    p.text,
+                    list,
+                );
+                let preview = ellipsize(frame, &bot.preview, fonts.ui_small, (row.w - 58.0).max(20.0));
+                frame.text(
+                    Font::ui(fonts.ui_small),
+                    (avatar.right() + 10.0, row.y + 34.0),
+                    &preview,
+                    p.text_muted,
+                    list,
+                );
+                push_hit(out, row, list, HitTarget::ToggleBot(bot.id.clone()));
+            }
+            y += 46.0;
+
+            if !bot.collapsed {
+                for bs in &bot.sessions {
+                    let selected = state.active_bot_session == Some((bot.id.as_str(), bs.id.as_str()));
+                    let srow = Rect::new(list.x + pad + 4.0, y, (inner_w - 4.0).max(20.0), 28.0);
+                    if srow.bottom() >= list.y && srow.y <= list.bottom() {
+                        let hovered = srow.contains(state.hover.0, state.hover.1);
+                        if selected || hovered {
+                            frame.rect_clipped(srow, RADIUS_ROW, if selected { p.selected } else { p.hover }, list);
+                        }
+                        draw_home_icon(
+                            frame,
+                            (srow.x + 12.0, srow.y + srow.h * 0.5),
+                            if selected { p.text } else { p.text_muted },
+                            list,
+                        );
+                        let ttxt = format_relative_time(bs.updated_at, state.now_secs);
+                        let tw = frame.measure(Font::ui(fonts.ui_small), &ttxt);
+                        frame.text(
+                            Font::ui(fonts.ui_small),
+                            (srow.right() - tw - 6.0, fonts.ui_baseline(srow, fonts.ui_small)),
+                            &ttxt,
+                            p.text_dim,
+                            list,
+                        );
+                        let title = ellipsize(frame, &bs.title, fonts.ui, (srow.w - tw - 38.0).max(20.0));
+                        frame.text(
+                            Font::ui(fonts.ui),
+                            (srow.x + 26.0, fonts.ui_baseline(srow, fonts.ui)),
+                            &title,
+                            if selected { p.text } else { p.text_muted },
+                            list,
+                        );
+                        push_hit(
+                            out,
+                            srow,
+                            list,
+                            HitTarget::SelectBotSession {
+                                bot_id: bot.id.clone(),
+                                session_id: bs.id.clone(),
+                            },
+                        );
+                    }
+                    y += 30.0;
+                }
+            }
+        }
+    }
+
+    // 极淡水平分隔线（与截图一致）
+    y += 8.0;
+    if y >= list.y && y <= list.bottom() {
+        frame.rect_clipped(Rect::new(list.x + 4.0, y, (list.w - 8.0).max(0.0), 1.0), 0.0, p.border.alpha(0.32), list);
+    }
+    y += 12.0;
+
+    // 3. 项目分区（可整体收起；每个项目点击标题行即可收起/展开其工作树卡片）
+    let proj_hdr = Rect::new(list.x + pad, y, inner_w, 24.0);
+    if proj_hdr.bottom() >= list.y && proj_hdr.y <= list.bottom() {
+        let title_w = frame.measure(Font::ui(fonts.ui_small).bold(), "项目") + 10.0;
+        let title_rect = Rect::new(proj_hdr.x, proj_hdr.y, title_w, proj_hdr.h);
+        frame.text(
+            Font::ui(fonts.ui_small).bold(),
+            (proj_hdr.x + 2.0, fonts.ui_baseline(proj_hdr, fonts.ui_small)),
+            "项目",
+            if proj_hdr.contains(state.hover.0, state.hover.1) { p.text } else { p.text_muted },
+            list,
+        );
+        push_hit(out, title_rect, list, HitTarget::ToggleProjectsSection);
+
+        let add_proj = Rect::new(proj_hdr.right() - 22.0, proj_hdr.y + 2.0, 20.0, 20.0);
+        draw_tiny_icon(frame, p, add_proj, state.hover, list, |f, c, col, cl| {
+            icons::plus(f, c, 9.0, col, cl);
+        });
+        push_hit(out, add_proj, list, HitTarget::AddProject);
+    }
+    y += 30.0;
+
+    if !state.projects_collapsed {
+        if state.snapshot.projects.is_empty() {
+            let hint = Rect::new(list.x + pad + 2.0, y, inner_w, TREE_ROW);
+            if hint.bottom() >= list.y && hint.y <= list.bottom() {
+                frame.text(
+                    Font::ui(fonts.ui_small),
+                    (hint.x, fonts.ui_baseline(hint, fonts.ui_small)),
+                    "点击右侧 + 添加项目",
+                    p.text_dim,
+                    list,
+                );
+            }
+            y += TREE_ROW + 6.0;
+        } else {
+            for proj in &state.snapshot.projects {
+                let is_home = proj.name.eq_ignore_ascii_case("home");
+                let wts = state.snapshot.worktrees.get(&proj.root).map(Vec::as_slice).unwrap_or(&[]);
+                let proj_match = query.is_empty()
+                    || proj.name.to_ascii_lowercase().contains(&query)
+                    || wts.iter().any(|w| {
+                        w.branch
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .contains(&query)
+                    })
+                    || state
+                        .snapshot
+                        .sessions
+                        .iter()
+                        .any(|s| s.project_root == proj.root && s.title.to_ascii_lowercase().contains(&query));
+                if !proj_match {
+                    continue;
+                }
+
+                let collapsed = state.collapsed_projects.contains(&proj.root);
+                let proj_row = Rect::new(list.x + pad - 2.0, y, inner_w + 4.0, 28.0);
+                if proj_row.bottom() >= list.y && proj_row.y <= list.bottom() {
+                    let hovered = proj_row.contains(state.hover.0, state.hover.1);
+                    if hovered {
+                        frame.rect_clipped(proj_row, RADIUS_ROW, p.hover, list);
+                    }
+                    // 项目小圆角徽章（或 Home 小房子图标）
+                    let label_x = if is_home {
+                        draw_home_icon(frame, (proj_row.x + 12.0, proj_row.y + proj_row.h * 0.5), p.text_muted, list);
+                        proj_row.x + 26.0
+                    } else {
+                        let badge = Rect::new(proj_row.x + 3.0, proj_row.y + 4.0, 20.0, 20.0);
+                        let (bg, fg) = badge_colors(p, &proj.name);
+                        frame.rect_clipped(badge, 5.0, bg, list);
+                        let mono = project_monogram(&proj.name);
+                        let mw = frame.measure(Font::ui(9.0).bold(), &mono);
+                        frame.text(
+                            Font::ui(9.0).bold(),
+                            (badge.x + (badge.w - mw) * 0.5, fonts.ui_baseline(badge, 9.0)),
+                            &mono,
+                            fg,
+                            list,
+                        );
+                        badge.right() + 8.0
+                    };
+                    let name_w = frame.measure(Font::ui(fonts.ui).bold(), &proj.name);
+                    let max_nw = (proj_row.right() - label_x - 56.0).max(20.0);
+                    let name = ellipsize(frame, &proj.name, fonts.ui, max_nw);
+                    frame.text(
+                        Font::ui(fonts.ui).bold(),
+                        (label_x, fonts.ui_baseline(proj_row, fonts.ui)),
+                        &name,
+                        p.text,
+                        list,
+                    );
+                    if !is_home {
+                        let wt_ic_x = (label_x + name_w.min(max_nw) + 12.0).min(proj_row.right() - 48.0);
+                        icons::worktree_small(frame, (wt_ic_x, proj_row.y + proj_row.h * 0.5), p.text_dim, list);
+                    }
+                    push_hit(out, proj_row, list, HitTarget::ToggleProject(proj.root.clone()));
+
+                    if hovered || state.wt_input_project == Some(&proj.root) || state.wt_menu_project == Some(&proj.root) {
+                        let add_wt = Rect::new(proj_row.right() - 22.0, proj_row.y + 4.0, 20.0, 20.0);
+                        draw_tiny_icon(frame, p, add_wt, state.hover, list, |f, c, col, cl| {
+                            icons::plus(f, c, 9.0, col, cl);
+                        });
+                        push_hit(out, add_wt, list, HitTarget::ToggleWorktreeInput(proj.root.clone()));
+
+                        let more_rect = Rect::new(add_wt.x - 21.0, proj_row.y + 4.0, 20.0, 20.0);
+                        let more_on = state.wt_menu_project == Some(&proj.root);
+                        draw_winc_button(frame, p, more_rect, list, more_rect.contains(state.hover.0, state.hover.1), more_on);
+                        let mcx = more_rect.x + more_rect.w * 0.5;
+                        let mcy = more_rect.y + more_rect.h * 0.5;
+                        let mcol = if more_on || more_rect.contains(state.hover.0, state.hover.1) { p.text } else { p.text_muted };
+                        for dx in [-4.0_f32, 0.0, 4.0] {
+                            frame.rect_clipped(Rect::new(mcx + dx - 1.0, mcy - 1.0, 2.2, 2.2), 1.1, mcol, list);
+                        }
+                        push_hit(out, more_rect, list, HitTarget::ToggleWorktreeMenu(proj.root.clone()));
+
+                        let chev_rect = Rect::new(more_rect.x - 21.0, proj_row.y + 4.0, 20.0, 20.0);
+                        draw_tiny_icon(frame, p, chev_rect, state.hover, list, |f, c, col, cl| {
+                            icons::chevron(
+                                f,
+                                c,
+                                7.0,
+                                if collapsed {
+                                    icons::Direction::Right
+                                } else {
+                                    icons::Direction::Down
+                                },
+                                col,
+                                cl,
+                            );
+                        });
+                        push_hit(out, chev_rect, list, HitTarget::ToggleProject(proj.root.clone()));
+                    } else if wts.len() > 1 {
+                        // 即使未悬停，如果存在隐藏工作区也给出极淡的 `···` 指示，方便用户找到显隐入口。
+                        let vis_count = state
+                            .visible_worktrees
+                            .get(&proj.root)
+                            .map_or(1, |list_v| wts.iter().filter(|w| list_v.iter().any(|p| p == &w.path)).count());
+                        if vis_count < wts.len() {
+                            let more_rect = Rect::new(proj_row.right() - 22.0, proj_row.y + 4.0, 20.0, 20.0);
+                            let mcx = more_rect.x + more_rect.w * 0.5;
+                            let mcy = more_rect.y + more_rect.h * 0.5;
+                            for dx in [-4.0_f32, 0.0, 4.0] {
+                                frame.rect_clipped(Rect::new(mcx + dx - 1.0, mcy - 1.0, 2.2, 2.2), 1.1, p.text_dim, list);
+                            }
+                            push_hit(out, more_rect, list, HitTarget::ToggleWorktreeMenu(proj.root.clone()));
+                        }
+                    }
+                }
+                y += 32.0;
+
+                // `···` 工作区显隐管理弹层（列出项目下全部工作树，支持勾选显示/隐藏）
+                if state.wt_menu_project == Some(&proj.root) {
+                    let row_count = wts.len().max(1);
+                    let menu_h = 26.0 + row_count as f32 * 26.0 + 6.0;
+                    let menu_rect = Rect::new(list.x + pad, y, inner_w, menu_h);
+                    if menu_rect.bottom() >= list.y && menu_rect.y <= list.bottom() {
+                        draw_winc_surface(frame, menu_rect, p.popup_bg, p.popup_border, RADIUS_POPUP, list);
+                        let vis_set = state.visible_worktrees.get(&proj.root);
+                        let vis_count = if wts.is_empty() {
+                            1
+                        } else {
+                            vis_set.map_or(1, |list_v| wts.iter().filter(|w| list_v.iter().any(|p| p == &w.path)).count())
+                        };
+                        let hdr_txt = format!("显示工作区 ({vis_count}/{})", wts.len().max(1));
+                        frame.text(
+                            Font::ui(fonts.ui_small).bold(),
+                            (menu_rect.x + 10.0, menu_rect.y + 17.0),
+                            &hdr_txt,
+                            p.text_muted,
+                            list,
+                        );
+                        let rf = Rect::new(menu_rect.right() - 24.0, menu_rect.y + 4.0, 18.0, 18.0);
+                        draw_tiny_icon(frame, p, rf, state.hover, list, |f, c, col, cl| {
+                            icons::refresh(f, c, col, cl);
+                        });
+                        push_hit(out, rf, list, HitTarget::RefreshWorktrees(proj.root.clone()));
+
+                        let mut my = menu_rect.y + 26.0;
+                        if wts.is_empty() {
+                            frame.text(
+                                Font::ui(fonts.ui_small),
+                                (menu_rect.x + 10.0, my + 16.0),
+                                "暂无附加工作树",
+                                p.text_dim,
+                                list,
+                            );
+                        } else {
+                            for wt in wts {
+                                let checked = vis_set.map_or(wt.path == proj.root, |list_v| list_v.iter().any(|p| p == &wt.path));
+                                let mrow = Rect::new(menu_rect.x + 6.0, my, (menu_rect.w - 12.0).max(20.0), 24.0);
+                                draw_winc_button(frame, p, mrow, list, mrow.contains(state.hover.0, state.hover.1), false);
+                                if checked {
+                                    icons::done(frame, (mrow.x + 11.0, mrow.y + mrow.h * 0.5), p.accent, list);
+                                }
+                                let label = wt
+                                    .branch
+                                    .as_deref()
+                                    .or_else(|| wt.path.file_name().and_then(|s| s.to_str()))
+                                    .unwrap_or("worktree");
+                                let text = ellipsize(frame, label, fonts.ui_small, (mrow.w - 28.0).max(20.0));
+                                frame.text(
+                                    Font::ui(fonts.ui_small),
+                                    (mrow.x + 24.0, fonts.ui_baseline(mrow, fonts.ui_small)),
+                                    &text,
+                                    if checked { p.text } else { p.text_muted },
+                                    list,
+                                );
+                                push_hit(
+                                    out,
+                                    mrow,
+                                    list,
+                                    HitTarget::ToggleWorktreeVisibility(proj.root.clone(), wt.path.clone()),
+                                );
+                                my += 26.0;
+                            }
+                        }
+                    }
+                    y += menu_h + 6.0;
+                }
+
+                if collapsed {
+                    continue;
+                }
+
+                // 按需展开的内联分支输入框
+                if state.wt_input_project == Some(&proj.root) {
+                    let row_x = list.x + pad;
+                    let input_rect = Rect::new(row_x, y, (inner_w - 30.0).max(30.0), 24.0);
+                    let ok_rect = Rect::new(input_rect.right() + 4.0, y, 26.0, 24.0);
+                    if input_rect.bottom() >= list.y && input_rect.y <= list.bottom() {
+                        let focused = state.focus == FocusTarget::WorktreeBranch;
+                        let caret = draw_text_field_single(
+                            frame,
+                            p,
+                            fonts,
+                            input_rect,
+                            state.wt_branch,
+                            "新分支名",
+                            focused,
+                            if focused { state.ime_preedit } else { None },
+                            list,
+                        );
+                        if focused {
+                            out.ime_cursor = caret;
+                        }
+                        draw_pill_button(frame, p, fonts, ok_rect, "+", true, state.hover, list);
+                        push_hit(out, input_rect, list, HitTarget::FocusWorktreeInput);
+                        push_hit(out, ok_rect, list, HitTarget::CreateWorktree(proj.root.clone()));
+                    }
+                    y += 30.0;
+                }
+
+                // 严格遵守 `···`（「显示工作区」）保存的显隐与顺序，不再强制回显已隐藏的工作区。
+                let vis_order = state.visible_worktrees.get(&proj.root);
+                let worktree_items: Vec<(PathBuf, String, bool)> = if wts.is_empty() {
+                    vec![(proj.root.clone(), proj.name.clone(), true)]
+                } else if let Some(order) = vis_order {
+                    let mut out_items = Vec::new();
+                    for path in order {
+                        if let Some(wt) = wts.iter().find(|w| &w.path == path) {
+                            let is_main = wt.path == proj.root;
+                            let title = wt
+                                .branch
+                                .as_deref()
+                                .or_else(|| wt.path.file_name().and_then(|s| s.to_str()))
+                                .unwrap_or("workspace")
+                                .to_owned();
+                            out_items.push((wt.path.clone(), title, is_main));
+                        }
+                    }
+                    out_items
+                } else {
+                    wts.iter()
+                        .filter(|wt| wt.path == proj.root)
+                        .map(|wt| {
+                            let is_main = wt.path == proj.root;
+                            let title = wt
+                                .branch
+                                .as_deref()
+                                .or_else(|| wt.path.file_name().and_then(|s| s.to_str()))
+                                .unwrap_or("workspace")
+                                .to_owned();
+                            (wt.path.clone(), title, is_main)
+                        })
+                        .collect()
+                };
+
+                for (wt_path, wt_title, is_main) in worktree_items {
+                    let real_sessions: Vec<&ShellAgentSession> = if state.mount_real_agent {
+                        state
+                            .agent_sessions
+                            .iter()
+                            .filter(|s| s.worktree == wt_path)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let wt_sessions: Vec<&SessionRecord> = if real_sessions.is_empty() {
+                        state
+                            .snapshot
+                            .sessions
+                            .iter()
+                            .filter(|s| s.worktree_path == wt_path)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let session_count = if !real_sessions.is_empty() {
+                        real_sessions.len()
+                    } else {
+                        wt_sessions.len()
+                    };
+                    let active_wt = state.view == MainView::Session
+                        && state.active_bot_session.is_none()
+                        && state.selected_worktree == Some(&wt_path);
+                    let expanded = state.expanded_worktrees.contains(&wt_path) && session_count > 0;
+                    let card_h = if expanded {
+                        48.0 + session_count as f32 * 26.0 + 8.0
+                    } else {
+                        46.0
+                    };
+                    let card = Rect::new(list.x + pad + 8.0, y, (inner_w - 16.0).max(0.0), card_h);
+                    let header_card = Rect::new(card.x, card.y, card.w, 46.0);
+                    if card.bottom() >= list.y && card.y <= list.bottom() {
+                        let hovered = header_card.contains(state.hover.0, state.hover.1);
+                        if active_wt {
+                            // 对齐 Orca 风格：选中工作区使用克制的中性灰底色，无强调色描边。
+                            frame.rect_clipped(card, RADIUS_TAB, p.selected_inactive, list);
+                        } else {
+                            // 未选中工作区保持极淡近乎透明背景，仅悬停时微弱提示。
+                            frame.rect_clipped(card, RADIUS_TAB, p.group_bg.alpha(0.04), list);
+                            if hovered {
+                                frame.rect_clipped(header_card, RADIUS_TAB, p.hover, list);
+                            }
+                        }
+
+                        let latest_ts = wt_sessions
+                            .iter()
+                            .map(|s| s.updated_at)
+                            .max()
+                            .unwrap_or(proj.last_opened_at);
+                        let time_txt = format_relative_time(latest_ts, state.now_secs);
+                        let running = real_sessions.iter().any(|session| session.running)
+                            || wt_sessions.iter().any(|session| session.status == SessionStatus::Running);
+                        let spinner_space = if running { 16.0 } else { 0.0 };
+                        if running && card.y + 20.0 >= list.y && card.y + 8.0 <= list.bottom() {
+                            icons::spinner(
+                                frame,
+                                (card.right() - 13.0, card.y + 14.0),
+                                4.5,
+                                icons::spin_turn(),
+                                p.accent,
+                                list,
+                            );
+                            out.nav_animating = true;
+                        }
+                        let tw = frame.measure(Font::ui(fonts.ui_small), &time_txt);
+                        frame.text(
+                            Font::ui(fonts.ui_small),
+                            (card.right() - tw - 10.0 - spinner_space, card.y + 17.0),
+                            &time_txt,
+                            p.text_dim,
+                            list,
+                        );
+
+                        let title_x = card.x + 14.0;
+                        let max_tw = (card.w - tw - spinner_space - 56.0).max(20.0);
+                        let text = ellipsize(frame, &wt_title, fonts.ui, max_tw);
+                        let tx = frame.text(
+                            Font::ui(fonts.ui),
+                            (title_x, card.y + 17.0),
+                            &text,
+                            if active_wt { p.text } else { p.text_muted },
+                            list,
+                        );
+                        if is_main {
+                            draw_home_icon(frame, (tx + 10.0, card.y + 12.0), p.text_dim, list);
+                        }
+
+                        // 第二行：关联的客户端官方图标 + 展开小箭头（默认向右收起）
+                        let mut ix = title_x + 2.0;
+                        let iy = card.y + 32.0;
+                        if !real_sessions.is_empty() {
+                            let mut seen = Vec::new();
+                            for s in &real_sessions {
+                                if !seen.contains(&s.backend_key) {
+                                    seen.push(s.backend_key);
+                                    let col = if s.waiting || s.running {
+                                        p.text
+                                    } else {
+                                        p.text_muted
+                                    };
+                                    draw_client_icon(frame, s.backend_key, (ix + 6.0, iy), 13.0, col, list);
+                                    ix += 18.0;
+                                }
+                            }
+                        } else if wt_sessions.is_empty() {
+                            draw_backend_glyph(frame, p, fonts, state.backend, (ix + 6.0, iy), p.text_dim, list);
+                            ix += 18.0;
+                        } else {
+                            let mut seen = Vec::new();
+                            for s in &wt_sessions {
+                                if !seen.contains(&s.backend) {
+                                    seen.push(s.backend);
+                                    let col = if s.status == SessionStatus::Running {
+                                        p.warning
+                                    } else if s.status == SessionStatus::Ready {
+                                        p.text
+                                    } else {
+                                        p.text_muted
+                                    };
+                                    draw_backend_glyph(frame, p, fonts, s.backend, (ix + 6.0, iy), col, list);
+                                    ix += 18.0;
+                                }
+                            }
+                        }
+
+                        // 主点击：选中工作区（由左侧导航栏控制当前工作区切换）
+                        push_hit(
+                            out,
+                            header_card,
+                            list,
+                            HitTarget::SelectWorktree(proj.root.clone(), wt_path.clone()),
+                        );
+
+                        // 小箭头：默认向右（›）表示收起，点一下变成向下（⌄）展开全部会话。
+                        if session_count > 0 {
+                            let expand_rect = Rect::new(title_x, card.y + 22.0, (ix - title_x + 18.0).max(32.0), 20.0);
+                            icons::chevron(
+                                frame,
+                                (ix + 4.0, iy),
+                                6.5,
+                                if expanded {
+                                    icons::Direction::Down
+                                } else {
+                                    icons::Direction::Right
+                                },
+                                p.text_muted,
+                                list,
+                            );
+                            push_hit(
+                                out,
+                                expand_rect,
+                                list,
+                                HitTarget::ToggleWorktreeSessions(wt_path.clone()),
+                            );
+                        }
+
+                        if hovered {
+                            let new_s = Rect::new(
+                                card.right() - if !is_main { 44.0 } else { 24.0 },
+                                card.y + 22.0,
+                                18.0,
+                                18.0,
+                            );
+                            draw_tiny_icon(frame, p, new_s, state.hover, list, |f, c, col, cl| {
+                                icons::plus(f, c, 8.0, col, cl);
+                            });
+                            push_hit(out, new_s, list, HitTarget::NewSessionInWorktree(proj.root.clone(), wt_path.clone()));
+
+                            if !is_main {
+                                let rm = Rect::new(card.right() - 24.0, card.y + 22.0, 18.0, 18.0);
+                                draw_tiny_icon(frame, p, rm, state.hover, list, |f, c, col, cl| {
+                                    icons::close(f, c, 7.5, col, cl);
+                                });
+                                push_hit(out, rm, list, HitTarget::RequestRemoveWorktree(proj.root.clone(), wt_path.clone()));
+                            }
+                        }
+
+                        // 展开后展示每个 Tab 对应的会话标题与客户端官方图标
+                        if expanded {
+                            let mut sy = card.y + 48.0;
+                            if !real_sessions.is_empty() {
+                                for s in &real_sessions {
+                                    let is_active_s = active_wt && s.active;
+                                    let srow = Rect::new(card.x + 8.0, sy, (card.w - 16.0).max(20.0), 24.0);
+                                    if srow.bottom() >= list.y && srow.y <= list.bottom() {
+                                        let shover = srow.contains(state.hover.0, state.hover.1);
+                                        if is_active_s {
+                                            frame.rect_clipped(srow, RADIUS_ROW, p.hover, list);
+                                        }
+                                        if s.waiting {
+                                            frame.rect_clipped(Rect::new(srow.x + 6.0, srow.y + 9.0, 6.0, 6.0), 3.0, p.warning, list);
+                                        } else if s.running {
+                                            frame.rect_clipped(Rect::new(srow.x + 6.0, srow.y + 9.0, 6.0, 6.0), 3.0, p.accent, list);
+                                        } else if s.failed {
+                                            frame.rect_clipped(Rect::new(srow.x + 6.0, srow.y + 9.0, 6.0, 6.0), 3.0, p.error, list);
+                                        } else {
+                                            icons::done(frame, (srow.x + 9.0, srow.y + 12.0), p.text_dim, list);
+                                        }
+                                        draw_client_icon(
+                                            frame,
+                                            s.backend_key,
+                                            (srow.x + 28.0, srow.y + 12.0),
+                                            13.0,
+                                            if is_active_s { p.text } else { p.text_muted },
+                                            list,
+                                        );
+                                        let show_close = shover || is_active_s;
+                                        let right_pad = if show_close { 24.0 } else { 8.0 };
+                                        let stitle = ellipsize(
+                                            frame,
+                                            &s.title,
+                                            fonts.ui_small,
+                                            (srow.w - right_pad - 42.0).max(16.0),
+                                        );
+                                        frame.text(
+                                            Font::ui(fonts.ui_small),
+                                            (srow.x + 41.0, fonts.ui_baseline(srow, fonts.ui_small)),
+                                            &stitle,
+                                            if is_active_s { p.text } else { p.text_muted },
+                                            list,
+                                        );
+                                        push_hit(
+                                            out,
+                                            srow,
+                                            list,
+                                            HitTarget::SelectAgentSession {
+                                                worktree: s.worktree.clone(),
+                                                backend_key: s.backend_key.to_owned(),
+                                                session_id: s.id.clone(),
+                                            },
+                                        );
+                                        if show_close {
+                                            let close_rect = Rect::new(srow.right() - 20.0, srow.y + 3.0, 18.0, 18.0);
+                                            draw_tiny_icon(frame, p, close_rect, state.hover, list, |f, c, col, cl| {
+                                                icons::close(f, c, 7.5, col, cl);
+                                            });
+                                            push_hit(
+                                                out,
+                                                close_rect,
+                                                list,
+                                                HitTarget::CloseAgentSession {
+                                                    worktree: s.worktree.clone(),
+                                                    backend_key: s.backend_key.to_owned(),
+                                                    session_id: s.id.clone(),
+                                                },
+                                            );
+                                        }
+                                    }
+                                    sy += 26.0;
+                                }
+                            } else {
+                                for s in &wt_sessions {
+                                    let is_active_s = active_wt
+                                        && state.snapshot.active_session.as_deref() == Some(s.id.as_str());
+                                    let srow = Rect::new(card.x + 8.0, sy, (card.w - 16.0).max(20.0), 24.0);
+                                    if srow.bottom() >= list.y && srow.y <= list.bottom() {
+                                        let shover = srow.contains(state.hover.0, state.hover.1);
+                                        if is_active_s {
+                                            frame.rect_clipped(srow, RADIUS_ROW, p.hover, list);
+                                        }
+                                        if s.status == SessionStatus::Running {
+                                            frame.rect_clipped(Rect::new(srow.x + 6.0, srow.y + 9.0, 6.0, 6.0), 3.0, p.warning, list);
+                                        } else {
+                                            icons::done(frame, (srow.x + 9.0, srow.y + 12.0), p.text_dim, list);
+                                        }
+                                        draw_backend_glyph(
+                                            frame,
+                                            p,
+                                            fonts,
+                                            s.backend,
+                                            (srow.x + 28.0, srow.y + 12.0),
+                                            if is_active_s { p.text } else { p.text_muted },
+                                            list,
+                                        );
+                                        let show_close = shover || is_active_s;
+                                        let stxt = format_relative_time(s.updated_at, state.now_secs);
+                                        let stw = frame.measure(Font::ui(fonts.ui_small), &stxt);
+                                        let right_pad = if show_close { 24.0 } else { 6.0 };
+                                        frame.text(
+                                            Font::ui(fonts.ui_small),
+                                            (srow.right() - stw - right_pad, fonts.ui_baseline(srow, fonts.ui_small)),
+                                            &stxt,
+                                            p.text_dim,
+                                            list,
+                                        );
+                                        let stitle = ellipsize(
+                                            frame,
+                                            &s.title,
+                                            fonts.ui_small,
+                                            (srow.w - stw - right_pad - 44.0).max(16.0),
+                                        );
+                                        frame.text(
+                                            Font::ui(fonts.ui_small),
+                                            (srow.x + 41.0, fonts.ui_baseline(srow, fonts.ui_small)),
+                                            &stitle,
+                                            if is_active_s { p.text } else { p.text_muted },
+                                            list,
+                                        );
+                                        push_hit(out, srow, list, HitTarget::SelectSession(s.id.clone()));
+                                        if show_close {
+                                            let close_rect = Rect::new(srow.right() - 20.0, srow.y + 3.0, 18.0, 18.0);
+                                            draw_tiny_icon(frame, p, close_rect, state.hover, list, |f, c, col, cl| {
+                                                icons::close(f, c, 7.5, col, cl);
+                                            });
+                                            push_hit(out, close_rect, list, HitTarget::CloseSession(s.id.clone()));
+                                        }
+                                    }
+                                    sy += 26.0;
+                                }
+                            }
+                        }
+                    }
+                    y += card_h + 8.0;
+                }
+
+                if let Some(pending) = state.pending_remove
+                    && pending.repo == proj.root
+                {
+                    let card = Rect::new(list.x + pad, y + 2.0, inner_w, 52.0);
+                    if card.bottom() >= list.y && card.y <= list.bottom() {
+                        draw_surface(frame, card, p.group_bg, p.border.alpha(0.45), RADIUS_ROW, list);
+                        let msg = match pending.check {
+                            Some(c) => format!(
+                                "Δ{} ?{} · {}",
+                                c.changed,
+                                c.untracked,
+                                if c.merged { "已合并" } else { "未合并" }
+                            ),
+                            None => "正在检查改动…".to_owned(),
+                        };
+                        frame.text(Font::ui(fonts.ui_small), (card.x + 8.0, card.y + 17.0), &msg, p.text_muted, list);
+                        let force = pending.check.is_some_and(|c| c.changed > 0 || c.untracked > 0 || !c.merged);
+                        let ok = Rect::new(card.x + 8.0, card.y + 26.0, 68.0, 20.0);
+                        let cancel = Rect::new(ok.right() + 6.0, card.y + 26.0, 52.0, 20.0);
+                        draw_pill_button(frame, p, fonts, ok, if force { "强制移除" } else { "移除" }, true, state.hover, list);
+                        draw_pill_button(frame, p, fonts, cancel, "取消", false, state.hover, list);
+                        push_hit(
+                            out,
+                            ok,
+                            list,
+                            HitTarget::ConfirmRemoveWorktree {
+                                repo: pending.repo.clone(),
+                                path: pending.path.clone(),
+                                force,
+                            },
+                        );
+                        push_hit(out, cancel, list, HitTarget::CancelRemoveWorktree);
+                    }
+                    y += 58.0;
+                }
+
+                y += 6.0;
+            }
+        }
+    }
+
+    let content_h = (y + state.nav_scroll) - list.y + 14.0;
+    out.nav_max_scroll = (content_h - list.h).max(0.0);
+}
+
+fn draw_home_icon(frame: &mut Frame<'_>, (cx, cy): (f32, f32), color: Color, clip: Rect) {
+    let segs = [
+        Stroke::Line(cx - 5.0, cy - 0.5, cx, cy - 5.0),
+        Stroke::Line(cx, cy - 5.0, cx + 5.0, cy - 0.5),
+        Stroke::Line(cx - 3.6, cy - 1.5, cx - 3.6, cy + 4.5),
+        Stroke::Line(cx + 3.6, cy - 1.5, cx + 3.6, cy + 4.5),
+        Stroke::Line(cx - 3.6, cy + 4.5, cx + 3.6, cy + 4.5),
+    ];
+    frame.stroke(&segs, 1.2, color, clip);
+}
+
+fn draw_backend_glyph(
+    frame: &mut Frame<'_>,
+    _p: &Palette,
+    _fonts: ShellFonts,
+    backend: Backend,
+    (cx, cy): (f32, f32),
+    color: Color,
+    clip: Rect,
+) {
+    draw_client_icon(frame, backend.key(), (cx, cy), 13.0, color, clip);
+}
+
+fn badge_colors(p: &Palette, name: &str) -> (Color, Color) {
+    let mut hash: usize = 0;
+    for b in name.bytes() {
+        hash = hash.wrapping_mul(31).wrapping_add(b as usize);
+    }
+    p.badges[hash % p.badges.len()]
+}
+
+fn project_monogram(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.chars() {
+        if ch.is_alphanumeric() {
+            out.push(ch.to_ascii_uppercase());
+            if out.chars().count() == 2 {
+                break;
+            }
+        }
+    }
+    if out.is_empty() { "P".to_owned() } else { out }
+}
+
+fn monogram(name: &str) -> String {
+    name.chars().next().map_or_else(|| "B".to_owned(), |c| c.to_string())
+}
+
+fn format_relative_time(ts: u64, now: u64) -> String {
+    if ts == 0 || now == 0 {
+        return "刚刚".to_owned();
+    }
+    let diff = now.saturating_sub(ts);
+    if diff < 60 {
+        "刚刚".to_owned()
+    } else if diff < 3600 {
+        format!("{}分钟", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}小时", diff / 3600)
+    } else {
+        format!("{}天", diff / 86_400)
+    }
+}
+
+fn draw_session_card(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    state: &DrawState<'_>,
+    out: &mut DrawOutput,
+) {
+    let main = state.layout.main.inset(1.0, 1.0);
+    let hdr = Rect::new(main.x, main.y, main.w, PANE_HEADER_HEIGHT.min(main.h));
+    // 右侧 Diff 闭合时，中间卡片右上角需要避让原生窗口控制按钮。
+    let right_inset = if state.layout.diff.is_none() {
+        (state.controls_right_inset - ISLAND_MARGIN).max(8.0)
+    } else {
+        10.0
+    };
+
+    // 极淡底线分隔顶部 Tab 栏
+    frame.rect(
+        Rect::new(hdr.x + 12.0, hdr.bottom() - 1.0, (hdr.w - 24.0).max(0.0), 1.0),
+        p.border.alpha(0.28),
+    );
+
+    // Diff 折叠时在主区右上角提供快捷展开按钮
+    if state.layout.diff.is_none() {
+        let toggle = Rect::new(
+            hdr.right() - right_inset - BUTTON_SMALL,
+            hdr.y + 6.0,
+            BUTTON_SMALL,
+            BUTTON_SMALL,
+        );
+        draw_icon_btn(frame, p, toggle, state.hover, hdr, |f, c, col, cl| {
+            icons::code(f, c, col, cl);
+        });
+        push_top_hit(out, toggle, HitTarget::ToggleDiff);
+    }
+
+    // 顶部 Tab 条：仅展示当前工作树下的会话（不再重复标注当前工作区名称）。
+    let wt_sessions: Vec<&SessionRecord> = match state.selected_worktree {
+        Some(wt) => state
+            .snapshot
+            .sessions
+            .iter()
+            .filter(|s| &s.worktree_path == wt)
+            .collect(),
+        None => Vec::new(),
+    };
+    let active: Option<&SessionRecord> = state
+        .snapshot
+        .active_session
+        .as_deref()
+        .and_then(|id| wt_sessions.iter().copied().find(|s| s.id == id))
+        .or_else(|| wt_sessions.first().copied());
+
+    let tab_limit_x = hdr.right() - right_inset - if state.layout.diff.is_none() { BUTTON_SMALL + 8.0 } else { 4.0 };
+    let mut tx = hdr.x + 8.0;
+    let tab_y = hdr.y + (hdr.h - TAB_HEIGHT) * 0.5;
+    for s in &wt_sessions {
+        let is_active = active.is_some_and(|a| a.id == s.id);
+        let label = ellipsize(frame, &s.title, fonts.ui_small, 132.0);
+        let tw = (frame.measure(Font::ui(fonts.ui_small), &label) + 50.0).clamp(86.0, 176.0);
+        if tx + tw > tab_limit_x - BUTTON_SMALL - 6.0 {
+            break;
+        }
+        let tab_rect = Rect::new(tx, tab_y, tw, TAB_HEIGHT);
+        let hovered = tab_rect.contains(state.hover.0, state.hover.1);
+        if is_active {
+            draw_winc_surface(frame, tab_rect, p.tab_fill, p.tab_edge, RADIUS_TAB, hdr);
+        } else if hovered {
+            frame.rect_clipped(tab_rect, RADIUS_TAB, p.hover, hdr);
+        }
+        draw_backend_glyph(
+            frame,
+            p,
+            fonts,
+            s.backend,
+            (tab_rect.x + 13.0, tab_rect.y + tab_rect.h * 0.5),
+            if is_active { p.text } else { p.text_muted },
+            tab_rect,
+        );
+        frame.text(
+            Font::ui(fonts.ui_small),
+            (tab_rect.x + 25.0, fonts.ui_baseline(tab_rect, fonts.ui_small)),
+            &label,
+            if is_active { p.text } else { p.text_muted },
+            tab_rect,
+        );
+        push_top_hit(out, tab_rect, HitTarget::SelectSession(s.id.clone()));
+
+        if is_active || hovered {
+            let close_rect = Rect::new(tab_rect.right() - 20.0, tab_rect.y + 4.0, 18.0, 18.0);
+            draw_tiny_icon(frame, p, close_rect, state.hover, hdr, |f, c, col, cl| {
+                icons::close(f, c, 7.5, col, cl);
+            });
+            push_top_hit(out, close_rect, HitTarget::CloseSession(s.id.clone()));
+        }
+        tx += tw + TAB_GAP;
+    }
+
+    // 顶部 `+` 新建会话按钮（点击弹出客户端选择菜单：Codex / Claude / Antigravity / OpenCode）
+    let plus_rect = Rect::new(tx.min(tab_limit_x - BUTTON_SMALL), hdr.y + 6.0, BUTTON_SMALL, BUTTON_SMALL);
+    if plus_rect.right() <= tab_limit_x + 1.0 && state.selected_worktree.is_some() {
+        draw_winc_button(
+            frame,
+            p,
+            plus_rect,
+            hdr,
+            plus_rect.contains(state.hover.0, state.hover.1),
+            state.client_picker_open,
+        );
+        icons::plus(
+            frame,
+            (plus_rect.x + plus_rect.w * 0.5, plus_rect.y + plus_rect.h * 0.5),
+            9.5,
+            if state.client_picker_open || plus_rect.contains(state.hover.0, state.hover.1) {
+                p.text
+            } else {
+                p.text_muted
+            },
+            hdr,
+        );
+        push_top_hit(out, plus_rect, HitTarget::ToggleClientPicker);
+    }
+
+    let Some(session) = active else {
+        let title = "Winc ADE";
+        let hint = "点击左侧工作区自动打开默认会话，或点击顶部 + 选择客户端新建";
+        let tw = frame.measure(Font::ui(fonts.ui + 3.0), title);
+        let hw = frame.measure(Font::ui(fonts.ui_small), hint);
+        let cy = main.y + main.h * 0.43;
+        frame.text(Font::ui(fonts.ui + 3.0).bold(), (main.x + (main.w - tw) * 0.5, cy), title, p.text, main);
+        frame.text(Font::ui(fonts.ui_small), (main.x + (main.w - hw) * 0.5, cy + 24.0), hint, p.text_dim, main);
+
+        let b1 = Rect::new(main.x + main.w * 0.5 - 102.0, cy + 44.0, 96.0, 28.0);
+        let b2 = Rect::new(main.x + main.w * 0.5 + 6.0, cy + 44.0, 96.0, 28.0);
+        draw_pill_button(frame, p, fonts, b1, "+ 项目", false, state.hover, main);
+        draw_pill_button(frame, p, fonts, b2, "+ 会话", true, state.hover, main);
+        out.hits.push(HitRegion {
+            rect: b1,
+            target: HitTarget::AddProject,
+        });
+        out.hits.push(HitRegion {
+            rect: b2,
+            target: HitTarget::ToggleClientPicker,
+        });
+        if state.client_picker_open {
+            draw_client_picker_popover(frame, p, fonts, plus_rect, main, state.hover, out);
+        }
+        return;
+    };
+
+    // 阅读与输入居中约束（宽屏更优雅）
+    let pad_x = 18.0;
+    let max_col = 820.0;
+    let col_w = (main.w - pad_x * 2.0).max(100.0).min(max_col);
+    let col_x = main.x + (main.w - col_w) * 0.5;
+
+    // 底部复用经典 Winc 对话框样式（`composer.rs`：group_bg + accent/border 1px 描边 + RADIUS_ROW + 3.0 + 底部工具栏）
+    let composer_pad = 10.0;
+    let composer_pad_y = 8.0;
+    let comp_h = COMPOSER_HEIGHT.min((main.h - hdr.h - 24.0).max(68.0));
+    let comp_box = Rect::new(col_x, main.bottom() - comp_h - 12.0, col_w, comp_h);
+    let focused = state.focus == FocusTarget::Composer;
+    let edge = if focused {
+        p.accent.alpha(0.5)
+    } else {
+        p.border
+    };
+    draw_winc_surface(frame, comp_box, p.group_bg, edge, RADIUS_ROW + 3.0, main);
+
+    let footer = Rect::new(
+        comp_box.x + composer_pad,
+        comp_box.bottom() - BUTTON_SMALL - composer_pad_y,
+        (comp_box.w - 2.0 * composer_pad).max(0.0),
+        BUTTON_SMALL,
+    );
+    let input_rect = Rect::new(
+        comp_box.x + composer_pad,
+        comp_box.y + composer_pad_y,
+        (comp_box.w - 2.0 * composer_pad).max(40.0),
+        (footer.y - (comp_box.y + composer_pad_y) - 4.0).max(24.0),
+    );
+    let placeholder = format!("向 {} 发送消息…（Enter 发送，Shift+Enter 换行）", session.backend.name());
+    let caret_rect = draw_text_field_multiline(
+        frame,
+        p,
+        fonts,
+        input_rect,
+        state.composer,
+        &placeholder,
+        focused,
+        if focused { state.ime_preedit } else { None },
+        comp_box,
+    );
+    if focused {
+        out.ime_cursor = caret_rect;
+    }
+    out.hits.push(HitRegion {
+        rect: input_rect,
+        target: HitTarget::Composer,
+    });
+
+    // 底部左：权限与客户端信息（沿用 Winc `draw_winc_button`）
+    let client_lbl = session.backend.name();
+    let client_w = frame.measure(Font::ui(fonts.ui_small), client_lbl) + 22.0;
+    let client_rect = Rect::new(footer.x, footer.y, client_w, footer.h);
+    draw_winc_button(frame, p, client_rect, footer, client_rect.contains(state.hover.0, state.hover.1), false);
+    frame.text(
+        Font::ui(fonts.ui_small),
+        (client_rect.x + 6.0, fonts.ui_baseline(client_rect, fonts.ui_small)),
+        client_lbl,
+        p.text_muted,
+        footer,
+    );
+    icons::chevron(
+        frame,
+        (client_rect.right() - 8.0, client_rect.y + client_rect.h * 0.5),
+        6.0,
+        icons::Direction::Down,
+        p.text_muted,
+        footer,
+    );
+    out.hits.push(HitRegion {
+        rect: client_rect,
+        target: HitTarget::ToggleClientPicker,
+    });
+
+    // 底部右：`变更` + `发送` / `停止`（与 Winc composer.rs 完全一致的底栏布局）
+    let is_running = session.status == SessionStatus::Running;
+    let send_label = if is_running { "停止" } else { "发送" };
+    let send_w = (frame.measure(Font::ui(fonts.ui_small), send_label) + 18.0).max(52.0);
+    let send_rect = Rect::new(footer.right() - send_w, footer.y, send_w, footer.h);
+    draw_winc_button(
+        frame,
+        p,
+        send_rect,
+        footer,
+        send_rect.contains(state.hover.0, state.hover.1),
+        !is_running,
+    );
+    let stw = frame.measure(Font::ui(fonts.ui_small), send_label);
+    frame.text(
+        Font::ui(fonts.ui_small),
+        (send_rect.x + (send_rect.w - stw) * 0.5, fonts.ui_baseline(send_rect, fonts.ui_small)),
+        send_label,
+        if is_running { p.error } else { p.text },
+        footer,
+    );
+    out.hits.push(HitRegion {
+        rect: send_rect,
+        target: if is_running {
+            HitTarget::StopTurn
+        } else {
+            HitTarget::SendPrompt
+        },
+    });
+
+    let changes_label = "变更";
+    let changes_w = frame.measure(Font::ui(fonts.ui_small), changes_label) + 16.0;
+    let changes_rect = Rect::new(send_rect.x - 4.0 - changes_w, footer.y, changes_w, footer.h);
+    draw_winc_button(
+        frame,
+        p,
+        changes_rect,
+        footer,
+        changes_rect.contains(state.hover.0, state.hover.1),
+        state.diff_open,
+    );
+    let ctw = frame.measure(Font::ui(fonts.ui_small), changes_label);
+    frame.text(
+        Font::ui(fonts.ui_small),
+        (changes_rect.x + (changes_rect.w - ctw) * 0.5, fonts.ui_baseline(changes_rect, fonts.ui_small)),
+        changes_label,
+        if state.diff_open { p.text } else { p.text_muted },
+        footer,
+    );
+    out.hits.push(HitRegion {
+        rect: changes_rect,
+        target: HitTarget::ToggleDiff,
+    });
+
+    // 转录滚动区
+    let scroll_area = Rect::new(main.x, hdr.bottom(), main.w, (comp_box.y - 10.0 - hdr.bottom()).max(0.0));
+    let mut y = scroll_area.y + 14.0 - state.main_scroll;
+    let entries = state
+        .snapshot
+        .transcripts
+        .get(&session.id)
+        .map_or(&[][..], Vec::as_slice);
+
+    if entries.is_empty() && session.pending_approvals.is_empty() && session.pending_elicitations.is_empty() {
+        let hint = "已就绪，输入内容开始对话。";
+        let hw = frame.measure(Font::ui(fonts.ui), hint);
+        frame.text(
+            Font::ui(fonts.ui),
+            (col_x + (col_w - hw) * 0.5, scroll_area.y + scroll_area.h * 0.46),
+            hint,
+            p.text_dim,
+            scroll_area,
+        );
+    } else {
+        for entry in entries {
+            y += draw_transcript_card(frame, p, fonts, col_x, y, col_w, entry, scroll_area);
+            y += 10.0;
+        }
+    }
+
+    for &approval_id in &session.pending_approvals {
+        let summary = state
+            .snapshot
+            .inbox
+            .iter()
+            .find(|i| i.kind == InboxKind::ApprovalPending && i.request_id == Some(approval_id))
+            .map_or("Command / file approval required", |i| i.summary.as_str());
+        y += draw_inline_prompt_card(
+            frame,
+            p,
+            fonts,
+            Rect::new(col_x, y, col_w, 66.0),
+            "需要审批",
+            p.warning,
+            summary,
+            state.hover,
+            scroll_area,
+            out,
+            HitTarget::RespondApproval {
+                approval_id,
+                decision: ApprovalDecision::Accept,
+            },
+            HitTarget::RespondApproval {
+                approval_id,
+                decision: ApprovalDecision::Decline,
+            },
+        ) + 10.0;
+    }
+
+    for &elicitation_id in &session.pending_elicitations {
+        let summary = state
+            .snapshot
+            .inbox
+            .iter()
+            .find(|i| i.kind == InboxKind::ElicitationPending && i.request_id == Some(elicitation_id))
+            .map_or("Agent requested input", |i| i.summary.as_str());
+        y += draw_inline_prompt_card(
+            frame,
+            p,
+            fonts,
+            Rect::new(col_x, y, col_w, 66.0),
+            "等待补充信息",
+            p.accent,
+            summary,
+            state.hover,
+            scroll_area,
+            out,
+            HitTarget::AcceptElicitation(elicitation_id),
+            HitTarget::DeclineElicitation(elicitation_id),
+        ) + 10.0;
+    }
+
+    let content_h = (y + state.main_scroll) - scroll_area.y + 12.0;
+    out.main_max_scroll = (content_h - scroll_area.h).max(0.0);
+
+    // 浮层最后绘制，保证命中优先级最高
+    if state.client_picker_open {
+        draw_client_picker_popover(frame, p, fonts, plus_rect, main, state.hover, out);
+    }
+}
+
+fn draw_client_picker_popover(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    anchor: Rect,
+    clip: Rect,
+    hover: (f32, f32),
+    out: &mut DrawOutput,
+) {
+    let clients = [
+        Backend::Codex,
+        Backend::Claude,
+        Backend::Antigravity,
+        Backend::OpenCode,
+    ];
+    let pop_w = 168.0;
+    let pop_h = 26.0 + clients.len() as f32 * 28.0 + 6.0;
+    let px = anchor.x.min((clip.right() - pop_w - 8.0).max(clip.x));
+    let py = anchor.bottom() + 6.0;
+    let pop = Rect::new(px, py, pop_w, pop_h);
+    draw_winc_surface(frame, pop, p.popup_bg, p.popup_border, RADIUS_POPUP, clip);
+    frame.text(
+        Font::ui(fonts.ui_small).bold(),
+        (pop.x + 12.0, pop.y + 18.0),
+        "选择客户端新建会话",
+        p.text_muted,
+        clip,
+    );
+    let mut ry = pop.y + 26.0;
+    for backend in clients {
+        let row = Rect::new(pop.x + 6.0, ry, pop.w - 12.0, 26.0);
+        draw_winc_button(frame, p, row, clip, row.contains(hover.0, hover.1), false);
+        draw_backend_glyph(
+            frame,
+            p,
+            fonts,
+            backend,
+            (row.x + 14.0, row.y + row.h * 0.5),
+            p.text,
+            clip,
+        );
+        frame.text(
+            Font::ui(fonts.ui),
+            (row.x + 28.0, fonts.ui_baseline(row, fonts.ui)),
+            backend.name(),
+            p.text,
+            clip,
+        );
+        out.hits.push(HitRegion {
+            rect: row,
+            target: HitTarget::NewSessionWithBackend(backend),
+        });
+        ry += 28.0;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_inline_prompt_card(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    card: Rect,
+    title: &str,
+    accent: Color,
+    summary: &str,
+    hover: (f32, f32),
+    clip: Rect,
+    out: &mut DrawOutput,
+    accept_target: HitTarget,
+    decline_target: HitTarget,
+) -> f32 {
+    if card.bottom() >= clip.y && card.y <= clip.bottom() {
+        draw_surface(frame, card, p.group_bg, accent.alpha(0.5), RADIUS_TAB, clip);
+        frame.text(Font::ui(fonts.ui).bold(), (card.x + 12.0, card.y + 21.0), title, accent, clip);
+        let txt = ellipsize(frame, summary, fonts.code, (card.w - 196.0).max(20.0));
+        frame.text(Font::mono(fonts.code), (card.x + 12.0, card.y + 44.0), &txt, p.text_muted, clip);
+        let accept = Rect::new(card.right() - 160.0, card.y + 22.0, 70.0, 24.0);
+        let decline = Rect::new(card.right() - 82.0, card.y + 22.0, 70.0, 24.0);
+        draw_pill_button(frame, p, fonts, accept, "Accept", true, hover, clip);
+        draw_pill_button(frame, p, fonts, decline, "Decline", false, hover, clip);
+        push_hit(out, accept, clip, accept_target);
+        push_hit(out, decline, clip, decline_target);
+    }
+    card.h
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_transcript_card(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    x: f32,
+    y: f32,
+    w: f32,
+    entry: &TranscriptEntry,
+    clip: Rect,
+) -> f32 {
+    let role_label = match entry.kind {
+        TranscriptKind::User => "You",
+        TranscriptKind::Message => "Agent",
+        TranscriptKind::Commentary => "Note",
+        TranscriptKind::Command => "Command",
+        TranscriptKind::FileChange => "Files",
+        TranscriptKind::Tool => "Tool",
+        TranscriptKind::Error => "Error",
+    };
+    let role_color = match entry.kind {
+        TranscriptKind::User => p.accent,
+        TranscriptKind::Error => p.error,
+        TranscriptKind::Command | TranscriptKind::Tool => p.text_dim,
+        _ => p.text_muted,
+    };
+    let (card_bg, edge) = match entry.kind {
+        TranscriptKind::User => (p.selected_inactive, p.accent.alpha(0.22)),
+        TranscriptKind::Error => (p.group_bg, p.error.alpha(0.4)),
+        TranscriptKind::Command | TranscriptKind::FileChange => (p.group_bg, p.border.alpha(0.30)),
+        _ => (p.editor_bg, Color::hex(0x000000).alpha(0.0)),
+    };
+
+    let body = if entry.text.is_empty() {
+        entry.output.as_str()
+    } else {
+        entry.text.as_str()
+    };
+    let lines = wrap_lines(frame, body, fonts.ui, (w - 28.0).max(40.0));
+    let output_lines = if !entry.output.is_empty() && !entry.text.is_empty() {
+        wrap_lines(frame, &entry.output, fonts.code, (w - 32.0).max(40.0))
+    } else {
+        Vec::new()
+    };
+    let line_h = fonts.ui_line_height.max(17.0);
+    let mono_h = fonts.mono_line_height.max(16.0);
+    let total_h = 24.0
+        + lines.len().max(1) as f32 * line_h
+        + if output_lines.is_empty() {
+            0.0
+        } else {
+            12.0 + output_lines.len() as f32 * mono_h
+        }
+        + 10.0;
+
+    let rect = Rect::new(x, y, w, total_h);
+    if rect.bottom() >= clip.y && rect.y <= clip.bottom() {
+        if entry.kind != TranscriptKind::Message {
+            draw_surface(frame, rect, card_bg, edge, RADIUS_TAB, clip);
+        }
+        frame.text(Font::ui(fonts.ui_small).bold(), (x + 12.0, y + 17.0), role_label, role_color, clip);
+        let mut ly = y + 25.0;
+        let mut in_code = false;
+        for line in &lines {
+            if line.trim_start().starts_with("```") {
+                in_code = !in_code;
+                continue;
+            }
+            if in_code {
+                frame.rect_clipped(Rect::new(x + 10.0, ly - 1.0, w - 20.0, line_h), 3.0, p.group_bg, clip);
+                frame.text(Font::mono(fonts.code), (x + 14.0, ly + line_h - 4.0), line, p.text, clip);
+            } else {
+                frame.text(Font::ui(fonts.ui), (x + 12.0, ly + line_h - 4.0), line, p.text, clip);
+            }
+            ly += line_h;
+        }
+        if !output_lines.is_empty() {
+            ly += 4.0;
+            let box_h = output_lines.len() as f32 * mono_h + 6.0;
+            frame.rect_clipped(Rect::new(x + 10.0, ly, w - 20.0, box_h), RADIUS_ROW, p.sidebar_bg, clip);
+            ly += 3.0;
+            for line in &output_lines {
+                frame.text(Font::mono(fonts.code), (x + 14.0, ly + mono_h - 4.0), line, p.text_muted, clip);
+                ly += mono_h;
+            }
+        }
+    }
+    total_h
+}
+
+fn draw_inbox_card(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    state: &DrawState<'_>,
+    out: &mut DrawOutput,
+) {
+    let main = state.layout.main.inset(1.0, 1.0);
+    let hdr = Rect::new(main.x, main.y, main.w, PANE_HEADER_HEIGHT.min(main.h));
+    let right_inset = if state.layout.diff.is_none() {
+        (state.controls_right_inset - ISLAND_MARGIN).max(8.0)
+    } else {
+        12.0
+    };
+    frame.rect(Rect::new(hdr.x + 12.0, hdr.bottom() - 1.0, (hdr.w - 24.0).max(0.0), 1.0), p.border.alpha(0.28));
+    frame.text(Font::ui(fonts.ui).bold(), (hdr.x + 16.0, fonts.ui_baseline(hdr, fonts.ui)), "Inbox", p.text, hdr);
+
+    let filter_label = if state.inbox_unread_only {
+        "Unread"
+    } else {
+        "All"
+    };
+    let fw = frame.measure(Font::ui(fonts.ui_small), filter_label) + 18.0;
+    let filter_rect = Rect::new(hdr.right() - right_inset - fw, hdr.y + 6.0, fw, BUTTON_SMALL);
+    draw_pill_button(frame, p, fonts, filter_rect, filter_label, state.inbox_unread_only, state.hover, hdr);
+    push_top_hit(out, filter_rect, HitTarget::ToggleInboxFilter);
+
+    let scroll_area = Rect::new(main.x, hdr.bottom(), main.w, (main.bottom() - hdr.bottom()).max(0.0));
+    let mut y = scroll_area.y + 12.0 - state.main_scroll;
+    let card_x = scroll_area.x + 16.0;
+    let card_w = (scroll_area.w - 32.0).max(80.0);
+
+    let items: Vec<&InboxItem> = state
+        .snapshot
+        .inbox
+        .iter()
+        .filter(|i| !state.inbox_unread_only || i.state == InboxState::Unread)
+        .filter(|i| i.state != InboxState::Archived)
+        .collect();
+
+    if items.is_empty() {
+        let hint = "Inbox is clear.";
+        let hw = frame.measure(Font::ui(fonts.ui), hint);
+        frame.text(Font::ui(fonts.ui), (card_x + (card_w - hw) * 0.5, scroll_area.y + scroll_area.h * 0.45), hint, p.text_dim, scroll_area);
+    } else {
+        for item in items {
+            let card = Rect::new(card_x, y, card_w, 64.0);
+            if card.bottom() >= scroll_area.y && card.y <= scroll_area.bottom() {
+                draw_surface(frame, card, p.group_bg, p.border.alpha(0.35), RADIUS_TAB, scroll_area);
+                let accent = match item.kind {
+                    InboxKind::ApprovalPending => p.warning,
+                    InboxKind::ElicitationPending | InboxKind::TurnCompleted => p.accent,
+                    InboxKind::TurnFailed => p.error,
+                };
+                if item.state == InboxState::Unread {
+                    frame.rect_clipped(Rect::new(card.x + 10.0, card.y + 16.0, 6.0, 6.0), 3.0, accent, scroll_area);
+                }
+                let title = ellipsize(frame, &item.title, fonts.ui, (card.w - 220.0).max(40.0));
+                frame.text(Font::ui(fonts.ui).bold(), (card.x + 22.0, card.y + 22.0), &title, p.text, scroll_area);
+                let summary = ellipsize(frame, &item.summary, fonts.ui_small, (card.w - 220.0).max(40.0));
+                frame.text(Font::ui(fonts.ui_small), (card.x + 22.0, card.y + 42.0), &summary, p.text_muted, scroll_area);
+
+                let open_btn = Rect::new(card.right() - 196.0, card.y + 20.0, 56.0, 24.0);
+                let read_btn = Rect::new(card.right() - 134.0, card.y + 20.0, 56.0, 24.0);
+                let arch_btn = Rect::new(card.right() - 72.0, card.y + 20.0, 60.0, 24.0);
+                draw_pill_button(frame, p, fonts, open_btn, "Open", false, state.hover, scroll_area);
+                draw_pill_button(frame, p, fonts, read_btn, "Read", false, state.hover, scroll_area);
+                draw_pill_button(frame, p, fonts, arch_btn, "Archive", false, state.hover, scroll_area);
+                push_hit(out, open_btn, scroll_area, HitTarget::InboxJumpSession(item.session_id.clone()));
+                push_hit(out, read_btn, scroll_area, HitTarget::InboxMarkRead(item.id.clone()));
+                push_hit(out, arch_btn, scroll_area, HitTarget::InboxArchive(item.id.clone()));
+            }
+            y += 72.0;
+        }
+    }
+
+    let content_h = (y + state.main_scroll) - scroll_area.y + 12.0;
+    out.main_max_scroll = (content_h - scroll_area.h).max(0.0);
+}
+
+fn draw_diff_card(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    state: &DrawState<'_>,
+    area: Rect,
+    out: &mut DrawOutput,
+) {
+    let inner = area.inset(1.0, 1.0);
+    let hdr = Rect::new(inner.x, inner.y, inner.w, PANE_HEADER_HEIGHT.min(inner.h));
+    let right_inset = (state.controls_right_inset - ISLAND_MARGIN).max(8.0);
+    frame.rect(Rect::new(hdr.x + 12.0, hdr.bottom() - 1.0, (hdr.w - 24.0).max(0.0), 1.0), p.border.alpha(0.28));
+
+    let base_ref = state
+        .snapshot
+        .diff_report
+        .as_ref()
+        .map_or("HEAD", |r| r.base_ref.as_str());
+    frame.text(
+        Font::ui(fonts.ui).bold(),
+        (hdr.x + 12.0, fonts.ui_baseline(hdr, fonts.ui)),
+        "Changes",
+        p.text,
+        hdr,
+    );
+    let bw = frame.measure(Font::ui(fonts.ui_small), base_ref) + 12.0;
+    let badge = Rect::new(hdr.x + 74.0, hdr.y + 8.0, bw, 20.0);
+    if badge.right() < hdr.right() - right_inset - 54.0 {
+        frame.rect_clipped(badge, RADIUS_ROW - 1.0, p.group_bg, hdr);
+        frame.text(
+            Font::ui(fonts.ui_small),
+            (badge.x + 6.0, fonts.ui_baseline(badge, fonts.ui_small)),
+            base_ref,
+            p.text_muted,
+            hdr,
+        );
+    }
+
+    let close_btn = Rect::new(hdr.right() - right_inset - BUTTON_SMALL, hdr.y + 6.0, BUTTON_SMALL, BUTTON_SMALL);
+    draw_icon_btn(frame, p, close_btn, state.hover, hdr, |f, c, col, cl| {
+        icons::close(f, c, 9.0, col, cl);
+    });
+    push_top_hit(out, close_btn, HitTarget::ToggleDiff);
+
+    let rf = Rect::new(close_btn.x - 2.0 - BUTTON_SMALL, hdr.y + 6.0, BUTTON_SMALL, BUTTON_SMALL);
+    draw_icon_btn(frame, p, rf, state.hover, hdr, |f, c, col, cl| {
+        icons::refresh(f, c, col, cl);
+    });
+    push_top_hit(out, rf, HitTarget::RefreshDiff);
+
+    // 文件变更列表
+    let list_h = (inner.h * 0.34).clamp(88.0, 210.0).min((inner.h - hdr.h) * 0.5);
+    let list_area = Rect::new(inner.x + 6.0, hdr.bottom() + 4.0, (inner.w - 12.0).max(0.0), list_h.max(0.0));
+    let mut fy = list_area.y;
+    if let Some(report) = &state.snapshot.diff_report {
+        if report.files.is_empty() {
+            frame.text(Font::ui(fonts.ui_small), (list_area.x + 8.0, fy + 16.0), "Working tree clean", p.text_dim, list_area);
+        } else {
+            for file in &report.files {
+                let row = Rect::new(list_area.x, fy, list_area.w, TREE_ROW);
+                if row.y > list_area.bottom() {
+                    break;
+                }
+                let selected = state.selected_diff_file == Some(&file.full_path);
+                if selected || row.contains(state.hover.0, state.hover.1) {
+                    frame.rect_clipped(row, RADIUS_ROW, if selected { p.selected } else { p.hover }, list_area);
+                }
+                let (tag, tag_col) = match file.change {
+                    DiffChange::Added => ("A", p.git_added),
+                    DiffChange::Modified => ("M", p.git_modified),
+                    DiffChange::Deleted => ("D", p.git_deleted),
+                    DiffChange::Renamed => ("R", p.git_modified),
+                    DiffChange::Untracked => ("?", p.git_untracked),
+                    DiffChange::Conflicted => ("!", p.git_conflict),
+                };
+                frame.text(Font::mono(fonts.ui_small), (row.x + 8.0, fonts.ui_baseline(row, fonts.ui_small)), tag, tag_col, list_area);
+
+                let (add_txt, del_txt) = match (file.added, file.removed) {
+                    (Some(a), Some(r)) => (format!("+{a}"), format!("-{r}")),
+                    _ => ("bin".to_owned(), String::new()),
+                };
+                let del_w = if del_txt.is_empty() { 0.0 } else { frame.measure(Font::mono(fonts.ui_small), &del_txt) + 6.0 };
+                let add_w = frame.measure(Font::mono(fonts.ui_small), &add_txt);
+                let rx = row.right() - 8.0;
+                if !del_txt.is_empty() {
+                    frame.text(Font::mono(fonts.ui_small), (rx - del_w + 6.0, fonts.ui_baseline(row, fonts.ui_small)), &del_txt, p.git_deleted, list_area);
+                }
+                frame.text(Font::mono(fonts.ui_small), (rx - del_w - add_w, fonts.ui_baseline(row, fonts.ui_small)), &add_txt, p.git_added, list_area);
+
+                let name = ellipsize(frame, &file.path, fonts.ui_small, (row.w - del_w - add_w - 38.0).max(20.0));
+                frame.text(
+                    Font::ui(fonts.ui_small),
+                    (row.x + 22.0, fonts.ui_baseline(row, fonts.ui_small)),
+                    &name,
+                    if selected { p.text } else { p.text_muted },
+                    list_area,
+                );
+                push_hit(out, row, list_area, HitTarget::SelectDiffFile(file.full_path.clone()));
+                fy += TREE_ROW + 1.0;
+            }
+        }
+    } else {
+        frame.text(Font::ui(fonts.ui_small), (list_area.x + 8.0, fy + 16.0), "Select a project/worktree", p.text_dim, list_area);
+    }
+
+    // 只读 Patch 内嵌圆角卡片
+    let patch_box = Rect::new(
+        inner.x + 6.0,
+        list_area.bottom() + 6.0,
+        (inner.w - 12.0).max(0.0),
+        (inner.bottom() - list_area.bottom() - 12.0).max(0.0),
+    );
+    draw_surface(frame, patch_box, p.editor_bg, p.border.alpha(0.28), RADIUS_TAB, inner);
+    let patch_clip = patch_box.inset(1.0, 1.0);
+    let mut py = patch_clip.y + 8.0 - state.diff_scroll;
+    let line_h = fonts.mono_line_height.max(15.0);
+    if let Some(diff) = &state.snapshot.file_diff {
+        for line in diff.patch.lines() {
+            if py + line_h >= patch_clip.y && py <= patch_clip.bottom() {
+                let (bg, fg) = if line.starts_with('+') && !line.starts_with("+++") {
+                    (Some(p.diff_added.line), p.text)
+                } else if line.starts_with('-') && !line.starts_with("---") {
+                    (Some(p.diff_deleted.line), p.text)
+                } else if line.starts_with("@@") {
+                    (Some(p.diff_modified.head), p.accent)
+                } else {
+                    (None, p.text_muted)
+                };
+                if let Some(c) = bg {
+                    frame.rect_clipped(Rect::new(patch_clip.x, py, patch_clip.w, line_h), 0.0, c, patch_clip);
+                }
+                frame.text(Font::mono(fonts.code), (patch_clip.x + 8.0, py + line_h - 4.0), line, fg, patch_clip);
+            }
+            py += line_h;
+        }
+        if diff.truncated {
+            frame.text(Font::ui(fonts.ui_small), (patch_clip.x + 8.0, py + line_h - 4.0), "[truncated at 512 KiB]", p.warning, patch_clip);
+            py += line_h;
+        }
+    } else {
+        frame.text(Font::ui(fonts.ui_small), (patch_clip.x + 10.0, patch_clip.y + 20.0), "Click a file above to preview", p.text_dim, patch_clip);
+    }
+    let content_h = (py + state.diff_scroll) - patch_clip.y + 10.0;
+    out.diff_max_scroll = (content_h - patch_clip.h).max(0.0);
+}
+
+fn draw_status_bar(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    state: &DrawState<'_>,
+    out: &mut DrawOutput,
+) {
+    let bar = state.layout.status_bar;
+    let mut lx = bar.x + 10.0;
+
+    // 左侧：设置齿轮、后端切换、当前分支
+    let gear_rect = Rect::new(lx, bar.y + 2.0, 22.0, 22.0);
+    draw_tiny_icon(frame, p, gear_rect, state.hover, bar, |f, c, col, cl| {
+        icons::gear(f, c, col, cl);
+    });
+    out.hits.push(HitRegion {
+        rect: gear_rect,
+        target: HitTarget::OpenSettings,
+    });
+    lx = gear_rect.right() + 6.0;
+
+    let backend_label = state.backend.name();
+    let bw = frame.measure(Font::ui(fonts.ui_small), backend_label) + 14.0;
+    let backend_rect = Rect::new(lx, bar.y + 3.0, bw, 20.0);
+    draw_ghost_chip(frame, p, fonts, backend_rect, backend_label, false, state.hover, bar);
+    out.hits.push(HitRegion {
+        rect: backend_rect,
+        target: HitTarget::CycleBackend,
+    });
+    lx = backend_rect.right() + 8.0;
+
+    if let Some(wt) = state.selected_worktree {
+        let name = wt.file_name().and_then(|s| s.to_str()).unwrap_or("repo");
+        icons::worktree_small(frame, (lx + 6.0, bar.y + bar.h * 0.5), p.text_dim, bar);
+        frame.text(Font::ui(fonts.ui_small), (lx + 16.0, fonts.ui_baseline(bar, fonts.ui_small)), name, p.text_muted, bar);
+    }
+
+    // 右侧：会话状态、Diff 开关、未读角标
+    let mut rx = bar.right() - 10.0;
+    if let Some(session) = state
+        .snapshot
+        .active_session
+        .as_deref()
+        .and_then(|id| state.snapshot.sessions.iter().find(|s| s.id == id))
+    {
+        let label = session.status.as_key();
+        let sw = frame.measure(Font::ui(fonts.ui_small), label);
+        let tx = rx - sw;
+        frame.text(Font::ui(fonts.ui_small), (tx, fonts.ui_baseline(bar, fonts.ui_small)), label, p.text_muted, bar);
+        let dot = status_color(p, session.status);
+        frame.rounded(Rect::new(tx - 12.0, bar.y + 10.0, 6.0, 6.0), 3.0, dot);
+        rx = tx - 22.0;
+    }
+
+    let diff_w = 50.0;
+    let diff_rect = Rect::new(rx - diff_w, bar.y + 3.0, diff_w, 20.0);
+    draw_ghost_chip(frame, p, fonts, diff_rect, "Diff", state.diff_open, state.hover, bar);
+    out.hits.push(HitRegion {
+        rect: diff_rect,
+        target: HitTarget::ToggleDiff,
+    });
+    rx = diff_rect.x - 8.0;
+
+    let unread = state
+        .snapshot
+        .inbox
+        .iter()
+        .filter(|i| i.state == InboxState::Unread)
+        .count();
+    if unread > 0 {
+        let lbl = format!("Inbox {unread}");
+        let iw = frame.measure(Font::ui(fonts.ui_small), &lbl) + 12.0;
+        let ir = Rect::new(rx - iw, bar.y + 3.0, iw, 20.0);
+        draw_ghost_chip(frame, p, fonts, ir, &lbl, state.view == MainView::Inbox, state.hover, bar);
+        out.hits.push(HitRegion {
+            rect: ir,
+            target: HitTarget::SelectView(MainView::Inbox),
+        });
+    }
+}
+
+fn draw_surface(frame: &mut Frame<'_>, rect: Rect, fill: Color, edge: Color, radius: f32, clip: Rect) {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return;
+    }
+    frame.rect_clipped(rect, radius, edge, clip);
+    frame.rect_clipped(rect.inset(1.0, 1.0), (radius - 1.0).max(0.0), fill, clip);
+}
+
+fn draw_icon_btn(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    rect: Rect,
+    hover: (f32, f32),
+    clip: Rect,
+    draw_icon: impl FnOnce(&mut Frame<'_>, (f32, f32), Color, Rect),
+) {
+    let hovered = rect.contains(hover.0, hover.1);
+    if hovered {
+        frame.rect_clipped(rect, RADIUS_ROW, p.hover, clip);
+    }
+    draw_icon(
+        frame,
+        (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5),
+        if hovered { p.text } else { p.text_muted },
+        clip,
+    );
+}
+
+fn draw_tiny_icon(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    rect: Rect,
+    hover: (f32, f32),
+    clip: Rect,
+    draw_icon: impl FnOnce(&mut Frame<'_>, (f32, f32), Color, Rect),
+) {
+    let hovered = rect.contains(hover.0, hover.1);
+    if hovered {
+        frame.rect_clipped(rect, RADIUS_ROW - 1.0, p.hover, clip);
+    }
+    draw_icon(
+        frame,
+        (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5),
+        if hovered { p.text } else { p.text_muted },
+        clip,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_pill_button(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    rect: Rect,
+    label: &str,
+    primary: bool,
+    hover: (f32, f32),
+    clip: Rect,
+) {
+    let hovered = rect.contains(hover.0, hover.1);
+    let bg = if primary {
+        p.accent_fill
+    } else if hovered {
+        p.hover
+    } else {
+        p.group_bg
+    };
+    let fg = if primary { p.text_on_accent } else { p.text };
+    if primary {
+        frame.rect_clipped(rect, RADIUS_ROW, bg, clip);
+    } else {
+        draw_surface(frame, rect, bg, p.border.alpha(0.35), RADIUS_ROW, clip);
+    }
+    let tw = frame.measure(Font::ui(fonts.ui_small), label);
+    frame.text(
+        Font::ui(fonts.ui_small),
+        (rect.x + (rect.w - tw) * 0.5, fonts.ui_baseline(rect, fonts.ui_small)),
+        label,
+        fg,
+        clip,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_ghost_chip(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    rect: Rect,
+    label: &str,
+    active: bool,
+    hover: (f32, f32),
+    clip: Rect,
+) {
+    let hovered = rect.contains(hover.0, hover.1);
+    if active || hovered {
+        frame.rect_clipped(rect, RADIUS_ROW - 1.0, if active { p.selected } else { p.hover }, clip);
+    }
+    let tw = frame.measure(Font::ui(fonts.ui_small), label);
+    frame.text(
+        Font::ui(fonts.ui_small),
+        (rect.x + (rect.w - tw) * 0.5, fonts.ui_baseline(rect, fonts.ui_small)),
+        label,
+        if active || hovered { p.text } else { p.text_muted },
+        clip,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_field_single(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    rect: Rect,
+    field: &TextField,
+    placeholder: &str,
+    focused: bool,
+    preedit: Option<&str>,
+    clip: Rect,
+) -> Option<Rect> {
+    let edge = if focused { p.accent.alpha(0.6) } else { p.border.alpha(0.4) };
+    draw_surface(frame, rect, p.editor_bg, edge, RADIUS_ROW - 1.0, clip);
+    let text = field.text();
+    let display = if text.is_empty() && preedit.is_none() {
+        placeholder
+    } else {
+        text
+    };
+    let color = if text.is_empty() && preedit.is_none() {
+        p.text_dim
+    } else {
+        p.text
+    };
+    let tx = rect.x + 7.0;
+    let baseline = fonts.ui_baseline(rect, fonts.ui_small);
+    let _ = frame.text(Font::ui(fonts.ui_small), (tx, baseline), display, color, rect);
+    let mut cx = if text.is_empty() {
+        tx
+    } else {
+        tx + frame.measure(Font::ui(fonts.ui_small), &text[..field.caret().min(text.len())])
+    };
+    if let Some(ime) = preedit {
+        cx = frame.text(Font::ui(fonts.ui_small), (cx, baseline), ime, p.accent, rect);
+    }
+    if focused {
+        let caret = Rect::new(cx, rect.y + 4.0, 1.5, (rect.h - 8.0).max(8.0));
+        frame.rect_clipped(caret, 0.0, p.accent, clip);
+        return Some(caret);
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_field_multiline(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    rect: Rect,
+    field: &TextField,
+    placeholder: &str,
+    focused: bool,
+    preedit: Option<&str>,
+    clip: Rect,
+) -> Option<Rect> {
+    let line_h = fonts.ui_line_height.max(17.0);
+    let tx = rect.x;
+    let mut ty = rect.y;
+    let text = field.text();
+    if text.is_empty() && preedit.is_none() {
+        frame.text(Font::ui(fonts.ui), (tx, ty + line_h - 4.0), placeholder, p.text_dim, clip);
+        if focused {
+            let caret = Rect::new(tx, ty + 2.0, 1.5, line_h - 4.0);
+            frame.rect_clipped(caret, 0.0, p.accent, clip);
+            return Some(caret);
+        }
+        return None;
+    }
+
+    let caret_pos = field.caret().min(text.len());
+    let before_caret = &text[..caret_pos];
+    let caret_line_idx = before_caret.matches('\n').count();
+    let caret_col_str = before_caret.rsplit('\n').next().unwrap_or("");
+    let mut caret_rect = None;
+
+    for (idx, line) in text.split('\n').enumerate() {
+        if ty + line_h > rect.bottom() {
+            break;
+        }
+        frame.text(Font::ui(fonts.ui), (tx, ty + line_h - 4.0), line, p.text, clip);
+        if focused && idx == caret_line_idx {
+            let mut cx = tx + frame.measure(Font::ui(fonts.ui), caret_col_str);
+            if let Some(ime) = preedit {
+                cx = frame.text(Font::ui(fonts.ui), (cx, ty + line_h - 4.0), ime, p.accent, clip);
+            }
+            let c = Rect::new(cx, ty + 2.0, 1.5, line_h - 4.0);
+            frame.rect_clipped(c, 0.0, p.accent, clip);
+            caret_rect = Some(c);
+        }
+        ty += line_h;
+    }
+    caret_rect
+}
+
+fn push_top_hit(out: &mut DrawOutput, rect: Rect, target: HitTarget) {
+    if rect.y < DRAG_STRIP_HEIGHT {
+        out.caption_excludes.push(rect);
+    }
+    out.hits.push(HitRegion { rect, target });
+}
+
+fn push_hit(out: &mut DrawOutput, rect: Rect, clip: Rect, target: HitTarget) {
+    let visible = rect.intersect(clip);
+    if visible.w > 0.0 && visible.h > 0.0 {
+        out.hits.push(HitRegion {
+            rect: visible,
+            target,
+        });
+    }
+}
+
+fn status_color(p: &Palette, status: SessionStatus) -> Color {
+    match status {
+        SessionStatus::Ready => p.accent,
+        SessionStatus::Running | SessionStatus::WaitingInput => p.warning,
+        SessionStatus::Disconnected => p.error,
+        SessionStatus::Starting | SessionStatus::Idle => p.text_dim,
+    }
+}
+
+fn ellipsize(frame: &mut Frame<'_>, text: &str, size: f32, max_w: f32) -> String {
+    if frame.measure(Font::ui(size), text) <= max_w {
+        return text.to_owned();
+    }
+    let ellipsis = "…";
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut next = out.clone();
+        next.push(ch);
+        next.push_str(ellipsis);
+        if frame.measure(Font::ui(size), &next) > max_w {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push_str(ellipsis);
+    out
+}
+
+fn wrap_lines(frame: &mut Frame<'_>, text: &str, size: f32, max_w: f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    for raw in text.split('\n') {
+        if raw.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut cur = String::new();
+        for ch in raw.chars() {
+            let mut next = cur.clone();
+            next.push(ch);
+            if !cur.is_empty() && frame.measure(Font::ui(size), &next) > max_w {
+                lines.push(cur);
+                cur = String::new();
+            }
+            cur.push(ch);
+        }
+        lines.push(cur);
+    }
+    lines
+}

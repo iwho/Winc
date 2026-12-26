@@ -122,6 +122,8 @@ pub(crate) struct Conversation {
     pub(crate) history_trimmed: Option<(usize, usize)>,
     pub(crate) pending_recall: Option<u64>,
     pub(crate) pending_memories: Vec<winc_agent::harness::RecallMemory>,
+    /// 创建顺序号，用于外壳会话标签稳定排序。
+    pub(crate) order: u64,
 }
 
 impl Conversation {
@@ -189,6 +191,7 @@ impl Conversation {
             history_trimmed: None,
             pending_recall: None,
             pending_memories: Vec::new(),
+            order: 0,
         }
     }
 
@@ -464,6 +467,16 @@ pub(crate) enum Hit {
     WorkspaceTab(PathBuf),
     /// 工作区标签右端的关闭按钮。
     CloseWorkspace(PathBuf),
+    /// ADE 模式下主工作区顶部的单个会话标签。
+    SessionTab(Backend, String),
+    /// ADE 模式下关闭单个会话标签。
+    CloseSession(Backend, String),
+    /// ADE 模式下切换新建会话客户端选择器。
+    ToggleClientPicker,
+    /// ADE 模式下选择客户端并新建会话。
+    NewSessionWithBackend(Backend),
+    /// ADE 模式下锁定/关闭上下文用量圆环详情浮层。
+    ToggleUsagePopover,
     CreateWorktree,
     ElicitSelect(usize, String),
     ElicitToggle(usize, String),
@@ -583,6 +596,16 @@ pub(crate) struct Panel {
     pub(crate) permissions: PermissionMode,
     pub(crate) antigravity_skip_permissions: bool,
     pub(crate) permissions_open: bool,
+    /// ADE 模式下顶部 `+` 弹出的客户端选择器是否打开。
+    pub(crate) client_picker_open: bool,
+    /// ADE 模式下输入框下方圆环上下文详情浮层是否锁定打开（悬停也会临时展开）。
+    pub(crate) usage_popover_open: bool,
+    /// 上一帧上下文详情浮层矩形（用于悬停移入点击「压缩」时保持展开）。
+    pub(crate) usage_popover_rect: Rect,
+    /// ADE 模式下正在创建/连接中的乐观占位标签顺序号（连接完成后沿用，确保不跳位）。
+    pub(crate) pending_session_order: Option<u64>,
+    /// 连接就绪后是否立即新建会话（而非恢复上次选中会话）。
+    pub(crate) pending_new_session: bool,
     pub(crate) catalog: Catalog,
     pub(crate) default_model: Option<String>,
     pub(crate) default_effort: Option<String>,
@@ -594,6 +617,7 @@ pub(crate) struct Panel {
     pub(crate) accepts_images: bool,
     pub(crate) conversations: HashMap<String, Conversation>,
     pub(crate) access_seq: u64,
+    pub(crate) next_session_order: u64,
     pub(crate) selected: Option<String>,
     pub(crate) follow_up: Option<String>,
     pub(crate) follow_up_origin: Option<DocumentId>,
@@ -667,6 +691,11 @@ impl Panel {
             permissions: PermissionMode::Ask,
             antigravity_skip_permissions: false,
             permissions_open: false,
+            client_picker_open: false,
+            usage_popover_open: false,
+            usage_popover_rect: Rect::default(),
+            pending_session_order: None,
+            pending_new_session: false,
             catalog: Catalog::default(),
             default_model: None,
             default_effort: None,
@@ -691,11 +720,156 @@ impl Panel {
             timer_wake: None,
             copied: None,
             access_seq: 0,
+            next_session_order: 0,
             harness: None,
             harness_wake: None,
             pending_recalls: HashMap::new(),
             next_recall_token: 1,
         }
+    }
+}
+
+pub(crate) fn next_global_session_order() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) struct SessionTabItem {
+    pub(crate) backend: Backend,
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) active: bool,
+    pub(crate) running: bool,
+    pub(crate) waiting: bool,
+    pub(crate) failed: bool,
+    pub(crate) order: u64,
+}
+
+impl Panel {
+    /// 收集当前工作树下所有后端（当前活跃 + 已停放）的会话标签，按创建顺序稳定排列。
+    pub(crate) fn session_tabs(&self) -> Vec<SessionTabItem> {
+        let mut items = Vec::new();
+        let collect = |panel: &Panel, is_active_backend: bool, out: &mut Vec<SessionTabItem>| {
+            for (id, conv) in &panel.conversations {
+                let waiting = panel.approvals.iter().any(|a| &a.turn.session == id)
+                    || panel.elicitations.iter().any(|e| &e.request.session == id);
+                let running = conv.running.is_some()
+                    || conv.send_request.is_some()
+                    || conv.compact_request.is_some()
+                    || conv.status == Some(TurnStatus::Running);
+                let failed = matches!(
+                    conv.status,
+                    Some(TurnStatus::Failed | TurnStatus::Interrupted)
+                );
+                let title = if conv.session.title.trim().is_empty() {
+                    panel.backend.name().to_owned()
+                } else {
+                    conv.session.title.clone()
+                };
+                out.push(SessionTabItem {
+                    backend: panel.backend,
+                    id: id.clone(),
+                    title,
+                    active: is_active_backend && panel.selected.as_deref() == Some(id.as_str()),
+                    running,
+                    waiting,
+                    failed,
+                    order: conv.order,
+                });
+            }
+        };
+        collect(self, true, &mut items);
+        for parked in self.parked_backends.values() {
+            collect(parked, false, &mut items);
+        }
+        // 乐观占位标签：使用全局单调顺序号参与统一排序，始终排在最右侧且连接完成后不跳位。
+        let max_order = items.iter().map(|i| i.order).max().unwrap_or(0);
+        let push_pending = |panel: &Panel, is_active_backend: bool, out: &mut Vec<SessionTabItem>| {
+            let creating =
+                panel.pending_new_session || panel.opening.is_some_and(|opening| opening.is_new);
+            if !creating {
+                return;
+            }
+            let title = if panel.connection == Connection::Ready {
+                panel.backend.name().to_owned()
+            } else {
+                format!("{} (连接中)", panel.backend.name())
+            };
+            out.push(SessionTabItem {
+                backend: panel.backend,
+                id: format!("__pending__:{}", panel.backend.key()),
+                title,
+                active: is_active_backend && panel.selected.is_none(),
+                running: true,
+                waiting: false,
+                failed: false,
+                order: panel
+                    .pending_session_order
+                    .unwrap_or_else(|| max_order.saturating_add(1)),
+            });
+        };
+        push_pending(self, true, &mut items);
+        for parked in self.parked_backends.values() {
+            push_pending(parked, false, &mut items);
+        }
+        items.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+        items
+    }
+
+    /// 从当前面板或对应停放后端中移除指定会话；如果移除的是当前选中会话，返回待切换的邻居会话。
+    pub(crate) fn remove_session_tab(
+        &mut self,
+        backend: Backend,
+        id: &str,
+    ) -> Option<(Backend, String)> {
+        let is_active_backend = self.backend == backend;
+        if id.starts_with("__pending__:") {
+            let target = if is_active_backend {
+                &mut *self
+            } else {
+                self.parked_backends.get_mut(&backend)?
+            };
+            target.pending_new_session = false;
+            target.pending_session_order = None;
+            if target.opening.is_some_and(|opening| opening.is_new) {
+                target.opening = None;
+            }
+            return None;
+        }
+        let was_selected = {
+            let target = if is_active_backend {
+                &mut *self
+            } else {
+                self.parked_backends.get_mut(&backend)?
+            };
+            let selected = is_active_backend && target.selected.as_deref() == Some(id);
+            target.conversations.remove(id);
+            target
+                .approvals
+                .retain(|approval| approval.turn.session != id);
+            target
+                .elicitations
+                .retain(|draft| draft.request.session != id);
+            if target.selected.as_deref() == Some(id) {
+                target.selected = None;
+                target.field.set_text("");
+                target.attachments.clear();
+                target.images.clear();
+            }
+            selected
+        };
+        if !was_selected {
+            return None;
+        }
+        let neighbor = self
+            .session_tabs()
+            .into_iter()
+            .next_back()
+            .map(|item| (item.backend, item.id));
+        if neighbor.is_none() {
+            self.tab = Tab::Chat;
+        }
+        neighbor
     }
 
     /// 复制成功后，让对应的按钮短暂显示 ✓。

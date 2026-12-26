@@ -1146,6 +1146,42 @@ pub struct App {
 }
 
 impl App {
+    /// 构造供反转控制外壳读取的字体字号与基线度量。
+    fn shell_fonts(&self) -> crate::shell::ShellFonts {
+        crate::shell::ShellFonts {
+            ui: self.fonts.ui,
+            ui_small: self.fonts.ui_small,
+            code: self.fonts.code,
+            ui_ascent: self.metrics.ui.ascent,
+            ui_descent: self.metrics.ui.descent,
+            ui_line_height: (self.metrics.ui.ascent + self.metrics.ui.descent + 4.0)
+                .max(self.fonts.ui + 4.0),
+            ui_cap_height: self.metrics.ui.cap_height,
+            mono_line_height: (self.metrics.mono.ascent + self.metrics.mono.descent + 4.0)
+                .max(self.fonts.line_height),
+        }
+    }
+
+    /// 顶栏右侧原生窗口控制按钮占据的宽度（逻辑像素）。
+    fn shell_controls_right_inset(&self) -> f32 {
+        #[cfg(target_os = "macos")]
+        {
+            0.0
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if !self.window.controls || self.window.fullscreen {
+                return 0.0;
+            }
+            let count = self.window.buttons.right.len();
+            if count == 0 {
+                0.0
+            } else {
+                count as f32 * BUTTON + (count - 1) as f32 * BUTTON_GAP + 8.0
+            }
+        }
+    }
+
     /// 临时取出 `shell` 执行回调并归还，避免与 `HostContext` 借用产生冲突。
     pub(crate) fn with_shell<R>(
         &mut self,
@@ -1158,13 +1194,21 @@ impl App {
             .handle
             .as_ref()
             .map_or(1.0, |w| w.scale_factor());
+        let controls_right_inset = self.shell_controls_right_inset();
+        let fonts = self.shell_fonts();
         let mut actions = crate::shell::HostActions::default();
         let palette = Arc::clone(&self.palette);
+        let agent_sessions = self.collect_shell_agent_sessions();
         let result = {
+            let mut clipboard = ShellClipboardAdapter(&mut self.clipboard);
             let mut ctx = crate::shell::HostContext {
                 viewport,
                 scale_factor,
+                controls_right_inset,
                 palette: &palette,
+                fonts,
+                clipboard: &mut clipboard,
+                agent_sessions: &agent_sessions,
                 actions: &mut actions,
             };
             f(shell.as_mut(), &mut ctx)
@@ -1192,19 +1236,95 @@ impl App {
             .handle
             .as_ref()
             .map_or(1.0, |w| w.scale_factor());
+        let controls_right_inset = self.shell_controls_right_inset();
+        let fonts = self.shell_fonts();
         let mut actions = crate::shell::HostActions::default();
         let palette = Arc::clone(&self.palette);
+        let agent_sessions = self.collect_shell_agent_sessions();
         {
+            let mut clipboard = ShellClipboardAdapter(&mut self.clipboard);
             let mut ctx = crate::shell::HostContext {
                 viewport,
                 scale_factor,
+                controls_right_inset,
                 palette: &palette,
+                fonts,
+                clipboard: &mut clipboard,
+                agent_sessions: &agent_sessions,
                 actions: &mut actions,
             };
             shell.draw(&mut ctx, frame, bounds);
         }
         self.shell = Some(shell);
         self.run_shell_actions(actions);
+    }
+
+    /// 通知外壳宿主刚从 Agent 或功能区打开了文件/Diff，以便自动切换右栏模式。
+    pub(in crate::app) fn notify_shell_file_opened(
+        &mut self,
+        source: crate::shell::ShellFileOpenSource,
+    ) {
+        if self.shell.is_some() {
+            self.with_shell(|shell, ctx| shell.on_file_opened(ctx, source));
+            self.refresh_shell_meta((self.layout.window.w, self.layout.window.h));
+            self.apply_shell_layout();
+            self.request_redraw();
+        }
+    }
+
+    /// 按外壳当前帧上报的 `tools_rect` 与 `editor_rect` 映射经典侧栏与编辑区布局矩形。
+    pub(crate) fn apply_shell_layout(&mut self) {
+        if self.shell.is_none() {
+            return;
+        }
+        self.layout.splitter = Rect::default();
+        self.layout.project_windows = Rect::default();
+        self.layout.outline = Rect::default();
+        self.layout.tree_filter = Rect::default();
+        if let Some(tools) = self.shell_meta.tools_rect {
+            self.panels.sidebar.visible = true;
+            self.layout.sidebar = tools;
+            self.layout.sidebar_button =
+                Rect::new(tools.x + 8.0, tools.y + (TOP_BAR - BUTTON) * 0.5, 0.0, BUTTON);
+            self.layout.sidebar_header = Rect::new(tools.x, tools.y + TOP_BAR, tools.w, SIDEBAR_HEADER);
+            self.layout.tree = Rect::new(
+                tools.x,
+                self.layout.sidebar_header.bottom(),
+                tools.w,
+                (tools.bottom() - self.layout.sidebar_header.bottom()).max(0.0),
+            );
+        } else {
+            self.layout.sidebar = Rect::default();
+            self.layout.sidebar_header = Rect::default();
+            self.layout.tree = Rect::default();
+        }
+        if let Some(ed) = self.shell_meta.editor_rect {
+            let gutter_w = self.layout.gutter.w.max(48.0).min(ed.w * 0.25);
+            self.layout.top_bar = Rect::new(ed.x, ed.y, ed.w, TOP_BAR);
+            self.layout.tabs = Rect::new(
+                ed.x + TAB_INSET,
+                ed.y,
+                (ed.w - TAB_INSET * 2.0).max(0.0),
+                TOP_BAR,
+            );
+            self.layout.plugin_toolbar = Rect::default();
+            self.layout.split = Rect::default();
+            self.layout.split_divider = Rect::default();
+            self.layout.editor = Rect::new(ed.x, ed.y + TOP_BAR, ed.w, (ed.h - TOP_BAR).max(0.0));
+            self.layout.gutter = Rect::new(ed.x, self.layout.editor.y, gutter_w, self.layout.editor.h);
+            self.layout.text = Rect::new(
+                self.layout.gutter.right(),
+                self.layout.editor.y,
+                (ed.w - gutter_w).max(0.0),
+                self.layout.editor.h,
+            );
+        } else {
+            self.layout.editor = Rect::default();
+            self.layout.gutter = Rect::default();
+            self.layout.text = Rect::default();
+            self.layout.tabs = Rect::default();
+            self.layout.top_bar = Rect::default();
+        }
     }
 
     /// 通知外壳进程即将退出。
@@ -1219,12 +1339,57 @@ impl App {
         if actions.open_settings {
             self.open_settings_target(crate::winc::SettingsTarget::Default);
         }
+        if actions.pick_folder {
+            self.choose_folder_to_open();
+        }
+        if let Some(cmd) = actions.agent_action {
+            match cmd {
+                crate::shell::ShellAgentAction::OpenWorktree { path, backend_key } => {
+                    self.mount_shell_agent(path, backend_key.as_deref());
+                }
+                crate::shell::ShellAgentAction::OpenSession {
+                    path,
+                    backend_key,
+                    session_id,
+                } => {
+                    self.open_shell_session(path, &backend_key, session_id);
+                }
+                crate::shell::ShellAgentAction::CloseSession {
+                    path,
+                    backend_key,
+                    session_id,
+                } => {
+                    self.close_shell_session(path, &backend_key, &session_id);
+                }
+                crate::shell::ShellAgentAction::NewSession { path, backend_key } => {
+                    self.new_shell_session(path, &backend_key);
+                }
+                crate::shell::ShellAgentAction::Hide => {
+                    self.hide_shell_agent();
+                }
+                crate::shell::ShellAgentAction::Blur => {
+                    self.blur_shell_agent();
+                }
+            }
+        }
         for notice in actions.notices {
             self.notify(NoticeKind::Info, notice);
         }
         if actions.request_redraw {
             self.request_redraw();
         }
+    }
+}
+
+struct ShellClipboardAdapter<'a>(&'a mut editor::clipboard::Clipboard);
+
+impl crate::shell::ShellClipboard for ShellClipboardAdapter<'_> {
+    fn get_text(&mut self) -> Option<String> {
+        self.0.text()
+    }
+
+    fn set_text(&mut self, text: String) {
+        let _ = self.0.set_text(text, false);
     }
 }
 

@@ -27,15 +27,19 @@ pub(super) fn draw_session_actions(
         || connect_stalled
         || (panel.connection != Connection::Connecting && !panel.any_active());
     let (x, y) = app.mouse();
+    let in_shell = app.shell.is_some();
     for (button, hit, active) in [
-        (new, action, enabled),
+        (new, action, !in_shell && enabled),
         (
             history,
             Hit::Show(Tab::History),
             panel.connection == Connection::Ready,
         ),
     ] {
-        if button.w <= 0.0 || button.h <= 0.0 {
+        if !in_shell && button.w <= 0.0 || button.h <= 0.0 {
+            continue;
+        }
+        if in_shell && !matches!(hit, Hit::Show(Tab::History)) {
             continue;
         }
         draw_button_rounded(
@@ -90,17 +94,24 @@ pub(super) fn draw_caption(
     let overlaps_caption = |rect: Rect| rect.y < caption.bottom() && rect.bottom() > caption.y;
     // Like the terminal, keep the sidebar toggle and the window buttons clear.
     // The sidebar toggle is already positioned beyond the native traffic lights.
-    let toggle = app.layout.sidebar_button;
-    let start = if overlaps_caption(toggle) {
-        body.x.max(toggle.right() + TAB_GAP)
+    let in_shell = app.shell.is_some();
+    let (start, end) = if in_shell {
+        // ADE 模式下主工作区是独立圆角岛，不应被右侧功能栏的 sidebar_button 或窗口按钮裁剪。
+        (body.x, body.right())
     } else {
-        body.x
-    };
-    let controls = app.layout.controls;
-    let end = if controls.w > 0.0 && overlaps_caption(controls) {
-        (controls.x - TAB_GAP).min(body.right())
-    } else {
-        body.right()
+        let toggle = app.layout.sidebar_button;
+        let start = if overlaps_caption(toggle) {
+            body.x.max(toggle.right() + TAB_GAP)
+        } else {
+            body.x
+        };
+        let controls = app.layout.controls;
+        let end = if controls.w > 0.0 && overlaps_caption(controls) {
+            (controls.x - TAB_GAP).min(body.right())
+        } else {
+            body.right()
+        };
+        (start, end)
     };
     let caption_row = Rect::new(start, caption.y, (end - start).max(0.0), caption.h);
     let button_y = caption_row.y + (caption_row.h - BUTTON) / 2.0;
@@ -120,7 +131,11 @@ pub(super) fn draw_caption(
         )
     };
     let close = button(caption_row.right());
-    let split = button(caption_row.right() - step);
+    let split = if in_shell {
+        close
+    } else {
+        button(caption_row.right() - step)
+    };
     let maximize = button(caption_row.right() - 2.0 * step);
     let icon = Rect::new(
         caption_row.x,
@@ -128,30 +143,39 @@ pub(super) fn draw_caption(
         BUTTON_SMALL,
         BUTTON_SMALL,
     );
-    frame.rect_clipped(icon, RADIUS_ROW, p.selected, caption_row);
-    super::icon::draw_agent_mark(frame, center(icon), p.accent, icon);
-    let tabs_x = icon.right() + TAB_GAP;
-    let tabs = Rect::new(
-        tabs_x,
-        icon.y,
-        (maximize.x - gap - tabs_x).max(0.0),
-        BUTTON_SMALL,
-    );
-    let worktree_button = draw_workspace_tabs(app, frame, panel, tabs);
-
-    let maximize = maximize.intersect(caption_row);
-    let close = close.intersect(caption_row);
-    if app.agent_split.open {
-        icons::shrink(frame, center(maximize), p.text_dim, maximize);
+    let tabs_x = if in_shell {
+        caption_row.x
     } else {
-        draw_button(frame, &p, maximize, area, maximize.contains(x, y), false);
-        if panel.maximized {
-            icons::shrink(frame, center(maximize), p.text_muted, maximize);
+        frame.rect_clipped(icon, RADIUS_ROW, p.selected, caption_row);
+        super::icon::draw_agent_mark(frame, center(icon), p.accent, icon);
+        icon.right() + TAB_GAP
+    };
+    let tabs_end = if in_shell {
+        split.x - gap
+    } else {
+        maximize.x - gap
+    };
+    let tabs = Rect::new(tabs_x, icon.y, (tabs_end - tabs_x).max(0.0), BUTTON_SMALL);
+    let header_anchor = if in_shell {
+        draw_session_tabs(app, frame, panel, tabs)
+    } else {
+        draw_workspace_tabs(app, frame, panel, tabs)
+    };
+
+    if !in_shell {
+        let maximize = maximize.intersect(caption_row);
+        if app.agent_split.open {
+            icons::shrink(frame, center(maximize), p.text_dim, maximize);
         } else {
-            icons::expand(frame, center(maximize), p.text_muted, maximize);
-        }
-        if maximize.w > 0.0 {
-            panel.hits.push((maximize, Hit::Maximize));
+            draw_button(frame, &p, maximize, area, maximize.contains(x, y), false);
+            if panel.maximized {
+                icons::shrink(frame, center(maximize), p.text_muted, maximize);
+            } else {
+                icons::expand(frame, center(maximize), p.text_muted, maximize);
+            }
+            if maximize.w > 0.0 {
+                panel.hits.push((maximize, Hit::Maximize));
+            }
         }
     }
     let split = split.intersect(caption_row);
@@ -167,19 +191,22 @@ pub(super) fn draw_caption(
     if split.w > 0.0 {
         panel.hits.push((split, Hit::Split));
     }
-    draw_button(frame, &p, close, area, close.contains(x, y), false);
-    icons::collapse(
-        frame,
-        center(close),
-        icons::Direction::Right,
-        p.text_muted,
-        close,
-    );
-    if close.w > 0.0 {
-        panel.hits.push((close, Hit::Close));
+    if !in_shell {
+        let close = close.intersect(caption_row);
+        draw_button(frame, &p, close, area, close.contains(x, y), false);
+        icons::collapse(
+            frame,
+            center(close),
+            icons::Direction::Right,
+            p.text_muted,
+            close,
+        );
+        if close.w > 0.0 {
+            panel.hits.push((close, Hit::Close));
+        }
     }
 
-    worktree_button
+    header_anchor
 }
 
 pub(super) fn draw_session_header(
@@ -188,6 +215,11 @@ pub(super) fn draw_session_header(
     panel: &mut Panel,
     body: Rect,
 ) -> (f32, bool) {
+    let project_matches = app.agent_matches_workspace(panel);
+    if app.shell.is_some() {
+        // TODO(ade): 客户端已由顶部 `+` 菜单选择，这里隐藏客户端下拉；历史会话按钮也暂隐，后续再规划入口位置。
+        return (app.layout.top_bar.bottom(), project_matches);
+    }
     let p = &*app.palette;
     let (x, y) = app.mouse();
     let gap = BUTTON_GAP;
@@ -199,20 +231,29 @@ pub(super) fn draw_session_header(
         BUTTON_SMALL,
     );
     let action_button_width = BUTTON.min(((action_row.w - 40.0 - 3.0 * gap) / 2.0).max(18.0));
+    let in_shell = app.shell.is_some();
     let history = Rect::new(
         action_row.right() - action_button_width,
         action_row.y,
         action_button_width,
         action_row.h,
     );
-    let new = Rect::new(
-        history.x - gap - action_button_width,
-        action_row.y,
-        action_button_width,
-        action_row.h,
-    );
+    let new = if in_shell {
+        Rect::new(history.x, action_row.y, 0.0, action_row.h)
+    } else {
+        Rect::new(
+            history.x - gap - action_button_width,
+            action_row.y,
+            action_button_width,
+            action_row.h,
+        )
+    };
     let separator = Rect::new(
-        new.x - gap - separator_width,
+        if in_shell {
+            history.x - gap - separator_width
+        } else {
+            new.x - gap - separator_width
+        },
         action_row.y + 6.0,
         separator_width,
         BUTTON_SMALL - 12.0,
@@ -226,8 +267,9 @@ pub(super) fn draw_session_header(
     let project_matches = app.agent_matches_workspace(panel);
     if title.w > 0.0 {
         let backend = panel.backend.name();
-        let width =
-            (frame.measure_compat(AgentFont::Ui, app.fonts.ui, backend) + 30.0).min(title.w);
+        let icon_w = 18.0;
+        let width = (frame.measure_compat(AgentFont::Ui, app.fonts.ui, backend) + 30.0 + icon_w)
+            .min(title.w);
         let button = Rect::new(title.x, title.y, width, title.h);
         draw_button(
             frame,
@@ -237,8 +279,29 @@ pub(super) fn draw_session_header(
             button.contains(x, y),
             panel.tab == Tab::Backends,
         );
-        let label = ellipsize(frame, backend, app.fonts.ui, (button.w - 28.0).max(0.0));
-        ui_text(frame, app, button.x + 8.0, button, &label, p.text, button);
+        crate::ui_kit::draw_client_icon(
+            frame,
+            panel.backend.key(),
+            (button.x + 14.0, center(button).1),
+            13.0,
+            p.text,
+            button,
+        );
+        let label = ellipsize(
+            frame,
+            backend,
+            app.fonts.ui,
+            (button.w - 28.0 - icon_w).max(0.0),
+        );
+        ui_text(
+            frame,
+            app,
+            button.x + 8.0 + icon_w,
+            button,
+            &label,
+            p.text,
+            button,
+        );
         icons::chevron(
             frame,
             (button.right() - 10.0, center(button).1),

@@ -1,16 +1,37 @@
 //! Winc ADE 桌面外壳实现。
 //!
-//! 阶段 I 将 `winc-ade-runtime` 的进程内运行时接入 `ShellHost`：启动时挂载独立
-//! `ade-state.json` 并绑定 `ShellWake`，在 `on_wake` 中消费事件与刷新只读快照，
-//! 退出时调用优雅关机落盘。
+//! 阶段 II 在 `winc-ade-app` 中提供原生可交互工作台：顶部操作栏（后端切换、添加项目、
+//! 新建会话、Diff 抽屉开关、独立基础设置）、左侧固定导航（收件箱、项目与 Worktree、
+//! 会话列表）、中间主区（会话对话与内联审批/提问/输入区，或收件箱视图）以及右侧可折叠
+//! 只读 Diff 抽屉。
+
+pub mod draw;
+pub mod layout;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use cpui_render::{Frame, Rect};
-use winc_ade_runtime::{RuntimeClient, RuntimeConfig, RuntimeEvent, RuntimeSnapshot, ade_state_path};
-use winc_app::shell::{EventFlow, FrameMeta, HostContext, ShellFactory, ShellHost, ShellOptions, ShellWake};
-use winit::event::WindowEvent;
+use winc_ade_runtime::{
+    Backend, ElicitationResponse, PermissionMode, RuntimeClient, RuntimeCommand, RuntimeConfig,
+    RuntimeEvent, RuntimeSnapshot, UiPreferences, ade_state_path,
+};
+use winc_app::shell::{
+    EventFlow, FrameMeta, HostContext, ShellAgentAction, ShellFactory, ShellFileOpenSource,
+    ShellHost, ShellOptions, ShellWake,
+};
+use winc_app::ui_kit::{TextField, Unit};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::window::CursorIcon;
 
-/// ADE 默认顶部标题栏高度（逻辑像素）。
-const TITLE_BAR_HEIGHT: f32 = 38.0;
+use crate::draw::{BotEntry, BotSessionEntry, DrawState, PendingWorktreeRemoval};
+use crate::layout::{
+    AdeLayout, DIFF_MAX_WIDTH, DIFF_MIN_WIDTH, DRAG_STRIP_HEIGHT, DragDivider, FocusTarget,
+    HitRegion, HitTarget, MAX_PANE_RATIO, MIN_PANE_RATIO, MainView, NAV_MAX_WIDTH, NAV_MIN_WIDTH,
+    RightPaneMode,
+};
 
 /// ADE 默认窗口标题。
 pub const APP_TITLE: &str = "Winc ADE";
@@ -42,9 +63,53 @@ pub struct WincAdeShell {
     wake: ShellWake,
     runtime: RuntimeClient,
     snapshot: RuntimeSnapshot,
-    last_palette: cpui_render::Color,
-    last_sidebar: cpui_render::Color,
-    last_border: cpui_render::Color,
+    view: MainView,
+    backend: Backend,
+    selected_project: Option<PathBuf>,
+    selected_worktree: Option<PathBuf>,
+    diff_open: bool,
+    right_mode: RightPaneMode,
+    selected_diff_file: Option<PathBuf>,
+    inbox_unread_only: bool,
+    search: TextField,
+    bots_collapsed: bool,
+    projects_collapsed: bool,
+    collapsed_projects: BTreeSet<PathBuf>,
+    bots: Vec<BotEntry>,
+    active_bot_session: Option<(String, String)>,
+    next_bot_seq: u64,
+    wt_input_project: Option<PathBuf>,
+    visible_worktrees: BTreeMap<PathBuf, Vec<PathBuf>>,
+    expanded_worktrees: BTreeSet<PathBuf>,
+    wt_menu_project: Option<PathBuf>,
+    client_picker_open: bool,
+    nav_ratio: Option<f32>,
+    right_ratio: Option<f32>,
+    dragging_divider: Option<DragDivider>,
+    hover_divider: Option<DragDivider>,
+    focus: FocusTarget,
+    composer: TextField,
+    wt_branch: TextField,
+    ime_preedit: Option<String>,
+    pending_remove: Option<PendingWorktreeRemoval>,
+    modifiers: ModifiersState,
+    hover: (f32, f32),
+    scale_factor: f64,
+    nav_scroll: f32,
+    main_scroll: f32,
+    diff_scroll: f32,
+    nav_max_scroll: f32,
+    main_max_scroll: f32,
+    diff_max_scroll: f32,
+    last_layout: AdeLayout,
+    last_hits: Vec<HitRegion>,
+    nav_animating: bool,
+    last_caption_excludes: Vec<Rect>,
+    last_ime_cursor: Option<Rect>,
+    last_agent_rect: Option<Rect>,
+    last_editor_rect: Option<Rect>,
+    last_tools_rect: Option<Rect>,
+    last_frame_bg: cpui_render::Color,
 }
 
 impl WincAdeShell {
@@ -58,28 +123,85 @@ impl WincAdeShell {
         let runtime = RuntimeClient::start_in_process(config, move || {
             wake_for_runtime.wake();
         });
-        let snapshot = runtime.snapshot();
-        Self {
-            wake,
-            runtime,
-            snapshot,
-            last_palette: cpui_render::Color::hex(0x1e1e1e),
-            last_sidebar: cpui_render::Color::hex(0x181818),
-            last_border: cpui_render::Color::hex(0x2d2d2d),
-        }
+        Self::with_runtime(wake, runtime)
     }
 
     /// 使用指定的运行时客户端构建外壳（便于注入自定义传输或测试客户端）。
     #[must_use]
     pub fn with_runtime(wake: ShellWake, runtime: RuntimeClient) -> Self {
         let snapshot = runtime.snapshot();
+        let selected_project = snapshot
+            .ui
+            .selected_project
+            .clone()
+            .filter(|p| snapshot.projects.iter().any(|proj| &proj.root == p))
+            .or_else(|| snapshot.projects.first().map(|p| p.root.clone()));
+        let selected_worktree = snapshot
+            .ui
+            .selected_worktree
+            .clone()
+            .or_else(|| selected_project.clone());
+        let visible_worktrees: BTreeMap<PathBuf, Vec<PathBuf>> = snapshot.visible_worktrees.clone();
+        let nav_ratio = snapshot
+            .ui
+            .nav_ratio
+            .map(|r| r.clamp(MIN_PANE_RATIO, MAX_PANE_RATIO));
+        let right_ratio = snapshot
+            .ui
+            .right_ratio
+            .map(|r| r.clamp(MIN_PANE_RATIO, MAX_PANE_RATIO));
+        let diff_open = snapshot.ui.diff_open;
         Self {
             wake,
             runtime,
             snapshot,
-            last_palette: cpui_render::Color::hex(0x1e1e1e),
-            last_sidebar: cpui_render::Color::hex(0x181818),
-            last_border: cpui_render::Color::hex(0x2d2d2d),
+            view: MainView::Session,
+            backend: Backend::Codex,
+            selected_project,
+            selected_worktree,
+            diff_open,
+            right_mode: RightPaneMode::Tools,
+            selected_diff_file: None,
+            inbox_unread_only: false,
+            search: TextField::default(),
+            bots_collapsed: false,
+            projects_collapsed: false,
+            collapsed_projects: BTreeSet::new(),
+            bots: Vec::new(),
+            active_bot_session: None,
+            next_bot_seq: 1,
+            wt_input_project: None,
+            visible_worktrees,
+            expanded_worktrees: BTreeSet::new(),
+            wt_menu_project: None,
+            client_picker_open: false,
+            nav_ratio,
+            right_ratio,
+            dragging_divider: None,
+            hover_divider: None,
+            focus: FocusTarget::None,
+            composer: TextField::multiline(),
+            wt_branch: TextField::default(),
+            ime_preedit: None,
+            pending_remove: None,
+            modifiers: ModifiersState::default(),
+            hover: (-1.0, -1.0),
+            scale_factor: 1.0,
+            nav_scroll: 0.0,
+            main_scroll: 0.0,
+            diff_scroll: 0.0,
+            nav_max_scroll: 0.0,
+            main_max_scroll: 0.0,
+            diff_max_scroll: 0.0,
+            last_layout: AdeLayout::compute(Rect::new(0.0, 0.0, 1200.0, 760.0), true),
+            last_hits: Vec::new(),
+            nav_animating: false,
+            last_caption_excludes: Vec::new(),
+            last_ime_cursor: None,
+            last_agent_rect: None,
+            last_editor_rect: None,
+            last_tools_rect: None,
+            last_frame_bg: cpui_render::Color::hex(0x161616),
         }
     }
 
@@ -100,7 +222,46 @@ impl WincAdeShell {
         self.wake.wake();
     }
 
-    /// 从运行时排空事件并刷新本地快照，返回是否需要重绘或转发提示消息。
+    fn send_cmd(&mut self, cmd: RuntimeCommand, ctx: &mut HostContext<'_>) {
+        if let Err(err) = self.runtime.send(cmd) {
+            ctx.actions.notices.push(err.to_string());
+        }
+    }
+
+    fn current_ui_prefs(&self) -> UiPreferences {
+        UiPreferences {
+            selected_project: self.selected_project.clone(),
+            selected_worktree: self.selected_worktree.clone(),
+            nav_ratio: self.nav_ratio,
+            right_ratio: self.right_ratio,
+            diff_open: self.diff_open,
+        }
+    }
+
+    fn save_ui_prefs(&mut self) {
+        let prefs = self.current_ui_prefs();
+        let _ = self.runtime.send(RuntimeCommand::SaveUiPreferences(prefs));
+    }
+
+    fn save_visible_worktrees(&mut self, repo: &PathBuf) {
+        let paths: Vec<PathBuf> = self
+            .visible_worktrees
+            .get(repo)
+            .cloned()
+            .unwrap_or_default();
+        let _ = self.runtime.send(RuntimeCommand::SetVisibleWorktrees {
+            repo: repo.clone(),
+            paths,
+        });
+    }
+
+    fn ensure_visible_worktree(&mut self, repo: &Path, path: &Path) {
+        let list = self.visible_worktrees.entry(repo.to_path_buf()).or_default();
+        if !list.iter().any(|p| p == path) {
+            list.push(path.to_path_buf());
+        }
+    }
+
     fn pump_runtime(&mut self) -> (bool, Vec<String>) {
         let events = self.runtime.drain_events();
         if events.is_empty() {
@@ -116,7 +277,20 @@ impl WincAdeShell {
                 | RuntimeEvent::FileDiffUpdated(_) => {
                     redraw = true;
                 }
-                RuntimeEvent::WorktreeChecked { .. } | RuntimeEvent::Pong => {}
+                RuntimeEvent::WorktreeChecked {
+                    repo,
+                    path,
+                    summary,
+                } => {
+                    if let Some(pending) = self.pending_remove.as_mut()
+                        && pending.repo == repo
+                        && pending.path == path
+                    {
+                        pending.check = Some(summary);
+                    }
+                    redraw = true;
+                }
+                RuntimeEvent::Pong => {}
                 RuntimeEvent::Error(err) => {
                     notices.push(err.to_string());
                     redraw = true;
@@ -125,18 +299,775 @@ impl WincAdeShell {
         }
         if redraw {
             self.snapshot = self.runtime.snapshot();
+            // 同步运行时已归一化后的项目与工作区顺序（例如附属工作树归并回主仓库后）。
+            for (repo, saved_list) in &self.snapshot.visible_worktrees {
+                self.visible_worktrees
+                    .entry(repo.clone())
+                    .or_insert_with(|| saved_list.clone());
+            }
+            // 仅对尚未有持久化显隐记录的仓库进行首次初始化（主工作树 + 已有会话的工作树）。
+            let worktrees_copy = self.snapshot.worktrees.clone();
+            let mut newly_seeded = Vec::new();
+            for (repo, wts) in &worktrees_copy {
+                if !self.visible_worktrees.contains_key(repo) {
+                    let mut list = vec![repo.clone()];
+                    for s in &self.snapshot.sessions {
+                        if &s.project_root == repo && !list.iter().any(|p| p == &s.worktree_path) {
+                            list.push(s.worktree_path.clone());
+                        }
+                    }
+                    list.retain(|p| p == repo || wts.iter().any(|w| &w.path == p));
+                    self.visible_worktrees.insert(repo.clone(), list);
+                    newly_seeded.push(repo.clone());
+                } else if let Some(entry) = self.visible_worktrees.get_mut(repo) {
+                    entry.retain(|p| p == repo || wts.iter().any(|w| &w.path == p));
+                }
+            }
+            for repo in newly_seeded {
+                self.save_visible_worktrees(&repo);
+            }
+            // 若选中项目被归一化归并，同步刷新选中项目指针。
+            if let Some(sel) = &self.selected_project
+                && !self.snapshot.projects.iter().any(|p| &p.root == sel)
+            {
+                self.selected_project = self
+                    .snapshot
+                    .ui
+                    .selected_project
+                    .clone()
+                    .or_else(|| self.snapshot.projects.first().map(|p| p.root.clone()));
+            }
+            if self.selected_project.is_none() {
+                self.selected_project = self.snapshot.projects.first().map(|p| p.root.clone());
+                if self.selected_worktree.is_none() {
+                    self.selected_worktree = self.selected_project.clone();
+                }
+            }
         }
         (redraw, notices)
+    }
+
+    fn cycle_backend(&mut self) {
+        self.backend = match self.backend {
+            Backend::Codex => Backend::Claude,
+            Backend::Claude => Backend::Antigravity,
+            Backend::Antigravity => Backend::OpenCode,
+            Backend::OpenCode => Backend::Codex,
+        };
+    }
+
+    fn handle_hit(&mut self, target: HitTarget, ctx: &mut HostContext<'_>) {
+        match target {
+            HitTarget::CycleBackend => {
+                self.cycle_backend();
+            }
+            HitTarget::AddProject => {
+                ctx.actions.pick_folder = true;
+            }
+            HitTarget::NewSession => {
+                let Some(project_root) = self.selected_project.clone() else {
+                    ctx.actions
+                        .notices
+                        .push("Please add a project first (+ Project)".to_owned());
+                    return;
+                };
+                let worktree_path = self
+                    .selected_worktree
+                    .clone()
+                    .unwrap_or_else(|| project_root.clone());
+                self.view = MainView::Session;
+                self.send_cmd(
+                    RuntimeCommand::StartSession {
+                        backend: self.backend,
+                        project_root,
+                        worktree_path,
+                        title: None,
+                    },
+                    ctx,
+                );
+                self.focus = FocusTarget::Composer;
+            }
+            HitTarget::FocusSearch => {
+                self.focus = FocusTarget::Search;
+                ctx.actions.agent_action = Some(ShellAgentAction::Blur);
+            }
+            HitTarget::ToggleBotsSection => {
+                self.bots_collapsed = !self.bots_collapsed;
+            }
+            HitTarget::AddBot => {
+                let id_num = self.next_bot_seq;
+                self.next_bot_seq += 1;
+                let now = now_secs();
+                self.bots.push(BotEntry {
+                    id: format!("bot-{id_num}"),
+                    name: format!("助手 {id_num}"),
+                    preview: "新建助手（阶段 III 接入运行时）".to_owned(),
+                    updated_at: now,
+                    collapsed: false,
+                    sessions: vec![BotSessionEntry {
+                        id: format!("bot-{id_num}-main"),
+                        title: "主聊天".to_owned(),
+                        updated_at: now,
+                    }],
+                });
+                self.bots_collapsed = false;
+            }
+            HitTarget::ToggleBot(bot_id) => {
+                if let Some(bot) = self.bots.iter_mut().find(|b| b.id == bot_id) {
+                    bot.collapsed = !bot.collapsed;
+                }
+            }
+            HitTarget::SelectBotSession { bot_id, session_id } => {
+                self.active_bot_session = Some((bot_id, session_id));
+                self.view = MainView::Session;
+                ctx.actions
+                    .notices
+                    .push("Bot 会话界面占位已就绪，将在阶段 III 接入 Bot 运行时".to_owned());
+            }
+            HitTarget::ToggleProjectsSection => {
+                self.projects_collapsed = !self.projects_collapsed;
+            }
+            HitTarget::NewSessionInProject(root) => {
+                self.selected_project = Some(root.clone());
+                self.selected_worktree = Some(root.clone());
+                self.active_bot_session = None;
+                self.view = MainView::Session;
+                self.send_cmd(
+                    RuntimeCommand::StartSession {
+                        backend: self.backend,
+                        project_root: root.clone(),
+                        worktree_path: root,
+                        title: None,
+                    },
+                    ctx,
+                );
+                self.focus = FocusTarget::Composer;
+            }
+            HitTarget::NewSessionInWorktree(repo, wt) => {
+                self.selected_project = Some(repo.clone());
+                self.selected_worktree = Some(wt.clone());
+                self.active_bot_session = None;
+                self.view = MainView::Session;
+                self.focus = FocusTarget::None;
+                ctx.actions.agent_action = Some(ShellAgentAction::NewSession {
+                    path: wt,
+                    backend_key: self.backend.key().to_owned(),
+                });
+            }
+            HitTarget::ToggleClientPicker => {
+                self.client_picker_open = !self.client_picker_open;
+                self.wt_menu_project = None;
+            }
+            HitTarget::NewSessionWithBackend(backend) => {
+                self.client_picker_open = false;
+                self.backend = backend;
+                let Some(project_root) = self.selected_project.clone() else {
+                    ctx.actions
+                        .notices
+                        .push("请先点击项目右侧 + 添加项目".to_owned());
+                    return;
+                };
+                let worktree_path = self
+                    .selected_worktree
+                    .clone()
+                    .unwrap_or_else(|| project_root.clone());
+                self.ensure_visible_worktree(&project_root, &worktree_path);
+                self.save_visible_worktrees(&project_root);
+                self.active_bot_session = None;
+                self.view = MainView::Session;
+                self.focus = FocusTarget::None;
+                ctx.actions.agent_action = Some(ShellAgentAction::NewSession {
+                    path: worktree_path,
+                    backend_key: backend.key().to_owned(),
+                });
+            }
+            HitTarget::ClosePopovers => {
+                self.client_picker_open = false;
+                self.wt_menu_project = None;
+            }
+            HitTarget::ToggleWorktreeMenu(repo) => {
+                self.client_picker_open = false;
+                if self.wt_menu_project.as_ref() == Some(&repo) {
+                    self.wt_menu_project = None;
+                } else {
+                    self.wt_menu_project = Some(repo.clone());
+                    self.send_cmd(RuntimeCommand::ListWorktrees { repo }, ctx);
+                }
+            }
+            HitTarget::ToggleWorktreeVisibility(repo, wt) => {
+                let list = self
+                    .visible_worktrees
+                    .entry(repo.clone())
+                    .or_insert_with(|| vec![repo.clone()]);
+                if let Some(pos) = list.iter().position(|p| p == &wt) {
+                    list.remove(pos);
+                } else {
+                    list.push(wt);
+                }
+                self.save_visible_worktrees(&repo);
+            }
+            HitTarget::ToggleWorktreeSessions(wt_path) => {
+                if self.expanded_worktrees.contains(&wt_path) {
+                    self.expanded_worktrees.remove(&wt_path);
+                } else {
+                    self.expanded_worktrees.insert(wt_path);
+                }
+            }
+            HitTarget::ToggleWorktreeInput(repo) => {
+                if self.wt_input_project.as_ref() == Some(&repo) {
+                    self.wt_input_project = None;
+                    self.focus = FocusTarget::None;
+                } else {
+                    self.collapsed_projects.remove(&repo);
+                    self.selected_project = Some(repo.clone());
+                    self.wt_input_project = Some(repo);
+                    self.focus = FocusTarget::WorktreeBranch;
+                    ctx.actions.agent_action = Some(ShellAgentAction::Blur);
+                }
+            }
+            HitTarget::ToggleDiff => {
+                if self.diff_open {
+                    self.diff_open = false;
+                    self.right_mode = RightPaneMode::Tools;
+                } else {
+                    self.diff_open = true;
+                    self.right_mode = RightPaneMode::Tools;
+                }
+                self.save_ui_prefs();
+                if self.diff_open
+                    && let Some(root) = self
+                        .selected_worktree
+                        .clone()
+                        .or_else(|| self.selected_project.clone())
+                {
+                    self.send_cmd(
+                        RuntimeCommand::LoadDiffFiles {
+                            root,
+                            base_ref: None,
+                        },
+                        ctx,
+                    );
+                }
+            }
+            HitTarget::CloseReview => {
+                self.right_mode = RightPaneMode::Tools;
+                self.diff_open = true;
+                self.save_ui_prefs();
+            }
+            HitTarget::OpenSettings => {
+                ctx.actions.open_settings = true;
+            }
+            HitTarget::SelectView(view) => {
+                self.view = view;
+                self.main_scroll = 0.0;
+                if view == MainView::Inbox {
+                    ctx.actions.agent_action = Some(ShellAgentAction::Hide);
+                } else if let Some(wt) = self.selected_worktree.clone() {
+                    ctx.actions.agent_action = Some(ShellAgentAction::OpenWorktree {
+                        path: wt,
+                        backend_key: None,
+                    });
+                }
+            }
+            HitTarget::ToggleProject(root) => {
+                self.active_bot_session = None;
+                if self.collapsed_projects.contains(&root) {
+                    self.collapsed_projects.remove(&root);
+                    self.selected_project = Some(root.clone());
+                    self.selected_worktree = Some(root.clone());
+                    self.selected_diff_file = None;
+                    self.pending_remove = None;
+                    self.send_cmd(RuntimeCommand::ListWorktrees { repo: root.clone() }, ctx);
+                    self.send_cmd(
+                        RuntimeCommand::LoadDiffFiles {
+                            root,
+                            base_ref: None,
+                        },
+                        ctx,
+                    );
+                } else {
+                    self.collapsed_projects.insert(root.clone());
+                    if self.wt_input_project.as_ref() == Some(&root) {
+                        self.wt_input_project = None;
+                    }
+                }
+            }
+            HitTarget::RefreshWorktrees(repo) => {
+                self.send_cmd(RuntimeCommand::ListWorktrees { repo }, ctx);
+            }
+            HitTarget::FocusWorktreeInput => {
+                self.focus = FocusTarget::WorktreeBranch;
+            }
+            HitTarget::CreateWorktree(repo) => {
+                let branch = self.wt_branch.text().trim().to_owned();
+                if branch.is_empty() {
+                    ctx.actions
+                        .notices
+                        .push("Enter a branch name before clicking +WT".to_owned());
+                    self.focus = FocusTarget::WorktreeBranch;
+                    return;
+                }
+                self.wt_branch.set_text("");
+                self.wt_input_project = None;
+                self.focus = FocusTarget::None;
+                self.send_cmd(
+                    RuntimeCommand::CreateWorktree {
+                        repo,
+                        branch,
+                        base_ref: None,
+                        create_branch: true,
+                        root_override: None,
+                        copy_ignored: Vec::new(),
+                    },
+                    ctx,
+                );
+            }
+            HitTarget::SelectWorktree(repo, path) => {
+                self.active_bot_session = None;
+                self.wt_menu_project = None;
+                self.client_picker_open = false;
+                self.selected_project = Some(repo.clone());
+                self.selected_worktree = Some(path.clone());
+                self.selected_diff_file = None;
+                self.diff_scroll = 0.0;
+                self.ensure_visible_worktree(&repo, &path);
+                self.save_visible_worktrees(&repo);
+                self.save_ui_prefs();
+                self.view = MainView::Session;
+                // 若目标工作区没有任何会话，默认用第一个 Agent 客户端（Codex）自动创建会话 Tab。
+                let existing = self
+                    .snapshot
+                    .sessions
+                    .iter()
+                    .find(|s| s.worktree_path == path)
+                    .map(|s| s.id.clone());
+                if let Some(session_id) = existing {
+                    self.send_cmd(RuntimeCommand::ResumeSession { session_id }, ctx);
+                } else {
+                    self.send_cmd(
+                        RuntimeCommand::StartSession {
+                            backend: Backend::Codex,
+                            project_root: repo,
+                            worktree_path: path.clone(),
+                            title: None,
+                        },
+                        ctx,
+                    );
+                }
+                self.focus = FocusTarget::None;
+                ctx.actions.agent_action = Some(ShellAgentAction::OpenWorktree {
+                    path: path.clone(),
+                    backend_key: None,
+                });
+                self.send_cmd(
+                    RuntimeCommand::LoadDiffFiles {
+                        root: path,
+                        base_ref: None,
+                    },
+                    ctx,
+                );
+            }
+            HitTarget::RequestRemoveWorktree(repo, path) => {
+                self.pending_remove = Some(PendingWorktreeRemoval {
+                    repo: repo.clone(),
+                    path: path.clone(),
+                    check: None,
+                });
+                self.send_cmd(RuntimeCommand::CheckWorktree { repo, path }, ctx);
+            }
+            HitTarget::ConfirmRemoveWorktree { repo, path, force } => {
+                self.pending_remove = None;
+                if self.selected_worktree.as_ref() == Some(&path) {
+                    self.selected_worktree = Some(repo.clone());
+                }
+                self.send_cmd(RuntimeCommand::RemoveWorktree { repo, path, force }, ctx);
+            }
+            HitTarget::CancelRemoveWorktree => {
+                self.pending_remove = None;
+            }
+            HitTarget::SelectSession(session_id) => {
+                self.active_bot_session = None;
+                self.client_picker_open = false;
+                let mut open_wt = None;
+                if let Some(s) = self.snapshot.sessions.iter().find(|s| s.id == session_id) {
+                    self.selected_project = Some(s.project_root.clone());
+                    self.selected_worktree = Some(s.worktree_path.clone());
+                    open_wt = Some((s.worktree_path.clone(), s.backend.key().to_owned()));
+                }
+                self.view = MainView::Session;
+                self.main_scroll = 0.0;
+                self.focus = FocusTarget::None;
+                if let Some((path, key)) = open_wt {
+                    ctx.actions.agent_action = Some(ShellAgentAction::OpenWorktree {
+                        path,
+                        backend_key: Some(key),
+                    });
+                }
+                self.send_cmd(RuntimeCommand::ResumeSession { session_id }, ctx);
+            }
+            HitTarget::CloseSession(session_id) => {
+                // 若正在关闭当前激活会话，先切换焦点，并通知运行时移除并持久化保存。
+                self.send_cmd(RuntimeCommand::CloseSession { session_id }, ctx);
+            }
+            HitTarget::SelectAgentSession {
+                worktree,
+                backend_key,
+                session_id,
+            } => {
+                self.active_bot_session = None;
+                self.client_picker_open = false;
+                self.selected_worktree = Some(worktree.clone());
+                self.view = MainView::Session;
+                self.focus = FocusTarget::None;
+                ctx.actions.agent_action = Some(ShellAgentAction::OpenSession {
+                    path: worktree.clone(),
+                    backend_key,
+                    session_id,
+                });
+                self.send_cmd(
+                    RuntimeCommand::LoadDiffFiles {
+                        root: worktree,
+                        base_ref: None,
+                    },
+                    ctx,
+                );
+            }
+            HitTarget::CloseAgentSession {
+                worktree,
+                backend_key,
+                session_id,
+            } => {
+                ctx.actions.agent_action = Some(ShellAgentAction::CloseSession {
+                    path: worktree,
+                    backend_key,
+                    session_id,
+                });
+            }
+            HitTarget::Composer => {
+                self.focus = FocusTarget::Composer;
+            }
+            HitTarget::SendPrompt => {
+                self.submit_composer(ctx);
+            }
+            HitTarget::StopTurn => {
+                if let Some(session_id) = self.snapshot.active_session.clone() {
+                    self.send_cmd(RuntimeCommand::StopTurn { session_id }, ctx);
+                }
+            }
+            HitTarget::RespondApproval {
+                approval_id,
+                decision,
+            } => {
+                self.send_cmd(
+                    RuntimeCommand::RespondApproval {
+                        approval_id,
+                        decision,
+                    },
+                    ctx,
+                );
+            }
+            HitTarget::AcceptElicitation(elicitation_id) => {
+                self.send_cmd(
+                    RuntimeCommand::RespondElicitation {
+                        elicitation_id,
+                        response: ElicitationResponse::Accept(Vec::new()),
+                    },
+                    ctx,
+                );
+            }
+            HitTarget::DeclineElicitation(elicitation_id) => {
+                self.send_cmd(
+                    RuntimeCommand::RespondElicitation {
+                        elicitation_id,
+                        response: ElicitationResponse::Decline,
+                    },
+                    ctx,
+                );
+            }
+            HitTarget::ToggleInboxFilter => {
+                self.inbox_unread_only = !self.inbox_unread_only;
+                self.main_scroll = 0.0;
+            }
+            HitTarget::InboxJumpSession(session_id) => {
+                self.view = MainView::Session;
+                self.main_scroll = 0.0;
+                self.send_cmd(
+                    RuntimeCommand::SelectSession {
+                        session_id: Some(session_id),
+                    },
+                    ctx,
+                );
+            }
+            HitTarget::InboxMarkRead(id) => {
+                self.send_cmd(RuntimeCommand::MarkInboxRead { id }, ctx);
+            }
+            HitTarget::InboxArchive(id) => {
+                self.send_cmd(RuntimeCommand::ArchiveInboxItem { id }, ctx);
+            }
+            HitTarget::RefreshDiff => {
+                if let Some(root) = self
+                    .selected_worktree
+                    .clone()
+                    .or_else(|| self.selected_project.clone())
+                {
+                    self.send_cmd(
+                        RuntimeCommand::LoadDiffFiles {
+                            root,
+                            base_ref: None,
+                        },
+                        ctx,
+                    );
+                }
+            }
+            HitTarget::SelectDiffFile(path) => {
+                self.selected_diff_file = Some(path.clone());
+                self.diff_scroll = 0.0;
+                if let Some(root) = self
+                    .selected_worktree
+                    .clone()
+                    .or_else(|| self.selected_project.clone())
+                {
+                    self.send_cmd(
+                        RuntimeCommand::LoadFileDiff {
+                            root,
+                            path,
+                            base_ref: None,
+                        },
+                        ctx,
+                    );
+                }
+            }
+        }
+        ctx.actions.request_redraw = true;
+    }
+
+    fn submit_composer(&mut self, ctx: &mut HostContext<'_>) {
+        let text = self.composer.text().trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let Some(session_id) = self.snapshot.active_session.clone() else {
+            ctx.actions
+                .notices
+                .push("Start or select a session first".to_owned());
+            return;
+        };
+        self.composer.set_text("");
+        self.send_cmd(
+            RuntimeCommand::SendPrompt {
+                session_id,
+                text,
+                model: None,
+                effort: None,
+                permissions: PermissionMode::default(),
+                plan_mode: false,
+            },
+            ctx,
+        );
+    }
+
+    fn active_field_mut(&mut self) -> Option<&mut TextField> {
+        match self.focus {
+            FocusTarget::Search => Some(&mut self.search),
+            FocusTarget::Composer => Some(&mut self.composer),
+            FocusTarget::WorktreeBranch => Some(&mut self.wt_branch),
+            FocusTarget::None => None,
+        }
+    }
+
+    fn handle_key_event(
+        &mut self,
+        event: &winit::event::KeyEvent,
+        ctx: &mut HostContext<'_>,
+    ) -> EventFlow {
+        if event.state != ElementState::Pressed {
+            return EventFlow::PassToHost;
+        }
+        let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
+        let shift = self.modifiers.shift_key();
+
+        if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+            if self.focus != FocusTarget::None {
+                if self.focus == FocusTarget::WorktreeBranch {
+                    self.wt_input_project = None;
+                }
+                self.focus = FocusTarget::None;
+                self.ime_preedit = None;
+                ctx.actions.request_redraw = true;
+                return EventFlow::Handled;
+            }
+            if self.client_picker_open || self.wt_menu_project.is_some() {
+                self.client_picker_open = false;
+                self.wt_menu_project = None;
+                ctx.actions.request_redraw = true;
+                return EventFlow::Handled;
+            }
+            if self.pending_remove.is_some() {
+                self.pending_remove = None;
+                ctx.actions.request_redraw = true;
+                return EventFlow::Handled;
+            }
+            return EventFlow::PassToHost;
+        }
+
+        if self.focus == FocusTarget::None {
+            return EventFlow::PassToHost;
+        }
+
+        if ctrl && let Key::Character(c) = &event.logical_key {
+            match c.as_str().to_ascii_lowercase().as_str() {
+                "a" => {
+                    if let Some(field) = self.active_field_mut() {
+                        field.select_all();
+                        ctx.actions.request_redraw = true;
+                        return EventFlow::Handled;
+                    }
+                }
+                "c" => {
+                    if let Some(field) = self.active_field_mut() {
+                        let selected = field.selected_text().to_owned();
+                        if !selected.is_empty() {
+                            ctx.clipboard.set_text(selected);
+                        }
+                        return EventFlow::Handled;
+                    }
+                }
+                "v" => {
+                    if let Some(pasted) = ctx.clipboard.get_text()
+                        && let Some(field) = self.active_field_mut()
+                    {
+                        field.insert(&pasted);
+                        ctx.actions.request_redraw = true;
+                        return EventFlow::Handled;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        match &event.logical_key {
+            Key::Named(NamedKey::Enter) => {
+                if self.focus == FocusTarget::Composer {
+                    if shift {
+                        self.composer.insert("\n");
+                    } else {
+                        self.submit_composer(ctx);
+                    }
+                    ctx.actions.request_redraw = true;
+                    return EventFlow::Handled;
+                }
+                if self.focus == FocusTarget::WorktreeBranch
+                    && let Some(repo) = self.selected_project.clone()
+                {
+                    self.handle_hit(HitTarget::CreateWorktree(repo), ctx);
+                    return EventFlow::Handled;
+                }
+            }
+            Key::Named(NamedKey::Backspace) => {
+                if let Some(field) = self.active_field_mut() {
+                    field.delete(Unit::Char, false);
+                    ctx.actions.request_redraw = true;
+                    return EventFlow::Handled;
+                }
+            }
+            Key::Named(NamedKey::Delete) => {
+                if let Some(field) = self.active_field_mut() {
+                    field.delete(Unit::Char, true);
+                    ctx.actions.request_redraw = true;
+                    return EventFlow::Handled;
+                }
+            }
+            Key::Named(NamedKey::ArrowLeft) => {
+                if let Some(field) = self.active_field_mut() {
+                    field.move_caret(Unit::Char, false, shift);
+                    ctx.actions.request_redraw = true;
+                    return EventFlow::Handled;
+                }
+            }
+            Key::Named(NamedKey::ArrowRight) => {
+                if let Some(field) = self.active_field_mut() {
+                    field.move_caret(Unit::Char, true, shift);
+                    ctx.actions.request_redraw = true;
+                    return EventFlow::Handled;
+                }
+            }
+            Key::Named(NamedKey::Home) => {
+                if let Some(field) = self.active_field_mut() {
+                    field.move_caret(Unit::Line, false, shift);
+                    ctx.actions.request_redraw = true;
+                    return EventFlow::Handled;
+                }
+            }
+            Key::Named(NamedKey::End) => {
+                if let Some(field) = self.active_field_mut() {
+                    field.move_caret(Unit::Line, true, shift);
+                    ctx.actions.request_redraw = true;
+                    return EventFlow::Handled;
+                }
+            }
+            _ => {}
+        }
+
+        if !ctrl
+            && let Some(text) = event.text.as_deref()
+            && !text.is_empty()
+            && !text.chars().all(char::is_control)
+            && let Some(field) = self.active_field_mut()
+        {
+            field.insert(text);
+            ctx.actions.request_redraw = true;
+            return EventFlow::Handled;
+        }
+
+        EventFlow::PassToHost
+    }
+
+    fn handle_wheel(&mut self, delta: MouseScrollDelta, ctx: &mut HostContext<'_>) {
+        let dy = match delta {
+            MouseScrollDelta::LineDelta(_, y) => y * 36.0,
+            MouseScrollDelta::PixelDelta(pos) => (pos.y / self.scale_factor.max(1.0)) as f32,
+        };
+        let (x, y) = self.hover;
+        if let Some(diff) = self.last_layout.diff
+            && diff.contains(x, y)
+        {
+            self.diff_scroll = (self.diff_scroll - dy).clamp(0.0, self.diff_max_scroll);
+        } else if self.last_layout.nav.contains(x, y) {
+            self.nav_scroll = (self.nav_scroll - dy).clamp(0.0, self.nav_max_scroll);
+        } else if self.last_layout.main.contains(x, y) {
+            self.main_scroll = (self.main_scroll - dy).clamp(0.0, self.main_max_scroll);
+        }
+        ctx.actions.request_redraw = true;
     }
 }
 
 impl ShellHost for WincAdeShell {
     fn on_resumed(&mut self, ctx: &mut HostContext<'_>) {
-        self.last_palette = ctx.palette.editor_bg;
-        self.last_sidebar = ctx.palette.sidebar_bg;
-        self.last_border = ctx.palette.border;
+        self.scale_factor = ctx.scale_factor;
+        self.last_frame_bg = ctx.palette.frame_bg;
         let (_redraw, notices) = self.pump_runtime();
         ctx.actions.notices.extend(notices);
+        let repos: Vec<PathBuf> = self.snapshot.projects.iter().map(|p| p.root.clone()).collect();
+        for repo in repos {
+            self.send_cmd(RuntimeCommand::ListWorktrees { repo }, ctx);
+        }
+        if let Some(root) = self
+            .selected_worktree
+            .clone()
+            .or_else(|| self.selected_project.clone())
+        {
+            ctx.actions.agent_action = Some(ShellAgentAction::OpenWorktree {
+                path: root.clone(),
+                backend_key: None,
+            });
+            self.send_cmd(
+                RuntimeCommand::LoadDiffFiles {
+                    root,
+                    base_ref: None,
+                },
+                ctx,
+            );
+        }
         ctx.actions.request_redraw = true;
     }
 
@@ -148,45 +1079,294 @@ impl ShellHost for WincAdeShell {
         }
     }
 
-    fn on_window_event(&mut self, _ctx: &mut HostContext<'_>, _event: &WindowEvent) -> EventFlow {
-        // 阶段 I 不再无条件吞掉键盘事件，交还宿主保证系统快捷键、IME 与后续输入接缝正常。
-        EventFlow::PassToHost
+    fn on_file_opened(&mut self, ctx: &mut HostContext<'_>, source: ShellFileOpenSource) {
+        self.diff_open = true;
+        self.right_mode = match source {
+            ShellFileOpenSource::Agent => RightPaneMode::Review,
+            ShellFileOpenSource::Tools => RightPaneMode::FullscreenEditor,
+        };
+        if self.right_mode == RightPaneMode::FullscreenEditor {
+            ctx.actions.agent_action = Some(ShellAgentAction::Blur);
+        }
+        self.save_ui_prefs();
+        ctx.actions.request_redraw = true;
     }
 
-    fn on_exit(&mut self) {
-        self.runtime.shutdown();
+    fn on_folder_picked(&mut self, ctx: &mut HostContext<'_>, path: Option<PathBuf>) {
+        let Some(picked) = path else {
+            return;
+        };
+        // 若用户选中的是附属工作树，自动解析并归并到其主仓库项目下，同时把该工作树置为可见。
+        let repo_root = winc_ade_runtime::worktree::resolve_repo_root(&picked);
+        self.selected_project = Some(repo_root.clone());
+        self.selected_worktree = Some(picked.clone());
+        self.selected_diff_file = None;
+        self.ensure_visible_worktree(&repo_root, &picked);
+        self.save_visible_worktrees(&repo_root);
+        self.save_ui_prefs();
+        self.send_cmd(
+            RuntimeCommand::AddProject {
+                root: picked.clone(),
+                name: None,
+            },
+            ctx,
+        );
+        self.send_cmd(RuntimeCommand::ListWorktrees { repo: repo_root }, ctx);
+        ctx.actions.agent_action = Some(ShellAgentAction::OpenWorktree {
+            path: picked.clone(),
+            backend_key: None,
+        });
+        self.send_cmd(
+            RuntimeCommand::LoadDiffFiles {
+                root: picked,
+                base_ref: None,
+            },
+            ctx,
+        );
+        ctx.actions.request_redraw = true;
+    }
+
+    fn on_window_event(&mut self, ctx: &mut HostContext<'_>, event: &WindowEvent) -> EventFlow {
+        self.scale_factor = ctx.scale_factor;
+        match event {
+            WindowEvent::ModifiersChanged(mods) => {
+                self.modifiers = mods.state();
+                EventFlow::PassToHost
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let s = ctx.scale_factor.max(1.0);
+                let (x, y) = ((position.x / s) as f32, (position.y / s) as f32);
+                self.hover = (x, y);
+                if let Some(div) = self.dragging_divider {
+                    let inner_w = (self.last_layout.bounds.w - winc_theme::ISLAND_MARGIN * 2.0).max(1.0);
+                    match div {
+                        DragDivider::Nav => {
+                            let new_w = (x - self.last_layout.nav.x).clamp(NAV_MIN_WIDTH, NAV_MAX_WIDTH);
+                            self.nav_ratio = Some((new_w / inner_w).clamp(MIN_PANE_RATIO, MAX_PANE_RATIO));
+                        }
+                        DragDivider::Diff => {
+                            let right_edge = self.last_layout.bounds.right() - winc_theme::ISLAND_MARGIN;
+                            let new_w = (right_edge - x).clamp(DIFF_MIN_WIDTH, DIFF_MAX_WIDTH);
+                            self.right_ratio = Some((new_w / inner_w).clamp(MIN_PANE_RATIO, MAX_PANE_RATIO));
+                        }
+                    }
+                    // 立即同步几何与原生面板区域，避免快速拖动时上一帧边界滞后。
+                    let layout = AdeLayout::compute_with_mode(
+                        self.last_layout.bounds,
+                        self.diff_open,
+                        self.right_mode,
+                        self.nav_ratio,
+                        self.right_ratio,
+                    );
+                    self.last_layout = layout;
+                    self.last_agent_rect = (layout.main_visible
+                        && self.view == MainView::Session
+                        && self.selected_worktree.is_some())
+                    .then(|| layout.main.inset(6.0, 6.0));
+                    self.last_editor_rect = layout.review.map(|rev| {
+                        let hh = 30.0_f32.min(rev.h);
+                        Rect::new(rev.x + 2.0, rev.y + hh, (rev.w - 4.0).max(0.0), (rev.h - hh - 2.0).max(0.0))
+                    });
+                    self.last_tools_rect = layout.diff.map(|tr| {
+                        Rect::new(tr.x + 2.0, tr.y + 2.0, (tr.w - 4.0).max(0.0), (tr.h - 4.0).max(0.0))
+                    });
+                    ctx.actions.request_redraw = true;
+                    return EventFlow::Handled;
+                }
+                self.hover_divider = self.last_layout.divider_at(x, y);
+                ctx.actions.request_redraw = true;
+                EventFlow::PassToHost
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let (x, y) = self.hover;
+                if let Some(div) = self.last_layout.divider_at(x, y) {
+                    self.dragging_divider = Some(div);
+                    self.hover_divider = Some(div);
+                    ctx.actions.request_redraw = true;
+                    return EventFlow::Handled;
+                }
+                if let Some(target) = layout::hit_test(&self.last_hits, x, y) {
+                    self.handle_hit(target, ctx);
+                    return EventFlow::Handled;
+                }
+                if self.focus != FocusTarget::None || self.client_picker_open || self.wt_menu_project.is_some() {
+                    self.focus = FocusTarget::None;
+                    self.client_picker_open = false;
+                    self.wt_menu_project = None;
+                    self.ime_preedit = None;
+                    ctx.actions.request_redraw = true;
+                }
+                EventFlow::PassToHost
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if self.dragging_divider.take().is_some() {
+                    self.save_ui_prefs();
+                    ctx.actions.request_redraw = true;
+                    return EventFlow::Handled;
+                }
+                EventFlow::PassToHost
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                self.handle_wheel(*delta, ctx);
+                EventFlow::Handled
+            }
+            WindowEvent::KeyboardInput { event, .. } => self.handle_key_event(event, ctx),
+            WindowEvent::Ime(ime) => {
+                if self.focus == FocusTarget::None {
+                    return EventFlow::PassToHost;
+                }
+                match ime {
+                    Ime::Preedit(text, _) => {
+                        self.ime_preedit = (!text.is_empty()).then(|| text.clone());
+                        ctx.actions.request_redraw = true;
+                    }
+                    Ime::Commit(text) => {
+                        self.ime_preedit = None;
+                        if let Some(field) = self.active_field_mut() {
+                            field.insert(text);
+                        }
+                        ctx.actions.request_redraw = true;
+                    }
+                    Ime::Disabled => {
+                        self.ime_preedit = None;
+                    }
+                    Ime::Enabled => {}
+                }
+                EventFlow::Handled
+            }
+            _ => EventFlow::PassToHost,
+        }
+    }
+
+    fn animating(&self) -> bool {
+        self.nav_animating
     }
 
     fn frame_meta(&self, viewport: (f32, f32)) -> FrameMeta {
         let (w, h) = viewport;
-        let nav_w = (w * 0.2).clamp(180.0, 260.0).min(w);
-        let nav = Rect::new(0.0, 0.0, nav_w, h);
-        let main = Rect::new(nav_w, 0.0, (w - nav_w).max(0.0), h);
+        let cursor_icon = if self.dragging_divider.is_some() || self.hover_divider.is_some() {
+            Some(CursorIcon::ColResize)
+        } else if let Some(target) = layout::hit_test(&self.last_hits, self.hover.0, self.hover.1) {
+            Some(match target {
+                HitTarget::FocusSearch | HitTarget::Composer | HitTarget::FocusWorktreeInput => {
+                    CursorIcon::Text
+                }
+                _ => CursorIcon::Pointer,
+            })
+        } else {
+            Some(CursorIcon::Default)
+        };
+        let mut caption_exclude_rects = self.last_caption_excludes.clone();
+        // 顶栏高度内的分栏分隔条也必须排除出拖动标题栏区域，否则会被系统当成拖动窗口。
+        let slop = 3.0;
+        caption_exclude_rects.push(Rect::new(
+            self.last_layout.nav_divider.x - slop,
+            0.0,
+            self.last_layout.nav_divider.w + slop * 2.0,
+            DRAG_STRIP_HEIGHT,
+        ));
+        if let Some(d) = self.last_layout.diff_divider {
+            caption_exclude_rects.push(Rect::new(d.x - slop, 0.0, d.w + slop * 2.0, DRAG_STRIP_HEIGHT));
+        }
         FrameMeta {
-            base_rects: vec![(nav, self.last_sidebar), (main, self.last_palette)],
-            caption_drag_rect: Some(Rect::new(0.0, 0.0, w, TITLE_BAR_HEIGHT)),
-            caption_exclude_rects: Vec::new(),
-            ime_cursor: None,
-            cursor_icon: None,
+            base_rects: vec![(Rect::new(0.0, 0.0, w, h), self.last_frame_bg)],
+            caption_drag_rect: Some(Rect::new(0.0, 0.0, w, DRAG_STRIP_HEIGHT)),
+            caption_exclude_rects,
+            ime_cursor: self.last_ime_cursor,
+            cursor_icon,
+            agent_rect: self.last_agent_rect,
+            editor_rect: self.last_editor_rect,
+            tools_rect: self.last_tools_rect,
+            capturing_pointer: self.dragging_divider.is_some(),
         }
     }
 
     fn draw(&mut self, ctx: &mut HostContext<'_>, frame: &mut Frame<'_>, bounds: Rect) {
-        self.last_palette = ctx.palette.editor_bg;
-        self.last_sidebar = ctx.palette.sidebar_bg;
-        self.last_border = ctx.palette.border;
+        self.scale_factor = ctx.scale_factor;
+        self.last_frame_bg = ctx.palette.frame_bg;
 
-        let nav_w = (bounds.w * 0.2).clamp(180.0, 260.0).min(bounds.w);
-        let divider_x = bounds.x + nav_w;
-        frame.rect(
-            Rect::new(bounds.x, bounds.y + TITLE_BAR_HEIGHT, bounds.w, 1.0),
-            ctx.palette.border,
+        let layout = AdeLayout::compute_with_mode(
+            bounds,
+            self.diff_open,
+            self.right_mode,
+            self.nav_ratio,
+            self.right_ratio,
         );
-        frame.rect(
-            Rect::new(divider_x, bounds.y + TITLE_BAR_HEIGHT, 1.0, (bounds.h - TITLE_BAR_HEIGHT).max(0.0)),
-            ctx.palette.border,
-        );
+        self.last_layout = layout;
+        let state = DrawState {
+            layout,
+            snapshot: &self.snapshot,
+            view: self.view,
+            backend: self.backend,
+            selected_project: self.selected_project.as_ref(),
+            selected_worktree: self.selected_worktree.as_ref(),
+            diff_open: self.diff_open,
+            selected_diff_file: self.selected_diff_file.as_ref(),
+            inbox_unread_only: self.inbox_unread_only,
+            hover: self.hover,
+            controls_right_inset: ctx.controls_right_inset,
+            focus: self.focus,
+            composer: &self.composer,
+            wt_branch: &self.wt_branch,
+            main_scroll: self.main_scroll,
+            nav_scroll: self.nav_scroll,
+            diff_scroll: self.diff_scroll,
+            pending_remove: self.pending_remove.as_ref(),
+            ime_preedit: self.ime_preedit.as_deref(),
+            search: &self.search,
+            bots_collapsed: self.bots_collapsed,
+            projects_collapsed: self.projects_collapsed,
+            collapsed_projects: &self.collapsed_projects,
+            bots: &self.bots,
+            active_bot_session: self
+                .active_bot_session
+                .as_ref()
+                .map(|(b, s)| (b.as_str(), s.as_str())),
+            wt_input_project: self.wt_input_project.as_ref(),
+            visible_worktrees: &self.visible_worktrees,
+            wt_menu_project: self.wt_menu_project.as_ref(),
+            client_picker_open: self.client_picker_open,
+            expanded_worktrees: &self.expanded_worktrees,
+            active_divider: self.dragging_divider.or(self.hover_divider),
+            mount_real_agent: true,
+            right_mode: self.right_mode,
+            agent_sessions: ctx.agent_sessions,
+            now_secs: now_secs(),
+        };
+        let out = draw::draw_shell(frame, ctx.palette, ctx.fonts, &state);
+        self.last_hits = out.hits;
+        self.nav_animating = out.nav_animating;
+        self.last_caption_excludes = out.caption_excludes;
+        self.last_ime_cursor = out.ime_cursor;
+        self.last_agent_rect = out.agent_rect;
+        self.last_editor_rect = out.editor_rect;
+        self.last_tools_rect = out.tools_rect;
+        self.nav_max_scroll = out.nav_max_scroll;
+        self.main_max_scroll = out.main_max_scroll;
+        self.diff_max_scroll = out.diff_max_scroll;
+        self.nav_scroll = self.nav_scroll.clamp(0.0, self.nav_max_scroll);
+        self.main_scroll = self.main_scroll.clamp(0.0, self.main_max_scroll);
+        self.diff_scroll = self.diff_scroll.clamp(0.0, self.diff_max_scroll);
     }
+
+    fn on_exit(&mut self) {
+        self.save_ui_prefs();
+        self.runtime.shutdown();
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 #[cfg(test)]
@@ -200,5 +1380,91 @@ mod tests {
         assert_eq!(opts.app_id.as_deref(), Some(APP_USER_MODEL_ID));
         assert_eq!(opts.instance_name.as_deref(), Some(INSTANCE_NAME));
         assert!(opts.skip_classic_restore);
+    }
+
+    #[test]
+    fn layout_collapses_diff_drawer_on_narrow_windows() {
+        let wide = AdeLayout::compute(Rect::new(0.0, 0.0, 1280.0, 800.0), true);
+        let diff = wide.diff.expect("wide window should show diff island");
+        assert_eq!(wide.status_bar.h, winc_theme::STATUS_HEIGHT);
+        assert_eq!(wide.nav.y, winc_theme::ISLAND_MARGIN);
+        assert_eq!(wide.main.y, wide.nav.y);
+        assert_eq!(diff.y, wide.nav.y);
+        assert!(wide.main.x > wide.nav.right());
+        assert!(diff.x > wide.main.right());
+        assert!((wide.status_bar.y - wide.nav.bottom()).abs() < 0.01);
+
+        let narrow = AdeLayout::compute(Rect::new(0.0, 0.0, 740.0, 600.0), true);
+        assert!(narrow.diff.is_none());
+        assert!((narrow.main.right() + winc_theme::ISLAND_MARGIN - 740.0).abs() < 0.01);
+
+        let closed = AdeLayout::compute(Rect::new(0.0, 0.0, 1280.0, 800.0), false);
+        assert!(closed.diff.is_none());
+    }
+
+    #[test]
+    fn right_pane_modes_and_default_ratios() {
+        let bounds = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        let tools = AdeLayout::compute_with_mode(bounds, true, RightPaneMode::Tools, None, None);
+        assert!(tools.main_visible);
+        assert!(tools.review.is_none());
+        let tools_r = tools.diff.expect("tools mode shows right tools pane");
+        // 默认比例 15% : 70% : 15%（允许 ISLAND_GAP 微差）。
+        let total = tools.nav.w + tools.main.w + tools_r.w;
+        assert!((tools.nav.w / total - 0.15).abs() < 0.01);
+        assert!((tools.main.w / total - 0.70).abs() < 0.01);
+        assert!((tools_r.w / total - 0.15).abs() < 0.01);
+
+        // 自定义比例在窗口缩放后保持一致。
+        let custom = AdeLayout::compute_with_mode(
+            Rect::new(0.0, 0.0, 2200.0, 1080.0),
+            true,
+            RightPaneMode::Tools,
+            Some(0.18),
+            Some(0.22),
+        );
+        let custom_r = custom.diff.expect("custom tools pane");
+        let custom_total = custom.nav.w + custom.main.w + custom_r.w;
+        assert!((custom.nav.w / custom_total - 0.18).abs() < 0.01);
+        assert!((custom_r.w / custom_total - 0.22).abs() < 0.01);
+
+        let review = AdeLayout::compute_with_mode(bounds, true, RightPaneMode::Review, None, None);
+        assert!(review.main_visible);
+        assert!(review.review.is_some());
+        assert!(review.diff.is_none());
+
+        let full = AdeLayout::compute_with_mode(
+            bounds,
+            true,
+            RightPaneMode::FullscreenEditor,
+            None,
+            None,
+        );
+        assert!(!full.main_visible);
+        assert!(full.review.is_some());
+        assert!(full.diff.is_some());
+    }
+
+    #[test]
+    fn hit_test_prefers_last_registered_overlay_region() {
+        let regions = vec![
+            HitRegion {
+                rect: Rect::new(0.0, 0.0, 200.0, 30.0),
+                target: HitTarget::ToggleProject(PathBuf::from("/repo")),
+            },
+            HitRegion {
+                rect: Rect::new(170.0, 5.0, 20.0, 20.0),
+                target: HitTarget::RefreshWorktrees(PathBuf::from("/repo")),
+            },
+        ];
+        assert_eq!(
+            layout::hit_test(&regions, 20.0, 15.0),
+            Some(HitTarget::ToggleProject(PathBuf::from("/repo")))
+        );
+        assert_eq!(
+            layout::hit_test(&regions, 180.0, 15.0),
+            Some(HitTarget::RefreshWorktrees(PathBuf::from("/repo")))
+        );
+        assert_eq!(layout::hit_test(&regions, 250.0, 15.0), None);
     }
 }

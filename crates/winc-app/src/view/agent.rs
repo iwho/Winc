@@ -21,10 +21,10 @@ pub(in crate::view) use icon::draw_agent_mark;
 use composer::draw_composer;
 use header::{draw_caption, draw_session_header};
 use interactions::{draw_approval, draw_elicitation};
-use overlays::{draw_permissions, draw_workspace_prompt, draw_worktrees};
-use status::{draw_session_usage, draw_status};
+use overlays::{draw_client_picker, draw_permissions, draw_workspace_prompt, draw_worktrees};
+use status::{draw_session_usage, draw_status, draw_usage_popover};
 use transcript::draw_chat;
-use workspaces::draw_workspace_tabs;
+use workspaces::{draw_session_tabs, draw_workspace_tabs};
 
 use std::time::Instant;
 
@@ -390,12 +390,29 @@ fn draw_panel(
         return;
     }
     let (x, y) = app.mouse();
-    let body = area.inset(SIDEBAR_GAP, SIDEBAR_GAP);
+    let raw_body = area.inset(SIDEBAR_GAP, SIDEBAR_GAP);
+    // 超过配置的最大宽度（默认 960 逻辑像素）时，仅将正文与输入区水平居中并在两侧留白，顶部 Tab 栏仍保持全宽。
+    let body = match app.config.agent_content_max_width() {
+        Some(max_w) if raw_body.w > max_w => Rect::new(
+            raw_body.x + ((raw_body.w - max_w) * 0.5).floor(),
+            raw_body.y,
+            max_w,
+            raw_body.h,
+        ),
+        _ => raw_body,
+    };
     let (header_bottom, project_matches) = draw_session_header(app, frame, panel, body);
 
+    let in_shell = app.shell.is_some();
+    let prev_usage_popover_rect = panel.usage_popover_rect;
+    panel.usage_popover_rect = Rect::default();
     let top = header_bottom + SIDEBAR_LIST_GAP;
-    let mut top = draw_session_usage(app, frame, panel, body, top);
-    if panel.workspace_parallel {
+    let mut top = if in_shell {
+        top
+    } else {
+        draw_session_usage(app, frame, panel, body, top)
+    };
+    if panel.workspace_parallel && !in_shell {
         let warning = t!("agent-parallel", name = panel.backend.name());
         let lines = wrap_text(&warning, body.w, |text| {
             frame.measure_compat(AgentFont::Ui, app.fonts.ui, text)
@@ -458,11 +475,30 @@ fn draw_panel(
             app.agent_pet.hide();
         }
     }
-    if panel.workspace_prompt_open() {
+    if !in_shell && panel.workspace_prompt_open() {
         draw_workspace_prompt(app, frame, panel, body);
     } else if panel.permissions_open {
         draw_permissions(app, frame, panel, body, permission);
-    } else if panel.worktree_open
+    } else if in_shell
+        && panel.client_picker_open
+        && let Some(button) = worktree_button
+    {
+        draw_client_picker(
+            app,
+            frame,
+            panel,
+            whole.unwrap_or(pane).inset(SIDEBAR_GAP, SIDEBAR_GAP),
+            button,
+        );
+    } else if in_shell
+        && let Some(anchor) = layout.usage_ring
+        && (panel.usage_popover_open
+            || (app.cursor_inside()
+                && (anchor.contains(x, y) || prev_usage_popover_rect.contains(x, y))))
+    {
+        draw_usage_popover(app, frame, panel, body, anchor);
+    } else if !in_shell
+        && panel.worktree_open
         && let Some(button) = worktree_button
     {
         draw_worktrees(
@@ -604,9 +640,14 @@ fn draw_empty_chat(app: &App, frame: &mut Frame<'_>, area: Rect, backend: Backen
     let p = &*app.palette;
     let top = area.y + (area.h * 0.25).min(130.0);
     let center = area.x + area.w / 2.0;
-    if backend == Backend::Codex {
-        icons::codex(frame, (center, top + BUTTON / 2.0), p.text_muted, area);
-    }
+    crate::ui_kit::draw_client_icon(
+        frame,
+        backend.key(),
+        (center, top + BUTTON / 2.0),
+        26.0,
+        p.text_muted,
+        area,
+    );
     let label = t!("agent-empty-chat", name = backend.name());
     let width = frame.measure_compat(AgentFont::Ui, app.fonts.ui, &label);
     let row = Rect::new(area.x, top + BUTTON + SIDEBAR_LIST_GAP, area.w, TREE_ROW);
@@ -693,7 +734,10 @@ fn draw_catalog(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, area: Rect)
     panel.max_scroll = (rows.len() as f32 * stride - area.h).max(0.0);
     panel.scroll = panel.scroll.min(panel.max_scroll);
     let first = (panel.scroll / stride) as usize;
-    let switching = panel.tab == Tab::Backends && panel.backend_switch_blocked();
+    let switching =
+        app.shell.is_none() && panel.tab == Tab::Backends && panel.backend_switch_blocked();
+    let is_backends = panel.tab == Tab::Backends;
+    let (mx, my) = app.mouse();
     let mut actions = Actions {
         app,
         frame,
@@ -705,7 +749,34 @@ fn draw_catalog(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, area: Rect)
             break;
         }
         let row = Rect::new(area.x, y, area.w, TREE_ROW).intersect(area);
-        actions.button(row, &label, hit, selected, !switching || selected);
+        if is_backends && let Hit::ChooseBackend(backend) = hit {
+            let enabled = !switching || selected;
+            let hovered = enabled && app.cursor_inside() && row.contains(mx, my);
+            draw_button(actions.frame, &app.palette, row, area, hovered, selected);
+            let color = if !enabled {
+                app.palette.text_dim
+            } else if selected || hovered {
+                app.palette.text
+            } else {
+                app.palette.text_muted
+            };
+            crate::ui_kit::draw_client_icon(
+                actions.frame,
+                backend.key(),
+                (row.x + 14.0, center(row).1),
+                14.0,
+                color,
+                row,
+            );
+            let text_x = row.x + 28.0;
+            let text = ellipsize(actions.frame, &label, app.fonts.ui, (row.right() - text_x - 6.0).max(0.0));
+            ui_text(actions.frame, app, text_x, row, &text, color, row);
+            if enabled {
+                actions.hits.push((row, hit));
+            }
+        } else {
+            actions.button(row, &label, hit, selected, !switching || selected);
+        }
     }
 }
 

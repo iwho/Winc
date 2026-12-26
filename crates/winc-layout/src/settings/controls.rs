@@ -129,6 +129,7 @@ impl Setting {
             | Setting::HarnessMaxMemories
             | Setting::HarnessMaxTokens
             | Setting::AgentStallTimeout
+            | Setting::AgentContentMaxWidth
             | Setting::GitScanDepth
             | Setting::LspInitializeTimeout
             | Setting::AiTimeout => SettingControl::Stepper,

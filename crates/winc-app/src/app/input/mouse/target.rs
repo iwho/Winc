@@ -40,12 +40,36 @@ impl App {
                 .shell_meta
                 .caption_drag_rect
                 .map_or(0.0, |r| r.bottom() * zoom);
-            let client = self
+            let mut client: Vec<_> = self
                 .shell_meta
                 .caption_exclude_rects
                 .iter()
                 .map(|r| cpui_render::Rect::new(r.x * zoom, r.y * zoom, r.w * zoom, r.h * zoom))
                 .collect();
+            if self.window.controls {
+                client.extend(
+                    self.window_control_areas()
+                        .map(|(r, _)| cpui_render::Rect::new(r.x * zoom, r.y * zoom, r.w * zoom, r.h * zoom)),
+                );
+            }
+            // 原生挂载的 Agent / 编辑器 / 右侧功能区顶部交互条（会话 Tab、`+`、文件标签、视图切换）
+            // 必须排除出标题栏拖动区，否则 Windows WM_NCHITTEST 会吞掉左键点击。
+            for rect in [
+                self.shell_meta.agent_rect,
+                self.shell_meta.editor_rect,
+                self.shell_meta.tools_rect,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let h = (TOP_BAR + 8.0).min(rect.h);
+                client.push(cpui_render::Rect::new(
+                    rect.x * zoom,
+                    rect.y * zoom,
+                    rect.w * zoom,
+                    h * zoom,
+                ));
+            }
             return crate::windows::WindowHitTest {
                 caption_height,
                 resize_border,

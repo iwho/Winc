@@ -339,15 +339,18 @@ pub(super) fn draw_context_bar(app: &mut App, frame: &mut Frame<'_>, bar: &Conte
         name_end + 18.0 - bar.left,
         BUTTON_SMALL,
     );
-    let open = app.overlays.menu_button == Some(MenuButton::Project);
-    draw_button(
-        frame,
-        p,
-        hit,
-        clip,
-        app.pointer.hover == Hover::ProjectName,
-        open,
-    );
+    let in_shell = app.shell.is_some();
+    let open = !in_shell && app.overlays.menu_button == Some(MenuButton::Project);
+    if !in_shell {
+        draw_button(
+            frame,
+            p,
+            hit,
+            clip,
+            app.pointer.hover == Hover::ProjectName,
+            open,
+        );
+    }
     if bar.opened {
         draw_badge(app, frame, badge_rect, &bar.project, clip);
     }
@@ -356,9 +359,13 @@ pub(super) fn draw_context_bar(app: &mut App, frame: &mut Frame<'_>, bar: &Conte
     if let Some((tag, _)) = &bar.unsaved {
         x = ui_text(frame, app, x + UNSAVED_GAP, header, tag, p.text_muted, clip);
     }
-    let arrow = (x + 9.0, icon_center_y(app, header, app.fonts.ui));
-    icons::chevron(frame, arrow, 6.5, Direction::Down, p.text_muted, clip);
-    app.hits.project = hit.intersect(clip);
+    if !in_shell {
+        let arrow = (x + 9.0, icon_center_y(app, header, app.fonts.ui));
+        icons::chevron(frame, arrow, 6.5, Direction::Down, p.text_muted, clip);
+        app.hits.project = hit.intersect(clip);
+    } else {
+        app.hits.project = Rect::default();
+    }
 }
 
 /// 绘制项目名前面的徽章：圆角方块内是 [`winc_theme::ProjectBadge::initials`]；窗口中有附加的

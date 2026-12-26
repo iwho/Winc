@@ -1,0 +1,405 @@
+//! Winc ADE 主窗口布局几何与命中测试模型（左/中/右浮动卡片 + 底部状态栏）。
+//!
+//! 尺寸与圆角直接复用 `winc_theme` 中的经典 Winc 常量，去掉独立的通栏顶部工具条，
+//! 保持与经典 Winc 一致的「底框 + 圆角卡片岛 + 无边底部状态栏」视觉语言。
+
+use std::path::PathBuf;
+
+use cpui_render::Rect;
+use winc_ade_runtime::{ApprovalDecision, Backend};
+use winc_theme::{ISLAND_GAP, ISLAND_MARGIN, STATUS_HEIGHT, TOP_BAR};
+
+/// 顶部空白拖动带高度（覆盖卡片上留白与卡片内无框标题行）。
+pub const DRAG_STRIP_HEIGHT: f32 = ISLAND_MARGIN + TOP_BAR;
+
+/// 左/中/右默认比例（15% : 70% : 15%）。
+pub const DEFAULT_NAV_RATIO: f32 = 0.15;
+/// 右侧功能区/审阅区默认比例（15%）。
+pub const DEFAULT_RIGHT_RATIO: f32 = 0.15;
+/// 持久化分栏比例下限。
+pub const MIN_PANE_RATIO: f32 = 0.08;
+/// 持久化分栏比例上限。
+pub const MAX_PANE_RATIO: f32 = 0.45;
+
+/// 左侧导航卡片宽度下限（逻辑像素）。
+pub const NAV_MIN_WIDTH: f32 = 200.0;
+
+/// 左侧导航卡片宽度上限（逻辑像素）。
+pub const NAV_MAX_WIDTH: f32 = 420.0;
+
+/// 右侧 Diff 卡片默认宽度（逻辑像素）。
+pub const DEFAULT_DIFF_WIDTH: f32 = 320.0;
+
+/// 右侧功能区/审阅区宽度下限（逻辑像素，确保文件/搜索/Git 切换按钮与窗口按钮同行不重叠）。
+pub const DIFF_MIN_WIDTH: f32 = 280.0;
+
+/// 右侧 Diff 卡片宽度上限（逻辑像素）。
+pub const DIFF_MAX_WIDTH: f32 = 560.0;
+
+/// 正在拖动的分栏分隔条（与经典 Winc 相同的 `ISLAND_GAP = 6.0` 宽度）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragDivider {
+    /// 左侧导航与中间主区之间的分隔条。
+    Nav,
+    /// 中间主区与右侧 Diff 面板之间的分隔条。
+    Diff,
+}
+
+/// 右侧 Diff 卡片显示时所需的最小窗口宽度（逻辑像素）。
+pub const DIFF_MIN_WINDOW_WIDTH: f32 = 820.0;
+
+/// 会话卡片底部多行输入区默认高度（逻辑像素）。
+pub const COMPOSER_HEIGHT: f32 = 96.0;
+
+/// 卡片内部无框标题行高度（逻辑像素）。
+pub const PANE_HEADER_HEIGHT: f32 = TOP_BAR;
+
+/// 右边栏显示模式（审阅区与功能区协作/互斥）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RightPaneMode {
+    /// 默认状态：主工作区（Agent）+ 右侧功能区（Winc 文件树/搜索/Git），审阅区隐藏。
+    #[default]
+    Tools,
+    /// 从主工作区点击文件进入：主工作区 + 审阅区（编辑器/Diff/预览），功能区隐藏；关闭审阅区后回到 `Tools`。
+    Review,
+    /// 从功能区点击文件进入：主工作区隐藏，审阅区 + 功能区全屏展现（完整文件编辑器模式）。
+    FullscreenEditor,
+}
+
+/// 中间主区当前展示的视图。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MainView {
+    /// 当前选中会话的对话、待办审批与输入区。
+    #[default]
+    Session,
+    /// 统一持久化收件箱列表。
+    Inbox,
+}
+
+/// 当前键盘焦点所在的输入框。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FocusTarget {
+    /// 无文本输入焦点。
+    #[default]
+    None,
+    /// 左侧栏搜索框。
+    Search,
+    /// 会话多行输入框。
+    Composer,
+    /// 左侧 Worktree 新建分支名输入框。
+    WorktreeBranch,
+}
+
+/// 界面可点击元素的逻辑目标。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HitTarget {
+    // 导航与全局操作（原顶部栏按钮均收敛到左栏和底部状态栏）
+    /// 切换默认 Agent 后端。
+    CycleBackend,
+    /// 打开系统目录选择器添加项目。
+    AddProject,
+    /// 在当前选中项目/工作树启动新会话（默认第一个客户端）。
+    NewSession,
+    /// 在指定项目根目录启动新会话。
+    NewSessionInProject(PathBuf),
+    /// 在指定项目的具体工作树启动新会话。
+    NewSessionInWorktree(PathBuf, PathBuf),
+    /// 打开/关闭顶部 `+` 新建会话的客户端选择浮层。
+    ToggleClientPicker,
+    /// 使用指定客户端在当前工作树新建会话 Tab。
+    NewSessionWithBackend(Backend),
+    /// 关闭客户端选择浮层。
+    ClosePopovers,
+    /// 展开或折叠右侧只读 Diff 面板。
+    ToggleDiff,
+    /// 关闭审阅区 / 退出全屏编辑器，恢复功能区与主工作区。
+    CloseReview,
+    /// 打开宿主基础设置窗口。
+    OpenSettings,
+
+    // 左侧导航（搜索 / Bots / 可折叠项目树）
+    /// 聚焦左侧栏搜索框。
+    FocusSearch,
+    /// 展开/折叠整个 `Bots` 分区。
+    ToggleBotsSection,
+    /// 新建一个本地 Bot 占位项。
+    AddBot,
+    /// 展开/折叠某个 Bot 下的子会话。
+    ToggleBot(String),
+    /// 打开某个 Bot 下的会话。
+    SelectBotSession {
+        /// Bot ID。
+        bot_id: String,
+        /// 子会话 ID。
+        session_id: String,
+    },
+    /// 展开/折叠整个 `项目` 分区。
+    ToggleProjectsSection,
+    /// 切换主区视图（会话 / 收件箱）。
+    SelectView(MainView),
+    /// 展开/折叠指定项目下的工作树列表（同时设为当前项目）。
+    ToggleProject(PathBuf),
+    /// 打开/关闭某个项目的 `···` 工作区显隐管理菜单。
+    ToggleWorktreeMenu(PathBuf),
+    /// 切换某个工作区在侧栏中的显隐状态。
+    ToggleWorktreeVisibility(PathBuf, PathBuf),
+    /// 刷新指定项目的 Worktree 列表。
+    RefreshWorktrees(PathBuf),
+    /// 展开或折叠内联 Worktree 分支名输入行。
+    ToggleWorktreeInput(PathBuf),
+    /// 聚焦 Worktree 分支名输入框。
+    FocusWorktreeInput,
+    /// 使用当前输入的分支名创建 Worktree。
+    CreateWorktree(PathBuf),
+    /// 选中某个 Worktree 作为新建会话与 Diff 根目录。
+    SelectWorktree(PathBuf, PathBuf),
+    /// 展开/收起某个 Worktree 卡片下的会话列表（显示 Tab 标题与相对时间）。
+    ToggleWorktreeSessions(PathBuf),
+    /// 触发指定 Worktree 的移除前检查。
+    RequestRemoveWorktree(PathBuf, PathBuf),
+    /// 确认移除检查后的 Worktree。
+    ConfirmRemoveWorktree {
+        /// 仓库主目录。
+        repo: PathBuf,
+        /// 待移除的工作树路径。
+        path: PathBuf,
+        /// 是否强制移除。
+        force: bool,
+    },
+    /// 取消移除确认条。
+    CancelRemoveWorktree,
+    /// 选中（未连接时自动恢复）指定会话。
+    SelectSession(String),
+    /// 关闭指定会话的后台连接。
+    CloseSession(String),
+    /// 选中原生 `winc-agent` 面板中的指定会话。
+    SelectAgentSession {
+        /// 工作树根目录。
+        worktree: PathBuf,
+        /// 客户端后端标识。
+        backend_key: String,
+        /// 会话 ID。
+        session_id: String,
+    },
+    /// 关闭原生 `winc-agent` 面板中的指定会话标签。
+    CloseAgentSession {
+        /// 工作树根目录。
+        worktree: PathBuf,
+        /// 客户端后端标识。
+        backend_key: String,
+        /// 会话 ID。
+        session_id: String,
+    },
+
+    // 会话主区
+    /// 聚焦底部多行输入框。
+    Composer,
+    /// 发送输入框中的提示词。
+    SendPrompt,
+    /// 中断当前会话活跃 Turn。
+    StopTurn,
+    /// 响应待处理审批。
+    RespondApproval {
+        /// 运行时全局审批 ID。
+        approval_id: u64,
+        /// 用户决策。
+        decision: ApprovalDecision,
+    },
+    /// 接受待处理提问（空字段确认）。
+    AcceptElicitation(u64),
+    /// 拒绝待处理提问。
+    DeclineElicitation(u64),
+
+    // 收件箱视图
+    /// 切换收件箱「仅未读 / 全部」过滤。
+    ToggleInboxFilter,
+    /// 跳转到收件箱条目对应的会话。
+    InboxJumpSession(String),
+    /// 标记收件箱条目已读。
+    InboxMarkRead(String),
+    /// 归档收件箱条目。
+    InboxArchive(String),
+
+    // 右侧 Diff 面板
+    /// 刷新当前工作树的 Diff 列表。
+    RefreshDiff,
+    /// 选中某个文件拉取只读 unified diff。
+    SelectDiffFile(PathBuf),
+}
+
+/// 一条带屏幕矩形的命中区域（后注册的项优先级更高）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HitRegion {
+    /// 逻辑像素矩形。
+    pub rect: Rect,
+    /// 命中后触发的目标。
+    pub target: HitTarget,
+}
+
+/// 计算后的主窗口分栏矩形集合（无通栏顶栏：左导航 / 主工作区 / 审阅区 / 功能区 + 底部状态栏）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AdeLayout {
+    /// 整窗范围。
+    pub bounds: Rect,
+    /// 左侧固定导航卡片范围。
+    pub nav: Rect,
+    /// 左/中分隔拖动条（宽度等于 `ISLAND_GAP = 6.0`）。
+    pub nav_divider: Rect,
+    /// 中间主区卡片范围（全屏编辑器模式下为 `Rect::default()` 且 `main_visible == false`）。
+    pub main: Rect,
+    /// 主工作区是否可见（全屏编辑器模式下隐藏）。
+    pub main_visible: bool,
+    /// 审阅区 / 全屏编辑器卡片范围（默认 `Tools` 模式下隐藏）。
+    pub review: Option<Rect>,
+    /// 主区与右栏（或全屏编辑器与功能区）分隔拖动条（宽度等于 `ISLAND_GAP = 6.0`）。
+    pub diff_divider: Option<Rect>,
+    /// 右侧功能区卡片范围（`Review` 模式下隐藏；兼容保留 `diff` 字段名）。
+    pub diff: Option<Rect>,
+    /// 底部状态栏范围。
+    pub status_bar: Rect,
+}
+
+impl AdeLayout {
+    /// 使用默认栏宽计算浮动卡片布局。
+    #[must_use]
+    pub fn compute(bounds: Rect, diff_open: bool) -> Self {
+        Self::compute_with_widths(bounds, diff_open, None, None)
+    }
+
+    /// 根据窗口范围、右侧面板开关和用户拖拽保存的栏宽比例计算浮动卡片布局。
+    #[must_use]
+    pub fn compute_with_widths(
+        bounds: Rect,
+        diff_open: bool,
+        nav_ratio: Option<f32>,
+        right_ratio: Option<f32>,
+    ) -> Self {
+        Self::compute_with_mode(bounds, diff_open, RightPaneMode::Tools, nav_ratio, right_ratio)
+    }
+
+    /// 根据右边栏模式（`Tools` / `Review` / `FullscreenEditor`）与栏宽比例计算各浮动卡片矩形。
+    #[must_use]
+    pub fn compute_with_mode(
+        bounds: Rect,
+        right_open: bool,
+        right_mode: RightPaneMode,
+        nav_ratio: Option<f32>,
+        right_ratio: Option<f32>,
+    ) -> Self {
+        let status_h = STATUS_HEIGHT.min(bounds.h);
+        let status_bar = Rect::new(bounds.x, bounds.bottom() - status_h, bounds.w, status_h);
+
+        let top = bounds.y + ISLAND_MARGIN;
+        let card_h = (status_bar.y - top).max(0.0);
+        let inner_x = bounds.x + ISLAND_MARGIN;
+        let inner_w = (bounds.w - ISLAND_MARGIN * 2.0).max(0.0);
+
+        let desired_nav = inner_w * nav_ratio.unwrap_or(DEFAULT_NAV_RATIO);
+        let nav_w = desired_nav
+            .clamp(NAV_MIN_WIDTH, NAV_MAX_WIDTH)
+            .min((inner_w - 300.0).max(NAV_MIN_WIDTH.min(inner_w)))
+            .min(inner_w);
+        let nav = Rect::new(inner_x, top, nav_w, card_h);
+        let nav_divider = Rect::new(nav.right(), top, ISLAND_GAP, card_h);
+
+        let rest_x = nav.right() + ISLAND_GAP;
+        let rest_w = (inner_x + inner_w - rest_x).max(0.0);
+        let can_split = bounds.w >= DIFF_MIN_WINDOW_WIDTH && rest_w >= 520.0;
+        let desired_right = inner_w * right_ratio.unwrap_or(DEFAULT_RIGHT_RATIO);
+        let side_w = desired_right
+            .clamp(DIFF_MIN_WIDTH, DIFF_MAX_WIDTH)
+            .min((rest_w - ISLAND_GAP - 280.0).max(0.0));
+
+        let (main, main_visible, review, diff_divider, diff) = match right_mode {
+            RightPaneMode::FullscreenEditor => {
+                if can_split {
+                    let rev_w = (rest_w - ISLAND_GAP - side_w).max(0.0);
+                    let rev_r = Rect::new(rest_x, top, rev_w, card_h);
+                    let div_r = Rect::new(rev_r.right(), top, ISLAND_GAP, card_h);
+                    let tools_r = Rect::new(div_r.right(), top, side_w, card_h);
+                    (Rect::default(), false, Some(rev_r), Some(div_r), Some(tools_r))
+                } else {
+                    (
+                        Rect::default(),
+                        false,
+                        Some(Rect::new(rest_x, top, rest_w, card_h)),
+                        None,
+                        None,
+                    )
+                }
+            }
+            RightPaneMode::Review => {
+                if can_split {
+                    let main_w = (rest_w - ISLAND_GAP - side_w).max(0.0);
+                    let main_r = Rect::new(rest_x, top, main_w, card_h);
+                    let div_r = Rect::new(main_r.right(), top, ISLAND_GAP, card_h);
+                    let rev_r = Rect::new(div_r.right(), top, side_w, card_h);
+                    (main_r, true, Some(rev_r), Some(div_r), None)
+                } else {
+                    (
+                        Rect::default(),
+                        false,
+                        Some(Rect::new(rest_x, top, rest_w, card_h)),
+                        None,
+                        None,
+                    )
+                }
+            }
+            RightPaneMode::Tools => {
+                if right_open && can_split {
+                    let main_w = (rest_w - ISLAND_GAP - side_w).max(0.0);
+                    let main_r = Rect::new(rest_x, top, main_w, card_h);
+                    let div_r = Rect::new(main_r.right(), top, ISLAND_GAP, card_h);
+                    let tools_r = Rect::new(div_r.right(), top, side_w, card_h);
+                    (main_r, true, None, Some(div_r), Some(tools_r))
+                } else {
+                    (Rect::new(rest_x, top, rest_w, card_h), true, None, None, None)
+                }
+            }
+        };
+
+        Self {
+            bounds,
+            nav,
+            nav_divider,
+            main,
+            main_visible,
+            review,
+            diff_divider,
+            diff,
+            status_bar,
+        }
+    }
+
+    /// 命中检测左右分栏分隔条（在 6px `ISLAND_GAP` 上加 ±2px 舒适热区）。
+    #[must_use]
+    pub fn divider_at(&self, x: f32, y: f32) -> Option<DragDivider> {
+        let slop = 2.0;
+        let nav_hit = Rect::new(
+            self.nav_divider.x - slop,
+            self.nav_divider.y,
+            self.nav_divider.w + slop * 2.0,
+            self.nav_divider.h,
+        );
+        if nav_hit.contains(x, y) {
+            return Some(DragDivider::Nav);
+        }
+        if let Some(d) = self.diff_divider {
+            let diff_hit = Rect::new(d.x - slop, d.y, d.w + slop * 2.0, d.h);
+            if diff_hit.contains(x, y) {
+                return Some(DragDivider::Diff);
+            }
+        }
+        None
+    }
+}
+
+/// 从后向前遍历命中列表，返回包含 `(x, y)` 的最上层目标。
+#[must_use]
+pub fn hit_test(regions: &[HitRegion], x: f32, y: f32) -> Option<HitTarget> {
+    regions
+        .iter()
+        .rev()
+        .find(|r| r.rect.contains(x, y))
+        .map(|r| r.target.clone())
+}

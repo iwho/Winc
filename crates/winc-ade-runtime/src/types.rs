@@ -11,6 +11,48 @@ use winc_agent::{ApprovalDecision, Backend, ElicitationResponse, PermissionMode,
 /// 最大单文件 unified diff 文本字节上限（超过则截断并标记 `truncated`）。
 pub const MAX_DIFF_BYTES: usize = 512 * 1024;
 
+/// 单个会话内存中保留的对话转录最大条数。
+pub const MAX_TRANSCRIPT_ITEMS: usize = 200;
+
+/// 单条转录文本或输出的最大 UTF-8 字节数。
+pub const MAX_TRANSCRIPT_TEXT_BYTES: usize = 64 * 1024;
+
+/// 内存对话转录条目的展示类别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscriptKind {
+    /// 用户发送的消息。
+    User,
+    /// Agent 回复正文。
+    Message,
+    /// Agent 过程说明。
+    Commentary,
+    /// 命令或测试执行。
+    Command,
+    /// 文件修改。
+    FileChange,
+    /// 工具调用。
+    Tool,
+    /// 错误信息。
+    Error,
+}
+
+/// 单个会话的一条轻量级内存转录记录。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptEntry {
+    /// 会话内唯一条目 ID（来自提供商 item ID 或本地序号）。
+    pub id: String,
+    /// 条目类别。
+    pub kind: TranscriptKind,
+    /// 主文本内容（消息、命令或工具名）。
+    pub text: String,
+    /// 可选输出或补丁摘要（有界）。
+    pub output: String,
+    /// 是否已完成。
+    pub done: bool,
+    /// 关联的改动文件路径列表。
+    pub files: Vec<String>,
+}
+
 /// 运行时操作错误。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeError {
@@ -332,19 +374,52 @@ pub fn backend_from_key(key: &str) -> Backend {
     }
 }
 
+/// 界面布局与显隐持久化偏好（随 `ade-state.json` 保存）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiPreferences {
+    /// 上次选中的项目根目录。
+    pub selected_project: Option<PathBuf>,
+    /// 上次选中的工作树路径。
+    pub selected_worktree: Option<PathBuf>,
+    /// 左侧导航卡片占窗口内宽的比例（0.0..=1.0），未设置时默认 0.15。
+    pub nav_ratio: Option<f32>,
+    /// 右侧功能区/审阅区卡片占窗口内宽的比例（0.0..=1.0），未设置时默认 0.15。
+    pub right_ratio: Option<f32>,
+    /// 右侧 Diff 卡片是否展开。
+    pub diff_open: bool,
+}
+
+impl Default for UiPreferences {
+    fn default() -> Self {
+        Self {
+            selected_project: None,
+            selected_worktree: None,
+            nav_ratio: None,
+            right_ratio: None,
+            diff_open: true,
+        }
+    }
+}
+
 /// 界面可即时拉取的只读运行时快照。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RuntimeSnapshot {
     /// 已登记项目列表。
     pub projects: Vec<ProjectRecord>,
     /// 按仓库主目录索引的 Worktree 列表缓存。
     pub worktrees: BTreeMap<PathBuf, Vec<WorktreeRecord>>,
+    /// 每个仓库在侧栏中设为可见的工作树路径列表（持久化）。
+    pub visible_worktrees: BTreeMap<PathBuf, Vec<PathBuf>>,
+    /// 已保存的界面分栏与选中偏好。
+    pub ui: UiPreferences,
     /// 全部会话记录（按更新顺序或创建顺序排列）。
     pub sessions: Vec<SessionRecord>,
     /// 当前激活会话 ID。
     pub active_session: Option<String>,
     /// 收件箱条目列表（最新在前）。
     pub inbox: Vec<InboxItem>,
+    /// 按会话 ID 索引的轻量内存对话转录缓冲。
+    pub transcripts: BTreeMap<String, Vec<TranscriptEntry>>,
     /// 最近一次 Diff 文件汇总报告。
     pub diff_report: Option<DiffReport>,
     /// 最近一次单文件只读 unified diff。
@@ -487,6 +562,15 @@ pub enum RuntimeCommand {
         /// 可选基准版本（为空时默认 `HEAD`）。
         base_ref: Option<String>,
     },
+    /// 保存某个项目在侧栏中设为可见的工作树路径列表。
+    SetVisibleWorktrees {
+        /// 仓库主目录。
+        repo: PathBuf,
+        /// 可见工作树路径列表。
+        paths: Vec<PathBuf>,
+    },
+    /// 保存界面分栏宽度、Diff 开关及选中项目/工作树偏好。
+    SaveUiPreferences(UiPreferences),
     /// 优雅停止运行时并落盘状态。
     Shutdown,
 }

@@ -213,6 +213,233 @@ pub(super) fn draw_session_usage(
     bottom + SIDEBAR_GAP
 }
 
+fn collect_quota_lines(panel: &Panel, p: &Palette) -> Vec<(String, Color)> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    let mut quotas = Vec::new();
+    for (minutes, period) in [
+        (300, t!("agent-quota-five")),
+        (10080, t!("agent-quota-week")),
+    ] {
+        let Some(limit) = panel
+            .rate_limits
+            .iter()
+            .find(|limit| limit.minutes == minutes)
+        else {
+            continue;
+        };
+        let remaining = format!("{:.0}%", limit.remaining);
+        let mut text = t!(
+            "agent-quota-remaining",
+            period = period,
+            remaining = remaining.as_str()
+        );
+        if let Some(reset) = limit.resets_at
+            && let Some((weekday, hour, minute)) = local_reset_time(reset)
+        {
+            let reset_label = if minutes == 300 {
+                format!("{hour:02}:{minute:02}")
+            } else {
+                let weekdays = [
+                    t!("agent-mon"),
+                    t!("agent-tue"),
+                    t!("agent-wed"),
+                    t!("agent-thu"),
+                    t!("agent-fri"),
+                    t!("agent-sat"),
+                    t!("agent-sun"),
+                ];
+                let (today, now_hour, now_minute) = local_reset_time(now).unwrap_or((0, 0, 0));
+                let week_end = u64::from(7 - today) * 86400
+                    - u64::from(now_hour) * 3600
+                    - u64::from(now_minute) * 60;
+                let day = weekdays[weekday as usize];
+                if reset.saturating_sub(now) >= week_end {
+                    t!("agent-next-weekday", day = day)
+                } else {
+                    day.to_owned()
+                }
+            };
+            text.push_str(&t!("agent-quota-reset", reset = reset_label.as_str()));
+        }
+        let color = if minutes == 300 && limit.remaining < 20.0 {
+            p.error
+        } else if minutes == 300 && limit.remaining < 50.0 {
+            p.warning
+        } else {
+            p.text_muted
+        };
+        quotas.push((text, color));
+    }
+    if let Some(cost) = panel.cost_summary() {
+        quotas.push((cost, p.text_muted));
+    }
+    if let Some(tier) = panel.account_tier.as_deref() {
+        quotas.push((tier.to_owned(), p.text_muted));
+    }
+    quotas
+}
+
+/// 在输入框底部发送区左侧绘制上下文用量圆环进度图标（点击可固定浮层，悬停展开详情）。
+pub(super) fn draw_usage_ring(
+    app: &App,
+    frame: &mut Frame<'_>,
+    panel: &mut Panel,
+    rect: Rect,
+) {
+    let p = &*app.palette;
+    let (mx, my) = app.mouse();
+    let hovered = app.cursor_inside() && rect.contains(mx, my);
+    draw_button(frame, p, rect, rect, hovered, panel.usage_popover_open);
+    let summary = panel.token_summary();
+    let fraction = summary
+        .as_ref()
+        .and_then(|(_, f)| *f)
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let ring_color = if fraction > 0.90 {
+        p.error
+    } else if fraction > 0.70 {
+        p.warning
+    } else if fraction > 0.0 {
+        p.text
+    } else {
+        p.text_muted
+    };
+    let (cx, cy) = center(rect);
+    let radius = 6.2;
+    let track = [Stroke::Arc(cx, cy, radius, 0.0, std::f32::consts::TAU)];
+    frame.stroke(&track, 1.8, p.border.alpha(0.75), rect);
+    if fraction > 0.01 {
+        let start = -std::f32::consts::FRAC_PI_2;
+        let end = start + std::f32::consts::TAU * fraction;
+        let arc = [Stroke::Arc(cx, cy, radius, start, end)];
+        frame.stroke(&arc, 2.0, ring_color, rect);
+    }
+    panel.hits.push((rect, Hit::ToggleUsagePopover));
+}
+
+/// 在圆环进度图标上方绘制上下文用量详情卡片（token 数、进度条、重置时间、费用与压缩按钮）。
+pub(super) fn draw_usage_popover(
+    app: &App,
+    frame: &mut Frame<'_>,
+    panel: &mut Panel,
+    body: Rect,
+    anchor: Rect,
+) {
+    let p = &*app.palette;
+    let summary = panel.token_summary();
+    let fraction = summary.as_ref().and_then(|(_, f)| *f);
+    let quotas = collect_quota_lines(panel, p);
+    let can_compact = panel.can_compact();
+    let compacting = panel.compacting();
+    let show_compact = compacting || panel.supports_compact();
+    let pad = 12.0;
+    let width = 300.0_f32.min((body.w - 8.0).max(180.0));
+    let bar_h = 5.0;
+    let header_h = 22.0;
+    let line_h = 18.0;
+    let compact_h = if show_compact { 26.0 + 8.0 } else { 0.0 };
+    let hint_h = 18.0;
+    let quotas_h = quotas.len() as f32 * line_h + if quotas.is_empty() { 0.0 } else { 6.0 };
+    let height = pad * 2.0 + header_h + 8.0 + bar_h + 10.0 + hint_h + quotas_h + compact_h;
+    let x = (anchor.right() - width).clamp(body.x, (body.right() - width).max(body.x));
+    let y = (anchor.y - BUTTON_GAP - height).max(body.y);
+    let card = Rect::new(x, y, width, height);
+    panel.usage_popover_rect = card;
+    surface(frame, card, p.popup_bg, p.border, RADIUS_ROW + 6.0, body);
+
+    let inner_x = card.x + pad;
+    let inner_w = (card.w - pad * 2.0).max(0.0);
+    let mut cy = card.y + pad;
+
+    // 标题行：「上下文」 + token 用量（如 372.8k/1M (36%)）
+    let header = Rect::new(inner_x, cy, inner_w, header_h);
+    let title = "上下文";
+    ui_text(frame, app, header.x, header, title, p.text, card);
+    if let Some((label, _)) = &summary {
+        let lw = frame.measure_compat(AgentFont::Ui, app.fonts.ui_small, label);
+        ui_text_small(
+            frame,
+            app,
+            (header.right() - lw).max(header.x + 56.0),
+            header,
+            label,
+            p.text_muted,
+            card,
+        );
+    }
+    cy += header_h + 8.0;
+
+    // 圆角进度条
+    let track = Rect::new(inner_x, cy, inner_w, bar_h);
+    frame.rect_clipped(track, bar_h * 0.5, p.switch_off, card);
+    let fill_frac = fraction.unwrap_or(0.0).clamp(0.0, 1.0);
+    let fill_color = if fill_frac > 0.90 {
+        p.error
+    } else if fill_frac > 0.70 {
+        p.warning
+    } else {
+        p.text
+    };
+    if fill_frac > 0.005 {
+        frame.rect_clipped(
+            Rect::new(track.x, track.y, (track.w * fill_frac).max(bar_h), bar_h),
+            bar_h * 0.5,
+            fill_color,
+            card,
+        );
+    }
+    cy += bar_h + 10.0;
+
+    let hint = if summary.is_some() {
+        "根据上一次响应的估算值"
+    } else {
+        "尚无上下文用量数据"
+    };
+    let hint_rect = Rect::new(inner_x, cy, inner_w, hint_h);
+    ui_text_small(frame, app, hint_rect.x, hint_rect, hint, p.text_dim, card);
+    cy += hint_h;
+
+    if !quotas.is_empty() {
+        cy += 6.0;
+        for (text, color) in quotas {
+            let row = Rect::new(inner_x, cy, inner_w, line_h);
+            let clipped = ellipsize(frame, &text, app.fonts.ui_small, inner_w);
+            ui_text_small(frame, app, row.x, row, &clipped, color, card);
+            cy += line_h;
+        }
+    }
+
+    if show_compact {
+        cy += 8.0;
+        let compact_label = if compacting {
+            t!("agent-compacting")
+        } else {
+            t!("agent-compact")
+        };
+        let btn_w = button_width(app, frame, compact_label).min(inner_w);
+        let btn = Rect::new(card.right() - pad - btn_w, cy, btn_w, 26.0);
+        let mut actions = Actions {
+            app,
+            frame,
+            hits: &mut panel.hits,
+        };
+        if fill_frac > 0.70 {
+            actions.alert_button(
+                btn,
+                compact_label,
+                Hit::Compact,
+                can_compact,
+                if fill_frac > 0.90 { p.error } else { p.warning },
+            );
+        } else {
+            actions.button(btn, compact_label, Hit::Compact, false, can_compact);
+        }
+    }
+}
+
 pub(super) fn draw_status(
     app: &App,
     frame: &mut Frame<'_>,

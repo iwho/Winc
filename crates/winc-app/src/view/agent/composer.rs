@@ -61,6 +61,7 @@ pub(super) struct ComposerLayout {
     pub(super) send: Rect,
     pub(super) focused: bool,
     pub(super) worktree_button: Option<Rect>,
+    pub(super) usage_ring: Option<Rect>,
 }
 
 pub(super) fn draw_composer(
@@ -173,7 +174,17 @@ pub(super) fn draw_composer(
     } else {
         t!("agent-follow-up")
     };
+    let in_shell = app.shell.is_some();
     let follow_up_end = if can_review { changes.x } else { send.x };
+    let usage_ring = in_shell.then(|| {
+        Rect::new(
+            follow_up_end - BUTTON_GAP - BUTTON_SMALL,
+            footer.y,
+            BUTTON_SMALL,
+            footer.h,
+        )
+    });
+    let follow_up_end = usage_ring.map_or(follow_up_end, |r| r.x);
     let bubble_gutter = 18.0;
     let follow_up_w = if panel.has_follow_up() {
         (button_width(app, frame, follow_up_label) + bubble_gutter)
@@ -306,6 +317,9 @@ pub(super) fn draw_composer(
     );
     if has_models {
         draw_session_controls(app, frame, panel, model_control, &model_text);
+    }
+    if let Some(ring) = usage_ring {
+        super::status::draw_usage_ring(app, frame, panel, ring);
     }
     p0::draw_images_strip(app, frame, panel, images_area, composer);
     if queue_count > 0 {
@@ -525,7 +539,7 @@ pub(super) fn draw_composer(
     );
     let chat_end = queue.y - STATUS_TOP_GAP;
     let area = Rect::new(body.x, top, body.w, (chat_end - top).max(0.0));
-    if panel.token_summary().is_some() || panel.account_tier.is_some() {
+    if app.shell.is_none() && (panel.token_summary().is_some() || panel.account_tier.is_some()) {
         frame.rect_clipped_compat(
             Rect::new(body.x, top - SIDEBAR_LIST_GAP, body.w, 1.0),
             p.border.alpha(0.55),
@@ -540,5 +554,6 @@ pub(super) fn draw_composer(
         permission,
         focused,
         worktree_button,
+        usage_ring,
     }
 }

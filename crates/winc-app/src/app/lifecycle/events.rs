@@ -409,7 +409,8 @@ impl App {
         {
             self.rescale_window(*scale_factor, inner_size_writer.clone());
         }
-        // 宿主兜底窗口关闭、重绘、移动与缩放，其余事件先交由反转控制外壳判定。
+        // 宿主兜底窗口关闭、重绘、移动与缩放；挂载了原生 `winc-agent` 时，中心主区的
+        // 指针、滚轮、拖拽以及聚焦时的键盘/IME 直接交给宿主 `App` 原生路径处理，保留全部功能。
         if self.shell.is_some()
             && !matches!(
                 event,
@@ -419,10 +420,84 @@ impl App {
                     | WindowEvent::Resized(_)
                     | WindowEvent::ScaleFactorChanged { .. }
             )
-            && self.with_shell(|shell, ctx| shell.on_window_event(ctx, &event))
-                == Some(crate::shell::EventFlow::Handled)
         {
-            return;
+            let in_rect = |rect: Option<Rect>, x: f32, y: f32| rect.is_some_and(|r| r.contains(x, y));
+            let (mx, my) = self.pointer.mouse;
+            let in_native_rect = in_rect(self.shell_meta.agent_rect, mx, my)
+                || in_rect(self.shell_meta.editor_rect, mx, my)
+                || in_rect(self.shell_meta.tools_rect, mx, my);
+            let native_dragging = !matches!(self.pointer.drag, Drag::None);
+            let capturing = self.shell_meta.capturing_pointer;
+            let has_any_native = self.shell_meta.agent_rect.is_some()
+                || self.shell_meta.editor_rect.is_some()
+                || self.shell_meta.tools_rect.is_some();
+            let route_to_native = !capturing
+                && has_any_native
+                && match &event {
+                    WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) => {
+                        matches!(
+                            self.focus,
+                            Focus::Agent
+                                | Focus::Editor
+                                | Focus::Tree
+                                | Focus::GlobalQuery
+                                | Focus::GlobalReplace
+                                | Focus::Search
+                                | Focus::Replace
+                                | Focus::CommitMessage
+                        )
+                    }
+                    WindowEvent::MouseInput {
+                        state: ElementState::Pressed,
+                        ..
+                    }
+                    | WindowEvent::MouseWheel { .. }
+                    | WindowEvent::DroppedFile(_) => in_native_rect,
+                    WindowEvent::MouseInput {
+                        state: ElementState::Released,
+                        ..
+                    } => native_dragging || in_native_rect,
+                    WindowEvent::CursorMoved { position, .. } => {
+                        let scale = self
+                            .frame
+                            .renderer
+                            .as_ref()
+                            .map_or(1.0, |renderer| renderer.scale());
+                        let (x, y) = (position.x as f32 / scale, position.y as f32 / scale);
+                        let now_in = in_rect(self.shell_meta.agent_rect, x, y)
+                            || in_rect(self.shell_meta.editor_rect, x, y)
+                            || in_rect(self.shell_meta.tools_rect, x, y);
+                        native_dragging || now_in
+                    }
+                    _ => false,
+                };
+            if route_to_native {
+                self.apply_shell_layout();
+            }
+            if !route_to_native
+                && self.with_shell(|shell, ctx| shell.on_window_event(ctx, &event))
+                    == Some(crate::shell::EventFlow::Handled)
+            {
+                if matches!(
+                    event,
+                    WindowEvent::MouseInput { .. } | WindowEvent::CursorMoved { .. }
+                ) {
+                    let prev_cursor = self.shell_meta.cursor_icon;
+                    self.refresh_shell_meta((self.layout.window.w, self.layout.window.h));
+                    #[cfg(windows)]
+                    self.sync_window_input();
+                    if self.shell_meta.cursor_icon != prev_cursor
+                        && let Some(window) = &self.window.handle
+                    {
+                        window.set_cursor(
+                            self.shell_meta
+                                .cursor_icon
+                                .unwrap_or(winit::window::CursorIcon::Default),
+                        );
+                    }
+                }
+                return;
+            }
         }
         match event {
             WindowEvent::CloseRequested => self.request_close_window(),
@@ -583,7 +658,38 @@ impl App {
                     .renderer
                     .as_ref()
                     .map_or(1.0, |renderer| renderer.scale());
-                self.on_mouse_move(position.x as f32 / scale, position.y as f32 / scale);
+                let (x, y) = (position.x as f32 / scale, position.y as f32 / scale);
+                if self.shell.is_some() {
+                    self.pointer.mouse = (x, y);
+                    let in_agent = self
+                        .shell_meta
+                        .agent_rect
+                        .is_some_and(|r| r.contains(x, y));
+                    let agent_dragging = matches!(
+                        self.pointer.drag,
+                        Drag::AgentText | Drag::AgentTableScrollbar { .. } | Drag::AgentPet(_)
+                    );
+                    if in_agent || agent_dragging {
+                        self.on_mouse_move(x, y);
+                    } else {
+                        let icon = if self.window_control_at(x, y).is_some() {
+                            CursorIcon::Default
+                        } else {
+                            self.shell_meta.cursor_icon.unwrap_or(CursorIcon::Default)
+                        };
+                        if self.pointer.cursor_icon != icon {
+                            self.pointer.cursor_icon = icon;
+                            if let Some(window) = &self.window.handle {
+                                window.set_cursor(icon);
+                            }
+                        }
+                        if self.window.controls {
+                            self.request_redraw();
+                        }
+                    }
+                } else {
+                    self.on_mouse_move(x, y);
+                }
             }
             WindowEvent::CursorLeft { .. } => self.cursor_left(),
             WindowEvent::MouseInput {
@@ -723,7 +829,17 @@ impl App {
                 self.with_shell(|shell, ctx| shell.on_wake(ctx));
             }
             UserEvent::ThemeImportReady => self.finish_theme_import(),
-            UserEvent::Picked(kind, path) => self.on_picked(kind, path),
+            UserEvent::Picked(kind, path) => {
+                if self.shell.is_some() && matches!(kind, crate::app::workspace::files::Pick::OpenFolder) {
+                    #[cfg(windows)]
+                    if let Some(window) = self.window.handle.as_deref() {
+                        crate::windows::restore_after_file_dialog(window);
+                    }
+                    self.with_shell(|shell, ctx| shell.on_folder_picked(ctx, path));
+                } else {
+                    self.on_picked(kind, path);
+                }
+            }
             UserEvent::ProjectIconSaved(result) => self.project_icon_saved(result),
             UserEvent::BrowserOpened(result, dirty) => self.browser_opened(result, dirty),
             #[cfg(all(unix, not(target_os = "macos")))]

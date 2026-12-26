@@ -348,7 +348,12 @@ impl App {
             } else {
                 self.preview_path(path);
             }
-            self.set_focus(Focus::Tree);
+            if self.shell.is_some() {
+                self.notify_shell_file_opened(crate::shell::ShellFileOpenSource::Tools);
+                self.set_focus(Focus::Editor);
+            } else {
+                self.set_focus(Focus::Tree);
+            }
         }
     }
 

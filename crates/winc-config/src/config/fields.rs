@@ -710,6 +710,25 @@ const AGENT: &[Field] = &[
                 .map(|secs| Json::Number(secs as f64))
         },
     },
+    Field {
+        key: "contentMaxWidth",
+        hint: Hint::Number,
+        read: |config, value, name, problems| {
+            let label = t!("settings-agent-content-max-width");
+            config.agent_content_max_width = read_u64(
+                value,
+                name,
+                Config::AGENT_CONTENT_MAX_WIDTH_RANGE,
+                label,
+                problems,
+            );
+        },
+        write: |config| {
+            config
+                .agent_content_max_width
+                .map(|width| Json::Number(width as f64))
+        },
+    },
     string_field!("executable", agent_executable),
 ];
 

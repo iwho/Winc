@@ -574,6 +574,7 @@ impl SettingsPage {
                         S::AgentExpandProcess,
                         S::AgentUserMessagePreviewLines,
                         S::AgentStallTimeout,
+                        S::AgentContentMaxWidth,
                         S::AgentShowPet,
                     ],
                 ),
@@ -902,7 +903,8 @@ impl Setting {
             | S::HarnessMaxTokens
             | S::HarnessExecutable
             | S::HarnessDir
-            | S::AgentStallTimeout => SettingsPage::Modules,
+            | S::AgentStallTimeout
+            | S::AgentContentMaxWidth => SettingsPage::Modules,
             S::DebugAdapter(_) => SettingsPage::Debug,
             S::RemoteRememberPasswords | S::RemoteGitIdentity => SettingsPage::Remote,
             S::RemoteServerDir

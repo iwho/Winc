@@ -18,9 +18,11 @@ pub use transport::{
 };
 pub use types::{
     DiffChange, DiffFileSummary, DiffReport, FileDiff, InboxItem, InboxKind, InboxState,
-    MAX_DIFF_BYTES, ProjectRecord, RuntimeCommand, RuntimeError, RuntimeEvent, RuntimeSnapshot,
-    SessionRecord, SessionStatus, WorktreeCheckSummary, WorktreeRecord, backend_from_key,
+    MAX_DIFF_BYTES, MAX_TRANSCRIPT_ITEMS, MAX_TRANSCRIPT_TEXT_BYTES, ProjectRecord, RuntimeCommand,
+    RuntimeError, RuntimeEvent, RuntimeSnapshot, SessionRecord, SessionStatus, TranscriptEntry,
+    TranscriptKind, UiPreferences, WorktreeCheckSummary, WorktreeRecord, backend_from_key,
 };
+pub use winc_agent::{ApprovalDecision, Backend, ElicitationResponse, PermissionMode, TurnStatus};
 
 /// 面向外壳层的运行时客户端封装。
 pub struct RuntimeClient {

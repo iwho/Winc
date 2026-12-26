@@ -136,6 +136,12 @@ impl App {
                     .unwrap_or(Config::AGENT_STALL_TIMEOUT) as f32,
                 Config::AGENT_STALL_TIMEOUT_RANGE,
             ),
+            Setting::AgentContentMaxWidth => (
+                self.config
+                    .agent_content_max_width
+                    .unwrap_or(Config::AGENT_CONTENT_MAX_WIDTH) as f32,
+                Config::AGENT_CONTENT_MAX_WIDTH_RANGE,
+            ),
             Setting::GitScanDepth => (
                 self.repository_scan_depth() as f32,
                 Config::REPOSITORY_SCAN_DEPTH_RANGE,
@@ -158,6 +164,9 @@ impl App {
             Setting::MaxTabs if value == 0.0 => t!("settings-max-tabs-unlimited").to_owned(),
             Setting::AgentStallTimeout if value == 0.0 => {
                 t!("settings-agent-stall-timeout-off").to_owned()
+            }
+            Setting::AgentContentMaxWidth if value == 0.0 => {
+                t!("settings-agent-content-max-width-unlimited").to_owned()
             }
             _ => format!("{value:.0}"),
         };
@@ -271,6 +280,16 @@ impl App {
                         .unwrap_or(Config::AGENT_STALL_TIMEOUT),
                     AGENT_STALL_TIMEOUT_STEP,
                     Config::AGENT_STALL_TIMEOUT_RANGE,
+                    up,
+                ));
+            }
+            Setting::AgentContentMaxWidth => {
+                self.config.agent_content_max_width = Some(step_u64(
+                    self.config
+                        .agent_content_max_width
+                        .unwrap_or(Config::AGENT_CONTENT_MAX_WIDTH),
+                    40,
+                    Config::AGENT_CONTENT_MAX_WIDTH_RANGE,
                     up,
                 ));
             }

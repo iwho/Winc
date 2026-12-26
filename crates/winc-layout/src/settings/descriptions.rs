@@ -40,6 +40,7 @@ impl Setting {
             Setting::HarnessExecutable => Some(t!("settings-harness-executable-desc")),
             Setting::HarnessDir => Some(t!("settings-harness-dir-desc")),
             Setting::AgentStallTimeout => Some(t!("settings-agent-stall-timeout-desc")),
+            Setting::AgentContentMaxWidth => Some(t!("settings-agent-content-max-width-desc")),
             Setting::SystemTitleBar => Some(t!("settings-system-title-bar-desc")),
             Setting::Zoom => Some(t!("settings-ui-zoom-desc")),
             Setting::AutoSave => Some(t!("settings-auto-save-desc")),

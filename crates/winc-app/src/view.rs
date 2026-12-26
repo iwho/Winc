@@ -242,6 +242,27 @@ fn draw_contents(app: &mut App, frame: &mut Frame<'_>) {
         }
         let bounds = app.layout.window;
         app.shell_draw(frame, bounds);
+        app.apply_shell_layout();
+        if app.shell_meta.tools_rect.is_some() {
+            draw_sidebar(app, frame);
+        }
+        let editor_top_bar = app.layout.top_bar;
+        if app.shell_meta.editor_rect.is_some() {
+            draw_pane(app, frame, true);
+        }
+        if let Some(agent_rect) = app.shell_meta.agent_rect {
+            app.layout.top_bar = Rect::new(agent_rect.x, agent_rect.y, agent_rect.w, TOP_BAR);
+            if let Some(panel) = &mut app.agent {
+                panel.rects.body = agent_rect;
+                panel.rects.divider = Rect::default();
+                panel.shown = true;
+            }
+            agent::draw(app, frame);
+        } else if let Some(panel) = &mut app.agent {
+            panel.rects.body = Rect::default();
+            panel.rects.divider = Rect::default();
+        }
+        app.layout.top_bar = editor_top_bar;
         draw_window_controls(app, frame);
         return;
     }

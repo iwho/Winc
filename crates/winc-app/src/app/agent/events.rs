@@ -21,11 +21,15 @@ impl Panel {
                     }
                     self.error = None;
                     self.opening = None;
+                    self.pending_new_session = false;
                     self.auto_resume_request = None;
                     self.catalog_reset_pending();
                 } else {
                     if !self.in_follow_up() {
-                        if let Some(selected) = self.selected.clone() {
+                        if self.pending_new_session {
+                            self.pending_new_session = false;
+                            self.new_conversation(false);
+                        } else if let Some(selected) = self.selected.clone() {
                             self.choose(selected);
                             self.auto_resume_request = self
                                 .opening

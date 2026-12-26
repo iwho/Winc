@@ -62,7 +62,7 @@ pub fn link_badge(
     );
 }
 
-/// 绘制小号目录图标，约 12×10，以 `(cx, cy)` 为中心：合上的 [`folder`] 按宽度缩小，线条和小号
+/// 绘制小号目录图标，约 12×10，以 `(cx, cy)` 为中心：合上的 `folder` 按宽度缩小，线条和小号
 /// 分支图标一样细，用于侧栏小号文字旁。
 pub fn folder_small(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rect) {
     const WIDTH: f32 = 1.25;

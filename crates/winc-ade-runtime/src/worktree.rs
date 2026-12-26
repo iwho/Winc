@@ -36,6 +36,22 @@ fn map_worktree(wt: Worktree) -> WorktreeRecord {
     }
 }
 
+/// 如果 `path` 是某个 Git 仓库的附属工作树，返回该仓库的主工作树路径；否则原样返回 `path`。
+#[must_use]
+pub fn resolve_repo_root(path: &Path) -> PathBuf {
+    let Ok(git) = locate_git() else {
+        return path.to_path_buf();
+    };
+    let cancel = Cancel::default();
+    let Ok(list) = git.worktrees(path, &cancel) else {
+        return path.to_path_buf();
+    };
+    // `git worktree list --porcelain` 第一条总是主工作树。
+    list.into_iter()
+        .next()
+        .map_or_else(|| path.to_path_buf(), |main| main.path)
+}
+
 /// 列出仓库下的全部工作树。
 ///
 /// # Errors

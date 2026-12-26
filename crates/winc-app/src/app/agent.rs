@@ -41,6 +41,8 @@ const ESTIMATED_HEIGHT: f32 = 52.0;
 const MAX_BODY: usize = winc_agent::MAX_PROMPT;
 const MAX_OUTPUT: usize = 24 * 1024;
 const PARKED_PROVIDER_GRACE: Duration = Duration::from_secs(30);
+/// ADE 模式下停放工作区会话的空闲保活时长（30 分钟），优先保证切换工作区秒开不重连。
+const SHELL_PARKED_PROVIDER_GRACE: Duration = Duration::from_secs(30 * 60);
 
 pub(crate) const PROCESS_ROW: f32 = 28.0;
 const PROCESS_COLLAPSE: Duration = Duration::from_millis(300);
@@ -94,6 +96,15 @@ pub(crate) struct AgentNotification {
     pub(crate) backend: Backend,
 }
 
+fn backend_from_key(key: &str) -> Backend {
+    match key {
+        "claude" => Backend::Claude,
+        "antigravity" => Backend::Antigravity,
+        "opencode" => Backend::OpenCode,
+        _ => Backend::Codex,
+    }
+}
+
 /// 一个工作树停放期间保留的 Agent 界面。
 ///
 /// 面板中的会话、草稿和审批保持原样；非活动且空闲一段时间后的 provider 会被释放，正在执行的
@@ -107,7 +118,12 @@ pub(crate) struct WorktreeAgentContext {
 }
 
 impl WorktreeAgentContext {
+    #[cfg(test)]
     fn release_expired_idle_provider(&mut self, now: Instant) {
+        self.release_expired_idle_provider_with_grace(now, PARKED_PROVIDER_GRACE);
+    }
+
+    fn release_expired_idle_provider_with_grace(&mut self, now: Instant, grace: Duration) {
         for (panel, idle) in [
             (&mut self.primary, &mut self.idle_since),
             (&mut self.secondary, &mut self.secondary_idle_since),
@@ -115,20 +131,23 @@ impl WorktreeAgentContext {
             let Some(panel) = panel else { continue };
             if panel.provider.is_none() || panel.any_active() {
                 *idle = None;
-            } else if now.saturating_duration_since(*idle.get_or_insert(now))
-                >= PARKED_PROVIDER_GRACE
-            {
+            } else if now.saturating_duration_since(*idle.get_or_insert(now)) >= grace {
                 panel.provider = None;
                 *idle = None;
             }
         }
     }
 
+    #[cfg(test)]
     fn next_provider_release(&self) -> Option<Instant> {
+        self.next_provider_release_with_grace(PARKED_PROVIDER_GRACE)
+    }
+
+    fn next_provider_release_with_grace(&self, grace: Duration) -> Option<Instant> {
         [self.idle_since, self.secondary_idle_since]
             .into_iter()
             .flatten()
-            .map(|idle| idle + PARKED_PROVIDER_GRACE)
+            .map(|idle| idle + grace)
             .min()
     }
 
@@ -269,9 +288,18 @@ impl App {
         }
     }
 
+    fn parked_provider_grace(&self) -> Duration {
+        if self.shell.is_some() {
+            SHELL_PARKED_PROVIDER_GRACE
+        } else {
+            PARKED_PROVIDER_GRACE
+        }
+    }
+
     /// 把一个工作树的 Agent 面板停放到窗口内；空闲连接保留一段宽限期后再释放。
     pub(crate) fn park_agent_context(&mut self, root: PathBuf, mut context: WorktreeAgentContext) {
-        context.release_expired_idle_provider(Instant::now());
+        let grace = self.parked_provider_grace();
+        context.release_expired_idle_provider_with_grace(Instant::now(), grace);
         self.worktree_agents.insert(root, context);
     }
 
@@ -290,12 +318,18 @@ impl App {
             let mut panel = Box::new(Panel::new());
             panel.shown = shown;
             panel.backend = backend;
+            if self.shell.is_some() {
+                panel.workspace_root = Some(target.to_path_buf());
+                panel.selected_worktree = Some(target.to_path_buf());
+            }
             self.agent = Some(panel);
         }
-        if self
-            .agent
-            .as_deref()
-            .is_some_and(|panel| panel.provider.is_none() && panel.shown)
+        // ADE 模式下交由 mount_shell_agent 统一先初始化乐观 Tab 再按需连接，避免竞态重连到旧工作区。
+        if self.shell.is_none()
+            && self
+                .agent
+                .as_deref()
+                .is_some_and(|panel| panel.provider.is_none() && panel.shown)
         {
             self.connect_agent();
         }
@@ -414,7 +448,14 @@ impl App {
                 panel.poll_follow_up();
                 panel.limit_transcripts();
             }
-            context.release_expired_idle_provider(Instant::now());
+            context.release_expired_idle_provider_with_grace(
+                Instant::now(),
+                if self.shell.is_some() {
+                    SHELL_PARKED_PROVIDER_GRACE
+                } else {
+                    PARKED_PROVIDER_GRACE
+                },
+            );
             status_changed |= context.state() != previous;
         }
         if status_changed {
@@ -524,6 +565,12 @@ impl App {
     }
 
     pub(crate) fn set_agent_parallel(&mut self, parallel: bool) {
+        // ADE 外壳下允许同一工作区无限并行多会话，多写控制交由用户自行管理。
+        let parallel = if self.shell.is_some() {
+            false
+        } else {
+            parallel
+        };
         let mut redraw = false;
         for panel in self.agent.iter_mut().chain(&mut self.agent_split.peer) {
             if panel.workspace_parallel != parallel {
@@ -606,13 +653,240 @@ impl App {
         self.request_redraw();
     }
 
+    /// 供反转控制外壳（如 `winc-ade`）将原生 `winc-agent` 面板完整挂载到指定工作树，
+    /// 保留原有会话、流式输出、审批、附件、记忆召回、历史与全部功能。
+    pub(in crate::app) fn mount_shell_agent(&mut self, worktree: PathBuf, backend_key: Option<&str>) {
+        if !self.agent_enabled() {
+            return;
+        }
+        let requested_backend = backend_key.map(|key| match key {
+            "claude" => Backend::Claude,
+            "antigravity" => Backend::Antigravity,
+            "opencode" => Backend::OpenCode,
+            _ => Backend::Codex,
+        });
+        let same_ws = self
+            .agent
+            .as_ref()
+            .is_some_and(|p| p.workspace_root.as_ref() == Some(&worktree));
+        let template = requested_backend.map(|b| (true, b)).or_else(|| {
+            self.agent
+                .as_ref()
+                .map(|p| (p.shown, p.backend))
+        });
+        if !same_ws {
+            if let Some(prev_root) = self
+                .agent
+                .as_ref()
+                .and_then(|p| p.workspace_root.clone())
+                && self.agent.is_some()
+            {
+                let ctx = self.take_agent_context();
+                self.park_agent_context(prev_root, ctx);
+            }
+            self.restore_agent_context(&worktree, template);
+        }
+        let panel = self.agent.get_or_insert_with(|| Box::new(Panel::new()));
+        let backend_changed = requested_backend.is_some_and(|b| panel.backend != b);
+        if let Some(backend) = requested_backend {
+            panel.backend = backend;
+        }
+        let root_mismatch = panel.workspace_root.as_ref() != Some(&worktree);
+        panel.workspace_root = Some(worktree.clone());
+        panel.selected_worktree = Some(worktree.clone());
+        panel.standalone = false;
+        panel.shown = true;
+        panel.permissions = self.state.agent_permissions;
+        panel.apply_saved_preferences(&self.state);
+        let needs_connect = root_mismatch || backend_changed || panel.provider.is_none();
+        // 先立即初始化乐观会话 Tab，再启动连接；切换回已保活工作树时直接秒开，绝不重连。
+        if needs_connect && panel.conversations.is_empty() && !panel.pending_new_session {
+            panel.selected = None;
+            panel.pending_session_order = Some(next_global_session_order());
+            panel.pending_new_session = true;
+        }
+        // 先同步经典 Winc 右侧功能栏（文件树 / 全局搜索 / Git 提交）到当前工作树，
+        // 确保后续 connect_agent 看到的是目标工作树而非上一个工作树。
+        if self.editor.workspace.as_ref().map(|w| w.root.as_path()) != Some(worktree.as_path()) {
+            self.register_exclude(&worktree);
+            let opened = match self.link.proxy {
+                Some(_) => self.editor.open_folder_later(&worktree),
+                None => self.editor.open_folder(&worktree),
+            };
+            if opened.is_ok() {
+                self.reset_folder_views();
+                self.watch_folder();
+                self.panels.sidebar.visible = true;
+            }
+        }
+        if needs_connect {
+            self.connect_agent();
+        }
+        self.focus = Focus::Agent;
+        self.reset_blink();
+        self.request_redraw();
+    }
+
+    /// 供反转控制外壳隐藏原生 `winc-agent` 面板（后台任务继续运行）。
+    pub(in crate::app) fn hide_shell_agent(&mut self) {
+        if let Some(panel) = &mut self.agent {
+            panel.shown = false;
+            panel.rects = PanelRects::default();
+            panel.permissions_open = false;
+            panel.worktree_open = false;
+            panel.hide_scrollbar();
+        }
+        self.agent_pet.hide();
+        if self.focus == Focus::Agent {
+            self.focus = Focus::Editor;
+            self.ime.field_preedit.clear();
+        }
+    }
+
+    /// 供反转控制外壳将焦点从原生 `winc-agent` 面板移开（例如点击左侧搜索框）。
+    pub(in crate::app) fn blur_shell_agent(&mut self) {
+        if self.focus == Focus::Agent {
+            self.focus = Focus::Editor;
+            self.ime.field_preedit.clear();
+        }
+    }
+
+    /// 供反转控制外壳在指定工作树下切换到指定后端与会话。
+    pub(in crate::app) fn open_shell_session(
+        &mut self,
+        worktree: PathBuf,
+        backend_key: &str,
+        session_id: String,
+    ) {
+        self.mount_shell_agent(worktree, Some(backend_key));
+        if let Some(panel) = &mut self.agent {
+            panel.pending_retry = None;
+            panel.client_picker_open = false;
+            panel.choose(session_id);
+        }
+        self.request_redraw();
+    }
+
+    /// 供反转控制外壳在指定工作树下使用指定客户端新建会话（允许与已有会话并行）。
+    pub(in crate::app) fn new_shell_session(&mut self, worktree: PathBuf, backend_key: &str) {
+        let backend = backend_from_key(backend_key);
+        let same_ws = self
+            .agent
+            .as_ref()
+            .is_some_and(|p| p.workspace_root.as_ref() == Some(&worktree));
+        if !same_ws {
+            self.mount_shell_agent(worktree, Some(backend_key));
+            if let Some(panel) = &mut self.agent {
+                if panel.connection == Connection::Ready {
+                    panel.pending_retry = None;
+                    panel.new_conversation(false);
+                } else {
+                    panel.pending_new_session = true;
+                }
+            }
+            self.request_redraw();
+            return;
+        }
+        self.start_new_session_with_backend(backend);
+    }
+
+    /// 供反转控制外壳关闭指定工作树下的单个会话标签。
+    pub(in crate::app) fn close_shell_session(
+        &mut self,
+        worktree: PathBuf,
+        backend_key: &str,
+        session_id: &str,
+    ) {
+        let backend = backend_from_key(backend_key);
+        let is_current = self
+            .agent
+            .as_ref()
+            .is_some_and(|p| p.workspace_root.as_ref() == Some(&worktree));
+        if is_current {
+            let neighbor = self
+                .agent
+                .as_mut()
+                .and_then(|panel| panel.remove_session_tab(backend, session_id));
+            if let Some((next_backend, next_id)) = neighbor {
+                self.choose_agent_backend(next_backend);
+                if let Some(panel) = &mut self.agent {
+                    panel.choose(next_id);
+                }
+            }
+            self.request_redraw();
+            return;
+        }
+        if let Some(ctx) = self.worktree_agents.get_mut(&worktree)
+            && let Some(panel) = ctx.primary.as_mut()
+        {
+            let _ = panel.remove_session_tab(backend, session_id);
+            self.request_redraw();
+        }
+    }
+
+    /// 收集所有工作树（当前挂载与已停放）下原生 `winc-agent` 的会话摘要，供左侧导航栏只读展示。
+    pub(in crate::app) fn collect_shell_agent_sessions(&self) -> Vec<crate::shell::ShellAgentSession> {
+        let mut out = Vec::new();
+        let push_panel = |panel: &Panel, wt: &Path, is_active_ws: bool, out: &mut Vec<crate::shell::ShellAgentSession>| {
+            for item in panel.session_tabs() {
+                out.push(crate::shell::ShellAgentSession {
+                    worktree: wt.to_path_buf(),
+                    backend_key: item.backend.key(),
+                    id: item.id,
+                    title: item.title,
+                    active: is_active_ws && item.active,
+                    running: item.running,
+                    waiting: item.waiting,
+                    failed: item.failed,
+                    order: item.order,
+                });
+            }
+        };
+        if let Some(panel) = self.agent.as_deref()
+            && let Some(wt) = panel.workspace_root.as_deref()
+        {
+            push_panel(panel, wt, true, &mut out);
+        }
+        for (wt, ctx) in &self.worktree_agents {
+            if let Some(panel) = ctx.primary.as_deref() {
+                push_panel(panel, wt, false, &mut out);
+            }
+        }
+        out
+    }
+
+    fn start_new_session_with_backend(&mut self, backend: Backend) {
+        self.choose_agent_backend(backend);
+        if let Some(panel) = &mut self.agent {
+            panel.client_picker_open = false;
+            panel.pending_retry = None;
+            panel.selected = None;
+            panel.pending_session_order = Some(next_global_session_order());
+            panel.pending_new_session = true;
+            panel.show_tab(Tab::Chat);
+            if panel.connection == Connection::Ready && panel.opening.is_none() {
+                panel.pending_new_session = false;
+                panel.new_conversation(false);
+            }
+        }
+        self.focus = Focus::Agent;
+        self.request_redraw();
+    }
+
     fn connect_agent(&mut self) {
         self.persist_agent_preferences();
-        let workspace_root = self
-            .editor
-            .workspace
-            .as_ref()
-            .map(|workspace| workspace.root.clone());
+        // ADE 模式下以 panel.workspace_root 为准，绝不误用尚未切换完的 self.editor.workspace。
+        let workspace_root = if self.shell.is_some() {
+            self.agent
+                .as_ref()
+                .and_then(|p| p.workspace_root.clone())
+                .or_else(|| self.editor.workspace.as_ref().map(|w| w.root.clone()))
+        } else {
+            self.editor
+                .workspace
+                .as_ref()
+                .map(|workspace| workspace.root.clone())
+        };
         let standalone = workspace_root.is_none();
         let executable = self.config.agent_executable.as_deref().map(PathBuf::from);
         let known_git_root = self.git.root.clone();
@@ -772,12 +1046,13 @@ impl App {
     }
 
     fn release_expired_parked_providers(&mut self, now: Instant) -> Option<Instant> {
+        let grace = self.parked_provider_grace();
         for context in self.worktree_agents.values_mut() {
-            context.release_expired_idle_provider(now);
+            context.release_expired_idle_provider_with_grace(now, grace);
         }
         self.worktree_agents
             .values()
-            .filter_map(WorktreeAgentContext::next_provider_release)
+            .filter_map(|ctx| ctx.next_provider_release_with_grace(grace))
             .min()
     }
 
@@ -931,6 +1206,7 @@ impl App {
             self.restore_agent_usage();
             return;
         }
+        let in_shell = self.shell.is_some();
         let animations_on = self.animations_on();
         let harness_runtime = std::sync::Arc::clone(&self.harness);
         let Some(panel) = &mut self.agent else { return };
@@ -1014,6 +1290,20 @@ impl App {
             panel.send_queued(&id, 0, false);
         }
         panel.limit_transcripts();
+        // ADE 模式下允许同一工作区多个后端会话并行流式输出，同步排空停放后端事件。
+        let mut parked_redraw = false;
+        if in_shell {
+            for parked in panel.parked_backends.values_mut() {
+                let Some(provider) = parked.provider.as_mut() else {
+                    continue;
+                };
+                for event in provider.drain() {
+                    parked.ingest_event(event, false);
+                    parked_redraw = true;
+                }
+                parked.limit_transcripts();
+            }
+        }
         let shown = panel.shown;
         if !shown
             && !panel.any_active()
@@ -1033,7 +1323,7 @@ impl App {
         for (root, turn) in checkpoints {
             self.capture_agent_checkpoint(root, turn);
         }
-        if shown {
+        if shown || parked_redraw {
             self.request_redraw();
         } else if let Some(name) = hidden_approval {
             self.flash(t!("agent-hidden-approval", name = name));
@@ -1291,6 +1581,9 @@ impl App {
     }
 
     pub(crate) fn agent_matches_workspace(&self, panel: &Panel) -> bool {
+        if self.shell.is_some() {
+            return !panel.standalone && panel.workspace_root.is_some();
+        }
         match &self.editor.workspace {
             None => panel.standalone,
             Some(workspace) => {
@@ -1392,7 +1685,9 @@ impl App {
             if let Some(panel) = &mut self.agent {
                 let prompt_closed = panel.cancel_workspace_prompt();
                 let overlay_closed = std::mem::take(&mut panel.permissions_open)
-                    || std::mem::take(&mut panel.worktree_open);
+                    || std::mem::take(&mut panel.worktree_open)
+                    || std::mem::take(&mut panel.client_picker_open)
+                    || std::mem::take(&mut panel.usage_popover_open);
                 if prompt_closed || overlay_closed {
                     self.request_redraw();
                 }
@@ -1465,6 +1760,32 @@ impl App {
             self.request_redraw();
             return true;
         }
+        if panel.usage_popover_open {
+            let inside = panel.usage_popover_rect.contains(x, y)
+                || panel.hits.iter().any(|(rect, hit)| {
+                    matches!(hit, Hit::Compact | Hit::ToggleUsagePopover) && rect.contains(x, y)
+                });
+            if !inside {
+                panel.usage_popover_open = false;
+            }
+        }
+        if panel.client_picker_open {
+            panel.client_picker_open = false;
+            if let Some(backend) = panel.hits.iter().find_map(|(rect, hit)| {
+                if let Hit::NewSessionWithBackend(backend) = hit
+                    && rect.contains(x, y)
+                {
+                    Some(*backend)
+                } else {
+                    None
+                }
+            }) {
+                self.start_new_session_with_backend(backend);
+                return true;
+            }
+            self.request_redraw();
+            return true;
+        }
         if panel.worktree_open {
             panel.worktree_open = false;
             if let Some(hit) = panel.hits.iter().find_map(|(rect, hit)| match hit {
@@ -1514,10 +1835,52 @@ impl App {
             }
             match hit {
                 Hit::New => {
-                    if self.agent_project_matches() {
+                    if self.shell.is_some() {
+                        panel.client_picker_open = !panel.client_picker_open;
+                        panel.permissions_open = false;
+                        self.focus = Focus::Agent;
+                    } else if self.agent_project_matches() {
                         let panel = self.agent.as_mut().expect("panel in hit area");
                         panel.pending_retry = None;
                         panel.new_conversation(false);
+                    }
+                }
+                Hit::ToggleUsagePopover => {
+                    panel.usage_popover_open = !panel.usage_popover_open;
+                    panel.client_picker_open = false;
+                    panel.permissions_open = false;
+                }
+                Hit::ToggleClientPicker => {
+                    panel.client_picker_open = !panel.client_picker_open;
+                    panel.permissions_open = false;
+                    self.focus = Focus::Agent;
+                }
+                Hit::NewSessionWithBackend(backend) => {
+                    self.start_new_session_with_backend(backend);
+                    return true;
+                }
+                Hit::SessionTab(backend, id) => {
+                    if panel.backend != backend {
+                        self.choose_agent_backend(backend);
+                    }
+                    if let Some(panel) = &mut self.agent {
+                        panel.pending_retry = None;
+                        panel.show_tab(Tab::Chat);
+                        if id.starts_with("__pending__:") {
+                            panel.selected = None;
+                        } else {
+                            panel.choose(id);
+                        }
+                    }
+                    self.focus = Focus::Agent;
+                }
+                Hit::CloseSession(backend, id) => {
+                    let neighbor = panel.remove_session_tab(backend, &id);
+                    if let Some((next_backend, next_id)) = neighbor {
+                        self.choose_agent_backend(next_backend);
+                        if let Some(panel) = &mut self.agent {
+                            panel.choose(next_id);
+                        }
                     }
                 }
                 Hit::Close => self.toggle_agent(),
@@ -2035,7 +2398,7 @@ impl App {
             panel.show_tab(Tab::Chat);
             return;
         }
-        if panel.backend_switch_blocked() {
+        if self.shell.is_none() && panel.backend_switch_blocked() {
             return;
         }
 
@@ -2058,6 +2421,7 @@ impl App {
         next.worktrees = panel.worktrees.clone();
         next.worktree_creating = panel.worktree_creating;
         next.worktree_open = false;
+        next.client_picker_open = false;
         next.show_tab(Tab::Chat);
         panel.show_tab(Tab::Chat);
         let mut old = std::mem::replace(panel, next);

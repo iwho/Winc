@@ -541,6 +541,8 @@ impl App {
         let (window, scale) = (self.layout.window, renderer.scale());
         if self.shell.is_some() {
             self.refresh_shell_meta((window.w, window.h));
+            #[cfg(windows)]
+            self.sync_window_input();
             if !self.shell_meta.base_rects.is_empty() {
                 renderer.base_next_frame(&self.shell_meta.base_rects);
             }
@@ -686,10 +688,45 @@ impl App {
         }
         self.refresh_hover();
         if self.shell.is_some() {
+            if self.focus == Focus::Agent && self.shell_meta.agent_rect.is_some() {
+                self.update_ime_area();
+                return;
+            }
             self.ime.cursor = self.shell_meta.ime_cursor;
-            if let Some(icon) = self.shell_meta.cursor_icon
-                && self.pointer.cursor_icon != icon
+            let allowed = self.ime.cursor.is_some();
+            if self.ime.allowed != Some(allowed)
+                && let Some(window) = &self.window.handle
             {
+                window.set_ime_allowed(allowed);
+                self.ime.allowed = Some(allowed);
+                self.ime.last_area = None;
+            }
+            if allowed
+                && let (Some(area), Some(window)) = (self.ime.cursor, &self.window.handle)
+                && self.ime.last_area != Some(area)
+            {
+                self.ime.last_area = Some(area);
+                let zoom = f64::from(self.zoom());
+                let position = winit::dpi::LogicalPosition::new(
+                    f64::from(area.x) * zoom,
+                    f64::from(area.y) * zoom,
+                );
+                window.set_ime_cursor_area(
+                    position,
+                    winit::dpi::LogicalSize::new(
+                        f64::from(area.w) * zoom,
+                        f64::from(area.h) * zoom,
+                    ),
+                );
+                #[cfg(windows)]
+                crate::windows::set_ime_composition_position(window, position);
+            }
+            let icon = if self.window_control_at(self.pointer.mouse.0, self.pointer.mouse.1).is_some() {
+                CursorIcon::Default
+            } else {
+                self.shell_meta.cursor_icon.unwrap_or(CursorIcon::Default)
+            };
+            if self.pointer.cursor_icon != icon {
                 self.pointer.cursor_icon = icon;
                 if let Some(window) = &self.window.handle {
                     window.set_cursor(icon);

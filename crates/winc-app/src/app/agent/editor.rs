@@ -424,6 +424,7 @@ impl App {
                 }
             });
         }
+        self.notify_shell_file_opened(crate::shell::ShellFileOpenSource::Agent);
     }
 }
 

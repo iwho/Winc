@@ -393,6 +393,10 @@ pub struct Config {
     ///
     /// 可用范围见 [`Config::AGENT_STALL_TIMEOUT_RANGE`]。
     pub agent_stall_timeout: Option<u64>,
+    /// Agent 主内容区居中最大宽度（逻辑像素），默认 [`Config::AGENT_CONTENT_MAX_WIDTH`]；0 表示不限宽铺满。
+    ///
+    /// 可用范围见 [`Config::AGENT_CONTENT_MAX_WIDTH_RANGE`]。
+    pub agent_content_max_width: Option<u64>,
     /// Explicit path to the Codex executable, from user settings only.
     pub agent_executable: Option<String>,
     /// Whether Personal Harness integration is enabled. Defaults to `true`.
@@ -1171,6 +1175,21 @@ impl Config {
     pub fn agent_stall_timeout(&self) -> Option<std::time::Duration> {
         let secs = self.agent_stall_timeout.unwrap_or(Self::AGENT_STALL_TIMEOUT);
         (secs > 0).then(|| std::time::Duration::from_secs(secs))
+    }
+
+    /// `agent.contentMaxWidth` 默认值（逻辑像素）：宽屏居中留白，小于该宽度时自动铺满主工作区。
+    pub const AGENT_CONTENT_MAX_WIDTH: u64 = 960;
+
+    /// `agent.contentMaxWidth` 允许的取值范围（逻辑像素），0 表示不限宽铺满。
+    pub const AGENT_CONTENT_MAX_WIDTH_RANGE: std::ops::RangeInclusive<f32> = 0.0..=2400.0;
+
+    /// 当前配置的 Agent 主内容区居中最大宽度（逻辑像素）；返回 `None` 表示不限宽铺满。
+    #[must_use]
+    pub fn agent_content_max_width(&self) -> Option<f32> {
+        let width = self
+            .agent_content_max_width
+            .unwrap_or(Self::AGENT_CONTENT_MAX_WIDTH);
+        (width > 0).then_some(width as f32)
     }
 
     /// 编辑区字号的合法范围（点）。

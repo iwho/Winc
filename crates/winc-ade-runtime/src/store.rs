@@ -3,6 +3,7 @@
 //! 零新依赖复用工作区已有 JSON 读写能力，文件默认存放在 [`winc_config::state_path`]
 //! 同级目录下的 `ade-state.json`，与经典 `winc` 的 `state.json` 完全隔离。
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -11,7 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use winc_config::Json;
 
 use crate::types::{
-    InboxItem, InboxKind, InboxState, ProjectRecord, SessionRecord, SessionStatus, backend_from_key,
+    InboxItem, InboxKind, InboxState, ProjectRecord, SessionRecord, SessionStatus, UiPreferences,
+    backend_from_key,
 };
 
 /// 当前 `ade-state.json` 格式版本号。
@@ -21,12 +23,16 @@ pub const STATE_SCHEMA_VERSION: u32 = 1;
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 需要落盘的 ADE 运行时状态。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PersistedState {
     /// schema 版本号。
     pub version: u32,
     /// 已登记项目。
     pub projects: Vec<ProjectRecord>,
+    /// 每个项目在侧栏设为可见的工作树列表。
+    pub visible_worktrees: BTreeMap<PathBuf, Vec<PathBuf>>,
+    /// 界面分栏宽度、显隐与上次选中项目/工作树偏好。
+    pub ui: UiPreferences,
     /// 已记录会话（重启后活跃连接状态统一复位为 [`SessionStatus::Idle`]）。
     pub sessions: Vec<SessionRecord>,
     /// 当前激活会话 ID。
@@ -40,6 +46,8 @@ impl Default for PersistedState {
         Self {
             version: STATE_SCHEMA_VERSION,
             projects: Vec::new(),
+            visible_worktrees: BTreeMap::new(),
+            ui: UiPreferences::default(),
             sessions: Vec::new(),
             active_session: None,
             inbox: Vec::new(),
@@ -118,9 +126,38 @@ pub fn encode_state(state: &PersistedState) -> Json {
         })
         .collect();
 
+    let visible_wt = state
+        .visible_worktrees
+        .iter()
+        .map(|(repo, list)| {
+            (
+                repo.to_string_lossy().into_owned(),
+                Json::Array(
+                    list.iter()
+                        .map(|p| Json::String(p.to_string_lossy().into_owned()))
+                        .collect(),
+                ),
+            )
+        });
+    let mut ui_items = vec![("diffOpen", Json::Bool(state.ui.diff_open))];
+    if let Some(p) = &state.ui.selected_project {
+        ui_items.push(("selectedProject", Json::String(p.to_string_lossy().into_owned())));
+    }
+    if let Some(w) = &state.ui.selected_worktree {
+        ui_items.push(("selectedWorktree", Json::String(w.to_string_lossy().into_owned())));
+    }
+    if let Some(nr) = state.ui.nav_ratio {
+        ui_items.push(("navRatio", Json::Number(f64::from(nr))));
+    }
+    if let Some(rr) = state.ui.right_ratio {
+        ui_items.push(("rightRatio", Json::Number(f64::from(rr))));
+    }
+
     let mut root = vec![
         ("version", Json::Number(f64::from(state.version))),
         ("projects", Json::Array(projects)),
+        ("visibleWorktrees", Json::object(visible_wt)),
+        ("ui", Json::object(ui_items)),
         ("sessions", Json::Array(sessions)),
         ("inbox", Json::Array(inbox)),
     ];
@@ -281,6 +318,52 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
         })
         .unwrap_or_default();
 
+    let visible_worktrees = json
+        .get("visibleWorktrees")
+        .and_then(Json::as_object)
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| {
+                    let arr = v.as_array()?;
+                    let paths = arr
+                        .iter()
+                        .filter_map(|item| item.as_str().map(PathBuf::from))
+                        .collect();
+                    Some((PathBuf::from(k), paths))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let ui = json
+        .get("ui")
+        .and_then(|u| u.as_object().map(|_| u))
+        .map(|u| UiPreferences {
+            selected_project: u
+                .get("selectedProject")
+                .and_then(Json::as_str)
+                .map(PathBuf::from),
+            selected_worktree: u
+                .get("selectedWorktree")
+                .and_then(Json::as_str)
+                .map(PathBuf::from),
+            nav_ratio: u
+                .get("navRatio")
+                .and_then(Json::as_number)
+                .map(|n| n as f32)
+                .filter(|r| r.is_finite() && *r > 0.0 && *r < 1.0),
+            right_ratio: u
+                .get("rightRatio")
+                .and_then(Json::as_number)
+                .map(|n| n as f32)
+                .filter(|r| r.is_finite() && *r > 0.0 && *r < 1.0),
+            diff_open: u
+                .get("diffOpen")
+                .and_then(Json::as_bool)
+                .unwrap_or(true),
+        })
+        .unwrap_or_default();
+
     let active_session = json
         .get("activeSession")
         .and_then(Json::as_str)
@@ -289,6 +372,8 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
     Ok(PersistedState {
         version,
         projects,
+        visible_worktrees,
+        ui,
         sessions,
         active_session,
         inbox,
@@ -389,6 +474,12 @@ mod tests {
                 name: "demo".to_owned(),
                 last_opened_at: 1_700_000_000,
             }],
+            visible_worktrees: BTreeMap::new(),
+            ui: UiPreferences {
+                nav_ratio: Some(0.18),
+                right_ratio: Some(0.22),
+                ..UiPreferences::default()
+            },
             sessions: vec![SessionRecord {
                 id: "s-1".to_owned(),
                 backend: Backend::Claude,
@@ -422,6 +513,8 @@ mod tests {
 
         assert_eq!(loaded.version, STATE_SCHEMA_VERSION);
         assert_eq!(loaded.projects, state.projects);
+        assert_eq!(loaded.ui.nav_ratio, Some(0.18));
+        assert_eq!(loaded.ui.right_ratio, Some(0.22));
         assert_eq!(loaded.active_session, state.active_session);
         assert_eq!(loaded.inbox, state.inbox);
         assert_eq!(loaded.sessions.len(), 1);

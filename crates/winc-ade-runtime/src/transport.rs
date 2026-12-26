@@ -10,12 +10,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use winc_agent::{AgentProvider, Backend, Command as AgentCommand, Event as AgentEvent, TurnKey, TurnStatus};
+use winc_agent::{
+    AgentProvider, Backend, Command as AgentCommand, DeltaKind, Event as AgentEvent, Item,
+    ItemKind, TurnKey, TurnStatus,
+};
 
 use crate::store::{PersistedState, default_name, load_state, save_state};
 use crate::types::{
-    InboxItem, InboxKind, InboxState, ProjectRecord, RuntimeCommand, RuntimeError, RuntimeEvent,
-    RuntimeSnapshot, SessionRecord, SessionStatus, WorktreeRecord,
+    InboxItem, InboxKind, InboxState, MAX_TRANSCRIPT_ITEMS, MAX_TRANSCRIPT_TEXT_BYTES,
+    ProjectRecord, RuntimeCommand, RuntimeError, RuntimeEvent, RuntimeSnapshot, SessionRecord,
+    SessionStatus, TranscriptEntry, TranscriptKind, WorktreeRecord,
 };
 use crate::worktree;
 
@@ -124,6 +128,7 @@ impl InProcessTransport {
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         let (events_tx, events_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(0);
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
         let snapshot = Arc::new(Mutex::new(RuntimeSnapshot::default()));
         let snapshot_worker = Arc::clone(&snapshot);
@@ -140,9 +145,13 @@ impl InProcessTransport {
                     snapshot_worker,
                     wake,
                 );
+                let _ = ready_tx.send(());
                 engine.run(rx);
             })
             .expect("failed to spawn winc-ade-runtime thread");
+
+        // 等待首份持久化状态快照发布完成后再返回，确保 UI 首帧即可恢复上次打开的项目与工作区。
+        let _ = ready_rx.recv();
 
         Self {
             tx,
@@ -212,6 +221,7 @@ struct Engine {
     state: PersistedState,
     conns: HashMap<String, SessionConn>,
     worktrees: BTreeMap<PathBuf, Vec<WorktreeRecord>>,
+    transcripts: BTreeMap<String, Vec<TranscriptEntry>>,
     diff_report: Option<crate::types::DiffReport>,
     file_diff: Option<crate::types::FileDiff>,
     approvals: HashMap<u64, PendingRequestRef>,
@@ -230,7 +240,7 @@ impl Engine {
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         let mut startup_err = None;
-        let state = match &config.state_path {
+        let mut state = match &config.state_path {
             Some(path) => match load_state(path) {
                 Ok(loaded) => loaded,
                 Err(err) => {
@@ -240,6 +250,7 @@ impl Engine {
             },
             None => PersistedState::default(),
         };
+        normalize_projects_and_worktrees(&mut state);
 
         let engine = Self {
             config,
@@ -251,6 +262,7 @@ impl Engine {
             state,
             conns: HashMap::new(),
             worktrees: BTreeMap::new(),
+            transcripts: BTreeMap::new(),
             diff_report: None,
             file_diff: None,
             approvals: HashMap::new(),
@@ -438,6 +450,14 @@ impl Engine {
                 self.set_inbox_state(&id, InboxState::Archived);
             }
             RuntimeCommand::LoadDiffFiles { root, base_ref } => {
+                // 切换工作树时清空旧工作树的单文件 patch，保证右侧栏严格同步当前工作树。
+                if self
+                    .file_diff
+                    .as_ref()
+                    .is_some_and(|d| !same_path(&d.root, &root))
+                {
+                    self.file_diff = None;
+                }
                 match worktree::list_diff_files(&root, base_ref.as_deref()) {
                     Ok(report) => {
                         self.diff_report = Some(report.clone());
@@ -461,6 +481,15 @@ impl Engine {
                 }
                 Err(err) => self.emit(RuntimeEvent::Error(RuntimeError::Git(err))),
             },
+            RuntimeCommand::SetVisibleWorktrees { repo, paths } => {
+                self.state.visible_worktrees.insert(repo, paths);
+                self.mark_changed();
+            }
+            RuntimeCommand::SaveUiPreferences(prefs) => {
+                self.state.ui = prefs;
+                self.dirty = true;
+                self.publish_snapshot();
+            }
             RuntimeCommand::Shutdown => {
                 self.shutdown_all();
             }
@@ -469,20 +498,45 @@ impl Engine {
 
     fn add_project(&mut self, root: PathBuf, name: Option<String>) {
         let now = now_secs();
+        let canonical_root = worktree::resolve_repo_root(&root);
+        let is_linked_wt = !same_path(&canonical_root, &root);
+
         let display_name = name
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| default_name(&root));
-        if let Some(existing) = self.state.projects.iter_mut().find(|p| p.root == root) {
-            existing.name = display_name;
-            existing.last_opened_at = now;
+            .unwrap_or_else(|| default_name(&canonical_root));
+
+        if let Some(existing) = self
+            .state
+            .projects
+            .iter_mut()
+            .find(|p| same_path(&p.root, &canonical_root))
+        {
+            if is_linked_wt {
+                existing.last_opened_at = now;
+            } else {
+                existing.name = display_name;
+                existing.last_opened_at = now;
+            }
         } else {
             self.state.projects.push(ProjectRecord {
-                root,
+                root: canonical_root.clone(),
                 name: display_name,
                 last_opened_at: now,
             });
         }
+
+        // 记录打开的工作区并严格保持原有插入顺序。
+        let vis = self
+            .state
+            .visible_worktrees
+            .entry(canonical_root.clone())
+            .or_default();
+        if !vis.iter().any(|p| same_path(p, &root)) {
+            vis.push(root.clone());
+        }
+        self.state.ui.selected_project = Some(canonical_root);
+        self.state.ui.selected_worktree = Some(root);
         self.mark_changed();
     }
 
@@ -493,7 +547,7 @@ impl Engine {
         worktree_path: PathBuf,
         title: Option<String>,
     ) {
-        self.add_project(project_root.clone(), None);
+        self.add_project(worktree_path.clone(), None);
         let session_id = format!("session-{}", self.alloc_id());
         let now = now_secs();
         let display_title = title
@@ -658,7 +712,7 @@ impl Engine {
 
         let cmd = AgentCommand::Send {
             session: provider_session_id,
-            text,
+            text: text.clone(),
             context: None,
             images: Vec::new(),
             model,
@@ -672,6 +726,18 @@ impl Engine {
             ))));
             return;
         }
+        let user_id = format!("user-{}", self.alloc_id());
+        self.push_transcript_entry(
+            session_id,
+            TranscriptEntry {
+                id: user_id,
+                kind: TranscriptKind::User,
+                text: cap_text(&text),
+                output: String::new(),
+                done: true,
+                files: Vec::new(),
+            },
+        );
         if let Some(s) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
             s.status = SessionStatus::Running;
             s.updated_at = now_secs();
@@ -747,17 +813,25 @@ impl Engine {
         self.conns.remove(session_id);
         self.approvals.retain(|_, v| v.session_id != session_id);
         self.elicitations.retain(|_, v| v.session_id != session_id);
-        let Some(session) = self.state.sessions.iter_mut().find(|s| s.id == session_id) else {
+        self.transcripts.remove(session_id);
+        self.state.inbox.retain(|i| i.session_id != session_id);
+
+        let Some(pos) = self.state.sessions.iter().position(|s| s.id == session_id) else {
             self.emit(RuntimeEvent::Error(RuntimeError::SessionNotFound(
                 session_id.to_owned(),
             )));
             return;
         };
-        session.status = SessionStatus::Idle;
-        session.active_turn = None;
-        session.pending_approvals.clear();
-        session.pending_elicitations.clear();
-        session.updated_at = now_secs();
+        let removed = self.state.sessions.remove(pos);
+        if self.state.active_session.as_deref() == Some(session_id) {
+            self.state.active_session = self
+                .state
+                .sessions
+                .iter()
+                .find(|s| s.worktree_path == removed.worktree_path)
+                .or_else(|| self.state.sessions.first())
+                .map(|s| s.id.clone());
+        }
         self.mark_changed();
     }
 
@@ -814,10 +888,20 @@ impl Engine {
                 }
                 false
             }
-            AgentEvent::SessionOpened(_, info, _, _) => {
+            AgentEvent::SessionOpened(_, info, turns, _) => {
                 if let Some(conn) = self.conns.get_mut(session_id) {
                     conn.pending_open = false;
                     conn.pending_resume_id = None;
+                }
+                if !turns.is_empty() {
+                    let list = self.transcripts.entry(session_id.to_owned()).or_default();
+                    if list.is_empty() {
+                        for turn in turns {
+                            for item in turn.items {
+                                upsert_transcript_item(list, item, true);
+                            }
+                        }
+                    }
                 }
                 if let Some(s) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
                     s.provider_session_id = Some(info.id);
@@ -983,6 +1067,67 @@ impl Engine {
                 }
                 true
             }
+            AgentEvent::Item(_, item, done) => {
+                let list = self.transcripts.entry(session_id.to_owned()).or_default();
+                upsert_transcript_item(list, item, done);
+                true
+            }
+            AgentEvent::Delta(_, item_id, delta_kind, chunk) => {
+                let list = self.transcripts.entry(session_id.to_owned()).or_default();
+                let target_kind = match delta_kind {
+                    DeltaKind::Message => TranscriptKind::Message,
+                    DeltaKind::Commentary => TranscriptKind::Commentary,
+                    DeltaKind::Plan => TranscriptKind::Commentary,
+                    DeltaKind::Output => TranscriptKind::Command,
+                };
+                if let Some(entry) = list.iter_mut().find(|e| e.id == item_id) {
+                    if delta_kind == DeltaKind::Output {
+                        append_capped(&mut entry.output, &chunk);
+                    } else {
+                        append_capped(&mut entry.text, &chunk);
+                    }
+                } else {
+                    let (text, output) = if delta_kind == DeltaKind::Output {
+                        (String::new(), cap_text(&chunk))
+                    } else {
+                        (cap_text(&chunk), String::new())
+                    };
+                    list.push(TranscriptEntry {
+                        id: item_id,
+                        kind: target_kind,
+                        text,
+                        output,
+                        done: false,
+                        files: Vec::new(),
+                    });
+                    trim_transcript(list);
+                }
+                true
+            }
+            AgentEvent::Files(_, item_id, files, patch) => {
+                let mapped: Vec<String> = files
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                let list = self.transcripts.entry(session_id.to_owned()).or_default();
+                if let Some(entry) = list.iter_mut().find(|e| e.id == item_id) {
+                    entry.files = mapped;
+                    if !patch.is_empty() {
+                        entry.output = cap_text(&patch);
+                    }
+                } else {
+                    list.push(TranscriptEntry {
+                        id: item_id,
+                        kind: TranscriptKind::FileChange,
+                        text: "File changes".to_owned(),
+                        output: cap_text(&patch),
+                        done: false,
+                        files: mapped,
+                    });
+                    trim_transcript(list);
+                }
+                true
+            }
             AgentEvent::RequestFailed(_, failure) => {
                 if let Some(s) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
                     s.last_error = Some(format!("{failure:?}"));
@@ -1073,13 +1218,22 @@ fn refresh_session_wait_status(session: &mut SessionRecord, connected: bool) {
         self.emit(RuntimeEvent::StateChanged);
     }
 
+    fn push_transcript_entry(&mut self, session_id: &str, entry: TranscriptEntry) {
+        let list = self.transcripts.entry(session_id.to_owned()).or_default();
+        list.push(entry);
+        trim_transcript(list);
+    }
+
     fn publish_snapshot(&self) {
         let snap = RuntimeSnapshot {
             projects: self.state.projects.clone(),
             worktrees: self.worktrees.clone(),
+            visible_worktrees: self.state.visible_worktrees.clone(),
+            ui: self.state.ui.clone(),
             sessions: self.state.sessions.clone(),
             active_session: self.state.active_session.clone(),
             inbox: self.state.inbox.clone(),
+            transcripts: self.transcripts.clone(),
             diff_report: self.diff_report.clone(),
             file_diff: self.file_diff.clone(),
             initialized: true,
@@ -1109,6 +1263,133 @@ fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (
+        winc_config::files::canonicalize(a),
+        winc_config::files::canonicalize(b),
+    ) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// 将旧版本误存为独立项目的附属工作树归并回其主仓库项目，并严格保持原始打开顺序。
+fn normalize_projects_and_worktrees(state: &mut PersistedState) {
+    let old_projects = std::mem::take(&mut state.projects);
+    let mut merged: Vec<ProjectRecord> = Vec::new();
+    for proj in old_projects {
+        let main_root = worktree::resolve_repo_root(&proj.root);
+        let is_linked = !same_path(&main_root, &proj.root);
+        if let Some(existing) = merged.iter_mut().find(|p| same_path(&p.root, &main_root)) {
+            existing.last_opened_at = existing.last_opened_at.max(proj.last_opened_at);
+        } else {
+            let name = if is_linked {
+                default_name(&main_root)
+            } else {
+                proj.name
+            };
+            merged.push(ProjectRecord {
+                root: main_root.clone(),
+                name,
+                last_opened_at: proj.last_opened_at,
+            });
+        }
+        if is_linked {
+            let vis = state.visible_worktrees.entry(main_root.clone()).or_default();
+            if !vis.iter().any(|p| same_path(p, &proj.root)) {
+                vis.push(proj.root.clone());
+            }
+            for s in &mut state.sessions {
+                if same_path(&s.project_root, &proj.root) {
+                    s.project_root = main_root.clone();
+                }
+            }
+            if state
+                .ui
+                .selected_project
+                .as_deref()
+                .is_some_and(|p| same_path(p, &proj.root))
+            {
+                state.ui.selected_project = Some(main_root.clone());
+            }
+        }
+    }
+    state.projects = merged;
+}
+
+fn map_item_kind(kind: ItemKind) -> TranscriptKind {
+    match kind {
+        ItemKind::User => TranscriptKind::User,
+        ItemKind::Message => TranscriptKind::Message,
+        ItemKind::Commentary | ItemKind::Plan | ItemKind::Compaction => TranscriptKind::Commentary,
+        ItemKind::Command | ItemKind::Test | ItemKind::Read | ItemKind::Search => {
+            TranscriptKind::Command
+        }
+        ItemKind::FileChange => TranscriptKind::FileChange,
+        ItemKind::Error => TranscriptKind::Error,
+        ItemKind::Subagent | ItemKind::Tool => TranscriptKind::Tool,
+    }
+}
+
+fn upsert_transcript_item(list: &mut Vec<TranscriptEntry>, item: Item, done: bool) {
+    let files = item
+        .files
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let entry = TranscriptEntry {
+        id: item.id,
+        kind: map_item_kind(item.kind),
+        text: cap_text(&item.text),
+        output: cap_text(&item.output),
+        done,
+        files,
+    };
+    if let Some(existing) = list.iter_mut().find(|e| e.id == entry.id) {
+        *existing = entry;
+    } else {
+        list.push(entry);
+        trim_transcript(list);
+    }
+}
+
+fn trim_transcript(list: &mut Vec<TranscriptEntry>) {
+    if list.len() > MAX_TRANSCRIPT_ITEMS {
+        let drop_count = list.len() - MAX_TRANSCRIPT_ITEMS;
+        list.drain(..drop_count);
+    }
+}
+
+fn cap_text(text: &str) -> String {
+    if text.len() <= MAX_TRANSCRIPT_TEXT_BYTES {
+        return text.to_owned();
+    }
+    let mut end = MAX_TRANSCRIPT_TEXT_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+fn append_capped(dst: &mut String, chunk: &str) {
+    if dst.len() >= MAX_TRANSCRIPT_TEXT_BYTES {
+        return;
+    }
+    let room = MAX_TRANSCRIPT_TEXT_BYTES - dst.len();
+    if chunk.len() <= room {
+        dst.push_str(chunk);
+        return;
+    }
+    let mut end = room;
+    while end > 0 && !chunk.is_char_boundary(end) {
+        end -= 1;
+    }
+    dst.push_str(&chunk[..end]);
 }
 
 #[cfg(test)]
@@ -1424,6 +1705,22 @@ mod tests {
                 .iter()
                 .any(|i| i.id == completed_id && i.state == InboxState::Read)
         );
+
+        // 验证重启后 start() 返回瞬间即可读到已恢复的项目、工作区与 UI 状态（无异步首帧竞态）。
+        let restarted = InProcessTransport::start(
+            RuntimeConfig {
+                state_path: Some(state_path),
+            },
+            Arc::new(MockFactory {
+                submitted: Arc::clone(&submitted),
+            }),
+            || {},
+        );
+        let snap = restarted.snapshot();
+        assert!(snap.initialized);
+        assert_eq!(snap.projects.len(), 2);
+        assert_eq!(snap.sessions.len(), 2);
+        drop(restarted);
 
         let _ = std::fs::remove_dir_all(&state_dir);
     }

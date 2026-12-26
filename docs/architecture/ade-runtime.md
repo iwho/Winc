@@ -49,7 +49,12 @@ wake callback (`ShellWake::wake` in `winc-ade-app`).
 - Atomic writes write to a sibling temp file, call `sync_all`, and rename into
   place.
 - Schema version is stored in `version` (`STATE_SCHEMA_VERSION = 1`).
-- Persists `projects`, `sessions`, `activeSession`, and `inbox`.
+- Persists `projects`, `visibleWorktrees`, `ui` (`selectedProject`,
+  `selectedWorktree`, `navRatio`, `rightRatio`, `diffOpen`), `sessions`,
+  `activeSession`, and `inbox`.
+- `InProcessTransport::start` waits on a one-shot readiness channel until the
+  initial snapshot is loaded and published so the first UI frame restores saved
+  state synchronously.
 
 ## Inbox lifecycle
 
@@ -77,7 +82,7 @@ updates the session status.
 ## Deferred to later phases
 
 - Personal Harness (`Recall` / `LearnQueue`) hooks are deferred to Phase 2/3.
-- Interactive UI migration (`ui_kit` re-exports, navigation, inbox view, diff
-  view, and agent transcript rendering) belongs to Phase 2.
+- Interactive UI migration is documented in
+  `docs/architecture/ade-ui.md` (Phase 2).
 - Hunk-level accept/revert, inline diff comments, and `TurnCheckpoint` rollback
   are outside Phase 1.

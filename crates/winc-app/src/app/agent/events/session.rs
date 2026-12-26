@@ -44,10 +44,25 @@ impl Panel {
                         .unwrap_or_default();
                 }
                 self.remember_session(&session);
+                let is_existing = self.conversations.contains_key(&key);
+                let order = if is_existing {
+                    0
+                } else {
+                    let assigned = self
+                        .pending_session_order
+                        .take()
+                        .unwrap_or_else(panel::next_global_session_order);
+                    self.next_session_order = self.next_session_order.max(assigned);
+                    assigned
+                };
                 let conversation = self
                     .conversations
                     .entry(key.clone())
-                    .or_insert_with(|| Conversation::new(session.clone()));
+                    .or_insert_with(|| {
+                        let mut conv = Conversation::new(session.clone());
+                        conv.order = order;
+                        conv
+                    });
                 conversation.loaded = true;
                 conversation.older_cursor = older_cursor;
                 conversation.history_trimmed = None;

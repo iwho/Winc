@@ -25,7 +25,17 @@ impl App {
             .into_iter()
             .map(|v| (v, self.view_tab_share(v)))
             .collect();
-        winc_layout::view_tabs(self.layout.sidebar_button, self.layout.sidebar, &views)
+        let mut tabs = winc_layout::view_tabs(self.layout.sidebar_button, self.layout.sidebar, &views);
+        if self.shell.is_some()
+            && let Some(first) = tabs.first()
+        {
+            // ADE 模式下把右栏「文件 / 搜索 / Git」切换条靠左摆放。
+            let dx = (self.layout.sidebar.x + 10.0) - first.0.x;
+            for (rect, _) in &mut tabs {
+                rect.x += dx;
+            }
+        }
+        tabs
     }
 
     /// 视图 `view` 那一段的显示比例：「提交」一段出现、消失途中小于 1。

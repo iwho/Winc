@@ -4,6 +4,8 @@
 //! 挂载实现了 [`ShellHost`] 的实例，复用 `winc-app` 的事件循环、窗口、OS 集成、无边框
 //! 窗口控制按钮、IME 与独立基础设置窗口。
 
+use std::path::PathBuf;
+
 use cpui_render::{Color, Frame, Rect};
 use winit::event::WindowEvent;
 use winit::window::CursorIcon;
@@ -21,6 +23,61 @@ pub struct ShellOptions {
     pub skip_classic_restore: bool,
 }
 
+/// 宿主当前主题与缩放下的字体字号与基线度量（逻辑像素）。
+#[derive(Debug, Clone, Copy)]
+pub struct ShellFonts {
+    /// 界面正文字号。
+    pub ui: f32,
+    /// 界面次要/小字字号。
+    pub ui_small: f32,
+    /// 等宽代码字号。
+    pub code: f32,
+    /// 界面字体上伸高度（正值）。
+    pub ui_ascent: f32,
+    /// 界面字体下伸高度（正值）。
+    pub ui_descent: f32,
+    /// 界面字体推荐行高。
+    pub ui_line_height: f32,
+    /// 界面字体大写字母高度。
+    pub ui_cap_height: f32,
+    /// 等宽字体行高。
+    pub mono_line_height: f32,
+}
+
+impl Default for ShellFonts {
+    fn default() -> Self {
+        Self {
+            ui: 13.0,
+            ui_small: 11.5,
+            code: 12.5,
+            ui_ascent: 11.0,
+            ui_descent: 3.0,
+            ui_line_height: 18.0,
+            ui_cap_height: 9.5,
+            mono_line_height: 18.0,
+        }
+    }
+}
+
+impl ShellFonts {
+    /// 计算在 `rect` 内垂直居中绘制 `size` 号界面文字的基线 y 坐标。
+    #[must_use]
+    pub fn ui_baseline(&self, rect: Rect, size: f32) -> f32 {
+        let ratio = if self.ui > 0.0 { size / self.ui } else { 1.0 };
+        let ascent = self.ui_ascent * ratio;
+        let descent = self.ui_descent * ratio;
+        (rect.y + (rect.h + ascent - descent) * 0.5).round()
+    }
+}
+
+/// 宿主对外壳开放的最小剪贴板读写接口。
+pub trait ShellClipboard {
+    /// 读取剪贴板中的文本；为空或不可用时返回 `None`。
+    fn get_text(&mut self) -> Option<String>;
+    /// 将文本写入剪贴板。
+    fn set_text(&mut self, text: String);
+}
+
 /// 宿主对外壳事件消费结果的判定。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventFlow {
@@ -28,6 +85,79 @@ pub enum EventFlow {
     Handled,
     /// 交还宿主默认路径（如窗口关闭、IME、DPI 缩放等）。
     PassToHost,
+}
+
+/// 供外壳左侧导航栏只读展示的原生 `winc-agent` 会话摘要。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellAgentSession {
+    /// 会话所属工作树根目录。
+    pub worktree: PathBuf,
+    /// 客户端后端标识（`"codex"` / `"claude"` / `"antigravity"` / `"opencode"`）。
+    pub backend_key: &'static str,
+    /// 会话唯一 ID。
+    pub id: String,
+    /// 会话标题（可能为空）。
+    pub title: String,
+    /// 是否为当前选中会话。
+    pub active: bool,
+    /// 是否正在运行。
+    pub running: bool,
+    /// 是否等待审批或用户输入。
+    pub waiting: bool,
+    /// 最近一轮是否失败或中断。
+    pub failed: bool,
+    /// 创建/访问顺序号（越大越新）。
+    pub order: u64,
+}
+
+/// 外壳请求宿主挂载/控制原生 `winc-agent` 面板的命令。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellAgentAction {
+    /// 切换原生 `winc-agent` 面板到指定工作树与可选后端（保留各工作树停放的会话与草稿）。
+    OpenWorktree {
+        /// 工作树根目录。
+        path: PathBuf,
+        /// 可选后端标识（`"codex"` / `"claude"` / `"antigravity"` / `"opencode"`）。
+        backend_key: Option<String>,
+    },
+    /// 切换到指定工作树下的某个具体会话（按需切换后端）。
+    OpenSession {
+        /// 工作树根目录。
+        path: PathBuf,
+        /// 客户端后端标识。
+        backend_key: String,
+        /// 会话 ID。
+        session_id: String,
+    },
+    /// 关闭指定工作树下的某个会话标签。
+    CloseSession {
+        /// 工作树根目录。
+        path: PathBuf,
+        /// 客户端后端标识。
+        backend_key: String,
+        /// 会话 ID。
+        session_id: String,
+    },
+    /// 在指定工作树下使用指定客户端新建会话。
+    NewSession {
+        /// 工作树根目录。
+        path: PathBuf,
+        /// 客户端后端标识。
+        backend_key: String,
+    },
+    /// 隐藏原生 `winc-agent` 面板（例如切换到收件箱视图时）。
+    Hide,
+    /// 将焦点移出原生 `winc-agent` 面板（例如点击左侧栏搜索框时）。
+    Blur,
+}
+
+/// 宿主打开文件时的来源（用于外壳决定切换审阅区还是全屏编辑器）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellFileOpenSource {
+    /// 来自主工作区（`winc-agent`）中的文件或 Diff 链接：打开审阅区并隐藏功能区。
+    Agent,
+    /// 来自右侧功能区（文件树 / 搜索 / Git 提交）：隐藏主工作区，右侧全屏展现完整编辑器。
+    Tools,
 }
 
 /// 外壳每帧上报给宿主的平台铬与交互元数据。
@@ -43,6 +173,14 @@ pub struct FrameMeta {
     pub ime_cursor: Option<Rect>,
     /// 当前鼠标位置对应的光标样式。
     pub cursor_icon: Option<CursorIcon>,
+    /// 宿主将原生 `winc-agent` 面板完整挂载绘制到的矩形（为空时隐藏）。
+    pub agent_rect: Option<Rect>,
+    /// 宿主将原生编辑器/审阅/预览面板挂载绘制到的矩形（为空时隐藏）。
+    pub editor_rect: Option<Rect>,
+    /// 宿主将经典 Winc 左侧功能栏（文件树 / 搜索 / Git）挂载绘制到的矩形（为空时隐藏）。
+    pub tools_rect: Option<Rect>,
+    /// 外壳当前是否正在独占捕获指针拖动（如拖动分栏分隔条）；为 `true` 时跨过 `agent_rect` 也不移交事件。
+    pub capturing_pointer: bool,
 }
 
 /// 外壳在事件或绘制期间请求宿主代办的轻量动作（在回调结束后由 `App` 统一执行）。
@@ -52,6 +190,10 @@ pub struct HostActions {
     pub request_redraw: bool,
     /// 是否请求打开独立基础设置窗口（字体、主题、快捷键）。
     pub open_settings: bool,
+    /// 是否请求打开系统目录选择面板（结果回调 [`ShellHost::on_folder_picked`]）。
+    pub pick_folder: bool,
+    /// 请求宿主控制原生 `winc-agent` 面板。
+    pub agent_action: Option<ShellAgentAction>,
     /// 请求宿主展示的轻量通知消息。
     pub notices: Vec<String>,
 }
@@ -62,8 +204,16 @@ pub struct HostContext<'a> {
     pub viewport: (f32, f32),
     /// 系统缩放因子。
     pub scale_factor: f64,
+    /// 顶栏右侧原生窗口控制按钮预留宽度（逻辑像素）。
+    pub controls_right_inset: f32,
     /// 当前主题调色板引用。
     pub palette: &'a winc_theme::Palette,
+    /// 当前界面/等宽字体字号与基线度量。
+    pub fonts: ShellFonts,
+    /// 按需读写的剪贴板接口。
+    pub clipboard: &'a mut dyn ShellClipboard,
+    /// 宿主当前已挂载与停放的原生 `winc-agent` 会话摘要列表（只读）。
+    pub agent_sessions: &'a [ShellAgentSession],
     /// 回调结束后由宿主执行的轻量动作集合。
     pub actions: &'a mut HostActions,
 }
@@ -72,18 +222,27 @@ pub struct HostContext<'a> {
 pub trait ShellHost {
     /// 窗口首次就绪后的回调。
     fn on_resumed(&mut self, _ctx: &mut HostContext<'_>) {}
-    /// 消费 [`crate::app::UserEvent::ShellWake`] 对应的异步事件批次。
+    /// 消费 `UserEvent::ShellWake` 对应的异步事件批次。
     fn on_wake(&mut self, _ctx: &mut HostContext<'_>) {}
     /// 拦截并处理窗口输入事件。
     fn on_window_event(&mut self, _ctx: &mut HostContext<'_>, _event: &WindowEvent) -> EventFlow {
         EventFlow::PassToHost
     }
+    /// 系统目录选择面板返回结果。
+    fn on_folder_picked(&mut self, _ctx: &mut HostContext<'_>, _path: Option<PathBuf>) {}
+    /// 宿主打开文件/Diff 时通知外壳切换右栏审阅区或全屏编辑器。
+    fn on_file_opened(&mut self, _ctx: &mut HostContext<'_>, _source: ShellFileOpenSource) {}
     /// 返回当前帧的底色矩形、拖动区、IME 光标与鼠标指针形状。
     fn frame_meta(&self, _viewport: (f32, f32)) -> FrameMeta {
         FrameMeta::default()
     }
     /// 在宿主清屏/底色声明后绘制外壳主内容区；平台窗口按钮与 Linux 边框仍由宿主绘制。
     fn draw(&mut self, _ctx: &mut HostContext<'_>, _frame: &mut Frame<'_>, _bounds: Rect) {}
+
+    /// Whether visible shell content needs animation frames.
+    fn animating(&self) -> bool {
+        false
+    }
     /// 进程退出前保存外壳状态。
     fn on_exit(&mut self) {}
 }
@@ -102,7 +261,7 @@ impl ShellWake {
         Self { proxy }
     }
 
-    /// 发送 [`crate::app::UserEvent::ShellWake`]，唤醒界面线程调用 [`ShellHost::on_wake`]。
+    /// 发送 `UserEvent::ShellWake`，唤醒界面线程调用 [`ShellHost::on_wake`]。
     pub fn wake(&self) {
         let _ = self.proxy.send_event(crate::app::UserEvent::ShellWake);
     }
