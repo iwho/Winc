@@ -711,6 +711,7 @@ fn parse_dispatch_cli_args(
     let mut model: Option<String> = None;
     let mut effort: Option<String> = None;
     let mut permissions: Option<String> = None;
+    let mut fallback_raw: Option<String> = None;
     let mut discovery_path = default_discovery_path();
 
     let mut i = 0usize;
@@ -727,6 +728,7 @@ fn parse_dispatch_cli_args(
             "--branch" => branch = Some(next(&mut i)?),
             "--brief" => brief = Some(next(&mut i)?),
             "--agent" => backend = crate::types::backend_from_key(&next(&mut i)?),
+            "--fallback" => fallback_raw = Some(next(&mut i)?),
             "--from-bot" => from_bot = Some(next(&mut i)?),
             "--worktree" => worktree_path = Some(PathBuf::from(next(&mut i)?)),
             "--model" => model = Some(next(&mut i)?),
@@ -738,6 +740,11 @@ fn parse_dispatch_cli_args(
         i += 1;
     }
 
+    let fallback_backends = fallback_raw
+        .as_deref()
+        .map(|raw| parse_dispatch_fallback_flag(raw, backend))
+        .unwrap_or_default();
+
     let req = crate::types::DispatchRequest {
         repo: repo.ok_or_else(|| "missing --repo".to_owned())?,
         branch: branch.ok_or_else(|| "missing --branch".to_owned())?,
@@ -748,8 +755,24 @@ fn parse_dispatch_cli_args(
         model,
         effort,
         permissions,
+        fallback_backends,
     };
     Ok((req, discovery_path))
+}
+
+fn parse_dispatch_fallback_flag(raw: &str, primary: winc_agent::Backend) -> Vec<winc_agent::Backend> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let key = part.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let b = crate::types::backend_from_key(key);
+        if b != primary && !out.contains(&b) {
+            out.push(b);
+        }
+    }
+    out
 }
 
 fn parse_dispatch_permissions_flag(raw: &str) -> Result<String, String> {
@@ -765,7 +788,7 @@ fn parse_dispatch_permissions_flag(raw: &str) -> Result<String, String> {
 /// Parses CLI arguments for `dispatch` and submits a `DispatchTask` over authenticated `winc-aded` IPC.
 ///
 /// Supported flags:
-/// `--repo <path> --branch <name> --brief <text> [--agent <codex|claude|antigravity|opencode>] [--from-bot <id>] [--worktree <path>] [--model <id>] [--effort <level>] [--permissions <ask|auto|full|skip>] [--discovery <path>]`
+/// `--repo <path> --branch <name> --brief <text> [--agent <codex|claude|antigravity|opencode>] [--fallback <b1,b2>] [--from-bot <id>] [--worktree <path>] [--model <id>] [--effort <level>] [--permissions <ask|auto|full|skip>] [--discovery <path>]`
 ///
 /// # Errors
 ///
@@ -807,6 +830,12 @@ pub fn run_dispatch_cli(args: &[String]) -> Result<String, String> {
                 }
                 RuntimeEvent::Error(err) => {
                     transport.shutdown();
+                    if let crate::types::RuntimeError::Provider(msg) = &err
+                        && msg.trim_start().starts_with('{')
+                        && Json::parse(msg).and_then(|j| j.get("error").cloned()).is_some()
+                    {
+                        return Err(msg.clone());
+                    }
                     return Err(format!("dispatch rejected: {err}"));
                 }
                 _ => {}
@@ -1397,6 +1426,34 @@ mod tests {
         assert!(
             err.contains("ask, auto, full, or skip"),
             "error was: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_dispatch_cli_args_parses_and_deduplicates_fallback() {
+        let args: Vec<String> = [
+            "--repo",
+            "/repo/demo",
+            "--branch",
+            "feat/fb",
+            "--brief",
+            "do work",
+            "--agent",
+            "codex",
+            "--fallback",
+            "claude, , antigravity, codex, claude, opencode",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let (req, _) = parse_dispatch_cli_args(&args).expect("parse fallback args");
+        assert_eq!(
+            req.fallback_backends,
+            vec![
+                winc_agent::Backend::Claude,
+                winc_agent::Backend::Antigravity,
+                winc_agent::Backend::OpenCode,
+            ]
         );
     }
 }

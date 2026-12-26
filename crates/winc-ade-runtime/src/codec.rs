@@ -253,8 +253,31 @@ fn encode_dispatch(rec: &DispatchRecord) -> Json {
     if let Some(permissions) = &rec.permissions {
         items.push(("permissions", jstr(permissions)));
     }
+    if !rec.fallback_backends.is_empty() {
+        items.push((
+            "fallbackBackends",
+            Json::Array(
+                rec.fallback_backends
+                    .iter()
+                    .map(|b| jstr(b.key()))
+                    .collect(),
+            ),
+        ));
+    }
     if let Some(summary) = &rec.summary {
         items.push(("summary", jstr(summary)));
+    }
+    if let Some(code) = &rec.error_code {
+        items.push(("errorCode", jstr(code)));
+    }
+    if let Some(retry_at) = &rec.retry_at {
+        items.push(("retryAt", jstr(retry_at)));
+    }
+    if let Some(req_b) = rec.requested_backend {
+        items.push(("requestedBackend", jstr(req_b.key())));
+    }
+    if let Some(reason) = &rec.fallback_reason {
+        items.push(("fallbackReason", jstr(reason)));
     }
     Json::object(items)
 }
@@ -277,9 +300,23 @@ fn decode_dispatch(json: &Json) -> Result<DispatchRecord, String> {
         model: opt_str(json, "model").map(str::to_owned),
         effort: opt_str(json, "effort").map(str::to_owned),
         permissions: opt_str(json, "permissions").map(str::to_owned),
+        fallback_backends: json
+            .get("fallbackBackends")
+            .and_then(Json::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Json::as_str)
+                    .map(backend_from_key)
+                    .collect()
+            })
+            .unwrap_or_default(),
         session_id: req_str(json, "sessionId")?.to_owned(),
         status: DispatchStatus::from_key(req_str(json, "status")?),
         summary: opt_str(json, "summary").map(str::to_owned),
+        error_code: opt_str(json, "errorCode").map(str::to_owned),
+        retry_at: opt_str(json, "retryAt").map(str::to_owned),
+        requested_backend: opt_str(json, "requestedBackend").map(backend_from_key),
+        fallback_reason: opt_str(json, "fallbackReason").map(str::to_owned),
         created_at: as_u64("createdAt"),
         updated_at: as_u64("updatedAt"),
     })
@@ -605,6 +642,17 @@ fn encode_command(cmd: &RuntimeCommand) -> Json {
             if let Some(permissions) = &req.permissions {
                 items.push(("permissions", jstr(permissions)));
             }
+            if !req.fallback_backends.is_empty() {
+                items.push((
+                    "fallbackBackends",
+                    Json::Array(
+                        req.fallback_backends
+                            .iter()
+                            .map(|b| jstr(b.key()))
+                            .collect(),
+                    ),
+                ));
+            }
             Json::object(items)
         }
         RuntimeCommand::UpdateDispatchStatus {
@@ -612,6 +660,8 @@ fn encode_command(cmd: &RuntimeCommand) -> Json {
             status,
             summary,
             provider_session_id,
+            error_code,
+            retry_at,
         } => {
             let mut items = vec![
                 ("kind", jstr("updateDispatchStatus")),
@@ -624,7 +674,55 @@ fn encode_command(cmd: &RuntimeCommand) -> Json {
             if let Some(p) = provider_session_id {
                 items.push(("providerSessionId", jstr(p)));
             }
+            if let Some(code) = error_code {
+                items.push(("errorCode", jstr(code)));
+            }
+            if let Some(r) = retry_at {
+                items.push(("retryAt", jstr(r)));
+            }
             Json::object(items)
+        }
+        RuntimeCommand::ReportAgentQuotas(quotas) => {
+            let items = quotas
+                .iter()
+                .map(|q| {
+                    let buckets = q
+                        .buckets
+                        .iter()
+                        .map(|b| {
+                            let mut obj = vec![
+                                ("group", jstr(&b.group)),
+                                ("label", jstr(&b.label)),
+                                ("windowMinutes", Json::Number(b.window_minutes as f64)),
+                                ("remainingPct", Json::Number(b.remaining_pct)),
+                            ];
+                            if let Some(ts) = b.resets_at {
+                                obj.push(("resetsAt", Json::Number(ts as f64)));
+                            }
+                            if let Some(note) = &b.note {
+                                obj.push(("note", jstr(note)));
+                            }
+                            Json::object(obj)
+                        })
+                        .collect();
+                    let mut obj = vec![
+                        ("backend", jstr(q.backend.key())),
+                        ("buckets", Json::Array(buckets)),
+                        ("updatedAt", Json::Number(q.updated_at as f64)),
+                    ];
+                    if let Some(tier) = &q.tier {
+                        obj.push(("tier", jstr(tier)));
+                    }
+                    if let Some(err) = &q.error {
+                        obj.push(("error", jstr(err)));
+                    }
+                    Json::object(obj)
+                })
+                .collect();
+            Json::object([
+                ("kind", jstr("reportAgentQuotas")),
+                ("quotas", Json::Array(items)),
+            ])
         }
     }
 }
@@ -768,13 +866,86 @@ fn decode_command(json: &Json) -> Result<RuntimeCommand, String> {
             model: opt_str(json, "model").map(str::to_owned),
             effort: opt_str(json, "effort").map(str::to_owned),
             permissions: opt_str(json, "permissions").map(str::to_owned),
+            fallback_backends: json
+                .get("fallbackBackends")
+                .and_then(Json::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Json::as_str)
+                        .map(backend_from_key)
+                        .collect()
+                })
+                .unwrap_or_default(),
         })),
         "updateDispatchStatus" => Ok(RuntimeCommand::UpdateDispatchStatus {
             dispatch_id: req_str(json, "dispatchId")?.to_owned(),
             status: DispatchStatus::from_key(req_str(json, "status")?),
             summary: opt_str(json, "summary").map(str::to_owned),
             provider_session_id: opt_str(json, "providerSessionId").map(str::to_owned),
+            error_code: opt_str(json, "errorCode").map(str::to_owned),
+            retry_at: opt_str(json, "retryAt").map(str::to_owned),
         }),
+        "reportAgentQuotas" => {
+            let quotas = json
+                .get("quotas")
+                .and_then(Json::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|q| {
+                            let backend = backend_from_key(q.get("backend")?.as_str()?);
+                            let buckets = q
+                                .get("buckets")
+                                .and_then(Json::as_array)
+                                .map(|bs| {
+                                    bs.iter()
+                                        .filter_map(|b| {
+                                            let remaining_pct = match b.get("remainingPct") {
+                                                Some(Json::Number(n)) => *n,
+                                                _ => return None,
+                                            };
+                                            let window_minutes = match b.get("windowMinutes") {
+                                                Some(Json::Number(n)) if *n >= 0.0 => *n as u64,
+                                                _ => 0,
+                                            };
+                                            let resets_at = match b.get("resetsAt") {
+                                                Some(Json::Number(n)) if *n >= 0.0 => {
+                                                    Some(*n as u64)
+                                                }
+                                                _ => None,
+                                            };
+                                            Some(crate::quota::QuotaBucket {
+                                                group: opt_str(b, "group")
+                                                    .unwrap_or("")
+                                                    .to_owned(),
+                                                label: opt_str(b, "label")
+                                                    .unwrap_or("")
+                                                    .to_owned(),
+                                                window_minutes,
+                                                remaining_pct,
+                                                resets_at,
+                                                note: opt_str(b, "note").map(str::to_owned),
+                                            })
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let updated_at = match q.get("updatedAt") {
+                                Some(Json::Number(n)) if *n >= 0.0 => *n as u64,
+                                _ => 0,
+                            };
+                            Some(crate::quota::AgentQuotaSnapshot {
+                                backend,
+                                tier: opt_str(q, "tier").map(str::to_owned),
+                                buckets,
+                                updated_at,
+                                error: opt_str(q, "error").map(str::to_owned),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(RuntimeCommand::ReportAgentQuotas(quotas))
+        }
         other => Err(format!("unknown command kind: {other}")),
     }
 }
@@ -1342,6 +1513,8 @@ mod tests {
             status: DispatchStatus::Completed,
             summary: Some("完成".to_owned()),
             provider_session_id: Some("thread-1".to_owned()),
+            error_code: Some("quota_exceeded".to_owned()),
+            retry_at: Some("4:09 AM".to_owned()),
         });
         let line = encode_client_message(&cmd);
         match decode_client_message(&line).expect("decode") {
@@ -1350,11 +1523,15 @@ mod tests {
                 status,
                 summary,
                 provider_session_id,
+                error_code,
+                retry_at,
             }) => {
                 assert_eq!(dispatch_id, "dispatch-7");
                 assert_eq!(status, DispatchStatus::Completed);
                 assert_eq!(summary.as_deref(), Some("完成"));
                 assert_eq!(provider_session_id.as_deref(), Some("thread-1"));
+                assert_eq!(error_code.as_deref(), Some("quota_exceeded"));
+                assert_eq!(retry_at.as_deref(), Some("4:09 AM"));
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -1378,6 +1555,7 @@ mod tests {
             model: Some("gpt-5.4".to_owned()),
             effort: Some("high".to_owned()),
             permissions: Some("auto".to_owned()),
+            fallback_backends: vec![Backend::Claude, Backend::OpenCode],
         }));
         let line = encode_client_message(&cmd);
         match decode_client_message(&line).expect("decode dispatchTask") {
@@ -1385,17 +1563,19 @@ mod tests {
                 assert_eq!(req.model.as_deref(), Some("gpt-5.4"));
                 assert_eq!(req.effort.as_deref(), Some("high"));
                 assert_eq!(req.permissions.as_deref(), Some("auto"));
+                assert_eq!(req.fallback_backends, vec![Backend::Claude, Backend::OpenCode]);
             }
             other => panic!("unexpected command: {other:?}"),
         }
 
-        // 旧版 dispatchTask JSON 缺失新字段时兼容为 None。
+        // 旧版 dispatchTask JSON 缺失新字段时兼容为 None / 空。
         let legacy_cmd = r#"{"op":"cmd","command":{"kind":"dispatchTask","repo":"/repo","branch":"b","backend":"codex","brief":"hi"}}"#;
         match decode_client_message(legacy_cmd).expect("decode legacy dispatchTask") {
             ClientMessage::Command(RuntimeCommand::DispatchTask(req)) => {
                 assert_eq!(req.model, None);
                 assert_eq!(req.effort, None);
                 assert_eq!(req.permissions, None);
+                assert!(req.fallback_backends.is_empty());
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -1412,9 +1592,14 @@ mod tests {
             model: Some("gemini-2.5-pro".to_owned()),
             effort: Some("medium".to_owned()),
             permissions: Some("skip".to_owned()),
+            fallback_backends: vec![Backend::Claude],
             session_id: "session-9".to_owned(),
             status: DispatchStatus::Running,
             summary: None,
+            error_code: Some("quota_exceeded".to_owned()),
+            retry_at: Some("4:09 AM".to_owned()),
+            requested_backend: Some(Backend::Codex),
+            fallback_reason: Some("quota_exceeded".to_owned()),
             created_at: 10,
             updated_at: 11,
         }));
@@ -1424,6 +1609,11 @@ mod tests {
                 assert_eq!(rec.model.as_deref(), Some("gemini-2.5-pro"));
                 assert_eq!(rec.effort.as_deref(), Some("medium"));
                 assert_eq!(rec.permissions.as_deref(), Some("skip"));
+                assert_eq!(rec.fallback_backends, vec![Backend::Claude]);
+                assert_eq!(rec.error_code.as_deref(), Some("quota_exceeded"));
+                assert_eq!(rec.retry_at.as_deref(), Some("4:09 AM"));
+                assert_eq!(rec.requested_backend, Some(Backend::Codex));
+                assert_eq!(rec.fallback_reason.as_deref(), Some("quota_exceeded"));
             }
             other => panic!("unexpected server message: {other:?}"),
         }
@@ -1434,6 +1624,11 @@ mod tests {
                 assert_eq!(rec.model, None);
                 assert_eq!(rec.effort, None);
                 assert_eq!(rec.permissions, None);
+                assert!(rec.fallback_backends.is_empty());
+                assert_eq!(rec.error_code, None);
+                assert_eq!(rec.retry_at, None);
+                assert_eq!(rec.requested_backend, None);
+                assert_eq!(rec.fallback_reason, None);
             }
             other => panic!("unexpected server message: {other:?}"),
         }

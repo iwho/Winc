@@ -281,6 +281,7 @@ struct Engine {
     transcripts: BTreeMap<String, Vec<TranscriptEntry>>,
     diff_report: Option<crate::types::DiffReport>,
     file_diff: Option<crate::types::FileDiff>,
+    agent_quotas: Vec<crate::quota::AgentQuotaSnapshot>,
     approvals: HashMap<u64, PendingRequestRef>,
     elicitations: HashMap<u64, PendingRequestRef>,
     next_id: u64,
@@ -326,6 +327,7 @@ impl Engine {
             transcripts: BTreeMap::new(),
             diff_report: None,
             file_diff: None,
+            agent_quotas: Vec::new(),
             approvals: HashMap::new(),
             elicitations: HashMap::new(),
             next_id,
@@ -584,8 +586,20 @@ impl Engine {
                 status,
                 summary,
                 provider_session_id,
+                error_code,
+                retry_at,
             } => {
-                self.update_dispatch_status(&dispatch_id, status, summary, provider_session_id);
+                self.update_dispatch_status(
+                    &dispatch_id,
+                    status,
+                    summary,
+                    provider_session_id,
+                    error_code,
+                    retry_at,
+                );
+            }
+            RuntimeCommand::ReportAgentQuotas(quotas) => {
+                self.agent_quotas = quotas;
             }
             RuntimeCommand::Shutdown => {
                 self.shutdown_all();
@@ -638,6 +652,17 @@ impl Engine {
         self.mark_changed();
     }
 
+    fn quota_exhausted_retry_at(&self, backend: Backend, now: u64) -> Option<Option<String>> {
+        let snap = self.agent_quotas.iter().find(|q| q.backend == backend)?;
+        let exhausted = snap.buckets.iter().find(|b| {
+            b.remaining_pct <= 0.0 && b.resets_at.is_some_and(|ts| ts > now)
+        })?;
+        let retry_at = exhausted
+            .resets_at
+            .map(|ts| format!("{} 后恢复", crate::quota::format_countdown(ts, now)));
+        Some(retry_at)
+    }
+
     fn dispatch_task(&mut self, req: DispatchRequest) {
         let branch = req.branch.trim().to_owned();
         let brief = req.brief.trim().to_owned();
@@ -652,6 +677,43 @@ impl Engine {
                 "invalid dispatch branch: {branch}"
             ))));
             return;
+        }
+
+        // 派发前额度预检：仅在显式配置了 fallback_backends 时才切换，否则直接拒绝入队。
+        let now = now_secs();
+        let mut selected_backend = req.backend;
+        let mut requested_backend: Option<Backend> = None;
+        let mut fallback_reason: Option<String> = None;
+        let mut remaining_fallbacks: Vec<Backend> = req
+            .fallback_backends
+            .iter()
+            .copied()
+            .filter(|b| *b != req.backend)
+            .collect();
+        if let Some(retry_at) = self.quota_exhausted_retry_at(req.backend, now) {
+            if let Some(pos) = remaining_fallbacks
+                .iter()
+                .position(|b| self.quota_exhausted_retry_at(*b, now).is_none())
+            {
+                let next_backend = remaining_fallbacks.remove(pos);
+                selected_backend = next_backend;
+                requested_backend = Some(req.backend);
+                fallback_reason = Some("quota_exceeded".to_owned());
+            } else {
+                let mut fields = vec![
+                    ("error", winc_config::Json::String("quota_exceeded".to_owned())),
+                    (
+                        "backend",
+                        winc_config::Json::String(req.backend.key().to_owned()),
+                    ),
+                ];
+                if let Some(hint) = retry_at {
+                    fields.push(("retryAt", winc_config::Json::String(hint)));
+                }
+                let err_json = winc_config::Json::object(fields).write(0);
+                self.emit(RuntimeEvent::Error(RuntimeError::Provider(err_json)));
+                return;
+            }
         }
 
         let worktree_path = match req.worktree_path.clone() {
@@ -688,7 +750,7 @@ impl Engine {
 
         let mut session = SessionRecord {
             id: session_id.clone(),
-            backend: req.backend,
+            backend: selected_backend,
             provider_session_id: None,
             project_root: canonical_repo.clone(),
             worktree_path: worktree_path.clone(),
@@ -703,12 +765,18 @@ impl Engine {
         };
 
         let mut status = DispatchStatus::Running;
-        let mut summary = None;
+        let mut summary = requested_backend.map(|orig| {
+            format!(
+                "派发前检测到 {} 额度耗尽，已按 --fallback 切换至 {}",
+                orig.key(),
+                selected_backend.key()
+            )
+        });
         let host_managed = self.config.host_managed_dispatch;
         if host_managed {
             // 宿主托管：由 GUI 在目标工作树创建真实线程，运行时不启动影子 provider。
         } else {
-            match self.connect_provider(req.backend, worktree_path.clone(), &session_id) {
+            match self.connect_provider(selected_backend, worktree_path.clone(), &session_id) {
                 Ok(provider) => {
                     // 握手完成（Ready）后才提交 NewSession，SessionOpened 后再发送 brief。
                     self.conns.insert(
@@ -736,15 +804,20 @@ impl Engine {
             repo: canonical_repo,
             branch,
             worktree: worktree_path,
-            backend: req.backend,
+            backend: selected_backend,
             brief,
             from_bot: req.from_bot,
             model: req.model,
             effort: req.effort,
             permissions: req.permissions,
+            fallback_backends: remaining_fallbacks,
             session_id: session_id.clone(),
             status,
             summary,
+            error_code: None,
+            retry_at: None,
+            requested_backend,
+            fallback_reason,
             created_at: now,
             updated_at: now,
         };
@@ -773,6 +846,8 @@ impl Engine {
         status: DispatchStatus,
         summary: Option<String>,
         provider_session_id: Option<String>,
+        error_code: Option<String>,
+        retry_at: Option<String>,
     ) {
         let host_managed = self.config.host_managed_dispatch;
         let Some(d) = self
@@ -791,6 +866,12 @@ impl Engine {
         d.status = status;
         if summary.is_some() {
             d.summary = summary;
+        }
+        if error_code.is_some() {
+            d.error_code = error_code;
+        }
+        if retry_at.is_some() {
+            d.retry_at = retry_at;
         }
         if host_managed && let Some(pid) = provider_session_id.filter(|p| !p.trim().is_empty()) {
             d.session_id = pid;
@@ -2213,6 +2294,7 @@ mod tests {
             model: None,
             effort: None,
             permissions: None,
+            fallback_backends: Vec::new(),
         }))
         .unwrap();
 
@@ -2288,6 +2370,7 @@ mod tests {
             model: None,
             effort: None,
             permissions: None,
+            fallback_backends: Vec::new(),
         })
     }
 
@@ -2482,6 +2565,8 @@ mod tests {
             status: DispatchStatus::Completed,
             summary: Some("done".to_owned()),
             provider_session_id: Some("thread-9".to_owned()),
+            error_code: None,
+            retry_at: None,
         })
         .unwrap();
         wait_until(|| rt.snapshot().dispatches[0].status == DispatchStatus::Completed);
@@ -2502,6 +2587,8 @@ mod tests {
             status: DispatchStatus::Completed,
             summary: None,
             provider_session_id: None,
+            error_code: None,
+            retry_at: None,
         })
         .unwrap();
         rt.send(RuntimeCommand::Ping).unwrap();
@@ -2533,9 +2620,14 @@ mod tests {
                 model: None,
                 effort: None,
                 permissions: None,
+                fallback_backends: Vec::new(),
                 session_id: "session-2".to_owned(),
                 status: DispatchStatus::Completed,
                 summary: None,
+                error_code: None,
+                retry_at: None,
+                requested_backend: None,
+                fallback_reason: None,
                 created_at: 1,
                 updated_at: 1,
             }],
@@ -2592,6 +2684,149 @@ mod tests {
             .parse()
             .expect("numeric dispatch id");
         assert!(num >= 8, "expected new dispatch id >= 8, got {}", newest.id);
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dispatch_rejects_when_quota_exhausted_without_fallback() {
+        let dir = temp_dispatch_dir("quota-reject");
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing_wt = dir.join("should-not-exist");
+        let submitted = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = InProcessTransport::start(
+            RuntimeConfig::default(),
+            Arc::new(MockFactory {
+                submitted: Arc::clone(&submitted),
+                controls: None,
+            }),
+            || {},
+        );
+
+        let now = now_secs();
+        rt.send(RuntimeCommand::ReportAgentQuotas(vec![
+            crate::quota::AgentQuotaSnapshot {
+                backend: Backend::Codex,
+                tier: None,
+                buckets: vec![crate::quota::QuotaBucket {
+                    group: "Codex".to_owned(),
+                    label: "5h".to_owned(),
+                    window_minutes: 300,
+                    remaining_pct: 0.0,
+                    resets_at: Some(now + 3600),
+                    note: None,
+                }],
+                updated_at: now,
+                error: None,
+            },
+        ]))
+        .unwrap();
+        rt.send(RuntimeCommand::DispatchTask(DispatchRequest {
+            repo: dir.clone(),
+            branch: "feat/quota-reject".to_owned(),
+            backend: Backend::Codex,
+            brief: "do work".to_owned(),
+            from_bot: None,
+            worktree_path: Some(missing_wt.clone()),
+            model: None,
+            effort: None,
+            permissions: None,
+            fallback_backends: Vec::new(),
+        }))
+        .unwrap();
+
+        let mut error_payload = None;
+        wait_until(|| {
+            for ev in rt.drain_events() {
+                if let RuntimeEvent::Error(RuntimeError::Provider(msg)) = ev {
+                    error_payload = Some(msg);
+                    return true;
+                }
+            }
+            false
+        });
+        let msg = error_payload.expect("expected quota error");
+        let parsed = winc_config::Json::parse(&msg).expect("error should be valid JSON");
+        assert_eq!(
+            parsed.get("error").and_then(winc_config::Json::as_str),
+            Some("quota_exceeded")
+        );
+        assert_eq!(
+            parsed.get("backend").and_then(winc_config::Json::as_str),
+            Some("codex")
+        );
+        assert!(parsed.get("retryAt").is_some());
+        assert!(!missing_wt.exists());
+        assert!(rt.snapshot().dispatches.is_empty());
+        assert!(rt.snapshot().sessions.is_empty());
+
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dispatch_switches_to_fallback_backend_when_quota_exhausted() {
+        let dir = temp_dispatch_dir("quota-fallback");
+        let worktree = dir.join("wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let submitted = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = InProcessTransport::start(
+            RuntimeConfig {
+                state_path: None,
+                host_managed_dispatch: true,
+            },
+            Arc::new(MockFactory {
+                submitted: Arc::clone(&submitted),
+                controls: None,
+            }),
+            || {},
+        );
+
+        let now = now_secs();
+        rt.send(RuntimeCommand::ReportAgentQuotas(vec![
+            crate::quota::AgentQuotaSnapshot {
+                backend: Backend::Codex,
+                tier: None,
+                buckets: vec![crate::quota::QuotaBucket {
+                    group: "Codex".to_owned(),
+                    label: "5h".to_owned(),
+                    window_minutes: 300,
+                    remaining_pct: 0.0,
+                    resets_at: Some(now + 1800),
+                    note: None,
+                }],
+                updated_at: now,
+                error: None,
+            },
+        ]))
+        .unwrap();
+        rt.send(RuntimeCommand::DispatchTask(DispatchRequest {
+            repo: dir.clone(),
+            branch: "feat/quota-fb".to_owned(),
+            backend: Backend::Codex,
+            brief: "do work".to_owned(),
+            from_bot: Some("bot-2".to_owned()),
+            worktree_path: Some(worktree.clone()),
+            model: None,
+            effort: None,
+            permissions: None,
+            fallback_backends: vec![Backend::Claude, Backend::Antigravity],
+        }))
+        .unwrap();
+
+        wait_until(|| rt.snapshot().dispatches.len() == 1);
+        let rec = &rt.snapshot().dispatches[0];
+        assert_eq!(rec.backend, Backend::Claude);
+        assert_eq!(rec.requested_backend, Some(Backend::Codex));
+        assert_eq!(rec.fallback_reason.as_deref(), Some("quota_exceeded"));
+        assert_eq!(rec.fallback_backends, vec![Backend::Antigravity]);
+        assert!(same_path(&rec.worktree, &worktree));
+        assert!(
+            rec.summary
+                .as_deref()
+                .is_some_and(|s| s.contains("codex") && s.contains("claude"))
+        );
+
         rt.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -262,8 +262,31 @@ pub fn encode_state(state: &PersistedState) -> Json {
             if let Some(permissions) = &d.permissions {
                 items.push(("permissions", Json::String(permissions.clone())));
             }
+            if !d.fallback_backends.is_empty() {
+                items.push((
+                    "fallbackBackends",
+                    Json::Array(
+                        d.fallback_backends
+                            .iter()
+                            .map(|b| Json::String(b.key().to_owned()))
+                            .collect(),
+                    ),
+                ));
+            }
             if let Some(summary) = &d.summary {
                 items.push(("summary", Json::String(summary.clone())));
+            }
+            if let Some(code) = &d.error_code {
+                items.push(("errorCode", Json::String(code.clone())));
+            }
+            if let Some(retry_at) = &d.retry_at {
+                items.push(("retryAt", Json::String(retry_at.clone())));
+            }
+            if let Some(req_b) = d.requested_backend {
+                items.push(("requestedBackend", Json::String(req_b.key().to_owned())));
+            }
+            if let Some(reason) = &d.fallback_reason {
+                items.push(("fallbackReason", Json::String(reason.clone())));
             }
             Json::object(items)
         })
@@ -646,6 +669,16 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
                         .get("permissions")
                         .and_then(Json::as_str)
                         .map(str::to_owned);
+                    let fallback_backends = item
+                        .get("fallbackBackends")
+                        .and_then(Json::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Json::as_str)
+                                .map(backend_from_key)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
                     let session_id = item
                         .get("sessionId")
                         .and_then(Json::as_str)
@@ -657,6 +690,22 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
                         .map_or(DispatchStatus::Queued, DispatchStatus::from_key);
                     let summary = item
                         .get("summary")
+                        .and_then(Json::as_str)
+                        .map(str::to_owned);
+                    let error_code = item
+                        .get("errorCode")
+                        .and_then(Json::as_str)
+                        .map(str::to_owned);
+                    let retry_at = item
+                        .get("retryAt")
+                        .and_then(Json::as_str)
+                        .map(str::to_owned);
+                    let requested_backend = item
+                        .get("requestedBackend")
+                        .and_then(Json::as_str)
+                        .map(backend_from_key);
+                    let fallback_reason = item
+                        .get("fallbackReason")
                         .and_then(Json::as_str)
                         .map(str::to_owned);
                     let created_at = match item.get("createdAt") {
@@ -678,9 +727,14 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
                         model,
                         effort,
                         permissions,
+                        fallback_backends,
                         session_id,
                         status,
                         summary,
+                        error_code,
+                        retry_at,
+                        requested_backend,
+                        fallback_reason,
                         created_at,
                         updated_at,
                     })
@@ -914,9 +968,14 @@ mod tests {
                 model: Some("gpt-5.4".to_owned()),
                 effort: Some("high".to_owned()),
                 permissions: Some("full".to_owned()),
+                fallback_backends: vec![Backend::Claude, Backend::Antigravity],
                 session_id: "session-10".to_owned(),
                 status: DispatchStatus::Running,
                 summary: None,
+                error_code: Some("quota_exceeded".to_owned()),
+                retry_at: Some("4:09 AM".to_owned()),
+                requested_backend: Some(Backend::Codex),
+                fallback_reason: Some("quota_exceeded".to_owned()),
                 created_at: 1_700_000_001,
                 updated_at: 1_700_000_002,
             }],
@@ -926,7 +985,7 @@ mod tests {
         let loaded = load_state(&path).expect("load dispatch state");
         assert_eq!(loaded.dispatches, state.dispatches);
 
-        // 旧 JSON 缺失 model / effort / permissions 时应向后兼容为 None。
+        // 旧 JSON 缺失新增可选字段时应向后兼容为 None / 空数组。
         let legacy = Json::parse(
             r#"{
                 "version": 1,
@@ -950,6 +1009,11 @@ mod tests {
         assert_eq!(decoded.dispatches[0].model, None);
         assert_eq!(decoded.dispatches[0].effort, None);
         assert_eq!(decoded.dispatches[0].permissions, None);
+        assert!(decoded.dispatches[0].fallback_backends.is_empty());
+        assert_eq!(decoded.dispatches[0].error_code, None);
+        assert_eq!(decoded.dispatches[0].retry_at, None);
+        assert_eq!(decoded.dispatches[0].requested_backend, None);
+        assert_eq!(decoded.dispatches[0].fallback_reason, None);
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
