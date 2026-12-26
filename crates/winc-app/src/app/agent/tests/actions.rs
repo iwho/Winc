@@ -1623,6 +1623,228 @@ fn current_skip_permissions_follows_selected_conversation_and_falls_back() {
 }
 
 #[test]
+fn restore_shell_tabs_syncs_antigravity_skip_permissions_to_panel_and_parked() {
+    struct TestShell;
+    impl crate::shell::ShellHost for TestShell {}
+
+    let (mut app, _) = test_panel(0);
+    app.shell = Some(Box::new(TestShell));
+    app.config.agent_enabled = Some(true);
+    app.config.agent_executable = Some("winc-nonexistent-test-cli".to_owned());
+    let root = app
+        .agent
+        .as_ref()
+        .and_then(|p| p.root.clone())
+        .unwrap_or_else(|| PathBuf::from("/workspace"));
+    if let Some(panel) = app.agent.as_mut() {
+        panel.root = None;
+        panel.workspace_root = None;
+        panel.selected_worktree = None;
+        panel.conversations.clear();
+        panel.parked_backends.clear();
+        panel.selected = None;
+        panel.provider = None;
+        panel.connection = Connection::Unavailable;
+        panel.antigravity_skip_permissions = false;
+    }
+    app.state.remember_agent_session_preferences(
+        "antigravity:ag-active".into(),
+        winc_config::AgentSessionPreferences {
+            skip_permissions: Some(true),
+            updated: 1,
+            ..winc_config::AgentSessionPreferences::default()
+        },
+    );
+    app.restore_shell_tabs(
+        root,
+        vec![
+            crate::shell::ShellSavedTab {
+                session_id: "codex-1".into(),
+                backend_key: "codex".into(),
+                title: "Codex".into(),
+                bot_id: None,
+                order: 1,
+                active: false,
+            },
+            crate::shell::ShellSavedTab {
+                session_id: "ag-active".into(),
+                backend_key: "antigravity".into(),
+                title: "AG".into(),
+                bot_id: None,
+                order: 2,
+                active: true,
+            },
+        ],
+    );
+    let panel = app.agent.as_ref().unwrap();
+    assert_eq!(panel.backend, Backend::Antigravity);
+    assert!(panel.current_skip_permissions());
+    assert!(panel.antigravity_skip_permissions);
+    let parked_codex = panel.parked_backends.get(&Backend::Codex).unwrap();
+    assert!(!parked_codex.antigravity_skip_permissions);
+}
+
+#[test]
+fn toggle_antigravity_skip_permissions_flips_from_conversation_state() {
+    let (mut app, _) = test_panel(0);
+    let panel = app.agent.as_mut().unwrap();
+    panel.backend = Backend::Antigravity;
+    panel.conversations.clear();
+    panel.antigravity_skip_permissions = false;
+    let mut conv = Conversation::new(Session {
+        id: "ag-1".into(),
+        cwd: PathBuf::from("/workspace"),
+        title: "AG-1".into(),
+        model: None,
+        effort: None,
+        updated_at: None,
+    });
+    conv.skip_permissions = true;
+    panel.conversations.insert("ag-1".into(), conv);
+    panel.selected = Some("ag-1".into());
+
+    app.toggle_antigravity_skip_permissions();
+
+    let panel = app.agent.as_ref().unwrap();
+    assert!(!panel.antigravity_skip_permissions);
+    assert!(!panel.current_skip_permissions());
+    assert!(!panel.conversations["ag-1"].skip_permissions);
+    assert_eq!(
+        app.state
+            .agent_session_preferences
+            .get("antigravity:ag-1")
+            .and_then(|prefs| prefs.skip_permissions),
+        Some(false)
+    );
+}
+
+#[test]
+fn pending_antigravity_pool_rebind_triggers_only_when_skip_permissions_differs() {
+    let (mut app, _) = test_panel(0);
+    let (provider, _commands, _) = RecordingProvider::new();
+    let panel = app.agent.as_mut().unwrap();
+    panel.backend = Backend::Antigravity;
+    panel.provider = Some(Box::new(provider));
+    panel.connection = Connection::Ready;
+    panel.antigravity_skip_permissions = false;
+    panel.conversations.clear();
+
+    let mut conv_normal = Conversation::new(Session {
+        id: "ag-normal".into(),
+        cwd: PathBuf::from("/workspace"),
+        title: "Normal".into(),
+        model: None,
+        effort: None,
+        updated_at: None,
+    });
+    conv_normal.skip_permissions = false;
+    let mut conv_skip = Conversation::new(Session {
+        id: "ag-skip".into(),
+        cwd: PathBuf::from("/workspace"),
+        title: "Skip".into(),
+        model: None,
+        effort: None,
+        updated_at: None,
+    });
+    conv_skip.skip_permissions = true;
+    panel.conversations.insert("ag-normal".into(), conv_normal);
+    panel.conversations.insert("ag-skip".into(), conv_skip);
+
+    panel.select("ag-normal".into());
+    assert_eq!(app.pending_antigravity_pool_rebind(), None);
+
+    app.agent.as_mut().unwrap().select("ag-skip".into());
+    assert_eq!(app.pending_antigravity_pool_rebind(), Some(true));
+
+    app.agent.as_mut().unwrap().antigravity_skip_permissions = true;
+    assert_eq!(app.pending_antigravity_pool_rebind(), None);
+
+    app.agent.as_mut().unwrap().select("ag-normal".into());
+    assert_eq!(app.pending_antigravity_pool_rebind(), Some(false));
+
+    app.agent.as_mut().unwrap().backend = Backend::Codex;
+    assert_eq!(app.pending_antigravity_pool_rebind(), None);
+}
+
+#[test]
+fn toggle_antigravity_skip_permissions_is_noop_on_other_backends() {
+    let (mut app, _) = test_panel(0);
+    let panel = app.agent.as_mut().unwrap();
+    panel.backend = Backend::Codex;
+    panel.antigravity_skip_permissions = false;
+    panel.conversations.clear();
+    let mut conv = Conversation::new(Session {
+        id: "codex-1".into(),
+        cwd: PathBuf::from("/workspace"),
+        title: "Codex-1".into(),
+        model: None,
+        effort: None,
+        updated_at: None,
+    });
+    conv.skip_permissions = false;
+    panel.conversations.insert("codex-1".into(), conv);
+    panel.selected = Some("codex-1".into());
+
+    app.toggle_antigravity_skip_permissions();
+
+    let panel = app.agent.as_ref().unwrap();
+    assert!(!panel.antigravity_skip_permissions);
+    assert!(!panel.conversations["codex-1"].skip_permissions);
+    assert!(
+        !app.state
+            .agent_session_preferences
+            .contains_key("codex:codex-1")
+    );
+}
+
+#[test]
+fn close_skip_permissions_tab_requests_rebind_to_normal_neighbor() {
+    let (mut app, _) = test_panel(0);
+    let (provider, _commands, _) = RecordingProvider::new();
+    let root = PathBuf::from("/workspace");
+    let panel = app.agent.as_mut().unwrap();
+    panel.backend = Backend::Antigravity;
+    panel.provider = Some(Box::new(provider));
+    panel.connection = Connection::Ready;
+    panel.workspace_root = Some(root.clone());
+    panel.root = Some(root.clone());
+    panel.antigravity_skip_permissions = true;
+    panel.conversations.clear();
+
+    let mut conv_normal = Conversation::new(Session {
+        id: "ag-normal".into(),
+        cwd: root.clone(),
+        title: "Normal".into(),
+        model: None,
+        effort: None,
+        updated_at: None,
+    });
+    conv_normal.order = 1;
+    conv_normal.skip_permissions = false;
+
+    let mut conv_skip = Conversation::new(Session {
+        id: "ag-skip".into(),
+        cwd: root.clone(),
+        title: "Skip".into(),
+        model: None,
+        effort: None,
+        updated_at: None,
+    });
+    conv_skip.order = 2;
+    conv_skip.skip_permissions = true;
+
+    panel.conversations.insert("ag-normal".into(), conv_normal);
+    panel.conversations.insert("ag-skip".into(), conv_skip);
+    panel.selected = Some("ag-skip".into());
+
+    app.close_shell_session(root, "antigravity", "ag-skip");
+
+    let panel = app.agent.as_ref().unwrap();
+    assert_eq!(panel.selected.as_deref(), Some("ag-normal"));
+    assert_eq!(app.pending_antigravity_pool_rebind(), Some(false));
+}
+
+#[test]
 fn shell_mode_persists_agent_preferences_without_classic_window_or_recent_state() {
     struct TestShell;
     impl crate::shell::ShellHost for TestShell {}

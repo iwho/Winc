@@ -460,6 +460,7 @@ impl App {
                 panel.choose(notification.session.clone());
             }
         }
+        self.sync_antigravity_permission_pool_for_selected();
         self.focus = Focus::Agent;
         self.reveal_current_project();
         self.request_redraw();
@@ -969,6 +970,10 @@ impl App {
             panel.selected = panel.conversations.keys().next().cloned();
         }
         panel.show_tab(Tab::Chat);
+        panel.antigravity_skip_permissions = panel.current_skip_permissions();
+        for parked in panel.parked_backends.values_mut() {
+            parked.antigravity_skip_permissions = parked.current_skip_permissions();
+        }
 
         if self.editor.workspace.as_ref().map(|w| w.root.as_path()) != Some(worktree.as_path()) {
             self.register_exclude(&worktree);
@@ -1024,7 +1029,8 @@ impl App {
                 shell.path_now()
             };
             let skip_permissions =
-                parked.backend == Backend::Antigravity && parked.antigravity_skip_permissions;
+                parked.backend == Backend::Antigravity && parked.current_skip_permissions();
+            parked.antigravity_skip_permissions = skip_permissions;
             if let Ok(provider) = parked.backend.connect_pooled(
                 worktree.to_path_buf(),
                 executable.clone(),
@@ -1063,6 +1069,7 @@ impl App {
                 panel.choose(session_id);
             }
         }
+        self.sync_antigravity_permission_pool_for_selected();
         self.request_redraw();
     }
 
@@ -1280,6 +1287,7 @@ impl App {
                 if let Some(panel) = &mut self.agent {
                     panel.choose(next_id);
                 }
+                self.sync_antigravity_permission_pool_for_selected();
             }
             self.request_redraw();
             return;
@@ -1527,7 +1535,8 @@ impl App {
                 shell.path_now()
             };
             let skip_permissions =
-                panel.backend == Backend::Antigravity && panel.antigravity_skip_permissions;
+                panel.backend == Backend::Antigravity && panel.current_skip_permissions();
+            panel.antigravity_skip_permissions = skip_permissions;
             let connection = if self.shell.is_some() && !standalone {
                 panel
                     .backend
@@ -1582,8 +1591,7 @@ impl App {
         if panel.backend != Backend::Antigravity {
             return;
         }
-        let skip_permissions = !panel.antigravity_skip_permissions;
-        panel.antigravity_skip_permissions = skip_permissions;
+        let skip_permissions = !panel.current_skip_permissions();
         if let Some(session) = panel.selected.clone()
             && let Some(conv) = panel.conversations.get_mut(&session)
         {
@@ -1593,20 +1601,47 @@ impl App {
             });
         }
         self.persist_agent_preferences();
+        self.rebind_antigravity_pool(skip_permissions);
+    }
+
+    fn pending_antigravity_pool_rebind(&self) -> Option<bool> {
+        let panel = self.agent.as_ref()?;
+        if panel.backend != Backend::Antigravity || panel.provider.is_none() {
+            return None;
+        }
+        let target_skip = panel.current_skip_permissions();
+        (target_skip != panel.antigravity_skip_permissions).then_some(target_skip)
+    }
+
+    fn sync_antigravity_permission_pool_for_selected(&mut self) {
+        let Some(target_skip) = self.pending_antigravity_pool_rebind() else {
+            return;
+        };
+        self.rebind_antigravity_pool(target_skip);
+    }
+
+    fn rebind_antigravity_pool(&mut self, skip_permissions: bool) {
         let executable = self.config.agent_executable.as_deref().map(PathBuf::from);
         let shell = self.format.formatter.shell().clone();
         let Some(proxy) = self.link.proxy.clone() else {
             return;
         };
-        let Some(panel) = &mut self.agent else {
+        let Some((root, standalone)) = self.agent.as_mut().and_then(|panel| {
+            if panel.backend != Backend::Antigravity {
+                return None;
+            }
+            panel.antigravity_skip_permissions = skip_permissions;
+            Some((panel.root.clone(), panel.standalone))
+        }) else {
             return;
         };
-        let Some(root) = panel.root.clone() else {
+        let Some(root) = root else {
             self.connect_agent();
             return;
         };
-        let standalone = panel.standalone;
-        let skip_permissions = panel.antigravity_skip_permissions;
+        let Some(panel) = &mut self.agent else {
+            return;
+        };
         panel.prepare_permission_pool_switch();
         let wake = move || {
             let _ = proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
@@ -2462,6 +2497,7 @@ impl App {
                             panel.choose(id);
                         }
                     }
+                    self.sync_antigravity_permission_pool_for_selected();
                     self.focus = Focus::Agent;
                 }
                 Hit::CloseSession(backend, id) => {
@@ -2471,6 +2507,7 @@ impl App {
                         if let Some(panel) = &mut self.agent {
                             panel.choose(next_id);
                         }
+                        self.sync_antigravity_permission_pool_for_selected();
                     }
                 }
                 Hit::Close => self.toggle_agent(),
@@ -3304,7 +3341,8 @@ impl App {
                 shell.path_now()
             };
             let skip_permissions =
-                backend == Backend::Antigravity && parked.antigravity_skip_permissions;
+                backend == Backend::Antigravity && parked.current_skip_permissions();
+            parked.antigravity_skip_permissions = skip_permissions;
             let connection = if in_shell && !standalone {
                 backend.connect_pooled(
                     root,
@@ -3365,6 +3403,7 @@ impl App {
                 panel.choose(id);
             }
         }
+        self.sync_antigravity_permission_pool_for_selected();
     }
 
     /// 从合并历史列表中分叉指定客户端的历史会话（若属于其他客户端，先切换后端再分叉）。
