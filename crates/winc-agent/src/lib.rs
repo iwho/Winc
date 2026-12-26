@@ -7,6 +7,7 @@ mod pool;
 mod protocol;
 
 pub use codex::CodexProvider;
+pub use protocol::parse_turn_error;
 pub use winc_config::PermissionMode;
 
 use std::path::PathBuf;
@@ -654,6 +655,58 @@ pub enum Failure {
     Timeout,
     /// The server rejected an operation, with a JSON-RPC error code.
     Rejected(i64),
+}
+
+impl Failure {
+    /// Converts this connection or request failure into a structured reason.
+    pub const fn reason(&self) -> FailureReason {
+        match self {
+            Self::ExecutableNotFound => FailureReason::ExecutableNotFound,
+            Self::Rejected(code) => FailureReason::Rejected(*code),
+            Self::Start | Self::Workspace | Self::Exited | Self::Protocol | Self::Timeout => {
+                FailureReason::Other
+            }
+        }
+    }
+}
+
+/// Structured, UI-independent failure reason safe for display and logging.
+///
+/// Raw server error bodies and credentials are never stored in this type; only known
+/// categories, numeric error codes, and bounded safe retry-time hints are retained.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FailureReason {
+    /// Account or API usage/rate limit was exceeded.
+    QuotaExceeded {
+        /// Optional bounded retry-after hint (for example `"4:09 AM"` or an ISO timestamp).
+        retry_at: Option<String>,
+    },
+    /// Authentication is required or current credentials are invalid/expired.
+    AuthRequired,
+    /// The backend executable could not be found.
+    ExecutableNotFound,
+    /// The server rejected an operation with a numeric error code.
+    Rejected(i64),
+    /// An unclassified failure occurred.
+    Other,
+}
+
+impl FailureReason {
+    /// Returns the stable machine-readable key for this failure reason.
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::QuotaExceeded { .. } => "quota_exceeded",
+            Self::AuthRequired => "auth_required",
+            Self::ExecutableNotFound => "executable_not_found",
+            Self::Rejected(_) => "rejected",
+            Self::Other => "failed",
+        }
+    }
+
+    /// Classifies a Codex `turn.error` JSON payload into a safe [`FailureReason`].
+    pub fn from_codex_error(error: &serde_json::Value) -> Self {
+        protocol::parse_turn_error(error)
+    }
 }
 
 /// Events delivered in wire order, with adjacent text deltas batched.

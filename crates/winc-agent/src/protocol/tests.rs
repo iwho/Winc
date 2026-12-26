@@ -628,3 +628,147 @@ fn codex_injects_context_as_separate_leading_input_without_mutating_user_text() 
     assert_eq!(input[0]["text"], ctx);
     assert_eq!(input[1]["text"], "Design a module");
 }
+
+#[test]
+fn parses_quota_exceeded_with_retry_hint() {
+    let mut protocol = Protocol::default();
+    protocol.loaded.insert("thread".into());
+    let mut events = Vec::new();
+    let error = json!({
+        "code": "usage_limit_exceeded",
+        "message": "You have hit your usage limit. Please try again at 4:09 AM."
+    });
+    assert_eq!(
+        parse_turn_error(&error),
+        FailureReason::QuotaExceeded {
+            retry_at: Some("4:09 AM".into()),
+        }
+    );
+    assert_eq!(parse_turn_error(&error).code(), "quota_exceeded");
+
+    protocol.notification(
+        "turn/completed",
+        &json!({
+            "threadId": "thread",
+            "turn": {"id": "t1", "status": "failed", "error": error, "items": []},
+        }),
+        &mut events,
+    );
+    assert!(matches!(
+        events.as_slice(),
+        [
+            Event::Item(_, item, true),
+            Event::TurnEnded(_, TurnStatus::Failed),
+        ] if item.kind == ItemKind::Error
+            && item.status == "quota_exceeded"
+            && item.output == "4:09 AM"
+    ));
+
+    let camel = json!({
+        "codexErrorInfo": "usageLimitExceeded",
+        "message": "Rate limited, try again at 2026-12-26T04:09:00Z."
+    });
+    assert_eq!(
+        FailureReason::from_codex_error(&camel),
+        FailureReason::QuotaExceeded {
+            retry_at: Some("2026-12-26T04:09:00Z".into()),
+        }
+    );
+
+    let snake_obj = json!({
+        "codex_error_info": {"rate_limit_exceeded": {}},
+        "message": "limit hit"
+    });
+    assert_eq!(
+        parse_turn_error(&snake_obj),
+        FailureReason::QuotaExceeded { retry_at: None }
+    );
+}
+
+#[test]
+fn parses_auth_required_errors() {
+    assert_eq!(
+        parse_turn_error(&json!({
+            "code": "auth_required",
+            "message": "Bearer sk-secret-token rejected"
+        })),
+        FailureReason::AuthRequired
+    );
+    assert_eq!(
+        parse_turn_error(&json!({
+            "codexErrorInfo": "unauthorized",
+            "message": "Session expired"
+        })),
+        FailureReason::AuthRequired
+    );
+    assert_eq!(
+        parse_turn_error(&json!({
+            "message": "User is not logged in. Please sign in."
+        })),
+        FailureReason::AuthRequired
+    );
+    assert_eq!(FailureReason::AuthRequired.code(), "auth_required");
+}
+
+#[test]
+fn unknown_and_rejected_errors_do_not_leak_raw_message() {
+    let secret = "sk-live-super-secret-value-12345";
+    let unknown = json!({
+        "message": format!("upstream boom with token {secret}")
+    });
+    let reason = parse_turn_error(&unknown);
+    assert_eq!(reason, FailureReason::Other);
+    assert_eq!(reason.code(), "failed");
+    assert!(!format!("{reason:?}").contains(secret));
+
+    let rejected = json!({
+        "code": -32602,
+        "message": format!("bad params containing {secret}")
+    });
+    let reason = parse_turn_error(&rejected);
+    assert_eq!(reason, FailureReason::Rejected(-32602));
+    assert_eq!(reason.code(), "rejected");
+    assert!(!format!("{reason:?}").contains(secret));
+
+    // Unsafe or overly long retry_at hints are rejected.
+    let unsafe_hint = json!({
+        "code": "rate_limit",
+        "message": "try again at sk-secret?token=abc"
+    });
+    assert_eq!(
+        parse_turn_error(&unsafe_hint),
+        FailureReason::QuotaExceeded { retry_at: None }
+    );
+}
+
+#[test]
+fn failure_reason_codes_are_stable() {
+    assert_eq!(
+        FailureReason::QuotaExceeded { retry_at: None }.code(),
+        "quota_exceeded"
+    );
+    assert_eq!(
+        FailureReason::QuotaExceeded {
+            retry_at: Some("4:09 AM".into()),
+        }
+        .code(),
+        "quota_exceeded"
+    );
+    assert_eq!(FailureReason::AuthRequired.code(), "auth_required");
+    assert_eq!(
+        FailureReason::ExecutableNotFound.code(),
+        "executable_not_found"
+    );
+    assert_eq!(FailureReason::Rejected(-32000).code(), "rejected");
+    assert_eq!(FailureReason::Other.code(), "failed");
+
+    assert_eq!(
+        Failure::ExecutableNotFound.reason(),
+        FailureReason::ExecutableNotFound
+    );
+    assert_eq!(
+        Failure::Rejected(-32602).reason(),
+        FailureReason::Rejected(-32602)
+    );
+    assert_eq!(Failure::Timeout.reason(), FailureReason::Other);
+}
