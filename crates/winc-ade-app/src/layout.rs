@@ -144,9 +144,13 @@ pub enum HitTarget {
     /// 拦截顶层浮窗内部空白点击，避免误关闭或穿透到底层面板。
     ConsumeOverlay,
 
-    // 左侧导航（搜索 / Bots / 可折叠项目树）
+    // 左侧导航（Inbox / 按需搜索 / Bots / 可折叠项目树）
     /// 聚焦左侧栏搜索框。
     FocusSearch,
+    /// 展开或收起左侧栏搜索框。
+    ToggleSearch,
+    /// 清空左侧栏搜索框文本并保持聚焦。
+    ClearSearch,
     /// 展开/折叠整个 `Bots` 分区。
     ToggleBotsSection,
     /// 打开新建 Bot 弹窗（如「小秘书」）。

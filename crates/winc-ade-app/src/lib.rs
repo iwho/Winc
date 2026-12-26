@@ -184,6 +184,7 @@ pub struct WincAdeShell {
     selected_diff_file: Option<PathBuf>,
     inbox_unread_only: bool,
     search: TextField,
+    search_open: bool,
     bots_collapsed: bool,
     projects_collapsed: bool,
     collapsed_projects: BTreeSet<PathBuf>,
@@ -382,6 +383,7 @@ impl WincAdeShell {
             selected_diff_file: None,
             inbox_unread_only: false,
             search: TextField::default(),
+            search_open: false,
             bots_collapsed: false,
             projects_collapsed: false,
             collapsed_projects: BTreeSet::new(),
@@ -879,6 +881,26 @@ impl WincAdeShell {
                 self.focus = FocusTarget::Composer;
             }
             HitTarget::FocusSearch => {
+                self.search_open = true;
+                self.focus = FocusTarget::Search;
+                ctx.actions.agent_action = Some(ShellAgentAction::Blur);
+            }
+            HitTarget::ToggleSearch => {
+                if self.search_open && self.search.text().trim().is_empty() {
+                    self.search_open = false;
+                    if self.focus == FocusTarget::Search {
+                        self.focus = FocusTarget::None;
+                    }
+                    self.ime_preedit = None;
+                } else {
+                    self.search_open = true;
+                    self.focus = FocusTarget::Search;
+                    ctx.actions.agent_action = Some(ShellAgentAction::Blur);
+                }
+            }
+            HitTarget::ClearSearch => {
+                self.search.set_text("");
+                self.search_open = true;
                 self.focus = FocusTarget::Search;
                 ctx.actions.agent_action = Some(ShellAgentAction::Blur);
             }
@@ -1288,9 +1310,14 @@ impl WincAdeShell {
             }
             HitTarget::ConsumeOverlay => {}
             HitTarget::SelectView(view) => {
-                self.view = view;
+                let next = if view == MainView::Inbox && self.view == MainView::Inbox {
+                    MainView::Session
+                } else {
+                    view
+                };
+                self.view = next;
                 self.main_scroll = 0.0;
-                if view == MainView::Inbox {
+                if next == MainView::Inbox {
                     ctx.actions.agent_action = Some(ShellAgentAction::Hide);
                 } else if let Some(wt) = self.selected_worktree.clone() {
                     self.exit_review_or_editor(ctx);
@@ -1706,6 +1733,10 @@ impl WincAdeShell {
             if self.focus != FocusTarget::None {
                 if self.focus == FocusTarget::WorktreeBranch {
                     self.wt_input_project = None;
+                } else if self.focus == FocusTarget::Search
+                    && self.search.text().trim().is_empty()
+                {
+                    self.search_open = false;
                 }
                 self.focus = FocusTarget::None;
                 self.ime_preedit = None;
@@ -2311,6 +2342,7 @@ impl ShellHost for WincAdeShell {
             pending_remove: self.pending_remove.as_ref(),
             ime_preedit: self.ime_preedit.as_deref(),
             search: &self.search,
+            search_open: self.search_open || !self.search.text().is_empty(),
             bots_collapsed: self.bots_collapsed,
             projects_collapsed: self.projects_collapsed,
             collapsed_projects: &self.collapsed_projects,
