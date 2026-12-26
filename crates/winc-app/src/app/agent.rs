@@ -362,11 +362,16 @@ impl App {
             .map_or(WorktreeAgentState::Idle, |(_, context)| context.state())
     }
 
-    /// Whether this window retains the editor or Agent state for `target`.
-    pub(crate) fn owns_agent_workspace(&self, target: &Path) -> bool {
+    pub(crate) fn current_agent_workspace_is(&self, target: &Path) -> bool {
         self.editor
             .root()
+            .or_else(|| self.agent.as_ref()?.root.as_deref())
             .is_some_and(|root| winc_editor::same_folder(root, target))
+    }
+
+    /// Whether this window retains the editor or Agent state for `target`.
+    pub(crate) fn owns_agent_workspace(&self, target: &Path) -> bool {
+        self.current_agent_workspace_is(target)
             || self
                 .worktree_contexts
                 .keys()
@@ -377,14 +382,43 @@ impl App {
                 .any(|root| winc_editor::same_folder(root, target))
     }
 
-    /// Restores the workspace and Agent conversation referenced by a completion notification.
-    pub(crate) fn focus_agent_notification(&mut self, notification: &AgentNotification) {
-        if !self
-            .editor
-            .root()
-            .is_some_and(|root| winc_editor::same_folder(root, &notification.workspace))
+    /// A parked conversation can still own a pending approval in the original window.
+    pub(crate) fn retains_agent_session(&self, notice: &AgentNotification) -> bool {
+        let contains = |panel: &Panel| {
+            std::iter::once(panel)
+                .chain(panel.parked_backends.values().map(Box::as_ref))
+                .any(|p| {
+                    p.backend == notice.backend && p.conversations.contains_key(&notice.session)
+                })
+        };
+        let (primary, secondary) = if self.current_agent_workspace_is(&notice.workspace) {
+            (self.agent.as_deref(), self.agent_split.peer.as_deref())
+        } else if let Some((_, context)) = self
+            .worktree_agents
+            .iter()
+            .find(|(path, _)| winc_editor::same_folder(path, &notice.workspace))
         {
-            self.switch_worktree(&notification.workspace);
+            (context.primary.as_deref(), context.secondary.as_deref())
+        } else {
+            return false;
+        };
+        primary.is_some_and(contains) || secondary.is_some_and(contains)
+    }
+
+    /// Restores the workspace and Agent conversation referenced by a notification.
+    pub(crate) fn focus_agent_notification(&mut self, notification: &AgentNotification) {
+        if !self.current_agent_workspace_is(&notification.workspace) {
+            // Use the stored key even when the notification uses a different spelling of the path.
+            let target = self
+                .worktree_agents
+                .keys()
+                .chain(self.worktree_contexts.keys())
+                .find(|root| winc_editor::same_folder(root, &notification.workspace))
+                .cloned();
+            self.switch_worktree(target.as_deref().unwrap_or(&notification.workspace));
+            if !self.current_agent_workspace_is(&notification.workspace) {
+                return;
+            }
         }
         if !self.agent.as_ref().is_some_and(|panel| panel.shown) {
             self.toggle_agent();
@@ -417,6 +451,7 @@ impl App {
             }
         }
         self.focus = Focus::Agent;
+        self.reveal_current_project();
         self.request_redraw();
     }
 

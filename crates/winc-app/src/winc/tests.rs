@@ -85,9 +85,9 @@ impl Winc {
     pub(crate) fn agent_notification_window_for_test(
         &self,
         source: Option<WindowKey>,
-        workspace: &Path,
+        notice: &crate::app::agent::AgentNotification,
     ) -> Option<WindowKey> {
-        self.agent_notification_window(source, workspace)
+        self.agent_notification_window(source, notice)
     }
 
     /// 测试用：取出各语言服务器进程的事件并交给各窗口，与唤醒事件到达后相同。

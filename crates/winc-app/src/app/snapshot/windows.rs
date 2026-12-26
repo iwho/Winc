@@ -192,11 +192,37 @@ fn open_project_rows_show_in_search_and_commit_views() {
 }
 
 #[test]
-fn agent_notifications_prefer_their_source_window_and_fall_back_by_workspace() {
+fn revealing_the_notification_project_scrolls_its_active_row_into_view() {
+    use crate::app::workspace::project_windows::{PROJECT_HEADER, PROJECT_ROW};
+
+    let (mut winc, _, second, dir) = two_windows("windows-notification-scroll");
+    winc.app(second).editor.open_folder(&dir).unwrap();
+    winc.settle_for_test();
+    let app = winc.app(second);
+    paint(app);
+    app.layout.project_windows.h = PROJECT_HEADER + PROJECT_ROW;
+    let list = app.project_window_list();
+    let visible = |app: &App| app.project_window_at(list.x + 5.0, list.y + 5.0);
+    assert_ne!(visible(app), Some(second));
+    app.reveal_current_project();
+    assert_eq!(visible(app), Some(second));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn agent_notifications_prefer_open_projects_over_cached_worktrees() {
     let (mut winc, a, b, dir) = two_windows("windows-agent-notification");
+    winc.app(b).editor.open_folder(&dir).unwrap();
     let workspace = winc.app(a).editor.root().unwrap().to_path_buf();
+    let notice = crate::app::agent::AgentNotification {
+        kind: Default::default(),
+        body: String::new(),
+        workspace: workspace.clone(),
+        backend: winc_agent::Backend::Codex,
+        session: "completed".into(),
+    };
     assert_eq!(
-        winc.agent_notification_window_for_test(Some(b), &workspace),
+        winc.agent_notification_window_for_test(Some(b), &notice),
         Some(a)
     );
 
@@ -204,13 +230,13 @@ fn agent_notifications_prefer_their_source_window_and_fall_back_by_workspace() {
         .worktree_agents
         .insert(workspace.clone(), Default::default());
     assert_eq!(
-        winc.agent_notification_window_for_test(Some(b), &workspace),
-        Some(b)
-    );
-    winc.app(b).worktree_agents.clear();
-    assert_eq!(
-        winc.agent_notification_window_for_test(Some(b), &workspace),
+        winc.agent_notification_window_for_test(Some(b), &notice),
         Some(a)
+    );
+    winc.app(a).editor.open_folder(&dir).unwrap();
+    assert_eq!(
+        winc.agent_notification_window_for_test(Some(b), &notice),
+        Some(b)
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

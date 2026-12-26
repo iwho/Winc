@@ -122,6 +122,26 @@ impl App {
         self.link.shared.request(Request::Focus(key, None));
     }
 
+    /// 从系统通知切回窗口时，让左侧已打开项目列表中的当前行可见。
+    pub(in crate::app) fn reveal_current_project(&mut self) {
+        let Some(index) = self
+            .link
+            .shared
+            .projects
+            .borrow()
+            .iter()
+            .position(|project| Some(project.key) == self.link.key)
+        else {
+            return;
+        };
+        let height = self.project_window_list().h;
+        if height >= PROJECT_ROW {
+            let top = index as f32 * PROJECT_ROW;
+            let scroll = &mut self.panels.sidebar.project_scroll;
+            *scroll = scroll.clamp((top + PROJECT_ROW - height).max(0.0), top);
+        }
+    }
+
     pub(in crate::app) fn scroll_project_windows(&mut self, delta: f32) {
         let list = self.project_window_list();
         if !self.panels.sidebar.project_open || list.h <= 0.0 {
