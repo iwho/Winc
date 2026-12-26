@@ -292,7 +292,8 @@ fn run_pool_supervisor(
     let child = ProcessGuard::new(raw_child, &shutdown);
 
     let result: Result<(), Failure> = (|| {
-        let mut client = init_wire_client(key.backend, resolved_root.clone(), &wire_out)?;
+        let mut client =
+            init_wire_client(key.backend, resolved_root.clone(), skip_permissions, &wire_out)?;
         loop {
             let mut raw_events = Vec::new();
             let mut failure = None;

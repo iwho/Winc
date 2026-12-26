@@ -2365,3 +2365,167 @@ fn collect_shell_agent_sessions_keeps_parked_selected_in_worktree() {
     assert!(!find("parked-2").active);
     assert!(!find("parked-2").selected_in_worktree);
 }
+
+#[test]
+fn antigravity_set_mode_does_not_reconnect_provider() {
+    let (mut app, _) = test_panel(0);
+    let (provider, commands, _) = RecordingProvider::new();
+    let panel = app.agent.as_mut().unwrap();
+    panel.backend = Backend::Antigravity;
+    panel.connection = Connection::Ready;
+    panel.provider = Some(Box::new(provider));
+    let mut s1 = Conversation::new(Session {
+        id: "s1".into(),
+        cwd: PathBuf::from("/workspace"),
+        title: "Session 1".into(),
+        model: None,
+        effort: None,
+        updated_at: None,
+    });
+    s1.loaded = true;
+    s1.modes = vec![
+        ModeOption {
+            id: "default".into(),
+            name: "Ask".into(),
+            description: String::new(),
+        },
+        ModeOption {
+            id: "auto".into(),
+            name: "Auto".into(),
+            description: String::new(),
+        },
+    ];
+    s1.mode = Some("default".into());
+    panel.conversations.insert("s1".into(), s1);
+    panel.selected = Some("s1".into());
+    panel.catalog.history.push(Session {
+        id: "s1".into(),
+        cwd: PathBuf::from("/workspace"),
+        title: "Session 1".into(),
+        model: None,
+        effort: None,
+        updated_at: None,
+    });
+    let history_len = panel.catalog.history.len();
+
+    panel.choose_mode("auto".into());
+
+    assert!(matches!(panel.connection, Connection::Ready));
+    assert!(panel.provider.is_some());
+    assert!(panel.conversations.get("s1").unwrap().loaded);
+    assert_eq!(panel.catalog.history.len(), history_len);
+    assert!(
+        commands
+            .borrow()
+            .iter()
+            .any(|(_, cmd)| matches!(cmd, Command::SetMode { session, mode } if session == "s1" && mode == "auto"))
+    );
+}
+
+#[test]
+fn antigravity_permission_pool_switch_preserves_other_sessions_and_resumes_target() {
+    let (mut app, _) = test_panel(0);
+    let (old_provider, _old_commands, _) = RecordingProvider::new();
+    let (new_provider, new_commands, _) = RecordingProvider::new();
+    let panel = app.agent.as_mut().unwrap();
+    panel.backend = Backend::Antigravity;
+    panel.connection = Connection::Ready;
+    panel.provider = Some(Box::new(old_provider));
+    panel.antigravity_skip_permissions = true;
+
+    let mut s1 = Conversation::new(Session {
+        id: "s1".into(),
+        cwd: PathBuf::from("/workspace"),
+        title: "Target".into(),
+        model: None,
+        effort: None,
+        updated_at: None,
+    });
+    s1.loaded = true;
+    s1.older_request = Some(99);
+    s1.draft.set_text("target draft");
+
+    let mut s2 = Conversation::new(Session {
+        id: "s2".into(),
+        cwd: PathBuf::from("/workspace"),
+        title: "Other tab".into(),
+        model: None,
+        effort: None,
+        updated_at: None,
+    });
+    s2.loaded = true;
+    s2.older_request = Some(77);
+    s2.draft.set_text("keep this draft");
+    s2.queue.push_back(QueuedMessage {
+        text: "queued follow-up".into(),
+        attachments: Vec::new(),
+        images: Vec::new(),
+    });
+    s2.transcript.cards.push_back(crate::app::agent::Card::new(
+        TurnKey {
+            session: "s2".into(),
+            turn: "t-other".into(),
+        },
+        Item {
+            id: "item-1".into(),
+            kind: ItemKind::User,
+            text: "hello from other tab".into(),
+            output: String::new(),
+            status: String::new(),
+            files: Vec::new(),
+            file_stats: Vec::new(),
+            cwd: None,
+            exit_code: None,
+            duration_ms: None,
+        },
+        true,
+    ));
+
+    panel.conversations.insert("s1".into(), s1);
+    panel.conversations.insert("s2".into(), s2);
+    panel.selected = Some("s1".into());
+    panel.catalog.history.push(Session {
+        id: "s1".into(),
+        cwd: PathBuf::from("/workspace"),
+        title: "Target".into(),
+        model: None,
+        effort: None,
+        updated_at: None,
+    });
+    let history_len = panel.catalog.history.len();
+
+    panel.prepare_permission_pool_switch();
+    panel.finish_permission_pool_switch(Box::new(new_provider));
+
+    assert!(matches!(panel.connection, Connection::Connecting));
+    assert_eq!(panel.catalog.history.len(), history_len);
+    let target = panel.conversations.get("s1").unwrap();
+    assert!(!target.loaded);
+    assert_eq!(target.older_request, None);
+    assert_eq!(target.draft.text(), "target draft");
+
+    let other = panel.conversations.get("s2").unwrap();
+    assert!(other.loaded);
+    assert_eq!(other.older_request, Some(77));
+    assert_eq!(other.draft.text(), "keep this draft");
+    assert_eq!(other.queue.len(), 1);
+    assert_eq!(other.transcript.cards.len(), 1);
+    assert_eq!(other.transcript.cards[0].item.text, "hello from other tab");
+
+    // When the new pool process emits Ready, only target session s1 is resumed.
+    panel.event(Event::Ready {
+        login_required: false,
+    });
+    assert!(
+        new_commands
+            .borrow()
+            .iter()
+            .any(|(_, cmd)| matches!(cmd, Command::Resume(id) if id == "s1"))
+    );
+    assert!(
+        !new_commands
+            .borrow()
+            .iter()
+            .any(|(_, cmd)| matches!(cmd, Command::Resume(id) if id == "s2"))
+    );
+}

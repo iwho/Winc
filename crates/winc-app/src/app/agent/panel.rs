@@ -1309,51 +1309,6 @@ impl Panel {
         }
     }
 
-    pub(super) fn remember_active_preferences(&mut self) {
-        let Some(conv) = self.current() else {
-            return;
-        };
-        let mode = if self.plan_only {
-            None
-        } else {
-            conv.mode.clone()
-        };
-        let mut model = conv.model.clone();
-        let mut effort = conv.effort.clone();
-        if self.backend == Backend::Codex
-            && !self.catalog.models.is_empty()
-            && self.catalog.model_cursor.is_none()
-        {
-            model = sessions::resolve_model(
-                &self.catalog.models,
-                model.as_deref(),
-                self.default_model.as_deref(),
-            )
-            .map(|m| m.id.clone());
-            effort = sessions::resolve_effort(
-                &self.catalog.models,
-                conv.model.as_deref(),
-                effort.as_deref(),
-                self.default_model.as_deref(),
-                self.default_effort.as_deref(),
-            )
-            .map(str::to_owned);
-        }
-        if let Some(m) = &model {
-            self.default_model = Some(m.clone());
-            self.default_effort.clone_from(&effort);
-        }
-        self.update_saved_preferences(|prefs| {
-            if let Some(mode) = mode {
-                prefs.mode = Some(mode);
-            }
-            if let Some(model) = model {
-                prefs.model = Some(model);
-                prefs.effort = effort;
-            }
-        });
-    }
-
     pub(crate) fn modes(&self) -> &[ModeOption] {
         self.current()
             .map_or(&[], |session| session.modes.as_slice())
@@ -2250,6 +2205,32 @@ impl Panel {
             session.stop_request = Some(id);
             session.stop_requested_at = Some(Instant::now());
             session.stop_failed = false;
+        }
+    }
+
+    /// 切换 Antigravity `skip_permissions` 独立进程池前的清理，不动其他会话状态与 `catalog`。
+    pub(crate) fn prepare_permission_pool_switch(&mut self) {
+        self.permissions_open = false;
+        self.worktree_open = false;
+        self.auto_resume_request = None;
+        self.opening = None;
+        self.preload_requests.clear();
+        self.follow_up_opening = None;
+        self.follow_up_failed = false;
+    }
+
+    /// 绑定新的 Antigravity `skip_permissions` 进程池 `provider`，仅重置当前目标会话的 `loaded`
+    /// 以触发 `Event::Ready` 自动恢复；保留 `catalog` 及其他会话的 `loaded`/`transcript`/`draft`/`queue`。
+    pub(crate) fn finish_permission_pool_switch(&mut self, provider: Box<dyn AgentProvider>) {
+        self.provider = Some(provider);
+        self.connection = Connection::Connecting;
+        self.connecting_since = Some(Instant::now());
+        self.error = None;
+        if let Some(selected) = self.selected.clone()
+            && let Some(session) = self.conversations.get_mut(&selected)
+        {
+            session.loaded = false;
+            session.older_request = None;
         }
     }
 

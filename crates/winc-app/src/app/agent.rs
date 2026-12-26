@@ -1546,6 +1546,78 @@ impl App {
         self.request_redraw();
     }
 
+    /// 切换 Antigravity `skip_permissions` 进程池时仅重绑 `provider` 并重置当前目标会话的 `loaded`，
+    /// 保留 `catalog` 以及其他标签页的 `loaded`、`transcript`、`draft`、`queue` 与 `pending_restore` 状态。
+    ///
+    /// 说明：受限于当前单 `Panel` 单 `provider` 架构，新连接仍会绑定到目标池键
+    /// `(Backend::Antigravity, skip_permissions, executable)`，但不会粗暴清空无关会话状态。
+    pub(super) fn toggle_antigravity_skip_permissions(&mut self) {
+        let Some(panel) = &mut self.agent else {
+            return;
+        };
+        if panel.backend != Backend::Antigravity {
+            return;
+        }
+        let skip_permissions = !panel.antigravity_skip_permissions;
+        panel.antigravity_skip_permissions = skip_permissions;
+        if let Some(session) = panel.selected.clone()
+            && let Some(conv) = panel.conversations.get_mut(&session)
+        {
+            conv.skip_permissions = skip_permissions;
+            panel.update_session_preferences(&session, |prefs| {
+                prefs.skip_permissions = Some(skip_permissions);
+            });
+        }
+        self.persist_agent_preferences();
+        let executable = self.config.agent_executable.as_deref().map(PathBuf::from);
+        let shell = self.format.formatter.shell().clone();
+        let Some(proxy) = self.link.proxy.clone() else {
+            return;
+        };
+        let Some(panel) = &mut self.agent else {
+            return;
+        };
+        let Some(root) = panel.root.clone() else {
+            self.connect_agent();
+            return;
+        };
+        let standalone = panel.standalone;
+        let skip_permissions = panel.antigravity_skip_permissions;
+        panel.prepare_permission_pool_switch();
+        let wake = move || {
+            let _ = proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
+        };
+        let resolve_path = move || {
+            shell.resolve();
+            shell.path_now()
+        };
+        let connection = if self.shell.is_some() && !standalone {
+            panel
+                .backend
+                .connect_pooled(root, executable, resolve_path, skip_permissions, wake)
+        } else {
+            panel.backend.connect_with_path(
+                root,
+                standalone,
+                executable,
+                resolve_path,
+                skip_permissions,
+                wake,
+            )
+        };
+        match connection {
+            Ok(provider) => {
+                panel.finish_permission_pool_switch(provider);
+            }
+            Err(_) => {
+                panel.provider = None;
+                panel.connection = Connection::Unavailable;
+                panel.connecting_since = None;
+                panel.error = Some(failure(panel.backend, Failure::Start));
+            }
+        }
+    }
+
     pub(super) fn agent_timer_tick(&mut self, now: Instant) -> Option<Instant> {
         let parked_wake = self.release_expired_parked_providers(now);
         let pet_wake = self.agent_pet_timer(now);
@@ -2242,8 +2314,7 @@ impl App {
                         self.persist_agent_preferences();
                     }
                     Hit::ToggleAntigravitySkipPermissions => {
-                        panel.antigravity_skip_permissions = !panel.antigravity_skip_permissions;
-                        self.connect_agent();
+                        self.toggle_antigravity_skip_permissions();
                     }
                     Hit::SetMode(mode) => {
                         panel.choose_mode(mode);

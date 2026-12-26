@@ -170,8 +170,9 @@ agent-image-unsupported = 目前 Agent 不支援圖片附件。
 
 agent-no-antigravity = 請依 antigravity.google/docs/cli-tutorial 安裝 Antigravity CLI，並將 agy 加入 PATH。
 agent-antigravity-login = 請在終端機執行 agy acp --login，然後點擊重新連線。
+agent-permission-mode-instant = 即時生效
 agent-antigravity-skip-permissions = 全自動（跳過核准）
-agent-antigravity-skip-permissions-detail = 使用 --dangerously-skip-permissions 重新連線 agy，自動核准所有工具權限請求。
+agent-antigravity-skip-permissions-detail = 獨立程序池（--dangerously-skip-permissions）：僅重新連線目前工作階段並自動放行 allow_once，不影響其他分頁草稿。
 agent-no-opencode = 請安裝 OpenCode CLI，並將 opencode 加入 PATH。
 agent-opencode-login = 請在終端機執行 opencode auth login，然後點擊重新連線。
 agent-backend-login = 請先在終端機完成 { $name } 登入，然後點擊重新連線。

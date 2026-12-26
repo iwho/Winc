@@ -389,6 +389,7 @@ pub(crate) fn spawn_wire_backend(
 pub(crate) fn init_wire_client<'a>(
     backend: Backend,
     root: PathBuf,
+    skip_permissions: bool,
     wire_out: &'a SyncSender<Value>,
 ) -> Result<Box<dyn WireClient + 'a>, Failure> {
     if backend == Backend::Codex {
@@ -406,7 +407,8 @@ pub(crate) fn init_wire_client<'a>(
         )?;
         Ok(Box::new(client))
     } else {
-        let client = crate::acp::AcpClient::new(root, wire_out);
+        let client = crate::acp::AcpClient::new(root, wire_out)
+            .with_skip_permissions(backend == Backend::Antigravity && skip_permissions);
         client.initialize()?;
         Ok(Box::new(client))
     }
@@ -559,7 +561,8 @@ fn supervise(
             )?;
             Box::new(client)
         } else {
-            let client = crate::acp::AcpClient::new(root, &wire_out);
+            let client = crate::acp::AcpClient::new(root, &wire_out)
+                .with_skip_permissions(backend == Backend::Antigravity && skip_permissions);
             client.initialize()?;
             Box::new(client)
         };

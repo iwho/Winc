@@ -1622,3 +1622,111 @@ fn acp_command_in_uses_per_request_root_for_session_new_and_list() {
     assert_eq!(list_req["method"], "session/list");
     assert_eq!(list_req["params"]["cwd"], "/wt-b");
 }
+
+#[test]
+fn skip_permissions_auto_answers_first_allow_once() {
+    let (wire, outbound) = std::sync::mpsc::sync_channel(8);
+    let mut client = AcpClient::new(PathBuf::new(), &wire).with_skip_permissions(true);
+    let mut events = Vec::new();
+    let turn = TurnKey {
+        session: "s1".into(),
+        turn: "t1".into(),
+    };
+    client.turns.insert("s1".into(), ActiveTurn::new(turn));
+    client
+        .receive_impl(
+            json!({
+                "id": "perm-1",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "s1",
+                    "toolCall": {"toolCallId": "tool-1", "title": "Write file"},
+                    "options": [
+                        {"optionId": "always", "name": "Allow always", "kind": "allow_always"},
+                        {"optionId": "once-1", "name": "Allow once", "kind": "allow_once"},
+                        {"optionId": "once-2", "name": "Allow once alt", "kind": "allow_once"}
+                    ]
+                }
+            }),
+            &mut events,
+        )
+        .unwrap();
+
+    assert!(events.is_empty(), "expected no approval event: {events:?}");
+    assert!(client.approvals.is_empty());
+    let response = outbound.recv().unwrap();
+    assert_eq!(response["id"], "perm-1");
+    assert_eq!(response["result"]["outcome"]["outcome"], "selected");
+    assert_eq!(response["result"]["outcome"]["optionId"], "once-1");
+}
+
+#[test]
+fn skip_permissions_false_emits_approval_event() {
+    let (wire, outbound) = std::sync::mpsc::sync_channel(8);
+    let mut client = AcpClient::new(PathBuf::new(), &wire).with_skip_permissions(false);
+    let mut events = Vec::new();
+    let turn = TurnKey {
+        session: "s1".into(),
+        turn: "t1".into(),
+    };
+    client.turns.insert("s1".into(), ActiveTurn::new(turn));
+    client
+        .receive_impl(
+            json!({
+                "id": "perm-2",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "s1",
+                    "toolCall": {"toolCallId": "tool-2", "title": "Write file"},
+                    "options": [
+                        {"optionId": "once-1", "name": "Allow once", "kind": "allow_once"}
+                    ]
+                }
+            }),
+            &mut events,
+        )
+        .unwrap();
+
+    assert!(
+        outbound.try_recv().is_err(),
+        "must not auto-reply when skip_permissions is false"
+    );
+    assert!(events.iter().any(|e| matches!(e, Event::Approval(_))));
+    assert_eq!(client.approvals.len(), 1);
+}
+
+#[test]
+fn skip_permissions_without_allow_once_falls_back_to_approval() {
+    let (wire, outbound) = std::sync::mpsc::sync_channel(8);
+    let mut client = AcpClient::new(PathBuf::new(), &wire).with_skip_permissions(true);
+    let mut events = Vec::new();
+    let turn = TurnKey {
+        session: "s1".into(),
+        turn: "t1".into(),
+    };
+    client.turns.insert("s1".into(), ActiveTurn::new(turn));
+    client
+        .receive_impl(
+            json!({
+                "id": "perm-3",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "s1",
+                    "toolCall": {"toolCallId": "tool-3", "title": "Delete file"},
+                    "options": [
+                        {"optionId": "always", "name": "Allow always", "kind": "allow_always"},
+                        {"optionId": "reject", "name": "Reject", "kind": "reject_once"}
+                    ]
+                }
+            }),
+            &mut events,
+        )
+        .unwrap();
+
+    assert!(
+        outbound.try_recv().is_err(),
+        "must fall back to approval dialog when no allow_once option is offered"
+    );
+    assert!(events.iter().any(|e| matches!(e, Event::Approval(_))));
+    assert_eq!(client.approvals.len(), 1);
+}

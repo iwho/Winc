@@ -44,9 +44,19 @@ pub(super) fn draw_permissions(
             .modes()
             .iter()
             .map(|mode| {
+                let description = if panel.backend == Backend::Antigravity {
+                    let hint = t!("agent-permission-mode-instant");
+                    if mode.description.is_empty() {
+                        hint.to_owned()
+                    } else {
+                        format!("{} ({hint})", mode.description)
+                    }
+                } else {
+                    mode.description.clone()
+                };
                 (
                     mode.name.clone(),
-                    mode.description.clone(),
+                    description,
                     current == Some(mode.id.as_str()),
                     false,
                     Hit::SetMode(mode.id.clone()),
