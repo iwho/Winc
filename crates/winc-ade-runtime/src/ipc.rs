@@ -1254,7 +1254,7 @@ fn parse_item_cli_args(args: &[String]) -> Result<ItemCliAction, String> {
                     "--to" => to_bot = Some(next_val(&mut i, "--to")?),
                     "--expected-version" => {
                         let raw = next_val(&mut i, "--expected-version")?;
-                        let v = raw.parse::<u64>().map_err(|_| {
+                        let v = raw.parse::<u64>().ok().filter(|&v| v >= 1).ok_or_else(|| {
                             format!("invalid --expected-version value '{raw}': expected positive integer")
                         })?;
                         expected_version = Some(v);
@@ -1304,7 +1304,7 @@ fn parse_item_cli_args(args: &[String]) -> Result<ItemCliAction, String> {
                 match rest[i].as_str() {
                     "--expected-version" => {
                         let raw = next_val(&mut i, "--expected-version")?;
-                        let v = raw.parse::<u64>().map_err(|_| {
+                        let v = raw.parse::<u64>().ok().filter(|&v| v >= 1).ok_or_else(|| {
                             format!("invalid --expected-version value '{raw}': expected positive integer")
                         })?;
                         expected_version = Some(v);
@@ -1390,16 +1390,16 @@ fn encode_bot_item_cli_json(rec: &crate::types::BotItemRecord) -> Json {
 /// 参数无效、未找到运行中的 `winc-ade` / `winc-aded`、连接失败或运行时拒收命令时返回错误。
 pub fn run_item_cli(args: &[String]) -> Result<String, String> {
     let action = parse_item_cli_args(args)?;
-    let (cmd_opt, discovery_path, filter) = match action {
+    let (cmd_opt, expected_id, discovery_path, filter) = match action {
         ItemCliAction::Add { req, discovery } => {
-            (Some(RuntimeCommand::CreateBotItem(req)), discovery, None)
+            (Some(RuntimeCommand::CreateBotItem(req)), None, discovery, None)
         }
         ItemCliAction::List {
             to_bot,
             from_bot,
             status,
             discovery,
-        } => (None, discovery, Some((to_bot, from_bot, status))),
+        } => (None, None, discovery, Some((to_bot, from_bot, status))),
         ItemCliAction::Reassign {
             id,
             to_bot,
@@ -1408,11 +1408,12 @@ pub fn run_item_cli(args: &[String]) -> Result<String, String> {
             discovery,
         } => (
             Some(RuntimeCommand::ReassignBotItem {
-                id,
+                id: id.clone(),
                 to_bot,
                 note,
                 expected_version,
             }),
+            Some(id),
             discovery,
             None,
         ),
@@ -1424,11 +1425,12 @@ pub fn run_item_cli(args: &[String]) -> Result<String, String> {
             discovery,
         } => (
             Some(RuntimeCommand::CompleteBotItem {
-                id,
+                id: id.clone(),
                 verdict,
                 note,
                 expected_version,
             }),
+            Some(id),
             discovery,
             None,
         ),
@@ -1467,6 +1469,9 @@ pub fn run_item_cli(args: &[String]) -> Result<String, String> {
         for ev in transport.drain_events() {
             match ev {
                 RuntimeEvent::BotItemUpdated(rec) => {
+                    if expected_id.as_deref().is_some_and(|id| rec.id != id) {
+                        continue;
+                    }
                     transport.shutdown();
                     return Ok(encode_bot_item_cli_json(&rec).write(0));
                 }
@@ -2509,6 +2514,28 @@ mod tests {
             }
             other => panic!("unexpected action: {other:?}"),
         }
+
+        let err = parse_item_cli_args(&s(&[
+            "reassign",
+            "item-1",
+            "--to",
+            "bot-4",
+            "--expected-version",
+            "0",
+        ]))
+        .expect_err("must reject --expected-version 0 for reassign");
+        assert!(err.contains("positive integer"));
+
+        let err = parse_item_cli_args(&s(&[
+            "done",
+            "item-1",
+            "--expected-version",
+            "0",
+            "--note",
+            "noop",
+        ]))
+        .expect_err("must reject --expected-version 0 for done");
+        assert!(err.contains("positive integer"));
 
         let _ = fs::remove_dir_all(&dir);
     }

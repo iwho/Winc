@@ -1777,7 +1777,8 @@ impl Engine {
             None,
         );
         self.persist();
-        self.mark_changed();
+        self.publish_snapshot();
+        self.emit(RuntimeEvent::StateChanged);
         self.emit(RuntimeEvent::BotItemUpdated(rec));
     }
 
@@ -1838,7 +1839,8 @@ impl Engine {
             None,
         );
         self.persist();
-        self.mark_changed();
+        self.publish_snapshot();
+        self.emit(RuntimeEvent::StateChanged);
         self.emit(RuntimeEvent::BotItemUpdated(rec));
     }
 
@@ -1889,7 +1891,8 @@ impl Engine {
             None,
         );
         self.persist();
-        self.mark_changed();
+        self.publish_snapshot();
+        self.emit(RuntimeEvent::StateChanged);
         self.emit(RuntimeEvent::BotItemUpdated(rec));
     }
 

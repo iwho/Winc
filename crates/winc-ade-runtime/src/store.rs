@@ -804,29 +804,56 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
                         .and_then(Json::as_str)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned);
-                    let kind = BotItemKind::from_key(item.get("kind")?.as_str()?)?;
-                    let status = item
-                        .get("status")
+                    let kind = match item
+                        .get("kind")
                         .and_then(Json::as_str)
-                        .and_then(BotItemStatus::from_key)
-                        .unwrap_or(BotItemStatus::Open);
+                        .and_then(BotItemKind::from_key)
+                    {
+                        Some(k) => k,
+                        None => {
+                            eprintln!("skipping corrupt bot item {id}: unknown kind");
+                            return None;
+                        }
+                    };
+                    let status = match item.get("status") {
+                        Some(v) => match v.as_str().and_then(BotItemStatus::from_key) {
+                            Some(s) => s,
+                            None => {
+                                eprintln!("skipping corrupt bot item {id}: unknown status");
+                                return None;
+                            }
+                        },
+                        None => BotItemStatus::Open,
+                    };
                     let title = item
                         .get("title")
                         .and_then(Json::as_str)
                         .unwrap_or("")
                         .to_owned();
-                    let verdict = item
-                        .get("verdict")
-                        .and_then(Json::as_str)
-                        .and_then(BotItemVerdict::from_key);
+                    let verdict = match item.get("verdict") {
+                        Some(Json::Null) | None => None,
+                        Some(v) => match v.as_str().and_then(BotItemVerdict::from_key) {
+                            Some(verdict) => Some(verdict),
+                            None => {
+                                eprintln!("skipping corrupt bot item {id}: unknown verdict");
+                                return None;
+                            }
+                        },
+                    };
                     let note = item
                         .get("note")
                         .and_then(Json::as_str)
                         .unwrap_or("")
                         .to_owned();
                     let version = match item.get("version") {
-                        Some(Json::Number(n)) if *n >= 1.0 => *n as u64,
-                        _ => 1,
+                        Some(Json::Number(n)) if n.is_finite() && *n >= 1.0 && n.fract() == 0.0 => {
+                            *n as u64
+                        }
+                        Some(_) => {
+                            eprintln!("skipping corrupt bot item {id}: invalid version");
+                            return None;
+                        }
+                        None => 1,
                     };
                     let created_at = match item.get("createdAt") {
                         Some(Json::Number(n)) if *n >= 0.0 => *n as u64,
@@ -1182,5 +1209,74 @@ mod tests {
         assert!(decoded.items.is_empty());
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn corrupt_bot_items_are_skipped_without_falling_back_to_open() {
+        let raw = r#"{
+            "version": 1,
+            "projects": [],
+            "items": [
+                {
+                    "id": "item-bad-status",
+                    "fromBot": "bot-2",
+                    "toBot": "bot-3",
+                    "kind": "review",
+                    "status": "archived",
+                    "title": "bad status",
+                    "version": 2
+                },
+                {
+                    "id": "item-bad-version",
+                    "fromBot": "bot-2",
+                    "toBot": "bot-3",
+                    "kind": "task",
+                    "status": "open",
+                    "title": "bad version",
+                    "version": 0
+                },
+                {
+                    "id": "item-bad-verdict",
+                    "fromBot": "bot-2",
+                    "toBot": "bot-3",
+                    "kind": "review",
+                    "status": "done",
+                    "title": "bad verdict",
+                    "verdict": "maybe",
+                    "version": 2
+                },
+                {
+                    "id": "item-bad-kind",
+                    "fromBot": "bot-2",
+                    "toBot": "bot-3",
+                    "kind": "unknown_kind",
+                    "status": "open",
+                    "title": "bad kind",
+                    "version": 1
+                },
+                {
+                    "id": "item-ok",
+                    "fromBot": "bot-2",
+                    "toBot": "bot-3",
+                    "kind": "task",
+                    "status": "done",
+                    "title": "valid done",
+                    "verdict": "pass",
+                    "worktree": "",
+                    "branch": "",
+                    "version": 3
+                }
+            ]
+        }"#;
+        let json = Json::parse(raw).expect("parse corrupt items json");
+        let decoded = decode_state(&json).expect("decode state with corrupt items");
+        assert_eq!(decoded.items.len(), 1);
+        let ok = &decoded.items[0];
+        assert_eq!(ok.id, "item-ok");
+        assert_eq!(ok.status, BotItemStatus::Done);
+        assert_eq!(ok.verdict, Some(BotItemVerdict::Pass));
+        assert_eq!(ok.worktree, None);
+        assert_eq!(ok.branch, None);
+        assert_eq!(ok.version, 3);
     }
 }
