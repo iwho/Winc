@@ -489,7 +489,10 @@ pub fn run_with_shell(options: Option<shell::ShellOptions>, factory: Option<shel
     // 临时打开（`--wait`、`-`）时不记录现场、不加入最近列表、不备份，下次启动的状态不受影响。
     // `--diff` 的各对在后台比较，`--wait` 等待其结果（见 `App::diff_resolved`）。
     if skip_classic_restore {
-        // 自定义外壳自行管理工作区与持久化状态，仅保留配置路径供独立基础设置窗口读写。
+        // 自定义外壳自行管理工作区与窗口现场，但仍需启用 state.json 持久化以保存共享的
+        // Agent 偏好（授权模式、模型、推理强度、各会话偏好等）；经典 Winc 窗口与最近目录
+        // 写入在外壳模式下会被守卫跳过。
+        app.store.state_path = state_path;
     } else if args.one_off() {
         app.start_one_off(&args);
         app.open_diffs(&args.diffs);
