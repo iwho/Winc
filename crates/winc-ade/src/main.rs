@@ -36,10 +36,11 @@ fn main() {
     if args.first().map(String::as_str) == Some("dispatch") {
         #[cfg(windows)]
         attach_parent_console();
-        let result = if args.get(1).map(String::as_str) == Some("status") {
-            winc_ade_runtime::run_dispatch_status_cli(&args[2..])
-        } else {
-            winc_ade_runtime::run_dispatch_cli(&args[1..])
+        let result = match args.get(1).map(String::as_str) {
+            Some("status") => winc_ade_runtime::run_dispatch_status_cli(&args[2..]),
+            Some("cancel") => winc_ade_runtime::run_dispatch_cancel_cli(&args[2..]),
+            Some("retry") => winc_ade_runtime::run_dispatch_retry_cli(&args[2..]),
+            _ => winc_ade_runtime::run_dispatch_cli(&args[1..]),
         };
         match result {
             Ok(json) => {

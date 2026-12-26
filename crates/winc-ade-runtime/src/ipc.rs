@@ -957,15 +957,25 @@ fn parse_dispatch_permissions_flag(raw: &str) -> Result<String, String> {
 /// or the runtime rejects the dispatch request.
 pub fn run_dispatch_cli(args: &[String]) -> Result<String, String> {
     let (req, discovery_path) = parse_dispatch_cli_args(args)?;
+    run_dispatch_request(req, discovery_path)
+}
 
+fn connect_dispatch_transport(discovery_path: Option<PathBuf>) -> Result<IpcTransport, String> {
     let discovery =
         discovery_path.ok_or_else(|| "cannot resolve winc-aded.json path".to_owned())?;
-    let mut transport = IpcTransport::connect_from_discovery(&discovery, || {}).map_err(|e| {
+    IpcTransport::connect_from_discovery(&discovery, || {}).map_err(|e| {
         format!(
             "failed to connect to winc-aded ({}): {e}",
             discovery.display()
         )
-    })?;
+    })
+}
+
+fn run_dispatch_request(
+    req: crate::types::DispatchRequest,
+    discovery_path: Option<PathBuf>,
+) -> Result<String, String> {
+    let mut transport = connect_dispatch_transport(discovery_path)?;
     transport
         .send(RuntimeCommand::DispatchTask(req))
         .map_err(|e| format!("failed to send dispatch task: {e}"))?;
@@ -1006,6 +1016,229 @@ pub fn run_dispatch_cli(args: &[String]) -> Result<String, String> {
     }
     transport.shutdown();
     Err("timed out waiting for winc-aded dispatch acknowledgement".to_owned())
+}
+
+/// Parses CLI arguments for `dispatch cancel <id> [--discovery <path>]`.
+fn parse_dispatch_cancel_cli_args(args: &[String]) -> Result<(String, Option<PathBuf>), String> {
+    let mut id: Option<String> = None;
+    let mut discovery_path = default_discovery_path();
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--discovery" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --discovery".to_owned())?;
+                discovery_path = Some(PathBuf::from(val));
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown dispatch cancel argument: {flag}"));
+            }
+            positional => {
+                if id.is_some() {
+                    return Err(format!(
+                        "unexpected extra dispatch cancel argument: {positional}"
+                    ));
+                }
+                id = Some(positional.to_owned());
+            }
+        }
+        i += 1;
+    }
+
+    let target_id = id.ok_or_else(|| "missing dispatch id".to_owned())?;
+    Ok((target_id, discovery_path))
+}
+
+fn validate_dispatch_cancelable(rec: &crate::types::DispatchRecord) -> Result<(), String> {
+    match rec.status {
+        crate::types::DispatchStatus::Queued | crate::types::DispatchStatus::Running => Ok(()),
+        crate::types::DispatchStatus::Completed | crate::types::DispatchStatus::Failed => Err(
+            format!(
+                "cannot cancel dispatch {} in terminal status '{}'",
+                rec.id,
+                rec.status.as_str()
+            ),
+        ),
+    }
+}
+
+/// 取消指定派工任务（仅允许 `queued` / `running` 状态），必要时向关联活跃会话发送 `StopTurn`。
+///
+/// 支持参数：`<id> [--discovery <path>]`。
+///
+/// # Errors
+///
+/// 参数无效、派工不存在、已处于终态或与 `winc-aded` 通信失败时返回错误。
+pub fn run_dispatch_cancel_cli(args: &[String]) -> Result<String, String> {
+    let (id, discovery_path) = parse_dispatch_cancel_cli_args(args)?;
+    let mut transport = connect_dispatch_transport(discovery_path)?;
+    let snap = transport.snapshot();
+    let rec = snap
+        .dispatches
+        .iter()
+        .find(|d| d.id == id)
+        .ok_or_else(|| format!("dispatch not found: {id}"))?;
+    validate_dispatch_cancelable(rec)?;
+    let session_id = rec.session_id.clone();
+    let has_active_turn = snap
+        .sessions
+        .iter()
+        .any(|s| s.id == session_id && s.active_turn.is_some());
+
+    if has_active_turn {
+        transport
+            .send(RuntimeCommand::StopTurn {
+                session_id: session_id.clone(),
+            })
+            .map_err(|e| format!("failed to send stop turn: {e}"))?;
+    }
+    transport
+        .send(RuntimeCommand::UpdateDispatchStatus {
+            dispatch_id: id.clone(),
+            status: crate::types::DispatchStatus::Failed,
+            summary: Some("cancelled by cli".to_owned()),
+            provider_session_id: None,
+            error_code: Some("cancelled".to_owned()),
+            retry_at: None,
+        })
+        .map_err(|e| format!("failed to send cancel dispatch command: {e}"))?;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
+        for ev in transport.drain_events() {
+            match ev {
+                RuntimeEvent::DispatchUpdated(updated) if updated.id == id => {
+                    let mut fields = vec![
+                        ("id", Json::String(updated.id)),
+                        ("status", Json::String(updated.status.as_str().to_owned())),
+                        ("sessionId", Json::String(updated.session_id)),
+                    ];
+                    if let Some(summary) = updated.summary {
+                        fields.push(("summary", Json::String(summary)));
+                    }
+                    if let Some(error_code) = updated.error_code {
+                        fields.push(("errorCode", Json::String(error_code)));
+                    }
+                    transport.shutdown();
+                    return Ok(Json::object(fields).write(0));
+                }
+                RuntimeEvent::Error(crate::types::RuntimeError::SessionNotFound(sid))
+                    if sid == session_id => {}
+                RuntimeEvent::Error(err) => {
+                    transport.shutdown();
+                    return Err(format!("dispatch cancel rejected: {err}"));
+                }
+                _ => {}
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    transport.shutdown();
+    Err("timed out waiting for winc-aded dispatch cancel acknowledgement".to_owned())
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DispatchRetryOverrides {
+    backend: Option<winc_agent::Backend>,
+    model: Option<String>,
+    effort: Option<String>,
+    permissions: Option<String>,
+}
+
+/// Parses CLI arguments for
+/// `dispatch retry <id> [--backend <b>] [--model <m>] [--effort <e>] [--permissions <p>] [--discovery <path>]`.
+fn parse_dispatch_retry_cli_args(
+    args: &[String],
+) -> Result<(String, DispatchRetryOverrides, Option<PathBuf>), String> {
+    let mut id: Option<String> = None;
+    let mut overrides = DispatchRetryOverrides::default();
+    let mut discovery_path = default_discovery_path();
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let next = |idx: &mut usize| -> Result<String, String> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {arg}"))
+        };
+        match arg {
+            "--backend" => overrides.backend = Some(crate::types::backend_from_key(&next(&mut i)?)),
+            "--model" => overrides.model = Some(next(&mut i)?),
+            "--effort" => overrides.effort = Some(next(&mut i)?),
+            "--permissions" => {
+                overrides.permissions = Some(parse_dispatch_permissions_flag(&next(&mut i)?)?)
+            }
+            "--discovery" => discovery_path = Some(PathBuf::from(next(&mut i)?)),
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown dispatch retry argument: {flag}"));
+            }
+            positional => {
+                if id.is_some() {
+                    return Err(format!(
+                        "unexpected extra dispatch retry argument: {positional}"
+                    ));
+                }
+                id = Some(positional.to_owned());
+            }
+        }
+        i += 1;
+    }
+
+    let target_id = id.ok_or_else(|| "missing dispatch id".to_owned())?;
+    Ok((target_id, overrides, discovery_path))
+}
+
+fn build_dispatch_retry_request(
+    rec: &crate::types::DispatchRecord,
+    overrides: DispatchRetryOverrides,
+) -> Result<crate::types::DispatchRequest, String> {
+    if rec.status != crate::types::DispatchStatus::Failed {
+        return Err(format!(
+            "cannot retry dispatch {} in status '{}': only 'failed' dispatches can be retried",
+            rec.id,
+            rec.status.as_str()
+        ));
+    }
+    Ok(crate::types::DispatchRequest {
+        repo: rec.repo.clone(),
+        branch: rec.branch.clone(),
+        base_ref: rec.base_ref.clone(),
+        backend: overrides.backend.unwrap_or(rec.backend),
+        brief: rec.brief.clone(),
+        from_bot: rec.from_bot.clone(),
+        worktree_path: Some(rec.worktree.clone()),
+        model: overrides.model.or_else(|| rec.model.clone()),
+        effort: overrides.effort.or_else(|| rec.effort.clone()),
+        permissions: overrides.permissions.or_else(|| rec.permissions.clone()),
+        fallback_backends: rec.fallback_backends.clone(),
+    })
+}
+
+/// 重试指定 `failed` 状态的派工记录（复用原工作树与 brief，支持可选覆盖后端/模型/推理强度/权限模式）。
+///
+/// 支持参数：`<id> [--backend <b>] [--model <m>] [--effort <e>] [--permissions <p>] [--discovery <path>]`。
+///
+/// # Errors
+///
+/// 参数无效、派工不存在、非 `failed` 状态、额度耗尽或与 `winc-aded` 通信失败时返回错误。
+pub fn run_dispatch_retry_cli(args: &[String]) -> Result<String, String> {
+    let (id, overrides, discovery_path) = parse_dispatch_retry_cli_args(args)?;
+    let mut transport = connect_dispatch_transport(discovery_path.clone())?;
+    let snap = transport.snapshot();
+    transport.shutdown();
+    let rec = snap
+        .dispatches
+        .iter()
+        .find(|d| d.id == id)
+        .ok_or_else(|| format!("dispatch not found: {id}"))?;
+    let req = build_dispatch_retry_request(rec, overrides)?;
+    run_dispatch_request(req, discovery_path)
 }
 
 /// Parses CLI arguments for `dispatch status [id] [--discovery <path>]`.
@@ -2261,6 +2494,156 @@ mod tests {
         let err = format_dispatch_status_json(&records, Some("dispatch-999"))
             .expect_err("missing id should error");
         assert!(err.contains("dispatch-999"), "err: {err}");
+    }
+
+    fn sample_dispatch_record(status: crate::types::DispatchStatus) -> crate::types::DispatchRecord {
+        crate::types::DispatchRecord {
+            id: "dispatch-42".to_owned(),
+            repo: PathBuf::from("/repo/demo"),
+            branch: "feat/cancel-retry".to_owned(),
+            base_ref: Some("winc-ade".to_owned()),
+            worktree: PathBuf::from("/repo/demo.worktrees/cancel-retry"),
+            backend: winc_agent::Backend::Codex,
+            brief: "fix bug".to_owned(),
+            from_bot: Some("bot-2".to_owned()),
+            model: Some("gpt-5".to_owned()),
+            effort: Some("high".to_owned()),
+            permissions: Some("auto".to_owned()),
+            fallback_backends: vec![winc_agent::Backend::Claude],
+            session_id: "session-42".to_owned(),
+            status,
+            summary: None,
+            error_code: None,
+            retry_at: None,
+            requested_backend: None,
+            fallback_reason: None,
+            created_at: 100,
+            updated_at: 101,
+        }
+    }
+
+    #[test]
+    fn parse_dispatch_cancel_cli_args_validates_id_and_extra_args() {
+        let missing = parse_dispatch_cancel_cli_args(&[]).expect_err("missing id should fail");
+        assert!(missing.contains("missing dispatch id"), "err: {missing}");
+
+        let extra: Vec<String> = ["d1", "d2"].into_iter().map(str::to_owned).collect();
+        let err = parse_dispatch_cancel_cli_args(&extra).expect_err("extra arg should fail");
+        assert!(err.contains("d2"), "err: {err}");
+
+        let unknown: Vec<String> = ["--foo", "bar"].into_iter().map(str::to_owned).collect();
+        let err = parse_dispatch_cancel_cli_args(&unknown).expect_err("unknown flag should fail");
+        assert!(err.contains("--foo"), "err: {err}");
+
+        let ok: Vec<String> = ["dispatch-1", "--discovery", "/tmp/winc-aded.json"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let (id, discovery) = parse_dispatch_cancel_cli_args(&ok).expect("valid cancel args");
+        assert_eq!(id, "dispatch-1");
+        assert_eq!(discovery, Some(PathBuf::from("/tmp/winc-aded.json")));
+    }
+
+    #[test]
+    fn parse_dispatch_retry_cli_args_validates_overrides_and_permissions() {
+        let missing = parse_dispatch_retry_cli_args(&[]).expect_err("missing id should fail");
+        assert!(missing.contains("missing dispatch id"), "err: {missing}");
+
+        let bad_perm: Vec<String> = ["dispatch-1", "--permissions", "yolo"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let err =
+            parse_dispatch_retry_cli_args(&bad_perm).expect_err("invalid permissions should fail");
+        assert!(err.contains("invalid --permissions"), "err: {err}");
+
+        let ok: Vec<String> = [
+            "dispatch-1",
+            "--backend",
+            "claude",
+            "--model",
+            "sonnet",
+            "--effort",
+            "medium",
+            "--permissions",
+            "skip",
+            "--discovery",
+            "/tmp/winc-aded.json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let (id, overrides, discovery) =
+            parse_dispatch_retry_cli_args(&ok).expect("valid retry args");
+        assert_eq!(id, "dispatch-1");
+        assert_eq!(overrides.backend, Some(winc_agent::Backend::Claude));
+        assert_eq!(overrides.model.as_deref(), Some("sonnet"));
+        assert_eq!(overrides.effort.as_deref(), Some("medium"));
+        assert_eq!(overrides.permissions.as_deref(), Some("skip"));
+        assert_eq!(discovery, Some(PathBuf::from("/tmp/winc-aded.json")));
+    }
+
+    #[test]
+    fn dispatch_cancel_and_retry_status_guards_enforce_state_machine() {
+        // cancel allows Queued / Running, rejects Completed / Failed
+        validate_dispatch_cancelable(&sample_dispatch_record(
+            crate::types::DispatchStatus::Queued,
+        ))
+        .expect("queued should be cancelable");
+        validate_dispatch_cancelable(&sample_dispatch_record(
+            crate::types::DispatchStatus::Running,
+        ))
+        .expect("running should be cancelable");
+        assert!(
+            validate_dispatch_cancelable(&sample_dispatch_record(
+                crate::types::DispatchStatus::Completed
+            ))
+            .is_err()
+        );
+        assert!(
+            validate_dispatch_cancelable(&sample_dispatch_record(
+                crate::types::DispatchStatus::Failed
+            ))
+            .is_err()
+        );
+
+        // retry rejects Queued / Running / Completed
+        for status in [
+            crate::types::DispatchStatus::Queued,
+            crate::types::DispatchStatus::Running,
+            crate::types::DispatchStatus::Completed,
+        ] {
+            let err = build_dispatch_retry_request(
+                &sample_dispatch_record(status),
+                DispatchRetryOverrides::default(),
+            )
+            .expect_err("non-failed status should not be retryable");
+            assert!(err.contains("only 'failed'"), "err: {err}");
+        }
+
+        // retry accepts Failed and preserves original fields while applying overrides
+        let failed = sample_dispatch_record(crate::types::DispatchStatus::Failed);
+        let req = build_dispatch_retry_request(
+            &failed,
+            DispatchRetryOverrides {
+                backend: Some(winc_agent::Backend::Antigravity),
+                model: None,
+                effort: Some("low".to_owned()),
+                permissions: Some("full".to_owned()),
+            },
+        )
+        .expect("failed record should be retryable");
+        assert_eq!(req.repo, failed.repo);
+        assert_eq!(req.branch, failed.branch);
+        assert_eq!(req.base_ref, failed.base_ref);
+        assert_eq!(req.worktree_path, Some(failed.worktree));
+        assert_eq!(req.brief, failed.brief);
+        assert_eq!(req.from_bot, failed.from_bot);
+        assert_eq!(req.fallback_backends, failed.fallback_backends);
+        assert_eq!(req.backend, winc_agent::Backend::Antigravity);
+        assert_eq!(req.model, failed.model);
+        assert_eq!(req.effort.as_deref(), Some("low"));
+        assert_eq!(req.permissions.as_deref(), Some("full"));
     }
 
     fn loopback_pair() -> (TcpStream, TcpStream) {

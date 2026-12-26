@@ -844,7 +844,14 @@ fn render_dispatch_skill_md(rec: &BotRecord) -> String {
          ```text\n\
          winc-ade dispatch status [dispatch-id] [--discovery <path>]\n\
          ```\n\n\
-         仅读取当前 `RuntimeSnapshot.dispatches` 并输出简洁 JSON（指定 `id` 输出单条对象，省略则输出 `{{\"dispatches\":[...]}}`）。\n",
+         仅读取当前 `RuntimeSnapshot.dispatches` 并输出简洁 JSON（指定 `id` 输出单条对象，省略则输出 `{{\"dispatches\":[...]}}`）。\n\n\
+         ## 4. 取消或重试派工\n\n\
+         ```text\n\
+         winc-ade dispatch cancel <dispatch-id> [--discovery <path>]\n\
+         winc-ade dispatch retry <dispatch-id> [--backend <b>] [--model <m>] [--effort <e>] [--permissions <p>] [--discovery <path>]\n\
+         ```\n\n\
+         - `cancel` 仅允许取消 `queued` / `running` 状态的派工，将其标记为 `failed`（`summary: \"cancelled by cli\"`, `errorCode: \"cancelled\"`），若关联会话存在活跃 Turn 会一并发送中断。\n\
+         - `retry` 仅允许重试 `failed` 状态的派工，复用原工作树、分支与 brief，并支持覆盖后端/模型/推理强度/权限模式（同样经过额度预检）。\n",
         bot_id = rec.id
     )
 }
