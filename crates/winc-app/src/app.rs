@@ -1309,22 +1309,62 @@ impl App {
         }
         if let Some(ed) = self.shell_meta.editor_rect {
             let gutter_w = self.layout.gutter.w.max(48.0).min(ed.w * 0.25);
+            let can_preview = self.editor.active().is_some_and(|d| d.can_preview());
+            let preview_w = if can_preview {
+                winc_layout::PREVIEW_GROUP_W.min((ed.w - TAB_INSET * 2.0).max(0.0))
+            } else {
+                0.0
+            };
+            let preview_gap = if preview_w > 0.0 { TAB_GAP } else { 0.0 };
             self.layout.top_bar = Rect::new(ed.x, ed.y, ed.w, TOP_BAR);
+            self.layout.preview = if preview_w > 0.0 {
+                Rect::new(
+                    (ed.right() - TAB_INSET - preview_w).max(ed.x),
+                    ed.y + (TOP_BAR - BUTTON) * 0.5,
+                    preview_w,
+                    BUTTON,
+                )
+            } else {
+                Rect::default()
+            };
             self.layout.tabs = Rect::new(
                 ed.x + TAB_INSET,
                 ed.y,
-                (ed.w - TAB_INSET * 2.0).max(0.0),
+                (ed.w - TAB_INSET * 2.0 - preview_w - preview_gap).max(0.0),
                 TOP_BAR,
             );
             self.layout.plugin_toolbar = Rect::default();
-            self.layout.split = Rect::default();
-            self.layout.split_divider = Rect::default();
-            self.layout.editor = Rect::new(ed.x, ed.y + TOP_BAR, ed.w, (ed.h - TOP_BAR).max(0.0));
-            self.layout.gutter = Rect::new(ed.x, self.layout.editor.y, gutter_w, self.layout.editor.h);
+            let body_y = ed.y + TOP_BAR;
+            let body_h = (ed.h - TOP_BAR).max(0.0);
+            let split_active = can_preview
+                && self
+                    .editor
+                    .active()
+                    .is_some_and(|d| d.preview_mode() == winc_editor::PreviewMode::Split)
+                && ed.w >= 480.0;
+            if split_active {
+                let divider_w = 4.0;
+                let left_w = ((ed.w - divider_w) * 0.5).floor().max(1.0);
+                let right_w = (ed.w - divider_w - left_w).max(1.0);
+                self.layout.editor = Rect::new(ed.x, body_y, left_w, body_h);
+                self.layout.split_divider = Rect::new(ed.x + left_w, body_y, divider_w, body_h);
+                self.layout.split = Rect::new(ed.x + left_w + divider_w, body_y, right_w, body_h);
+            } else {
+                self.layout.split = Rect::default();
+                self.layout.split_divider = Rect::default();
+                self.layout.editor = Rect::new(ed.x, body_y, ed.w, body_h);
+            }
+            let eff_gutter_w = gutter_w.min(self.layout.editor.w * 0.25);
+            self.layout.gutter = Rect::new(
+                self.layout.editor.x,
+                self.layout.editor.y,
+                eff_gutter_w,
+                self.layout.editor.h,
+            );
             self.layout.text = Rect::new(
                 self.layout.gutter.right(),
                 self.layout.editor.y,
-                (ed.w - gutter_w).max(0.0),
+                (self.layout.editor.w - eff_gutter_w).max(0.0),
                 self.layout.editor.h,
             );
         } else {
@@ -1333,6 +1373,9 @@ impl App {
             self.layout.text = Rect::default();
             self.layout.tabs = Rect::default();
             self.layout.top_bar = Rect::default();
+            self.layout.preview = Rect::default();
+            self.layout.split = Rect::default();
+            self.layout.split_divider = Rect::default();
         }
     }
 
@@ -1348,6 +1391,9 @@ impl App {
         if actions.open_settings {
             self.open_settings_target(crate::winc::SettingsTarget::Default);
         }
+        if actions.open_harness_settings {
+            self.open_settings_target(crate::winc::SettingsTarget::Page(SettingsPage::Modules));
+        }
         if actions.pick_folder {
             self.choose_folder_to_open();
         }
@@ -1357,8 +1403,16 @@ impl App {
                     path,
                     backend_key,
                     system_prompt,
+                    memory_scope,
+                    memory_enabled,
                 } => {
-                    self.mount_shell_agent(path, backend_key.as_deref(), system_prompt);
+                    self.mount_shell_agent(
+                        path,
+                        backend_key.as_deref(),
+                        system_prompt,
+                        memory_scope,
+                        memory_enabled,
+                    );
                 }
                 crate::shell::ShellAgentAction::RestoreTabs { path, tabs } => {
                     self.restore_shell_tabs(path, tabs);
@@ -1381,8 +1435,16 @@ impl App {
                     path,
                     backend_key,
                     system_prompt,
+                    memory_scope,
+                    memory_enabled,
                 } => {
-                    self.new_shell_session(path, &backend_key, system_prompt);
+                    self.new_shell_session(
+                        path,
+                        &backend_key,
+                        system_prompt,
+                        memory_scope,
+                        memory_enabled,
+                    );
                 }
                 crate::shell::ShellAgentAction::Hide => {
                     self.hide_shell_agent();

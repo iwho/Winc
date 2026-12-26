@@ -446,11 +446,39 @@ impl App {
                 self.close_documents(&stale_ids);
             }
         }
-        if diff {
+        let open_as_diff = diff
+            || (self.shell.is_some()
+                && link.line.is_none()
+                && self.repo_of(&path).is_some_and(|(repo_root, rel)| {
+                    self.status_in(&repo_root, |s| {
+                        s.entries.iter().any(|e| e.path == rel)
+                    })
+                    .unwrap_or(false)
+                }));
+        if open_as_diff {
             self.fetch_changes(&path, super::super::git::Target::Open);
         } else {
+            let ade_mode = self.shell.is_some();
             self.preview_path_then(&path, move |app| {
+                if ade_mode
+                    && link.line.is_none()
+                    && !app.state.preview_modes.contains_key("markdown")
+                    && app
+                        .editor
+                        .active()
+                        .is_some_and(|d| d.preview_kind() == Some(winc_editor::PreviewKind::Markdown))
+                {
+                    app.set_preview_mode(winc_editor::PreviewMode::Preview);
+                }
                 if let Some(line) = link.line {
+                    if ade_mode
+                        && app
+                            .editor
+                            .active()
+                            .is_some_and(|d| d.preview_mode() == winc_editor::PreviewMode::Preview)
+                    {
+                        app.set_preview_mode(winc_editor::PreviewMode::Source);
+                    }
                     app.go_to(line, link.column.unwrap_or(0), 0);
                 }
             });

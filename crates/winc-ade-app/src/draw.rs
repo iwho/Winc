@@ -61,6 +61,8 @@ pub struct BotModalState<'a> {
     pub prompt: &'a TextField,
     /// 可选工作目录（未设置时默认使用独立 `ade-bots/<id>` 目录）。
     pub workspace_dir: Option<&'a PathBuf>,
+    /// 是否启用 Personal Harness 记忆召回与学习（按 `bot-id` 隔离去重）。
+    pub memory_enabled: bool,
 }
 
 /// Bot 卡片右键上下文菜单的只读视图状态。
@@ -2253,7 +2255,17 @@ fn draw_status_bar(
         rect: diff_rect,
         target: HitTarget::ToggleDiff,
     });
-    rx = diff_rect.x - 8.0;
+    rx = diff_rect.x - 6.0;
+
+    let mem_label = "记忆";
+    let mem_w = frame.measure(Font::ui(fonts.ui_small), mem_label) + 14.0;
+    let mem_rect = Rect::new(rx - mem_w, bar.y + 3.0, mem_w, 20.0);
+    draw_ghost_chip(frame, p, fonts, mem_rect, mem_label, false, state.hover, bar);
+    out.hits.push(HitRegion {
+        rect: mem_rect,
+        target: HitTarget::OpenHarnessSettings,
+    });
+    rx = mem_rect.x - 8.0;
 
     let unread = state
         .snapshot
@@ -2560,7 +2572,7 @@ fn draw_bot_modal(
     });
 
     let mw = 420.0_f32.min((bounds.w - 32.0).max(260.0));
-    let mh = 304.0;
+    let mh = 338.0;
     let card = Rect::new(
         bounds.x + (bounds.w - mw) * 0.5,
         bounds.y + (bounds.h - mh) * 0.5,
@@ -2748,7 +2760,48 @@ fn draw_bot_modal(
         rect: dir_r,
         target: HitTarget::PickBotFolder,
     });
-    y += 38.0;
+    y += 34.0;
+
+    // Personal Harness 记忆开关（按 bot-id 独立隔离去重）
+    let mem_r = Rect::new(card.x + pad, y, iw, 26.0);
+    let mem_hovered = mem_r.contains(state.hover.0, state.hover.1);
+    draw_surface(
+        frame,
+        mem_r,
+        if mem_hovered { p.hover } else { p.group_bg },
+        if modal.memory_enabled { p.accent.alpha(0.55) } else { p.border.alpha(0.35) },
+        RADIUS_ROW,
+        card,
+    );
+    let box_r = Rect::new(mem_r.x + 8.0, mem_r.y + 6.0, 14.0, 14.0);
+    draw_surface(
+        frame,
+        box_r,
+        if modal.memory_enabled { p.accent } else { p.editor_bg },
+        if modal.memory_enabled { p.accent } else { p.border },
+        3.0,
+        mem_r,
+    );
+    if modal.memory_enabled {
+        let (bx, by) = (box_r.x, box_r.y);
+        let mark = [
+            cpui_render::Stroke::Line(bx + 3.2, by + 7.2, bx + 5.9, by + 10.0),
+            cpui_render::Stroke::Line(bx + 5.9, by + 10.0, bx + 10.8, by + 4.3),
+        ];
+        frame.stroke(&mark, 1.5, p.editor_bg, mem_r);
+    }
+    frame.text(
+        Font::ui(fonts.ui_small),
+        (box_r.right() + 8.0, fonts.ui_baseline(mem_r, fonts.ui_small)),
+        "启用 Personal Harness 记忆（按 Bot 隔离）",
+        if modal.memory_enabled { p.text } else { p.text_muted },
+        mem_r,
+    );
+    out.hits.push(HitRegion {
+        rect: mem_r,
+        target: HitTarget::ToggleBotMemory,
+    });
+    y += 36.0;
 
     // 底部按钮
     let btn_w = 78.0;

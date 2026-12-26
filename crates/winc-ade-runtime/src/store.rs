@@ -194,6 +194,7 @@ pub fn encode_state(state: &PersistedState) -> Json {
                 ("name", Json::String(b.name.clone())),
                 ("backend", Json::String(b.backend.key().to_owned())),
                 ("systemPrompt", Json::String(b.system_prompt.clone())),
+                ("memoryEnabled", Json::Bool(b.memory_enabled)),
                 ("sessions", Json::Array(bs)),
                 ("createdAt", Json::Number(b.created_at as f64)),
             ];
@@ -482,6 +483,10 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
                         .and_then(Json::as_str)
                         .unwrap_or_default()
                         .to_owned();
+                    let memory_enabled = item
+                        .get("memoryEnabled")
+                        .and_then(Json::as_bool)
+                        .unwrap_or(true);
                     let created_at = item
                         .get("createdAt")
                         .and_then(Json::as_number)
@@ -517,6 +522,7 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
                         backend,
                         workspace_dir,
                         system_prompt,
+                        memory_enabled,
                         sessions,
                         created_at,
                     })
@@ -657,6 +663,7 @@ mod tests {
                 backend: Backend::Codex,
                 workspace_dir: Some(PathBuf::from("/bots/assistant")),
                 system_prompt: "帮助整理任务".to_owned(),
+                memory_enabled: true,
                 sessions: vec![BotSessionRecord {
                     id: "bot-s-1".to_owned(),
                     title: "主聊天".to_owned(),

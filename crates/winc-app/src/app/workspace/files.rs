@@ -373,6 +373,14 @@ impl App {
             self.load_active_in_background();
         }
 
+        if added
+            && self.shell.is_some()
+            && !self.state.preview_modes.contains_key("markdown")
+            && let Some(doc) = self.editor.documents.get_mut(index)
+            && doc.preview_kind() == Some(winc_editor::PreviewKind::Markdown)
+        {
+            doc.set_preview_mode(winc_editor::PreviewMode::Preview);
+        }
         self.make_room_for_editor();
         self.set_focus(Focus::Editor);
         self.note_recent_file();

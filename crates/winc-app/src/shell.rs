@@ -136,6 +136,10 @@ pub enum ShellAgentAction {
         backend_key: Option<String>,
         /// 可选 Bot 系统提示词（仅在新会话首轮发送时前置注入）。
         system_prompt: Option<String>,
+        /// 可选记忆作用域键（如 `bot:<id>`），用于隔离 Personal Harness 召回/去重。
+        memory_scope: Option<String>,
+        /// 可选 Bot 级 Personal Harness 开关（`None` 表示沿用默认 `true`）。
+        memory_enabled: Option<bool>,
     },
     /// 恢复指定工作树下已持久化的会话标签并自动连接恢复激活会话的历史记录。
     RestoreTabs {
@@ -170,6 +174,10 @@ pub enum ShellAgentAction {
         backend_key: String,
         /// 可选 Bot 系统提示词（仅在新会话首轮发送时前置注入）。
         system_prompt: Option<String>,
+        /// 可选记忆作用域键（如 `bot:<id>`），用于隔离 Personal Harness 召回/去重。
+        memory_scope: Option<String>,
+        /// 可选 Bot 级 Personal Harness 开关（`None` 表示沿用默认 `true`）。
+        memory_enabled: Option<bool>,
     },
     /// 隐藏原生 `winc-agent` 面板（例如切换到收件箱视图时）。
     Hide,
@@ -216,6 +224,8 @@ pub struct HostActions {
     pub request_redraw: bool,
     /// 是否请求打开独立基础设置窗口（字体、主题、快捷键）。
     pub open_settings: bool,
+    /// 是否请求打开设置窗口并直达模块页（Personal Harness 配置与统计）。
+    pub open_harness_settings: bool,
     /// 是否请求打开系统目录选择面板（结果回调 [`ShellHost::on_folder_picked`]）。
     pub pick_folder: bool,
     /// 请求宿主控制原生 `winc-agent` 面板。

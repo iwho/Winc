@@ -687,11 +687,16 @@ impl App {
                         .shell_meta
                         .agent_rect
                         .is_some_and(|r| r.contains(x, y));
-                    let agent_dragging = matches!(
-                        self.pointer.drag,
-                        Drag::AgentText | Drag::AgentTableScrollbar { .. } | Drag::AgentPet(_)
-                    );
-                    if in_agent || agent_dragging {
+                    let in_editor = self
+                        .shell_meta
+                        .editor_rect
+                        .is_some_and(|r| r.contains(x, y));
+                    let in_tools = self
+                        .shell_meta
+                        .tools_rect
+                        .is_some_and(|r| r.contains(x, y));
+                    let native_dragging = !matches!(self.pointer.drag, Drag::None);
+                    if in_agent || in_editor || in_tools || native_dragging {
                         self.on_mouse_move(x, y);
                     } else {
                         let icon = if self.window_control_at(x, y).is_some() {

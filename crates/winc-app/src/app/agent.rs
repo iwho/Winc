@@ -660,6 +660,8 @@ impl App {
         worktree: PathBuf,
         backend_key: Option<&str>,
         system_prompt: Option<String>,
+        memory_scope: Option<String>,
+        memory_enabled: Option<bool>,
     ) {
         if !self.agent_enabled() {
             return;
@@ -702,6 +704,8 @@ impl App {
         panel.standalone = false;
         panel.shown = true;
         panel.permissions = self.state.agent_permissions;
+        panel.memory_scope = memory_scope;
+        panel.memory_enabled = memory_enabled.unwrap_or(true);
         panel.apply_saved_preferences(&self.state);
         let needs_connect = root_mismatch || backend_changed || panel.provider.is_none();
         // 先立即初始化乐观会话 Tab，再启动连接；切换回已保活工作树时直接秒开，绝不重连。
@@ -775,7 +779,7 @@ impl App {
             return;
         }
         if tabs.is_empty() {
-            self.mount_shell_agent(worktree, None, None);
+            self.mount_shell_agent(worktree, None, None, None, None);
             return;
         }
         let active_tab = tabs
@@ -806,7 +810,7 @@ impl App {
         let panel = self.agent.get_or_insert_with(|| Box::new(Panel::new()));
         // 若该工作树已有实时会话，不覆盖。
         if !panel.conversations.is_empty() || !panel.parked_backends.is_empty() {
-            self.mount_shell_agent(worktree, Some(active_backend.key()), None);
+            self.mount_shell_agent(worktree, Some(active_backend.key()), None, None, None);
             return;
         }
         panel.backend = active_backend;
@@ -949,7 +953,7 @@ impl App {
         backend_key: &str,
         session_id: String,
     ) {
-        self.mount_shell_agent(worktree, Some(backend_key), None);
+        self.mount_shell_agent(worktree, Some(backend_key), None, None, None);
         if let Some(panel) = &mut self.agent {
             panel.pending_retry = None;
             panel.client_picker_open = false;
@@ -969,6 +973,8 @@ impl App {
         worktree: PathBuf,
         backend_key: &str,
         system_prompt: Option<String>,
+        memory_scope: Option<String>,
+        memory_enabled: Option<bool>,
     ) {
         let backend = backend_from_key(backend_key);
         let cleaned_prompt = system_prompt.filter(|s| !s.trim().is_empty());
@@ -977,7 +983,13 @@ impl App {
             .as_ref()
             .is_some_and(|p| p.workspace_root.as_ref() == Some(&worktree));
         if !same_ws {
-            self.mount_shell_agent(worktree, Some(backend_key), cleaned_prompt.clone());
+            self.mount_shell_agent(
+                worktree,
+                Some(backend_key),
+                cleaned_prompt.clone(),
+                memory_scope,
+                memory_enabled,
+            );
             if let Some(panel) = &mut self.agent {
                 panel.pending_system_prompt = cleaned_prompt;
                 if panel.connection == Connection::Ready {
@@ -989,6 +1001,10 @@ impl App {
             }
             self.request_redraw();
             return;
+        }
+        if let Some(panel) = &mut self.agent {
+            panel.memory_scope = memory_scope;
+            panel.memory_enabled = memory_enabled.unwrap_or(true);
         }
         self.start_new_session_with_backend(backend, cleaned_prompt);
     }
@@ -1474,10 +1490,16 @@ impl App {
                 touched.extend(editor::reported_files(panel.root.as_deref(), &item.files));
             }
             panel.ingest_event(event, smooth);
-            if let Some((turn, status)) = ended_turn
+            if panel.memory_enabled
+                && let Some((turn, status)) = ended_turn
                 && let Some(conversation) = panel.conversations.get(&turn.session)
-                && let Some(snapshot) =
-                    harness::collect_session_snapshot(panel.backend, conversation, &turn, status)
+                && let Some(snapshot) = harness::collect_session_snapshot_scoped(
+                    panel.backend,
+                    panel.memory_scope.as_deref(),
+                    conversation,
+                    &turn,
+                    status,
+                )
             {
                 learn_snapshots.push(snapshot);
             }

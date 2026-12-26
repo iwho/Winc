@@ -394,14 +394,27 @@ pub(crate) fn harness_session_key(backend: Backend, session_id: &str) -> String 
     format!("{}:{session_id}", backend.key())
 }
 
+/// Stable session key scoped by backend and optional Bot memory scope (e.g. `bot:bot-1`).
+pub(crate) fn harness_session_key_scoped(
+    backend: Backend,
+    scope: Option<&str>,
+    session_id: &str,
+) -> String {
+    match scope.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(scope) => format!("{}:{scope}:{session_id}", backend.key()),
+        None => harness_session_key(backend, session_id),
+    }
+}
+
 /// Returns true when the prompt is a local slash command that should bypass Recall.
 pub(crate) fn is_slash_command(text: &str) -> bool {
     text.trim_start().starts_with('/')
 }
 
-/// Extracts a concise [`SessionSnapshot`] from a completed turn without saving the full transcript.
-pub(crate) fn collect_session_snapshot(
+/// Extracts a concise [`SessionSnapshot`] scoped by optional Bot memory scope.
+pub(crate) fn collect_session_snapshot_scoped(
     backend: Backend,
+    memory_scope: Option<&str>,
     conversation: &Conversation,
     turn: &TurnKey,
     status: TurnStatus,
@@ -475,7 +488,7 @@ pub(crate) fn collect_session_snapshot(
     }
 
     Some(SessionSnapshot {
-        session_id: harness_session_key(backend, &turn.session),
+        session_id: harness_session_key_scoped(backend, memory_scope, &turn.session),
         agent: backend.key().to_owned(),
         user_inputs,
         user_corrections,
@@ -579,13 +592,20 @@ impl Panel {
         submission: Submission,
         queue_index: Option<usize>,
     ) -> Option<(Command, Submission)> {
+        if !self.memory_enabled {
+            return Some((command, submission));
+        }
         let Some(runtime) = self.harness.clone() else {
             return Some((command, submission));
         };
         if is_slash_command(raw_user_text) || raw_user_text.trim().is_empty() {
             return Some((command, submission));
         }
-        let session_key = harness_session_key(self.backend, session_id);
+        let session_key = harness_session_key_scoped(
+            self.backend,
+            self.memory_scope.as_deref(),
+            session_id,
+        );
         let request = {
             let Ok(guard) = runtime.lock() else {
                 return Some((command, submission));

@@ -120,6 +120,8 @@ pub enum HitTarget {
     CloseReview,
     /// 打开宿主基础设置窗口。
     OpenSettings,
+    /// 打开宿主设置并直达模块页（Personal Harness 配置与统计）。
+    OpenHarnessSettings,
 
     // 左侧导航（搜索 / Bots / 可折叠项目树）
     /// 聚焦左侧栏搜索框。
@@ -138,6 +140,8 @@ pub enum HitTarget {
     PickBotBackend(Backend),
     /// 为新建 Bot 选择可选工作目录。
     PickBotFolder,
+    /// 切换 Bot 的 Personal Harness 记忆开关。
+    ToggleBotMemory,
     /// 确认创建 Bot 并持久化。
     ConfirmCreateBot,
     /// 打开编辑 Bot 弹窗（支持重命名、切换默认客户端、修改提示词与目录）。

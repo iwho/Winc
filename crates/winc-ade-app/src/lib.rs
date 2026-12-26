@@ -67,6 +67,7 @@ struct BotModalDraft {
     backend: Backend,
     prompt: TextField,
     workspace_dir: Option<PathBuf>,
+    memory_enabled: bool,
 }
 
 fn bot_entry_from_record(rec: &BotRecord) -> BotEntry {
@@ -388,6 +389,8 @@ impl WincAdeShell {
             path: wt,
             backend_key: None,
             system_prompt: None,
+            memory_scope: None,
+            memory_enabled: None,
         }
     }
 
@@ -634,6 +637,7 @@ impl WincAdeShell {
                     backend: self.backend,
                     prompt: TextField::default(),
                     workspace_dir: None,
+                    memory_enabled: true,
                 });
                 self.picking_bot_folder = false;
                 self.focus = FocusTarget::BotName;
@@ -652,10 +656,16 @@ impl WincAdeShell {
                         backend: rec.backend,
                         prompt,
                         workspace_dir: rec.workspace_dir.clone(),
+                        memory_enabled: rec.memory_enabled,
                     });
                     self.picking_bot_folder = false;
                     self.focus = FocusTarget::BotName;
                     ctx.actions.agent_action = Some(ShellAgentAction::Blur);
+                }
+            }
+            HitTarget::ToggleBotMemory => {
+                if let Some(modal) = self.bot_modal.as_mut() {
+                    modal.memory_enabled = !modal.memory_enabled;
                 }
             }
             HitTarget::CloseBotMenu => {
@@ -719,10 +729,12 @@ impl WincAdeShell {
                         let trimmed = rec.system_prompt.trim();
                         (!trimmed.is_empty()).then(|| trimmed.to_owned())
                     };
+                    let memory_enabled = rec.memory_enabled;
                     let updated_entry = bot_entry_from_record(rec);
                     if let Some(entry) = self.bots.iter_mut().find(|b| b.id == bot_id) {
                         *entry = updated_entry;
                     }
+                    let memory_scope = Some(format!("bot:{bot_id}"));
                     self.active_bot_session = Some((bot_id, sid));
                     self.view = MainView::Session;
                     self.exit_review_or_editor(ctx);
@@ -730,6 +742,8 @@ impl WincAdeShell {
                         path: dir,
                         backend_key: backend.key().to_owned(),
                         system_prompt,
+                        memory_scope,
+                        memory_enabled: Some(memory_enabled),
                     });
                 }
                 if let Some(action) = open_action {
@@ -751,7 +765,7 @@ impl WincAdeShell {
                 self.view = MainView::Session;
                 self.focus = FocusTarget::None;
                 self.exit_review_or_editor(ctx);
-                if let Some((dir, backend_key, system_prompt)) = self
+                if let Some((dir, backend_key, system_prompt, memory_enabled)) = self
                     .bot_records
                     .iter()
                     .find(|b| b.id == bot_id)
@@ -764,9 +778,11 @@ impl WincAdeShell {
                             resolve_bot_workspace(rec),
                             rec.backend.key().to_owned(),
                             prompt,
+                            rec.memory_enabled,
                         )
                     })
                 {
+                    let memory_scope = Some(format!("bot:{bot_id}"));
                     let action = self.open_or_restore_worktree(dir.clone());
                     ctx.actions.agent_action = Some(match action {
                         ShellAgentAction::OpenWorktree { path, .. } => {
@@ -774,6 +790,8 @@ impl WincAdeShell {
                                 path,
                                 backend_key: Some(backend_key),
                                 system_prompt,
+                                memory_scope,
+                                memory_enabled: Some(memory_enabled),
                             }
                         }
                         other => other,
@@ -817,6 +835,8 @@ impl WincAdeShell {
                     path: wt,
                     backend_key: self.backend.key().to_owned(),
                     system_prompt: None,
+                    memory_scope: None,
+                    memory_enabled: None,
                 });
             }
             HitTarget::ToggleClientPicker => {
@@ -846,6 +866,8 @@ impl WincAdeShell {
                     path: worktree_path,
                     backend_key: backend.key().to_owned(),
                     system_prompt: None,
+                    memory_scope: None,
+                    memory_enabled: None,
                 });
             }
             HitTarget::ClosePopovers => {
@@ -921,6 +943,9 @@ impl WincAdeShell {
             }
             HitTarget::OpenSettings => {
                 ctx.actions.open_settings = true;
+            }
+            HitTarget::OpenHarnessSettings => {
+                ctx.actions.open_harness_settings = true;
             }
             HitTarget::SelectView(view) => {
                 self.view = view;
@@ -1043,6 +1068,8 @@ impl WincAdeShell {
                         path,
                         backend_key: Some(key),
                         system_prompt: None,
+                        memory_scope: None,
+                        memory_enabled: None,
                     });
                 }
                 self.send_cmd(RuntimeCommand::ResumeSession { session_id }, ctx);
@@ -1245,6 +1272,7 @@ impl WincAdeShell {
                 rec.backend = draft.backend;
                 rec.workspace_dir = draft.workspace_dir;
                 rec.system_prompt = draft.prompt.text().trim().to_owned();
+                rec.memory_enabled = draft.memory_enabled;
                 let updated = bot_entry_from_record(rec);
                 if let Some(entry) = self.bots.iter_mut().find(|b| b.id == edit_id) {
                     let prev_collapsed = entry.collapsed;
@@ -1271,6 +1299,7 @@ impl WincAdeShell {
             backend: draft.backend,
             workspace_dir: draft.workspace_dir,
             system_prompt: draft.prompt.text().trim().to_owned(),
+            memory_enabled: draft.memory_enabled,
             sessions: vec![BotSessionRecord {
                 id: main_sid.clone(),
                 title: "主聊天".to_owned(),
@@ -1279,11 +1308,13 @@ impl WincAdeShell {
             created_at: now,
         };
         let dir = resolve_bot_workspace(&rec);
+        let memory_enabled = rec.memory_enabled;
         self.bots.push(bot_entry_from_record(&rec));
         self.bot_records.push(rec);
         self.bots_collapsed = false;
         self.picking_bot_folder = false;
         let system_prompt = self.bot_system_prompt(&bot_id);
+        let memory_scope = Some(format!("bot:{bot_id}"));
         self.active_bot_session = Some((bot_id, main_sid));
         self.view = MainView::Session;
         self.focus = FocusTarget::None;
@@ -1294,6 +1325,8 @@ impl WincAdeShell {
             path: dir,
             backend_key: Some(draft.backend.key().to_owned()),
             system_prompt,
+            memory_scope,
+            memory_enabled: Some(memory_enabled),
         });
         ctx.actions.request_redraw = true;
     }
@@ -1580,6 +1613,8 @@ impl ShellHost for WincAdeShell {
             path: picked.clone(),
             backend_key: None,
             system_prompt: None,
+            memory_scope: None,
+            memory_enabled: None,
         });
         self.send_cmd(
             RuntimeCommand::LoadDiffFiles {
@@ -1841,6 +1876,7 @@ impl ShellHost for WincAdeShell {
                 backend: m.backend,
                 prompt: &m.prompt,
                 workspace_dir: m.workspace_dir.as_ref(),
+                memory_enabled: m.memory_enabled,
             }),
             bot_menu: self.bot_menu.as_ref().map(|(id, pos)| BotMenuState {
                 bot_id: id.as_str(),

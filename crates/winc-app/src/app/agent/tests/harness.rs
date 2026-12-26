@@ -626,3 +626,76 @@ fn bot_system_prompt_not_injected_on_resumed_session_with_history() {
         other => panic!("expected Command::Send, got {other:?}"),
     }
 }
+
+#[test]
+fn bot_memory_scope_isolates_recall_dedup_and_toggle_disables_recall() {
+    let k_default = crate::app::agent::harness::harness_session_key_scoped(Backend::Codex, None, "s1");
+    let k_bot1 =
+        crate::app::agent::harness::harness_session_key_scoped(Backend::Codex, Some("bot:bot-1"), "s1");
+    let k_bot2 =
+        crate::app::agent::harness::harness_session_key_scoped(Backend::Codex, Some("bot:bot-2"), "s1");
+    assert_eq!(k_default, "codex:s1");
+    assert_eq!(k_bot1, "codex:bot:bot-1:s1");
+    assert_eq!(k_bot2, "codex:bot:bot-2:s1");
+    assert_ne!(k_bot1, k_bot2);
+
+    // 关闭 memory_enabled 后，即使全局 Harness 已开启召回，也必须直接跳过召回发送。
+    let mock = MockHarness::new(
+        |_| {
+            Ok(RecallResult {
+                memories: vec![RecallMemory {
+                    id: "m1".into(),
+                    title: "Remember".into(),
+                    score: 0.9,
+                    layer: "personal".into(),
+                    body: "Keep code concise.".into(),
+                }],
+                formatted: "## Relevant\n- Keep code concise.".into(),
+                token_estimate: 16,
+                skipped_already_injected: 0,
+                jev_used: true,
+                fallback_reason: None,
+                latency_ms: 4,
+            })
+        },
+        |_| Err(HarnessError::Unavailable("disabled".into())),
+    );
+    let (mut panel, commands, _events, _rt) = setup_panel(
+        Backend::Codex,
+        Arc::clone(&mock),
+        HarnessSettings {
+            enabled: true,
+            recall_enabled: true,
+            learn_enabled: false,
+            ..HarnessSettings::default()
+        },
+    );
+    panel.memory_scope = Some("bot:bot-1".into());
+    panel.memory_enabled = false;
+    panel.field.set_text("hello bot");
+    panel.send();
+    assert!(mock.recall_calls.lock().unwrap().is_empty());
+    assert_eq!(commands.borrow().len(), 1);
+    assert!(matches!(&commands.borrow()[0].1, Command::Send { context: None, .. }));
+
+    let send1_id = commands.borrow()[0].0;
+    let t1 = TurnKey {
+        session: "sess-1".into(),
+        turn: "t1".into(),
+    };
+    panel.ingest_event(Event::TurnStarted(Some(send1_id), t1.clone()), false);
+    panel.ingest_event(Event::TurnEnded(t1, TurnStatus::Completed), false);
+
+    // 开启 memory_enabled 后，召回请求带上 bot 专属 session_id。
+    panel.memory_enabled = true;
+    panel.field.set_text("hello again");
+    panel.send();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while commands.borrow().len() < 2 && Instant::now() < deadline {
+        panel.drain_harness_events();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let calls = mock.recall_calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].session_id.as_deref(), Some("codex:bot:bot-1:sess-1"));
+}

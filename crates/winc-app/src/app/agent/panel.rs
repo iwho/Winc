@@ -673,6 +673,10 @@ pub(crate) struct Panel {
     pub(crate) copied: Option<CopiedFeedback>,
     pub(crate) harness: Option<std::sync::Arc<std::sync::Mutex<harness::HarnessRuntime>>>,
     pub(crate) harness_wake: Option<harness::HarnessWake>,
+    /// 可选 Bot 记忆作用域键（如 `bot:<id>`），使不同 Bot 的召回与去重互不串扰。
+    pub(crate) memory_scope: Option<String>,
+    /// 是否为当前面板（例如特定 Bot）启用 Personal Harness 记忆召回与学习。
+    pub(crate) memory_enabled: bool,
     pub(super) pending_recalls: HashMap<u64, harness::PendingRecall>,
     pub(super) next_recall_token: u64,
 }
@@ -766,6 +770,8 @@ impl Panel {
             next_session_order: 0,
             harness: None,
             harness_wake: None,
+            memory_scope: None,
+            memory_enabled: true,
             pending_recalls: HashMap::new(),
             next_recall_token: 1,
         }

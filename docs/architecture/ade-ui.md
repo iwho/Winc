@@ -1,4 +1,4 @@
-# Winc ADE UI Architecture (Phase 2–4)
+# Winc ADE UI Architecture (Phase 2–5)
 
 This document describes the interactive desktop shell implemented in
 `winc-ade-app`, the `winc-ade` executable packaging, and the adapter/agent
@@ -76,6 +76,18 @@ extensions in `winc-app` and `winc-agent`.
     the existing `Command::Send.context` leading-context channel (merged with
     recalled `memory_context` when enabled) without mutating the user's visible
     message bubble. Resumed sessions with history never re-inject.
+  - Bot Personal Harness isolation & quick entry: `BotRecord::memory_enabled`
+    (persisted as `memoryEnabled`, defaulting to `true`) is editable in the Bot
+    modal. `ShellAgentAction::OpenWorktree` / `NewSession` carry optional
+    `memory_scope` (`bot:<id>`) and `memory_enabled`, scoping both Recall
+    deduplication and Learn snapshots to `{backend}:bot:{id}:{session_id}` (or
+    skipping both when disabled). A compact `记忆` chip in the bottom status bar
+    opens classic Winc Settings directly on `SettingsPage::Modules`.
+  - Native hunk-level diff actions in `Review`: when clicking a modified file
+    link from `winc-agent` without an explicit line jump, `finish_agent_link`
+    routes changed Git files straight into classic Winc's native `DiffView`
+    (prev/next hunk jump, per-hunk stage/unstage, and discard) while preserving
+    single-file review and auto-collapse when closed.
   - Conversation body and composer are horizontally centered with
     `agent.contentMaxWidth` (default **`800px`**, range `0..=2400`, `0` =
     unlimited; fluidly fills narrower panes). The top usage/compact bar moves
@@ -183,6 +195,5 @@ Phase 2 extends `ShellHost` / `HostContext` / `HostActions` with:
 
 ## Deferred / TODO
 
-- **Out-of-process daemon (`winc-aded`)**, Personal Harness (`Recall` /
-  `LearnQueue`), hunk-level diff actions, and `TurnCheckpoint` rollback belong
-  to later phases.
+- **Out-of-process daemon (`winc-aded`)** and cross-restart GUI detachment
+  belong to a future phase.
