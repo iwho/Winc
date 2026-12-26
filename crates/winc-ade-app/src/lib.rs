@@ -18,9 +18,9 @@ use cpui_render::{Frame, Rect};
 use winc_ade_runtime::{
     AgentQuotaSnapshot, Backend, BotHomePaths, BotRecord, ElicitationResponse, EmbeddedIpcHandle,
     PermissionMode, QuotaBucket, RuntimeClient, RuntimeCommand, RuntimeConfig, RuntimeEvent,
-    RuntimeSnapshot, SavedAgentTab, UiPreferences, ade_state_path, backend_from_key,
-    build_bot_context_with_workspaces, default_bots_root, default_discovery_path, ensure_bot_home,
-    format_window_label, probe_agy_quota,
+    RuntimeSnapshot, SavedAgentTab, SessionRecord, UiPreferences, WorktreeRecord, ade_state_path,
+    backend_from_key, build_bot_context_with_workspaces, default_bots_root, default_discovery_path,
+    ensure_bot_home, format_window_label, probe_agy_quota,
 };
 use winc_app::shell::{
     EventFlow, FrameMeta, HostContext, ShellAgentAction, ShellAgentSession, ShellFactory,
@@ -834,12 +834,13 @@ impl WincAdeShell {
         }
         if redraw {
             let previous = std::mem::replace(&mut self.snapshot, self.runtime.snapshot());
-            // 同步运行时已归一化后的项目与工作区顺序（例如附属工作树归并回主仓库后）。
-            for (repo, saved_list) in &self.snapshot.visible_worktrees {
-                self.visible_worktrees
-                    .entry(repo.clone())
-                    .or_insert_with(|| saved_list.clone());
-            }
+            // 同步运行时已归一化后的项目与工作区顺序（例如附属工作树归并回主仓库后），
+            // 以及运行时新增的可见工作树（如派工写入 state.visible_worktrees）。
+            sync_visible_worktrees_from_snapshot(
+                &mut self.visible_worktrees,
+                &previous.visible_worktrees,
+                &self.snapshot.visible_worktrees,
+            );
             // 仅对尚未有持久化显隐记录的仓库进行首次初始化（主工作树 + 已有会话的工作树）。
             let mut changed = Vec::new();
             let mut fallback = None;
@@ -847,38 +848,15 @@ impl WincAdeShell {
                 let Some(wts) = self.snapshot.worktrees.get(repo) else {
                     continue;
                 };
-                let registered =
-                    |path: &PathBuf| path == repo || wts.iter().any(|wt| wt.path == *path);
-                let mut removed = BTreeSet::new();
-                if let Some(old) = previous.worktrees.get(repo) {
-                    removed.extend(
-                        old.iter()
-                            .filter(|wt| !registered(&wt.path))
-                            .map(|wt| wt.path.clone()),
-                    );
-                }
-                if !self.visible_worktrees.contains_key(repo) {
-                    let mut list = vec![repo.clone()];
-                    for s in &self.snapshot.sessions {
-                        if &s.project_root == repo && !list.iter().any(|p| p == &s.worktree_path) {
-                            list.push(s.worktree_path.clone());
-                        }
-                    }
-                    list.retain(registered);
-                    self.visible_worktrees.insert(repo.clone(), list);
+                let (did_change, removed) = reconcile_refreshed_worktrees(
+                    &mut self.visible_worktrees,
+                    repo,
+                    previous.worktrees.get(repo).map(Vec::as_slice),
+                    wts,
+                    &self.snapshot.sessions,
+                );
+                if did_change {
                     changed.push(repo.clone());
-                } else if let Some(entry) = self.visible_worktrees.get_mut(repo) {
-                    let before = entry.len();
-                    entry.retain(|path| {
-                        if registered(path) {
-                            return true;
-                        }
-                        removed.insert(path.clone());
-                        false
-                    });
-                    if entry.len() != before {
-                        changed.push(repo.clone());
-                    }
                 }
                 for path in removed {
                     self.expanded_worktrees.remove(&path);
@@ -2606,9 +2584,95 @@ impl WincAdeShell {
     }
 }
 
+fn sync_visible_worktrees_from_snapshot(
+    local: &mut BTreeMap<PathBuf, Vec<PathBuf>>,
+    previous: &BTreeMap<PathBuf, Vec<PathBuf>>,
+    current: &BTreeMap<PathBuf, Vec<PathBuf>>,
+) {
+    for (repo, saved_list) in current {
+        match local.get_mut(repo) {
+            None => {
+                local.insert(repo.clone(), saved_list.clone());
+            }
+            Some(entry) => {
+                if let Some(prev_list) = previous.get(repo) {
+                    for path in saved_list {
+                        if !prev_list.iter().any(|p| p == path) && !entry.iter().any(|p| p == path)
+                        {
+                            entry.push(path.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn reconcile_refreshed_worktrees(
+    visible_worktrees: &mut BTreeMap<PathBuf, Vec<PathBuf>>,
+    repo: &PathBuf,
+    prev_wts: Option<&[WorktreeRecord]>,
+    current_wts: &[WorktreeRecord],
+    sessions: &[SessionRecord],
+) -> (bool, BTreeSet<PathBuf>) {
+    let registered = |path: &PathBuf| path == repo || current_wts.iter().any(|wt| wt.path == *path);
+    let mut removed = BTreeSet::new();
+    if let Some(old) = prev_wts {
+        removed.extend(
+            old.iter()
+                .filter(|wt| !registered(&wt.path))
+                .map(|wt| wt.path.clone()),
+        );
+    }
+    let mut changed = false;
+    if !visible_worktrees.contains_key(repo) {
+        let mut list = vec![repo.clone()];
+        for s in sessions {
+            if &s.project_root == repo && !list.iter().any(|p| p == &s.worktree_path) {
+                list.push(s.worktree_path.clone());
+            }
+        }
+        list.retain(registered);
+        visible_worktrees.insert(repo.clone(), list);
+        changed = true;
+    } else if let Some(entry) = visible_worktrees.get_mut(repo) {
+        let before = entry.len();
+        entry.retain(|path| {
+            if registered(path) {
+                return true;
+            }
+            removed.insert(path.clone());
+            false
+        });
+        if entry.len() != before {
+            changed = true;
+        }
+        if let Some(old) = prev_wts {
+            for wt in current_wts {
+                let is_new = !old.iter().any(|prev| prev.path == wt.path);
+                if is_new && !entry.iter().any(|p| p == &wt.path) {
+                    entry.push(wt.path.clone());
+                    changed = true;
+                }
+            }
+        }
+    }
+    (changed, removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_wt(path: &str, branch: &str) -> WorktreeRecord {
+        WorktreeRecord {
+            path: PathBuf::from(path),
+            branch: Some(branch.to_owned()),
+            oid: None,
+            locked: false,
+            prunable: false,
+        }
+    }
 
     #[test]
     fn background_completion_stays_until_visited_and_rearms() {
@@ -2781,5 +2845,85 @@ mod tests {
             Some(HitTarget::RefreshWorktrees(PathBuf::from("/repo")))
         );
         assert_eq!(layout::hit_test(&regions, 250.0, 15.0), None);
+    }
+
+    #[test]
+    fn refreshed_worktrees_show_newly_added_and_persist() {
+        let repo = PathBuf::from("/repo");
+        let hidden_old = PathBuf::from("/repo-old-hidden");
+        let new_wt = PathBuf::from("/repo-new");
+        let mut visible = BTreeMap::from([(repo.clone(), vec![repo.clone()])]);
+        let prev = vec![test_wt("/repo", "main"), test_wt("/repo-old-hidden", "old")];
+        let curr = vec![
+            test_wt("/repo", "main"),
+            test_wt("/repo-old-hidden", "old"),
+            test_wt("/repo-new", "feat/new"),
+        ];
+
+        let (changed, removed) =
+            reconcile_refreshed_worktrees(&mut visible, &repo, Some(&prev), &curr, &[]);
+        assert!(changed);
+        assert!(removed.is_empty());
+        assert_eq!(visible[&repo], vec![repo.clone(), new_wt]);
+        assert!(!visible[&repo].contains(&hidden_old));
+    }
+
+    #[test]
+    fn first_worktree_load_preserves_hidden_worktrees() {
+        let repo = PathBuf::from("/repo");
+        let mut visible = BTreeMap::from([(repo.clone(), vec![repo.clone()])]);
+        let curr = vec![
+            test_wt("/repo", "main"),
+            test_wt("/repo-old-hidden", "old"),
+        ];
+
+        let (changed, removed) =
+            reconcile_refreshed_worktrees(&mut visible, &repo, None, &curr, &[]);
+        assert!(!changed);
+        assert!(removed.is_empty());
+        assert_eq!(visible[&repo], vec![repo]);
+    }
+
+    #[test]
+    fn refreshed_worktrees_remove_deleted_entries() {
+        let repo = PathBuf::from("/repo");
+        let gone = PathBuf::from("/repo-gone");
+        let keep = PathBuf::from("/repo-keep");
+        let mut visible = BTreeMap::from([(repo.clone(), vec![repo.clone(), keep.clone(), gone.clone()])]);
+        let prev = vec![
+            test_wt("/repo", "main"),
+            test_wt("/repo-keep", "keep"),
+            test_wt("/repo-gone", "gone"),
+        ];
+        let curr = vec![test_wt("/repo", "main"), test_wt("/repo-keep", "keep")];
+
+        let (changed, removed) =
+            reconcile_refreshed_worktrees(&mut visible, &repo, Some(&prev), &curr, &[]);
+        assert!(changed);
+        assert_eq!(removed, BTreeSet::from([gone]));
+        assert_eq!(visible[&repo], vec![repo, keep]);
+    }
+
+    #[test]
+    fn snapshot_sync_appends_runtime_added_worktrees_without_unhiding_old() {
+        let repo = PathBuf::from("/repo");
+        let hidden_locally = PathBuf::from("/repo-hidden");
+        let dispatched = PathBuf::from("/repo-dispatched");
+        let other_repo = PathBuf::from("/other");
+        let mut local = BTreeMap::from([(repo.clone(), vec![repo.clone()])]);
+        let previous =
+            BTreeMap::from([(repo.clone(), vec![repo.clone(), hidden_locally.clone()])]);
+        let current = BTreeMap::from([
+            (
+                repo.clone(),
+                vec![repo.clone(), hidden_locally.clone(), dispatched.clone()],
+            ),
+            (other_repo.clone(), vec![other_repo.clone()]),
+        ]);
+
+        sync_visible_worktrees_from_snapshot(&mut local, &previous, &current);
+        assert_eq!(local[&repo], vec![repo, dispatched]);
+        assert!(!local[&PathBuf::from("/repo")].contains(&hidden_locally));
+        assert_eq!(local[&other_repo], vec![other_repo]);
     }
 }
