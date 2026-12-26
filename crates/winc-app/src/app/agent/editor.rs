@@ -455,10 +455,8 @@ impl App {
             || (self.shell.is_some()
                 && link.line.is_none()
                 && self.repo_of(&path).is_some_and(|(repo_root, rel)| {
-                    self.status_in(&repo_root, |s| {
-                        s.entries.iter().any(|e| e.path == rel)
-                    })
-                    .unwrap_or(false)
+                    self.status_in(&repo_root, |s| s.entries.iter().any(|e| e.path == rel))
+                        .unwrap_or(false)
                 }));
         if open_as_diff {
             if self.shell.is_some() {
@@ -477,10 +475,9 @@ impl App {
                 if ade_mode
                     && link.line.is_none()
                     && !app.state.preview_modes.contains_key("markdown")
-                    && app
-                        .editor
-                        .active()
-                        .is_some_and(|d| d.preview_kind() == Some(winc_editor::PreviewKind::Markdown))
+                    && app.editor.active().is_some_and(|d| {
+                        d.preview_kind() == Some(winc_editor::PreviewKind::Markdown)
+                    })
                 {
                     app.set_preview_mode(winc_editor::PreviewMode::Preview);
                 }
@@ -565,7 +562,10 @@ mod tests {
         assert_eq!(link.path, Path::new("/winc/src/a b.rs"));
         assert_eq!(link.line, Some(22));
         let link = Link::parse("/G:/code/Winc.worktrees/winc-ade/AGENTS.md", true).unwrap();
-        assert_eq!(link.path, Path::new("G:/code/Winc.worktrees/winc-ade/AGENTS.md"));
+        assert_eq!(
+            link.path,
+            Path::new("G:/code/Winc.worktrees/winc-ade/AGENTS.md")
+        );
         let link = Link::parse("file:///g%3A/code/a%20b.rs:5:2", true).unwrap();
         assert_eq!(link.path, Path::new("g:/code/a b.rs"));
         assert_eq!((link.line, link.column), (Some(4), Some(1)));

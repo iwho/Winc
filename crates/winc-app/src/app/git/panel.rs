@@ -594,14 +594,17 @@ impl App {
         if share <= 0.0 {
             return 0.0;
         }
-        let bottom = (self.layout.window.bottom() - winc_theme::STATUS_HEIGHT)
-            .max(self.layout.window.y);
+        let bottom =
+            (self.layout.window.bottom() - winc_theme::STATUS_HEIGHT).max(self.layout.window.y);
         let avail_h = (bottom - (self.layout.window.y + ISLAND_MARGIN)).max(0.0);
         let room = avail_h - EDITOR_MIN - ISLAND_GAP;
         if room < MIN_HEIGHT {
             return 0.0;
         }
-        let h = panel.height.unwrap_or(DEFAULT_HEIGHT).clamp(MIN_HEIGHT, room);
+        let h = panel
+            .height
+            .unwrap_or(DEFAULT_HEIGHT)
+            .clamp(MIN_HEIGHT, room);
         ((h + ISLAND_GAP) * share).round()
     }
 

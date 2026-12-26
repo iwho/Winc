@@ -47,10 +47,9 @@ impl App {
                 .map(|r| cpui_render::Rect::new(r.x * zoom, r.y * zoom, r.w * zoom, r.h * zoom))
                 .collect();
             if self.window.controls {
-                client.extend(
-                    self.window_control_areas()
-                        .map(|(r, _)| cpui_render::Rect::new(r.x * zoom, r.y * zoom, r.w * zoom, r.h * zoom)),
-                );
+                client.extend(self.window_control_areas().map(|(r, _)| {
+                    cpui_render::Rect::new(r.x * zoom, r.y * zoom, r.w * zoom, r.h * zoom)
+                }));
             }
             // 原生挂载的 Agent / 编辑器 / 右侧功能区顶部交互条（会话 Tab、`+`、文件标签、视图切换）
             // 必须排除出标题栏拖动区，否则 Windows WM_NCHITTEST 会吞掉左键点击。

@@ -721,7 +721,10 @@ impl App {
                 #[cfg(windows)]
                 crate::windows::set_ime_composition_position(window, position);
             }
-            let icon = if self.window_control_at(self.pointer.mouse.0, self.pointer.mouse.1).is_some() {
+            let icon = if self
+                .window_control_at(self.pointer.mouse.0, self.pointer.mouse.1)
+                .is_some()
+            {
                 CursorIcon::Default
             } else {
                 self.shell_meta.cursor_icon.unwrap_or(CursorIcon::Default)

@@ -55,7 +55,9 @@ fn bot_system_prompt_injects_only_on_first_turn_without_mutating_user_text() {
             assert_eq!(text, "你好");
             assert_eq!(
                 context.as_deref(),
-                Some("<bot_system_instructions>\n你是小秘书，回答简明扼要。\n</bot_system_instructions>")
+                Some(
+                    "<bot_system_instructions>\n你是小秘书，回答简明扼要。\n</bot_system_instructions>"
+                )
             );
         }
         other => panic!("expected Command::Send, got {other:?}"),
@@ -179,7 +181,9 @@ fn inline_at_bot_mention_injects_role_context_and_ignores_emails() {
         false,
     );
 
-    panel.field.set_text("请联系 user@评审.com，然后 @评审 和 @安全 看看这段代码");
+    panel
+        .field
+        .set_text("请联系 user@评审.com，然后 @评审 和 @安全 看看这段代码");
     panel.send();
     let borrowed = commands.borrow();
     assert_eq!(borrowed.len(), 1);

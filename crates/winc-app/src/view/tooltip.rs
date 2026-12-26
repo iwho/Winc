@@ -297,7 +297,10 @@ fn button_tip(app: &App) -> Option<(Rect, String)> {
                 Split => (split, t!("preview-mode-split").to_owned()),
                 Visual => (
                     visual?,
-                    winc_layout::with_key(t!("preview-mode-visual"), Some(Action::ShowPreviewVisual)),
+                    winc_layout::with_key(
+                        t!("preview-mode-visual"),
+                        Some(Action::ShowPreviewVisual),
+                    ),
                 ),
                 Preview => (
                     preview,

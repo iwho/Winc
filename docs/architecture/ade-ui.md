@@ -122,6 +122,10 @@ Phase 2 extends `ShellHost` / `HostContext` / `HostActions` with:
   Legacy Bot placeholder IDs are never sent to providers. On restart or first
   visit, `restore_shell_tabs` populates unloaded stubs and auto-resumes the
   active session's transcript via `Command::Resume`.
+- Live `TurnEnded(Completed)` events populate `ShellAgentSession.completed_at`.
+  ADE tracks the last viewed completion per worktree in memory. Opening a
+  worktree acknowledges all its completed threads. Bot chats and restored
+  history do not contribute to worktree completion indicators.
 - `ShellFileOpenSource` (`Agent`, `Tools`), `ShellHost::on_file_opened`, and
   `ShellHost::on_review_empty`: automatically transitions `RightPaneMode` when
   opening a file/diff, and collapses back to `Tools` when the last open tab is
@@ -184,6 +188,7 @@ Phase 2 extends `ShellHost` / `HostContext` / `HostActions` with:
   cards (generous padding, calm neutral-gray active highlight matching Orca
   (`p.selected_inactive` with no accent border), near-zero inactive tint
   (`p.group_bg.alpha(0.04)`), running spinner driven by `nav_animating`, subtle
+  green check in place of the timestamp for unseen successful background turns,
   neutral-gray active session pill (`p.hover`, keeping the theme's built-in
   alpha rather than overriding it) only inside the active worktree), and the
   `26px` bottom status bar.

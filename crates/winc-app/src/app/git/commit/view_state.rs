@@ -25,7 +25,8 @@ impl App {
             .into_iter()
             .map(|v| (v, self.view_tab_share(v)))
             .collect();
-        let mut tabs = winc_layout::view_tabs(self.layout.sidebar_button, self.layout.sidebar, &views);
+        let mut tabs =
+            winc_layout::view_tabs(self.layout.sidebar_button, self.layout.sidebar, &views);
         if self.shell.is_some()
             && let Some(first) = tabs.first()
         {

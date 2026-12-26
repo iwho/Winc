@@ -139,28 +139,31 @@ pub fn encode_state(state: &PersistedState) -> Json {
         })
         .collect();
 
-    let visible_wt = state
-        .visible_worktrees
-        .iter()
-        .map(|(repo, list)| {
-            (
-                repo.to_string_lossy().into_owned(),
-                Json::Array(
-                    list.iter()
-                        .map(|p| Json::String(p.to_string_lossy().into_owned()))
-                        .collect(),
-                ),
-            )
-        });
+    let visible_wt = state.visible_worktrees.iter().map(|(repo, list)| {
+        (
+            repo.to_string_lossy().into_owned(),
+            Json::Array(
+                list.iter()
+                    .map(|p| Json::String(p.to_string_lossy().into_owned()))
+                    .collect(),
+            ),
+        )
+    });
     let mut ui_items = vec![
         ("diffOpen", Json::Bool(state.ui.diff_open)),
         ("ipcEnabled", Json::Bool(state.ui.ipc_enabled)),
     ];
     if let Some(p) = &state.ui.selected_project {
-        ui_items.push(("selectedProject", Json::String(p.to_string_lossy().into_owned())));
+        ui_items.push((
+            "selectedProject",
+            Json::String(p.to_string_lossy().into_owned()),
+        ));
     }
     if let Some(w) = &state.ui.selected_worktree {
-        ui_items.push(("selectedWorktree", Json::String(w.to_string_lossy().into_owned())));
+        ui_items.push((
+            "selectedWorktree",
+            Json::String(w.to_string_lossy().into_owned()),
+        ));
     }
     if let Some(nr) = state.ui.nav_ratio {
         ui_items.push(("navRatio", Json::Number(f64::from(nr))));
@@ -174,7 +177,10 @@ pub fn encode_state(state: &PersistedState) -> Json {
         .iter()
         .map(|t| {
             Json::object(vec![
-                ("worktree", Json::String(t.worktree.to_string_lossy().into_owned())),
+                (
+                    "worktree",
+                    Json::String(t.worktree.to_string_lossy().into_owned()),
+                ),
                 ("backend", Json::String(t.backend.key().to_owned())),
                 ("botId", t.bot_id.clone().map_or(Json::Null, Json::String)),
                 ("sessionId", Json::String(t.session_id.clone())),
@@ -216,7 +222,10 @@ pub fn encode_state(state: &PersistedState) -> Json {
                 items.push(("color", Json::Number(f64::from(color))));
             }
             if let Some(dir) = &b.workspace_dir {
-                items.push(("workspaceDir", Json::String(dir.to_string_lossy().into_owned())));
+                items.push((
+                    "workspaceDir",
+                    Json::String(dir.to_string_lossy().into_owned()),
+                ));
             }
             Json::object(items)
         })
@@ -464,14 +473,8 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
                 .and_then(Json::as_number)
                 .map(|n| n as f32)
                 .filter(|r| r.is_finite() && *r > 0.0 && *r < 1.0),
-            diff_open: u
-                .get("diffOpen")
-                .and_then(Json::as_bool)
-                .unwrap_or(true),
-            ipc_enabled: u
-                .get("ipcEnabled")
-                .and_then(Json::as_bool)
-                .unwrap_or(true),
+            diff_open: u.get("diffOpen").and_then(Json::as_bool).unwrap_or(true),
+            ipc_enabled: u.get("ipcEnabled").and_then(Json::as_bool).unwrap_or(true),
         })
         .unwrap_or_default();
 
@@ -496,10 +499,7 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
                         .and_then(Json::as_str)
                         .unwrap_or_default()
                         .to_owned();
-                    let active = item
-                        .get("active")
-                        .and_then(Json::as_bool)
-                        .unwrap_or(false);
+                    let active = item.get("active").and_then(Json::as_bool).unwrap_or(false);
                     let order = item
                         .get("order")
                         .and_then(Json::as_number)
@@ -697,7 +697,8 @@ pub fn load_state(path: &Path) -> Result<PersistedState, String> {
         }
         Err(err) => return Err(format!("读取 {} 失败：{err}", path.display())),
     };
-    let json = Json::parse(&text).ok_or_else(|| format!("解析 {} 失败：无效 JSON", path.display()))?;
+    let json =
+        Json::parse(&text).ok_or_else(|| format!("解析 {} 失败：无效 JSON", path.display()))?;
     decode_state(&json)
 }
 

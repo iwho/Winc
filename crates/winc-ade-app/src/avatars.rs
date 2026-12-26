@@ -69,7 +69,11 @@ mod tests {
     fn presets_have_unique_keys_and_current_color_svg() {
         let mut keys = BTreeSet::new();
         for preset in BOT_AVATARS {
-            assert!(keys.insert(preset.key), "duplicate avatar key {}", preset.key);
+            assert!(
+                keys.insert(preset.key),
+                "duplicate avatar key {}",
+                preset.key
+            );
             assert!(preset.svg.contains("<svg"), "{} missing <svg", preset.key);
             assert!(
                 preset.svg.contains("currentColor"),

@@ -780,7 +780,12 @@ fn normalize_epoch_secs(raw: i64) -> i64 {
 
 fn parse_rfc3339_secs(input: &str) -> Option<i64> {
     let bytes = input.as_bytes();
-    if bytes.len() < 19 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[13] != b':' || bytes[16] != b':' {
+    if bytes.len() < 19
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
         return None;
     }
     if !matches!(bytes[10], b'T' | b't' | b' ') {
@@ -802,10 +807,7 @@ fn parse_rfc3339_secs(input: &str) -> Option<i64> {
     }
     let mut rest = &input[19..];
     if let Some(after_dot) = rest.strip_prefix('.') {
-        let digits = after_dot
-            .bytes()
-            .take_while(u8::is_ascii_digit)
-            .count();
+        let digits = after_dot.bytes().take_while(u8::is_ascii_digit).count();
         rest = &after_dot[digits..];
     }
     let tz_offset: i64 = if rest.is_empty() || rest.eq_ignore_ascii_case("Z") {
@@ -849,7 +851,10 @@ mod timestamp_tests {
 
     #[test]
     fn parses_unix_and_rfc3339_timestamps() {
-        assert_eq!(parse_timestamp_secs(&json!(1_700_000_000)), Some(1_700_000_000));
+        assert_eq!(
+            parse_timestamp_secs(&json!(1_700_000_000)),
+            Some(1_700_000_000)
+        );
         assert_eq!(
             parse_timestamp_secs(&json!(1_700_000_000_123_i64)),
             Some(1_700_000_000)

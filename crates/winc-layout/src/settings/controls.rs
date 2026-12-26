@@ -39,11 +39,7 @@ impl Setting {
     pub fn is_plain_text(self) -> bool {
         self.is_ai_text()
             || self.is_markdown_image()
-            || matches!(
-                self,
-                Setting::TerminalStartFolder
-                    | Setting::WordSeparators
-            )
+            || matches!(self, Setting::TerminalStartFolder | Setting::WordSeparators)
     }
 
     /// 是否为插件的文件或文件夹设置：输入框右端带「浏览」按钮。

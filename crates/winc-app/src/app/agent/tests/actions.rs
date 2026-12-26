@@ -1115,10 +1115,9 @@ fn history_tab_merges_all_clients_sorts_by_updated_at_and_routes_cross_client_ac
 
     // Filter pills narrow by client and restore to all.
     paint(&mut app);
-    click_hit(
-        &mut app,
-        |h| matches!(h, Hit::HistoryBackendFilter(Some(Backend::Claude))),
-    );
+    click_hit(&mut app, |h| {
+        matches!(h, Hit::HistoryBackendFilter(Some(Backend::Claude)))
+    });
     let claude_only: Vec<&str> = app
         .agent
         .as_ref()

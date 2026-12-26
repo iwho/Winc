@@ -183,7 +183,12 @@ impl Panel {
             .iter()
             .find(|s| s.id == id)
             .map(|s| s.title.clone())
-            .or_else(|| target.conversations.get(&id).map(|c| c.session.title.clone()))
+            .or_else(|| {
+                target
+                    .conversations
+                    .get(&id)
+                    .map(|c| c.session.title.clone())
+            })
             .unwrap_or_default();
         let mut field = TextField::default();
         field.set_text(&current_title);

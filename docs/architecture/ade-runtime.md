@@ -91,6 +91,13 @@ updates the session status.
 
 ## Worktrees and read-only diff review
 
+- The runtime checks the modification time of each listed repository's
+  shared Git `worktrees/` directory every two seconds. A change triggers
+  a fresh Git listing and a `WorktreesUpdated` event when the list differs.
+  ADE reconciles visible paths only after a successful listing, saves their
+  remaining order, and falls back to the main worktree if the selected one
+  disappeared. A leftover working directory does not keep a removed card alive.
+
 - Reuses `winc_editor::git` for `worktrees`, `worktree_dir`, `check_worktree`,
   `copy_ignored`, and `worktree_diff_files`.
 - Wraps `git worktree add`, `git worktree remove`, and single-file read-only

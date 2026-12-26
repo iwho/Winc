@@ -412,8 +412,6 @@ pub(crate) fn init_wire_client<'a>(
     }
 }
 
-
-
 fn backend_args(backend: Backend, skip_permissions: bool) -> &'static [&'static str] {
     match backend {
         Backend::Codex => &["app-server"],
@@ -586,7 +584,8 @@ fn supervise(
                             Err(TryRecvError::Disconnected) => return Ok(()),
                         }
                     } else {
-                        match inbox.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                        match inbox.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        {
                             Ok(msg) => msg,
                             Err(mpsc::RecvTimeoutError::Timeout) => break,
                             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
@@ -702,10 +701,42 @@ fn codex_path(
         .find(|path| path.is_file());
     #[cfg(windows)]
     let from_path = from_path.or_else(|| {
+        if let Some(installed) = packaged_codex_path() {
+            return Some(installed);
+        }
         let local_app_data = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
         desktop_codex_path(&local_app_data)
     });
     from_path.ok_or(Failure::ExecutableNotFound)
+}
+
+/// Store installations keep the current CLI inside the registered application package.
+/// The legacy LocalAppData cache can survive upgrades and contain an obsolete CLI.
+#[cfg(windows)]
+fn packaged_codex_path() -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    let powershell = PathBuf::from(std::env::var_os("SystemRoot")?)
+        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let output = std::process::Command::new(powershell)
+        .args([
+            "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | Select-Object -ExpandProperty InstallLocation",
+        ])
+        .creation_flags(0x08000000)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    packaged_codex_from_locations(std::str::from_utf8(&output.stdout).ok()?)
+}
+
+#[cfg(windows)]
+fn packaged_codex_from_locations(locations: &str) -> Option<PathBuf> {
+    locations.lines().filter_map(|line| {
+        let root = PathBuf::from(line.trim().trim_start_matches('\u{feff}'));
+        root.is_absolute().then(|| root.join("app/resources/codex.exe"))
+    }).find(|path| path.is_file())
 }
 
 /// The desktop app caches its CLI in versioned directories outside the user's PATH.
@@ -998,6 +1029,21 @@ impl<'a> Client<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn packaged_discovery_uses_existing_absolute_package_locations() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("winc-packaged-codex-{}", std::process::id()));
+        let resources = root.join("app/resources");
+        std::fs::create_dir_all(&resources)?;
+        let executable = resources.join("codex.exe");
+        std::fs::write(&executable, [])?;
+        let locations = format!("relative\r\n{}\r\n{}\r\n", root.join("missing").display(), root.display());
+        assert_eq!(packaged_codex_from_locations(&locations), Some(executable));
+        assert_eq!(packaged_codex_from_locations("relative\r\n"), None);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[cfg(windows)]
     #[test]

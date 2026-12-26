@@ -324,7 +324,13 @@ impl AdeLayout {
         nav_ratio: Option<f32>,
         right_ratio: Option<f32>,
     ) -> Self {
-        Self::compute_with_mode(bounds, diff_open, RightPaneMode::Tools, nav_ratio, right_ratio)
+        Self::compute_with_mode(
+            bounds,
+            diff_open,
+            RightPaneMode::Tools,
+            nav_ratio,
+            right_ratio,
+        )
     }
 
     /// 根据右边栏模式（`Tools` / `Review` / `FullscreenEditor`）与栏宽比例计算各浮动卡片矩形。
@@ -410,7 +416,13 @@ impl AdeLayout {
                     let rev_r = Rect::new(rest_x, top, rev_w, card_h);
                     let div_r = Rect::new(rev_r.right(), top, ISLAND_GAP, card_h);
                     let tools_r = Rect::new(div_r.right(), top, side_w, card_h);
-                    (Rect::default(), false, Some(rev_r), Some(div_r), Some(tools_r))
+                    (
+                        Rect::default(),
+                        false,
+                        Some(rev_r),
+                        Some(div_r),
+                        Some(tools_r),
+                    )
                 } else {
                     (
                         Rect::default(),
@@ -450,7 +462,13 @@ impl AdeLayout {
                     let tools_r = Rect::new(div_r.right(), top, side_w, card_h);
                     (main_r, true, None, Some(div_r), Some(tools_r))
                 } else {
-                    (Rect::new(rest_x, top, rest_w, card_h), true, None, None, None)
+                    (
+                        Rect::new(rest_x, top, rest_w, card_h),
+                        true,
+                        None,
+                        None,
+                        None,
+                    )
                 }
             }
         };

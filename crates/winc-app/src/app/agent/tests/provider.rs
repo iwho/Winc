@@ -1346,7 +1346,10 @@ fn stall_state_detects_idle_turn_respects_config_and_ignores_pending_approval() 
     }));
     let after_approval = panel.current().unwrap().last_activity.unwrap();
     assert_eq!(
-        panel.stall_state(after_approval + limit + Duration::from_secs(60), Some(limit)),
+        panel.stall_state(
+            after_approval + limit + Duration::from_secs(60),
+            Some(limit)
+        ),
         None
     );
 
@@ -1432,7 +1435,9 @@ fn force_reconnect_auto_retries_stalled_turn_without_output() {
     let resume_id = next_commands
         .borrow()
         .iter()
-        .find_map(|(id, cmd)| matches!(cmd, Command::Resume(s) if s == &turn.session).then_some(*id))
+        .find_map(|(id, cmd)| {
+            matches!(cmd, Command::Resume(s) if s == &turn.session).then_some(*id)
+        })
         .expect("reconnect should resume active session");
     let models_id = next_commands
         .borrow()
@@ -1504,7 +1509,9 @@ fn force_reconnect_restores_draft_without_auto_sending_after_partial_output() {
     let resume_id = next_commands
         .borrow()
         .iter()
-        .find_map(|(id, cmd)| matches!(cmd, Command::Resume(s) if s == &turn.session).then_some(*id))
+        .find_map(|(id, cmd)| {
+            matches!(cmd, Command::Resume(s) if s == &turn.session).then_some(*id)
+        })
         .expect("reconnect should resume active session");
     let models_id = next_commands
         .borrow()
@@ -1609,6 +1616,7 @@ fn restore_shell_tabs_populates_stubs_and_resumes_active_on_ready() {
         ],
     );
     let tabs = app.collect_shell_agent_sessions();
+    assert!(tabs.iter().all(|tab| tab.completed_at.is_none()));
     assert_eq!(
         tabs.iter()
             .find(|s| s.id == "codex-real-1")
@@ -1640,7 +1648,10 @@ fn restore_shell_tabs_populates_stubs_and_resumes_active_on_ready() {
             .parked_backends
             .get(&Backend::Claude)
             .expect("claude parked panel");
-        let claude_conv = parked.conversations.get("claude-real-2").expect("claude stub");
+        let claude_conv = parked
+            .conversations
+            .get("claude-real-2")
+            .expect("claude stub");
         assert!(!claude_conv.loaded);
         assert_eq!(claude_conv.order, 20);
         assert_eq!(claude_conv.session.title, "Restored Claude");
@@ -1822,6 +1833,25 @@ fn mount_shell_agent_does_not_auto_create_session_until_explicit_new() {
             .any(|(_, cmd)| matches!(cmd, Command::NewSession)),
         "explicit new_shell_session (+) must create a new session"
     );
+}
+
+#[test]
+fn background_completion_requires_a_successful_live_turn() {
+    for status in [
+        TurnStatus::Failed,
+        TurnStatus::Interrupted,
+        TurnStatus::Completed,
+    ] {
+        let (mut app, key) = test_panel(0);
+        let panel = app.agent.as_mut().unwrap();
+        panel.event(Event::TurnStarted(None, key.clone()));
+        assert!(panel.session_tabs()[0].completed_at.is_none());
+        panel.event(Event::TurnEnded(key, status));
+        assert_eq!(
+            panel.session_tabs()[0].completed_at.is_some(),
+            status == TurnStatus::Completed
+        );
+    }
 }
 
 #[test]
@@ -2065,7 +2095,12 @@ fn shell_review_file_open_displays_tab_without_hold_or_animation() {
     app.tabs.known = Some(Vec::new());
     app.disk.loads.held = true;
 
-    app.finish_agent_link(base.clone(), Some(file.clone()), Link::from_path(file), false);
+    app.finish_agent_link(
+        base.clone(),
+        Some(file.clone()),
+        Link::from_path(file),
+        false,
+    );
 
     assert_eq!(opened.get(), 1, "shell review pane must open immediately");
     assert!(
@@ -2074,7 +2109,10 @@ fn shell_review_file_open_displays_tab_without_hold_or_animation() {
     );
     let id = app.editor.active().expect("review tab must exist").id;
     assert!(
-        app.tabs.known.as_ref().is_some_and(|known| known.contains(&id)),
+        app.tabs
+            .known
+            .as_ref()
+            .is_some_and(|known| known.contains(&id)),
         "review tab must be known immediately so TAB_SLIDE grow animation is skipped"
     );
     assert!(
@@ -2229,9 +2267,7 @@ fn shell_mode_exposes_git_status_and_places_bottom_git_panel_and_branch_picker()
     assert!((app.layout.git_divider.bottom() - app.layout.git_panel.y).abs() < 0.01);
     let git_open = app.with_shell(|_, ctx| ctx.git.clone()).unwrap();
     assert!(git_open.panel_open);
-    assert!(
-        (git_open.panel_cut - (app.layout.git_panel.h + winc_theme::ISLAND_GAP)).abs() < 0.01
-    );
+    assert!((git_open.panel_cut - (app.layout.git_panel.h + winc_theme::ISLAND_GAP)).abs() < 0.01);
 
     // Dragging the bottom Git panel divider works in shell mode even when editor_rect is None.
     app.drag_git_panel(260.0);

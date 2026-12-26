@@ -1156,7 +1156,8 @@ impl App {
         }
         let laid = self.preview.markdown.layout.as_ref()?;
         (matches!(old, PreviewMode::Preview | PreviewMode::Visual)
-            && self.preview.markdown.doc == Some(doc.id)).then(|| {
+            && self.preview.markdown.doc == Some(doc.id))
+        .then(|| {
             let (scroll, lines) = (self.preview.markdown.scroll(), &self.preview.markdown.lines);
             match lines {
                 Some(map) => map.source_of(f64::from(laid.line_of_y(scroll, map.count))) as f32,

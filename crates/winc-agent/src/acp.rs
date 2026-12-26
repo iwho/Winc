@@ -982,11 +982,7 @@ impl AcpClient<'_> {
                     id,
                     root_override,
                     "session/list",
-                    json!(
-                        ListSessionsRequest::new()
-                            .cwd(target_root)
-                            .cursor(cursor)
-                    ),
+                    json!(ListSessionsRequest::new().cwd(target_root).cursor(cursor)),
                     Request::History,
                 )?;
             }

@@ -377,14 +377,18 @@ fn draw_panel(
     let pad_rect = |r: Rect| {
         if in_shell {
             // ADE 模式下外层浮动卡片已有 4px 边距，内侧收紧为上 2 / 左右 4 / 下 4，与左导航栏对齐。
-            Rect::new(r.x + 4.0, r.y + 2.0, (r.w - 8.0).max(0.0), (r.h - 6.0).max(0.0))
+            Rect::new(
+                r.x + 4.0,
+                r.y + 2.0,
+                (r.w - 8.0).max(0.0),
+                (r.h - 6.0).max(0.0),
+            )
         } else {
             r.inset(SIDEBAR_GAP, SIDEBAR_GAP)
         }
     };
-    let worktree_button = whole.and_then(|whole| {
-        draw_caption(app, frame, panel, whole, pad_rect(whole))
-    });
+    let worktree_button =
+        whole.and_then(|whole| draw_caption(app, frame, panel, whole, pad_rect(whole)));
     if area.h < 110.0 {
         if whole.is_some() {
             app.agent_pet.hide();
@@ -771,7 +775,12 @@ fn draw_catalog(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, area: Rect)
                 row,
             );
             let text_x = row.x + 28.0;
-            let text = ellipsize(actions.frame, &label, app.fonts.ui, (row.right() - text_x - 6.0).max(0.0));
+            let text = ellipsize(
+                actions.frame,
+                &label,
+                app.fonts.ui,
+                (row.right() - text_x - 6.0).max(0.0),
+            );
             ui_text(actions.frame, app, text_x, row, &text, color, row);
             if enabled {
                 actions.hits.push((row, hit));

@@ -15,6 +15,15 @@ use crate::types::{
     WorktreeRecord,
 };
 
+/// 直接调用 Git 时也要和编辑器的后台命令一样，避免 Windows 弹出控制台。
+fn git_command(root: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(root);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    command
+}
+
 /// 构造默认 `Shell` 与 `Git` 句柄。
 fn locate_git() -> Result<Git, String> {
     let shell = Shell::default();
@@ -112,8 +121,8 @@ pub fn create_worktree(
             .map_err(|err| format!("创建 worktree 父目录 {} 失败：{err}", parent.display()))?;
     }
 
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(repo).args(["worktree", "add"]);
+    let mut cmd = git_command(repo);
+    cmd.args(["worktree", "add"]);
     if create_branch {
         cmd.args(["-b", branch]);
         cmd.arg(&target);
@@ -163,8 +172,8 @@ pub fn create_worktree(
 ///
 /// `git worktree remove` 失败时返回 stderr 原因说明。
 pub fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<(), String> {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(repo).args(["worktree", "remove"]);
+    let mut cmd = git_command(repo);
+    cmd.args(["worktree", "remove"]);
     if force {
         cmd.arg("--force");
     }
@@ -240,9 +249,7 @@ pub fn file_diff(root: &Path, path: &Path, base_ref: Option<&str>) -> Result<Fil
         .strip_prefix(root)
         .map_or_else(|_| path.to_path_buf(), Path::to_path_buf);
 
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let output = git_command(root)
         .args([
             "diff",
             "--no-color",
@@ -360,6 +367,54 @@ mod tests {
         run(&["add", "."]);
         run(&["commit", "-m", "init"]);
         dir
+    }
+
+    #[test]
+    fn external_worktree_removal_refreshes_even_with_leftover_directory() {
+        use crate::{
+            DefaultProviderFactory, InProcessTransport, RuntimeCommand, RuntimeConfig,
+            RuntimeTransport,
+        };
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        let repo = temp_repo("external-remove");
+        let parent = repo.with_extension("trees");
+        let created = create_worktree(
+            &repo,
+            "external",
+            None,
+            true,
+            Some(&parent.to_string_lossy()),
+            &[],
+        )
+        .unwrap();
+        let mut runtime = InProcessTransport::start(
+            RuntimeConfig::default(),
+            Arc::new(DefaultProviderFactory),
+            || {},
+        );
+        runtime
+            .send(RuntimeCommand::ListWorktrees { repo: repo.clone() })
+            .unwrap();
+        let wait_for = |present: bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !runtime.snapshot().worktrees.get(&repo).is_some_and(|list| {
+                list.iter().any(|w| paths_match(&w.path, &created.path)) == present
+            }) {
+                assert!(
+                    Instant::now() < deadline,
+                    "worktree presence did not become {present}"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        wait_for(true);
+        remove_worktree(&repo, &created.path, false).unwrap();
+        std::fs::create_dir_all(&created.path).unwrap();
+        wait_for(false);
+        runtime.shutdown();
+        let _ = std::fs::remove_dir_all(parent);
+        let _ = std::fs::remove_dir_all(repo);
     }
 
     #[test]

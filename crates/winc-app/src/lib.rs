@@ -86,9 +86,7 @@ pub fn run_with_shell(options: Option<shell::ShellOptions>, factory: Option<shel
     {
         instance::set_instance_name(name);
     }
-    let skip_classic_restore = options
-        .as_ref()
-        .is_some_and(|opt| opt.skip_classic_restore);
+    let skip_classic_restore = options.as_ref().is_some_and(|opt| opt.skip_classic_restore);
     let shell_title = options.as_ref().map(|opt| opt.title.clone());
     let shell_app_id = options.and_then(|opt| opt.app_id);
 

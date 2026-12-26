@@ -2202,7 +2202,13 @@ fn command_card_stays_collapsed_until_clicked_and_supports_copy_scroll_and_open_
     );
 
     // Collapsing full output and clicking the card header returns it to compact single-line state.
-    if let Some((tool_box_rect, _)) = app.agent.as_ref().unwrap().tool_scroll_hits.first().cloned()
+    if let Some((tool_box_rect, _)) = app
+        .agent
+        .as_ref()
+        .unwrap()
+        .tool_scroll_hits
+        .first()
+        .cloned()
     {
         assert!(app.scroll_agent(tool_box_rect.x + 4.0, tool_box_rect.y + 4.0, 0.0, 2000.0));
         paint(&mut app);
@@ -2212,7 +2218,13 @@ fn command_card_stays_collapsed_until_clicked_and_supports_copy_scroll_and_open_
         |hit| matches!(hit, Hit::ToggleCommandFull(i) if *i == ordinal),
     );
     paint(&mut app);
-    if let Some((tool_box_rect, _)) = app.agent.as_ref().unwrap().tool_scroll_hits.first().cloned()
+    if let Some((tool_box_rect, _)) = app
+        .agent
+        .as_ref()
+        .unwrap()
+        .tool_scroll_hits
+        .first()
+        .cloned()
     {
         let _ = app.scroll_agent(tool_box_rect.x + 4.0, tool_box_rect.y + 4.0, 0.0, -2000.0);
         paint(&mut app);
@@ -2674,7 +2686,10 @@ fn agent_content_area_switches_cursors_and_selects_inside_code_box_padding() {
 
     // 悬停在复制按钮上 -> 手形指针。
     app.pointer.cursor_inside = true;
-    app.pointer.mouse = (copy_rect.x + copy_rect.w * 0.5, copy_rect.y + copy_rect.h * 0.5);
+    app.pointer.mouse = (
+        copy_rect.x + copy_rect.w * 0.5,
+        copy_rect.y + copy_rect.h * 0.5,
+    );
     app.update_cursor_icon();
     assert_eq!(app.pointer.cursor_icon, winit::window::CursorIcon::Pointer);
 
@@ -2703,7 +2718,10 @@ fn agent_content_area_switches_cursors_and_selects_inside_code_box_padding() {
 #[test]
 fn task_dock_renders_above_composer_and_toggles_open_state() {
     let (mut app, turn) = test_panel(0);
-    app.agent.as_mut().unwrap().event(Event::TurnStarted(None, turn.clone()));
+    app.agent
+        .as_mut()
+        .unwrap()
+        .event(Event::TurnStarted(None, turn.clone()));
     app.agent.as_mut().unwrap().event(Event::Item(
         turn,
         Item {
@@ -2760,7 +2778,8 @@ fn task_dock_renders_above_composer_and_toggles_open_state() {
 fn turn_tools_use_single_flat_scrollable_box_capped_at_five_rows() {
     let (mut app, turn) = test_panel(0);
     app.config.ui_animations = Some(false);
-    let make_item = |id: &str, kind: ItemKind, text: &str, status: &str| Item {
+    let make_item = |id: &str, kind: ItemKind, text: &str, status: &str| {
+        Item {
         id: id.into(),
         kind,
         text: text.into(),
@@ -2771,6 +2790,7 @@ fn turn_tools_use_single_flat_scrollable_box_capped_at_five_rows() {
         cwd: None,
         exit_code: None,
         duration_ms: None,
+    }
     };
     {
         let panel = app.agent.as_mut().unwrap();
@@ -2851,7 +2871,10 @@ fn turn_tools_use_single_flat_scrollable_box_capped_at_five_rows() {
 
     // Expanding a tool inside the box grows the 5-row box by the card's expanded height,
     // capped at TOOL_BOX_EXPANDED_MAX_HEIGHT so a single expansion never grows unboundedly.
-    click_hit(&mut app, |h| matches!(h, Hit::Expand(ord) if *ord == c1_ordinal));
+    click_hit(
+        &mut app,
+        |h| matches!(h, Hit::Expand(ord) if *ord == c1_ordinal),
+    );
     paint(&mut app);
     {
         let chat = &app.agent.as_ref().unwrap().conversations[&turn.session].transcript;
@@ -2868,7 +2891,11 @@ fn turn_tools_use_single_flat_scrollable_box_capped_at_five_rows() {
     // A very tall expanded tool card still respects the upper cap TOOL_BOX_EXPANDED_MAX_HEIGHT.
     {
         let panel = app.agent.as_mut().unwrap();
-        let chat = &mut panel.conversations.get_mut(&turn.session).unwrap().transcript;
+        let chat = &mut panel
+            .conversations
+            .get_mut(&turn.session)
+            .unwrap()
+            .transcript;
         chat.cards[3].item.output = (0..60).map(|i| format!("line {i}\n")).collect();
         chat.cards[3].show_all_output = true;
         chat.cards[3].dirty = true;
@@ -2886,7 +2913,10 @@ fn turn_tools_use_single_flat_scrollable_box_capped_at_five_rows() {
     }
 
     // Collapsing the expanded tool restores the 5-row height cap.
-    click_hit(&mut app, |h| matches!(h, Hit::Expand(ord) if *ord == c1_ordinal));
+    click_hit(
+        &mut app,
+        |h| matches!(h, Hit::Expand(ord) if *ord == c1_ordinal),
+    );
     paint(&mut app);
     let chat = &app.agent.as_ref().unwrap().conversations[&turn.session].transcript;
     let visible_h = chat.cards[0].display_height() - crate::app::agent::PROCESS_ROW;
@@ -2920,13 +2950,21 @@ fn short_user_message_bubble_has_no_minimum_width_padding() {
     paint(&mut app);
     let panel = app.agent.as_ref().unwrap();
     let chat = &panel.conversations[&turn.session].transcript;
-    let user_hits: Vec<_> = panel.text_hits.iter().filter(|h| h.card == chat.first).collect();
+    let user_hits: Vec<_> = panel
+        .text_hits
+        .iter()
+        .filter(|h| h.card == chat.first)
+        .collect();
     assert_eq!(
         user_hits.len(),
         1,
         "expected short user message on one line; cards={}, hits={:?}, card0_h={}",
         chat.cards.len(),
-        panel.text_hits.iter().map(|h| (h.card, h.rect)).collect::<Vec<_>>(),
+        panel
+            .text_hits
+            .iter()
+            .map(|h| (h.card, h.rect))
+            .collect::<Vec<_>>(),
         chat.cards[0].height,
     );
     let text_w = user_hits[0].rect.w;
@@ -2969,22 +3007,37 @@ fn toggling_tool_box_or_group_cancels_smooth_follow_for_instant_display() {
 
     let c1_ordinal = {
         let panel = app.agent.as_mut().unwrap();
-        let chat = &mut panel.conversations.get_mut(&turn.session).unwrap().transcript;
+        let chat = &mut panel
+            .conversations
+            .get_mut(&turn.session)
+            .unwrap()
+            .transcript;
         let idx = chat.cards.iter().position(|c| c.item.id == "c1").unwrap();
         chat.first + idx
     };
 
     {
         let panel = app.agent.as_mut().unwrap();
-        let chat = &mut panel.conversations.get_mut(&turn.session).unwrap().transcript;
+        let chat = &mut panel
+            .conversations
+            .get_mut(&turn.session)
+            .unwrap()
+            .transcript;
         chat.follow_smooth = true;
         chat.follow_animating = true;
         chat.follow_pos = Some((chat.first, 0.0));
     }
-    click_hit(&mut app, |h| matches!(h, Hit::Expand(ord) if *ord == c1_ordinal));
+    click_hit(
+        &mut app,
+        |h| matches!(h, Hit::Expand(ord) if *ord == c1_ordinal),
+    );
     {
         let panel = app.agent.as_mut().unwrap();
-        let chat = &mut panel.conversations.get_mut(&turn.session).unwrap().transcript;
+        let chat = &mut panel
+            .conversations
+            .get_mut(&turn.session)
+            .unwrap()
+            .transcript;
         assert!(!chat.follow_smooth);
         assert!(!chat.follow_animating);
         assert!(chat.follow_pos.is_none());
@@ -2993,12 +3046,19 @@ fn toggling_tool_box_or_group_cancels_smooth_follow_for_instant_display() {
 
     {
         let panel = app.agent.as_mut().unwrap();
-        let chat = &mut panel.conversations.get_mut(&turn.session).unwrap().transcript;
+        let chat = &mut panel
+            .conversations
+            .get_mut(&turn.session)
+            .unwrap()
+            .transcript;
         chat.follow_smooth = true;
         chat.follow_animating = true;
         chat.follow_pos = Some((chat.first, 0.0));
     }
-    click_hit(&mut app, |h| matches!(h, Hit::ToggleProcess(ord) if *ord == c1_ordinal));
+    click_hit(
+        &mut app,
+        |h| matches!(h, Hit::ToggleProcess(ord) if *ord == c1_ordinal),
+    );
     {
         let panel = app.agent.as_ref().unwrap();
         let chat = &panel.conversations[&turn.session].transcript;
@@ -3038,7 +3098,10 @@ fn wheel_scrolls_transcript_from_side_margins_of_main_workspace() {
 
     let (left_margin, right_margin, before_anchor) = {
         let panel = app.agent.as_ref().unwrap();
-        assert!(panel.viewport.x > 50.0, "expected centered viewport with left margin");
+        assert!(
+            panel.viewport.x > 50.0,
+            "expected centered viewport with left margin"
+        );
         assert!(
             panel.rects.body.right() - panel.viewport.right() > 50.0,
             "expected centered viewport with right margin"
@@ -3056,7 +3119,10 @@ fn wheel_scrolls_transcript_from_side_margins_of_main_workspace() {
     let after_left = app.agent.as_ref().unwrap().conversations[&turn.session]
         .transcript
         .anchor;
-    assert!(after_left.is_some(), "scrolling in left margin should scroll transcript");
+    assert!(
+        after_left.is_some(),
+        "scrolling in left margin should scroll transcript"
+    );
 
     assert!(app.scroll_agent(right_margin.0, right_margin.1, 0.0, -120.0));
     paint(&mut app);

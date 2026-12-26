@@ -22,7 +22,9 @@ use crate::codex::{
     BATCH_INTERVAL, MAX_PENDING, PathResolver, ProcessGuard, Shutdown, init_wire_client,
     spawn_wire_backend,
 };
-use crate::{AgentProvider, Backend, Capabilities, Command, Event, Failure, MAX_PROMPT, SubmitError};
+use crate::{
+    AgentProvider, Backend, Capabilities, Command, Event, Failure, MAX_PROMPT, SubmitError,
+};
 
 /// 所有句柄均已卸载后，共享后端子进程继续保活的空闲时长（30 分钟）。
 pub(crate) const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -311,14 +313,18 @@ fn run_pool_supervisor(
                             Err(TryRecvError::Disconnected) => return Ok(()),
                         }
                     } else {
-                        match inbox.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                        match inbox.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        {
                             Ok(msg) => msg,
                             Err(mpsc::RecvTimeoutError::Timeout) => break,
                             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                         }
                     };
                     match msg {
-                        SharedMsg::Attach { client_id, client: attached } => {
+                        SharedMsg::Attach {
+                            client_id,
+                            client: attached,
+                        } => {
                             let replay = router.replay_handshake();
                             if !replay.is_empty() && !attached.publish(replay) {
                                 continue;
@@ -348,7 +354,8 @@ fn run_pool_supervisor(
                                 let wire_id = next_wire_id;
                                 next_wire_id += 1;
                                 router.register_wire(wire_id, client_id, local_id);
-                                let req_root = winc_config::files::canonicalize(&root).unwrap_or(root);
+                                let req_root =
+                                    winc_config::files::canonicalize(&root).unwrap_or(root);
                                 client.command_in(wire_id, command, &req_root, &mut raw_events)?;
                             } else {
                                 let target = clients.get(&client_id);
@@ -378,13 +385,16 @@ fn run_pool_supervisor(
             if let Some(error) = failure {
                 return Err(error);
             }
-            if clients.is_empty()
-                && idle_since.is_some_and(|since| since.elapsed() >= idle_timeout)
+            if clients.is_empty() && idle_since.is_some_and(|since| since.elapsed() >= idle_timeout)
             {
                 let mut guard = pool().lock().unwrap_or_else(|e| e.into_inner());
                 let mut reattached = false;
                 while let Ok(msg) = inbox.try_recv() {
-                    if let SharedMsg::Attach { client_id, client: attached } = msg {
+                    if let SharedMsg::Attach {
+                        client_id,
+                        client: attached,
+                    } = msg
+                    {
                         let replay = router.replay_handshake();
                         if replay.is_empty() || attached.publish(replay) {
                             clients.insert(client_id, attached);
@@ -475,7 +485,8 @@ impl EventRouter {
     }
 
     fn detach(&mut self, client_id: u64) {
-        self.wire_requests.retain(|_, (owner, _)| *owner != client_id);
+        self.wire_requests
+            .retain(|_, (owner, _)| *owner != client_id);
         self.session_owners.retain(|_, owner| *owner != client_id);
         self.approval_owners.retain(|_, owner| *owner != client_id);
         self.elicitation_owners
@@ -650,14 +661,24 @@ impl EventRouter {
                 .get(&key.session)
                 .copied()
                 .into_iter()
-                .map(|cid| (cid, Event::Delta(key.clone(), id.clone(), kind, text.clone())))
+                .map(|cid| {
+                    (
+                        cid,
+                        Event::Delta(key.clone(), id.clone(), kind, text.clone()),
+                    )
+                })
                 .collect(),
             Event::Files(key, id, paths, patch) => self
                 .session_owners
                 .get(&key.session)
                 .copied()
                 .into_iter()
-                .map(|cid| (cid, Event::Files(key.clone(), id.clone(), paths.clone(), patch.clone())))
+                .map(|cid| {
+                    (
+                        cid,
+                        Event::Files(key.clone(), id.clone(), paths.clone(), patch.clone()),
+                    )
+                })
                 .collect(),
             Event::SessionTitle(session, title) => self
                 .session_owners
@@ -688,21 +709,36 @@ impl EventRouter {
                 .get(&session)
                 .copied()
                 .into_iter()
-                .map(|cid| (cid, Event::SessionCost(session.clone(), cost, currency.clone())))
+                .map(|cid| {
+                    (
+                        cid,
+                        Event::SessionCost(session.clone(), cost, currency.clone()),
+                    )
+                })
                 .collect(),
             Event::SessionModes(session, modes, current) => self
                 .session_owners
                 .get(&session)
                 .copied()
                 .into_iter()
-                .map(|cid| (cid, Event::SessionModes(session.clone(), modes.clone(), current.clone())))
+                .map(|cid| {
+                    (
+                        cid,
+                        Event::SessionModes(session.clone(), modes.clone(), current.clone()),
+                    )
+                })
                 .collect(),
             Event::SessionCommands(session, commands) => self
                 .session_owners
                 .get(&session)
                 .copied()
                 .into_iter()
-                .map(|cid| (cid, Event::SessionCommands(session.clone(), commands.clone())))
+                .map(|cid| {
+                    (
+                        cid,
+                        Event::SessionCommands(session.clone(), commands.clone()),
+                    )
+                })
                 .collect(),
             Event::SessionModels {
                 session,
@@ -839,8 +875,8 @@ impl AgentProvider for PooledHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
     use crate::{Approval, ApprovalKind, DeltaKind, Session, TurnKey, TurnStatus};
+    use std::path::Path;
 
     fn dummy_session(id: &str, cwd: &str) -> Session {
         Session {
@@ -888,7 +924,12 @@ mod tests {
             turn: "t2".into(),
         };
         let delta_a = router.route(
-            Event::Delta(key_a.clone(), "m1".into(), DeltaKind::Message, "hi a".into()),
+            Event::Delta(
+                key_a.clone(),
+                "m1".into(),
+                DeltaKind::Message,
+                "hi a".into(),
+            ),
             &active,
         );
         assert!(matches!(
@@ -987,14 +1028,13 @@ mod tests {
         router.detach(1);
         assert!(
             router
-                .route(
-                    Event::SessionTitle("s1".into(), Some("x".into())),
-                    &[2],
-                )
+                .route(Event::SessionTitle("s1".into(), Some("x".into())), &[2],)
                 .is_empty()
         );
         let kept = router.route(Event::SessionTitle("s2".into(), Some("y".into())), &[2]);
-        assert!(matches!(&kept[..], [(2, Event::SessionTitle(id, Some(t)))] if id == "s2" && t == "y"));
+        assert!(
+            matches!(&kept[..], [(2, Event::SessionTitle(id, Some(t)))] if id == "s2" && t == "y")
+        );
     }
 
     #[test]

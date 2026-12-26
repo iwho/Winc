@@ -24,8 +24,8 @@ impl ToolBoxInfo {
     /// 默认以 5 行高度（[`TOOL_BOX_MAX_HEIGHT`]）为上限；工具卡片展开时叠加其展开高度，
     /// 并受 [`TOOL_BOX_EXPANDED_MAX_HEIGHT`] 限制以免一次撑开过多。
     pub(crate) fn visible_height(&self) -> f32 {
-        let cap = (TOOL_BOX_MAX_HEIGHT + self.expanded_extra.max(0.0))
-            .min(TOOL_BOX_EXPANDED_MAX_HEIGHT);
+        let cap =
+            (TOOL_BOX_MAX_HEIGHT + self.expanded_extra.max(0.0)).min(TOOL_BOX_EXPANDED_MAX_HEIGHT);
         self.content_height.min(cap)
     }
 }
@@ -62,7 +62,11 @@ impl ToolBoxScroll {
         self.scrollbar.opacity_at(now, animate)
     }
 
-    pub(crate) fn tick_scrollbar(&mut self, now: Instant, animate: bool) -> (Option<Instant>, bool) {
+    pub(crate) fn tick_scrollbar(
+        &mut self,
+        now: Instant,
+        animate: bool,
+    ) -> (Option<Instant>, bool) {
         self.scrollbar.tick(now, animate)
     }
 
@@ -523,7 +527,8 @@ impl Transcript {
             }
             if !members.is_empty() {
                 let short_paths = {
-                    let items: Vec<&Item> = members.iter().map(|&idx| &self.cards[idx].item).collect();
+                    let items: Vec<&Item> =
+                        members.iter().map(|&idx| &self.cards[idx].item).collect();
                     execution::group_short_paths(&items, workspace_root)
                 };
                 let mut content_height = 0.0_f32;

@@ -328,9 +328,7 @@ pub(super) fn draw_client_picker(
     let pad = 4.0;
     let width = 184.0_f32.min(body.w.max(120.0));
     let height = clients.len() as f32 * row_h + 2.0 * pad;
-    let x = button
-        .x
-        .clamp(body.x, (body.right() - width).max(body.x));
+    let x = button.x.clamp(body.x, (body.right() - width).max(body.x));
     let y = (button.bottom() + BUTTON_GAP).min((body.bottom() - height).max(body.y));
     let menu = Rect::new(x, y, width, height);
     surface(frame, menu, p.popup_bg, p.border, RADIUS_ROW + 4.0, body);
@@ -364,9 +362,7 @@ pub(super) fn draw_client_picker(
             if hovered { p.text } else { p.text_muted },
             row,
         );
-        panel
-            .hits
-            .push((row, Hit::NewSessionWithBackend(backend)));
+        panel.hits.push((row, Hit::NewSessionWithBackend(backend)));
     }
 }
 

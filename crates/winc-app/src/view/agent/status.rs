@@ -268,12 +268,7 @@ fn collect_quota_lines(panel: &Panel, p: &Palette) -> Vec<(String, Color)> {
 }
 
 /// 在输入框底部发送区左侧绘制上下文用量圆环进度图标（点击可固定浮层，悬停展开详情）。
-pub(super) fn draw_usage_ring(
-    app: &App,
-    frame: &mut Frame<'_>,
-    panel: &mut Panel,
-    rect: Rect,
-) {
+pub(super) fn draw_usage_ring(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, rect: Rect) {
     let p = &*app.palette;
     let (mx, my) = app.mouse();
     let hovered = app.cursor_inside() && rect.contains(mx, my);

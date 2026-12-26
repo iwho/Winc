@@ -930,10 +930,9 @@ impl App {
             Action::RunCurrentFile if !self.may_run_active_file() => return false,
             Action::OpenInBrowser if self.browser_page().is_none() => return false,
             Action::ShowPreviewVisual => {
-                return self
-                    .editor
-                    .active()
-                    .is_some_and(|doc| doc.preview_kind() == Some(winc_editor::PreviewKind::Markdown));
+                return self.editor.active().is_some_and(|doc| {
+                    doc.preview_kind() == Some(winc_editor::PreviewKind::Markdown)
+                });
             }
             Action::ShowPreviewSource | Action::ShowPreviewSplit | Action::ShowPreviewOnly => {
                 return self.editor.active().is_some_and(|doc| doc.can_preview());

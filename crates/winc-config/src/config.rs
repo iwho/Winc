@@ -1085,7 +1085,9 @@ impl Config {
     /// 当前配置的 Agent 无响应静默时长；返回 `None` 表示关闭静默检测。
     #[must_use]
     pub fn agent_stall_timeout(&self) -> Option<std::time::Duration> {
-        let secs = self.agent_stall_timeout.unwrap_or(Self::AGENT_STALL_TIMEOUT);
+        let secs = self
+            .agent_stall_timeout
+            .unwrap_or(Self::AGENT_STALL_TIMEOUT);
         (secs > 0).then(|| std::time::Duration::from_secs(secs))
     }
 

@@ -326,7 +326,14 @@ pub(super) fn draw_task_dock(
     };
     let card = Rect::new(body.x, bottom_y - GAP_BOTTOM - card_h, body.w, card_h);
     let p = &*app.palette;
-    surface(frame, card, p.group_bg, p.border.alpha(0.65), RADIUS_TAB, body);
+    surface(
+        frame,
+        card,
+        p.group_bg,
+        p.border.alpha(0.65),
+        RADIUS_TAB,
+        body,
+    );
 
     // 标题行：清单图标 + 「任务」 + 进度 `5/6` + 折叠箭头
     let hdr = Rect::new(card.x, card.y, card.w, HDR_H);
@@ -340,7 +347,11 @@ pub(super) fn draw_task_dock(
         };
         frame.rect_corners_compat(hdr.inset(1.0, 1.0), p.hover, radii, card);
     }
-    let hdr_fg = if hovered || open { p.text } else { p.text_muted };
+    let hdr_fg = if hovered || open {
+        p.text
+    } else {
+        p.text_muted
+    };
     let (icx, icy) = (hdr.x + PAD_X + 6.0, center(hdr).1);
     draw_checklist_icon(frame, (icx, icy), hdr_fg, hdr);
     ui_text_small(

@@ -128,9 +128,9 @@ fn is_reliable_test_command(raw: &str) -> bool {
         "cargo fmt --all -- --check",
     ];
     prefixes.iter().any(|prefix| {
-        lower
-            .strip_prefix(prefix)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t', '\n', ';', '&', '|']))
+        lower.strip_prefix(prefix).is_some_and(|rest| {
+            rest.is_empty() || rest.starts_with([' ', '\t', '\n', ';', '&', '|'])
+        })
     })
 }
 
@@ -446,10 +446,7 @@ pub(crate) fn default_group_expanded(
 pub(crate) fn live_group_keys<'a>(
     metas: impl Iterator<Item = Option<&'a ExecutionGroupMeta>>,
 ) -> HashSet<ExecutionGroupKey> {
-    metas
-        .flatten()
-        .map(|meta| meta.key.clone())
-        .collect()
+    metas.flatten().map(|meta| meta.key.clone()).collect()
 }
 
 #[cfg(test)]
@@ -474,10 +471,20 @@ mod tests {
 
     #[test]
     fn classifies_reliable_test_commands_without_guessing_unknowns() {
-        let test_cmd = make_item("1", ItemKind::Command, "cargo test -p winc-app", "completed");
+        let test_cmd = make_item(
+            "1",
+            ItemKind::Command,
+            "cargo test -p winc-app",
+            "completed",
+        );
         assert_eq!(ToolCategory::classify(&test_cmd), ToolCategory::Test);
 
-        let clippy = make_item("2", ItemKind::Command, "cargo clippy --workspace", "completed");
+        let clippy = make_item(
+            "2",
+            ItemKind::Command,
+            "cargo clippy --workspace",
+            "completed",
+        );
         assert_eq!(ToolCategory::classify(&clippy), ToolCategory::Test);
 
         let build = make_item("3", ItemKind::Command, "cargo build --release", "completed");

@@ -81,7 +81,14 @@ pub(super) fn draw_session_tabs(
             p.text_muted
         };
         let (icx, icy) = (tab.x + TAB_PAD + 6.0, center(tab).1);
-        crate::ui_kit::draw_client_icon(frame, item.backend.key(), (icx, icy), 13.0, icon_color, tab);
+        crate::ui_kit::draw_client_icon(
+            frame,
+            item.backend.key(),
+            (icx, icy),
+            13.0,
+            icon_color,
+            tab,
+        );
         if item.waiting || item.running || item.failed {
             let dot_color = if item.waiting {
                 p.warning

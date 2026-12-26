@@ -142,8 +142,17 @@ fn markdown_defaults_to_readonly_pure_preview_with_four_modes() {
     std::fs::write(&svg, "<svg></svg>").unwrap();
     let mut svg_app = app_with(&svg, false);
     paint(&mut svg_app);
-    assert_eq!(svg_app.editor.active().unwrap().preview_mode(), PreviewMode::Source);
-    assert!(!svg_app.editor.active_mut().unwrap().set_preview_mode(PreviewMode::Visual));
+    assert_eq!(
+        svg_app.editor.active().unwrap().preview_mode(),
+        PreviewMode::Source
+    );
+    assert!(
+        !svg_app
+            .editor
+            .active_mut()
+            .unwrap()
+            .set_preview_mode(PreviewMode::Visual)
+    );
     assert_eq!(svg_app.layout.preview.w, winc_layout::PREVIEW_GROUP_W);
 
     let _ = std::fs::remove_dir_all(&dir);

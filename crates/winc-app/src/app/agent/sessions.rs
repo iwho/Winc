@@ -34,6 +34,7 @@ pub(crate) struct Catalog {
     history_request: Option<u64>,
     history_reset: bool,
     model_request: Option<u64>,
+    model_reset: bool,
     pub(super) skills_request: Option<u64>,
 }
 
@@ -144,7 +145,8 @@ impl Panel {
     pub(crate) fn history_loading(&self) -> bool {
         let filter = self.history_ui.backend_filter;
         let active_loading = filter.is_none_or(|b| b == self.backend)
-            && (self.connection == Connection::Connecting || self.catalog.history_request.is_some());
+            && (self.connection == Connection::Connecting
+                || self.catalog.history_request.is_some());
         active_loading
             || self.parked_backends.values().any(|parked| {
                 filter.is_none_or(|b| b == parked.backend)
@@ -206,6 +208,7 @@ impl Panel {
 
     pub(super) fn catalog_ready(&self) -> bool {
         self.catalog.model_request.is_none()
+            || (self.catalog.model_reset && !self.catalog.models.is_empty())
     }
 
     pub(super) fn discover(&mut self) {
@@ -221,7 +224,17 @@ impl Panel {
             && self.catalog.model_request.is_none()
             && self.catalog.models.is_empty()
         {
-            self.catalog.model_request = self.submit(Command::Models(None));
+            self.refresh_models();
+        }
+    }
+
+    fn refresh_models(&mut self) {
+        if self.backend == Backend::Codex
+            && self.catalog.model_request.is_none()
+            && let Some(id) = self.submit(Command::Models(None))
+        {
+            self.catalog.model_request = Some(id);
+            self.catalog.model_reset = true;
         }
     }
 
@@ -348,8 +361,18 @@ impl Panel {
             return;
         }
         self.catalog.model_request = None;
+        if std::mem::take(&mut self.catalog.model_reset) {
+            self.catalog.models.clear();
+        }
         for model in models {
-            if !self.catalog.models.iter().any(|entry| entry.id == model.id) {
+            if let Some(existing) = self
+                .catalog
+                .models
+                .iter_mut()
+                .find(|entry| entry.id == model.id)
+            {
+                *existing = model;
+            } else {
                 self.catalog.models.push(model);
             }
         }
@@ -411,6 +434,7 @@ impl Panel {
         }
         if self.catalog.model_request == Some(id) {
             self.catalog.model_request = None;
+            self.catalog.model_reset = false;
             self.maybe_complete_pending_retry();
         }
         if self.catalog.skills_request == Some(id) {
@@ -419,6 +443,7 @@ impl Panel {
     }
 
     pub(super) fn catalog_reset_pending(&mut self) {
+        self.catalog.model_reset = false;
         self.catalog.history_request = None;
         self.catalog.history_reset = false;
         self.catalog.model_request = None;
@@ -666,6 +691,9 @@ impl Panel {
     }
 
     pub(super) fn show_tab(&mut self, tab: Tab) {
+        if tab == Tab::Models && self.connection == Connection::Ready {
+            self.refresh_models();
+        }
         if tab != Tab::Chat {
             self.flush_all_streams();
             self.clear_render_caches();
@@ -702,6 +730,69 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reopening_models_refreshes_and_replaces_stale_catalog() {
+        use std::{cell::RefCell, rc::Rc};
+        struct Provider(Rc<RefCell<Vec<Command>>>);
+        impl winc_agent::AgentProvider for Provider {
+            fn submit(&mut self, command: Command) -> Result<u64, winc_agent::SubmitError> {
+                let mut commands = self.0.borrow_mut();
+                commands.push(command);
+                Ok(commands.len() as u64)
+            }
+            fn drain(&mut self) -> Vec<Event> {
+                Vec::new()
+            }
+        }
+        let model = |id: &str, name: &str| Model {
+            id: id.into(),
+            name: name.into(),
+            efforts: vec![],
+            default_effort: None,
+            is_default: false,
+        };
+        let commands = Rc::new(RefCell::new(Vec::new()));
+        let mut panel = Panel::new();
+        panel.provider = Some(Box::new(Provider(Rc::clone(&commands))));
+        panel.connection = Connection::Ready;
+        panel.catalog.models = vec![model("retired", "Old"), model("current", "Old name")];
+        panel.catalog.model_cursor = Some("stale-page".into());
+        panel.show_tab(Tab::Models);
+        panel.show_tab(Tab::Models);
+        assert_eq!(commands.borrow().len(), 1);
+        assert!(matches!(commands.borrow()[0], Command::Models(None)));
+        assert_eq!(panel.models().len(), 2);
+        assert!(panel.catalog_ready());
+        panel.models_received(999, vec![], None);
+        assert_eq!(panel.models().len(), 2);
+        panel.models_received(
+            1,
+            vec![model("current", "Updated"), model("latest", "Latest")],
+            Some("page2".into()),
+        );
+        assert_eq!(
+            panel
+                .models()
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            ["current", "latest"]
+        );
+        assert_eq!(panel.models()[0].name, "Updated");
+        panel.next_page();
+        assert!(
+            matches!(&commands.borrow()[1], Command::Models(Some(cursor)) if cursor == "page2")
+        );
+        panel.models_received(2, vec![model("another", "Another")], None);
+        assert_eq!(panel.models().len(), 3);
+        panel.show_tab(Tab::Chat);
+        panel.show_tab(Tab::Models);
+        panel.catalog_failed(3);
+        assert_eq!(panel.models().len(), 3);
+        panel.show_tab(Tab::Models);
+        assert_eq!(commands.borrow().len(), 4);
+    }
 
     fn session(id: &str) -> Session {
         Session {

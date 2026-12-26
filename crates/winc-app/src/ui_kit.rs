@@ -183,10 +183,17 @@ mod tests {
             assert_eq!(rgba.len(), 24 * 24 * 4, "{key} rgba length");
             let pixels = rgba.as_chunks::<4>().0;
             let visible = pixels.iter().filter(|px| px[3] > 0).count();
-            assert!(visible > 20, "{key} should have visible pixels, got {visible}");
+            assert!(
+                visible > 20,
+                "{key} should have visible pixels, got {visible}"
+            );
             if key == "antigravity" {
-                let has_warm = pixels.iter().any(|px| px[3] > 180 && px[0] > 200 && px[2] < 140);
-                let has_blue = pixels.iter().any(|px| px[3] > 180 && px[2] > 180 && px[0] < 120);
+                let has_warm = pixels
+                    .iter()
+                    .any(|px| px[3] > 180 && px[0] > 200 && px[2] < 140);
+                let has_blue = pixels
+                    .iter()
+                    .any(|px| px[3] > 180 && px[2] > 180 && px[0] < 120);
                 assert!(has_warm, "antigravity icon should contain warm peak tones");
                 assert!(has_blue, "antigravity icon should contain blue arch tones");
             }

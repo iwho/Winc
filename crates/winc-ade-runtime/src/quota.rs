@@ -121,7 +121,11 @@ pub fn parse_agy_usage_json(raw: &str, now: u64) -> Result<AgentQuotaSnapshot, S
     }
 
     // Keep group order intact, showing shortest window (5h) before weekly inside each group.
-    buckets.sort_by(|a, b| a.group.cmp(&b.group).then_with(|| a.window_minutes.cmp(&b.window_minutes)));
+    buckets.sort_by(|a, b| {
+        a.group
+            .cmp(&b.group)
+            .then_with(|| a.window_minutes.cmp(&b.window_minutes))
+    });
 
     Ok(AgentQuotaSnapshot {
         backend: Backend::Antigravity,

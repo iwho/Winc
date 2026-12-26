@@ -421,7 +421,8 @@ impl App {
                     | WindowEvent::ScaleFactorChanged { .. }
             )
         {
-            let in_rect = |rect: Option<Rect>, x: f32, y: f32| rect.is_some_and(|r| r.contains(x, y));
+            let in_rect =
+                |rect: Option<Rect>, x: f32, y: f32| rect.is_some_and(|r| r.contains(x, y));
             let (mx, my) = self.pointer.mouse;
             let in_git_panel_area = |app: &App, x: f32, y: f32| {
                 app.in_git_panel(x, y)
@@ -720,18 +721,12 @@ impl App {
                 let (x, y) = (position.x as f32 / scale, position.y as f32 / scale);
                 if self.shell.is_some() {
                     self.pointer.mouse = (x, y);
-                    let in_agent = self
-                        .shell_meta
-                        .agent_rect
-                        .is_some_and(|r| r.contains(x, y));
+                    let in_agent = self.shell_meta.agent_rect.is_some_and(|r| r.contains(x, y));
                     let in_editor = self
                         .shell_meta
                         .editor_rect
                         .is_some_and(|r| r.contains(x, y));
-                    let in_tools = self
-                        .shell_meta
-                        .tools_rect
-                        .is_some_and(|r| r.contains(x, y));
+                    let in_tools = self.shell_meta.tools_rect.is_some_and(|r| r.contains(x, y));
                     let in_git_panel = self.in_git_panel(x, y)
                         || (self.git_panel_shown() && self.layout.git_divider.contains(x, y));
                     let has_native_overlay = self.popup().is_some()
@@ -911,7 +906,9 @@ impl App {
             }
             UserEvent::ThemeImportReady => self.finish_theme_import(),
             UserEvent::Picked(kind, path) => {
-                if self.shell.is_some() && matches!(kind, crate::app::workspace::files::Pick::OpenFolder) {
+                if self.shell.is_some()
+                    && matches!(kind, crate::app::workspace::files::Pick::OpenFolder)
+                {
                     #[cfg(windows)]
                     if let Some(window) = self.window.handle.as_deref() {
                         crate::windows::restore_after_file_dialog(window);

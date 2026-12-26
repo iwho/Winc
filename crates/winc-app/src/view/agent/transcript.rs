@@ -355,13 +355,9 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
                             let fraction = (offset_in_box / max_scroll).clamp(0.0, 1.0);
                             let thumb_y = track.y + (track.h - thumb_h) * fraction;
                             let thumb_color = if hovered {
-                                app.palette
-                                    .text_muted
-                                    .alpha(0.65 * tool_scrollbar_opacity)
+                                app.palette.text_muted.alpha(0.65 * tool_scrollbar_opacity)
                             } else {
-                                app.palette
-                                    .text_dim
-                                    .alpha(0.35 * tool_scrollbar_opacity)
+                                app.palette.text_dim.alpha(0.35 * tool_scrollbar_opacity)
                             };
                             frame.rect_clipped_compat(
                                 Rect::new(track.x, thumb_y, track.w, thumb_h),
@@ -628,7 +624,14 @@ fn draw_card_content(
             RADIUS_TAB,
             area,
         ),
-        _ => surface(frame, block, p.group_bg, p.border.alpha(0.6), RADIUS_TAB, area),
+        _ => surface(
+            frame,
+            block,
+            p.group_bg,
+            p.border.alpha(0.6),
+            RADIUS_TAB,
+            area,
+        ),
     }
     let name = match card.item.kind {
         ItemKind::User => t!("agent-user"),
@@ -650,7 +653,9 @@ fn draw_card_content(
         hits: ctx.hits,
     };
     if matches!(card.item.kind, ItemKind::Message | ItemKind::User) {
-        if !ctx.streaming && let Some((hour, minute)) = card.message_time {
+        if !ctx.streaming
+            && let Some((hour, minute)) = card.message_time
+        {
             let (x, mouse_y) = app.mouse();
             let copy_w = 18.0;
             let copy = Rect::new(
@@ -794,15 +799,21 @@ fn draw_card_content(
                     t!("agent-expand-user-message")
                 };
                 let padding = card_pad_x(card.item.kind);
-                let bw = button_width(app, actions.frame, label)
-                    .min((block.w - 2.0 * padding).max(0.0));
+                let bw =
+                    button_width(app, actions.frame, label).min((block.w - 2.0 * padding).max(0.0));
                 let row = Rect::new(
                     block.right() - padding - bw,
                     row_top + lines.len() as f32 * ROW,
                     bw,
                     ROW,
                 );
-                actions.button(row.intersect(area), label, Hit::Expand(ordinal), false, true);
+                actions.button(
+                    row.intersect(area),
+                    label,
+                    Hit::Expand(ordinal),
+                    false,
+                    true,
+                );
             }
             let x = block.x + card_pad_x(card.item.kind);
             let first = ((clip.y - row_top) / ROW).floor().max(0.0) as usize;
