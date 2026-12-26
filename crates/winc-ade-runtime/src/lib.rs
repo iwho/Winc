@@ -8,6 +8,7 @@
 pub mod bot_home;
 pub mod codec;
 pub mod ipc;
+pub mod quota;
 pub mod store;
 pub mod transport;
 pub mod types;
@@ -25,6 +26,10 @@ pub use bot_home::{
 pub use ipc::{
     DISCOVERY_VERSION, DaemonHandle, DaemonServer, DiscoveryRecord, IpcTransport,
     default_discovery_path, read_discovery,
+};
+pub use quota::{
+    AgentQuotaSnapshot, QuotaBucket, format_countdown, format_window_label, parse_agy_usage_json,
+    parse_iso8601_utc, probe_agy_quota,
 };
 pub use store::{PersistedState, STATE_SCHEMA_VERSION, ade_state_path, load_state, save_state};
 pub use transport::{

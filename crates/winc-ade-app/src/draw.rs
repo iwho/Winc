@@ -184,6 +184,12 @@ pub struct DrawState<'a> {
     pub git: &'a ShellGitStatus,
     /// 宿主当前已挂载与停放的原生 `winc-agent` 会话摘要列表（只读）。
     pub agent_sessions: &'a [ShellAgentSession],
+    /// 已连接 CLI Agent 的聚合额度快照（Codex 实时上报 + Antigravity `agy -p "/usage"` 后台探测）。
+    pub agent_quotas: &'a [winc_ade_runtime::AgentQuotaSnapshot],
+    /// 额度浮窗当前是否打开。
+    pub quota_popover_open: bool,
+    /// 后台额度探测是否正在进行中。
+    pub quota_refreshing: bool,
     /// 当前 Unix 秒时间戳（用于相对时间展示）。
     pub now_secs: u64,
 }
@@ -213,6 +219,8 @@ pub struct DrawOutput {
     pub tools_rect: Option<Rect>,
     /// 本帧状态栏中 Git 分支按钮的矩形（供宿主分支选择器向上贴齐锚点）。
     pub git_branch_rect: Option<Rect>,
+    /// 本帧状态栏中 Agent 额度条矩形（供顶层浮窗贴齐锚点）。
+    pub quota_anchor_rect: Option<Rect>,
 }
 
 /// 绘制整个 ADE 主界面（左导航 / 主工作区 / 审阅区 / 功能区浮动圆角卡片 + 底部状态栏）。
@@ -2522,6 +2530,68 @@ fn draw_status_bar(
         lx += 16.0 + frame.measure(Font::ui(fonts.ui_small), name);
     }
 
+    // 左侧紧接已连接 CLI Agent 额度条（对齐 Orca 底栏体验，点击弹出详情浮窗）
+    if !state.agent_quotas.is_empty() {
+        lx += 10.0;
+        let sep_x = lx;
+        frame.rect_clipped(
+            Rect::new(sep_x, bar.y + 6.0, 1.0, (bar.h - 12.0).max(0.0)),
+            0.0,
+            p.border.alpha(0.45),
+            bar,
+        );
+        lx += 8.0;
+
+        let font = Font::ui(fonts.ui_small);
+        let strip_x = lx;
+        let mut chip_x = lx;
+        let max_strip_right = (bar.right() - 260.0).max(lx + 80.0);
+        for snap in state.agent_quotas {
+            let summary = compact_quota_label(snap, state.now_secs);
+            let label = summary.0;
+            let fg = quota_tint(p, summary.1);
+            let chip_w = 18.0 + frame.measure(font, &label) + 10.0;
+            if chip_x + chip_w > max_strip_right {
+                break;
+            }
+            let chip = Rect::new(chip_x, bar.y + 3.0, chip_w, 20.0);
+            let hovered = chip.contains(state.hover.0, state.hover.1);
+            draw_winc_button(frame, p, chip, bar, hovered, state.quota_popover_open);
+            draw_client_icon(
+                frame,
+                snap.backend.key(),
+                (chip.x + 11.0, chip.y + chip.h * 0.5),
+                12.0,
+                if hovered || state.quota_popover_open {
+                    p.text
+                } else {
+                    p.text_muted
+                },
+                bar,
+            );
+            frame.text(
+                font,
+                (chip.x + 21.0, fonts.ui_baseline(chip, fonts.ui_small)),
+                &label,
+                if hovered || state.quota_popover_open {
+                    p.text
+                } else {
+                    fg
+                },
+                chip,
+            );
+            out.hits.push(HitRegion {
+                rect: chip,
+                target: HitTarget::ToggleQuotaPopover,
+            });
+            chip_x += chip_w + 4.0;
+        }
+        if chip_x > strip_x {
+            out.quota_anchor_rect = Some(Rect::new(strip_x, bar.y + 3.0, chip_x - strip_x - 4.0, 20.0));
+            lx = chip_x;
+        }
+    }
+
     // 右侧（从右向左）：右边栏开关、底部 Git 面板开关、Git 分支状态、锁定/解锁、未读角标
     let right_clip = Rect::new(
         (lx + 6.0).min(bar.right()),
@@ -3685,6 +3755,254 @@ fn draw_bot_context_menu(
         rect: del_r,
         target: HitTarget::DeleteBot(bot.id.clone()),
     });
+}
+
+fn quota_tint(p: &Palette, remaining_pct: Option<f64>) -> Color {
+    match remaining_pct {
+        Some(pct) if pct < 20.0 => p.error,
+        Some(pct) if pct < 50.0 => p.warning,
+        Some(_) => p.text_muted,
+        None => p.text_dim,
+    }
+}
+
+fn compact_quota_label(
+    snap: &winc_ade_runtime::AgentQuotaSnapshot,
+    now: u64,
+) -> (String, Option<f64>) {
+    // Pick the tightest active window (lowest remaining %, preferring 5h on tie).
+    let best = snap.buckets.iter().min_by(|a, b| {
+        a.remaining_pct
+            .partial_cmp(&b.remaining_pct)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.window_minutes.cmp(&b.window_minutes))
+    });
+    let Some(bucket) = best else {
+        return if snap.error.is_some() {
+            ("!".to_owned(), None)
+        } else {
+            ("已连接".to_owned(), None)
+        };
+    };
+    let mut text = format!("{:.0}%", bucket.remaining_pct);
+    if let Some(reset) = bucket.resets_at {
+        text.push(' ');
+        text.push_str(&winc_ade_runtime::format_countdown(reset, now));
+    }
+    (text, Some(bucket.remaining_pct))
+}
+
+/// 在所有原生挂载面板之上绘制底部 CLI Agent 额度详情浮窗（含进度条与重置倒计时）。
+pub fn draw_quota_popover_overlay(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    bounds: Rect,
+    anchor: Option<Rect>,
+    hover: (f32, f32),
+    quotas: &[winc_ade_runtime::AgentQuotaSnapshot],
+    refreshing: bool,
+    now: u64,
+) -> Vec<HitRegion> {
+    let mut hits = Vec::new();
+    // 空白处点击关闭浮窗
+    hits.push(HitRegion {
+        rect: bounds,
+        target: HitTarget::CloseQuotaPopover,
+    });
+
+    let pad = 12.0;
+    let card_w = 340.0_f32.min((bounds.w - 24.0).max(240.0));
+    let header_h = 30.0;
+    let mut body_h = 8.0;
+    for snap in quotas {
+        body_h += 24.0; // Agent title row
+        if snap.buckets.is_empty() {
+            body_h += 22.0;
+        } else {
+            body_h += snap.buckets.len() as f32 * 34.0;
+        }
+        body_h += 10.0;
+    }
+    if quotas.is_empty() {
+        body_h += 28.0;
+    }
+    let card_h = (header_h + body_h + pad * 0.5).min((bounds.h - 48.0).max(120.0));
+    let anchor_x = anchor.map_or(bounds.x + 12.0, |r| r.x);
+    let anchor_y = anchor.map_or(bounds.bottom() - winc_theme::STATUS_HEIGHT - 6.0, |r| r.y - 6.0);
+    let x = anchor_x.clamp(bounds.x + 8.0, (bounds.right() - card_w - 8.0).max(bounds.x + 8.0));
+    let y = (anchor_y - card_h).clamp(bounds.y + 8.0, (bounds.bottom() - card_h - 8.0).max(bounds.y + 8.0));
+    let card = Rect::new(x, y, card_w, card_h);
+
+    // 柔和阴影 + 卡片底色
+    frame.rect_clipped(
+        Rect::new(card.x + 1.0, card.y + 3.0, card.w, card.h),
+        RADIUS_ISLAND,
+        Color::hex(0x000000).alpha(0.18),
+        bounds,
+    );
+    draw_surface(frame, card, p.editor_bg, p.border, RADIUS_ISLAND, bounds);
+
+    // 拦截卡片内部空白点击，避免误关闭
+    hits.push(HitRegion {
+        rect: card,
+        target: HitTarget::ConsumeOverlay,
+    });
+
+    // 顶部标题与刷新按钮
+    let hdr = Rect::new(card.x + pad, card.y + 4.0, card.w - pad * 2.0, header_h);
+    frame.text(
+        Font::ui(fonts.ui),
+        (hdr.x, fonts.ui_baseline(hdr, fonts.ui)),
+        "已连接 CLI Agent 额度",
+        p.text,
+        hdr,
+    );
+    let refresh_label = if refreshing { "刷新中…" } else { "刷新" };
+    let rw = frame.measure(Font::ui(fonts.ui_small), refresh_label) + 16.0;
+    let refresh_r = Rect::new(hdr.right() - rw, hdr.y + 5.0, rw, 20.0);
+    draw_pill_button(frame, p, fonts, refresh_r, refresh_label, false, hover, card);
+    if !refreshing {
+        hits.push(HitRegion {
+            rect: refresh_r,
+            target: HitTarget::RefreshAgentQuotas,
+        });
+    }
+
+    let mut cy = hdr.bottom() + 2.0;
+    frame.rect_clipped(
+        Rect::new(card.x + pad, cy, card.w - pad * 2.0, 1.0),
+        0.0,
+        p.border.alpha(0.45),
+        card,
+    );
+    cy += 8.0;
+
+    if quotas.is_empty() {
+        let r = Rect::new(card.x + pad, cy, card.w - pad * 2.0, 24.0);
+        frame.text(
+            Font::ui(fonts.ui_small),
+            (r.x, fonts.ui_baseline(r, fonts.ui_small)),
+            "暂无已连接的 CLI Agent",
+            p.text_dim,
+            r,
+        );
+        return hits;
+    }
+
+    let inner_w = card.w - pad * 2.0;
+    for (idx, snap) in quotas.iter().enumerate() {
+        if idx > 0 {
+            frame.rect_clipped(
+                Rect::new(card.x + pad, cy - 4.0, inner_w, 1.0),
+                0.0,
+                p.border.alpha(0.3),
+                card,
+            );
+            cy += 4.0;
+        }
+        let title_r = Rect::new(card.x + pad, cy, inner_w, 20.0);
+        draw_client_icon(
+            frame,
+            snap.backend.key(),
+            (title_r.x + 7.0, title_r.y + title_r.h * 0.5),
+            13.0,
+            p.text,
+            card,
+        );
+        let name = snap.backend.name();
+        frame.text(
+            Font::ui(fonts.ui_small),
+            (title_r.x + 20.0, fonts.ui_baseline(title_r, fonts.ui_small)),
+            name,
+            p.text,
+            title_r,
+        );
+        if let Some(tier) = snap.tier.as_deref() {
+            let tw = frame.measure(Font::ui(fonts.ui_small), tier);
+            frame.text(
+                Font::ui(fonts.ui_small),
+                (title_r.right() - tw, fonts.ui_baseline(title_r, fonts.ui_small)),
+                tier,
+                p.text_dim,
+                title_r,
+            );
+        }
+        cy += 22.0;
+
+        if snap.buckets.is_empty() {
+            let msg = snap
+                .error
+                .as_deref()
+                .unwrap_or("当前后端暂未上报账号额度");
+            let r = Rect::new(card.x + pad + 4.0, cy, inner_w - 4.0, 18.0);
+            frame.text(
+                Font::ui(fonts.ui_small),
+                (r.x, fonts.ui_baseline(r, fonts.ui_small)),
+                msg,
+                if snap.error.is_some() { p.warning } else { p.text_dim },
+                card,
+            );
+            cy += 24.0;
+            continue;
+        }
+
+        for bucket in &snap.buckets {
+            let row = Rect::new(card.x + pad + 2.0, cy, inner_w - 4.0, 18.0);
+            let left_label = if bucket.group.eq_ignore_ascii_case(name) {
+                bucket.label.clone()
+            } else {
+                format!("{} · {}", bucket.group, bucket.label)
+            };
+            let right_label = match bucket.resets_at {
+                Some(ts) => format!(
+                    "{:.0}% 剩余 · {}",
+                    bucket.remaining_pct,
+                    winc_ade_runtime::format_countdown(ts, now)
+                ),
+                None => format!("{:.0}% 剩余", bucket.remaining_pct),
+            };
+            let rw = frame.measure(Font::ui(fonts.ui_small), &right_label);
+            let fg = quota_tint(p, Some(bucket.remaining_pct));
+            frame.text(
+                Font::ui(fonts.ui_small),
+                (row.x, fonts.ui_baseline(row, fonts.ui_small)),
+                &left_label,
+                p.text_muted,
+                Rect::new(row.x, row.y, (row.w - rw - 8.0).max(0.0), row.h),
+            );
+            frame.text(
+                Font::ui(fonts.ui_small),
+                (row.right() - rw, fonts.ui_baseline(row, fonts.ui_small)),
+                &right_label,
+                fg,
+                row,
+            );
+            // 进度条（展示剩余占比）
+            let track = Rect::new(row.x, row.bottom() + 2.0, row.w, 6.0);
+            frame.rect_clipped(track, 3.0, p.border.alpha(0.35), card);
+            let frac = (bucket.remaining_pct / 100.0).clamp(0.0, 1.0) as f32;
+            if frac > 0.005 {
+                let fill_color = if bucket.remaining_pct < 20.0 {
+                    p.error
+                } else if bucket.remaining_pct < 50.0 {
+                    p.warning
+                } else {
+                    p.accent
+                };
+                frame.rect_clipped(
+                    Rect::new(track.x, track.y, (track.w * frac).max(4.0), track.h),
+                    3.0,
+                    fill_color,
+                    track,
+                );
+            }
+            cy += 34.0;
+        }
+        cy += 6.0;
+    }
+
+    hits
 }
 
 #[cfg(test)]

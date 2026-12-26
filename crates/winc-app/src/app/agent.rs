@@ -1099,6 +1099,56 @@ impl App {
         out
     }
 
+    /// 收集当前已挂载与停放后端上报的账号额度窗口，按后端去重供底部状态栏与浮窗展示。
+    pub(in crate::app) fn collect_shell_agent_quotas(&self) -> Vec<crate::shell::ShellAgentQuota> {
+        let mut by_backend: std::collections::BTreeMap<&'static str, crate::shell::ShellAgentQuota> =
+            std::collections::BTreeMap::new();
+        let mut push_panel = |panel: &Panel| {
+            let key = panel.backend.key();
+            let has_limits = !panel.rate_limits.is_empty();
+            let tier = panel.account_tier.clone();
+            let windows: Vec<crate::shell::ShellAgentQuotaWindow> = panel
+                .rate_limits
+                .iter()
+                .map(|w| crate::shell::ShellAgentQuotaWindow {
+                    minutes: w.minutes,
+                    remaining: w.remaining,
+                    resets_at: w.resets_at,
+                })
+                .collect();
+            by_backend
+                .entry(key)
+                .and_modify(|existing| {
+                    if existing.windows.is_empty() && has_limits {
+                        existing.windows = windows.clone();
+                    }
+                    if existing.tier.is_none() && tier.is_some() {
+                        existing.tier = tier.clone();
+                    }
+                })
+                .or_insert(crate::shell::ShellAgentQuota {
+                    backend_key: key,
+                    tier,
+                    windows,
+                });
+        };
+        if let Some(panel) = self.agent.as_deref() {
+            push_panel(panel);
+            for parked in panel.parked_backends.values() {
+                push_panel(parked);
+            }
+        }
+        for ctx in self.worktree_agents.values() {
+            if let Some(panel) = ctx.primary.as_deref() {
+                push_panel(panel);
+                for parked in panel.parked_backends.values() {
+                    push_panel(parked);
+                }
+            }
+        }
+        by_backend.into_values().collect()
+    }
+
     fn start_new_session_with_backend(
         &mut self,
         backend: Backend,

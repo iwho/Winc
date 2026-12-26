@@ -287,6 +287,7 @@ fn draw_contents(app: &mut App, frame: &mut Frame<'_>) {
             round_island(app, frame, app.layout.git_panel);
         }
         draw_window_controls(app, frame);
+        app.shell_draw_overlay(frame, bounds);
 
         // 原生挂载的文件树、编辑器、Git 面板与功能区对应的浮层（右键菜单、重命名/新建输入、查找条、弹窗、通知与悬停提示）。
         draw_tree_overflow_closing(app, frame);

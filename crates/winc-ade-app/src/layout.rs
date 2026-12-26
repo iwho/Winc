@@ -133,6 +133,14 @@ pub enum HitTarget {
     ToggleGitBranchPicker,
     /// 打开或隐藏底部 Git 日志面板。
     ToggleGitPanel,
+    /// 打开或关闭底部已连接 CLI Agent 额度浮窗。
+    ToggleQuotaPopover,
+    /// 关闭底部额度浮窗。
+    CloseQuotaPopover,
+    /// 手动刷新 CLI Agent 额度（如后台触发 `agy -p "/usage"`）。
+    RefreshAgentQuotas,
+    /// 拦截顶层浮窗内部空白点击，避免误关闭或穿透到底层面板。
+    ConsumeOverlay,
 
     // 左侧导航（搜索 / Bots / 可折叠项目树）
     /// 聚焦左侧栏搜索框。

@@ -87,6 +87,28 @@ pub enum EventFlow {
     PassToHost,
 }
 
+/// 单个 CLI Agent 的一条额度窗口（如 5 小时或周额度）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShellAgentQuotaWindow {
+    /// 窗口时长（分钟）。
+    pub minutes: u64,
+    /// 剩余百分比（`0.0..=100.0`）。
+    pub remaining: f64,
+    /// 下次重置时刻（Unix 秒）。
+    pub resets_at: Option<u64>,
+}
+
+/// 供外壳底部状态栏与浮窗展示的已连接 CLI Agent 额度快照。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShellAgentQuota {
+    /// 客户端后端标识（`"codex"` / `"claude"` / `"antigravity"` / `"opencode"`）。
+    pub backend_key: &'static str,
+    /// 可选账号套餐名。
+    pub tier: Option<String>,
+    /// 该后端上报的额度窗口列表。
+    pub windows: Vec<ShellAgentQuotaWindow>,
+}
+
 /// 供外壳左侧导航栏只读展示的原生 `winc-agent` 会话摘要。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellAgentSession {
@@ -278,6 +300,8 @@ pub struct HostContext<'a> {
     pub clipboard: &'a mut dyn ShellClipboard,
     /// 宿主当前已挂载与停放的原生 `winc-agent` 会话摘要列表（只读）。
     pub agent_sessions: &'a [ShellAgentSession],
+    /// 宿主当前已连接后端上报的账号额度窗口列表（只读）。
+    pub agent_quotas: &'a [ShellAgentQuota],
     /// 宿主当前编辑/审阅区的锁定状态（无打开文档或未显示编辑/审阅区时为 `None`）。
     pub editor_lock: Option<ShellEditorLock>,
     /// 宿主当前仓库的 Git 分支与底部日志面板状态。
@@ -310,6 +334,8 @@ pub trait ShellHost {
     }
     /// 在宿主清屏/底色声明后绘制外壳主内容区；平台窗口按钮与 Linux 边框仍由宿主绘制。
     fn draw(&mut self, _ctx: &mut HostContext<'_>, _frame: &mut Frame<'_>, _bounds: Rect) {}
+    /// 在所有原生挂载面板绘制完成后叠加外壳顶层浮窗（如底部额度详情浮窗）。
+    fn draw_overlay(&mut self, _ctx: &mut HostContext<'_>, _frame: &mut Frame<'_>, _bounds: Rect) {}
 
     /// Whether visible shell content needs animation frames.
     fn animating(&self) -> bool {

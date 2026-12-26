@@ -1280,6 +1280,7 @@ impl App {
         let mut actions = crate::shell::HostActions::default();
         let palette = Arc::clone(&self.palette);
         let agent_sessions = self.collect_shell_agent_sessions();
+        let agent_quotas = self.collect_shell_agent_quotas();
         let editor_lock = self.shell_editor_lock();
         let git = self.shell_git_status();
         let result = {
@@ -1292,6 +1293,7 @@ impl App {
                 fonts,
                 clipboard: &mut clipboard,
                 agent_sessions: &agent_sessions,
+                agent_quotas: &agent_quotas,
                 editor_lock,
                 git,
                 actions: &mut actions,
@@ -1326,6 +1328,7 @@ impl App {
         let mut actions = crate::shell::HostActions::default();
         let palette = Arc::clone(&self.palette);
         let agent_sessions = self.collect_shell_agent_sessions();
+        let agent_quotas = self.collect_shell_agent_quotas();
         let editor_lock = self.shell_editor_lock();
         let git = self.shell_git_status();
         {
@@ -1338,11 +1341,52 @@ impl App {
                 fonts,
                 clipboard: &mut clipboard,
                 agent_sessions: &agent_sessions,
+                agent_quotas: &agent_quotas,
                 editor_lock,
                 git,
                 actions: &mut actions,
             };
             shell.draw(&mut ctx, frame, bounds);
+        }
+        self.shell = Some(shell);
+        self.run_shell_actions(actions);
+    }
+
+    /// 在所有原生挂载面板绘制完成后叠加外壳浮窗。
+    pub(crate) fn shell_draw_overlay(&mut self, frame: &mut cpui_render::Frame<'_>, bounds: Rect) {
+        let Some(mut shell) = self.shell.take() else {
+            return;
+        };
+        let viewport = (bounds.w, bounds.h);
+        let scale_factor = self
+            .window
+            .handle
+            .as_ref()
+            .map_or(1.0, |w| w.scale_factor());
+        let controls_right_inset = self.shell_controls_right_inset();
+        let fonts = self.shell_fonts();
+        let mut actions = crate::shell::HostActions::default();
+        let palette = Arc::clone(&self.palette);
+        let agent_sessions = self.collect_shell_agent_sessions();
+        let agent_quotas = self.collect_shell_agent_quotas();
+        let editor_lock = self.shell_editor_lock();
+        let git = self.shell_git_status();
+        {
+            let mut clipboard = ShellClipboardAdapter(&mut self.clipboard);
+            let mut ctx = crate::shell::HostContext {
+                viewport,
+                scale_factor,
+                controls_right_inset,
+                palette: &palette,
+                fonts,
+                clipboard: &mut clipboard,
+                agent_sessions: &agent_sessions,
+                agent_quotas: &agent_quotas,
+                editor_lock,
+                git,
+                actions: &mut actions,
+            };
+            shell.draw_overlay(&mut ctx, frame, bounds);
         }
         self.shell = Some(shell);
         self.run_shell_actions(actions);

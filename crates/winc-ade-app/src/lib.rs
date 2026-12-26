@@ -11,14 +11,15 @@ pub mod layout;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cpui_render::{Frame, Rect};
 use winc_ade_runtime::{
-    Backend, BotHomePaths, BotRecord, BotSessionRecord, ElicitationResponse, PermissionMode,
-    RuntimeClient, RuntimeCommand, RuntimeConfig, RuntimeEvent, RuntimeSnapshot, SavedAgentTab,
-    UiPreferences, ade_state_path, backend_from_key, build_bot_context, default_bots_root,
-    ensure_bot_home,
+    AgentQuotaSnapshot, Backend, BotHomePaths, BotRecord, BotSessionRecord, ElicitationResponse,
+    PermissionMode, QuotaBucket, RuntimeClient, RuntimeCommand, RuntimeConfig, RuntimeEvent,
+    RuntimeSnapshot, SavedAgentTab, UiPreferences, ade_state_path, backend_from_key,
+    build_bot_context, default_bots_root, ensure_bot_home, format_window_label, probe_agy_quota,
 };
 use winc_app::shell::{
     EventFlow, FrameMeta, HostContext, ShellAgentAction, ShellAgentSession, ShellFactory,
@@ -216,6 +217,15 @@ pub struct WincAdeShell {
     last_editor_rect: Option<Rect>,
     last_tools_rect: Option<Rect>,
     last_git_branch_rect: Option<Rect>,
+    last_quota_anchor_rect: Option<Rect>,
+    last_quota_hits: Vec<HitRegion>,
+    last_quota_snapshots: Vec<AgentQuotaSnapshot>,
+    quota_popover_open: bool,
+    agy_quota_cache: Option<AgentQuotaSnapshot>,
+    agy_probe_in_flight: bool,
+    agy_last_probe_at: Option<Instant>,
+    agy_probe_tx: mpsc::Sender<Result<AgentQuotaSnapshot, String>>,
+    agy_probe_rx: mpsc::Receiver<Result<AgentQuotaSnapshot, String>>,
     last_git_panel_cut: f32,
     last_frame_bg: cpui_render::Color,
 }
@@ -284,6 +294,7 @@ impl WincAdeShell {
             .max()
             .unwrap_or(0)
             + 1;
+        let (agy_probe_tx, agy_probe_rx) = mpsc::channel();
         Self {
             wake,
             runtime,
@@ -345,6 +356,15 @@ impl WincAdeShell {
             last_editor_rect: None,
             last_tools_rect: None,
             last_git_branch_rect: None,
+            last_quota_anchor_rect: None,
+            last_quota_hits: Vec::new(),
+            last_quota_snapshots: Vec::new(),
+            quota_popover_open: false,
+            agy_quota_cache: None,
+            agy_probe_in_flight: false,
+            agy_last_probe_at: None,
+            agy_probe_tx,
+            agy_probe_rx,
             last_git_panel_cut: 0.0,
             last_frame_bg: cpui_render::Color::hex(0x161616),
         }
@@ -1054,8 +1074,26 @@ impl WincAdeShell {
                 self.wt_client_picker = None;
                 self.wt_menu_project = None;
                 self.bot_menu = None;
+                self.quota_popover_open = false;
                 ctx.actions.toggle_git_panel = true;
             }
+            HitTarget::ToggleQuotaPopover => {
+                self.client_picker_open = false;
+                self.wt_client_picker = None;
+                self.wt_menu_project = None;
+                self.bot_menu = None;
+                self.quota_popover_open = !self.quota_popover_open;
+                if self.quota_popover_open {
+                    self.maybe_spawn_agy_quota_probe(ctx.agent_sessions, false);
+                }
+            }
+            HitTarget::CloseQuotaPopover => {
+                self.quota_popover_open = false;
+            }
+            HitTarget::RefreshAgentQuotas => {
+                self.maybe_spawn_agy_quota_probe(ctx.agent_sessions, true);
+            }
+            HitTarget::ConsumeOverlay => {}
             HitTarget::SelectView(view) => {
                 self.view = view;
                 self.main_scroll = 0.0;
@@ -1684,7 +1722,10 @@ impl ShellHost for WincAdeShell {
     }
 
     fn on_wake(&mut self, ctx: &mut HostContext<'_>) {
-        let (redraw, notices) = self.pump_runtime();
+        let (mut redraw, notices) = self.pump_runtime();
+        if self.drain_agy_quota_probe() {
+            redraw = true;
+        }
         ctx.actions.notices.extend(notices);
         if redraw {
             ctx.actions.request_redraw = true;
@@ -1830,6 +1871,15 @@ impl ShellHost for WincAdeShell {
                 ..
             } => {
                 let (x, y) = self.hover;
+                if self.quota_popover_open {
+                    if let Some(target) = layout::hit_test(&self.last_quota_hits, x, y) {
+                        self.handle_hit(target, ctx);
+                    } else {
+                        self.quota_popover_open = false;
+                        ctx.actions.request_redraw = true;
+                    }
+                    return EventFlow::Handled;
+                }
                 if let Some(div) = self.last_layout.divider_at(x, y) {
                     self.dragging_divider = Some(div);
                     self.hover_divider = Some(div);
@@ -1954,7 +2004,7 @@ impl ShellHost for WincAdeShell {
             editor_rect: self.last_editor_rect,
             tools_rect: self.last_tools_rect,
             git_branch_rect: self.last_git_branch_rect,
-            capturing_pointer: self.dragging_divider.is_some(),
+            capturing_pointer: self.dragging_divider.is_some() || self.quota_popover_open,
         }
     }
 
@@ -1962,6 +2012,9 @@ impl ShellHost for WincAdeShell {
         self.scale_factor = ctx.scale_factor;
         self.last_frame_bg = ctx.palette.frame_bg;
         self.last_git_panel_cut = ctx.git.panel_cut;
+        let _ = self.drain_agy_quota_probe();
+        self.maybe_spawn_agy_quota_probe(ctx.agent_sessions, false);
+        self.last_quota_snapshots = self.build_connected_quotas(ctx.agent_sessions, ctx.agent_quotas);
 
         self.sync_agent_tabs(ctx.agent_sessions);
         let display_sessions = self.build_display_sessions(ctx.agent_sessions);
@@ -2033,6 +2086,9 @@ impl ShellHost for WincAdeShell {
             editor_lock: ctx.editor_lock,
             git: &ctx.git,
             agent_sessions: &display_sessions,
+            agent_quotas: &self.last_quota_snapshots,
+            quota_popover_open: self.quota_popover_open,
+            quota_refreshing: self.agy_probe_in_flight,
             now_secs: now_secs(),
         };
         let out = draw::draw_shell(frame, ctx.palette, ctx.fonts, &state);
@@ -2044,12 +2100,31 @@ impl ShellHost for WincAdeShell {
         self.last_editor_rect = out.editor_rect;
         self.last_tools_rect = out.tools_rect;
         self.last_git_branch_rect = out.git_branch_rect;
+        self.last_quota_anchor_rect = out.quota_anchor_rect;
         self.nav_max_scroll = out.nav_max_scroll;
         self.main_max_scroll = out.main_max_scroll;
         self.diff_max_scroll = out.diff_max_scroll;
         self.nav_scroll = self.nav_scroll.clamp(0.0, self.nav_max_scroll);
         self.main_scroll = self.main_scroll.clamp(0.0, self.main_max_scroll);
         self.diff_scroll = self.diff_scroll.clamp(0.0, self.diff_max_scroll);
+    }
+
+    fn draw_overlay(&mut self, ctx: &mut HostContext<'_>, frame: &mut Frame<'_>, bounds: Rect) {
+        if !self.quota_popover_open {
+            self.last_quota_hits.clear();
+            return;
+        }
+        self.last_quota_hits = draw::draw_quota_popover_overlay(
+            frame,
+            ctx.palette,
+            ctx.fonts,
+            bounds,
+            self.last_quota_anchor_rect,
+            self.hover,
+            &self.last_quota_snapshots,
+            self.agy_probe_in_flight,
+            now_secs(),
+        );
     }
 
     fn on_exit(&mut self) {
@@ -2063,6 +2138,130 @@ fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+const AGY_QUOTA_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+
+impl WincAdeShell {
+    fn has_connected_backend(sessions: &[ShellAgentSession], backend: Backend) -> bool {
+        sessions.iter().any(|s| backend_from_key(s.backend_key) == backend)
+    }
+
+    fn drain_agy_quota_probe(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(res) = self.agy_probe_rx.try_recv() {
+            self.agy_probe_in_flight = false;
+            match res {
+                Ok(snap) => {
+                    self.agy_quota_cache = Some(snap);
+                }
+                Err(err) => {
+                    let existing_buckets = self
+                        .agy_quota_cache
+                        .as_ref()
+                        .map(|s| s.buckets.clone())
+                        .unwrap_or_default();
+                    self.agy_quota_cache = Some(AgentQuotaSnapshot {
+                        backend: Backend::Antigravity,
+                        tier: None,
+                        buckets: existing_buckets,
+                        updated_at: now_secs(),
+                        error: Some(err),
+                    });
+                }
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    fn maybe_spawn_agy_quota_probe(&mut self, sessions: &[ShellAgentSession], force: bool) {
+        if self.agy_probe_in_flight || !Self::has_connected_backend(sessions, Backend::Antigravity) {
+            return;
+        }
+        let due = force
+            || self
+                .agy_last_probe_at
+                .is_none_or(|t| t.elapsed() >= AGY_QUOTA_REFRESH_INTERVAL);
+        if !due {
+            return;
+        }
+        self.agy_probe_in_flight = true;
+        self.agy_last_probe_at = Some(Instant::now());
+        let tx = self.agy_probe_tx.clone();
+        let wake = self.wake.clone();
+        std::thread::spawn(move || {
+            let result = probe_agy_quota(None);
+            let _ = tx.send(result);
+            wake.wake();
+        });
+    }
+
+    fn build_connected_quotas(
+        &self,
+        sessions: &[ShellAgentSession],
+        host_quotas: &[winc_app::shell::ShellAgentQuota],
+    ) -> Vec<AgentQuotaSnapshot> {
+        let mut connected = BTreeSet::new();
+        for s in sessions {
+            connected.insert(s.backend_key);
+        }
+        for q in host_quotas {
+            if !q.windows.is_empty() || q.tier.is_some() {
+                connected.insert(q.backend_key);
+            }
+        }
+        let order = [
+            Backend::Codex,
+            Backend::Claude,
+            Backend::Antigravity,
+            Backend::OpenCode,
+        ];
+        let now = now_secs();
+        let mut out = Vec::new();
+        for backend in order {
+            if !connected.contains(backend.key()) {
+                continue;
+            }
+            if backend == Backend::Antigravity
+                && let Some(cached) = &self.agy_quota_cache
+            {
+                out.push(cached.clone());
+                continue;
+            }
+            if let Some(hq) = host_quotas.iter().find(|q| q.backend_key == backend.key()) {
+                let mut buckets: Vec<QuotaBucket> = hq
+                    .windows
+                    .iter()
+                    .map(|w| QuotaBucket {
+                        group: backend.name().to_owned(),
+                        label: format_window_label(w.minutes),
+                        window_minutes: w.minutes,
+                        remaining_pct: w.remaining.clamp(0.0, 100.0),
+                        resets_at: w.resets_at,
+                        note: None,
+                    })
+                    .collect();
+                buckets.sort_by_key(|b| b.window_minutes);
+                out.push(AgentQuotaSnapshot {
+                    backend,
+                    tier: hq.tier.clone(),
+                    buckets,
+                    updated_at: now,
+                    error: None,
+                });
+            } else {
+                out.push(AgentQuotaSnapshot {
+                    backend,
+                    tier: None,
+                    buckets: Vec::new(),
+                    updated_at: now,
+                    error: None,
+                });
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
