@@ -12,7 +12,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -35,6 +35,9 @@ static DISCOVERY_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static CLIENT_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const IPC_READ_POLL: Duration = Duration::from_millis(100);
+const IPC_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
+const IPC_HEARTBEAT_MAX_MISSES: usize = 3;
+const IPC_HEARTBEAT_SLEEP_SLICE: Duration = Duration::from_millis(200);
 
 type ClientList = Arc<Mutex<Vec<(u64, TcpStream)>>>;
 
@@ -531,12 +534,93 @@ fn handle_client(
     }
 }
 
+struct HeartbeatConfig {
+    interval: Duration,
+    max_misses: usize,
+    sleep_slice: Duration,
+}
+
+impl Default for HeartbeatConfig {
+    fn default() -> Self {
+        Self {
+            interval: IPC_HEARTBEAT_INTERVAL,
+            max_misses: IPC_HEARTBEAT_MAX_MISSES,
+            sleep_slice: IPC_HEARTBEAT_SLEEP_SLICE,
+        }
+    }
+}
+
+fn heartbeat_step(
+    writer: &Arc<Mutex<TcpStream>>,
+    events: &Arc<Mutex<VecDeque<RuntimeEvent>>>,
+    closed: &Arc<AtomicBool>,
+    missed_pongs: &Arc<AtomicUsize>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+    max_misses: usize,
+) -> bool {
+    if closed.load(Ordering::Acquire) {
+        return false;
+    }
+    if missed_pongs.load(Ordering::Acquire) >= max_misses {
+        closed.store(true, Ordering::Release);
+        if let Ok(mut q) = events.lock() {
+            q.push_back(RuntimeEvent::Error(RuntimeError::Disconnected));
+        }
+        wake();
+        return false;
+    }
+    missed_pongs.fetch_add(1, Ordering::AcqRel);
+    let line = encode_client_message(&ClientMessage::Ping);
+    let sent = writer
+        .lock()
+        .is_ok_and(|mut stream| write_line(&mut stream, &line).is_ok());
+    if !sent {
+        closed.store(true, Ordering::Release);
+        wake();
+        return false;
+    }
+    true
+}
+
+fn run_heartbeat_loop(
+    writer: Arc<Mutex<TcpStream>>,
+    events: Arc<Mutex<VecDeque<RuntimeEvent>>>,
+    closed: Arc<AtomicBool>,
+    missed_pongs: Arc<AtomicUsize>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    config: HeartbeatConfig,
+) {
+    let slice = config.sleep_slice.max(Duration::from_millis(1));
+    while !closed.load(Ordering::Acquire) {
+        let mut elapsed = Duration::ZERO;
+        while elapsed < config.interval {
+            if closed.load(Ordering::Acquire) {
+                return;
+            }
+            let step = slice.min(config.interval - elapsed);
+            thread::sleep(step);
+            elapsed += step;
+        }
+        if !heartbeat_step(
+            &writer,
+            &events,
+            &closed,
+            &missed_pongs,
+            &wake,
+            config.max_misses,
+        ) {
+            return;
+        }
+    }
+}
+
 /// 通过回环 TCP 连接 `winc-aded` 的客户端传输实现。
 pub struct IpcTransport {
-    writer: Option<TcpStream>,
+    writer: Option<Arc<Mutex<TcpStream>>>,
     events: Arc<Mutex<VecDeque<RuntimeEvent>>>,
     snapshot: Arc<Mutex<RuntimeSnapshot>>,
     reader: Option<JoinHandle<()>>,
+    heartbeat: Option<JoinHandle<()>>,
     closed: Arc<AtomicBool>,
 }
 
@@ -597,12 +681,16 @@ impl IpcTransport {
         let events: Arc<Mutex<VecDeque<RuntimeEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
         let snapshot = Arc::new(Mutex::new(initial));
         let closed = Arc::new(AtomicBool::new(false));
-        let wake = Arc::new(wake);
+        let missed_pongs = Arc::new(AtomicUsize::new(0));
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+        let writer = Arc::new(Mutex::new(stream));
 
         let rx_events = Arc::clone(&events);
         let rx_snapshot = Arc::clone(&snapshot);
         let rx_closed = Arc::clone(&closed);
-        let join = thread::Builder::new()
+        let rx_missed = Arc::clone(&missed_pongs);
+        let rx_wake = Arc::clone(&wake);
+        let reader_join = thread::Builder::new()
             .name("winc-aded-rx".into())
             .spawn(move || {
                 while !rx_closed.load(Ordering::Acquire) {
@@ -610,30 +698,34 @@ impl IpcTransport {
                     else {
                         break;
                     };
-                    match decode_server_message(&line) {
+                    let decoded = decode_server_message(&line);
+                    if decoded.is_ok() {
+                        rx_missed.store(0, Ordering::Release);
+                    }
+                    match decoded {
                         Ok(ServerMessage::Event(ev)) => {
                             if let Ok(mut q) = rx_events.lock() {
                                 q.push_back(ev);
                             }
-                            wake();
+                            rx_wake();
                         }
                         Ok(ServerMessage::Snapshot(snap)) => {
                             if let Ok(mut guard) = rx_snapshot.lock() {
                                 *guard = snap;
                             }
-                            wake();
+                            rx_wake();
                         }
                         Ok(ServerMessage::Welcome { snapshot }) => {
                             if let Ok(mut guard) = rx_snapshot.lock() {
                                 *guard = snapshot;
                             }
-                            wake();
+                            rx_wake();
                         }
                         Ok(ServerMessage::Error(msg)) => {
                             if let Ok(mut q) = rx_events.lock() {
                                 q.push_back(RuntimeEvent::Error(RuntimeError::Provider(msg)));
                             }
-                            wake();
+                            rx_wake();
                         }
                         Ok(ServerMessage::Pong) => {}
                         Err(_) => break,
@@ -642,19 +734,50 @@ impl IpcTransport {
                 rx_closed.store(true, Ordering::Release);
             })?;
 
+        let hb_writer = Arc::clone(&writer);
+        let hb_events = Arc::clone(&events);
+        let hb_closed = Arc::clone(&closed);
+        let hb_missed = Arc::clone(&missed_pongs);
+        let hb_wake = Arc::clone(&wake);
+        let heartbeat_join = match thread::Builder::new()
+            .name("winc-aded-hb".into())
+            .spawn(move || {
+                run_heartbeat_loop(
+                    hb_writer,
+                    hb_events,
+                    hb_closed,
+                    hb_missed,
+                    hb_wake,
+                    HeartbeatConfig::default(),
+                );
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                closed.store(true, Ordering::Release);
+                if let Ok(stream) = writer.lock() {
+                    let _ = stream.shutdown(Shutdown::Write);
+                }
+                let _ = reader_join.join();
+                return Err(err);
+            }
+        };
+
         Ok(Self {
-            writer: Some(stream),
+            writer: Some(writer),
             events,
             snapshot,
-            reader: Some(join),
+            reader: Some(reader_join),
+            heartbeat: Some(heartbeat_join),
             closed,
         })
     }
 
     /// 显式请求远端 `winc-aded` 优雅落盘并退出。
     pub fn shutdown_daemon(&mut self) {
-        if let Some(stream) = self.writer.as_mut() {
-            let _ = write_line(stream, &encode_client_message(&ClientMessage::Shutdown));
+        if let Some(writer) = self.writer.as_ref()
+            && let Ok(mut stream) = writer.lock()
+        {
+            let _ = write_line(&mut stream, &encode_client_message(&ClientMessage::Shutdown));
         }
         self.shutdown();
     }
@@ -662,11 +785,12 @@ impl IpcTransport {
 
 impl RuntimeTransport for IpcTransport {
     fn send(&mut self, command: RuntimeCommand) -> Result<(), RuntimeError> {
-        let Some(stream) = self.writer.as_mut() else {
+        let Some(writer) = self.writer.as_ref() else {
             return Err(RuntimeError::Disconnected);
         };
         let line = encode_client_message(&ClientMessage::Command(command));
-        write_line(stream, &line).map_err(|_| RuntimeError::Disconnected)
+        let mut stream = writer.lock().map_err(|_| RuntimeError::Disconnected)?;
+        write_line(&mut stream, &line).map_err(|_| RuntimeError::Disconnected)
     }
 
     fn drain_events(&mut self) -> Vec<RuntimeEvent> {
@@ -683,8 +807,13 @@ impl RuntimeTransport for IpcTransport {
     /// 仅断开客户端连接，不停止 `winc-aded` 守护进程。
     fn shutdown(&mut self) {
         self.closed.store(true, Ordering::Release);
-        if let Some(stream) = self.writer.take() {
+        if let Some(writer) = self.writer.take()
+            && let Ok(stream) = writer.lock()
+        {
             let _ = stream.shutdown(Shutdown::Write);
+        }
+        if let Some(heartbeat) = self.heartbeat.take() {
+            let _ = heartbeat.join();
         }
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
@@ -1745,5 +1874,129 @@ mod tests {
         let err = format_dispatch_status_json(&records, Some("dispatch-999"))
             .expect_err("missing id should error");
         assert!(err.contains("dispatch-999"), "err: {err}");
+    }
+
+    fn loopback_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let client = TcpStream::connect(addr).expect("connect client");
+        let (server, _) = listener.accept().expect("accept server");
+        client.set_nodelay(true).expect("client nodelay");
+        server.set_nodelay(true).expect("server nodelay");
+        (client, server)
+    }
+
+    #[test]
+    fn heartbeat_resets_missed_pongs_on_pong_and_stays_alive() {
+        let (client, mut server) = loopback_pair();
+        let writer = Arc::new(Mutex::new(client));
+        let events: Arc<Mutex<VecDeque<RuntimeEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let missed_pongs = Arc::new(AtomicUsize::new(2));
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+
+        let hb_writer = Arc::clone(&writer);
+        let hb_events = Arc::clone(&events);
+        let hb_closed = Arc::clone(&closed);
+        let hb_missed = Arc::clone(&missed_pongs);
+        let hb_wake = Arc::clone(&wake);
+        let hb_join = thread::spawn(move || {
+            run_heartbeat_loop(
+                hb_writer,
+                hb_events,
+                hb_closed,
+                hb_missed,
+                hb_wake,
+                HeartbeatConfig {
+                    interval: Duration::from_millis(20),
+                    max_misses: IPC_HEARTBEAT_MAX_MISSES,
+                    sleep_slice: Duration::from_millis(5),
+                },
+            );
+        });
+
+        let mut reader = BufReader::new(server.try_clone().expect("clone server"));
+        server
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("server read timeout");
+        let mut buf = Vec::new();
+        let line = read_bounded_line(&mut reader, &mut buf, None)
+            .expect("read ping")
+            .expect("ping frame");
+        assert!(matches!(
+            decode_client_message(&line),
+            Ok(ClientMessage::Ping)
+        ));
+
+        // 模拟收到 Pong 后清零 missed_pongs（与 rx 线程行为一致）。
+        write_line(&mut server, &encode_server_message(&ServerMessage::Pong)).expect("send pong");
+        missed_pongs.store(0, Ordering::Release);
+
+        // 等待下一轮心跳继续发出且连接保持存活。
+        let line2 = read_bounded_line(&mut reader, &mut buf, None)
+            .expect("read second ping")
+            .expect("second ping frame");
+        assert!(matches!(
+            decode_client_message(&line2),
+            Ok(ClientMessage::Ping)
+        ));
+        assert!(!closed.load(Ordering::Acquire));
+        assert!(events.lock().expect("lock events").is_empty());
+
+        closed.store(true, Ordering::Release);
+        hb_join.join().expect("join heartbeat thread");
+    }
+
+    #[test]
+    fn heartbeat_disconnects_and_emits_error_after_max_missed_pongs() {
+        let (client, server) = loopback_pair();
+        server
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("server read timeout");
+        let writer = Arc::new(Mutex::new(client));
+        let events: Arc<Mutex<VecDeque<RuntimeEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let missed_pongs = Arc::new(AtomicUsize::new(0));
+        let woken = Arc::new(AtomicBool::new(false));
+        let woken_cb = Arc::clone(&woken);
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            woken_cb.store(true, Ordering::Release);
+        });
+
+        let hb_join = thread::spawn({
+            let writer = Arc::clone(&writer);
+            let events = Arc::clone(&events);
+            let closed = Arc::clone(&closed);
+            let missed_pongs = Arc::clone(&missed_pongs);
+            let wake = Arc::clone(&wake);
+            move || {
+                run_heartbeat_loop(
+                    writer,
+                    events,
+                    closed,
+                    missed_pongs,
+                    wake,
+                    HeartbeatConfig {
+                        interval: Duration::from_millis(20),
+                        max_misses: IPC_HEARTBEAT_MAX_MISSES,
+                        sleep_slice: Duration::from_millis(5),
+                    },
+                );
+            }
+        });
+
+        // 服务端不回复任何 Pong，连续 3 次探测后应触发断线并推入错误事件。
+        hb_join.join().expect("heartbeat should exit on timeout");
+        assert!(closed.load(Ordering::Acquire));
+        assert!(woken.load(Ordering::Acquire));
+        assert_eq!(
+            missed_pongs.load(Ordering::Acquire),
+            IPC_HEARTBEAT_MAX_MISSES
+        );
+        let drained: Vec<RuntimeEvent> = events.lock().expect("lock events").drain(..).collect();
+        assert_eq!(
+            drained,
+            vec![RuntimeEvent::Error(RuntimeError::Disconnected)]
+        );
     }
 }
