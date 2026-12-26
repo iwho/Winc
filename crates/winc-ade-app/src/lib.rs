@@ -302,7 +302,7 @@ impl WincAdeShell {
             state_path: ade_state_path(),
             host_managed_dispatch: true,
         };
-        let mut runtime = RuntimeClient::start_in_process(config, move || {
+        let runtime = RuntimeClient::start_in_process(config, move || {
             wake_for_runtime.wake();
         });
         let mut shell = Self::with_runtime(wake, runtime);
