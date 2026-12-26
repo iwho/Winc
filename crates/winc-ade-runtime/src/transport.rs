@@ -17,10 +17,10 @@ use winc_agent::{
 
 use crate::store::{PersistedState, default_name, load_state, save_state};
 use crate::types::{
-    DispatchRecord, DispatchRequest, DispatchStatus, InboxItem, InboxKind, InboxState,
-    MAX_TRANSCRIPT_ITEMS, MAX_TRANSCRIPT_TEXT_BYTES, ProjectRecord, RuntimeCommand, RuntimeError,
-    RuntimeEvent, RuntimeSnapshot, SessionRecord, SessionStatus, TranscriptEntry, TranscriptKind,
-    WorktreeRecord,
+    BotItemRecord, BotItemRequest, BotItemStatus, BotItemVerdict, DispatchRecord, DispatchRequest,
+    DispatchStatus, InboxItem, InboxKind, InboxState, MAX_TRANSCRIPT_ITEMS,
+    MAX_TRANSCRIPT_TEXT_BYTES, ProjectRecord, RuntimeCommand, RuntimeError, RuntimeEvent,
+    RuntimeSnapshot, SessionRecord, SessionStatus, TranscriptEntry, TranscriptKind, WorktreeRecord,
 };
 use crate::worktree;
 
@@ -600,6 +600,25 @@ impl Engine {
             }
             RuntimeCommand::ReportAgentQuotas(quotas) => {
                 self.agent_quotas = quotas;
+            }
+            RuntimeCommand::CreateBotItem(req) => {
+                self.create_bot_item(req);
+            }
+            RuntimeCommand::ReassignBotItem {
+                id,
+                to_bot,
+                note,
+                expected_version,
+            } => {
+                self.reassign_bot_item(&id, &to_bot, note, expected_version);
+            }
+            RuntimeCommand::CompleteBotItem {
+                id,
+                verdict,
+                note,
+                expected_version,
+            } => {
+                self.complete_bot_item(&id, verdict, note, expected_version);
             }
             RuntimeCommand::Shutdown => {
                 self.shutdown_all();
@@ -1710,6 +1729,170 @@ impl Engine {
         trim_transcript(list);
     }
 
+    fn create_bot_item(&mut self, req: BotItemRequest) {
+        let from_bot = req.from_bot.trim().to_owned();
+        let to_bot = req.to_bot.trim().to_owned();
+        let title = req.title.trim().to_owned();
+        if from_bot.is_empty() {
+            self.emit(RuntimeEvent::Error(RuntimeError::InvalidArgument(
+                "item from_bot must not be empty".to_owned(),
+            )));
+            return;
+        }
+        if to_bot.is_empty() {
+            self.emit(RuntimeEvent::Error(RuntimeError::InvalidArgument(
+                "item to_bot must not be empty".to_owned(),
+            )));
+            return;
+        }
+        if title.is_empty() {
+            self.emit(RuntimeEvent::Error(RuntimeError::InvalidArgument(
+                "item title must not be empty".to_owned(),
+            )));
+            return;
+        }
+        let id = format!("item-{}", self.alloc_id());
+        let now = now_secs();
+        let rec = BotItemRecord {
+            id: id.clone(),
+            from_bot: from_bot.clone(),
+            to_bot: to_bot.clone(),
+            worktree: req.worktree,
+            branch: req.branch.map(|b| b.trim().to_owned()).filter(|b| !b.is_empty()),
+            kind: req.kind,
+            status: BotItemStatus::Open,
+            title: title.clone(),
+            verdict: None,
+            note: req.note,
+            version: 1,
+            created_at: now,
+            updated_at: now,
+        };
+        self.state.items.insert(0, rec.clone());
+        self.push_inbox(
+            InboxKind::BotItem,
+            &format!("item:{id}"),
+            format!("[{}] {} -> {}", rec.kind.as_key(), from_bot, to_bot),
+            title,
+            None,
+        );
+        self.persist();
+        self.mark_changed();
+        self.emit(RuntimeEvent::BotItemUpdated(rec));
+    }
+
+    fn reassign_bot_item(
+        &mut self,
+        id: &str,
+        to_bot: &str,
+        note: Option<String>,
+        expected_version: u64,
+    ) {
+        let to_bot = to_bot.trim();
+        if to_bot.is_empty() {
+            self.emit(RuntimeEvent::Error(RuntimeError::InvalidArgument(
+                "item to_bot must not be empty".to_owned(),
+            )));
+            return;
+        }
+        let Some(pos) = self.state.items.iter().position(|it| it.id == id) else {
+            self.emit(RuntimeEvent::Error(RuntimeError::InvalidArgument(format!(
+                "item not found: {id}"
+            ))));
+            return;
+        };
+        let item = &self.state.items[pos];
+        if item.status != BotItemStatus::Open {
+            self.emit(RuntimeEvent::Error(RuntimeError::InvalidArgument(format!(
+                "item {id} is not open (status: {})",
+                item.status.as_key()
+            ))));
+            return;
+        }
+        if item.version != expected_version {
+            self.emit(RuntimeEvent::Error(RuntimeError::InvalidArgument(format!(
+                "version conflict for {id}: expected {expected_version}, actual {}",
+                item.version
+            ))));
+            return;
+        }
+        let item = &mut self.state.items[pos];
+        let prev_to = item.to_bot.clone();
+        item.to_bot = to_bot.to_owned();
+        if let Some(note) = note {
+            item.note = note;
+        }
+        item.version = item.version.saturating_add(1);
+        item.updated_at = now_secs();
+        let rec = item.clone();
+        self.push_inbox(
+            InboxKind::BotItem,
+            &format!("item:{}", rec.id),
+            format!(
+                "[{}] {} -> {} (reassigned)",
+                rec.kind.as_key(),
+                prev_to,
+                rec.to_bot
+            ),
+            rec.title.clone(),
+            None,
+        );
+        self.persist();
+        self.mark_changed();
+        self.emit(RuntimeEvent::BotItemUpdated(rec));
+    }
+
+    fn complete_bot_item(
+        &mut self,
+        id: &str,
+        verdict: Option<BotItemVerdict>,
+        note: String,
+        expected_version: u64,
+    ) {
+        let Some(pos) = self.state.items.iter().position(|it| it.id == id) else {
+            self.emit(RuntimeEvent::Error(RuntimeError::InvalidArgument(format!(
+                "item not found: {id}"
+            ))));
+            return;
+        };
+        let item = &self.state.items[pos];
+        if item.status != BotItemStatus::Open {
+            self.emit(RuntimeEvent::Error(RuntimeError::InvalidArgument(format!(
+                "item {id} is not open (status: {})",
+                item.status.as_key()
+            ))));
+            return;
+        }
+        if item.version != expected_version {
+            self.emit(RuntimeEvent::Error(RuntimeError::InvalidArgument(format!(
+                "version conflict for {id}: expected {expected_version}, actual {}",
+                item.version
+            ))));
+            return;
+        }
+        let item = &mut self.state.items[pos];
+        item.status = BotItemStatus::Done;
+        item.verdict = verdict;
+        item.note = note;
+        item.version = item.version.saturating_add(1);
+        item.updated_at = now_secs();
+        let rec = item.clone();
+        let receipt_tag = match rec.verdict {
+            Some(v) => format!("done:{}", v.as_key()),
+            None => "done".to_owned(),
+        };
+        self.push_inbox(
+            InboxKind::BotItem,
+            &format!("item:{}", rec.id),
+            format!("[{receipt_tag}] {} -> {}", rec.to_bot, rec.from_bot),
+            rec.title.clone(),
+            None,
+        );
+        self.persist();
+        self.mark_changed();
+        self.emit(RuntimeEvent::BotItemUpdated(rec));
+    }
+
     fn publish_snapshot(&self) {
         let snap = RuntimeSnapshot {
             projects: self.state.projects.clone(),
@@ -1719,6 +1902,7 @@ impl Engine {
             agent_tabs: self.state.agent_tabs.clone(),
             bots: self.state.bots.clone(),
             dispatches: self.state.dispatches.clone(),
+            items: self.state.items.clone(),
             sessions: self.state.sessions.clone(),
             active_session: self.state.active_session.clone(),
             inbox: self.state.inbox.clone(),
@@ -2850,6 +3034,208 @@ mod tests {
         rt.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn bot_item_lifecycle_optimistic_lock_and_restart_id_allocation() {
+        let dir = temp_dispatch_dir("bot-items");
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("ade-state.json");
+        let config = RuntimeConfig {
+            state_path: Some(state_path.clone()),
+            host_managed_dispatch: true,
+        };
+        let mut rt = InProcessTransport::start(
+            config.clone(),
+            Arc::new(MockFactory {
+                submitted: Arc::new(Mutex::new(Vec::new())),
+                controls: None,
+            }),
+            || {},
+        );
+
+        // Create item
+        rt.send(RuntimeCommand::CreateBotItem(BotItemRequest {
+            from_bot: "bot-2".to_owned(),
+            to_bot: "bot-3".to_owned(),
+            worktree: Some(dir.clone()),
+            branch: Some("feat/review".to_owned()),
+            kind: crate::types::BotItemKind::Review,
+            title: "审查 Task 16".to_owned(),
+            note: "重点看乐观锁".to_owned(),
+        }))
+        .unwrap();
+
+        wait_until(|| rt.snapshot().items.len() == 1);
+        let snap = rt.snapshot();
+        let created = &snap.items[0];
+        let item_id = created.id.clone();
+        assert!(item_id.starts_with("item-"));
+        assert_eq!(created.version, 1);
+        assert_eq!(created.status, BotItemStatus::Open);
+        assert_eq!(created.verdict, None);
+        assert_eq!(snap.inbox.len(), 1);
+        assert_eq!(snap.inbox[0].kind, InboxKind::BotItem);
+        assert!(snap.inbox[0].title.contains("[review]"));
+        assert!(snap.inbox[0].title.contains("bot-2 -> bot-3"));
+        assert_eq!(snap.inbox[0].summary, "审查 Task 16");
+        let _ = rt.drain_events();
+
+        // Reassign with stale expected_version should be rejected
+        rt.send(RuntimeCommand::ReassignBotItem {
+            id: item_id.clone(),
+            to_bot: "bot-4".to_owned(),
+            note: Some("stale".to_owned()),
+            expected_version: 99,
+        })
+        .unwrap();
+        let mut saw_err = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !saw_err {
+            for ev in rt.drain_events() {
+                if matches!(ev, RuntimeEvent::Error(RuntimeError::InvalidArgument(_))) {
+                    saw_err = true;
+                }
+            }
+            if !saw_err {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(saw_err, "stale reassign must emit InvalidArgument");
+        assert_eq!(rt.snapshot().items[0].to_bot, "bot-3");
+        assert_eq!(rt.snapshot().items[0].version, 1);
+
+        // Reassign with correct version succeeds
+        rt.send(RuntimeCommand::ReassignBotItem {
+            id: item_id.clone(),
+            to_bot: "bot-4".to_owned(),
+            note: Some("转交".to_owned()),
+            expected_version: 1,
+        })
+        .unwrap();
+        wait_until(|| rt.snapshot().items[0].version == 2);
+        assert_eq!(rt.snapshot().items[0].to_bot, "bot-4");
+        assert_eq!(rt.snapshot().items[0].note, "转交");
+        assert_eq!(rt.snapshot().inbox.len(), 2);
+        let _ = rt.drain_events();
+
+        // Complete with stale expected_version should be rejected
+        rt.send(RuntimeCommand::CompleteBotItem {
+            id: item_id.clone(),
+            verdict: Some(BotItemVerdict::Pass),
+            note: "bad ver".to_owned(),
+            expected_version: 1,
+        })
+        .unwrap();
+        let mut saw_err = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !saw_err {
+            for ev in rt.drain_events() {
+                if matches!(ev, RuntimeEvent::Error(RuntimeError::InvalidArgument(_))) {
+                    saw_err = true;
+                }
+            }
+            if !saw_err {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(saw_err, "stale complete must emit InvalidArgument");
+        assert_eq!(rt.snapshot().items[0].status, BotItemStatus::Open);
+
+        // Complete with correct version succeeds and does NOT create a new BotItem
+        rt.send(RuntimeCommand::CompleteBotItem {
+            id: item_id.clone(),
+            verdict: Some(BotItemVerdict::Pass),
+            note: "LGTM".to_owned(),
+            expected_version: 2,
+        })
+        .unwrap();
+        wait_until(|| rt.snapshot().items[0].status == BotItemStatus::Done);
+        let snap = rt.snapshot();
+        assert_eq!(snap.items.len(), 1);
+        assert_eq!(snap.items[0].version, 3);
+        assert_eq!(snap.items[0].verdict, Some(BotItemVerdict::Pass));
+        assert_eq!(snap.items[0].note, "LGTM");
+        assert_eq!(snap.inbox.len(), 3);
+        assert_eq!(snap.inbox[0].kind, InboxKind::BotItem);
+        assert!(snap.inbox[0].title.contains("pass"));
+        assert!(snap.inbox[0].title.contains("bot-4 -> bot-2"));
+        let _ = rt.drain_events();
+
+        // Completing or reassigning an already Done item is rejected
+        rt.send(RuntimeCommand::CompleteBotItem {
+            id: item_id.clone(),
+            verdict: Some(BotItemVerdict::Reject),
+            note: "again".to_owned(),
+            expected_version: 3,
+        })
+        .unwrap();
+        let mut saw_err = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !saw_err {
+            for ev in rt.drain_events() {
+                if matches!(ev, RuntimeEvent::Error(RuntimeError::InvalidArgument(_))) {
+                    saw_err = true;
+                }
+            }
+            if !saw_err {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(saw_err, "done item complete must be rejected");
+        assert_eq!(rt.snapshot().items[0].verdict, Some(BotItemVerdict::Pass));
+        let _ = rt.drain_events();
+
+        rt.send(RuntimeCommand::ReassignBotItem {
+            id: item_id.clone(),
+            to_bot: "bot-5".to_owned(),
+            note: None,
+            expected_version: 3,
+        })
+        .unwrap();
+        let mut saw_err = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !saw_err {
+            for ev in rt.drain_events() {
+                if matches!(ev, RuntimeEvent::Error(RuntimeError::InvalidArgument(_))) {
+                    saw_err = true;
+                }
+            }
+            if !saw_err {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(saw_err, "done item reassign must be rejected");
+        assert_eq!(rt.snapshot().items[0].to_bot, "bot-4");
+
+        rt.shutdown();
+
+        // Restart from persisted state and confirm next allocated item ID does not collide
+        let mut rt2 = InProcessTransport::start(
+            config,
+            Arc::new(MockFactory {
+                submitted: Arc::new(Mutex::new(Vec::new())),
+                controls: None,
+            }),
+            || {},
+        );
+        rt2.send(RuntimeCommand::CreateBotItem(BotItemRequest {
+            from_bot: "bot-2".to_owned(),
+            to_bot: "bot-3".to_owned(),
+            worktree: None,
+            branch: None,
+            kind: crate::types::BotItemKind::Task,
+            title: "第二单".to_owned(),
+            note: String::new(),
+        }))
+        .unwrap();
+        wait_until(|| rt2.snapshot().items.len() == 2);
+        let ids: Vec<String> = rt2.snapshot().items.iter().map(|i| i.id.clone()).collect();
+        assert_ne!(ids[0], ids[1]);
+        assert!(ids.iter().any(|id| id == &item_id));
+        rt2.shutdown();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 fn parse_prefixed_id(id: &str, prefix: &str) -> Option<u64> {
@@ -2863,6 +3249,11 @@ fn next_id_from_state(state: &PersistedState) -> u64 {
             max_id = max_id.max(n);
         }
         if let Some(n) = parse_prefixed_id(&d.session_id, "session-") {
+            max_id = max_id.max(n);
+        }
+    }
+    for it in &state.items {
+        if let Some(n) = parse_prefixed_id(&it.id, "item-") {
             max_id = max_id.max(n);
         }
     }

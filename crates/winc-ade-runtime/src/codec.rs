@@ -10,9 +10,10 @@ use winc_config::Json;
 
 use crate::store::{PersistedState, STATE_SCHEMA_VERSION, decode_state, encode_state};
 use crate::types::{
-    DiffChange, DiffFileSummary, DiffReport, DispatchRecord, DispatchRequest, DispatchStatus,
-    FileDiff, RuntimeCommand, RuntimeError, RuntimeEvent, RuntimeSnapshot, TranscriptEntry,
-    TranscriptKind, WorktreeCheckSummary, WorktreeRecord, backend_from_key,
+    BotItemKind, BotItemRecord, BotItemRequest, BotItemStatus, BotItemVerdict, DiffChange,
+    DiffFileSummary, DiffReport, DispatchRecord, DispatchRequest, DispatchStatus, FileDiff,
+    RuntimeCommand, RuntimeError, RuntimeEvent, RuntimeSnapshot, TranscriptEntry, TranscriptKind,
+    WorktreeCheckSummary, WorktreeRecord, backend_from_key,
 };
 
 /// IPC 单帧最大 UTF-8 字节数（4 MiB）。
@@ -326,6 +327,71 @@ fn decode_dispatch(json: &Json) -> Result<DispatchRecord, String> {
     })
 }
 
+fn encode_bot_item(rec: &BotItemRecord) -> Json {
+    let mut items = vec![
+        ("id", jstr(&rec.id)),
+        ("fromBot", jstr(&rec.from_bot)),
+        ("toBot", jstr(&rec.to_bot)),
+        ("kind", jstr(rec.kind.as_key())),
+        ("status", jstr(rec.status.as_key())),
+        ("title", jstr(&rec.title)),
+        ("note", jstr(&rec.note)),
+        ("version", Json::Number(rec.version as f64)),
+        ("createdAt", Json::Number(rec.created_at as f64)),
+        ("updatedAt", Json::Number(rec.updated_at as f64)),
+    ];
+    if let Some(wt) = &rec.worktree {
+        items.push(("worktree", jpath(wt)));
+    }
+    if let Some(br) = &rec.branch {
+        items.push(("branch", jstr(br)));
+    }
+    if let Some(verdict) = rec.verdict {
+        items.push(("verdict", jstr(verdict.as_key())));
+    }
+    Json::object(items)
+}
+
+fn decode_bot_item(json: &Json) -> Result<BotItemRecord, String> {
+    let kind_raw = req_str(json, "kind")?;
+    let kind =
+        BotItemKind::from_key(kind_raw).ok_or_else(|| format!("unknown bot item kind: {kind_raw}"))?;
+    let status = match opt_str(json, "status") {
+        Some(raw) => BotItemStatus::from_key(raw)
+            .ok_or_else(|| format!("unknown bot item status: {raw}"))?,
+        None => BotItemStatus::Open,
+    };
+    let verdict = match opt_str(json, "verdict") {
+        Some(raw) => Some(
+            BotItemVerdict::from_key(raw)
+                .ok_or_else(|| format!("unknown bot item verdict: {raw}"))?,
+        ),
+        None => None,
+    };
+    let as_u64 = |k: &str, default: u64| -> u64 {
+        match json.get(k) {
+            Some(Json::Number(n)) if *n >= 0.0 => *n as u64,
+            _ => default,
+        }
+    };
+    let created_at = as_u64("createdAt", 0);
+    Ok(BotItemRecord {
+        id: req_str(json, "id")?.to_owned(),
+        from_bot: req_str(json, "fromBot")?.to_owned(),
+        to_bot: req_str(json, "toBot")?.to_owned(),
+        worktree: opt_str(json, "worktree").map(PathBuf::from),
+        branch: opt_str(json, "branch").map(str::to_owned),
+        kind,
+        status,
+        title: opt_str(json, "title").unwrap_or_default().to_owned(),
+        verdict,
+        note: opt_str(json, "note").unwrap_or_default().to_owned(),
+        version: as_u64("version", 1).max(1),
+        created_at,
+        updated_at: as_u64("updatedAt", created_at),
+    })
+}
+
 /// 编码 [`RuntimeSnapshot`]。
 #[must_use]
 pub fn encode_snapshot(snap: &RuntimeSnapshot) -> Json {
@@ -337,6 +403,7 @@ pub fn encode_snapshot(snap: &RuntimeSnapshot) -> Json {
         agent_tabs: snap.agent_tabs.clone(),
         bots: snap.bots.clone(),
         dispatches: snap.dispatches.clone(),
+        items: snap.items.clone(),
         sessions: snap.sessions.clone(),
         active_session: snap.active_session.clone(),
         inbox: snap.inbox.clone(),
@@ -422,6 +489,7 @@ pub fn decode_snapshot(json: &Json) -> Result<RuntimeSnapshot, String> {
         agent_tabs: persisted.agent_tabs,
         bots: persisted.bots,
         dispatches: persisted.dispatches,
+        items: persisted.items,
         sessions: persisted.sessions,
         active_session: persisted.active_session,
         inbox: persisted.inbox,
@@ -731,6 +799,57 @@ fn encode_command(cmd: &RuntimeCommand) -> Json {
                 ("quotas", Json::Array(items)),
             ])
         }
+        RuntimeCommand::CreateBotItem(req) => {
+            let mut items = vec![
+                ("kind", jstr("createBotItem")),
+                ("fromBot", jstr(&req.from_bot)),
+                ("toBot", jstr(&req.to_bot)),
+                ("itemKind", jstr(req.kind.as_key())),
+                ("title", jstr(&req.title)),
+                ("note", jstr(&req.note)),
+            ];
+            if let Some(wt) = &req.worktree {
+                items.push(("worktree", jpath(wt)));
+            }
+            if let Some(br) = &req.branch {
+                items.push(("branch", jstr(br)));
+            }
+            Json::object(items)
+        }
+        RuntimeCommand::ReassignBotItem {
+            id,
+            to_bot,
+            note,
+            expected_version,
+        } => {
+            let mut items = vec![
+                ("kind", jstr("reassignBotItem")),
+                ("id", jstr(id)),
+                ("toBot", jstr(to_bot)),
+                ("expectedVersion", Json::Number(*expected_version as f64)),
+            ];
+            if let Some(note) = note {
+                items.push(("note", jstr(note)));
+            }
+            Json::object(items)
+        }
+        RuntimeCommand::CompleteBotItem {
+            id,
+            verdict,
+            note,
+            expected_version,
+        } => {
+            let mut items = vec![
+                ("kind", jstr("completeBotItem")),
+                ("id", jstr(id)),
+                ("note", jstr(note)),
+                ("expectedVersion", Json::Number(*expected_version as f64)),
+            ];
+            if let Some(verdict) = verdict {
+                items.push(("verdict", jstr(verdict.as_key())));
+            }
+            Json::object(items)
+        }
     }
 }
 
@@ -954,6 +1073,41 @@ fn decode_command(json: &Json) -> Result<RuntimeCommand, String> {
                 .unwrap_or_default();
             Ok(RuntimeCommand::ReportAgentQuotas(quotas))
         }
+        "createBotItem" => {
+            let item_kind_raw = req_str(json, "itemKind")?;
+            let kind = BotItemKind::from_key(item_kind_raw)
+                .ok_or_else(|| format!("unknown bot item kind: {item_kind_raw}"))?;
+            Ok(RuntimeCommand::CreateBotItem(BotItemRequest {
+                from_bot: req_str(json, "fromBot")?.to_owned(),
+                to_bot: req_str(json, "toBot")?.to_owned(),
+                worktree: opt_str(json, "worktree").map(PathBuf::from),
+                branch: opt_str(json, "branch").map(str::to_owned),
+                kind,
+                title: req_str(json, "title")?.to_owned(),
+                note: opt_str(json, "note").unwrap_or_default().to_owned(),
+            }))
+        }
+        "reassignBotItem" => Ok(RuntimeCommand::ReassignBotItem {
+            id: req_str(json, "id")?.to_owned(),
+            to_bot: req_str(json, "toBot")?.to_owned(),
+            note: opt_str(json, "note").map(str::to_owned),
+            expected_version: req_u64(json, "expectedVersion")?,
+        }),
+        "completeBotItem" => {
+            let verdict = match opt_str(json, "verdict") {
+                Some(raw) => Some(
+                    BotItemVerdict::from_key(raw)
+                        .ok_or_else(|| format!("unknown bot item verdict: {raw}"))?,
+                ),
+                None => None,
+            };
+            Ok(RuntimeCommand::CompleteBotItem {
+                id: req_str(json, "id")?.to_owned(),
+                verdict,
+                note: opt_str(json, "note").unwrap_or_default().to_owned(),
+                expected_version: req_u64(json, "expectedVersion")?,
+            })
+        }
         other => Err(format!("unknown command kind: {other}")),
     }
 }
@@ -995,6 +1149,10 @@ fn encode_event(ev: &RuntimeEvent) -> Json {
         RuntimeEvent::DispatchUpdated(rec) => Json::object([
             ("kind", jstr("dispatchUpdated")),
             ("dispatch", encode_dispatch(rec)),
+        ]),
+        RuntimeEvent::BotItemUpdated(rec) => Json::object([
+            ("kind", jstr("botItemUpdated")),
+            ("item", encode_bot_item(rec)),
         ]),
         RuntimeEvent::Error(err) => {
             Json::object([("kind", jstr("error")), ("error", encode_error(err))])
@@ -1040,6 +1198,9 @@ fn decode_event(json: &Json) -> Result<RuntimeEvent, String> {
         "dispatchUpdated" => Ok(RuntimeEvent::DispatchUpdated(decode_dispatch(
             json.get("dispatch")
                 .ok_or_else(|| "missing dispatch".to_owned())?,
+        )?)),
+        "botItemUpdated" => Ok(RuntimeEvent::BotItemUpdated(decode_bot_item(
+            json.get("item").ok_or_else(|| "missing item".to_owned())?,
         )?)),
         "error" => Ok(RuntimeEvent::Error(decode_error(
             json.get("error")
@@ -1645,6 +1806,117 @@ mod tests {
                 assert_eq!(rec.fallback_reason, None);
             }
             other => panic!("unexpected server message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bot_item_commands_events_and_snapshot_round_trip() {
+        let create = ClientMessage::Command(RuntimeCommand::CreateBotItem(BotItemRequest {
+            from_bot: "bot-2".to_owned(),
+            to_bot: "bot-3".to_owned(),
+            worktree: Some(PathBuf::from("/repo/wt")),
+            branch: Some("feat/item".to_owned()),
+            kind: BotItemKind::Review,
+            title: "审查 Task 16".to_owned(),
+            note: "重点看乐观锁".to_owned(),
+        }));
+        match decode_client_message(&encode_client_message(&create)).expect("decode createBotItem")
+        {
+            ClientMessage::Command(RuntimeCommand::CreateBotItem(req)) => {
+                assert_eq!(req.from_bot, "bot-2");
+                assert_eq!(req.to_bot, "bot-3");
+                assert_eq!(req.kind, BotItemKind::Review);
+                assert_eq!(req.worktree, Some(PathBuf::from("/repo/wt")));
+                assert_eq!(req.branch.as_deref(), Some("feat/item"));
+                assert_eq!(req.title, "审查 Task 16");
+                assert_eq!(req.note, "重点看乐观锁");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let reassign = ClientMessage::Command(RuntimeCommand::ReassignBotItem {
+            id: "item-1".to_owned(),
+            to_bot: "bot-4".to_owned(),
+            note: Some("转交".to_owned()),
+            expected_version: 1,
+        });
+        match decode_client_message(&encode_client_message(&reassign))
+            .expect("decode reassignBotItem")
+        {
+            ClientMessage::Command(RuntimeCommand::ReassignBotItem {
+                id,
+                to_bot,
+                note,
+                expected_version,
+            }) => {
+                assert_eq!(id, "item-1");
+                assert_eq!(to_bot, "bot-4");
+                assert_eq!(note.as_deref(), Some("转交"));
+                assert_eq!(expected_version, 1);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let complete = ClientMessage::Command(RuntimeCommand::CompleteBotItem {
+            id: "item-1".to_owned(),
+            verdict: Some(BotItemVerdict::ChangesRequested),
+            note: "补测试".to_owned(),
+            expected_version: 2,
+        });
+        match decode_client_message(&encode_client_message(&complete))
+            .expect("decode completeBotItem")
+        {
+            ClientMessage::Command(RuntimeCommand::CompleteBotItem {
+                id,
+                verdict,
+                note,
+                expected_version,
+            }) => {
+                assert_eq!(id, "item-1");
+                assert_eq!(verdict, Some(BotItemVerdict::ChangesRequested));
+                assert_eq!(note, "补测试");
+                assert_eq!(expected_version, 2);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let rec = BotItemRecord {
+            id: "item-1".to_owned(),
+            from_bot: "bot-2".to_owned(),
+            to_bot: "bot-3".to_owned(),
+            worktree: None,
+            branch: Some("feat/item".to_owned()),
+            kind: BotItemKind::Task,
+            status: BotItemStatus::Done,
+            title: "完成".to_owned(),
+            verdict: Some(BotItemVerdict::Pass),
+            note: "LGTM".to_owned(),
+            version: 2,
+            created_at: 100,
+            updated_at: 120,
+        };
+        let ev = ServerMessage::Event(RuntimeEvent::BotItemUpdated(rec.clone()));
+        match decode_server_message(&encode_server_message(&ev)).expect("decode botItemUpdated") {
+            ServerMessage::Event(RuntimeEvent::BotItemUpdated(got)) => assert_eq!(got, rec),
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let snap = RuntimeSnapshot {
+            items: vec![rec.clone()],
+            initialized: true,
+            ..RuntimeSnapshot::default()
+        };
+        let sline = encode_server_message(&ServerMessage::Snapshot(snap));
+        match decode_server_message(&sline).expect("decode snapshot with items") {
+            ServerMessage::Snapshot(got) => assert_eq!(got.items, vec![rec]),
+            other => panic!("unexpected snapshot: {other:?}"),
+        }
+
+        // 旧快照缺少 items 字段时默认为空。
+        let legacy_snap = r#"{"op":"snapshot","snapshot":{"state":{"version":1,"projects":[]},"worktrees":{},"transcripts":{},"initialized":true}}"#;
+        match decode_server_message(legacy_snap).expect("decode legacy snapshot") {
+            ServerMessage::Snapshot(got) => assert!(got.items.is_empty()),
+            other => panic!("unexpected snapshot: {other:?}"),
         }
     }
 }

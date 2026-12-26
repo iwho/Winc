@@ -52,6 +52,20 @@ fn main() {
             }
         }
     }
+    if args.first().map(String::as_str) == Some("item") {
+        #[cfg(windows)]
+        attach_parent_console();
+        match winc_ade_runtime::run_item_cli(&args[1..]) {
+            Ok(json) => {
+                println!("{json}");
+                return;
+            }
+            Err(err) => {
+                eprintln!("winc-ade item: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
     let options = winc_ade_app::shell_options();
     winc_app::run_with_shell(Some(options), Some(winc_ade_app::shell_factory()));
 }

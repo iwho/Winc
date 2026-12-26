@@ -2867,7 +2867,9 @@ fn draw_inbox_card(
                 );
                 let accent = match item.kind {
                     InboxKind::ApprovalPending => p.warning,
-                    InboxKind::ElicitationPending | InboxKind::TurnCompleted => p.accent,
+                    InboxKind::ElicitationPending
+                    | InboxKind::TurnCompleted
+                    | InboxKind::BotItem => p.accent,
                     InboxKind::TurnFailed => p.error,
                 };
                 if item.state == InboxState::Unread {
