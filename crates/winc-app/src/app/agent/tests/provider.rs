@@ -2081,6 +2081,61 @@ fn dispatch_shell_session_forwards_model_effort_and_permissions() {
 }
 
 #[test]
+fn session_tabs_emit_queued_dispatches_before_ready_without_duplicates() {
+    let mut panel = Panel::new();
+    panel.backend = Backend::Codex;
+    panel.connection = Connection::Connecting;
+    panel.opening = None;
+    panel.pending_new_session = false;
+    panel.selected = None;
+    panel.dispatch_queue.push_back(PendingDispatch {
+        dispatch_id: "d-1".to_owned(),
+        title: "[bot-2] fix nav".to_owned(),
+        brief: "fix it".to_owned(),
+        model: None,
+        effort: None,
+        permissions: None,
+        skip_permissions: None,
+    });
+    panel.dispatch_queue.push_back(PendingDispatch {
+        dispatch_id: "d-2".to_owned(),
+        title: "   ".to_owned(),
+        brief: "second".to_owned(),
+        model: None,
+        effort: None,
+        permissions: None,
+        skip_permissions: None,
+    });
+
+    let tabs = panel.session_tabs();
+    assert_eq!(tabs.len(), 2);
+    assert_eq!(tabs[0].id, "__pending__:codex:dispatch:d-1");
+    assert_eq!(tabs[0].dispatch_id.as_deref(), Some("d-1"));
+    assert_eq!(tabs[0].title, "[bot-2] fix nav");
+    assert!(tabs[0].running);
+    assert!(!tabs[0].active, "queued dispatch must not steal focus");
+    assert_eq!(tabs[1].id, "__pending__:codex:dispatch:d-2");
+    assert_eq!(tabs[1].dispatch_id.as_deref(), Some("d-2"));
+    assert_eq!(tabs[1].title, Backend::Codex.name());
+    assert!(tabs[1].running);
+    assert!(!tabs[1].active);
+
+    // 即使 opening 已发起或 pending_new_session 为 true，也不能重复发射两条占位行。
+    panel.pending_new_session = true;
+    panel.dispatch_opening = true;
+    panel.opening = Some(OpeningSession {
+        is_new: true,
+        target: None,
+    });
+    let tabs_opening = panel.session_tabs();
+    assert_eq!(tabs_opening.len(), 2);
+    assert_eq!(tabs_opening[0].id, "__pending__:codex:dispatch:d-1");
+    assert_eq!(tabs_opening[0].dispatch_id.as_deref(), Some("d-1"));
+    assert!(tabs_opening[0].active);
+    assert!(!tabs_opening[1].active);
+}
+
+#[test]
 fn open_shell_session_switches_parked_backend_without_creating_new_session() {
     struct TestShell;
     impl crate::shell::ShellHost for TestShell {}
