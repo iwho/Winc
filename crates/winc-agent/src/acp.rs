@@ -1197,18 +1197,21 @@ impl AcpClient<'_> {
                         if !title.is_empty() {
                             self.titles.insert(session_id.to_owned(), title.clone());
                         }
-                        let updated_at = entry["updatedAt"]
+                        let updated_at_raw = entry["updatedAt"]
                             .as_str()
                             .filter(|ts| !ts.is_empty())
                             .map(str::to_owned);
+                        let updated_at = crate::parse_timestamp_secs(&entry["updatedAt"])
+                            .or_else(|| crate::parse_timestamp_secs(&entry["createdAt"]));
                         sessions.push((
-                            updated_at,
+                            updated_at_raw,
                             Session {
                                 id: session_id.to_owned(),
                                 cwd: req_root.to_path_buf(),
                                 title,
                                 model: None,
                                 effort: None,
+                                updated_at,
                             },
                         ));
                     }

@@ -21,7 +21,7 @@ impl App {
                 panel.queue_scroll = (panel.queue_scroll + pixels).max(0.0);
             } else if panel.field.view.area.contains(x, y) {
                 panel.field.wheel_scroll(pixels);
-            } else if panel.viewport.contains(x, y) {
+            } else if panel.viewport.h > 0.0 {
                 if dx.abs() > pixels.abs()
                     && let Some((_, target)) = panel
                         .table_hits
@@ -40,6 +40,17 @@ impl App {
                         .find(|(rect, _)| rect.contains(x, y))
                         .copied()
                     && panel.scroll_command_output(card, pixels)
+                {
+                    self.request_redraw();
+                    return true;
+                }
+                if pixels != 0.0
+                    && let Some((_, turn)) = panel
+                        .tool_scroll_hits
+                        .iter()
+                        .find(|(rect, _)| rect.contains(x, y))
+                        .cloned()
+                    && panel.scroll_tool_box(&turn, pixels, Instant::now(), animations_on)
                 {
                     self.request_redraw();
                     return true;
@@ -99,6 +110,37 @@ impl Panel {
         }
         card.output_scroll = next;
         card.output_follow = next >= max - 1.0;
+        true
+    }
+
+    fn scroll_tool_box(
+        &mut self,
+        turn: &TurnKey,
+        pixels: f32,
+        now: Instant,
+        animate: bool,
+    ) -> bool {
+        let Some(scroll) = self
+            .transcript()
+            .and_then(|chat| chat.tool_box_scrolls.get_mut(turn))
+        else {
+            return false;
+        };
+        if scroll.max_scroll <= 0.0 {
+            return false;
+        }
+        let current = if scroll.follow_bottom {
+            scroll.max_scroll
+        } else {
+            scroll.offset.clamp(0.0, scroll.max_scroll)
+        };
+        let next = (current + pixels).clamp(0.0, scroll.max_scroll);
+        if (next - current).abs() <= 0.01 {
+            return false;
+        }
+        scroll.offset = next;
+        scroll.follow_bottom = next >= scroll.max_scroll - 1.0;
+        scroll.reveal_scrollbar(now, animate);
         true
     }
 

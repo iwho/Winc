@@ -216,6 +216,7 @@ impl App {
                             self.sync_diff_source(index);
                         }
                         self.set_focus(Focus::Editor);
+                        self.notify_shell_file_opened(crate::shell::ShellFileOpenSource::Tools);
                         self.relayout();
                     }
                     Err(e) => self.notify(NoticeKind::Error, e),
@@ -366,6 +367,7 @@ impl App {
                         self.select_log_diff(source, file);
                         self.sync_log_files_panel();
                         self.reveal_log_files_selected();
+                        self.notify_shell_file_opened(crate::shell::ShellFileOpenSource::Tools);
                         self.relayout();
                         self.clamp_scroll();
                         self.land_diff_file();

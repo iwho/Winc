@@ -98,16 +98,23 @@ pub enum FocusTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HitTarget {
     // 导航与全局操作（原顶部栏按钮均收敛到左栏和底部状态栏）
-    /// 切换默认 Agent 后端。
-    CycleBackend,
     /// 打开系统目录选择器添加项目。
     AddProject,
     /// 在当前选中项目/工作树启动新会话（默认第一个客户端）。
     NewSession,
     /// 在指定项目根目录启动新会话。
     NewSessionInProject(PathBuf),
-    /// 在指定项目的具体工作树启动新会话。
-    NewSessionInWorktree(PathBuf, PathBuf),
+    /// 打开/关闭指定工作树卡片 `+` 按钮的客户端选择浮层。
+    ToggleWorktreeClientPicker(PathBuf, PathBuf),
+    /// 使用指定客户端在指定项目的具体工作树新建会话 Tab。
+    NewSessionInWorktreeWithBackend {
+        /// 项目根路径。
+        repo: PathBuf,
+        /// 目标工作树路径。
+        worktree: PathBuf,
+        /// 所选客户端后端。
+        backend: Backend,
+    },
     /// 打开/关闭顶部 `+` 新建会话的客户端选择浮层。
     ToggleClientPicker,
     /// 使用指定客户端在当前工作树新建会话 Tab。
@@ -122,6 +129,12 @@ pub enum HitTarget {
     OpenSettings,
     /// 打开宿主设置并直达模块页（Personal Harness 配置与统计）。
     OpenHarnessSettings,
+    /// 切换当前编辑/审阅区的锁定（只读）状态。
+    ToggleEditorLock,
+    /// 打开或关闭状态栏 Git 分支选择器。
+    ToggleGitBranchPicker,
+    /// 打开或隐藏底部 Git 日志面板。
+    ToggleGitPanel,
 
     // 左侧导航（搜索 / Bots / 可折叠项目树）
     /// 聚焦左侧栏搜索框。
@@ -338,11 +351,34 @@ impl AdeLayout {
         right_ratio: Option<f32>,
         review_ratio: Option<f32>,
     ) -> Self {
+        Self::compute_with_bottom_cut(
+            bounds,
+            right_open,
+            right_mode,
+            nav_ratio,
+            right_ratio,
+            review_ratio,
+            0.0,
+        )
+    }
+
+    /// 同 [`Self::compute_with_review_ratio`]，并从左/中/右浮动卡片底端裁切出 `bottom_cut` 高度
+    /// 以停靠底部 Git 日志面板（含 `ISLAND_GAP`）。
+    #[must_use]
+    pub fn compute_with_bottom_cut(
+        bounds: Rect,
+        right_open: bool,
+        right_mode: RightPaneMode,
+        nav_ratio: Option<f32>,
+        right_ratio: Option<f32>,
+        review_ratio: Option<f32>,
+        bottom_cut: f32,
+    ) -> Self {
         let status_h = STATUS_HEIGHT.min(bounds.h);
         let status_bar = Rect::new(bounds.x, bounds.bottom() - status_h, bounds.w, status_h);
 
         let top = bounds.y + ISLAND_MARGIN;
-        let card_h = (status_bar.y - top).max(0.0);
+        let card_h = (status_bar.y - top - bottom_cut.max(0.0)).max(0.0);
         let inner_x = bounds.x + ISLAND_MARGIN;
         let inner_w = (bounds.w - ISLAND_MARGIN * 2.0).max(0.0);
 

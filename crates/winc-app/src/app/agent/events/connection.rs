@@ -34,7 +34,7 @@ impl Panel {
                         self.pending_session_order = Some(removed.order);
                     }
                     self.error = None;
-                    if self.connection == Connection::Ready {
+                    if self.connection == Connection::Ready && self.auto_create_session {
                         self.new_conversation(false);
                     }
                     return;

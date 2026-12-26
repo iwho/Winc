@@ -367,6 +367,8 @@ pub(crate) struct GitState {
     logs_outdated: bool,
     /// 已打开的 Git 差异标签；状态刷新后按需原地更新，标签关闭时移除。
     diff_tabs: HashMap<DocumentId, DiffTab>,
+    /// 正在后台计算内容的占位差异标签（例如 ADE 审阅区秒开后等待 `git` 返回）。
+    pending_diffs: HashSet<DocumentId>,
     /// 「未提交的更改」标签；没有打开时为 `None`。
     pub(crate) combined: Option<combined::CombinedTab>,
     /// 最近一次切换到的文件。
@@ -492,6 +494,7 @@ impl Default for GitState {
             config_wanted: true,
             logs_outdated: false,
             diff_tabs: HashMap::new(),
+            pending_diffs: HashSet::new(),
             combined: None,
             stepped: None,
             preview_seq: 0,
@@ -1226,6 +1229,11 @@ impl App {
         }
     }
 
+    /// 返回差异标签 `id` 是否仍在等待后台 `git` 计算内容。
+    pub(crate) fn is_diff_loading(&self, id: DocumentId) -> bool {
+        self.git.pending_diffs.contains(&id)
+    }
+
     /// 在标签 `id`（文件 `path`）关闭后释放其逐行追溯、改动标记、差异标签记录和日志的 `git log`。
     ///
     /// 没有其他标签打开同一文件时，同时释放该文件在 `HEAD` 中的内容（基准）；日志都已关闭时，日志
@@ -1236,6 +1244,7 @@ impl App {
         self.settle_log_placement();
         self.git.changes.forget_document(id);
         self.git.diff_tabs.remove(&id);
+        self.git.pending_diffs.remove(&id);
         if self.git.combined.as_ref().is_some_and(|t| t.doc == id) {
             self.git.combined = None;
         }

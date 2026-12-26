@@ -123,10 +123,35 @@ impl Panel {
 
     pub(crate) fn more(&self) -> bool {
         match self.tab {
-            Tab::History => self.catalog.history_cursor.is_some(),
+            Tab::History => {
+                let filter = self.history_ui.backend_filter;
+                let active_has = filter.is_none_or(|b| b == self.backend)
+                    && self.catalog.history_cursor.is_some();
+                active_has
+                    || self.parked_backends.values().any(|parked| {
+                        filter.is_none_or(|b| b == parked.backend)
+                            && self.parked_matches_workspace(parked)
+                            && parked.catalog.history_cursor.is_some()
+                    })
+            }
             Tab::Models => self.catalog.model_cursor.is_some(),
             _ => false,
         }
+    }
+
+    /// Returns whether any backend matching the current History filter is still connecting
+    /// or waiting for a `Command::History` response.
+    pub(crate) fn history_loading(&self) -> bool {
+        let filter = self.history_ui.backend_filter;
+        let active_loading = filter.is_none_or(|b| b == self.backend)
+            && (self.connection == Connection::Connecting || self.catalog.history_request.is_some());
+        active_loading
+            || self.parked_backends.values().any(|parked| {
+                filter.is_none_or(|b| b == parked.backend)
+                    && self.parked_matches_workspace(parked)
+                    && (parked.connection == Connection::Connecting
+                        || parked.catalog.history_request.is_some())
+            })
     }
 
     pub(crate) fn pending(&self, id: &str) -> bool {
@@ -217,12 +242,35 @@ impl Panel {
 
     pub(super) fn next_page(&mut self) {
         match self.tab {
-            Tab::History if self.catalog.history_request.is_none() => {
-                if let Some(cursor) = self.catalog.history_cursor.clone()
+            Tab::History => {
+                let filter = self.history_ui.backend_filter;
+                if filter.is_none_or(|b| b == self.backend)
+                    && self.catalog.history_request.is_none()
+                    && let Some(cursor) = self.catalog.history_cursor.clone()
                     && let Some(id) = self.submit(Command::History(Some(cursor)))
                 {
                     self.catalog.history_request = Some(id);
                     self.catalog.history_reset = false;
+                }
+                let root = self.root.clone();
+                let standalone = self.standalone;
+                for parked in self.parked_backends.values_mut() {
+                    if filter.is_some_and(|b| b != parked.backend)
+                        || parked.standalone != standalone
+                        || match (&root, &parked.root) {
+                            (Some(a), Some(b)) => a != b && !winc_editor::same_folder(a, b),
+                            _ => false,
+                        }
+                    {
+                        continue;
+                    }
+                    if parked.catalog.history_request.is_none()
+                        && let Some(cursor) = parked.catalog.history_cursor.clone()
+                        && let Some(id) = parked.submit(Command::History(Some(cursor)))
+                    {
+                        parked.catalog.history_request = Some(id);
+                        parked.catalog.history_reset = false;
+                    }
                 }
             }
             Tab::Models if self.catalog.model_request.is_none() => {
@@ -276,6 +324,9 @@ impl Panel {
             {
                 if existing.title.trim().is_empty() && !session.title.trim().is_empty() {
                     existing.title = session.title;
+                }
+                if existing.updated_at.is_none() && session.updated_at.is_some() {
+                    existing.updated_at = session.updated_at;
                 }
                 continue;
             }
@@ -622,14 +673,29 @@ impl Panel {
         if tab != Tab::History {
             self.clear_history_focus();
         }
-        if tab == Tab::History && self.tab != Tab::History && self.connection == Connection::Ready {
-            self.refresh_history();
+        if tab == Tab::History && self.tab != Tab::History {
+            if self.connection == Connection::Ready {
+                self.refresh_history();
+            }
+            let root = self.root.clone();
+            let standalone = self.standalone;
+            for parked in self.parked_backends.values_mut() {
+                if parked.connection == Connection::Ready
+                    && parked.standalone == standalone
+                    && match (&root, &parked.root) {
+                        (Some(a), Some(b)) => a == b || winc_editor::same_folder(a, b),
+                        _ => true,
+                    }
+                {
+                    parked.refresh_history();
+                }
+            }
         }
         self.tab = tab;
         self.selection = None;
         self.completion = composer::Completion::default();
         self.scroll = 0.0;
-        self.hide_scrollbar();
+        self.hide_all_scrollbars();
     }
 }
 
@@ -644,6 +710,7 @@ mod tests {
             title: String::new(),
             model: None,
             effort: None,
+            updated_at: None,
         }
     }
 

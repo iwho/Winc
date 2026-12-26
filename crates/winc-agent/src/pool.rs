@@ -849,6 +849,7 @@ mod tests {
             title: String::new(),
             model: None,
             effort: None,
+            updated_at: None,
         }
     }
 

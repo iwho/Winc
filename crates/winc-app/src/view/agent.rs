@@ -394,7 +394,7 @@ fn draw_panel(
     }
     let (x, y) = app.mouse();
     let raw_body = pad_rect(area);
-    // 超过配置的最大宽度（默认 800 逻辑像素）时，仅将正文与输入区水平居中并在两侧留白，顶部 Tab 栏仍保持全宽。
+    // 超过配置的最大宽度（默认 880 逻辑像素）时，仅将正文与输入区水平居中并在两侧留白，顶部 Tab 栏仍保持全宽。
     let body = match app.config.agent_content_max_width() {
         Some(max_w) if raw_body.w > max_w => Rect::new(
             raw_body.x + ((raw_body.w - max_w) * 0.5).floor(),
@@ -940,10 +940,7 @@ fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
             .lines()
             .map(|line| frame.measure_compat(AgentFont::Ui, app.fonts.ui, line))
             .fold(0.0, f32::max);
-        (text_width + 2.0 * pad_x)
-            .ceil()
-            .max(80.0)
-            .min(limit.max(4.0))
+        (text_width + 2.0 * pad_x).ceil().min(limit.max(4.0))
     } else {
         width
     };
@@ -1341,7 +1338,7 @@ impl Actions<'_, '_, '_> {
                 | Hit::ToggleProcess(_)
                 | Hit::Open(_, false)
                 | Hit::OpenUrl(_)
-                | Hit::ChooseSession(_)
+                | Hit::ChooseSession(_, _)
                 | Hit::ChooseModel(_)
                 | Hit::ChooseEffort(_)
                 | Hit::Complete(_)
@@ -1419,14 +1416,89 @@ pub(super) fn tooltip(app: &App) -> Option<(Rect, String)> {
                 Hit::ToggleWorktrees => t!("agent-worktree-tooltip"),
                 Hit::Compact => t!("agent-compact-tooltip"),
                 Hit::RevertAll | Hit::RevertFile(_) => t!("agent-revert-tooltip"),
-                Hit::ForkSession(_) => t!("agent-fork-tooltip"),
-                Hit::StartRenameSession(_) => t!("agent-rename-tooltip"),
-                Hit::ArchiveSession(_) => t!("agent-archive-tooltip"),
+                Hit::ForkSession(_, _) => t!("agent-fork-tooltip"),
+                Hit::StartRenameSession(_, _) => t!("agent-rename-tooltip"),
+                Hit::ArchiveSession(_, _) => t!("agent-archive-tooltip"),
                 Hit::CopyCommand(_) => t!("agent-copy-command"),
                 Hit::CopyCommandOutput(_) => t!("agent-copy-output"),
                 Hit::OpenCommandOutput(_) => t!("agent-open-output"),
                 Hit::RunCommand(_) => t!("agent-run-terminal"),
                 Hit::CopyQuote(_) => t!("agent-copy"),
+                Hit::ToggleTaskDock => t!("agent-toggle-tasks-tooltip"),
+                Hit::ToggleUsagePopover => t!("agent-usage-tooltip"),
+                Hit::Show(Tab::Models) => {
+                    let name = panel
+                        .model()
+                        .map_or(t!("agent-model-tooltip"), |m| m.name.as_str());
+                    return Some((*rect, name.to_owned()));
+                }
+                Hit::TogglePermissions => {
+                    let detail = if panel.backend == Backend::Antigravity
+                        && panel.antigravity_skip_permissions
+                    {
+                        t!("agent-antigravity-skip-permissions-detail")
+                    } else if panel.backend == Backend::Codex {
+                        match panel.permissions {
+                            PermissionMode::Ask => t!("agent-permission-ask-detail"),
+                            PermissionMode::AutoReview => t!("agent-permission-auto-detail"),
+                            PermissionMode::FullAccess => t!("agent-permission-full-detail"),
+                        }
+                    } else {
+                        t!("agent-permission-ask")
+                    };
+                    return Some((*rect, detail.to_owned()));
+                }
+                Hit::ToggleClientPicker => t!("agent-new-session-picker-tooltip"),
+                Hit::CloseSession(_, _) => t!("agent-close-session-tooltip"),
+                Hit::CloseWorkspace(_) => t!("agent-close-workspace-tooltip"),
+                Hit::Follow => t!("agent-follow-tooltip"),
+                Hit::SessionTab(backend, id) => {
+                    let title = panel
+                        .session_tabs()
+                        .into_iter()
+                        .find(|tab| tab.backend == *backend && tab.id == *id)
+                        .map(|tab| tab.title)?;
+                    return Some((*rect, title));
+                }
+                Hit::WorkspaceTab(path) => {
+                    return Some((*rect, path.to_string_lossy().into_owned()));
+                }
+                Hit::Expand(ordinal) => {
+                    let detail = panel.current().and_then(|session| {
+                        let card = session
+                            .transcript
+                            .cards
+                            .get(ordinal.checked_sub(session.transcript.first)?)?;
+                        if !matches!(
+                            card.item.kind,
+                            ItemKind::Read
+                                | ItemKind::Search
+                                | ItemKind::Command
+                                | ItemKind::Test
+                                | ItemKind::FileChange
+                                | ItemKind::Tool
+                                | ItemKind::Subagent
+                        ) {
+                            return None;
+                        }
+                        if card.item.files.len() == 1 {
+                            return Some(card.item.files[0].to_string_lossy().into_owned());
+                        }
+                        if !card.item.files.is_empty() {
+                            return Some(
+                                card.item
+                                    .files
+                                    .iter()
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                            );
+                        }
+                        let text = card.item.text.trim();
+                        (!text.is_empty()).then(|| winc_agent::prefix(text, 512).to_owned())
+                    })?;
+                    return Some((*rect, detail));
+                }
                 _ => return None,
             };
             Some((*rect, label.to_owned()))

@@ -31,6 +31,9 @@ pub enum Backend {
 }
 
 impl Backend {
+    /// All selectable agent backends in display order.
+    pub const ALL: [Self; 4] = [Self::Codex, Self::Claude, Self::Antigravity, Self::OpenCode];
+
     /// Display name used by the backend picker.
     pub const fn name(self) -> &'static str {
         match self {
@@ -432,6 +435,8 @@ pub struct Session {
     pub model: Option<String>,
     /// Reasoning effort stored with the session, when available.
     pub effort: Option<String>,
+    /// Last updated timestamp in UTC Unix epoch seconds, when reported by the provider.
+    pub updated_at: Option<i64>,
 }
 
 /// A model advertised by the provider.
@@ -744,4 +749,127 @@ pub enum Event {
     ElicitationResolved(u64),
     /// A pending elicitation expired past the local deadline.
     ElicitationExpired(u64),
+}
+
+/// Parses a provider timestamp (`updatedAt` / `createdAt`) into UTC Unix epoch seconds.
+///
+/// Accepts Unix timestamps (seconds or milliseconds) as JSON numbers/numeric strings, or
+/// ISO-8601 / RFC3339 strings (`YYYY-MM-DDTHH:MM:SS[.fff](Z|±HH:MM)`).
+pub(crate) fn parse_timestamp_secs(value: &serde_json::Value) -> Option<i64> {
+    if let Some(n) = value.as_i64() {
+        return Some(normalize_epoch_secs(n));
+    }
+    if let Some(n) = value.as_u64() {
+        return i64::try_from(n).ok().map(normalize_epoch_secs);
+    }
+    if let Some(n) = value.as_f64().filter(|n| n.is_finite()) {
+        return Some(normalize_epoch_secs(n as i64));
+    }
+    let text = value.as_str()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Ok(n) = text.parse::<i64>() {
+        return Some(normalize_epoch_secs(n));
+    }
+    parse_rfc3339_secs(text)
+}
+
+fn normalize_epoch_secs(raw: i64) -> i64 {
+    if raw.abs() >= 1_000_000_000_000 {
+        raw / 1_000
+    } else {
+        raw
+    }
+}
+
+fn parse_rfc3339_secs(input: &str) -> Option<i64> {
+    let bytes = input.as_bytes();
+    if bytes.len() < 19 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[13] != b':' || bytes[16] != b':' {
+        return None;
+    }
+    if !matches!(bytes[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    let year: i64 = input.get(0..4)?.parse().ok()?;
+    let month: u32 = input.get(5..7)?.parse().ok()?;
+    let day: u32 = input.get(8..10)?.parse().ok()?;
+    let hour: i64 = input.get(11..13)?.parse().ok()?;
+    let min: i64 = input.get(14..16)?.parse().ok()?;
+    let sec: i64 = input.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    let mut rest = &input[19..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits = after_dot
+            .bytes()
+            .take_while(u8::is_ascii_digit)
+            .count();
+        rest = &after_dot[digits..];
+    }
+    let tz_offset: i64 = if rest.is_empty() || rest.eq_ignore_ascii_case("Z") {
+        0
+    } else {
+        let sign_rest = rest.strip_prefix('+').or_else(|| rest.strip_prefix('-'))?;
+        let sign = if rest.starts_with('-') { -1 } else { 1 };
+        let (hh, mm) = if sign_rest.len() >= 5 && sign_rest.as_bytes()[2] == b':' {
+            (
+                sign_rest.get(0..2)?.parse::<i64>().ok()?,
+                sign_rest.get(3..5)?.parse::<i64>().ok()?,
+            )
+        } else if sign_rest.len() >= 4 {
+            (
+                sign_rest.get(0..2)?.parse::<i64>().ok()?,
+                sign_rest.get(2..4)?.parse::<i64>().ok()?,
+            )
+        } else {
+            return None;
+        };
+        sign * (hh * 3600 + mm * 60)
+    };
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400 + hour * 3600 + min * 60 + sec - tz_offset)
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::parse_timestamp_secs;
+    use serde_json::json;
+
+    #[test]
+    fn parses_unix_and_rfc3339_timestamps() {
+        assert_eq!(parse_timestamp_secs(&json!(1_700_000_000)), Some(1_700_000_000));
+        assert_eq!(
+            parse_timestamp_secs(&json!(1_700_000_000_123_i64)),
+            Some(1_700_000_000)
+        );
+        assert_eq!(
+            parse_timestamp_secs(&json!("1970-01-01T00:00:00Z")),
+            Some(0)
+        );
+        assert_eq!(
+            parse_timestamp_secs(&json!("2026-11-28T08:03:43.456Z")),
+            parse_timestamp_secs(&json!("2026-11-28T16:03:43+08:00"))
+        );
+        assert!(
+            parse_timestamp_secs(&json!("2026-11-28T08:03:43Z"))
+                > parse_timestamp_secs(&json!("2026-11-28T04:58:15Z"))
+        );
+    }
 }

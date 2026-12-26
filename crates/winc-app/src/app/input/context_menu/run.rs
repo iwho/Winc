@@ -1206,6 +1206,11 @@ impl App {
         if let (Some(ws), Some(selection)) = (&mut self.editor.workspace, selection) {
             ws.select_paths(&selection);
         }
-        self.set_focus(Focus::Tree);
+        if self.shell.is_some() {
+            self.notify_shell_file_opened(crate::shell::ShellFileOpenSource::Tools);
+            self.set_focus(Focus::Editor);
+        } else {
+            self.set_focus(Focus::Tree);
+        }
     }
 }

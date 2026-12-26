@@ -216,6 +216,7 @@ impl AcpClient<'_> {
             title,
             model: None,
             effort: None,
+            updated_at: None,
         }
     }
 

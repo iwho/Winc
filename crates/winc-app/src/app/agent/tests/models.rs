@@ -66,6 +66,7 @@ fn multi_attachments_live_at_and_drops() {
                 title: String::new(),
                 model: None,
                 effort: None,
+                updated_at: None,
             },
             Vec::new(),
             None,
@@ -285,6 +286,7 @@ fn codex_remembers_previous_session_model_across_new_resumed_and_reopened_sessio
                 title: "Session 1".into(),
                 model: None,
                 effort: None,
+                updated_at: None,
             },
             Vec::new(),
             None,
@@ -329,6 +331,7 @@ fn codex_remembers_previous_session_model_across_new_resumed_and_reopened_sessio
             title: "Session 2".into(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -365,7 +368,7 @@ fn codex_remembers_previous_session_model_across_new_resumed_and_reopened_sessio
     click(&mut app, &|h| matches!(h, Hit::Show(Tab::History)));
     click(
         &mut app,
-        &|h| matches!(h, Hit::ChooseSession(id) if id == "s1"),
+        &|h| matches!(h, Hit::ChooseSession(_, id) if id == "s1"),
     );
     {
         let panel = app.agent.as_ref().unwrap();
@@ -415,6 +418,7 @@ fn codex_remembers_previous_session_model_across_new_resumed_and_reopened_sessio
             title: String::new(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -438,6 +442,7 @@ fn codex_remembers_previous_session_model_across_new_resumed_and_reopened_sessio
             title: "Historical".into(),
             model: Some("gpt-5".into()),
             effort: Some("high".into()),
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -491,6 +496,7 @@ fn codex_remembers_previous_session_model_across_new_resumed_and_reopened_sessio
                 title: String::new(),
                 model: None,
                 effort: None,
+                updated_at: None,
             },
             Vec::new(),
             None,
@@ -610,6 +616,7 @@ fn acp_remembers_previous_session_model_from_history_switch_mid_session_and_defe
                 title: "Session 1".into(),
                 model: None,
                 effort: None,
+                updated_at: None,
             },
             Vec::new(),
             None,
@@ -665,6 +672,7 @@ fn acp_remembers_previous_session_model_from_history_switch_mid_session_and_defe
                 title: "Past".into(),
                 model: None,
                 effort: None,
+                updated_at: None,
             },
             Vec::new(),
             None,
@@ -695,7 +703,7 @@ fn acp_remembers_previous_session_model_from_history_switch_mid_session_and_defe
     click(&mut app, &|h| matches!(h, Hit::Show(Tab::History)));
     click(
         &mut app,
-        &|h| matches!(h, Hit::ChooseSession(id) if id == "s1"),
+        &|h| matches!(h, Hit::ChooseSession(_, id) if id == "s1"),
     );
     assert_eq!(
         app.state.agent_preferences.get("antigravity"),
@@ -734,6 +742,7 @@ fn acp_remembers_previous_session_model_from_history_switch_mid_session_and_defe
                 title: String::new(),
                 model: None,
                 effort: None,
+                updated_at: None,
             },
             Vec::new(),
             None,

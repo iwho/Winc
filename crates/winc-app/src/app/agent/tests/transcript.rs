@@ -1307,6 +1307,7 @@ fn render_caches_keep_small_overscan_and_evict_on_session_tab_and_panel_hide() {
                 title: "Other".into(),
                 model: None,
                 effort: None,
+                updated_at: None,
             }),
         );
         panel.select("other".into());
@@ -1370,6 +1371,7 @@ fn lru_eviction_unloads_oldest_inactive_sessions_and_enforces_checkpoint_and_pan
             title: id.into(),
             model: None,
             effort: None,
+            updated_at: None,
         });
         conv.transcript.push(Card::new(
             TurnKey {
@@ -2117,12 +2119,6 @@ fn command_card_stays_collapsed_until_clicked_and_supports_copy_scroll_and_open_
             panel
                 .hits
                 .iter()
-                .any(|(_, hit)| matches!(hit, Hit::ToggleCommandFull(i) if *i == ordinal))
-        );
-        assert!(
-            panel
-                .hits
-                .iter()
                 .any(|(_, hit)| matches!(hit, Hit::Open(_, false)))
         );
         max
@@ -2137,6 +2133,17 @@ fn command_card_stays_collapsed_until_clicked_and_supports_copy_scroll_and_open_
         assert!(card.output_scroll < max_scroll);
         assert!(!card.output_follow);
     }
+
+    // Expanding the command card grows the tool box so the footer button is immediately visible.
+    paint(&mut app);
+    assert!(
+        app.agent
+            .as_ref()
+            .unwrap()
+            .hits
+            .iter()
+            .any(|(_, hit)| matches!(hit, Hit::ToggleCommandFull(i) if *i == ordinal))
+    );
 
     // Copying command and ANSI-stripped output updates clipboard and feedback target.
     click_hit(
@@ -2195,10 +2202,21 @@ fn command_card_stays_collapsed_until_clicked_and_supports_copy_scroll_and_open_
     );
 
     // Collapsing full output and clicking the card header returns it to compact single-line state.
+    if let Some((tool_box_rect, _)) = app.agent.as_ref().unwrap().tool_scroll_hits.first().cloned()
+    {
+        assert!(app.scroll_agent(tool_box_rect.x + 4.0, tool_box_rect.y + 4.0, 0.0, 2000.0));
+        paint(&mut app);
+    }
     click_hit(
         &mut app,
         |hit| matches!(hit, Hit::ToggleCommandFull(i) if *i == ordinal),
     );
+    paint(&mut app);
+    if let Some((tool_box_rect, _)) = app.agent.as_ref().unwrap().tool_scroll_hits.first().cloned()
+    {
+        let _ = app.scroll_agent(tool_box_rect.x + 4.0, tool_box_rect.y + 4.0, 0.0, -2000.0);
+        paint(&mut app);
+    }
     click_hit(
         &mut app,
         |hit| matches!(hit, Hit::Expand(i) if *i == ordinal),
@@ -2736,4 +2754,336 @@ fn task_dock_renders_above_composer_and_toggles_open_state() {
     let panel = app.agent.as_ref().unwrap();
     assert!(panel.current().unwrap().task_dock_open);
     assert!((panel.viewport.h - expanded_vp_h).abs() < 1.0);
+}
+
+#[test]
+fn turn_tools_use_single_flat_scrollable_box_capped_at_five_rows() {
+    let (mut app, turn) = test_panel(0);
+    app.config.ui_animations = Some(false);
+    let make_item = |id: &str, kind: ItemKind, text: &str, status: &str| Item {
+        id: id.into(),
+        kind,
+        text: text.into(),
+        output: "out line 1\nout line 2\nout line 3\nout line 4\nout line 5\nout line 6\nout line 7\nout line 8".into(),
+        status: status.into(),
+        files: Vec::new(),
+        file_stats: Vec::new(),
+        cwd: None,
+        exit_code: None,
+        duration_ms: None,
+    };
+    {
+        let panel = app.agent.as_mut().unwrap();
+        panel.event(Event::TurnStarted(None, turn.clone()));
+        panel.event(Event::Item(
+            turn.clone(),
+            make_item("r1", ItemKind::Read, "/repo/src/a/plan.rs", "completed"),
+            true,
+        ));
+        panel.event(Event::Item(
+            turn.clone(),
+            make_item("r2", ItemKind::Read, "/repo/src/b/plan.rs", "completed"),
+            true,
+        ));
+        // Commentary must stay outside the tool box.
+        panel.event(Event::Item(
+            turn.clone(),
+            make_item("m1", ItemKind::Message, "intermediate note", "completed"),
+            true,
+        ));
+        for i in 1..=5 {
+            panel.event(Event::Item(
+                turn.clone(),
+                make_item(
+                    &format!("c{i}"),
+                    ItemKind::Command,
+                    &format!("echo {i}"),
+                    "completed",
+                ),
+                true,
+            ));
+        }
+    }
+    paint(&mut app);
+
+    let (box_rect, c1_ordinal) = {
+        let panel = app.agent.as_ref().unwrap();
+        let chat = &panel.conversations[&turn.session].transcript;
+        let ids: Vec<&str> = chat.cards.iter().map(|c| c.item.id.as_str()).collect();
+        assert_eq!(ids, vec!["r1", "r2", "m1", "c1", "c2", "c3", "c4", "c5"]);
+        // r1 owns the single flat tool box with all 7 tools; m1 stays outside.
+        let info = chat.cards[0].tool_box_head.as_ref().expect("tool box head");
+        assert_eq!(info.members, vec![0, 1, 3, 4, 5, 6, 7]);
+        assert!(!chat.cards[0].in_tool_box);
+        assert!(chat.cards[1].in_tool_box);
+        assert!(chat.cards[2].tool_box_head.is_none() && !chat.cards[2].in_tool_box);
+        assert!(chat.cards[3].in_tool_box);
+        // Duplicate filenames remain disambiguated.
+        assert_eq!(chat.cards[0].short_path.as_deref(), Some("a/plan.rs"));
+        assert_eq!(chat.cards[1].short_path.as_deref(), Some("b/plan.rs"));
+        // Height capped at 5 rows and defaults to showing the latest 5 tools.
+        let expected_h = crate::app::agent::TOOL_BOX_MAX_HEIGHT;
+        let visible_h = chat.cards[0].display_height() - crate::app::agent::PROCESS_ROW;
+        assert!((visible_h - expected_h).abs() < 0.5);
+        let mut scroll = *chat.tool_box_scrolls.get(&turn).expect("tool box scroll");
+        assert!(scroll.follow_bottom);
+        assert!(scroll.max_scroll > 0.0);
+        assert!((scroll.offset - scroll.max_scroll).abs() < 0.5);
+        // 工具框滚动条默认不展现，仅在鼠标滚动时出现。
+        assert_eq!(scroll.scrollbar_opacity(Instant::now(), false), 0.0);
+        assert_eq!(panel.tool_scroll_hits.len(), 1);
+        (panel.tool_scroll_hits[0].0, chat.first + 3)
+    };
+
+    // Scrolling up inside the tool box pauses follow_bottom and reveals its scrollbar.
+    assert!(app.scroll_agent(box_rect.x + 10.0, box_rect.y + 10.0, 0.0, -60.0));
+    paint(&mut app);
+    let mut scroll_after = app.agent.as_ref().unwrap().conversations[&turn.session]
+        .transcript
+        .tool_box_scrolls[&turn];
+    assert!(!scroll_after.follow_bottom);
+    assert!(scroll_after.offset < scroll_after.max_scroll);
+    assert!(scroll_after.scrollbar_opacity(Instant::now(), false) > 0.0);
+    assert_eq!(
+        scroll_after.scrollbar_opacity(Instant::now() + Duration::from_secs(2), false),
+        0.0
+    );
+
+    // Expanding a tool inside the box grows the 5-row box by the card's expanded height,
+    // capped at TOOL_BOX_EXPANDED_MAX_HEIGHT so a single expansion never grows unboundedly.
+    click_hit(&mut app, |h| matches!(h, Hit::Expand(ord) if *ord == c1_ordinal));
+    paint(&mut app);
+    {
+        let chat = &app.agent.as_ref().unwrap().conversations[&turn.session].transcript;
+        let visible_h = chat.cards[0].display_height() - crate::app::agent::PROCESS_ROW;
+        assert!(chat.cards[3].expanded);
+        let extra = (chat.cards[3].height - crate::app::agent::TOOL_BOX_ROW_HEIGHT).max(0.0);
+        assert!(extra > 0.0);
+        let expected = (crate::app::agent::TOOL_BOX_MAX_HEIGHT + extra)
+            .min(crate::app::agent::TOOL_BOX_EXPANDED_MAX_HEIGHT);
+        assert!((visible_h - expected).abs() < 0.5);
+        assert!(visible_h > crate::app::agent::TOOL_BOX_MAX_HEIGHT);
+    }
+
+    // A very tall expanded tool card still respects the upper cap TOOL_BOX_EXPANDED_MAX_HEIGHT.
+    {
+        let panel = app.agent.as_mut().unwrap();
+        let chat = &mut panel.conversations.get_mut(&turn.session).unwrap().transcript;
+        chat.cards[3].item.output = (0..60).map(|i| format!("line {i}\n")).collect();
+        chat.cards[3].show_all_output = true;
+        chat.cards[3].dirty = true;
+        chat.mark_groups_dirty();
+    }
+    paint(&mut app);
+    {
+        let chat = &app.agent.as_ref().unwrap().conversations[&turn.session].transcript;
+        let visible_h = chat.cards[0].display_height() - crate::app::agent::PROCESS_ROW;
+        assert!(
+            chat.cards[3].height - crate::app::agent::TOOL_BOX_ROW_HEIGHT
+                > crate::app::agent::TOOL_BOX_EXPANDED_MAX_EXTRA
+        );
+        assert!((visible_h - crate::app::agent::TOOL_BOX_EXPANDED_MAX_HEIGHT).abs() < 0.5);
+    }
+
+    // Collapsing the expanded tool restores the 5-row height cap.
+    click_hit(&mut app, |h| matches!(h, Hit::Expand(ord) if *ord == c1_ordinal));
+    paint(&mut app);
+    let chat = &app.agent.as_ref().unwrap().conversations[&turn.session].transcript;
+    let visible_h = chat.cards[0].display_height() - crate::app::agent::PROCESS_ROW;
+    assert!(!chat.cards[3].expanded);
+    assert!((visible_h - crate::app::agent::TOOL_BOX_MAX_HEIGHT).abs() < 0.5);
+}
+
+#[test]
+fn short_user_message_bubble_has_no_minimum_width_padding() {
+    let (mut app, turn) = test_panel(0);
+    {
+        let panel = app.agent.as_mut().unwrap();
+        panel.event(Event::TurnStarted(None, turn.clone()));
+        panel.event(Event::Item(
+            turn.clone(),
+            Item {
+                id: "u1".into(),
+                kind: ItemKind::User,
+                text: "可以".into(),
+                output: String::new(),
+                status: "completed".into(),
+                files: Vec::new(),
+                file_stats: Vec::new(),
+                cwd: None,
+                exit_code: None,
+                duration_ms: None,
+            },
+            true,
+        ));
+    }
+    paint(&mut app);
+    let panel = app.agent.as_ref().unwrap();
+    let chat = &panel.conversations[&turn.session].transcript;
+    let user_hits: Vec<_> = panel.text_hits.iter().filter(|h| h.card == chat.first).collect();
+    assert_eq!(
+        user_hits.len(),
+        1,
+        "expected short user message on one line; cards={}, hits={:?}, card0_h={}",
+        chat.cards.len(),
+        panel.text_hits.iter().map(|h| (h.card, h.rect)).collect::<Vec<_>>(),
+        chat.cards[0].height,
+    );
+    let text_w = user_hits[0].rect.w;
+    assert!(
+        text_w > 0.0 && text_w < 50.0,
+        "expected short user bubble text rect width < 50.0 (total bubble < 80.0), got {text_w}"
+    );
+}
+
+#[test]
+fn toggling_tool_box_or_group_cancels_smooth_follow_for_instant_display() {
+    let (mut app, turn) = test_panel(0);
+    let make_item = |id: &str, kind: ItemKind, text: &str, status: &str| Item {
+        id: id.into(),
+        kind,
+        text: text.into(),
+        output: String::new(),
+        status: status.into(),
+        files: Vec::new(),
+        file_stats: Vec::new(),
+        cwd: None,
+        exit_code: None,
+        duration_ms: None,
+    };
+    {
+        let panel = app.agent.as_mut().unwrap();
+        panel.event(Event::TurnStarted(None, turn.clone()));
+        panel.event(Event::Item(
+            turn.clone(),
+            make_item("c1", ItemKind::Command, "echo hi", "completed"),
+            true,
+        ));
+        panel.event(Event::Item(
+            turn.clone(),
+            make_item("c2", ItemKind::Command, "echo bye", "completed"),
+            true,
+        ));
+    }
+    paint(&mut app);
+
+    let c1_ordinal = {
+        let panel = app.agent.as_mut().unwrap();
+        let chat = &mut panel.conversations.get_mut(&turn.session).unwrap().transcript;
+        let idx = chat.cards.iter().position(|c| c.item.id == "c1").unwrap();
+        chat.first + idx
+    };
+
+    {
+        let panel = app.agent.as_mut().unwrap();
+        let chat = &mut panel.conversations.get_mut(&turn.session).unwrap().transcript;
+        chat.follow_smooth = true;
+        chat.follow_animating = true;
+        chat.follow_pos = Some((chat.first, 0.0));
+    }
+    click_hit(&mut app, |h| matches!(h, Hit::Expand(ord) if *ord == c1_ordinal));
+    {
+        let panel = app.agent.as_mut().unwrap();
+        let chat = &mut panel.conversations.get_mut(&turn.session).unwrap().transcript;
+        assert!(!chat.follow_smooth);
+        assert!(!chat.follow_animating);
+        assert!(chat.follow_pos.is_none());
+    }
+    paint(&mut app);
+
+    {
+        let panel = app.agent.as_mut().unwrap();
+        let chat = &mut panel.conversations.get_mut(&turn.session).unwrap().transcript;
+        chat.follow_smooth = true;
+        chat.follow_animating = true;
+        chat.follow_pos = Some((chat.first, 0.0));
+    }
+    click_hit(&mut app, |h| matches!(h, Hit::ToggleProcess(ord) if *ord == c1_ordinal));
+    {
+        let panel = app.agent.as_ref().unwrap();
+        let chat = &panel.conversations[&turn.session].transcript;
+        assert!(!chat.follow_smooth);
+        assert!(!chat.follow_animating);
+        assert!(chat.follow_pos.is_none());
+    }
+}
+
+#[test]
+fn wheel_scrolls_transcript_from_side_margins_of_main_workspace() {
+    let (mut app, turn) = test_panel(0);
+    app.config.agent_content_max_width = Some(300);
+    {
+        let panel = app.agent.as_mut().unwrap();
+        panel.rects.body = Rect::new(0.0, 0.0, 900.0, 420.0);
+        for i in 0..24 {
+            panel.event(Event::Item(
+                turn.clone(),
+                Item {
+                    id: format!("m-{i}"),
+                    kind: ItemKind::Message,
+                    text: format!("Line {i}: padding text to overflow viewport"),
+                    output: String::new(),
+                    status: "completed".into(),
+                    files: Vec::new(),
+                    file_stats: Vec::new(),
+                    cwd: None,
+                    exit_code: None,
+                    duration_ms: None,
+                },
+                true,
+            ));
+        }
+    }
+    paint(&mut app);
+
+    let (left_margin, right_margin, before_anchor) = {
+        let panel = app.agent.as_ref().unwrap();
+        assert!(panel.viewport.x > 50.0, "expected centered viewport with left margin");
+        assert!(
+            panel.rects.body.right() - panel.viewport.right() > 50.0,
+            "expected centered viewport with right margin"
+        );
+        let y = panel.viewport.y + panel.viewport.h * 0.5;
+        let left = (panel.rects.body.x + 8.0, y);
+        let right = (panel.rects.body.right() - 8.0, y);
+        let anchor = panel.conversations[&turn.session].transcript.anchor;
+        (left, right, anchor)
+    };
+    assert!(before_anchor.is_none());
+
+    assert!(app.scroll_agent(left_margin.0, left_margin.1, 0.0, -120.0));
+    paint(&mut app);
+    let after_left = app.agent.as_ref().unwrap().conversations[&turn.session]
+        .transcript
+        .anchor;
+    assert!(after_left.is_some(), "scrolling in left margin should scroll transcript");
+
+    assert!(app.scroll_agent(right_margin.0, right_margin.1, 0.0, -120.0));
+    paint(&mut app);
+    let after_right = app.agent.as_ref().unwrap().conversations[&turn.session]
+        .transcript
+        .anchor;
+    assert!(
+        after_right.unwrap().0 < after_left.unwrap().0
+            || (after_right.unwrap().0 == after_left.unwrap().0
+                && after_right.unwrap().1 < after_left.unwrap().1),
+        "scrolling in right margin should scroll transcript further up"
+    );
+}
+
+#[test]
+fn core_theme_palette_baseline_is_preserved() {
+    let night = &winc_theme::WINC_NIGHT;
+    assert_eq!(night.frame_bg, cpui_render::Color::hex(0x15171C));
+    assert_eq!(night.editor_bg, cpui_render::Color::hex(0x1B1E24));
+    assert_eq!(night.sidebar_bg, cpui_render::Color::hex(0x1B1E24));
+    assert_eq!(night.popup_bg, cpui_render::Color::hex(0x23272E));
+    assert_eq!(night.accent, cpui_render::Color::hex(0x78AEF2));
+    assert_eq!(night.accent_fill, cpui_render::Color::hex(0x3D6FC4));
+
+    let day = &winc_theme::WINC_DAY;
+    assert_eq!(day.frame_bg, cpui_render::Color::hex(0xE9EBEF));
+    assert_eq!(day.editor_bg, cpui_render::Color::hex(0xFBFBFC));
+    assert_eq!(day.sidebar_bg, cpui_render::Color::hex(0xFBFBFC));
+    assert_eq!(day.accent, cpui_render::Color::hex(0x2B66D2));
 }

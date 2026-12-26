@@ -162,6 +162,7 @@ pub struct WincAdeShell {
     visible_worktrees: BTreeMap<PathBuf, Vec<PathBuf>>,
     expanded_worktrees: BTreeSet<PathBuf>,
     wt_menu_project: Option<PathBuf>,
+    wt_client_picker: Option<(PathBuf, PathBuf)>,
     client_picker_open: bool,
     nav_ratio: Option<f32>,
     right_ratio: Option<f32>,
@@ -194,6 +195,8 @@ pub struct WincAdeShell {
     last_agent_rect: Option<Rect>,
     last_editor_rect: Option<Rect>,
     last_tools_rect: Option<Rect>,
+    last_git_branch_rect: Option<Rect>,
+    last_git_panel_cut: f32,
     last_frame_bg: cpui_render::Color,
 }
 
@@ -285,6 +288,7 @@ impl WincAdeShell {
             visible_worktrees,
             expanded_worktrees: BTreeSet::new(),
             wt_menu_project: None,
+            wt_client_picker: None,
             client_picker_open: false,
             nav_ratio,
             right_ratio,
@@ -317,6 +321,8 @@ impl WincAdeShell {
             last_agent_rect: None,
             last_editor_rect: None,
             last_tools_rect: None,
+            last_git_branch_rect: None,
+            last_git_panel_cut: 0.0,
             last_frame_bg: cpui_render::Color::hex(0x161616),
         }
     }
@@ -355,13 +361,14 @@ impl WincAdeShell {
     }
 
     fn sync_layout_rects(&mut self) {
-        let layout = AdeLayout::compute_with_review_ratio(
+        let layout = AdeLayout::compute_with_bottom_cut(
             self.last_layout.bounds,
             self.diff_open,
             self.right_mode,
             self.nav_ratio,
             self.right_ratio,
             self.review_ratio,
+            self.last_git_panel_cut,
         );
         self.last_layout = layout;
         self.last_agent_rect = (layout.main_visible
@@ -617,20 +624,8 @@ impl WincAdeShell {
         (redraw, notices)
     }
 
-    fn cycle_backend(&mut self) {
-        self.backend = match self.backend {
-            Backend::Codex => Backend::Claude,
-            Backend::Claude => Backend::Antigravity,
-            Backend::Antigravity => Backend::OpenCode,
-            Backend::OpenCode => Backend::Codex,
-        };
-    }
-
     fn handle_hit(&mut self, target: HitTarget, ctx: &mut HostContext<'_>) {
         match target {
-            HitTarget::CycleBackend => {
-                self.cycle_backend();
-            }
             HitTarget::AddProject => {
                 ctx.actions.pick_folder = true;
             }
@@ -877,27 +872,62 @@ impl WincAdeShell {
                 );
                 self.focus = FocusTarget::Composer;
             }
-            HitTarget::NewSessionInWorktree(repo, wt) => {
+            HitTarget::ToggleWorktreeClientPicker(repo, wt) => {
+                self.client_picker_open = false;
+                self.wt_menu_project = None;
+                self.bot_menu = None;
+                let target = (repo, wt);
+                if self.wt_client_picker.as_ref() == Some(&target) {
+                    self.wt_client_picker = None;
+                } else {
+                    self.wt_client_picker = Some(target);
+                }
+            }
+            HitTarget::NewSessionInWorktreeWithBackend {
+                repo,
+                worktree,
+                backend,
+            } => {
+                self.wt_client_picker = None;
+                self.client_picker_open = false;
+                self.wt_menu_project = None;
+                self.backend = backend;
+                if self.selected_worktree.as_ref() != Some(&worktree) {
+                    self.selected_diff_file = None;
+                    self.diff_scroll = 0.0;
+                }
                 self.selected_project = Some(repo.clone());
-                self.selected_worktree = Some(wt.clone());
+                self.selected_worktree = Some(worktree.clone());
+                self.ensure_visible_worktree(&repo, &worktree);
+                self.save_visible_worktrees(&repo);
+                self.save_ui_prefs();
                 self.active_bot_session = None;
                 self.view = MainView::Session;
                 self.focus = FocusTarget::None;
                 self.exit_review_or_editor(ctx);
                 ctx.actions.agent_action = Some(ShellAgentAction::NewSession {
-                    path: wt,
-                    backend_key: self.backend.key().to_owned(),
+                    path: worktree.clone(),
+                    backend_key: backend.key().to_owned(),
                     system_prompt: None,
                     memory_scope: None,
                     memory_enabled: None,
                 });
+                self.send_cmd(
+                    RuntimeCommand::LoadDiffFiles {
+                        root: worktree,
+                        base_ref: None,
+                    },
+                    ctx,
+                );
             }
             HitTarget::ToggleClientPicker => {
                 self.client_picker_open = !self.client_picker_open;
+                self.wt_client_picker = None;
                 self.wt_menu_project = None;
             }
             HitTarget::NewSessionWithBackend(backend) => {
                 self.client_picker_open = false;
+                self.wt_client_picker = None;
                 self.backend = backend;
                 let Some(project_root) = self.selected_project.clone() else {
                     ctx.actions
@@ -925,10 +955,12 @@ impl WincAdeShell {
             }
             HitTarget::ClosePopovers => {
                 self.client_picker_open = false;
+                self.wt_client_picker = None;
                 self.wt_menu_project = None;
             }
             HitTarget::ToggleWorktreeMenu(repo) => {
                 self.client_picker_open = false;
+                self.wt_client_picker = None;
                 if self.wt_menu_project.as_ref() == Some(&repo) {
                     self.wt_menu_project = None;
                 } else {
@@ -1000,6 +1032,23 @@ impl WincAdeShell {
             HitTarget::OpenHarnessSettings => {
                 ctx.actions.open_harness_settings = true;
             }
+            HitTarget::ToggleEditorLock => {
+                ctx.actions.toggle_editor_lock = true;
+            }
+            HitTarget::ToggleGitBranchPicker => {
+                self.client_picker_open = false;
+                self.wt_client_picker = None;
+                self.wt_menu_project = None;
+                self.bot_menu = None;
+                ctx.actions.toggle_git_branch_picker = self.last_git_branch_rect;
+            }
+            HitTarget::ToggleGitPanel => {
+                self.client_picker_open = false;
+                self.wt_client_picker = None;
+                self.wt_menu_project = None;
+                self.bot_menu = None;
+                ctx.actions.toggle_git_panel = true;
+            }
             HitTarget::SelectView(view) => {
                 self.view = view;
                 self.main_scroll = 0.0;
@@ -1066,6 +1115,7 @@ impl WincAdeShell {
             HitTarget::SelectWorktree(repo, path) => {
                 self.active_bot_session = None;
                 self.wt_menu_project = None;
+                self.wt_client_picker = None;
                 self.client_picker_open = false;
                 self.selected_project = Some(repo.clone());
                 self.selected_worktree = Some(path.clone());
@@ -1096,6 +1146,13 @@ impl WincAdeShell {
             }
             HitTarget::ConfirmRemoveWorktree { repo, path, force } => {
                 self.pending_remove = None;
+                if self
+                    .wt_client_picker
+                    .as_ref()
+                    .is_some_and(|(_, wt)| wt == &path)
+                {
+                    self.wt_client_picker = None;
+                }
                 if self.selected_worktree.as_ref() == Some(&path) {
                     self.selected_worktree = Some(repo.clone());
                 }
@@ -1106,6 +1163,7 @@ impl WincAdeShell {
             }
             HitTarget::SelectSession(session_id) => {
                 self.active_bot_session = None;
+                self.wt_client_picker = None;
                 self.client_picker_open = false;
                 let mut open_wt = None;
                 if let Some(s) = self.snapshot.sessions.iter().find(|s| s.id == session_id) {
@@ -1137,6 +1195,7 @@ impl WincAdeShell {
                 session_id,
             } => {
                 self.active_bot_session = None;
+                self.wt_client_picker = None;
                 self.client_picker_open = false;
                 self.selected_worktree = Some(worktree.clone());
                 self.view = MainView::Session;
@@ -1420,8 +1479,12 @@ impl WincAdeShell {
                 ctx.actions.request_redraw = true;
                 return EventFlow::Handled;
             }
-            if self.client_picker_open || self.wt_menu_project.is_some() {
+            if self.client_picker_open
+                || self.wt_client_picker.is_some()
+                || self.wt_menu_project.is_some()
+            {
                 self.client_picker_open = false;
+                self.wt_client_picker = None;
                 self.wt_menu_project = None;
                 ctx.actions.request_redraw = true;
                 return EventFlow::Handled;
@@ -1483,8 +1546,17 @@ impl WincAdeShell {
 
         match &event.logical_key {
             Key::Named(NamedKey::Enter) => {
-                if self.focus == FocusTarget::BotName || self.focus == FocusTarget::BotPrompt {
+                if self.focus == FocusTarget::BotName {
                     self.confirm_create_bot(ctx);
+                    return EventFlow::Handled;
+                }
+                if self.focus == FocusTarget::BotPrompt {
+                    if ctrl {
+                        self.confirm_create_bot(ctx);
+                    } else if let Some(modal) = self.bot_modal.as_mut() {
+                        modal.prompt.insert("\n");
+                        ctx.actions.request_redraw = true;
+                    }
                     return EventFlow::Handled;
                 }
                 if self.focus == FocusTarget::Composer {
@@ -1746,7 +1818,7 @@ impl ShellHost for WincAdeShell {
                         return EventFlow::Handled;
                     }
                 }
-                if self.bot_menu.take().is_some() {
+                if self.bot_menu.take().is_some() || self.wt_client_picker.take().is_some() {
                     ctx.actions.request_redraw = true;
                 }
                 EventFlow::PassToHost
@@ -1767,9 +1839,14 @@ impl ShellHost for WincAdeShell {
                     self.handle_hit(target, ctx);
                     return EventFlow::Handled;
                 }
-                if self.focus != FocusTarget::None || self.client_picker_open || self.wt_menu_project.is_some() {
+                if self.focus != FocusTarget::None
+                    || self.client_picker_open
+                    || self.wt_client_picker.is_some()
+                    || self.wt_menu_project.is_some()
+                {
                     self.focus = FocusTarget::None;
                     self.client_picker_open = false;
+                    self.wt_client_picker = None;
                     self.wt_menu_project = None;
                     self.ime_preedit = None;
                     ctx.actions.request_redraw = true;
@@ -1875,6 +1952,7 @@ impl ShellHost for WincAdeShell {
             agent_rect: self.last_agent_rect,
             editor_rect: self.last_editor_rect,
             tools_rect: self.last_tools_rect,
+            git_branch_rect: self.last_git_branch_rect,
             capturing_pointer: self.dragging_divider.is_some(),
         }
     }
@@ -1882,16 +1960,18 @@ impl ShellHost for WincAdeShell {
     fn draw(&mut self, ctx: &mut HostContext<'_>, frame: &mut Frame<'_>, bounds: Rect) {
         self.scale_factor = ctx.scale_factor;
         self.last_frame_bg = ctx.palette.frame_bg;
+        self.last_git_panel_cut = ctx.git.panel_cut;
 
         self.sync_agent_tabs(ctx.agent_sessions);
         let display_sessions = self.build_display_sessions(ctx.agent_sessions);
-        let layout = AdeLayout::compute_with_review_ratio(
+        let layout = AdeLayout::compute_with_bottom_cut(
             bounds,
             self.diff_open,
             self.right_mode,
             self.nav_ratio,
             self.right_ratio,
             self.review_ratio,
+            self.last_git_panel_cut,
         );
         self.last_layout = layout;
         let state = DrawState {
@@ -1926,6 +2006,10 @@ impl ShellHost for WincAdeShell {
             wt_input_project: self.wt_input_project.as_ref(),
             visible_worktrees: &self.visible_worktrees,
             wt_menu_project: self.wt_menu_project.as_ref(),
+            wt_client_picker: self
+                .wt_client_picker
+                .as_ref()
+                .map(|(repo, wt)| (repo.as_path(), wt.as_path())),
             client_picker_open: self.client_picker_open,
             bot_modal: self.bot_modal.as_ref().map(|m| BotModalState {
                 editing: m.editing_bot_id.is_some(),
@@ -1945,6 +2029,8 @@ impl ShellHost for WincAdeShell {
             active_divider: self.dragging_divider.or(self.hover_divider),
             mount_real_agent: true,
             right_mode: self.right_mode,
+            editor_lock: ctx.editor_lock,
+            git: &ctx.git,
             agent_sessions: &display_sessions,
             now_secs: now_secs(),
         };
@@ -1956,6 +2042,7 @@ impl ShellHost for WincAdeShell {
         self.last_agent_rect = out.agent_rect;
         self.last_editor_rect = out.editor_rect;
         self.last_tools_rect = out.tools_rect;
+        self.last_git_branch_rect = out.git_branch_rect;
         self.nav_max_scroll = out.nav_max_scroll;
         self.main_max_scroll = out.main_max_scroll;
         self.diff_max_scroll = out.diff_max_scroll;
@@ -2070,6 +2157,37 @@ mod tests {
         assert!(!full.main_visible);
         assert!(full.review.is_some());
         assert!(full.diff.is_some());
+    }
+
+    #[test]
+    fn bottom_cut_shrinks_all_top_cards_above_status_bar() {
+        let bounds = Rect::new(0.0, 0.0, 1440.0, 900.0);
+        let base = AdeLayout::compute_with_bottom_cut(
+            bounds,
+            true,
+            RightPaneMode::Tools,
+            None,
+            None,
+            None,
+            0.0,
+        );
+        let cut = 346.0;
+        let docked = AdeLayout::compute_with_bottom_cut(
+            bounds,
+            true,
+            RightPaneMode::Tools,
+            None,
+            None,
+            None,
+            cut,
+        );
+        assert_eq!(docked.status_bar, base.status_bar);
+        assert!((base.nav.h - docked.nav.h - cut).abs() < 0.01);
+        assert!((base.main.h - docked.main.h - cut).abs() < 0.01);
+        let base_tools = base.diff.expect("base tools");
+        let docked_tools = docked.diff.expect("docked tools");
+        assert!((base_tools.h - docked_tools.h - cut).abs() < 0.01);
+        assert!((docked.status_bar.y - docked.main.bottom() - cut).abs() < 0.01);
     }
 
     #[test]

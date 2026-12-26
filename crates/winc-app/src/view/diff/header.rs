@@ -168,7 +168,15 @@ pub(super) fn draw_header(
     // 按钮左侧为增删行数，再往左为当前处序号和总处数；图片差异显示图片尺寸的变化。
     right -= 10.0;
     if view.is_identical() {
-        let text = t!("editor-diff-identical");
+        let loading = app
+            .editor
+            .active()
+            .is_some_and(|doc| app.is_diff_loading(doc.id));
+        let text = if loading {
+            t!("git-log-loading")
+        } else {
+            t!("editor-diff-identical")
+        };
         let w = frame.measure(Font::ui(app.fonts.ui_small), text);
         right -= w;
         ui_text_small(frame, app, right, header, text, p.text_muted, header);

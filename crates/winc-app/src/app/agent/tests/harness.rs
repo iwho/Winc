@@ -72,6 +72,7 @@ fn setup_panel(
         title: String::new(),
         model: None,
         effort: None,
+        updated_at: None,
     });
     conv.loaded = true;
     panel.conversations.insert("sess-1".into(), conv);
@@ -503,6 +504,7 @@ fn bot_system_prompt_injects_only_on_first_turn_without_mutating_user_text() {
                 title: String::new(),
                 model: None,
                 effort: None,
+                updated_at: None,
             },
             Vec::new(),
             None,
@@ -593,6 +595,7 @@ fn bot_system_prompt_not_injected_on_resumed_session_with_history() {
                 title: "旧会话".into(),
                 model: None,
                 effort: None,
+                updated_at: None,
             },
             vec![winc_agent::Turn {
                 key: old_turn,

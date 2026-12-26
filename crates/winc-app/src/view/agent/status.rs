@@ -356,7 +356,7 @@ pub(super) fn draw_usage_popover(
 
     // 标题行：「上下文」 + token 用量（如 372.8k/1M (36%)）
     let header = Rect::new(inner_x, cy, inner_w, header_h);
-    let title = "上下文";
+    let title = t!("agent-context-title");
     ui_text(frame, app, header.x, header, title, p.text, card);
     if let Some((label, _)) = &summary {
         let lw = frame.measure_compat(AgentFont::Ui, app.fonts.ui_small, label);
@@ -394,9 +394,9 @@ pub(super) fn draw_usage_popover(
     cy += bar_h + 10.0;
 
     let hint = if summary.is_some() {
-        "根据上一次响应的估算值"
+        t!("agent-context-hint")
     } else {
-        "尚无上下文用量数据"
+        t!("agent-context-empty")
     };
     let hint_rect = Rect::new(inner_x, cy, inner_w, hint_h);
     ui_text_small(frame, app, hint_rect.x, hint_rect, hint, p.text_dim, card);
@@ -589,7 +589,7 @@ pub(super) fn draw_status(
             frame,
             hits: &mut panel.hits,
         }
-        .button(stop, action_label, action_hit, false, true);
+        .button(stop.inset(1.0, 1.0), action_label, action_hit, false, true);
     }
     top
 }

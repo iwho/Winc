@@ -28,13 +28,13 @@ const BODY_LINE: f32 = 1.6;
 /// 标题行高系数。
 const HEADING_LINE: f32 = 1.35;
 /// 代码块外框圆角半径（逻辑像素）。
-const CODE_RADIUS: f32 = 7.0;
+const CODE_RADIUS: f32 = 8.0;
 /// 代码块顶部语言与复制栏高度（逻辑像素）。
-const CODE_HEADER: f32 = 26.0;
+const CODE_HEADER: f32 = 28.0;
 /// 代码块正文水平内边距（逻辑像素）。
 const CODE_PAD_X: f32 = 12.0;
 /// 代码块正文垂直内边距（逻辑像素）。
-const CODE_PAD_Y: f32 = 10.0;
+const CODE_PAD_Y: f32 = 12.0;
 /// 行内代码圆角半径（逻辑像素）。
 const INLINE_CODE_RADIUS: f32 = 4.0;
 

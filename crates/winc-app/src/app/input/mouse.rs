@@ -214,10 +214,11 @@ impl App {
                     (-(p.x as f32) / scale, -(p.y as f32) / scale)
                 }
             };
-            let (dx, dy) = if self
-                .agent_panel_at(x, y)
-                .is_some_and(|panel| panel.viewport.contains(x, y))
-            {
+            let (dx, dy) = if self.agent_panel_at(x, y).is_some_and(|panel| {
+                panel.viewport.h > 0.0
+                    && !panel.queue_viewport.contains(x, y)
+                    && !panel.field.view.area.contains(x, y)
+            }) {
                 self.lock_wheel_direction(dx, dy, matches!(delta, MouseScrollDelta::PixelDelta(_)))
             } else {
                 (dx, dy)

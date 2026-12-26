@@ -21,8 +21,8 @@ pub(super) fn draw_session_tabs(
     panel: &mut Panel,
     area: Rect,
 ) -> Option<Rect> {
-    const MAX_SESSION_TAB_W: f32 = 180.0;
-    const MIN_SESSION_TAB_W: f32 = 64.0;
+    const MAX_SESSION_TAB_W: f32 = 220.0;
+    const MIN_SESSION_TAB_W: f32 = 72.0;
     const ICON_W: f32 = 20.0;
 
     if area.w <= BUTTON_SMALL || area.h <= 0.0 {

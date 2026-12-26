@@ -250,6 +250,9 @@ impl App {
                         self.cancel_conflict_preview(&path);
                     }
                     self.open_path(&path);
+                    if self.shell.is_some() {
+                        self.notify_shell_file_opened(crate::shell::ShellFileOpenSource::Tools);
+                    }
                     self.set_focus(Focus::Editor);
                 } else {
                     // 勾选式且存在自定义变更列表时，按住拖动可将文件移至其他列表；
@@ -281,6 +284,9 @@ impl App {
                 };
                 if self.may_be_file(&path) {
                     self.open_path(&path);
+                    if self.shell.is_some() {
+                        self.notify_shell_file_opened(crate::shell::ShellFileOpenSource::Tools);
+                    }
                     self.set_focus(Focus::Editor);
                 } else {
                     self.flash(t!("git-commit-open-deleted"));

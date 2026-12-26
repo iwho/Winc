@@ -8,6 +8,7 @@ mod attachments;
 mod composer;
 mod editor;
 mod events;
+pub(crate) mod execution;
 mod follow_up;
 pub(crate) mod harness;
 mod heights;
@@ -45,6 +46,17 @@ const PARKED_PROVIDER_GRACE: Duration = Duration::from_secs(30);
 const SHELL_PARKED_PROVIDER_GRACE: Duration = Duration::from_secs(30 * 60);
 
 pub(crate) const PROCESS_ROW: f32 = 28.0;
+/// 统一工具滚动列表内单条收起工具行的默认高度（标题行 + 行间距）。
+pub(crate) const TOOL_BOX_ROW_HEIGHT: f32 = winc_theme::TREE_ROW + winc_theme::BUTTON_GAP;
+/// 执行过程内统一工具滚动列表默认最多展示的工具行数。
+pub(crate) const TOOL_BOX_MAX_ROWS: usize = 5;
+/// 执行过程内统一工具滚动列表收起状态的最大高度（5 行工具 + 行间距）。
+pub(crate) const TOOL_BOX_MAX_HEIGHT: f32 = TOOL_BOX_MAX_ROWS as f32 * TOOL_BOX_ROW_HEIGHT;
+/// 工具框内有工具卡片展开时，允许在 5 行基础高度上额外增加的高度上限，避免一次撑开过多。
+pub(crate) const TOOL_BOX_EXPANDED_MAX_EXTRA: f32 = 280.0;
+/// 工具框在展开工具卡片时的总高度上限。
+pub(crate) const TOOL_BOX_EXPANDED_MAX_HEIGHT: f32 =
+    TOOL_BOX_MAX_HEIGHT + TOOL_BOX_EXPANDED_MAX_EXTRA;
 const PROCESS_COLLAPSE: Duration = Duration::from_millis(300);
 
 mod panel;
@@ -199,7 +211,9 @@ impl App {
     /// 实际有没有画出来：关掉 Agent 模块、把 Git 面板放到最大，或窗口窄到放不下时，审阅锁都
     /// 应当解除，否则没有侧边栏的工作区仍会无法编辑。
     pub(in crate::app) fn sync_agent_guard(&mut self) {
-        let visible = self.agent_enabled() && self.agent_rects().body.w > 0.0;
+        // ADE 外壳模式下审阅区与编辑器有各自独立的只读/读写模式，不再因 Agent 面板可见而强制锁死编辑器与文件树。
+        let visible =
+            self.shell.is_none() && self.agent_enabled() && self.agent_rects().body.w > 0.0;
         let locked = self.config.agent_read_only_while_open.unwrap_or(true) && visible;
         let Some(panel) = &mut self.agent else {
             return;
@@ -694,33 +708,33 @@ impl App {
             self.restore_agent_context(&worktree, template);
         }
         let panel = self.agent.get_or_insert_with(|| Box::new(Panel::new()));
-        let backend_changed = requested_backend.is_some_and(|b| panel.backend != b);
-        if let Some(backend) = requested_backend {
-            panel.backend = backend;
-        }
         let root_mismatch = panel.workspace_root.as_ref() != Some(&worktree);
         panel.workspace_root = Some(worktree.clone());
         panel.selected_worktree = Some(worktree.clone());
         panel.standalone = false;
         panel.shown = true;
+        panel.auto_create_session = false;
         panel.permissions = self.state.agent_permissions;
-        panel.memory_scope = memory_scope;
+        panel.memory_scope = memory_scope.clone();
         panel.memory_enabled = memory_enabled.unwrap_or(true);
         panel.apply_saved_preferences(&self.state);
-        let needs_connect = root_mismatch || backend_changed || panel.provider.is_none();
-        // 先立即初始化乐观会话 Tab，再启动连接；切换回已保活工作树时直接秒开，绝不重连。
-        if needs_connect
-            && panel.conversations.is_empty()
-            && !panel.pending_new_session
-            && !panel.opening.is_some_and(|o| o.is_new)
+        // 若已有会话或停放后端，切换后端必须走 choose_agent_backend 正确换入/换出停放面板，
+        // 避免直接覆盖 panel.backend 导致会话列表错配或误触发新建会话。
+        let has_sessions = !panel.conversations.is_empty() || !panel.parked_backends.is_empty();
+        let mut backend_changed_in_place = false;
+        let mut switched_via_park = false;
+        if let Some(backend) = requested_backend
+            && panel.backend != backend
         {
-            panel.selected = None;
-            panel.pending_session_order = Some(next_global_session_order());
-            panel.pending_system_prompt = system_prompt.filter(|s| !s.trim().is_empty());
-            panel.pending_new_session = true;
+            if has_sessions {
+                switched_via_park = true;
+            } else {
+                panel.backend = backend;
+                backend_changed_in_place = true;
+            }
         }
         // 先同步经典 Winc 右侧功能栏（文件树 / 全局搜索 / Git 提交）到当前工作树，
-        // 确保后续 connect_agent 看到的是目标工作树而非上一个工作树。
+        // 确保后续 connect_agent / choose_agent_backend 看到的是目标工作树而非上一个工作树。
         if self.editor.workspace.as_ref().map(|w| w.root.as_path()) != Some(worktree.as_path()) {
             self.register_exclude(&worktree);
             let opened = match self.link.proxy {
@@ -733,6 +747,38 @@ impl App {
                 self.panels.sidebar.visible = true;
             }
         }
+        if switched_via_park {
+            let backend = requested_backend.expect("checked above");
+            self.choose_agent_backend(backend);
+            if let Some(panel) = self.agent.as_mut() {
+                panel.workspace_root = Some(worktree.clone());
+                panel.selected_worktree = Some(worktree.clone());
+                panel.standalone = false;
+                panel.shown = true;
+                panel.auto_create_session = false;
+                panel.permissions = self.state.agent_permissions;
+                panel.memory_scope = memory_scope;
+                panel.memory_enabled = memory_enabled.unwrap_or(true);
+                panel.apply_saved_preferences(&self.state);
+            }
+        }
+        let panel = self.agent.as_mut().expect("active agent");
+        if panel.conversations.is_empty()
+            && panel
+                .parked_backends
+                .values()
+                .all(|parked| parked.conversations.is_empty())
+            && !panel.pending_new_session
+            && !panel.opening.is_some_and(|o| o.is_new)
+            && let Some(prompt) = system_prompt.filter(|s| !s.trim().is_empty())
+        {
+            panel.pending_system_prompt = Some(prompt);
+        }
+        let needs_connect = if switched_via_park {
+            false
+        } else {
+            root_mismatch || backend_changed_in_place || panel.provider.is_none()
+        };
         if needs_connect {
             self.connect_agent();
         }
@@ -819,6 +865,7 @@ impl App {
         panel.selected_worktree = Some(worktree.clone());
         panel.standalone = false;
         panel.shown = true;
+        panel.auto_create_session = false;
         panel.pending_new_session = false;
         panel.pending_session_order = None;
         panel.permissions = self.state.agent_permissions;
@@ -842,6 +889,7 @@ impl App {
                     p.selected_worktree = Some(worktree.clone());
                     p.standalone = false;
                     p.shown = true;
+                    p.auto_create_session = false;
                     Box::new(p)
                 });
                 &mut **entry
@@ -853,6 +901,7 @@ impl App {
                 title: tab.title.clone(),
                 model: None,
                 effort: None,
+                updated_at: None,
             };
             let mut conv = Conversation::new(session);
             conv.loaded = false;
@@ -958,7 +1007,12 @@ impl App {
             panel.pending_retry = None;
             panel.client_picker_open = false;
             panel.pending_new_session = false;
-            if panel.connection != Connection::Ready && panel.conversations.contains_key(&session_id) {
+            panel.show_tab(Tab::Chat);
+            if session_id.starts_with("__pending__:") {
+                panel.selected = None;
+            } else if panel.connection != Connection::Ready
+                && panel.conversations.contains_key(&session_id)
+            {
                 panel.selected = Some(session_id);
             } else {
                 panel.choose(session_id);
@@ -991,6 +1045,7 @@ impl App {
                 memory_enabled,
             );
             if let Some(panel) = &mut self.agent {
+                panel.pending_session_order = Some(next_global_session_order());
                 panel.pending_system_prompt = cleaned_prompt;
                 if panel.connection == Connection::Ready {
                     panel.pending_retry = None;
@@ -1295,9 +1350,9 @@ impl App {
         let (scrollbar_wake, scrollbar_redraw) = {
             let panel = self.agent.as_mut()?;
             if panel.shown {
-                panel.scrollbar.tick(now, animations_on)
+                panel.tick_scrollbars(now, animations_on)
             } else {
-                panel.scrollbar.hide();
+                panel.hide_all_scrollbars();
                 (None, false)
             }
         };
@@ -1408,6 +1463,7 @@ impl App {
             panel.shown
                 && (panel.copied.is_some()
                     || panel.scrollbar_animating(now)
+                    || (panel.tab == Tab::History && panel.history_loading())
                     || (panel.tab == Tab::Chat
                         && panel.approval().is_none()
                         && panel.elicitation().is_none()
@@ -1530,9 +1586,9 @@ impl App {
             panel.send_queued(&id, 0, false);
         }
         panel.limit_transcripts();
-        // ADE 模式下允许同一工作区多个后端会话并行流式输出，同步排空停放后端事件。
+        // 同步排空停放后端事件：既支持 ADE 多客户端并行流式输出，也支持后台静默拉取跨客户端历史会话。
         let mut parked_redraw = false;
-        if in_shell {
+        if in_shell || !panel.parked_backends.is_empty() {
             for parked in panel.parked_backends.values_mut() {
                 let Some(provider) = parked.provider.as_mut() else {
                     continue;
@@ -1716,7 +1772,7 @@ impl App {
                 let panel = self.agent.as_mut().expect("active agent");
                 panel.field.set_text("");
                 panel.completion = composer::Completion::default();
-                panel.show_tab(Tab::History);
+                self.open_agent_history();
                 true
             }
             "/diff" if rest.is_empty() && panel.current().is_some() => {
@@ -2069,7 +2125,9 @@ impl App {
         {
             if !matches!(
                 hit,
-                Hit::HistorySearchFocus | Hit::HistoryRenameFocus | Hit::StartRenameSession(_)
+                Hit::HistorySearchFocus
+                    | Hit::HistoryRenameFocus
+                    | Hit::StartRenameSession(_, _)
             ) {
                 panel.clear_history_focus();
             }
@@ -2318,16 +2376,44 @@ impl App {
                 }
                 Hit::Expand(index) => {
                     panel.selection = None;
-                    if let Some(chat) = panel.transcript()
-                        && let Some(card) = chat.card_mut(index)
-                    {
-                        card.expanded = !card.expanded;
-                        card.dirty = true;
-                        if card.expanded && card.is_command_card() {
-                            card.output_follow = true;
+                    if let Some(chat) = panel.transcript() {
+                        let mut reveal_in_box: Option<(TurnKey, f32)> = None;
+                        if let Some(card) = chat.card_mut(index) {
+                            card.expanded = !card.expanded;
+                            card.dirty = true;
+                            if card.expanded && card.is_command_card() {
+                                card.output_follow = true;
+                            }
+                            if card.item.kind == ItemKind::User {
+                                chat.anchor = Some((index, 0.0));
+                            } else if card.expanded && (card.in_tool_box || card.tool_box_head.is_some()) {
+                                let turn = card.turn.clone();
+                                let rel = index.saturating_sub(chat.first);
+                                let mut top = 0.0_f32;
+                                let row_default = winc_theme::TREE_ROW + winc_theme::BUTTON_GAP;
+                                if let Some(head) = chat
+                                    .cards
+                                    .iter()
+                                    .find(|c| c.turn == turn && c.tool_box_head.is_some())
+                                    && let Some(info) = &head.tool_box_head
+                                {
+                                    for &m in &info.members {
+                                        if m == rel {
+                                            break;
+                                        }
+                                        let h = chat.cards[m].height;
+                                        top += if h > 0.0 { h } else { row_default };
+                                    }
+                                    reveal_in_box = Some((turn, top));
+                                }
+                            }
+                            chat.mark_groups_dirty();
+                            chat.reset_follow_state();
                         }
-                        if card.item.kind == ItemKind::User {
-                            chat.anchor = Some((index, 0.0));
+                        if let Some((turn, top)) = reveal_in_box {
+                            let scroll = chat.tool_box_scrolls.entry(turn).or_default();
+                            scroll.offset = top;
+                            scroll.follow_bottom = false;
                         }
                     }
                 }
@@ -2355,6 +2441,7 @@ impl App {
                     {
                         card.process_expanded = Some(!summary.expanded);
                         chat.mark_processes_dirty();
+                        chat.reset_follow_state();
                     }
                 }
                 Hit::DragTableScrollbar(target, scale) => {
@@ -2388,23 +2475,30 @@ impl App {
                     panel.clear_history_filter();
                     self.focus = Focus::Agent;
                 }
+                Hit::HistoryBackendFilter(filter) => {
+                    panel.history_ui.backend_filter = filter;
+                    panel.scroll = 0.0;
+                    if let Some(backend) = filter {
+                        self.fetch_all_agent_histories(Some(backend));
+                    }
+                }
                 Hit::HistoryRenameFocus => {
                     self.focus = Focus::Agent;
                     self.click_field(x, y);
                 }
-                Hit::StartRenameSession(id) => {
-                    panel.start_rename_session(id);
+                Hit::StartRenameSession(backend, id) => {
+                    panel.start_rename_session_for(backend, id);
                     self.focus = Focus::Agent;
                 }
-                Hit::ArchiveSession(id) => {
-                    if panel.pending(&id) {
+                Hit::ArchiveSession(backend, id) => {
+                    if panel.pending_for(backend, &id) {
                         self.flash(t!("agent-archive-busy"));
                     } else {
-                        panel.archive_session(id);
+                        panel.archive_session_for(backend, id);
                     }
                 }
-                Hit::ForkSession(id) => {
-                    panel.fork_session(id);
+                Hit::ForkSession(backend, id) => {
+                    self.fork_agent_history_session(backend, id);
                 }
                 Hit::TogglePermissions => {
                     panel.worktree_open = false;
@@ -2460,10 +2554,15 @@ impl App {
                 Hit::ElicitDecline => panel.respond_elicitation(ElicitationResponse::Decline),
                 Hit::ElicitCancel => panel.respond_elicitation(ElicitationResponse::Cancel),
                 Hit::ChooseBackend(backend) => self.choose_agent_backend(backend),
-                Hit::Show(tab) => panel.show_tab(if panel.tab == tab { Tab::Chat } else { tab }),
-                Hit::ChooseSession(id) => {
-                    panel.pending_retry = None;
-                    panel.choose(id);
+                Hit::Show(tab) => {
+                    if tab == Tab::History && panel.tab != Tab::History {
+                        self.open_agent_history();
+                    } else {
+                        panel.show_tab(if panel.tab == tab { Tab::Chat } else { tab });
+                    }
+                }
+                Hit::ChooseSession(backend, id) => {
+                    self.open_agent_history_session(backend, id);
                 }
                 Hit::ChooseModel(id) => panel.choose_model(id),
                 Hit::ChooseEffort(effort) => panel.choose_effort(effort),
@@ -2736,6 +2835,7 @@ impl App {
         next.worktree_creating = panel.worktree_creating;
         next.worktree_open = false;
         next.client_picker_open = false;
+        next.auto_create_session = panel.auto_create_session;
         next.show_tab(Tab::Chat);
         panel.show_tab(Tab::Chat);
         let mut old = std::mem::replace(panel, next);
@@ -2760,6 +2860,214 @@ impl App {
             self.poll_agent();
         }
         self.request_redraw();
+    }
+
+    /// 打开历史会话视图，并并行刷新/后台探测当前工作区下所有可用客户端的历史记录。
+    pub(super) fn open_agent_history(&mut self) {
+        if let Some(panel) = self.agent.as_mut() {
+            panel.show_tab(Tab::History);
+        }
+        self.fetch_all_agent_histories(None);
+        self.request_redraw();
+    }
+
+    /// 在后台静默连接当前工作区下尚未连接的客户端并拉取第一页历史会话（未安装或连接失败时静默跳过）。
+    fn fetch_all_agent_histories(&mut self, retry_backend: Option<Backend>) {
+        let Some(panel) = self.agent.as_ref() else {
+            return;
+        };
+        let active_backend = panel.backend;
+        let standalone = panel.standalone;
+        let workspace_root = panel.workspace_root.clone();
+        let selected_worktree = panel.selected_worktree.clone();
+        let git_repo = panel.git_repo.clone();
+        let worktrees = panel.worktrees.clone();
+        let active_root = panel.root.clone();
+        let shown = panel.shown;
+        let width = panel.width;
+        let maximized = panel.maximized;
+        let rects = panel.rects;
+        let plan_only = panel.plan_only;
+        let auto_create_session = false;
+        let executable = self.config.agent_executable.as_deref().map(PathBuf::from);
+        let permissions = self.state.agent_permissions;
+        let in_shell = self.shell.is_some();
+
+        for backend in Backend::ALL {
+            if backend == active_backend {
+                if retry_backend == Some(backend)
+                    && let Some(panel) = self.agent.as_mut()
+                    && panel.connection == Connection::Ready
+                {
+                    panel.refresh_history();
+                }
+                continue;
+            }
+            let standalone_dir = match backend {
+                Backend::Codex => "codex-chat",
+                Backend::Claude => "claude-chat",
+                Backend::Antigravity => "antigravity-chat",
+                Backend::OpenCode => "opencode-chat",
+            };
+            let target_root = if standalone {
+                winc_config::config_path().map(|path| path.with_file_name(standalone_dir))
+            } else {
+                selected_worktree
+                    .clone()
+                    .or_else(|| workspace_root.clone())
+                    .or_else(|| active_root.clone())
+            };
+            let Some(root) = target_root else {
+                continue;
+            };
+            if winc_backend::is_remote(&root) {
+                continue;
+            }
+            let Some(panel) = self.agent.as_mut() else {
+                return;
+            };
+            let existing_matches = panel.parked_backends.get(&backend).is_some_and(|parked| {
+                parked.standalone == standalone
+                    && parked
+                        .root
+                        .as_ref()
+                        .is_some_and(|r| r == &root || winc_editor::same_folder(r, &root))
+            });
+            if existing_matches {
+                let parked = panel.parked_backends.get_mut(&backend).expect("checked");
+                if parked.connection == Connection::Ready {
+                    parked.refresh_history();
+                    continue;
+                }
+                if parked.provider.is_some() || parked.connection == Connection::Connecting {
+                    continue;
+                }
+                if parked.history_probe_failed && retry_backend != Some(backend) {
+                    continue;
+                }
+            }
+            let Some(proxy) = self.link.proxy.clone() else {
+                continue;
+            };
+            let parked = panel.parked_backends.entry(backend).or_insert_with(|| {
+                let mut next = Box::new(Panel::new());
+                next.backend = backend;
+                next
+            });
+            if !existing_matches {
+                parked.catalog = Catalog::default();
+                parked.conversations.clear();
+                parked.selected = None;
+                parked.opening = None;
+            }
+            parked.backend = backend;
+            parked.root = Some(root.clone());
+            parked.workspace_root = workspace_root.clone();
+            parked.git_repo = git_repo.clone();
+            parked.selected_worktree = selected_worktree.clone();
+            parked.worktrees = worktrees.clone();
+            parked.standalone = standalone;
+            parked.shown = shown;
+            parked.width = width;
+            parked.maximized = maximized;
+            parked.rects = rects;
+            parked.plan_only = plan_only;
+            parked.permissions = permissions;
+            parked.auto_create_session = auto_create_session;
+            parked.pending_new_session = false;
+            parked.accepts_images = backend == Backend::Codex;
+            parked.apply_saved_preferences(&self.state);
+            parked.history_probe_failed = false;
+            parked.error = None;
+
+            let shell = self.format.formatter.shell().clone();
+            let wake_proxy = proxy.clone();
+            let wake = move || {
+                let _ = wake_proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
+            };
+            let harness_wake: Option<harness::HarnessWake> = Some(std::sync::Arc::new(move || {
+                let _ = proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
+            }));
+            parked.set_harness(std::sync::Arc::clone(&self.harness), harness_wake);
+            let resolve_path = move || {
+                shell.resolve();
+                shell.path_now()
+            };
+            let skip_permissions =
+                backend == Backend::Antigravity && parked.antigravity_skip_permissions;
+            let connection = if in_shell && !standalone {
+                backend.connect_pooled(
+                    root,
+                    executable.clone(),
+                    resolve_path,
+                    skip_permissions,
+                    wake,
+                )
+            } else {
+                backend.connect_with_path(
+                    root,
+                    standalone,
+                    executable.clone(),
+                    resolve_path,
+                    skip_permissions,
+                    wake,
+                )
+            };
+            match connection {
+                Ok(provider) => {
+                    parked.provider = Some(provider);
+                    parked.connection = Connection::Connecting;
+                    parked.connecting_since = Some(Instant::now());
+                }
+                Err(_) => {
+                    parked.provider = None;
+                    parked.connection = Connection::Unavailable;
+                    parked.history_probe_failed = true;
+                }
+            }
+        }
+    }
+
+    /// 从合并历史列表中打开指定客户端的历史会话（若属于其他客户端，先切换后端再恢复）。
+    pub(super) fn open_agent_history_session(&mut self, backend: Backend, id: String) {
+        let need_switch = self
+            .agent
+            .as_ref()
+            .is_some_and(|panel| panel.backend != backend);
+        if need_switch {
+            self.choose_agent_backend(backend);
+            if self.agent.as_ref().is_none_or(|panel| panel.backend != backend) {
+                return;
+            }
+        }
+        if let Some(panel) = self.agent.as_mut() {
+            panel.pending_retry = None;
+            panel.pending_new_session = false;
+            panel.clear_history_focus();
+            panel.show_tab(Tab::Chat);
+            if panel.connection != Connection::Ready {
+                panel.selected = Some(id);
+            } else {
+                panel.choose(id);
+            }
+        }
+    }
+
+    /// 从合并历史列表中分叉指定客户端的历史会话（若属于其他客户端，先切换后端再分叉）。
+    fn fork_agent_history_session(&mut self, backend: Backend, id: String) {
+        let need_switch = self
+            .agent
+            .as_ref()
+            .is_some_and(|panel| panel.backend != backend);
+        if need_switch {
+            self.choose_agent_backend(backend);
+            if self.agent.as_ref().is_none_or(|panel| panel.backend != backend) {
+                return;
+            }
+        }
+        if let Some(panel) = self.agent.as_mut() {
+            panel.fork_session(id);
+        }
     }
 
     pub(super) fn refresh_agent_worktrees(&mut self) {

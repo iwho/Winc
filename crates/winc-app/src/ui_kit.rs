@@ -197,9 +197,9 @@ mod tests {
 /// 供独立外壳复用的无状态线性图标绘制函数。
 pub mod icons {
     pub use crate::icons::{
-        Direction, add_folder, bell, chevron, close, code, codex, collapse, done, folder_small,
-        gear, magnifier, play, plus, refresh, shield_plus, spin_turn, spinner, stop,
-        worktree_small,
+        Direction, add_folder, bell, branch_small, check, chevron, close, code, codex, collapse,
+        done, folder_small, gear, history, magnifier, panel, play, plus, refresh, shield_plus,
+        sparkle, spin_turn, spinner, status_lock, stop, worktree_small,
     };
 }
 

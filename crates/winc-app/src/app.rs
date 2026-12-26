@@ -1182,6 +1182,88 @@ impl App {
         }
     }
 
+    fn shell_editor_lock(&self) -> Option<crate::shell::ShellEditorLock> {
+        self.shell_meta.editor_rect?;
+        let doc = self.editor.active()?;
+        let locked = doc.readonly_reason().is_some();
+        let toggleable = doc.can_lock() || doc.preview_lockable();
+        Some(crate::shell::ShellEditorLock { locked, toggleable })
+    }
+
+    fn shell_git_status(&self) -> crate::shell::ShellGitStatus {
+        let mut out = crate::shell::ShellGitStatus {
+            branch_picker_open: self.branch_picker_from(GitAnchor::Status),
+            panel_available: self.git_panel_button(),
+            panel_open: self.git_panel_shown(),
+            panel_cut: self.git_panel_shell_cut(),
+            ..Default::default()
+        };
+        if self.git_enabled()
+            && let Some(status) = self.git.status.as_ref()
+            && let Some(head) = status.head.as_ref()
+        {
+            out.branch = Some(match head {
+                winc_editor::git::Head::Branch(name) => name.clone(),
+                winc_editor::git::Head::Detached(oid) => format!("({oid})"),
+            });
+            out.ahead = status.ahead;
+            out.behind = status.behind;
+            out.activity = if let Some(running) = &self.git.branch.running {
+                Some(winc_i18n::t!(
+                    "workspace-status-branch-running",
+                    task = running.as_str()
+                ))
+            } else {
+                status.operation.map(|op| {
+                    let operation = op.label();
+                    winc_i18n::t!(
+                        "workspace-status-branch-operation",
+                        operation = operation
+                    )
+                })
+            };
+        }
+        out
+    }
+
+    pub(crate) fn sync_shell_status_hits(&mut self) {
+        self.hits
+            .status
+            .retain(|&(_, item)| item != StatusItem::Branch);
+        if let Some(rect) = self.shell_meta.git_branch_rect {
+            self.hits.status.push((rect, StatusItem::Branch));
+        }
+    }
+
+    fn toggle_shell_editor_lock(&mut self) {
+        let Some(doc) = self.editor.active() else {
+            return;
+        };
+        if doc.preview_lockable() {
+            let (id, lock) = (doc.id, !doc.is_preview_locked());
+            if let Some(doc) = self.editor.document_mut(id) {
+                doc.set_preview_locked(lock);
+            }
+            self.request_redraw();
+            return;
+        }
+        if let Some(reason) = doc.unwritable_reason() {
+            self.flash(reason);
+            return;
+        }
+        if self.editor.all_locked() {
+            let id = doc.id;
+            self.editor.set_all_locked(false);
+            if let Some(doc) = self.editor.document_mut(id) {
+                doc.set_locked(false);
+            }
+            self.reset_blink();
+            self.request_redraw();
+        } else {
+            self.toggle_read_only();
+        }
+    }
+
     /// 临时取出 `shell` 执行回调并归还，避免与 `HostContext` 借用产生冲突。
     pub(crate) fn with_shell<R>(
         &mut self,
@@ -1199,6 +1281,8 @@ impl App {
         let mut actions = crate::shell::HostActions::default();
         let palette = Arc::clone(&self.palette);
         let agent_sessions = self.collect_shell_agent_sessions();
+        let editor_lock = self.shell_editor_lock();
+        let git = self.shell_git_status();
         let result = {
             let mut clipboard = ShellClipboardAdapter(&mut self.clipboard);
             let mut ctx = crate::shell::HostContext {
@@ -1209,6 +1293,8 @@ impl App {
                 fonts,
                 clipboard: &mut clipboard,
                 agent_sessions: &agent_sessions,
+                editor_lock,
+                git,
                 actions: &mut actions,
             };
             f(shell.as_mut(), &mut ctx)
@@ -1241,6 +1327,8 @@ impl App {
         let mut actions = crate::shell::HostActions::default();
         let palette = Arc::clone(&self.palette);
         let agent_sessions = self.collect_shell_agent_sessions();
+        let editor_lock = self.shell_editor_lock();
+        let git = self.shell_git_status();
         {
             let mut clipboard = ShellClipboardAdapter(&mut self.clipboard);
             let mut ctx = crate::shell::HostContext {
@@ -1251,6 +1339,8 @@ impl App {
                 fonts,
                 clipboard: &mut clipboard,
                 agent_sessions: &agent_sessions,
+                editor_lock,
+                git,
                 actions: &mut actions,
             };
             shell.draw(&mut ctx, frame, bounds);
@@ -1265,6 +1355,12 @@ impl App {
         source: crate::shell::ShellFileOpenSource,
     ) {
         if self.shell.is_some() {
+            // 审阅区默认只读预览；从右侧功能区打开进入编辑器时恢复可读写，均可在底部状态栏手动切换。
+            match source {
+                crate::shell::ShellFileOpenSource::Agent => self.editor.set_all_locked(true),
+                crate::shell::ShellFileOpenSource::Tools => self.editor.set_all_locked(false),
+            }
+            self.reset_blink();
             self.with_shell(|shell, ctx| shell.on_file_opened(ctx, source));
             self.refresh_shell_meta((self.layout.window.w, self.layout.window.h));
             self.apply_shell_layout();
@@ -1290,6 +1386,15 @@ impl App {
         self.layout.project_windows = Rect::default();
         self.layout.outline = Rect::default();
         self.layout.tree_filter = Rect::default();
+        let status_h = winc_theme::STATUS_HEIGHT.min(self.layout.window.h);
+        self.layout.status = Rect::new(
+            self.layout.window.x,
+            self.layout.window.bottom() - status_h,
+            self.layout.window.w,
+            status_h,
+        );
+        self.sync_shell_status_hits();
+        self.place_git_panel();
         if let Some(tools) = self.shell_meta.tools_rect {
             self.panels.sidebar.visible = true;
             self.layout.sidebar = tools;
@@ -1367,6 +1472,25 @@ impl App {
                 (self.layout.editor.w - eff_gutter_w).max(0.0),
                 self.layout.editor.h,
             );
+            let search_rows = if self.bars.find.open && self.editor.active.is_some() {
+                self.bars.find.row_heights()
+            } else {
+                (0.0, 0.0)
+            };
+            self.layout.search_find_h = search_rows.0;
+            self.layout.search = if search_rows.0 > 0.0 {
+                let w = winc_layout::SEARCH_WIDTH
+                    .min(self.layout.editor.w - 48.0)
+                    .max(0.0);
+                Rect::new(
+                    self.layout.editor.right() - winc_theme::SCROLLBAR_HIT - 8.0 - w,
+                    self.layout.editor.y + 8.0,
+                    w,
+                    search_rows.0 + search_rows.1,
+                )
+            } else {
+                Rect::default()
+            };
         } else {
             self.layout.editor = Rect::default();
             self.layout.gutter = Rect::default();
@@ -1376,6 +1500,8 @@ impl App {
             self.layout.preview = Rect::default();
             self.layout.split = Rect::default();
             self.layout.split_divider = Rect::default();
+            self.layout.search = Rect::default();
+            self.layout.search_find_h = 0.0;
         }
     }
 
@@ -1396,6 +1522,21 @@ impl App {
         }
         if actions.pick_folder {
             self.choose_folder_to_open();
+        }
+        if actions.toggle_editor_lock {
+            self.toggle_shell_editor_lock();
+        }
+        if let Some(rect) = actions.toggle_git_branch_picker {
+            self.shell_meta.git_branch_rect = Some(rect);
+            self.sync_shell_status_hits();
+            if self.branch_picker_from(GitAnchor::Status) {
+                self.close_picker();
+            } else {
+                self.open_branch_picker(GitAnchor::Status);
+            }
+        }
+        if actions.toggle_git_panel {
+            self.click_git_panel_button();
         }
         if let Some(cmd) = actions.agent_action {
             match cmd {

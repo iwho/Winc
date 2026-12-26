@@ -10,6 +10,7 @@ impl Panel {
         match event {
             Event::Ready { login_required } => {
                 self.connecting_since = None;
+                self.history_probe_failed = false;
                 self.connection = if login_required {
                     Connection::Login
                 } else {
@@ -39,7 +40,7 @@ impl Panel {
                                 .opening
                                 .filter(|opening| !opening.is_new)
                                 .map(|opening| opening.request);
-                        } else {
+                        } else if self.auto_create_session {
                             self.new_conversation(send_queued);
                         }
                     }
@@ -74,6 +75,7 @@ impl Panel {
                 self.provider = None;
                 self.connection = Connection::Unavailable;
                 self.connecting_since = None;
+                self.history_probe_failed = true;
                 if let Some(retry) = self.pending_retry.take() {
                     self.restore_retry_draft(retry.message);
                 }

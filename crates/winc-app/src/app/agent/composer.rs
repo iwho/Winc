@@ -363,37 +363,43 @@ impl App {
                 if matches!(command, Slash::New) && !self.agent_project_matches() {
                     return;
                 }
-                let panel = self.agent.as_mut().expect("active agent");
-                panel.field.set_text("");
-                match command {
-                    Slash::New => {
-                        panel.new_conversation(false);
-                        self.persist_agent_preferences();
-                    }
-                    Slash::Resume => panel.show_tab(Tab::History),
-                    Slash::Diff => panel.show_tab(Tab::Changes),
-                    Slash::Model => panel.show_tab(Tab::Models),
-                    Slash::Compact => {
-                        if panel.compact_session() {
-                            self.flash(t!("agent-compact-started"));
+                let mut open_history = false;
+                {
+                    let panel = self.agent.as_mut().expect("active agent");
+                    panel.field.set_text("");
+                    match command {
+                        Slash::New => {
+                            panel.new_conversation(false);
+                            self.persist_agent_preferences();
+                        }
+                        Slash::Resume => open_history = true,
+                        Slash::Diff => panel.show_tab(Tab::Changes),
+                        Slash::Model => panel.show_tab(Tab::Models),
+                        Slash::Compact => {
+                            if panel.compact_session() {
+                                self.flash(t!("agent-compact-started"));
+                            }
+                        }
+                        Slash::Plan => {
+                            if panel.toggle_plan_mode() {
+                                let label = if panel.plan_mode() {
+                                    t!("agent-plan-mode-on")
+                                } else {
+                                    t!("agent-plan-mode-off")
+                                };
+                                self.flash(label);
+                            }
+                        }
+                        Slash::Review => {
+                            panel.start_review(winc_agent::ReviewTarget::UncommittedChanges);
+                        }
+                        Slash::Fork => {
+                            panel.fork_current_session();
                         }
                     }
-                    Slash::Plan => {
-                        if panel.toggle_plan_mode() {
-                            let label = if panel.plan_mode() {
-                                t!("agent-plan-mode-on")
-                            } else {
-                                t!("agent-plan-mode-off")
-                            };
-                            self.flash(label);
-                        }
-                    }
-                    Slash::Review => {
-                        panel.start_review(winc_agent::ReviewTarget::UncommittedChanges);
-                    }
-                    Slash::Fork => {
-                        panel.fork_current_session();
-                    }
+                }
+                if open_history {
+                    self.open_agent_history();
                 }
             }
             Choice::AgentCommand { label, .. } => {
@@ -455,6 +461,7 @@ mod tests {
                 title: String::new(),
                 model: None,
                 effort: None,
+                updated_at: None,
             },
             Vec::new(),
             None,

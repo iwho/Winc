@@ -503,10 +503,11 @@ pub(crate) enum Hit {
     WorkspacePromptCancel,
     HistorySearchFocus,
     HistorySearchClear,
+    HistoryBackendFilter(Option<Backend>),
     HistoryRenameFocus,
-    StartRenameSession(String),
-    ArchiveSession(String),
-    ForkSession(String),
+    StartRenameSession(Backend, String),
+    ArchiveSession(Backend, String),
+    ForkSession(Backend, String),
     TogglePermissions,
     SetPermissions(PermissionMode),
     ToggleAntigravitySkipPermissions,
@@ -536,7 +537,7 @@ pub(crate) enum Hit {
     ElicitDecline,
     ElicitCancel,
     Show(Tab),
-    ChooseSession(String),
+    ChooseSession(Backend, String),
     ChooseModel(String),
     ChooseEffort(String),
     More,
@@ -631,6 +632,7 @@ pub(crate) struct Panel {
     pub(crate) text_hits: Vec<TextHit>,
     pub(crate) table_hits: Vec<(Rect, [usize; 3])>,
     pub(crate) command_scroll_hits: Vec<(Rect, usize)>,
+    pub(crate) tool_scroll_hits: Vec<(Rect, TurnKey)>,
     pub(crate) selection: Option<TextSelection>,
     pub(crate) scroll: f32,
     pub(crate) max_scroll: f32,
@@ -658,6 +660,9 @@ pub(crate) struct Panel {
     pub(crate) pending_system_prompt: Option<String>,
     /// 连接就绪后是否立即新建会话（而非恢复上次选中会话）。
     pub(crate) pending_new_session: bool,
+    /// 连接就绪且无选中会话（或自动恢复空占位失败）时是否自动创建新会话。
+    /// 经典 Winc 侧栏默认为 `true`；ADE 外壳挂载下为 `false`，仅在显式点击 `+` 或发送消息时创建。
+    pub(crate) auto_create_session: bool,
     /// 连接就绪时为避免阻塞建会话/恢复会话而延后的目录发现（`History` / `Skills` / `RateLimits`）。
     pub(crate) deferred_discover: bool,
     /// 后台静默预热中的 `Command::Resume` 请求（`request_id -> session_id`），完成后不抢占焦点。
@@ -671,6 +676,8 @@ pub(crate) struct Panel {
     pub(crate) preferences_dirty: bool,
     pub(crate) backend: Backend,
     pub(crate) parked_backends: HashMap<Backend, Box<Panel>>,
+    /// 后台历史会话探测连接是否已失败（用于避免每次点开历史反复重试未安装的 CLI）。
+    pub(crate) history_probe_failed: bool,
     pub(crate) provider: Option<Box<dyn AgentProvider>>,
     pub(crate) accepts_images: bool,
     pub(crate) conversations: HashMap<String, Conversation>,
@@ -738,6 +745,7 @@ impl Panel {
             text_hits: Vec::new(),
             table_hits: Vec::new(),
             command_scroll_hits: Vec::new(),
+            tool_scroll_hits: Vec::new(),
             selection: None,
             scroll: 0.0,
             max_scroll: 0.0,
@@ -759,6 +767,7 @@ impl Panel {
             pending_session_order: None,
             pending_system_prompt: None,
             pending_new_session: false,
+            auto_create_session: true,
             deferred_discover: false,
             preload_requests: HashMap::new(),
             send_when_opened: false,
@@ -769,6 +778,7 @@ impl Panel {
             preferences_dirty: false,
             backend: Backend::default(),
             parked_backends: HashMap::new(),
+            history_probe_failed: false,
             provider: None,
             accepts_images: true,
             conversations: HashMap::new(),
@@ -980,12 +990,42 @@ impl Panel {
         self.scrollbar.hide();
     }
 
+    pub(super) fn hide_all_scrollbars(&mut self) {
+        self.scrollbar.hide();
+        for session in self.conversations.values_mut() {
+            for scroll in session.transcript.tool_box_scrolls.values_mut() {
+                scroll.hide_scrollbar();
+            }
+        }
+    }
+
+    pub(super) fn tick_scrollbars(&mut self, now: Instant, animate: bool) -> (Option<Instant>, bool) {
+        let (mut next_wake, mut needs_redraw) = self.scrollbar.tick(now, animate);
+        if let Some(chat) = self.transcript() {
+            for scroll in chat.tool_box_scrolls.values_mut() {
+                let (wake, redraw) = scroll.tick_scrollbar(now, animate);
+                if let Some(wake) = wake {
+                    next_wake = Some(next_wake.map_or(wake, |prev| prev.min(wake)));
+                }
+                needs_redraw |= redraw;
+            }
+        }
+        (next_wake, needs_redraw)
+    }
+
     pub(crate) fn scrollbar_opacity(&mut self, animate: bool) -> f32 {
         self.scrollbar.opacity_at(Instant::now(), animate)
     }
 
     pub(crate) fn scrollbar_animating(&self, now: Instant) -> bool {
         self.scrollbar.animating_at(now)
+            || self.current().is_some_and(|session| {
+                session
+                    .transcript
+                    .tool_box_scrolls
+                    .values()
+                    .any(|scroll| scroll.scrollbar_animating(now))
+            })
     }
 
     pub(crate) fn workspace_prompt_open(&self) -> bool {

@@ -16,6 +16,39 @@ agent-process-tools = { $count ->
    *[other] Execution process · { $count } tool calls
     }
 agent-process-duration = { $summary } · { $duration }
+agent-exec-read = Read & inspect
+agent-exec-search = Search
+agent-exec-edit = File edits
+agent-exec-command = Commands
+agent-exec-test = Tests & checks
+agent-exec-plan = Plan
+agent-exec-external = External tools
+agent-exec-other = Other actions
+agent-exec-count = { $count ->
+    [one] 1 call
+   *[other] { $count } calls
+    }
+agent-exec-failed-count = { $count } failed
+agent-exec-running-count = { $count } running
+agent-exec-files-more = { $name } and { $count } files
+agent-exec-group-tooltip = Click to expand or collapse this tool group
+agent-action-read = Read
+agent-action-search = Search
+agent-action-edit = Edit
+agent-action-run = Run
+agent-action-test = Test
+agent-action-subagent = Sub-agent
+agent-action-tool = Tool
+agent-context-title = Context
+agent-context-hint = Estimated from the last response
+agent-context-empty = No context usage data yet
+agent-usage-tooltip = View context usage and quotas
+agent-model-tooltip = Choose model and reasoning effort
+agent-toggle-tasks-tooltip = Expand or collapse task list
+agent-new-session-picker-tooltip = New chat (choose Agent)
+agent-close-session-tooltip = Close chat tab
+agent-close-workspace-tooltip = Close workspace tab
+agent-follow-tooltip = Jump to latest message
 settings-agent-expand-process = Expand execution process by default
 settings-agent-expand-process-desc = Show interim replies and tool calls while an agent works. The process collapses when the turn ends.
 settings-agent-show-pet = Show pet
@@ -181,6 +214,8 @@ agent-attachments-limit = You can attach at most { $count } files.
 agent-images-limit = You can attach at most { $count } images.
 agent-drop-dir-unsupported = Folders can't be attached to the chat.
 agent-history-search = Search chats
+agent-history-all = All
+agent-history-empty = No saved chats for this project.
 agent-history-no-match = No chats match your search.
 agent-archive = Archive
 agent-rename = Rename

@@ -54,6 +54,7 @@ fn p0_revert_checkpoints_and_turn_file_actions() {
             title: "Revert test".into(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -256,6 +257,7 @@ fn p0_plan_mode_and_review_flows() {
                 title: String::new(),
                 model: None,
                 effort: None,
+                updated_at: None,
             },
             Vec::new(),
             None,
@@ -349,6 +351,7 @@ fn p0_plan_mode_and_review_flows() {
             title: String::new(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -732,6 +735,7 @@ fn p0_history_search_focus_rename_archive_and_fork() {
                 title: "Fix login".into(),
                 model: None,
                 effort: None,
+                updated_at: None,
             },
             Vec::new(),
             None,
@@ -753,6 +757,7 @@ fn p0_history_search_focus_rename_archive_and_fork() {
                 title: "Fix login".into(),
                 model: None,
                 effort: None,
+                updated_at: None,
             },
             Session {
                 id: "s2".into(),
@@ -760,6 +765,7 @@ fn p0_history_search_focus_rename_archive_and_fork() {
                 title: "Add dark mode".into(),
                 model: None,
                 effort: None,
+                updated_at: None,
             },
         ],
         None,
@@ -809,7 +815,7 @@ fn p0_history_search_focus_rename_archive_and_fork() {
         .unwrap()
         .hits
         .iter()
-        .find_map(|(r, h)| matches!(h, Hit::ChooseSession(id) if id == "s1").then_some(*r))
+        .find_map(|(r, h)| matches!(h, Hit::ChooseSession(_, id) if id == "s1").then_some(*r))
         .expect("session s1 row");
     app.pointer.cursor_inside = true;
     app.on_mouse_move(row_s1.x + row_s1.w * 0.5, row_s1.y + row_s1.h * 0.5);
@@ -817,20 +823,20 @@ fn p0_history_search_focus_rename_archive_and_fork() {
     let hits = &app.agent.as_ref().unwrap().hits;
     assert!(
         hits.iter()
-            .any(|(_, h)| matches!(h, Hit::StartRenameSession(id) if id == "s1"))
+            .any(|(_, h)| matches!(h, Hit::StartRenameSession(_, id) if id == "s1"))
     );
     assert!(
         hits.iter()
-            .any(|(_, h)| matches!(h, Hit::ArchiveSession(id) if id == "s1"))
+            .any(|(_, h)| matches!(h, Hit::ArchiveSession(_, id) if id == "s1"))
     );
     assert!(
         hits.iter()
-            .any(|(_, h)| matches!(h, Hit::ForkSession(id) if id == "s1"))
+            .any(|(_, h)| matches!(h, Hit::ForkSession(_, id) if id == "s1"))
     );
 
     click_hit(
         &mut app,
-        |h| matches!(h, Hit::StartRenameSession(id) if id == "s1"),
+        |h| matches!(h, Hit::StartRenameSession(_, id) if id == "s1"),
     );
     app.agent
         .as_mut()
@@ -914,6 +920,7 @@ fn p0_history_search_focus_rename_archive_and_fork() {
             title: "Add dark mode".into(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -1010,4 +1017,178 @@ fn codex_side_chat_sends_plan_turns_without_changing_main_mode() {
     ));
     panel.plan_only = false;
     assert!(!panel.plan_mode());
+}
+
+#[test]
+fn history_tab_merges_all_clients_sorts_by_updated_at_and_routes_cross_client_actions() {
+    let (mut app, _) = test_panel(0);
+    let root = PathBuf::from("/project");
+    let (codex_provider, codex_cmds, _) = RecordingProvider::new();
+    let (claude_provider, claude_cmds, _) = RecordingProvider::new();
+
+    {
+        let panel = app.agent.as_mut().unwrap();
+        panel.root = Some(root.clone());
+        panel.workspace_root = None;
+        panel.standalone = true;
+        panel.provider = Some(Box::new(codex_provider));
+        panel.capabilities.rename = true;
+        panel.capabilities.archive = true;
+        panel.refresh_history();
+        let req = codex_cmds
+            .borrow()
+            .iter()
+            .find_map(|(id, cmd)| matches!(cmd, Command::History(None)).then_some(*id))
+            .expect("codex history request");
+        panel.event(Event::History(
+            req,
+            vec![Session {
+                id: "codex-1".into(),
+                cwd: root.clone(),
+                title: "Codex refactor".into(),
+                model: None,
+                effort: None,
+                updated_at: Some(1_700_000_200),
+            }],
+            None,
+        ));
+
+        let mut claude = Box::new(Panel::new());
+        claude.backend = Backend::Claude;
+        claude.root = Some(root.clone());
+        claude.workspace_root = None;
+        claude.standalone = true;
+        claude.connection = Connection::Ready;
+        claude.capabilities.rename = true;
+        claude.capabilities.archive = true;
+        claude.provider = Some(Box::new(claude_provider));
+        claude.refresh_history();
+        let claude_req = claude_cmds
+            .borrow()
+            .iter()
+            .find_map(|(id, cmd)| matches!(cmd, Command::History(None)).then_some(*id))
+            .expect("claude history request");
+        claude.event(Event::History(
+            claude_req,
+            vec![
+                Session {
+                    id: "claude-new".into(),
+                    cwd: root.clone(),
+                    title: "Claude newest task".into(),
+                    model: None,
+                    effort: None,
+                    updated_at: Some(1_700_000_500),
+                },
+                Session {
+                    id: "claude-old".into(),
+                    cwd: root.clone(),
+                    title: "Claude older task".into(),
+                    model: None,
+                    effort: None,
+                    updated_at: Some(1_700_000_100),
+                },
+            ],
+            None,
+        ));
+        panel.parked_backends.insert(Backend::Claude, claude);
+        panel.show_tab(Tab::History);
+    }
+
+    // Merged order is sorted newest-first across clients, with untimestamped entries last.
+    let ids: Vec<(Backend, &str)> = app
+        .agent
+        .as_ref()
+        .unwrap()
+        .filtered_history_entries()
+        .into_iter()
+        .map(|e| (e.backend, e.session.id.as_str()))
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            (Backend::Claude, "claude-new"),
+            (Backend::Codex, "codex-1"),
+            (Backend::Claude, "claude-old"),
+            (Backend::Codex, "sample"),
+        ]
+    );
+
+    // Filter pills narrow by client and restore to all.
+    paint(&mut app);
+    click_hit(
+        &mut app,
+        |h| matches!(h, Hit::HistoryBackendFilter(Some(Backend::Claude))),
+    );
+    let claude_only: Vec<&str> = app
+        .agent
+        .as_ref()
+        .unwrap()
+        .filtered_history_entries()
+        .into_iter()
+        .map(|e| e.session.id.as_str())
+        .collect();
+    assert_eq!(claude_only, vec!["claude-new", "claude-old"]);
+
+    click_hit(&mut app, |h| matches!(h, Hit::HistoryBackendFilter(None)));
+    assert_eq!(
+        app.agent.as_ref().unwrap().filtered_history_entries().len(),
+        4
+    );
+
+    // Cross-client inline rename and archive route directly to the parked Claude backend.
+    paint(&mut app);
+    let row = app
+        .agent
+        .as_ref()
+        .unwrap()
+        .hits
+        .iter()
+        .find_map(|(r, h)| {
+            matches!(h, Hit::ChooseSession(Backend::Claude, id) if id == "claude-old").then_some(*r)
+        })
+        .expect("claude-old row");
+    app.pointer.cursor_inside = true;
+    app.on_mouse_move(row.x + row.w * 0.5, row.y + row.h * 0.5);
+    paint(&mut app);
+    click_hit(
+        &mut app,
+        |h| matches!(h, Hit::StartRenameSession(Backend::Claude, id) if id == "claude-old"),
+    );
+    app.agent
+        .as_mut()
+        .unwrap()
+        .active_field_mut()
+        .set_text("Claude renamed");
+    assert!(app.agent.as_mut().unwrap().commit_rename_session());
+    assert!(claude_cmds.borrow().iter().any(|(_, cmd)| matches!(
+        cmd,
+        Command::RenameSession { session, title }
+            if session == "claude-old" && title == "Claude renamed"
+    )));
+
+    paint(&mut app);
+    app.on_mouse_move(row.x + row.w * 0.5, row.y + row.h * 0.5);
+    paint(&mut app);
+    click_hit(
+        &mut app,
+        |h| matches!(h, Hit::ArchiveSession(Backend::Claude, id) if id == "claude-old"),
+    );
+    assert!(claude_cmds.borrow().iter().any(|(_, cmd)| matches!(
+        cmd,
+        Command::ArchiveSession(id) if id == "claude-old"
+    )));
+
+    // Clicking a Claude history row while Codex is active switches to Claude and resumes it.
+    paint(&mut app);
+    click_hit(
+        &mut app,
+        |h| matches!(h, Hit::ChooseSession(Backend::Claude, id) if id == "claude-new"),
+    );
+    let panel = app.agent.as_ref().unwrap();
+    assert_eq!(panel.backend, Backend::Claude);
+    assert!(panel.tab == Tab::Chat);
+    assert!(claude_cmds.borrow().iter().any(|(_, cmd)| matches!(
+        cmd,
+        Command::Resume(id) if id == "claude-new"
+    )));
 }

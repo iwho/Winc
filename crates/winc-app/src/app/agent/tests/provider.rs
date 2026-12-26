@@ -82,6 +82,7 @@ fn reconnect_resume_failure_falls_back_to_a_new_session() {
         title: "Old session".into(),
         model: None,
         effort: None,
+        updated_at: None,
     });
     conversation.loaded = false;
     conversation.order = 42;
@@ -405,6 +406,7 @@ fn acp_preferences_save_per_agent_and_restore_on_new_session() {
             title: String::new(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -499,6 +501,7 @@ fn acp_preferences_save_per_agent_and_restore_on_new_session() {
             title: String::new(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -575,6 +578,7 @@ fn acp_preferences_save_per_agent_and_restore_on_new_session() {
             title: "Past".into(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -617,6 +621,7 @@ fn acp_preferences_save_per_agent_and_restore_on_new_session() {
             title: String::new(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -707,6 +712,7 @@ fn antigravity_discovers_and_opens_historical_sessions() {
             title: String::new(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -719,6 +725,7 @@ fn antigravity_discovers_and_opens_historical_sessions() {
             title: "Saved Antigravity Chat".into(),
             model: None,
             effort: None,
+            updated_at: None,
         }],
         None,
     ));
@@ -734,7 +741,7 @@ fn antigravity_discovers_and_opens_historical_sessions() {
         .unwrap()
         .hits
         .iter()
-        .find_map(|(r, h)| matches!(h, Hit::ChooseSession(id) if id == "past-1").then_some(*r))
+        .find_map(|(r, h)| matches!(h, Hit::ChooseSession(_, id) if id == "past-1").then_some(*r))
         .unwrap();
     assert!(app.agent_click(row.x + row.w / 2.0, row.y + row.h / 2.0));
 
@@ -750,6 +757,7 @@ fn antigravity_discovers_and_opens_historical_sessions() {
             title: String::new(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         vec![winc_agent::Turn {
             key: turn,
@@ -1046,6 +1054,7 @@ fn renders_streamed_code_and_exposes_approval_actions() {
             title: "Sample".into(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -1439,6 +1448,7 @@ fn force_reconnect_auto_retries_stalled_turn_without_output() {
             title: "Session".into(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -1510,6 +1520,7 @@ fn force_reconnect_restores_draft_without_auto_sending_after_partial_output() {
             title: "Session".into(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -1646,6 +1657,7 @@ fn prewarm_loads_inactive_tabs_silently_and_promotes_on_click() {
             title: id.into(),
             model: None,
             effort: None,
+            updated_at: None,
         });
         conv.loaded = false;
         conv.order = order;
@@ -1668,6 +1680,7 @@ fn prewarm_loads_inactive_tabs_silently_and_promotes_on_click() {
             title: "s1".into(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -1694,6 +1707,7 @@ fn prewarm_loads_inactive_tabs_silently_and_promotes_on_click() {
             title: "s3".into(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -1726,10 +1740,441 @@ fn prewarm_loads_inactive_tabs_silently_and_promotes_on_click() {
             title: "s2".into(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
     ));
     assert_eq!(panel.selected.as_deref(), Some("s2"));
     assert!(panel.conversations["s2"].loaded);
+}
+
+#[test]
+fn mount_shell_agent_does_not_auto_create_session_until_explicit_new() {
+    struct TestShell;
+    impl crate::shell::ShellHost for TestShell {}
+
+    let (mut app, _) = test_panel(0);
+    app.shell = Some(Box::new(TestShell));
+    app.config.agent_enabled = Some(true);
+    app.config.agent_executable = Some("winc-nonexistent-test-cli".to_owned());
+    let worktree = app
+        .agent
+        .as_ref()
+        .and_then(|p| p.root.clone())
+        .unwrap_or_else(|| PathBuf::from("/workspace"));
+    if let Some(panel) = app.agent.as_mut() {
+        panel.root = None;
+        panel.workspace_root = None;
+        panel.selected_worktree = None;
+        panel.conversations.clear();
+        panel.parked_backends.clear();
+        panel.selected = None;
+        panel.provider = None;
+        panel.connection = Connection::Unavailable;
+    }
+
+    app.mount_shell_agent(worktree.clone(), None, None, None, None);
+
+    let (provider, commands, _) = RecordingProvider::new();
+    {
+        let panel = app.agent.as_mut().unwrap();
+        assert!(!panel.pending_new_session);
+        assert!(!panel.auto_create_session);
+        panel.provider = Some(Box::new(provider));
+        panel.event(Event::Ready {
+            login_required: false,
+        });
+    }
+
+    assert!(
+        !commands
+            .borrow()
+            .iter()
+            .any(|(_, cmd)| matches!(cmd, Command::NewSession)),
+        "mounting a worktree without clicking + must not create a new session"
+    );
+
+    // Explicit + path still creates a new session immediately when Ready.
+    app.new_shell_session(worktree, "codex", None, None, None);
+    assert!(
+        commands
+            .borrow()
+            .iter()
+            .any(|(_, cmd)| matches!(cmd, Command::NewSession)),
+        "explicit new_shell_session (+) must create a new session"
+    );
+}
+
+#[test]
+fn open_shell_session_switches_parked_backend_without_creating_new_session() {
+    struct TestShell;
+    impl crate::shell::ShellHost for TestShell {}
+
+    let (mut app, _) = test_panel(0);
+    app.shell = Some(Box::new(TestShell));
+    app.config.agent_enabled = Some(true);
+    let worktree = PathBuf::from("/workspace");
+    let (codex_provider, codex_commands, _) = RecordingProvider::new();
+    let (claude_provider, claude_commands, _) = RecordingProvider::new();
+    {
+        let panel = app.agent.as_mut().unwrap();
+        panel.backend = Backend::Codex;
+        panel.root = Some(worktree.clone());
+        panel.workspace_root = Some(worktree.clone());
+        panel.selected_worktree = Some(worktree.clone());
+        panel.standalone = false;
+        panel.auto_create_session = false;
+        panel.connection = Connection::Ready;
+        panel.provider = Some(Box::new(codex_provider));
+        panel.conversations.clear();
+        panel.conversations.insert(
+            "codex-1".into(),
+            Conversation::new(Session {
+                id: "codex-1".into(),
+                cwd: worktree.clone(),
+                title: "Codex thread".into(),
+                model: None,
+                effort: None,
+                updated_at: None,
+            }),
+        );
+        panel.selected = Some("codex-1".into());
+
+        let mut parked_claude = Panel::new();
+        parked_claude.backend = Backend::Claude;
+        parked_claude.root = Some(worktree.clone());
+        parked_claude.workspace_root = Some(worktree.clone());
+        parked_claude.selected_worktree = Some(worktree.clone());
+        parked_claude.standalone = false;
+        parked_claude.auto_create_session = false;
+        parked_claude.connection = Connection::Ready;
+        parked_claude.provider = Some(Box::new(claude_provider));
+        let mut claude_conv = Conversation::new(Session {
+            id: "claude-2".into(),
+            cwd: worktree.clone(),
+            title: "Claude thread".into(),
+            model: None,
+            effort: None,
+            updated_at: None,
+        });
+        claude_conv.loaded = false;
+        parked_claude
+            .conversations
+            .insert("claude-2".into(), claude_conv);
+        parked_claude.selected = Some("claude-2".into());
+        panel
+            .parked_backends
+            .insert(Backend::Claude, Box::new(parked_claude));
+    }
+
+    app.open_shell_session(worktree, "claude", "claude-2".into());
+
+    let panel = app.agent.as_ref().unwrap();
+    assert_eq!(panel.backend, Backend::Claude);
+    assert_eq!(panel.selected.as_deref(), Some("claude-2"));
+    assert!(panel.conversations.contains_key("claude-2"));
+    assert!(!panel.pending_new_session);
+    assert!(
+        panel
+            .parked_backends
+            .get(&Backend::Codex)
+            .is_some_and(|p| p.conversations.contains_key("codex-1"))
+    );
+    assert!(
+        claude_commands
+            .borrow()
+            .iter()
+            .any(|(_, cmd)| matches!(cmd, Command::Resume(id) if id == "claude-2"))
+    );
+    assert!(
+        !claude_commands
+            .borrow()
+            .iter()
+            .any(|(_, cmd)| matches!(cmd, Command::NewSession))
+    );
+    assert!(
+        !codex_commands
+            .borrow()
+            .iter()
+            .any(|(_, cmd)| matches!(cmd, Command::NewSession))
+    );
+}
+
+#[test]
+fn restore_shell_tabs_failed_auto_resume_does_not_create_new_session() {
+    struct TestShell;
+    impl crate::shell::ShellHost for TestShell {}
+
+    let (mut app, _) = test_panel(0);
+    app.shell = Some(Box::new(TestShell));
+    app.config.agent_enabled = Some(true);
+    app.config.agent_executable = Some("winc-nonexistent-test-cli".to_owned());
+    let worktree = PathBuf::from("/workspace");
+    if let Some(panel) = app.agent.as_mut() {
+        panel.root = None;
+        panel.workspace_root = None;
+        panel.selected_worktree = None;
+        panel.conversations.clear();
+        panel.parked_backends.clear();
+        panel.selected = None;
+        panel.provider = None;
+        panel.connection = Connection::Unavailable;
+    }
+
+    app.restore_shell_tabs(
+        worktree,
+        vec![crate::shell::ShellSavedTab {
+            backend_key: "codex".to_owned(),
+            session_id: "stale-id".to_owned(),
+            title: "Stale".to_owned(),
+            active: true,
+            order: 10,
+        }],
+    );
+
+    let (provider, commands, _) = RecordingProvider::new();
+    {
+        let panel = app.agent.as_mut().unwrap();
+        panel.provider = Some(Box::new(provider));
+        panel.event(Event::Ready {
+            login_required: false,
+        });
+        let req = panel.auto_resume_request.expect("auto resume request");
+        panel.event(Event::RequestFailed(req, Failure::Rejected(-32600)));
+        assert!(panel.conversations.is_empty());
+        assert!(panel.selected.is_none());
+    }
+    assert!(
+        !commands
+            .borrow()
+            .iter()
+            .any(|(_, cmd)| matches!(cmd, Command::NewSession)),
+        "failed auto-resume in ADE mode must not silently spawn a new session"
+    );
+}
+
+#[test]
+fn shell_review_file_open_displays_tab_without_hold_or_animation() {
+    struct TestShell {
+        opened: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+    impl crate::shell::ShellHost for TestShell {
+        fn on_file_opened(
+            &mut self,
+            _ctx: &mut crate::shell::HostContext<'_>,
+            source: crate::shell::ShellFileOpenSource,
+        ) {
+            if source == crate::shell::ShellFileOpenSource::Agent {
+                self.opened.set(self.opened.get() + 1);
+            }
+        }
+    }
+
+    let base = test_temp_dir("shell-review-instant-open");
+    let file = base.join("demo.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+
+    let (mut app, _) = test_panel(0);
+    let opened = std::rc::Rc::new(std::cell::Cell::new(0));
+    app.shell = Some(Box::new(TestShell {
+        opened: opened.clone(),
+    }));
+    app.agent.as_mut().unwrap().root = Some(base.clone());
+    app.tabs.known = Some(Vec::new());
+    app.disk.loads.held = true;
+
+    app.finish_agent_link(base.clone(), Some(file.clone()), Link::from_path(file), false);
+
+    assert_eq!(opened.get(), 1, "shell review pane must open immediately");
+    assert!(
+        app.disk.loads.since.is_none() && !app.disk.loads.held,
+        "ADE review open must not defer the first frame for pending file load"
+    );
+    let id = app.editor.active().expect("review tab must exist").id;
+    assert!(
+        app.tabs.known.as_ref().is_some_and(|known| known.contains(&id)),
+        "review tab must be known immediately so TAB_SLIDE grow animation is skipped"
+    );
+    assert!(
+        app.tabs.opening.is_empty(),
+        "review tab must not start a grow/fade opening animation"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn shell_mode_disables_agent_guard_and_switches_lock_between_review_and_editor() {
+    struct LockShell {
+        editor_rect: Option<Rect>,
+    }
+    impl crate::shell::ShellHost for LockShell {
+        fn frame_meta(&self, _viewport: (f32, f32)) -> crate::shell::FrameMeta {
+            crate::shell::FrameMeta {
+                editor_rect: self.editor_rect,
+                ..Default::default()
+            }
+        }
+    }
+
+    let base = test_temp_dir("shell-review-editor-lock");
+    let file = base.join("demo.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+
+    let (mut app, _) = test_panel(0);
+    app.shell = Some(Box::new(LockShell {
+        editor_rect: Some(Rect::new(260.0, 6.0, 600.0, 600.0)),
+    }));
+    app.refresh_shell_meta((1200.0, 800.0));
+    app.sync_agent_guard();
+    assert!(
+        !app.agent_guard_active(),
+        "ADE shell mode must not activate the legacy Agent sidebar global lock"
+    );
+
+    app.open_path(&file);
+    app.notify_shell_file_opened(crate::shell::ShellFileOpenSource::Agent);
+    assert!(app.editor.all_locked());
+    assert_eq!(
+        app.with_shell(|_, ctx| ctx.editor_lock).flatten(),
+        Some(crate::shell::ShellEditorLock {
+            locked: true,
+            toggleable: true,
+        })
+    );
+
+    // Clicking the status bar lock button in Review unlocks the document.
+    app.with_shell(|_, ctx| {
+        ctx.actions.toggle_editor_lock = true;
+    });
+    assert_eq!(
+        app.with_shell(|_, ctx| ctx.editor_lock).flatten(),
+        Some(crate::shell::ShellEditorLock {
+            locked: false,
+            toggleable: true,
+        })
+    );
+
+    // Opening from the right-side file tree enters Editor mode unlocked by default.
+    app.notify_shell_file_opened(crate::shell::ShellFileOpenSource::Agent);
+    assert!(app.editor.all_locked());
+    app.notify_shell_file_opened(crate::shell::ShellFileOpenSource::Tools);
+    assert!(!app.editor.all_locked());
+    assert_eq!(
+        app.with_shell(|_, ctx| ctx.editor_lock).flatten(),
+        Some(crate::shell::ShellEditorLock {
+            locked: false,
+            toggleable: true,
+        })
+    );
+
+    // Clicking the status bar lock button in Editor locks and unlocks the active document.
+    app.with_shell(|_, ctx| {
+        ctx.actions.toggle_editor_lock = true;
+    });
+    assert_eq!(
+        app.with_shell(|_, ctx| ctx.editor_lock).flatten(),
+        Some(crate::shell::ShellEditorLock {
+            locked: true,
+            toggleable: true,
+        })
+    );
+    app.with_shell(|_, ctx| {
+        ctx.actions.toggle_editor_lock = true;
+    });
+    assert_eq!(
+        app.with_shell(|_, ctx| ctx.editor_lock).flatten(),
+        Some(crate::shell::ShellEditorLock {
+            locked: false,
+            toggleable: true,
+        })
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn shell_mode_exposes_git_status_and_places_bottom_git_panel_and_branch_picker() {
+    struct GitShell {
+        branch_rect: Option<Rect>,
+    }
+    impl crate::shell::ShellHost for GitShell {
+        fn frame_meta(&self, _viewport: (f32, f32)) -> crate::shell::FrameMeta {
+            crate::shell::FrameMeta {
+                git_branch_rect: self.branch_rect,
+                ..Default::default()
+            }
+        }
+    }
+
+    let (mut app, _) = test_panel(0);
+    app.config.git_enabled = Some(true);
+    app.config.git_log_placement = Some(winc_config::LogPlacement::Panel);
+    app.git.panel.docked = true;
+    app.layout.window = Rect::new(0.0, 0.0, 1280.0, 800.0);
+    let branch_rect = Rect::new(1080.0, 777.0, 96.0, 20.0);
+    app.shell = Some(Box::new(GitShell {
+        branch_rect: Some(branch_rect),
+    }));
+    app.refresh_shell_meta((1280.0, 800.0));
+    app.apply_shell_layout();
+
+    app.git.root = Some(PathBuf::from("G:/fake-repo"));
+    app.git.status = Some(winc_editor::git::Status {
+        head: Some(winc_editor::git::Head::Branch("feat/ade".to_owned())),
+        ahead: 2,
+        behind: 1,
+        ..Default::default()
+    });
+
+    let git = app.with_shell(|_, ctx| ctx.git.clone()).unwrap();
+    assert_eq!(git.branch.as_deref(), Some("feat/ade"));
+    assert_eq!(git.ahead, 2);
+    assert_eq!(git.behind, 1);
+    assert!(git.panel_available);
+    assert!(!git.panel_open);
+    assert_eq!(git.panel_cut, 0.0);
+
+    // Open docked Git log panel in shell mode without an active editor.
+    app.with_shell(|_, ctx| {
+        ctx.actions.toggle_git_panel = true;
+    });
+    app.git.panel.motion = None;
+    app.apply_shell_layout();
+    assert!(app.git_panel_shown());
+    let expected_bottom = app.layout.window.bottom() - winc_theme::STATUS_HEIGHT;
+    assert!((app.layout.git_panel.bottom() - expected_bottom).abs() < 0.01);
+    assert!((app.layout.git_divider.bottom() - app.layout.git_panel.y).abs() < 0.01);
+    let git_open = app.with_shell(|_, ctx| ctx.git.clone()).unwrap();
+    assert!(git_open.panel_open);
+    assert!(
+        (git_open.panel_cut - (app.layout.git_panel.h + winc_theme::ISLAND_GAP)).abs() < 0.01
+    );
+
+    // Dragging the bottom Git panel divider works in shell mode even when editor_rect is None.
+    app.drag_git_panel(260.0);
+    app.place_git_panel();
+    assert!((app.layout.git_panel.h - 260.0).abs() < 0.01);
+
+    // Maximizing covers cards below TOP_BAR_END and releases bottom_cut.
+    app.toggle_git_panel_full();
+    app.place_git_panel();
+    assert!((app.layout.git_panel.y - winc_theme::TOP_BAR_END).abs() < 0.01);
+    assert_eq!(app.with_shell(|_, ctx| ctx.git.panel_cut).unwrap(), 0.0);
+
+    // Clicking the shell status-bar branch chip anchors the native branch picker above it.
+    app.with_shell(|_, ctx| {
+        ctx.actions.toggle_git_branch_picker = Some(branch_rect);
+    });
+    app.place_git_picker();
+    assert!(app.branch_picker_from(crate::app::GitAnchor::Status));
+    assert!(
+        app.hits
+            .status
+            .iter()
+            .any(|&(r, item)| r == branch_rect && item == crate::app::StatusItem::Branch)
+    );
+    assert!(app.layout.picker.h > 0.0);
+    assert!(app.layout.picker.bottom() <= branch_rect.y);
 }

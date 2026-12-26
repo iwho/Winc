@@ -423,54 +423,91 @@ impl App {
         {
             let in_rect = |rect: Option<Rect>, x: f32, y: f32| rect.is_some_and(|r| r.contains(x, y));
             let (mx, my) = self.pointer.mouse;
+            let in_git_panel_area = |app: &App, x: f32, y: f32| {
+                app.in_git_panel(x, y)
+                    || (app.git_panel_shown() && app.layout.git_divider.contains(x, y))
+            };
             let in_native_rect = in_rect(self.shell_meta.agent_rect, mx, my)
                 || in_rect(self.shell_meta.editor_rect, mx, my)
-                || in_rect(self.shell_meta.tools_rect, mx, my);
+                || in_rect(self.shell_meta.tools_rect, mx, my)
+                || in_git_panel_area(self, mx, my)
+                || self.in_tree_overflow(mx, my)
+                || self.in_commit_overflow(mx, my);
             let native_dragging = !matches!(self.pointer.drag, Drag::None);
             let capturing = self.shell_meta.capturing_pointer;
             let has_any_native = self.shell_meta.agent_rect.is_some()
                 || self.shell_meta.editor_rect.is_some()
-                || self.shell_meta.tools_rect.is_some();
+                || self.shell_meta.tools_rect.is_some()
+                || self.git_panel_shown();
+            let has_native_overlay = self.popup().is_some()
+                || self.overlays.alert.is_some()
+                || self.overlays.form_dialog.is_some()
+                || self.overlays.plugin_input.is_some()
+                || self.overlays.picker.open
+                || self.search_dialog.open
+                || self.bars.goto_input.is_some()
+                || self.panels.name_input.is_some()
+                || self.git.changes.popup.is_some()
+                || self.git.log.refs_popover.is_some()
+                || self.overlays.color_picker.is_some();
+            let shell_text_focused = self.shell_meta.ime_cursor.is_some();
             let route_to_native = !capturing
-                && has_any_native
-                && match &event {
-                    WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) => {
-                        matches!(
-                            self.focus,
-                            Focus::Agent
-                                | Focus::Editor
-                                | Focus::Tree
-                                | Focus::GlobalQuery
-                                | Focus::GlobalReplace
-                                | Focus::Search
-                                | Focus::Replace
-                                | Focus::CommitMessage
-                        )
-                    }
-                    WindowEvent::MouseInput {
-                        state: ElementState::Pressed,
-                        ..
-                    }
-                    | WindowEvent::MouseWheel { .. }
-                    | WindowEvent::DroppedFile(_) => in_native_rect,
-                    WindowEvent::MouseInput {
-                        state: ElementState::Released,
-                        ..
-                    } => native_dragging || in_native_rect,
-                    WindowEvent::CursorMoved { position, .. } => {
-                        let scale = self
-                            .frame
-                            .renderer
-                            .as_ref()
-                            .map_or(1.0, |renderer| renderer.scale());
-                        let (x, y) = (position.x as f32 / scale, position.y as f32 / scale);
-                        let now_in = in_rect(self.shell_meta.agent_rect, x, y)
-                            || in_rect(self.shell_meta.editor_rect, x, y)
-                            || in_rect(self.shell_meta.tools_rect, x, y);
-                        native_dragging || now_in
-                    }
-                    _ => false,
-                };
+                && (has_native_overlay
+                    || (has_any_native
+                        && match &event {
+                            WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) => {
+                                !shell_text_focused
+                                    && matches!(
+                                        self.focus,
+                                        Focus::Agent
+                                            | Focus::Editor
+                                            | Focus::Tree
+                                            | Focus::TreeFilter
+                                            | Focus::Prompt
+                                            | Focus::Picker
+                                            | Focus::SearchDialog
+                                            | Focus::SearchMask
+                                            | Focus::GlobalQuery
+                                            | Focus::GlobalReplace
+                                            | Focus::GlobalInclude
+                                            | Focus::GlobalExclude
+                                            | Focus::Results
+                                            | Focus::SearchDock
+                                            | Focus::Search
+                                            | Focus::Replace
+                                            | Focus::CommitMessage
+                                            | Focus::GitPanel
+                                            | Focus::LogFilter
+                                            | Focus::LogBranchSearch
+                                    )
+                            }
+                            WindowEvent::MouseInput {
+                                state: ElementState::Pressed,
+                                ..
+                            }
+                            | WindowEvent::MouseWheel { .. }
+                            | WindowEvent::DroppedFile(_) => in_native_rect,
+                            WindowEvent::MouseInput {
+                                state: ElementState::Released,
+                                ..
+                            } => native_dragging || in_native_rect,
+                            WindowEvent::CursorMoved { position, .. } => {
+                                let scale = self
+                                    .frame
+                                    .renderer
+                                    .as_ref()
+                                    .map_or(1.0, |renderer| renderer.scale());
+                                let (x, y) = (position.x as f32 / scale, position.y as f32 / scale);
+                                let now_in = in_rect(self.shell_meta.agent_rect, x, y)
+                                    || in_rect(self.shell_meta.editor_rect, x, y)
+                                    || in_rect(self.shell_meta.tools_rect, x, y)
+                                    || in_git_panel_area(self, x, y)
+                                    || self.in_tree_overflow(x, y)
+                                    || self.in_commit_overflow(x, y);
+                                native_dragging || now_in
+                            }
+                            _ => false,
+                        }));
             if route_to_native {
                 // 鼠标从分栏分隔条滑入原生面板（如右侧文件树 / 主工作区）时，立刻清除悬停态与 ColResize 光标。
                 if !capturing && matches!(event, WindowEvent::CursorMoved { .. }) {
@@ -695,8 +732,25 @@ impl App {
                         .shell_meta
                         .tools_rect
                         .is_some_and(|r| r.contains(x, y));
+                    let in_git_panel = self.in_git_panel(x, y)
+                        || (self.git_panel_shown() && self.layout.git_divider.contains(x, y));
+                    let has_native_overlay = self.popup().is_some()
+                        || self.overlays.alert.is_some()
+                        || self.overlays.form_dialog.is_some()
+                        || self.overlays.plugin_input.is_some()
+                        || self.overlays.picker.open
+                        || self.search_dialog.open
+                        || self.git.changes.popup.is_some()
+                        || self.git.log.refs_popover.is_some()
+                        || self.overlays.color_picker.is_some();
                     let native_dragging = !matches!(self.pointer.drag, Drag::None);
-                    if in_agent || in_editor || in_tools || native_dragging {
+                    if in_agent
+                        || in_editor
+                        || in_tools
+                        || in_git_panel
+                        || has_native_overlay
+                        || native_dragging
+                    {
                         self.on_mouse_move(x, y);
                     } else {
                         let icon = if self.window_control_at(x, y).is_some() {

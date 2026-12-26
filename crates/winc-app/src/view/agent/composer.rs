@@ -81,8 +81,8 @@ pub(super) fn draw_composer(
         && !panel.history_field_focused();
     let has_permissions = panel.plan_only || panel.has_permission_control();
     let has_models = panel.has_model_control();
-    let composer_pad = 10.0;
-    let composer_pad_y = 8.0;
+    let composer_pad = 12.0;
+    let composer_pad_y = 10.0;
     let images_h = if panel.images.is_empty() {
         0.0
     } else {
@@ -316,11 +316,11 @@ pub(super) fn draw_composer(
         composer,
         p.group_bg,
         if focused {
-            p.accent.alpha(0.5)
+            p.accent.alpha(0.55)
         } else {
             p.border
         },
-        RADIUS_ROW + 3.0,
+        10.0,
         body,
     );
     if has_models {

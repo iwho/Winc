@@ -213,8 +213,40 @@ pub struct FrameMeta {
     pub editor_rect: Option<Rect>,
     /// 宿主将经典 Winc 左侧功能栏（文件树 / 搜索 / Git）挂载绘制到的矩形（为空时隐藏）。
     pub tools_rect: Option<Rect>,
+    /// 外壳底部状态栏中 Git 分支按钮的矩形（供原生分支选择器向上贴齐锚点）。
+    pub git_branch_rect: Option<Rect>,
     /// 外壳当前是否正在独占捕获指针拖动（如拖动分栏分隔条）；为 `true` 时跨过 `agent_rect` 也不移交事件。
     pub capturing_pointer: bool,
+}
+
+/// 宿主当前打开文档的锁定（只读）状态，用于外壳底部状态栏展示锁定/解锁按钮。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShellEditorLock {
+    /// 当前文档是否处于只读 / 锁定状态。
+    pub locked: bool,
+    /// 是否允许用户通过点击切换锁定 / 解锁（如纯 Diff 视图本身只读，不可解锁）。
+    pub toggleable: bool,
+}
+
+/// 宿主当前仓库的 Git 分支与底部日志面板状态，供外壳底部状态栏展示与布局预留。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ShellGitStatus {
+    /// 当前分支名或分离头指针标签（如 `"main"` 或 `"(a1b2c3d)"`），无仓库或禁用 Git 时为 `None`。
+    pub branch: Option<String>,
+    /// 相对上游领先的提交数（> 0 时展示绿色 `↑N`）。
+    pub ahead: u32,
+    /// 相对上游落后的提交数（> 0 时展示蓝色 `↓N`）。
+    pub behind: u32,
+    /// 进行中的 Git 操作或分支任务后缀（如 `"拉取中"` / `"变基中"`）。
+    pub activity: Option<String>,
+    /// 状态栏分支选择器当前是否处于展开状态（高亮分支按钮）。
+    pub branch_picker_open: bool,
+    /// 是否允许显示底部 Git 日志面板开关按钮（Git 模块开启、有仓库且日志在面板模式）。
+    pub panel_available: bool,
+    /// 底部 Git 日志面板当前是否处于打开状态（按钮高亮）。
+    pub panel_open: bool,
+    /// 底部 Git 日志面板当前需要从左/中/右卡片底部裁切让出的高度（含 `ISLAND_GAP`；最大化或收起时为 `0.0`）。
+    pub panel_cut: f32,
 }
 
 /// 外壳在事件或绘制期间请求宿主代办的轻量动作（在回调结束后由 `App` 统一执行）。
@@ -228,6 +260,12 @@ pub struct HostActions {
     pub open_harness_settings: bool,
     /// 是否请求打开系统目录选择面板（结果回调 [`ShellHost::on_folder_picked`]）。
     pub pick_folder: bool,
+    /// 是否请求切换当前编辑/审阅区的锁定（只读）状态。
+    pub toggle_editor_lock: bool,
+    /// 是否请求展开/切换状态栏 Git 分支选择器（附带分支按钮矩形以便精确贴齐锚点）。
+    pub toggle_git_branch_picker: Option<Rect>,
+    /// 是否请求切换底部 Git 日志面板的显示与隐藏。
+    pub toggle_git_panel: bool,
     /// 请求宿主控制原生 `winc-agent` 面板。
     pub agent_action: Option<ShellAgentAction>,
     /// 请求宿主展示的轻量通知消息。
@@ -250,6 +288,10 @@ pub struct HostContext<'a> {
     pub clipboard: &'a mut dyn ShellClipboard,
     /// 宿主当前已挂载与停放的原生 `winc-agent` 会话摘要列表（只读）。
     pub agent_sessions: &'a [ShellAgentSession],
+    /// 宿主当前编辑/审阅区的锁定状态（无打开文档或未显示编辑/审阅区时为 `None`）。
+    pub editor_lock: Option<ShellEditorLock>,
+    /// 宿主当前仓库的 Git 分支与底部日志面板状态。
+    pub git: ShellGitStatus,
     /// 回调结束后由宿主执行的轻量动作集合。
     pub actions: &'a mut HostActions,
 }

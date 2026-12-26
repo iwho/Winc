@@ -108,7 +108,7 @@ impl App {
                 peer.permissions_open = false;
                 peer.worktree_open = false;
                 peer.cancel_workspace_prompt();
-                peer.hide_scrollbar();
+                peer.hide_all_scrollbars();
                 peer.flush_all_streams();
                 peer.clear_render_caches();
                 if !peer.any_active() && peer.backend == Backend::Codex && peer.follow_up.is_none()

@@ -17,7 +17,7 @@ const SOURCE_FRAMES: [[usize; FRAMES_PER_POSE]; POSE_COUNT] = [
 ];
 const ATLAS_FRAMES: usize = FRAMES_PER_POSE * POSE_COUNT;
 /// 小螃蟹整体不透明度（半透明叠加，避免完全遮挡下方文字与控件）。
-const PET_OPACITY: f32 = 0.6;
+const PET_OPACITY: f32 = 0.55;
 type PixelFrame = Vec<u8>;
 
 fn sprites() -> Option<&'static [PixelFrame; ATLAS_FRAMES]> {

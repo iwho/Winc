@@ -89,6 +89,7 @@ fn completion_notification_restores_its_worktree_backend_and_session() {
         title: "Finished task".into(),
         model: None,
         effort: None,
+        updated_at: None,
     });
     conversation.loaded = true;
     claude.conversations.insert("finished".into(), conversation);
@@ -189,6 +190,7 @@ fn worktree_selector_hidden_without_git_and_shown_in_the_top_tabs_with_git() {
             title: "Git test".into(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -307,6 +309,7 @@ fn agent_worktree_selector_switches_the_whole_window() {
             title: String::new(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -442,6 +445,7 @@ fn worktree_create_switches_to_new_git_worktree_while_local_turn_runs() {
             title: String::new(),
             model: None,
             effort: None,
+            updated_at: None,
         }),
     );
     panel.select(turn.session.clone());

@@ -385,6 +385,11 @@ impl App {
             self.flash(t!("agent-invalid-path"));
             return;
         };
+        // ADE 本地审阅路径直接同步校验，省去一次后台线程往返，确保点击后首帧立即切换审阅区。
+        if self.shell.is_some() && !winc_backend::is_remote(&path) {
+            self.finish_agent_link(root, secure_path(path), link, diff);
+            return;
+        }
         let Some(proxy) = self.link.proxy.clone() else {
             self.finish_agent_link(root, secure_path(path), link, diff);
             return;
@@ -456,7 +461,16 @@ impl App {
                     .unwrap_or(false)
                 }));
         if open_as_diff {
-            self.fetch_changes(&path, super::super::git::Target::Open);
+            if self.shell.is_some() {
+                if !self.open_changes_now(&path) {
+                    if self.editor.documents.is_empty() {
+                        self.notify_shell_review_empty();
+                    }
+                    return;
+                }
+            } else {
+                self.fetch_changes(&path, super::super::git::Target::Open);
+            }
         } else {
             let ade_mode = self.shell.is_some();
             self.preview_path_then(&path, move |app| {
@@ -482,6 +496,16 @@ impl App {
                     app.go_to(line, link.column.unwrap_or(0), 0);
                 }
             });
+            if ade_mode {
+                // ADE 打开审阅区时不暂缓首帧绘制，避免等磁盘读取把审阅区和标签一起拖延最多 100ms。
+                self.disk.loads.since = None;
+                self.disk.loads.held = false;
+            }
+        }
+        if self.shell.is_some() {
+            // 审阅标签秒显：直接同步标签列表并清空打开动画，避免首帧从 0 宽度展开和淡入。
+            self.tabs.known = Some(self.editor.tabs().iter().map(|d| d.id).collect());
+            self.tabs.opening.clear();
         }
         self.notify_shell_file_opened(crate::shell::ShellFileOpenSource::Agent);
     }

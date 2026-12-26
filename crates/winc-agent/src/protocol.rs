@@ -96,6 +96,8 @@ fn session(thread: &Value) -> Option<Session> {
         ),
         model: string(&thread["model"]),
         effort: string(&thread["reasoningEffort"]),
+        updated_at: crate::parse_timestamp_secs(&thread["updatedAt"])
+            .or_else(|| crate::parse_timestamp_secs(&thread["createdAt"])),
     })
 }
 

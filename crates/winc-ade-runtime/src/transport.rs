@@ -1439,6 +1439,7 @@ mod tests {
                             title: format!("Session@{}", self.root.display()),
                             model: None,
                             effort: None,
+                            updated_at: None,
                         },
                         Vec::new(),
                         None,

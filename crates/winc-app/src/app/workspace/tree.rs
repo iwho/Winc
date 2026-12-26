@@ -1110,6 +1110,10 @@ impl App {
                     }
                 } else if entry.kind == EntryKind::File {
                     self.open_path(&path);
+                    if self.shell.is_some() {
+                        self.notify_shell_file_opened(crate::shell::ShellFileOpenSource::Tools);
+                        self.set_focus(Focus::Editor);
+                    }
                 }
 
                 // 一次可能创建多级目录（例如 `a/b/c.rs`），文件表从新建的最上一级开始更新。
