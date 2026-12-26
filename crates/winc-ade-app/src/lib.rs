@@ -2249,7 +2249,8 @@ impl ShellHost for WincAdeShell {
         self.last_git_panel_cut = ctx.git.panel_cut;
         let _ = self.drain_agy_quota_probe();
         self.maybe_spawn_agy_quota_probe(ctx.agent_sessions, false);
-        let next_quotas = self.build_connected_quotas(ctx.agent_sessions, ctx.agent_quotas);
+        let client_order = Backend::ordered(ctx.agent_client_order);
+        let next_quotas = self.build_connected_quotas(ctx.agent_sessions, ctx.agent_quotas, client_order);
         if next_quotas != self.last_quota_snapshots {
             self.last_quota_snapshots = next_quotas;
             let _ = self
@@ -2348,6 +2349,7 @@ impl ShellHost for WincAdeShell {
             agent_quotas: &self.last_quota_snapshots,
             quota_popover_open: self.quota_popover_open,
             quota_refreshing: self.agy_probe_in_flight,
+            client_order,
             now_secs: now_secs(),
         };
         let out = draw::draw_shell(frame, ctx.palette, ctx.fonts, &state);
@@ -2463,6 +2465,7 @@ impl WincAdeShell {
         &self,
         sessions: &[ShellAgentSession],
         host_quotas: &[winc_app::shell::ShellAgentQuota],
+        order: [Backend; 4],
     ) -> Vec<AgentQuotaSnapshot> {
         let mut connected = BTreeSet::new();
         for s in sessions {
@@ -2473,12 +2476,6 @@ impl WincAdeShell {
                 connected.insert(q.backend_key);
             }
         }
-        let order = [
-            Backend::Codex,
-            Backend::Claude,
-            Backend::Antigravity,
-            Backend::OpenCode,
-        ];
         let now = now_secs();
         let mut out = Vec::new();
         for backend in order {

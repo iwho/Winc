@@ -397,6 +397,8 @@ pub struct Config {
     ///
     /// 可用范围见 [`Config::AGENT_CONTENT_MAX_WIDTH_RANGE`]。
     pub agent_content_max_width: Option<u64>,
+    /// Agent 客户端显示顺序（如 `["codex", "antigravity", "opencode", "claude"]`，支持别名 `"agy"`）。
+    pub agent_client_order: Option<Vec<String>>,
     /// Explicit path to the Codex executable, from user settings only.
     pub agent_executable: Option<String>,
     /// 终端的等宽字体，写法同 [`Config::editor_font`]；未设置时与编辑区相同。
@@ -1104,6 +1106,15 @@ impl Config {
             .agent_content_max_width
             .unwrap_or(Self::AGENT_CONTENT_MAX_WIDTH);
         (width > 0).then_some(width as f32)
+    }
+
+    /// `agent.clientOrder` 默认顺序。
+    pub const AGENT_CLIENT_ORDER: [&'static str; 4] = ["codex", "antigravity", "opencode", "claude"];
+
+    /// 当前配置的 Agent 客户端显示顺序；未配置时返回空切片（由消费端回退到默认顺序）。
+    #[must_use]
+    pub fn agent_client_order(&self) -> &[String] {
+        self.agent_client_order.as_deref().unwrap_or(&[])
     }
 
     /// 编辑区字号的合法范围（点）。

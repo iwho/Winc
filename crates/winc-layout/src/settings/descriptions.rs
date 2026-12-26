@@ -32,6 +32,7 @@ impl Setting {
             }
             Setting::AgentStallTimeout => Some(t!("settings-agent-stall-timeout-desc")),
             Setting::AgentContentMaxWidth => Some(t!("settings-agent-content-max-width-desc")),
+            Setting::AgentClientOrder => Some(t!("settings-agent-client-order-desc")),
             Setting::SystemTitleBar => Some(t!("settings-system-title-bar-desc")),
             Setting::Zoom => Some(t!("settings-ui-zoom-desc")),
             Setting::AutoSave => Some(t!("settings-auto-save-desc")),

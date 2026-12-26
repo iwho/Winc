@@ -352,6 +352,8 @@ pub struct HostContext<'a> {
     pub clipboard: &'a mut dyn ShellClipboard,
     /// 宿主当前已挂载与停放的原生 `winc-agent` 会话摘要列表（只读）。
     pub agent_sessions: &'a [ShellAgentSession],
+    /// 用户配置的 Agent 客户端显示顺序（键名切片，空切片表示默认顺序）。
+    pub agent_client_order: &'a [String],
     /// 宿主当前已连接后端上报的账号额度窗口列表（只读）。
     pub agent_quotas: &'a [ShellAgentQuota],
     /// 宿主当前编辑/审阅区的锁定状态（无打开文档或未显示编辑/审阅区时为 `None`）。

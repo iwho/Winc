@@ -575,6 +575,7 @@ impl SettingsPage {
                         S::AgentUserMessagePreviewLines,
                         S::AgentStallTimeout,
                         S::AgentContentMaxWidth,
+                        S::AgentClientOrder,
                         S::AgentShowPet,
                     ],
                 ),
@@ -881,7 +882,8 @@ impl Setting {
             | S::AgentShowPet
             | S::AgentUserMessagePreviewLines
             | S::AgentStallTimeout
-            | S::AgentContentMaxWidth => SettingsPage::Modules,
+            | S::AgentContentMaxWidth
+            | S::AgentClientOrder => SettingsPage::Modules,
             S::DebugAdapter(_) => SettingsPage::Debug,
             S::RemoteRememberPasswords | S::RemoteGitIdentity => SettingsPage::Remote,
             S::RemoteServerDir

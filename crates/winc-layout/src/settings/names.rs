@@ -196,6 +196,7 @@ impl Setting {
             S::AgentUserMessagePreviewLines => "agent.userMessagePreviewLines",
             S::AgentStallTimeout => "agent.stallTimeout",
             S::AgentContentMaxWidth => "agent.contentMaxWidth",
+            S::AgentClientOrder => "agent.clientOrder",
             S::RemoteModule => "remote.enabled",
             S::LspModule => "lsp.enabled",
             S::RemoteRememberPasswords => "remote.rememberPasswords",
@@ -511,6 +512,7 @@ impl Setting {
             }
             Setting::AgentStallTimeout => t!("settings-agent-stall-timeout"),
             Setting::AgentContentMaxWidth => t!("settings-agent-content-max-width"),
+            Setting::AgentClientOrder => t!("settings-agent-client-order"),
             Setting::RemoteModule => t!("settings-remote-module"),
             Setting::LspModule => t!("settings-lsp-module"),
             Setting::RemoteRememberPasswords => t!("settings-remote-remember-passwords"),

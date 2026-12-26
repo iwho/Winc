@@ -27,8 +27,43 @@ pub enum Backend {
 }
 
 impl Backend {
-    /// All selectable agent backends in display order.
-    pub const ALL: [Self; 4] = [Self::Codex, Self::Claude, Self::Antigravity, Self::OpenCode];
+    /// All selectable agent backends in default display order.
+    pub const ALL: [Self; 4] = [Self::Codex, Self::Antigravity, Self::OpenCode, Self::Claude];
+
+    /// Parses a backend identifier (case-insensitive); accepts `"agy"` for Antigravity.
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "codex" => Some(Self::Codex),
+            "antigravity" | "agy" => Some(Self::Antigravity),
+            "opencode" => Some(Self::OpenCode),
+            "claude" => Some(Self::Claude),
+            _ => None,
+        }
+    }
+
+    /// Returns all backends ordered according to `order`, ignoring unknown/duplicate entries
+    /// and appending any omitted backends in [`Self::ALL`] order.
+    #[must_use]
+    pub fn ordered(order: &[String]) -> [Self; 4] {
+        let mut out = [Self::Codex; 4];
+        let mut len = 0;
+        for key in order {
+            if let Some(backend) = Self::from_key(key)
+                && !out[..len].contains(&backend)
+            {
+                out[len] = backend;
+                len += 1;
+            }
+        }
+        for backend in Self::ALL {
+            if !out[..len].contains(&backend) {
+                out[len] = backend;
+                len += 1;
+            }
+        }
+        out
+    }
 
     /// Display name used by the backend picker.
     pub const fn name(self) -> &'static str {
@@ -923,6 +958,36 @@ mod timestamp_tests {
         assert!(
             parse_timestamp_secs(&json!("2026-11-28T08:03:43Z"))
                 > parse_timestamp_secs(&json!("2026-11-28T04:58:15Z"))
+        );
+    }
+
+    #[test]
+    fn backend_default_and_custom_order() {
+        use super::Backend;
+
+        assert_eq!(
+            Backend::ALL,
+            [
+                Backend::Codex,
+                Backend::Antigravity,
+                Backend::OpenCode,
+                Backend::Claude,
+            ]
+        );
+        assert_eq!(Backend::ordered(&[]), Backend::ALL);
+        assert_eq!(
+            Backend::ordered(&[
+                "claude".to_owned(),
+                "agy".to_owned(),
+                "unknown".to_owned(),
+                "CLAUDE".to_owned(),
+            ]),
+            [
+                Backend::Claude,
+                Backend::Antigravity,
+                Backend::Codex,
+                Backend::OpenCode,
+            ]
         );
     }
 }

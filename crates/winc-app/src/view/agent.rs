@@ -687,21 +687,16 @@ fn draw_catalog(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, area: Rect)
                 )
             })
             .collect(),
-        Tab::Backends => [
-            Backend::Codex,
-            Backend::Claude,
-            Backend::Antigravity,
-            Backend::OpenCode,
-        ]
-        .into_iter()
-        .map(|backend| {
-            (
-                backend.name().into(),
-                Hit::ChooseBackend(backend),
-                panel.backend == backend,
-            )
-        })
-        .collect(),
+        Tab::Backends => Backend::ordered(app.config.agent_client_order())
+            .into_iter()
+            .map(|backend| {
+                (
+                    backend.name().into(),
+                    Hit::ChooseBackend(backend),
+                    panel.backend == backend,
+                )
+            })
+            .collect(),
         _ => return,
     };
     if panel.tab == Tab::Models {

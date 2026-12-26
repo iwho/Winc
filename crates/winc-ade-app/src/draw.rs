@@ -205,6 +205,8 @@ pub struct DrawState<'a> {
     pub quota_popover_open: bool,
     /// 后台额度探测是否正在进行中。
     pub quota_refreshing: bool,
+    /// 当前已连接的 Agent 后端显示顺序（由 `agent.clientOrder` 配置决定，未配置时使用默认顺序）。
+    pub client_order: [Backend; 4],
     /// 当前 Unix 秒时间戳（用于相对时间展示）。
     pub now_secs: u64,
 }
@@ -415,6 +417,7 @@ pub fn draw_shell(
             frame,
             p,
             fonts,
+            state.client_order,
             anchor,
             layout.nav,
             state.hover,
@@ -1641,15 +1644,17 @@ fn draw_nav_card(
                                     ix += 20.0;
                                 }
                             } else if wt_sessions.is_empty() {
-                                draw_backend_glyph(
-                                    frame,
-                                    p,
-                                    fonts,
-                                    state.backend,
-                                    (ix + 6.0, iy),
-                                    p.text_dim,
-                                    list,
-                                );
+                                let max_empty_w = (max_icons_right - ix).max(0.0);
+                                if max_empty_w > 12.0 {
+                                    let label = ellipsize(frame, "暂无会话", fonts.ui_small, max_empty_w);
+                                    frame.text(
+                                        Font::ui(fonts.ui_small),
+                                        (ix, iy + fonts.ui_small * 0.35),
+                                        &label,
+                                        p.text_dim,
+                                        list,
+                                    );
+                                }
                             } else {
                                 let total = wt_sessions.len();
                                 for (shown, s) in wt_sessions.iter().enumerate() {
@@ -2231,6 +2236,7 @@ fn draw_session_card(
                 frame,
                 p,
                 fonts,
+                state.client_order,
                 plus_rect,
                 main,
                 state.hover,
@@ -2499,6 +2505,7 @@ fn draw_session_card(
             frame,
             p,
             fonts,
+            state.client_order,
             plus_rect,
             main,
             state.hover,
@@ -2544,6 +2551,7 @@ fn draw_client_picker_popover(
     frame: &mut Frame<'_>,
     p: &Palette,
     fonts: ShellFonts,
+    clients: [Backend; 4],
     anchor: Rect,
     clip: Rect,
     hover: (f32, f32),
@@ -2552,12 +2560,6 @@ fn draw_client_picker_popover(
     dismiss_bounds: Option<Rect>,
     target_for: impl Fn(Backend) -> HitTarget,
 ) {
-    let clients = [
-        Backend::Codex,
-        Backend::Claude,
-        Backend::Antigravity,
-        Backend::OpenCode,
-    ];
     let pop = client_picker_popover_rect(anchor, clip, align_right, clients.len());
     if let Some(full_bounds) = dismiss_bounds {
         out.hits.push(HitRegion {
@@ -4310,12 +4312,7 @@ fn draw_bot_modal(
         card,
     );
     y += 18.0;
-    let clients = [
-        Backend::Codex,
-        Backend::Claude,
-        Backend::Antigravity,
-        Backend::OpenCode,
-    ];
+    let clients = state.client_order;
     let gap = 6.0;
     let pill_w = (iw - gap * 3.0) / 4.0;
     for (i, backend) in clients.into_iter().enumerate() {

@@ -417,12 +417,13 @@ pub(super) fn draw_history_tab(
     let mut cx = area.x;
     let mut cy = search_box.bottom() + SIDEBAR_LIST_GAP;
     let active_filter = panel.history_ui.backend_filter;
+    let ordered = winc_agent::Backend::ordered(app.config.agent_client_order());
     let filter_choices: [Option<winc_agent::Backend>; 5] = [
         None,
-        Some(winc_agent::Backend::Codex),
-        Some(winc_agent::Backend::Claude),
-        Some(winc_agent::Backend::Antigravity),
-        Some(winc_agent::Backend::OpenCode),
+        Some(ordered[0]),
+        Some(ordered[1]),
+        Some(ordered[2]),
+        Some(ordered[3]),
     ];
     for choice in filter_choices {
         let label = match choice {

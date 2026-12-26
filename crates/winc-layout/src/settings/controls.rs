@@ -13,6 +13,7 @@ impl Setting {
                 | Setting::DebugAdapter(_)
                 | Setting::TerminalStartFolder
                 | Setting::EditorRulers
+                | Setting::AgentClientOrder
                 | Setting::WordSeparators
                 | Setting::FilesExclude
                 | Setting::AiHeader(_)
@@ -258,6 +259,7 @@ impl Setting {
             | Setting::MarkdownImageName
             | Setting::TerminalStartFolder
             | Setting::EditorRulers
+            | Setting::AgentClientOrder
             | Setting::WordSeparators
             | Setting::FilesExclude
             | Setting::AiBaseUrl

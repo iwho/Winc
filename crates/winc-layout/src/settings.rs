@@ -471,6 +471,8 @@ pub enum Setting {
     AgentStallTimeout,
     /// Agent 主内容区居中最大宽度（`agent.contentMaxWidth`，逻辑像素；0 表示不限宽）。
     AgentContentMaxWidth,
+    /// Agent 客户端显示顺序（`agent.clientOrder`，逗号分隔列表）。
+    AgentClientOrder,
     /// 远程模块的开关。
     RemoteModule,
     /// 语言服务器模块的开关（`lsp.enabled`）。

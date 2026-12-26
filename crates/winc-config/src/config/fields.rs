@@ -728,6 +728,36 @@ const AGENT: &[Field] = &[
                 .map(|width| Json::Number(width as f64))
         },
     },
+    Field {
+        key: "clientOrder",
+        hint: Hint::Array,
+        read: |config, value, name, problems| {
+            let Some(items) = value.as_array() else {
+                problems.push(t!("config-not-array", name = name));
+                return;
+            };
+            let mut order = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                let problems = &mut problems.index(index);
+                let Some(raw) = item.as_str() else {
+                    problems.push(t!("config-item-not-string", name = name));
+                    continue;
+                };
+                let key = raw.trim().to_ascii_lowercase();
+                if !key.is_empty() && !order.contains(&key) {
+                    order.push(key);
+                }
+            }
+            config.agent_client_order = (!order.is_empty()).then_some(order);
+        },
+        write: |config| {
+            config
+                .agent_client_order
+                .as_ref()
+                .filter(|order| !order.is_empty())
+                .map(|order| Json::Array(order.iter().cloned().map(Json::String).collect()))
+        },
+    },
     string_field!("executable", agent_executable),
 ];
 

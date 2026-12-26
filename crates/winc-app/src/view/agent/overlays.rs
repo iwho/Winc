@@ -328,12 +328,7 @@ pub(super) fn draw_client_picker(
     button: Rect,
 ) {
     let p = &*app.palette;
-    let clients = [
-        Backend::Codex,
-        Backend::Claude,
-        Backend::Antigravity,
-        Backend::OpenCode,
-    ];
+    let clients = Backend::ordered(app.config.agent_client_order());
     let row_h = 30.0;
     let pad = 4.0;
     let width = 184.0_f32.min(body.w.max(120.0));

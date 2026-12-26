@@ -1116,6 +1116,10 @@ fn draw_field(app: &mut App, frame: &mut Frame<'_>, row: &SettingRow, clip: Rect
             crate::app::exclude_text(&app.config.files_exclude),
             t!("settings-files-exclude-none"),
         ),
+        Setting::AgentClientOrder => (
+            crate::app::agent_client_order_text(&app.config.agent_client_order),
+            t!("settings-agent-client-order-default"),
+        ),
         Setting::AiBaseUrl => (
             app.config.ai_base_url.clone(),
             t!("settings-ai-base-url-default"),
