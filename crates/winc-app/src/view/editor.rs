@@ -250,7 +250,10 @@ fn draw_surface(app: &mut App, frame: &mut Frame<'_>) -> Option<usize> {
     if doc
         .preview_kind()
         .is_some_and(winc_editor::PreviewKind::typeset)
-        && doc.preview_mode() == winc_editor::PreviewMode::Preview
+        && matches!(
+            doc.preview_mode(),
+            winc_editor::PreviewMode::Preview | winc_editor::PreviewMode::Visual
+        )
     {
         let area = app.layout.editor;
         if doc.preview_kind() == Some(winc_editor::PreviewKind::Latex) {

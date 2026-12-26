@@ -327,6 +327,19 @@ pub fn scroll_to_show(scroll: f32, top: f32, bottom: f32, view: f32) -> f32 {
 /// 与左侧新建按钮到三段切换的间距相同。
 pub const PREVIEW_GROUP_W: f32 = BUTTON * 3.0 + TAB_GAP * 2.0;
 
+/// Markdown 四段切换的总宽度（逻辑像素）：四个按钮之间相隔 `TAB_GAP`。
+pub const MARKDOWN_PREVIEW_GROUP_W: f32 = BUTTON * 4.0 + TAB_GAP * 3.0;
+
+/// 返回预览模式切换组的宽度：Markdown 有 4 个模式（源代码 / 分栏 / 可视化编辑 / 纯预览），
+/// 其余可预览文件有 3 个模式。
+pub fn preview_group_width(markdown: bool) -> f32 {
+    if markdown {
+        MARKDOWN_PREVIEW_GROUP_W
+    } else {
+        PREVIEW_GROUP_W
+    }
+}
+
 /// 返回三段切换 `group` 中的三个按钮，依次为源代码、分栏、预览，彼此相隔 `TAB_GAP`。
 ///
 /// 出现、消失的动画中 `group` 比 [`PREVIEW_GROUP_W`] 窄，按钮宽度和间隔按同一比例缩小。
@@ -334,6 +347,14 @@ pub fn preview_segments(group: Rect) -> [Rect; 3] {
     let k = group.w / PREVIEW_GROUP_W;
     let (w, gap) = (BUTTON * k, TAB_GAP * k);
     [0.0, 1.0, 2.0].map(|i| Rect::new(group.x + (w + gap) * i, group.y, w, group.h))
+}
+
+/// 返回 Markdown 四段切换 `group` 中的四个按钮，依次为源代码、分栏、可视化编辑、纯预览，
+/// 彼此相隔 `TAB_GAP`。
+pub fn preview_segments_4(group: Rect) -> [Rect; 4] {
+    let k = group.w / MARKDOWN_PREVIEW_GROUP_W;
+    let (w, gap) = (BUTTON * k, TAB_GAP * k);
+    [0.0, 1.0, 2.0, 3.0].map(|i| Rect::new(group.x + (w + gap) * i, group.y, w, group.h))
 }
 
 /// 绘制用的滚动位置（逻辑像素）：取整到整像素，使按整像素取整的文字与底色、选区一起移动。

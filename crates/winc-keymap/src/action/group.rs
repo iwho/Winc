@@ -258,6 +258,7 @@ impl Action {
             | TogglePreview
             | ShowPreviewSource
             | ShowPreviewSplit
+            | ShowPreviewVisual
             | ShowPreviewOnly
             | ToggleReadOnly
             | ToggleReadOnlyAll

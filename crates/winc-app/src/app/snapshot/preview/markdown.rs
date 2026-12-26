@@ -225,7 +225,7 @@ fn code_block_wrap_toggle_persists_state_and_enables_horizontal_scroller() {
         "segment_".repeat(26)
     );
     let (mut app, dir) = live_doc("md-code-wrap-toggle", &long_code);
-    app.set_preview_mode(PreviewMode::Preview);
+    app.set_preview_mode(PreviewMode::Visual);
     paint(&mut app);
 
     // 默认开启自动换行：长代码行折成多行，不创建横向滚动区域。
@@ -280,6 +280,7 @@ fn source_list_tab_rechecks_fences_after_an_earlier_edit() {
     let path = dir.path().join("list.md");
     std::fs::write(&path, "1. first\n2. ").unwrap();
     let mut app = app_with(&path, false);
+    app.set_preview_mode(PreviewMode::Source);
     app.focus = Focus::Editor;
     app.run(Command::DocEnd { extend: false });
     app.press_editor_key(NamedKey::Tab);
@@ -303,6 +304,7 @@ fn shifting_a_list_preserves_blank_lines_and_selection_history() {
     let original = "1. A\r\n2. 中文\r\n \t\r\n   - child";
     std::fs::write(&path, original).unwrap();
     let mut app = app_with(&path, false);
+    app.set_preview_mode(PreviewMode::Source);
     app.focus = Focus::Editor;
     let selection = Selection::new(11, 9);
     app.editor.active_mut().unwrap().selection = selection;

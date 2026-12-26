@@ -661,7 +661,7 @@ pub(crate) fn shown_area(app: &App) -> Option<cpui_render::Rect> {
     }
     match doc.preview_mode() {
         PreviewMode::Split if app.layout.split.w > 0.0 => Some(app.layout.split),
-        PreviewMode::Preview => Some(app.layout.editor),
+        PreviewMode::Preview | PreviewMode::Visual => Some(app.layout.editor),
         _ => None,
     }
 }
@@ -712,7 +712,10 @@ impl App {
             && doc.unsupported.is_none()
             && doc.preview_kind() == Some(PreviewKind::Markdown)
         {
-            if doc.preview_mode() == PreviewMode::Preview {
+            if matches!(
+                doc.preview_mode(),
+                PreviewMode::Preview | PreviewMode::Visual
+            ) {
                 if !self.preview.markdown.book.tracking()
                     && let Some(path) = doc.path.clone()
                 {
@@ -1147,12 +1150,13 @@ impl App {
         if old == mode || !doc.preview_kind().is_some_and(PreviewKind::typeset) {
             return None;
         }
-        if mode == PreviewMode::Preview {
+        if matches!(mode, PreviewMode::Preview | PreviewMode::Visual) {
             self.preview.markdown.align = Some(doc.id);
             return None;
         }
         let laid = self.preview.markdown.layout.as_ref()?;
-        (old == PreviewMode::Preview && self.preview.markdown.doc == Some(doc.id)).then(|| {
+        (matches!(old, PreviewMode::Preview | PreviewMode::Visual)
+            && self.preview.markdown.doc == Some(doc.id)).then(|| {
             let (scroll, lines) = (self.preview.markdown.scroll(), &self.preview.markdown.lines);
             match lines {
                 Some(map) => map.source_of(f64::from(laid.line_of_y(scroll, map.count))) as f32,

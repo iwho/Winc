@@ -700,12 +700,23 @@ impl App {
         if self.tabs.list.is_some_and(|r| r.contains(x, y)) {
             return Target::TabList;
         }
-        // 切换到不可预览的文件后，三段切换收起的动画过程中不响应点击。
+        // 切换到不可预览的文件后，模式切换按钮收起的动画过程中不响应点击。
         if l.preview.contains(x, y) && self.editor.active().is_some_and(|d| d.can_preview()) {
             use winc_editor::PreviewMode::*;
-            let segments = winc_layout::preview_segments(l.preview);
+            let is_md = self
+                .editor
+                .active()
+                .is_some_and(|d| d.preview_kind() == Some(winc_editor::PreviewKind::Markdown));
             // 按钮之间的空隙归属于距离较近的一段，否则点击空隙时没有响应。
             let gap = |s: &cpui_render::Rect| (s.x - x).max(x - s.right()).max(0.0);
+            if is_md {
+                let segments = winc_layout::preview_segments_4(l.preview);
+                let at = (0..4)
+                    .min_by(|&a, &b| gap(&segments[a]).total_cmp(&gap(&segments[b])))
+                    .unwrap_or(0);
+                return Target::Preview([Source, Split, Visual, Preview][at]);
+            }
+            let segments = winc_layout::preview_segments(l.preview);
             let at = (0..3)
                 .min_by(|&a, &b| gap(&segments[a]).total_cmp(&gap(&segments[b])))
                 .unwrap_or(0);

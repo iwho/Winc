@@ -55,7 +55,7 @@ fn deleting_selected_link_label_in_live_preview_removes_whole_link() {
     )
     .unwrap();
     let mut app = app_with(&path, false);
-    app.set_preview_mode(PreviewMode::Preview);
+    app.set_preview_mode(PreviewMode::Visual);
     settle(&mut app);
 
     let content = |app: &App| {

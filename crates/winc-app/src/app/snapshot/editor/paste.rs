@@ -9,6 +9,7 @@ fn open_markdown(app: &mut App, dir: &Path, text: &str) -> PathBuf {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, text).unwrap();
     app.open_path(&path);
+    app.set_preview_mode(winc_editor::PreviewMode::Source);
     let end = text.chars().count();
     app.select(end, end);
     path

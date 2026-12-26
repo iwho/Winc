@@ -23,7 +23,7 @@ fn the_status_lock_freezes_the_markdown_preview() {
             .find(|(_, i)| *i == StatusItem::ReadOnly);
         found.map(|(rect, _)| (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0))
     };
-    app.set_preview_mode(PreviewMode::Preview);
+    app.set_preview_mode(PreviewMode::Visual);
     settle(&mut app);
     assert!(app.markdown_live());
 
@@ -73,5 +73,78 @@ fn the_status_lock_freezes_the_markdown_preview() {
     app.run_menu_command(MenuCommand::ReadOnly(true));
     app.set_preview_mode(PreviewMode::Source);
     assert!(app.editor.active().unwrap().readonly_reason().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Markdown 默认打开为不可编辑的纯预览模式；可视化编辑模式可直接编辑；
+/// 切换组包含 4 个按钮，SVG 等非 Markdown 文件拒绝可视化编辑模式。
+#[test]
+fn markdown_defaults_to_readonly_pure_preview_with_four_modes() {
+    let dir = sample_folder("md-four-modes");
+    let md = dir.join("README.md");
+    let original = "# Title\n\nBody text.\n";
+    std::fs::write(&md, original).unwrap();
+    let mut app = app_with(&md, false);
+    paint(&mut app);
+
+    // 默认是纯预览模式且只读。
+    let doc = app.editor.active().unwrap();
+    assert_eq!(doc.preview_mode(), PreviewMode::Preview);
+    assert!(!doc.edits_text());
+    assert!(doc.readonly_reason().is_some());
+    assert!(!app.markdown_live());
+    assert_eq!(app.layout.preview.w, winc_layout::MARKDOWN_PREVIEW_GROUP_W);
+
+    // 纯预览模式下输入文字不会修改文档。
+    app.run(Command::Insert("blocked".into()));
+    assert_eq!(
+        app.editor
+            .active()
+            .unwrap()
+            .text_range(0, usize::MAX)
+            .as_deref(),
+        Some(original)
+    );
+
+    // 切换到可视化编辑模式后可以编辑。
+    app.set_preview_mode(PreviewMode::Visual);
+    settle(&mut app);
+    let doc = app.editor.active().unwrap();
+    assert_eq!(doc.preview_mode(), PreviewMode::Visual);
+    assert!(doc.edits_text());
+    assert!(doc.readonly_reason().is_none());
+    assert!(app.markdown_live());
+    app.run(Command::Insert("ok ".into()));
+    assert!(
+        app.editor
+            .active()
+            .unwrap()
+            .text_range(0, usize::MAX)
+            .is_some_and(|s| s.starts_with("ok "))
+    );
+
+    // 切回纯预览后恢复只读。
+    app.set_preview_mode(PreviewMode::Preview);
+    let doc = app.editor.active().unwrap();
+    assert_eq!(doc.preview_mode(), PreviewMode::Preview);
+    assert!(!doc.edits_text());
+    assert!(doc.readonly_reason().is_some());
+
+    // 切到源码后恢复可编辑。
+    app.set_preview_mode(PreviewMode::Source);
+    let doc = app.editor.active().unwrap();
+    assert_eq!(doc.preview_mode(), PreviewMode::Source);
+    assert!(doc.edits_text());
+    assert!(doc.readonly_reason().is_none());
+
+    // 非 Markdown 文件（SVG）拒绝 Visual 模式且按钮组宽度仍为 3 段。
+    let svg = dir.join("icon.svg");
+    std::fs::write(&svg, "<svg></svg>").unwrap();
+    let mut svg_app = app_with(&svg, false);
+    paint(&mut svg_app);
+    assert_eq!(svg_app.editor.active().unwrap().preview_mode(), PreviewMode::Source);
+    assert!(!svg_app.editor.active_mut().unwrap().set_preview_mode(PreviewMode::Visual));
+    assert_eq!(svg_app.layout.preview.w, winc_layout::PREVIEW_GROUP_W);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

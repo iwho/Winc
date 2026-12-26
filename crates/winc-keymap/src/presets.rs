@@ -163,6 +163,7 @@ pub(super) const COMMON: &[PresetRow] = &[
     row(ShowPreviewSource, Editor, &["alt+cmd+1"], &["shift+alt+1"]),
     row(ShowPreviewSplit, Editor, &["alt+cmd+2"], &["shift+alt+2"]),
     row(ShowPreviewOnly, Editor, &["alt+cmd+3"], &["shift+alt+3"]),
+    row(ShowPreviewVisual, Editor, &["alt+cmd+4"], &["shift+alt+4"]),
     row(NewTerminal, Terminal, &["cmd+t"], &["ctrl+shift+t"]),
     row(CloseTerminal, Terminal, &["cmd+w"], &["ctrl+shift+w"]),
     row(FindInTerminal, Terminal, &["cmd+f"], &["ctrl+shift+f"]),

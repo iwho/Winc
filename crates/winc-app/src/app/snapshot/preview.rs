@@ -20,14 +20,14 @@ fn settle(app: &mut App) {
     }
 }
 
-/// 打开内容为 `text` 的 Markdown 文件，只看预览，等待解析、排版完成。
+/// 打开内容为 `text` 的 Markdown 文件，进入可视化编辑模式，等待解析、排版完成。
 fn live_doc(name: &str, text: &str) -> (App, PathBuf) {
     let dir = sample_folder(name);
     let path = dir.join("LIVE.md");
     std::fs::write(&path, text).unwrap();
     let mut app = app_with(&path, false);
     paint(&mut app);
-    app.set_preview_mode(PreviewMode::Preview);
+    app.set_preview_mode(PreviewMode::Visual);
     settle(&mut app);
     (app, dir)
 }

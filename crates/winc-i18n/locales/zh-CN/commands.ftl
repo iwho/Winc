@@ -397,7 +397,8 @@ cmd-toggle-read-only = 切换只读
 cmd-toggle-preview = 切换预览
 cmd-show-preview-source = 仅显示源代码
 cmd-show-preview-split = 分栏显示源代码与预览
-cmd-show-preview-only = 仅显示预览
+cmd-show-preview-visual = 可视化编辑
+cmd-show-preview-only = 仅显示纯预览
 
 ## 执行命令时的提示
 

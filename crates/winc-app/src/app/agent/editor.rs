@@ -486,10 +486,13 @@ impl App {
                 }
                 if let Some(line) = link.line {
                     if ade_mode
-                        && app
-                            .editor
-                            .active()
-                            .is_some_and(|d| d.preview_mode() == winc_editor::PreviewMode::Preview)
+                        && app.editor.active().is_some_and(|d| {
+                            matches!(
+                                d.preview_mode(),
+                                winc_editor::PreviewMode::Preview
+                                    | winc_editor::PreviewMode::Visual
+                            )
+                        })
                     {
                         app.set_preview_mode(winc_editor::PreviewMode::Source);
                     }

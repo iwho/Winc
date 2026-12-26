@@ -95,7 +95,10 @@ impl App {
         let Some(source) = self.preview.markdown.menu_source.take() else {
             return;
         };
-        if self.editor.active().map(|d| d.preview_mode()) == Some(PreviewMode::Preview) {
+        if matches!(
+            self.editor.active().map(|d| d.preview_mode()),
+            Some(PreviewMode::Preview | PreviewMode::Visual)
+        ) {
             self.set_preview_mode(PreviewMode::Split);
         }
         self.preview.markdown.focused = false;

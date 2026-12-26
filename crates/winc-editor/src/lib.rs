@@ -111,7 +111,7 @@ pub struct Editor {
     /// 未打开文件中折叠的块，键为文件的规范路径；打开文件时移入文档，关闭标签时取回。
     pub folds: FoldMap,
     /// 各类可预览的文件读取完成时采用的显示方式（[`Editor::finish_load`]），按
-    /// [`PreviewKind::ALL`] 的顺序；默认为源代码。
+    /// [`PreviewKind::ALL`] 的顺序；Markdown 默认为纯预览，其余默认为源代码。
     pub preview_defaults: [PreviewMode; PreviewKind::ALL.len()],
     next_id: u64,
     file_associations: Option<Box<winc_syntax::FileAssociations>>,
@@ -138,7 +138,11 @@ impl Default for Editor {
             diff_indent_heuristic: true,
             bookmarks: BookmarkMap::new(),
             folds: FoldMap::new(),
-            preview_defaults: [PreviewMode::Source; PreviewKind::ALL.len()],
+            preview_defaults: {
+                let mut defaults = [PreviewMode::Source; PreviewKind::ALL.len()];
+                defaults[PreviewKind::Markdown as usize] = PreviewMode::Preview;
+                defaults
+            },
             next_id: 0,
             file_associations: None,
             language_defaults: None,

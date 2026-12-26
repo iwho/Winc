@@ -5,7 +5,8 @@
 preview-mode-unsupported = 仅支持预览 SVG、Markdown、CSV 和 TSV 文件
 preview-mode-source = 代码
 preview-mode-split = 分栏
-preview-mode-preview = 预览
+preview-mode-visual = 可视化编辑
+preview-mode-preview = 纯预览
 
 ## 图片无法打开或解码的原因
 

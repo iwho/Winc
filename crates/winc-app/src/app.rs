@@ -1462,8 +1462,12 @@ impl App {
         if let Some(ed) = self.shell_meta.editor_rect {
             let gutter_w = self.layout.gutter.w.max(48.0).min(ed.w * 0.25);
             let can_preview = self.editor.active().is_some_and(|d| d.can_preview());
+            let is_md = self
+                .editor
+                .active()
+                .is_some_and(|d| d.preview_kind() == Some(winc_editor::PreviewKind::Markdown));
             let preview_w = if can_preview {
-                winc_layout::PREVIEW_GROUP_W.min((ed.w - TAB_INSET * 2.0).max(0.0))
+                winc_layout::preview_group_width(is_md).min((ed.w - TAB_INSET * 2.0).max(0.0))
             } else {
                 0.0
             };

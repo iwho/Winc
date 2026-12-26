@@ -189,10 +189,14 @@ impl App {
     /// 收回空间。
     fn place_preview_button(&mut self) {
         let present = self.editor.active().is_some_and(|d| d.can_preview());
+        let is_md = self
+            .editor
+            .active()
+            .is_some_and(|d| d.preview_kind() == Some(winc_editor::PreviewKind::Markdown));
         let share = self.motion.module_fx.preview.share(present);
         let l = &mut self.layout;
         l.preview = Rect::default();
-        let full = winc_layout::PREVIEW_GROUP_W;
+        let full = winc_layout::preview_group_width(is_md);
         if share <= 0.0 || l.tabs.w < full * 2.0 {
             return;
         }
@@ -259,7 +263,10 @@ impl App {
             doc.shows_text()
                 && doc.diff.is_none()
                 && doc.log.is_none()
-                && doc.preview_mode() != winc_editor::PreviewMode::Preview
+                && !matches!(
+                    doc.preview_mode(),
+                    winc_editor::PreviewMode::Preview | winc_editor::PreviewMode::Visual
+                )
         }) && !self.combined_active();
         let l = &mut self.layout;
         if self.config.minimap != Some(true) || !shows_code || l.editor.w < MINIMAP_MIN {
