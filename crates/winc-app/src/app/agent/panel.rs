@@ -99,6 +99,8 @@ pub(crate) struct Conversation {
     pub(crate) attachments: Vec<std::rc::Rc<editor::Attachment>>,
     pub(crate) images: Vec<std::rc::Rc<DraftImage>>,
     pub(crate) plan_mode: bool,
+    pub(crate) permissions: PermissionMode,
+    pub(crate) skip_permissions: bool,
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<String>,
     pub(crate) loaded: bool,
@@ -178,6 +180,8 @@ impl Conversation {
             attachments: Vec::new(),
             images: Vec::new(),
             plan_mode: false,
+            permissions: PermissionMode::Ask,
+            skip_permissions: false,
             model: None,
             effort: None,
             loaded: true,
@@ -744,6 +748,8 @@ pub(crate) struct Panel {
     pub(crate) default_effort: Option<String>,
     pub(crate) saved_preferences: winc_config::AgentPreferences,
     pub(crate) preferences_dirty: bool,
+    pub(crate) saved_session_preferences: BTreeMap<String, winc_config::AgentSessionPreferences>,
+    pub(crate) dirty_session_preferences: BTreeMap<String, winc_config::AgentSessionPreferences>,
     pub(crate) backend: Backend,
     pub(crate) parked_backends: HashMap<Backend, Box<Panel>>,
     /// 后台历史会话探测连接是否已失败（用于避免每次点开历史反复重试未安装的 CLI）。
@@ -843,6 +849,8 @@ impl Panel {
             default_effort: None,
             saved_preferences: winc_config::AgentPreferences::default(),
             preferences_dirty: false,
+            saved_session_preferences: BTreeMap::new(),
+            dirty_session_preferences: BTreeMap::new(),
             backend: Backend::default(),
             parked_backends: HashMap::new(),
             history_probe_failed: false,
@@ -1194,6 +1202,99 @@ impl Panel {
         self.default_model = prefs.model;
         self.default_effort = prefs.effort;
         self.preferences_dirty = false;
+        let prefix = format!("{}:", self.backend.key());
+        for (key, prefs) in &state.agent_session_preferences {
+            if key.starts_with(&prefix) && !self.dirty_session_preferences.contains_key(key) {
+                self.saved_session_preferences
+                    .insert(key.clone(), prefs.clone());
+            }
+        }
+    }
+
+    pub(crate) fn current_permissions(&self) -> PermissionMode {
+        self.current()
+            .map_or(self.permissions, |conv| conv.permissions)
+    }
+
+    pub(crate) fn session_preferences_key(&self, session: &str) -> String {
+        format!("{}:{session}", self.backend.key())
+    }
+
+    pub(super) fn update_session_preferences(
+        &mut self,
+        session: &str,
+        update: impl FnOnce(&mut winc_config::AgentSessionPreferences),
+    ) {
+        if session.is_empty() {
+            return;
+        }
+        let key = self.session_preferences_key(session);
+        let mut next = self
+            .dirty_session_preferences
+            .get(&key)
+            .or_else(|| self.saved_session_preferences.get(&key))
+            .cloned()
+            .unwrap_or_default();
+        update(&mut next);
+        next.updated = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.saved_session_preferences
+            .insert(key.clone(), next.clone());
+        self.dirty_session_preferences.insert(key, next);
+    }
+
+    pub(super) fn record_conversation_session_preferences(&mut self, session: &str) {
+        let Some(conv) = self.conversations.get(session) else {
+            return;
+        };
+        let mode = if self.plan_only {
+            None
+        } else {
+            conv.mode.clone()
+        };
+        let model = conv.model.clone();
+        let effort = conv.effort.clone();
+        let permissions = (self.backend == Backend::Codex).then_some(conv.permissions);
+        let skip_permissions =
+            (self.backend == Backend::Antigravity).then_some(conv.skip_permissions);
+        if mode.is_none()
+            && model.is_none()
+            && effort.is_none()
+            && permissions.is_none()
+            && skip_permissions.is_none()
+        {
+            return;
+        }
+        self.update_session_preferences(session, |prefs| {
+            if mode.is_some() {
+                prefs.mode = mode;
+            }
+            if model.is_some() {
+                prefs.model = model;
+            }
+            if effort.is_some() {
+                prefs.effort = effort;
+            }
+            if permissions.is_some() {
+                prefs.permissions = permissions;
+            }
+            if skip_permissions.is_some() {
+                prefs.skip_permissions = skip_permissions;
+            }
+        });
+    }
+
+    pub(crate) fn choose_permissions(&mut self, mode: PermissionMode) {
+        self.permissions = mode;
+        if let Some(session) = self.selected.clone()
+            && let Some(conv) = self.conversations.get_mut(&session)
+        {
+            conv.permissions = mode;
+            self.update_session_preferences(&session, |prefs| {
+                prefs.permissions = Some(mode);
+            });
+        }
     }
 
     pub(super) fn update_saved_preferences(
@@ -1755,7 +1856,6 @@ impl Panel {
 
     pub(crate) fn new_conversation(&mut self, send: bool) {
         self.auto_resume_request = None;
-        self.remember_active_preferences();
         if self.connection == Connection::Ready
             && self.opening.is_none()
             && let Some(id) = self.submit(Command::NewSession)
@@ -1914,7 +2014,7 @@ impl Panel {
                 images,
                 model: self.model_for(Some(session)).map(|model| model.id.clone()),
                 effort: self.effort_for(Some(session)).map(str::to_owned),
-                permissions: self.permissions,
+                permissions: session.permissions,
                 plan_mode: self.capabilities.plan_mode && (self.plan_only || session.plan_mode),
             }
         };
@@ -2005,7 +2105,7 @@ impl Panel {
                 images: Vec::new(),
                 model: None,
                 effort: None,
-                permissions: self.permissions,
+                permissions: session.permissions,
                 plan_mode: false,
             })
     }

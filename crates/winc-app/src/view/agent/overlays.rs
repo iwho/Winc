@@ -32,7 +32,7 @@ pub(super) fn draw_permissions(
             (
                 permission_label(mode).to_owned(),
                 description.to_owned(),
-                mode == panel.permissions,
+                mode == panel.current_permissions(),
                 mode == PermissionMode::FullAccess,
                 Hit::SetPermissions(mode),
             )

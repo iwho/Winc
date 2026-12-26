@@ -1401,7 +1401,7 @@ pub(super) fn tooltip(app: &App) -> Option<(Rect, String)> {
                     {
                         t!("agent-antigravity-skip-permissions-detail")
                     } else if panel.backend == Backend::Codex {
-                        match panel.permissions {
+                        match panel.current_permissions() {
                             PermissionMode::Ask => t!("agent-permission-ask-detail"),
                             PermissionMode::AutoReview => t!("agent-permission-auto-detail"),
                             PermissionMode::FullAccess => t!("agent-permission-full-detail"),

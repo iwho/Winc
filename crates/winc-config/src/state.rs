@@ -29,6 +29,9 @@ pub const MAX_COMMIT_MESSAGES: usize = 50;
 /// 各 Agent 会话 token 用量的条数上限（个）：超出后丢掉最久没更新的会话。
 pub const MAX_AGENT_USAGE: usize = 64;
 
+/// 各 Agent 会话偏好的条数上限（个）：超出后丢掉最久没更新的会话。
+pub const MAX_AGENT_SESSION_PREFERENCES: usize = 64;
+
 use plugin_inputs::{PluginProjectInputs, plugin_inputs_json, read_plugin_inputs};
 use plugin_updates::{PluginUpdates, plugin_updates_json, read_plugin_updates};
 use plugins::{
@@ -69,6 +72,35 @@ impl State {
                 break;
             };
             self.agent_usage.remove(&oldest);
+        }
+    }
+
+    /// 记下一个 Agent 会话上次选择的授权方式、模型、推理强度与权限；没有内容时删掉这一项。
+    ///
+    /// 超过 [`MAX_AGENT_SESSION_PREFERENCES`] 条时丢掉最久没有更新的会话。
+    pub fn remember_agent_session_preferences(
+        &mut self,
+        session: String,
+        prefs: AgentSessionPreferences,
+    ) {
+        if session.is_empty() {
+            return;
+        }
+        if prefs.is_empty() {
+            self.agent_session_preferences.remove(&session);
+            return;
+        }
+        self.agent_session_preferences.insert(session, prefs);
+        while self.agent_session_preferences.len() > MAX_AGENT_SESSION_PREFERENCES {
+            let oldest = self
+                .agent_session_preferences
+                .iter()
+                .min_by_key(|(_, prefs)| prefs.updated)
+                .map(|(session, _)| session.clone());
+            let Some(oldest) = oldest else {
+                break;
+            };
+            self.agent_session_preferences.remove(&oldest);
         }
     }
 
@@ -133,6 +165,8 @@ pub struct State {
     pub agent_permissions: PermissionMode,
     /// 各 Agent 上次选择的授权方式、模型和推理强度，键为 Agent 标识（如 `antigravity`、`claude`）。
     pub agent_preferences: BTreeMap<String, AgentPreferences>,
+    /// 各 Agent 会话上次选择的授权方式、模型、推理强度与权限，键为 `{Agent 标识}:{会话 ID}`。
+    pub agent_session_preferences: BTreeMap<String, AgentSessionPreferences>,
     /// 各 Agent 会话上次的 token 用量和费用，键为 `{Agent 标识}:{会话 ID}`。
     pub agent_usage: BTreeMap<String, AgentUsage>,
     /// 自定义的 Agent 工作区标签名，按工作区根目录保存。
@@ -674,6 +708,7 @@ impl State {
             .unwrap_or(false);
         state.agent_permissions = read_agent_permissions(root);
         state.agent_preferences = read_agent_preferences(root);
+        state.agent_session_preferences = read_agent_session_preferences(root);
         state.agent_usage = read_agent_usage(root);
         if let Some(names) = root.get("workspaceTabNames").and_then(Json::as_object) {
             state.workspace_tab_names = names
@@ -928,6 +963,7 @@ impl State {
             fields.push(("pdfThumbnailsHidden", Json::Bool(true)));
         }
         write_agent_fields(self.agent_permissions, &self.agent_preferences, &mut fields);
+        write_agent_session_preferences(&self.agent_session_preferences, &mut fields);
         write_agent_usage(&self.agent_usage, &mut fields);
         if !self.workspace_tab_names.is_empty() {
             let names = self.workspace_tab_names.iter().map(|(root, name)| {
@@ -1461,10 +1497,10 @@ fn window_frame(json: &std::collections::BTreeMap<String, Json>) -> Option<Windo
 }
 
 mod agent;
-pub use agent::{AgentPreferences, AgentUsage, PermissionMode};
+pub use agent::{AgentPreferences, AgentSessionPreferences, AgentUsage, PermissionMode};
 use agent::{
-    read_agent_permissions, read_agent_preferences, read_agent_usage, write_agent_fields,
-    write_agent_usage,
+    read_agent_permissions, read_agent_preferences, read_agent_session_preferences,
+    read_agent_usage, write_agent_fields, write_agent_session_preferences, write_agent_usage,
 };
 mod aux_layout;
 mod changelists;

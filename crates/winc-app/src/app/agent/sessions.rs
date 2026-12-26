@@ -414,7 +414,6 @@ impl Panel {
                     conv.effort.clone_from(&fallback_effort);
                 }
             }
-            self.remember_active_preferences();
         }
         self.maybe_complete_pending_retry();
     }
@@ -566,6 +565,14 @@ impl Panel {
             session.pending_restore.awaiting_effort = None;
             session.pending_restore.effort_request = None;
         }
+        if let Some(session_id) = self.selected.clone() {
+            let model_for_session = id.clone();
+            let effort_for_session = effort.clone();
+            self.update_session_preferences(&session_id, |prefs| {
+                prefs.model = Some(model_for_session);
+                prefs.effort = effort_for_session;
+            });
+        }
         self.default_model = Some(id.clone());
         self.default_effort.clone_from(&effort);
         self.update_saved_preferences(|prefs| {
@@ -589,6 +596,12 @@ impl Panel {
             session.pending_restore.awaiting_effort = None;
             session.pending_restore.effort_request = None;
         }
+        if let Some(session_id) = self.selected.clone() {
+            let effort_for_session = effort.clone();
+            self.update_session_preferences(&session_id, |prefs| {
+                prefs.effort = Some(effort_for_session);
+            });
+        }
         self.default_effort = Some(effort.clone());
         self.update_saved_preferences(|prefs| {
             prefs.effort = Some(effort.clone());
@@ -610,6 +623,12 @@ impl Panel {
             session.pending_restore.mode = None;
             session.pending_restore.awaiting_mode = None;
             session.pending_restore.mode_request = None;
+        }
+        if let Some(session_id) = self.selected.clone() {
+            let mode_for_session = mode.clone();
+            self.update_session_preferences(&session_id, |prefs| {
+                prefs.mode = Some(mode_for_session);
+            });
         }
         self.update_saved_preferences(|prefs| {
             prefs.mode = Some(mode.clone());
@@ -685,7 +704,6 @@ impl Panel {
             self.selected = Some(id.clone());
             self.touch_conversation(&id);
             self.limit_transcripts();
-            self.remember_active_preferences();
         }
         self.show_tab(Tab::Chat);
     }
