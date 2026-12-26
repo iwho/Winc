@@ -10,17 +10,19 @@ pub mod draw;
 pub mod layout;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cpui_render::{Frame, Rect};
 use winc_ade_runtime::{
-    AgentQuotaSnapshot, Backend, BotHomePaths, BotRecord, ElicitationResponse, EmbeddedIpcHandle,
-    PermissionMode, QuotaBucket, RuntimeClient, RuntimeCommand, RuntimeConfig, RuntimeEvent,
-    RuntimeSnapshot, SavedAgentTab, SessionRecord, UiPreferences, WorktreeRecord, ade_state_path,
-    backend_from_key, build_bot_context_with_workspaces, default_bots_root, default_discovery_path,
-    ensure_bot_home, format_window_label, probe_agy_quota, probe_codex_quota,
+    AgentQuotaSnapshot, Backend, BotHomePaths, BotItemRecord, BotItemStatus, BotRecord,
+    ElicitationResponse, EmbeddedIpcHandle, PermissionMode, QuotaBucket, RuntimeClient,
+    RuntimeCommand, RuntimeConfig, RuntimeEvent, RuntimeSnapshot, SavedAgentTab, SessionRecord,
+    UiPreferences, WorktreeRecord, ade_state_path, backend_from_key,
+    build_bot_context_with_workspaces, default_bots_root, default_discovery_path, ensure_bot_home,
+    format_window_label, probe_agy_quota, probe_codex_quota,
 };
 use winc_app::shell::{
     EventFlow, FrameMeta, HostContext, ShellAgentAction, ShellAgentSession, ShellFactory,
@@ -31,12 +33,232 @@ use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::CursorIcon;
 
-use crate::draw::{BotEntry, BotMenuState, BotModalState, DrawState, PendingWorktreeRemoval};
-use crate::layout::{
-    AdeLayout, DIFF_MAX_WIDTH, DIFF_MIN_WIDTH, DRAG_STRIP_HEIGHT, DragDivider, FocusTarget,
-    HitRegion, HitTarget, MAX_PANE_RATIO, MIN_PANE_RATIO, MainView, NAV_MAX_WIDTH, NAV_MIN_WIDTH,
-    RightPaneMode,
+use crate::draw::{
+    BotEntry, BotMenuState, BotModalState, BotPanelState, DrawState, PendingWorktreeRemoval,
 };
+use crate::layout::{
+    AdeLayout, BotPanelTab, DIFF_MAX_WIDTH, DIFF_MIN_WIDTH, DRAG_STRIP_HEIGHT, DragDivider,
+    FocusTarget, HitRegion, HitTarget, MAX_PANE_RATIO, MIN_PANE_RATIO, MainView, NAV_MAX_WIDTH,
+    NAV_MIN_WIDTH, RightPaneMode,
+};
+
+/// Bot Home 文件只读预览最大读取字节数（64 KiB）。
+pub const BOT_FILE_PREVIEW_MAX_BYTES: usize = 64 * 1024;
+
+/// Bot 任务单卡片当前展开的内联操作类型。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotItemInlineAction {
+    /// 展开「完成」操作栏（审查结论或确认完成）。
+    Complete(String),
+    /// 展开「转交」操作栏（选择目标 Bot）。
+    Reassign(String),
+}
+
+/// 按当前 Bot 过滤分组后的任务单引用集合。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct BotItemGroups<'a> {
+    /// 待处理（`status == Open` 且指向当前 Bot，或无当前 Bot 时全部 Open）。
+    pub needs_you: Vec<&'a BotItemRecord>,
+    /// 已发出（`status == Open` 且由当前 Bot 发起指向他人）。
+    pub outgoing: Vec<&'a BotItemRecord>,
+    /// 已完成/已取消（`status != Open` 且与当前 Bot 相关，或无当前 Bot 时全部非 Open）。
+    pub done: Vec<&'a BotItemRecord>,
+}
+
+/// Bot Home 文件清单分组。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BotHomeFileGroup {
+    /// 核心人设与记忆索引（`SOUL.md` / `MEMORY.md`）。
+    Core,
+    /// 专题记忆（`memory/*.md`）。
+    Memory,
+    /// 私有技能（`skills/<name>/SKILL.md`）。
+    Skill,
+}
+
+/// Bot Home 目录中的单个可预览文件条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotHomeFileEntry {
+    /// 文件绝对路径。
+    pub path: PathBuf,
+    /// 展示用文件名或相对标签。
+    pub title: String,
+    /// 所属分组。
+    pub group: BotHomeFileGroup,
+}
+
+/// Bot Home 文件只读预览状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotFilePreview {
+    /// 文件绝对路径。
+    pub path: PathBuf,
+    /// 展示标题。
+    pub title: String,
+    /// 文件文本内容（或友好错误提示）。
+    pub content: String,
+    /// 内容是否因超出字节上限而被截断。
+    pub truncated: bool,
+}
+
+/// 将任务单按 `active_bot_id` 划分为 `needs_you` / `outgoing` / `done` 三组。
+#[must_use]
+pub fn partition_bot_items<'a>(
+    items: &'a [BotItemRecord],
+    active_bot_id: Option<&str>,
+) -> BotItemGroups<'a> {
+    let mut groups = BotItemGroups::default();
+    for item in items {
+        if item.status == BotItemStatus::Open {
+            match active_bot_id {
+                Some(bot_id) => {
+                    if item.to_bot == bot_id {
+                        groups.needs_you.push(item);
+                    } else if item.from_bot == bot_id {
+                        groups.outgoing.push(item);
+                    }
+                }
+                None => groups.needs_you.push(item),
+            }
+        } else {
+            let matches_bot = match active_bot_id {
+                Some(bot_id) => item.to_bot == bot_id || item.from_bot == bot_id,
+                None => true,
+            };
+            if matches_bot {
+                groups.done.push(item);
+            }
+        }
+    }
+    groups
+}
+
+/// 收集 Bot Home 中存在的 `SOUL.md`、`MEMORY.md`、`memory/*.md` 与 `skills/<name>/SKILL.md`。
+#[must_use]
+pub fn collect_bot_home_files(paths: &BotHomePaths) -> Vec<BotHomeFileEntry> {
+    let mut out = Vec::new();
+    if paths.soul_md.is_file() {
+        out.push(BotHomeFileEntry {
+            path: paths.soul_md.clone(),
+            title: "SOUL.md".to_owned(),
+            group: BotHomeFileGroup::Core,
+        });
+    }
+    if paths.memory_md.is_file() {
+        out.push(BotHomeFileEntry {
+            path: paths.memory_md.clone(),
+            title: "MEMORY.md".to_owned(),
+            group: BotHomeFileGroup::Core,
+        });
+    }
+
+    if let Ok(entries) = std::fs::read_dir(&paths.memory_dir) {
+        let mut memory_files: Vec<(String, PathBuf)> = entries
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let p = e.path();
+                if !p.is_file() {
+                    return None;
+                }
+                let is_md = p
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+                if !is_md {
+                    return None;
+                }
+                let name = e.file_name().to_string_lossy().into_owned();
+                Some((name, p))
+            })
+            .collect();
+        memory_files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path) in memory_files {
+            out.push(BotHomeFileEntry {
+                path,
+                title: name,
+                group: BotHomeFileGroup::Memory,
+            });
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir(&paths.skills_dir) {
+        let mut skill_files: Vec<(String, PathBuf)> = entries
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let dir = e.path();
+                if !dir.is_dir() {
+                    return None;
+                }
+                let skill_md = dir.join("SKILL.md");
+                if !skill_md.is_file() {
+                    return None;
+                }
+                let name = e.file_name().to_string_lossy().into_owned();
+                Some((name, skill_md))
+            })
+            .collect();
+        skill_files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path) in skill_files {
+            out.push(BotHomeFileEntry {
+                path,
+                title: format!("{name}/SKILL.md"),
+                group: BotHomeFileGroup::Skill,
+            });
+        }
+    }
+
+    out
+}
+
+/// 安全读取 Bot Home 文件内容（上限 `max_bytes`，按 UTF-8 字符边界截断，绝不 panic）。
+#[must_use]
+pub fn read_bot_file_preview(path: &Path, max_bytes: usize) -> BotFilePreview {
+    let title = path
+        .file_name()
+        .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(err) => {
+            return BotFilePreview {
+                path: path.to_path_buf(),
+                title,
+                content: format!("无法读取文件：{err}"),
+                truncated: false,
+            };
+        }
+    };
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    if let Err(err) = file.take(limit).read_to_end(&mut buf) {
+        return BotFilePreview {
+            path: path.to_path_buf(),
+            title,
+            content: format!("无法读取文件：{err}"),
+            truncated: false,
+        };
+    }
+    let truncated = buf.len() > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes);
+    }
+    let content = if truncated {
+        match String::from_utf8(buf) {
+            Ok(s) => s,
+            Err(err) => {
+                let valid = err.utf8_error().valid_up_to();
+                let raw = err.into_bytes();
+                String::from_utf8_lossy(&raw[..valid]).into_owned()
+            }
+        }
+    } else {
+        String::from_utf8_lossy(&buf).into_owned()
+    };
+    BotFilePreview {
+        path: path.to_path_buf(),
+        title,
+        content,
+        truncated,
+    }
+}
 
 /// ADE 默认窗口标题。
 pub const APP_TITLE: &str = "Winc ADE";
@@ -190,6 +412,15 @@ pub struct WincAdeShell {
     collapsed_projects: BTreeSet<PathBuf>,
     bots: Vec<BotEntry>,
     bot_records: Vec<BotRecord>,
+    active_bot_id: Option<String>,
+    bot_panel_tab: BotPanelTab,
+    bot_panel_scroll: f32,
+    bot_panel_max_scroll: f32,
+    bot_panel_show_done: bool,
+    bot_item_inline_action: Option<BotItemInlineAction>,
+    bot_file_preview: Option<BotFilePreview>,
+    bot_home_files_cache: Vec<BotHomeFileEntry>,
+    bot_home_files_cached_for: Option<String>,
     bot_modal: Option<BotModalDraft>,
     bot_menu: Option<(String, (f32, f32))>,
     picking_bot_folder: bool,
@@ -373,6 +604,7 @@ impl WincAdeShell {
             + 1;
         let (agy_probe_tx, agy_probe_rx) = mpsc::channel();
         let (codex_probe_tx, codex_probe_rx) = mpsc::channel();
+        let active_bot_id = bot_records.first().map(|b| b.id.clone());
         Self {
             wake,
             runtime,
@@ -395,6 +627,15 @@ impl WincAdeShell {
             collapsed_projects: BTreeSet::new(),
             bots,
             bot_records,
+            active_bot_id,
+            bot_panel_tab: BotPanelTab::Items,
+            bot_panel_scroll: 0.0,
+            bot_panel_max_scroll: 0.0,
+            bot_panel_show_done: false,
+            bot_item_inline_action: None,
+            bot_file_preview: None,
+            bot_home_files_cache: Vec::new(),
+            bot_home_files_cached_for: None,
             bot_modal: None,
             bot_menu: None,
             picking_bot_folder: false,
@@ -530,14 +771,17 @@ impl WincAdeShell {
                 (rev.h - hh - 2.0).max(0.0),
             )
         });
-        self.last_tools_rect = layout.diff.map(|tr| {
-            Rect::new(
-                tr.x + 4.0,
-                tr.y + 2.0,
-                (tr.w - 6.0).max(0.0),
-                (tr.h - 4.0).max(0.0),
-            )
-        });
+        self.last_tools_rect = (self.right_mode != RightPaneMode::BotPanel)
+            .then_some(layout.diff)
+            .flatten()
+            .map(|tr| {
+                Rect::new(
+                    tr.x + 4.0,
+                    tr.y + 2.0,
+                    (tr.w - 6.0).max(0.0),
+                    (tr.h - 4.0).max(0.0),
+                )
+            });
     }
 
     fn save_ui_prefs(&mut self) {
@@ -1007,12 +1251,17 @@ impl WincAdeShell {
                 self.bot_menu = None;
                 self.bot_records.retain(|b| b.id != bot_id);
                 self.bots.retain(|b| b.id != bot_id);
+                if self.active_bot_id.as_deref() == Some(bot_id.as_str()) {
+                    let next = self.bot_records.first().map(|b| b.id.clone());
+                    self.set_active_bot_id(next);
+                }
                 let _ = self
                     .runtime
                     .send(RuntimeCommand::SaveBots(self.bot_records.clone()));
             }
             HitTarget::AddBotSession(bot_id) => {
                 self.bot_menu = None;
+                self.set_active_bot_id(Some(bot_id.clone()));
                 let Some(rec) = self.bot_records.iter().find(|b| b.id == bot_id) else {
                     return;
                 };
@@ -1058,6 +1307,7 @@ impl WincAdeShell {
             }
             HitTarget::OpenBot(bot_id) => {
                 self.bot_menu = None;
+                self.set_active_bot_id(Some(bot_id.clone()));
                 let sessions = self.build_display_sessions(ctx.agent_sessions);
                 let target = pick_preferred_session(
                     sessions
@@ -1275,6 +1525,146 @@ impl WincAdeShell {
             HitTarget::CloseReview => {
                 self.exit_review_or_editor(ctx);
             }
+            HitTarget::ToggleBotPanel => {
+                if self.right_mode == RightPaneMode::BotPanel && self.diff_open {
+                    self.right_mode = RightPaneMode::Tools;
+                } else {
+                    self.diff_open = true;
+                    self.right_mode = RightPaneMode::BotPanel;
+                    self.ensure_active_bot_id();
+                    if self.bot_panel_tab == BotPanelTab::Files && self.bot_file_preview.is_none() {
+                        self.refresh_bot_home_files_cache();
+                    }
+                }
+                self.sync_layout_rects();
+                self.save_ui_prefs();
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::OpenBotPanel(bot_id) => {
+                self.bot_menu = None;
+                self.set_active_bot_id(Some(bot_id));
+                self.diff_open = true;
+                self.right_mode = RightPaneMode::BotPanel;
+                if self.bot_panel_tab == BotPanelTab::Files {
+                    self.refresh_bot_home_files_cache();
+                }
+                self.sync_layout_rects();
+                self.save_ui_prefs();
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::SelectBotPanelTab(tab) => {
+                if self.bot_panel_tab != tab {
+                    self.bot_panel_tab = tab;
+                    self.bot_panel_scroll = 0.0;
+                    self.bot_item_inline_action = None;
+                    if tab == BotPanelTab::Files && self.bot_file_preview.is_none() {
+                        self.refresh_bot_home_files_cache();
+                    }
+                }
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::CloseBotPanel => {
+                self.right_mode = RightPaneMode::Tools;
+                self.sync_layout_rects();
+                self.save_ui_prefs();
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::SelectBotPanelBot(bot_id) => {
+                self.set_active_bot_id(Some(bot_id));
+                if self.bot_panel_tab == BotPanelTab::Files {
+                    self.refresh_bot_home_files_cache();
+                }
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::ToggleBotItemSectionDone => {
+                self.bot_panel_show_done = !self.bot_panel_show_done;
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::ToggleBotItemActionComplete(id) => {
+                if matches!(
+                    self.bot_item_inline_action.as_ref(),
+                    Some(BotItemInlineAction::Complete(cur)) if cur == &id
+                ) {
+                    self.bot_item_inline_action = None;
+                } else {
+                    self.bot_item_inline_action = Some(BotItemInlineAction::Complete(id));
+                }
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::ToggleBotItemActionReassign(id) => {
+                if matches!(
+                    self.bot_item_inline_action.as_ref(),
+                    Some(BotItemInlineAction::Reassign(cur)) if cur == &id
+                ) {
+                    self.bot_item_inline_action = None;
+                } else {
+                    self.bot_item_inline_action = Some(BotItemInlineAction::Reassign(id));
+                }
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::CompleteBotItem {
+                id,
+                verdict,
+                expected_version,
+            } => {
+                self.bot_item_inline_action = None;
+                self.send_cmd(
+                    RuntimeCommand::CompleteBotItem {
+                        id,
+                        verdict,
+                        note: "completed in bot panel".to_owned(),
+                        expected_version,
+                    },
+                    ctx,
+                );
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::ReassignBotItem {
+                id,
+                to_bot,
+                expected_version,
+            } => {
+                self.bot_item_inline_action = None;
+                self.send_cmd(
+                    RuntimeCommand::ReassignBotItem {
+                        id,
+                        to_bot,
+                        note: Some("reassigned in bot panel".to_owned()),
+                        expected_version,
+                    },
+                    ctx,
+                );
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::JumpBotItemWorktree(wt) => {
+                let repo = self
+                    .snapshot
+                    .worktrees
+                    .iter()
+                    .find_map(|(r, list)| list.iter().any(|w| w.path == wt).then(|| r.clone()))
+                    .or_else(|| {
+                        self.snapshot
+                            .projects
+                            .iter()
+                            .find(|p| wt.starts_with(&p.root))
+                            .map(|p| p.root.clone())
+                    })
+                    .unwrap_or_else(|| wt.clone());
+                self.handle_hit(HitTarget::SelectWorktree(repo, wt), ctx);
+            }
+            HitTarget::OpenBotFile(path) => {
+                self.bot_file_preview = Some(read_bot_file_preview(&path, BOT_FILE_PREVIEW_MAX_BYTES));
+                self.bot_panel_scroll = 0.0;
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::CloseBotFilePreview => {
+                self.bot_file_preview = None;
+                self.bot_panel_scroll = 0.0;
+                if self.bot_panel_tab == BotPanelTab::Files {
+                    self.refresh_bot_home_files_cache();
+                }
+                ctx.actions.request_redraw = true;
+            }
             HitTarget::OpenBotFolder(bot_id) => {
                 self.bot_menu = None;
                 if let Some(rec) = self.bot_records.iter().find(|b| b.id == bot_id) {
@@ -1484,6 +1874,18 @@ impl WincAdeShell {
             } => {
                 self.wt_client_picker = None;
                 self.client_picker_open = false;
+                if let Some(bot_id) = ctx
+                    .agent_sessions
+                    .iter()
+                    .find(|s| {
+                        s.worktree == worktree
+                            && s.backend_key == backend_key
+                            && s.id == session_id
+                    })
+                    .and_then(|s| s.bot_id.clone())
+                {
+                    self.set_active_bot_id(Some(bot_id));
+                }
                 self.selected_worktree = Some(worktree.clone());
                 self.view = MainView::Session;
                 self.focus = FocusTarget::None;
@@ -1920,7 +2322,12 @@ impl WincAdeShell {
         if let Some(diff) = self.last_layout.diff
             && diff.contains(x, y)
         {
-            self.diff_scroll = (self.diff_scroll - dy).clamp(0.0, self.diff_max_scroll);
+            if self.right_mode == RightPaneMode::BotPanel {
+                self.bot_panel_scroll =
+                    (self.bot_panel_scroll - dy).clamp(0.0, self.bot_panel_max_scroll);
+            } else {
+                self.diff_scroll = (self.diff_scroll - dy).clamp(0.0, self.diff_max_scroll);
+            }
         } else if self.last_layout.nav.contains(x, y) {
             self.nav_scroll = (self.nav_scroll - dy).clamp(0.0, self.nav_max_scroll);
         } else if self.last_layout.main.contains(x, y) {
@@ -2313,6 +2720,15 @@ impl ShellHost for WincAdeShell {
             &mut self.auto_expanded_running,
             &display_sessions,
         );
+        if self.right_mode == RightPaneMode::BotPanel {
+            self.ensure_active_bot_id();
+            if self.bot_panel_tab == BotPanelTab::Files
+                && self.bot_file_preview.is_none()
+                && self.bot_home_files_cached_for.as_deref() != self.active_bot_id.as_deref()
+            {
+                self.refresh_bot_home_files_cache();
+            }
+        }
         let active_worktree = self.selected_worktree.as_deref().filter(|_| {
             self.view == MainView::Session
                 && !ctx
@@ -2335,6 +2751,29 @@ impl ShellHost for WincAdeShell {
             self.last_git_panel_cut,
         );
         self.last_layout = layout;
+        let bot_item_groups = partition_bot_items(&self.snapshot.items, self.active_bot_id.as_deref());
+        let bot_open_count = self
+            .snapshot
+            .items
+            .iter()
+            .filter(|it| it.status == BotItemStatus::Open)
+            .count();
+        let active_bot_rec = self
+            .active_bot_id
+            .as_deref()
+            .and_then(|id| self.bot_records.iter().find(|b| b.id == id));
+        let bot_panel_state = BotPanelState {
+            active_bot_id: self.active_bot_id.as_deref(),
+            active_bot_name: active_bot_rec.map(|b| b.name.as_str()),
+            tab: self.bot_panel_tab,
+            scroll: self.bot_panel_scroll,
+            show_done: self.bot_panel_show_done,
+            inline_action: self.bot_item_inline_action.as_ref(),
+            items: bot_item_groups,
+            total_open_items: bot_open_count,
+            files: &self.bot_home_files_cache,
+            file_preview: self.bot_file_preview.as_ref(),
+        };
         let state = DrawState {
             layout,
             snapshot: &self.snapshot,
@@ -2398,6 +2837,7 @@ impl ShellHost for WincAdeShell {
             quota_refreshing: self.agy_probe_in_flight || self.codex_probe_in_flight,
             client_order,
             now_secs: now_secs(),
+            bot_panel: bot_panel_state,
         };
         let out = draw::draw_shell(frame, ctx.palette, ctx.fonts, &state);
         self.last_hits = out.hits;
@@ -2412,9 +2852,11 @@ impl ShellHost for WincAdeShell {
         self.nav_max_scroll = out.nav_max_scroll;
         self.main_max_scroll = out.main_max_scroll;
         self.diff_max_scroll = out.diff_max_scroll;
+        self.bot_panel_max_scroll = out.bot_panel_max_scroll;
         self.nav_scroll = self.nav_scroll.clamp(0.0, self.nav_max_scroll);
         self.main_scroll = self.main_scroll.clamp(0.0, self.main_max_scroll);
         self.diff_scroll = self.diff_scroll.clamp(0.0, self.diff_max_scroll);
+        self.bot_panel_scroll = self.bot_panel_scroll.clamp(0.0, self.bot_panel_max_scroll);
     }
 
     fn draw_overlay(&mut self, ctx: &mut HostContext<'_>, frame: &mut Frame<'_>, bounds: Rect) {
@@ -2451,6 +2893,42 @@ fn now_secs() -> u64 {
 const AGY_QUOTA_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 
 impl WincAdeShell {
+    fn set_active_bot_id(&mut self, bot_id: Option<String>) {
+        if self.active_bot_id != bot_id {
+            self.active_bot_id = bot_id;
+            self.bot_panel_scroll = 0.0;
+            self.bot_item_inline_action = None;
+            self.bot_file_preview = None;
+            self.bot_home_files_cached_for = None;
+        }
+    }
+
+    fn ensure_active_bot_id(&mut self) {
+        let valid = self
+            .active_bot_id
+            .as_deref()
+            .is_some_and(|id| self.bot_records.iter().any(|b| b.id == id));
+        if !valid {
+            let next = self.bot_records.first().map(|b| b.id.clone());
+            self.set_active_bot_id(next);
+        }
+    }
+
+    fn refresh_bot_home_files_cache(&mut self) {
+        self.ensure_active_bot_id();
+        if let Some(id) = self.active_bot_id.clone()
+            && let Some(rec) = self.bot_records.iter().find(|b| b.id == id)
+        {
+            let root = default_bots_root();
+            let paths = BotHomePaths::from_record(&root, rec);
+            self.bot_home_files_cache = collect_bot_home_files(&paths);
+            self.bot_home_files_cached_for = Some(id);
+        } else {
+            self.bot_home_files_cache.clear();
+            self.bot_home_files_cached_for = None;
+        }
+    }
+
     fn has_connected_backend(sessions: &[ShellAgentSession], backend: Backend) -> bool {
         sessions
             .iter()
@@ -3569,5 +4047,133 @@ mod tests {
 
         sync_auto_expanded_worktrees(&mut expanded, &mut auto_expanded, &[running_session]);
         assert!(expanded.contains(&wt));
+    }
+
+    fn make_test_item(
+        id: &str,
+        from: &str,
+        to: &str,
+        status: BotItemStatus,
+    ) -> BotItemRecord {
+        BotItemRecord {
+            id: id.to_owned(),
+            from_bot: from.to_owned(),
+            to_bot: to.to_owned(),
+            worktree: None,
+            branch: None,
+            kind: winc_ade_runtime::BotItemKind::Review,
+            status,
+            title: format!("Item {id}"),
+            verdict: None,
+            note: String::new(),
+            version: 1,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn partition_bot_items_groups_by_active_bot() {
+        let items = vec![
+            make_test_item("1", "bot-a", "bot-b", BotItemStatus::Open),
+            make_test_item("2", "bot-b", "bot-a", BotItemStatus::Open),
+            make_test_item("3", "bot-c", "bot-d", BotItemStatus::Open),
+            make_test_item("4", "bot-a", "bot-b", BotItemStatus::Done),
+            make_test_item("5", "bot-b", "bot-a", BotItemStatus::Cancelled),
+            make_test_item("6", "bot-c", "bot-d", BotItemStatus::Done),
+        ];
+
+        let g = partition_bot_items(&items, Some("bot-b"));
+        fn ids<'a>(v: &[&'a BotItemRecord]) -> Vec<&'a str> {
+            v.iter().map(|i| i.id.as_str()).collect()
+        }
+        assert_eq!(ids(&g.needs_you), vec!["1"]);
+        assert_eq!(ids(&g.outgoing), vec!["2"]);
+        assert_eq!(ids(&g.done), vec!["4", "5"]);
+
+        let all = partition_bot_items(&items, None);
+        assert_eq!(ids(&all.needs_you), vec!["1", "2", "3"]);
+        assert!(all.outgoing.is_empty());
+        assert_eq!(ids(&all.done), vec!["4", "5", "6"]);
+    }
+
+    #[test]
+    fn collect_bot_home_files_orders_and_skips_missing() {
+        let base = std::env::temp_dir().join(format!(
+            "winc-ade-bot-home-files-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let rec = BotRecord {
+            id: "bot-test".to_owned(),
+            name: "测试 Bot".to_owned(),
+            avatar: None,
+            color: None,
+            backend: Backend::Codex,
+            system_prompt: String::new(),
+            workspace_dir: None,
+            memory_enabled: true,
+            sessions: Vec::new(),
+            created_at: 0,
+        };
+        let paths = BotHomePaths::from_record(&base, &rec);
+        std::fs::create_dir_all(&paths.memory_dir).expect("create memory dir");
+        std::fs::create_dir_all(paths.skills_dir.join("zeta")).expect("create skill zeta");
+        std::fs::create_dir_all(paths.skills_dir.join("alpha")).expect("create skill alpha");
+        std::fs::create_dir_all(paths.skills_dir.join("empty")).expect("create empty skill");
+
+        // Only create SOUL.md (leave MEMORY.md missing to ensure missing items are skipped).
+        std::fs::write(&paths.soul_md, "# Soul").expect("write SOUL.md");
+        std::fs::write(paths.memory_dir.join("b.md"), "b").expect("write b.md");
+        std::fs::write(paths.memory_dir.join("a.md"), "a").expect("write a.md");
+        std::fs::write(paths.memory_dir.join("ignore.txt"), "txt").expect("write ignore.txt");
+        std::fs::write(paths.skills_dir.join("zeta").join("SKILL.md"), "z").expect("write z");
+        std::fs::write(paths.skills_dir.join("alpha").join("SKILL.md"), "a").expect("write a");
+
+        let files = collect_bot_home_files(&paths);
+        let summary: Vec<(&str, BotHomeFileGroup)> = files
+            .iter()
+            .map(|f| (f.title.as_str(), f.group))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("SOUL.md", BotHomeFileGroup::Core),
+                ("a.md", BotHomeFileGroup::Memory),
+                ("b.md", BotHomeFileGroup::Memory),
+                ("alpha/SKILL.md", BotHomeFileGroup::Skill),
+                ("zeta/SKILL.md", BotHomeFileGroup::Skill),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn read_bot_file_preview_truncates_utf8_safely_and_handles_missing() {
+        let base = std::env::temp_dir().join(format!(
+            "winc-ade-bot-preview-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("create temp dir");
+
+        let file = base.join("MEMORY.md");
+        let text = "你好世界".repeat(10); // 120 bytes (3 bytes per char)
+        std::fs::write(&file, &text).expect("write MEMORY.md");
+
+        // 10 bytes cuts right inside the 4th CJK character (bytes 9..12).
+        let preview = read_bot_file_preview(&file, 10);
+        assert!(preview.truncated);
+        assert_eq!(preview.title, "MEMORY.md");
+        assert_eq!(preview.content, "你好世");
+
+        let missing = read_bot_file_preview(&base.join("does-not-exist.md"), 64);
+        assert!(!missing.truncated);
+        assert!(missing.content.contains("无法读取文件"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
