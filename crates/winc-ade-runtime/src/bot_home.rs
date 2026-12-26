@@ -178,6 +178,8 @@ pub fn ensure_bot_home(bots_root: &Path, rec: &BotRecord) -> io::Result<BotHomeP
     write_if_changed(&paths.claude_md, "@AGENTS.md\n")?;
     let dispatch_skill = paths.skills_dir.join("dispatch").join("SKILL.md");
     write_if_changed(&dispatch_skill, &render_dispatch_skill_md(rec))?;
+    let item_skill = paths.skills_dir.join("item").join("SKILL.md");
+    write_if_changed(&item_skill, &render_item_skill_md(rec))?;
 
     // User/Bot-owned files (create-once).
     write_if_missing(&paths.soul_md, &render_default_soul_md(rec))?;
@@ -644,6 +646,15 @@ pub fn build_bot_context_with_workspaces(
         sections.push(format!("## Workspaces\n\n{ws}"));
     }
 
+    if let (Some(snap), Some(bot_id)) = (
+        snapshot,
+        paths.home_dir.file_name().and_then(|n| n.to_str()),
+    ) {
+        if let Some(items) = format_open_items_context(snap, bot_id) {
+            sections.push(format!("## Open Items\n\n{items}"));
+        }
+    }
+
     if sections.is_empty() {
         None
     } else {
@@ -834,6 +845,37 @@ fn render_dispatch_skill_md(rec: &BotRecord) -> String {
          winc-ade dispatch status [dispatch-id] [--discovery <path>]\n\
          ```\n\n\
          仅读取当前 `RuntimeSnapshot.dispatches` 并输出简洁 JSON（指定 `id` 输出单条对象，省略则输出 `{{\"dispatches\":[...]}}`）。\n",
+        bot_id = rec.id
+    )
+}
+
+fn render_item_skill_md(rec: &BotRecord) -> String {
+    format!(
+        "---\n\
+         name: item\n\
+         description: Manage Bot Item handoff tasks (list, add, reassign, done) in Winc ADE via winc-aded.\n\
+         ---\n\n\
+         # Bot Items\n\n\
+         使用 `winc-ade item` 管理 Bot 之间的异步任务单与审阅回执（支持 `list`、`add`、`reassign`、`done`）。\n\n\
+         ## 1. 查询任务单\n\n\
+         ```text\n\
+         winc-ade item list [--to <bot-id>] [--from <bot-id>] [--status <open|done>] [--discovery <path>]\n\
+         ```\n\n\
+         ## 2. 新建任务单\n\n\
+         ```text\n\
+         winc-ade item add --from {bot_id} --to <bot-id> --kind <task|review|question> --title \"<标题>\" [--worktree <path>] [--branch <branch>] [--note \"<说明>\" | --note-file <utf8-path>]\n\
+         ```\n\n\
+         ## 3. 转派任务单\n\n\
+         ```text\n\
+         winc-ade item reassign <id> --to <bot-id> --expected-version <v> [--note \"<说明>\" | --note-file <utf8-path>]\n\
+         ```\n\n\
+         ## 4. 完成并回执\n\n\
+         ```text\n\
+         winc-ade item done <id> --expected-version <v> [--verdict <pass|changes_requested|reject>] [--note \"<说明>\" | --note-file <utf8-path>]\n\
+         ```\n\n\
+         说明：\n\
+         - `reassign` 与 `done` 必须传入 `--expected-version <v>`（正整数）作为乐观锁，版本冲突时请先 `list` 获取最新 `version`。\n\
+         - 多行或包含中文的说明推荐使用 `--note-file <utf8-path>`（与 `--note` 互斥），避免 PowerShell 转义与编码问题。\n",
         bot_id = rec.id
     )
 }
@@ -1282,6 +1324,7 @@ mod tests {
         assert!(paths.memory_dir.is_dir());
         assert!(paths.skills_dir.is_dir());
         assert!(paths.skills_dir.join("dispatch").join("SKILL.md").is_file());
+        assert!(paths.skills_dir.join("item").join("SKILL.md").is_file());
 
         // Customize SOUL.md & MEMORY.md and tamper with managed AGENTS.md.
         fs::write(&paths.soul_md, "# 自定义人格\n").unwrap();
@@ -1400,6 +1443,67 @@ mod tests {
         let paths = BotHomePaths::from_record(&root, &rec);
         assert!(paths.home_dir.starts_with(&root));
         assert_eq!(paths.home_dir.parent(), Some(root.as_path()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_bot_context_injects_open_items_only_when_present() {
+        let root = temp_root("open-items-ctx");
+        let rec = sample_bot(None);
+        let paths = ensure_bot_home(&root, &rec).unwrap();
+
+        let empty_snap = crate::types::RuntimeSnapshot::default();
+        let ctx_empty =
+            build_bot_context_with_workspaces(&paths, "", None, false, Some(&empty_snap)).unwrap();
+        assert!(!ctx_empty.contains("## Open Items"));
+
+        let snap = crate::types::RuntimeSnapshot {
+            items: vec![
+                crate::types::BotItemRecord {
+                    id: "item-1".to_owned(),
+                    from_bot: "bot-2".to_owned(),
+                    to_bot: rec.id.clone(),
+                    worktree: None,
+                    branch: Some("feat/polish".to_owned()),
+                    kind: crate::types::BotItemKind::Review,
+                    status: crate::types::BotItemStatus::Open,
+                    title: "审查 Task 17".to_owned(),
+                    verdict: None,
+                    note: String::new(),
+                    version: 2,
+                    created_at: 100,
+                    updated_at: 100,
+                },
+                crate::types::BotItemRecord {
+                    id: "item-2".to_owned(),
+                    from_bot: "bot-2".to_owned(),
+                    to_bot: rec.id.clone(),
+                    worktree: None,
+                    branch: None,
+                    kind: crate::types::BotItemKind::Task,
+                    status: crate::types::BotItemStatus::Done,
+                    title: "已完成".to_owned(),
+                    verdict: Some(crate::types::BotItemVerdict::Pass),
+                    note: String::new(),
+                    version: 3,
+                    created_at: 90,
+                    updated_at: 95,
+                },
+            ],
+            ..crate::types::RuntimeSnapshot::default()
+        };
+        let ctx = build_bot_context_with_workspaces(&paths, "", None, false, Some(&snap)).unwrap();
+        assert!(ctx.contains("## Open Items"));
+        assert!(ctx.contains("item-1"));
+        assert!(ctx.contains("v2"));
+        assert!(!ctx.contains("item-2"));
+
+        let item_skill = fs::read_to_string(paths.skills_dir.join("item").join("SKILL.md"))
+            .expect("read item SKILL.md");
+        assert!(item_skill.contains("winc-ade item list"));
+        assert!(item_skill.contains("--expected-version"));
+        assert!(item_skill.contains("--note-file"));
+
         let _ = fs::remove_dir_all(&root);
     }
 }

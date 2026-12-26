@@ -374,19 +374,30 @@ fn decode_bot_item(json: &Json) -> Result<BotItemRecord, String> {
             _ => default,
         }
     };
+    let version = match json.get("version") {
+        Some(Json::Number(n)) if n.is_finite() && *n >= 1.0 && n.fract() == 0.0 => *n as u64,
+        Some(_) => {
+            return Err("invalid bot item version: expected positive integer".to_owned());
+        }
+        None => 1,
+    };
     let created_at = as_u64("createdAt", 0);
     Ok(BotItemRecord {
         id: req_str(json, "id")?.to_owned(),
         from_bot: req_str(json, "fromBot")?.to_owned(),
         to_bot: req_str(json, "toBot")?.to_owned(),
-        worktree: opt_str(json, "worktree").map(PathBuf::from),
-        branch: opt_str(json, "branch").map(str::to_owned),
+        worktree: opt_str(json, "worktree")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+        branch: opt_str(json, "branch")
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         kind,
         status,
         title: opt_str(json, "title").unwrap_or_default().to_owned(),
         verdict,
         note: opt_str(json, "note").unwrap_or_default().to_owned(),
-        version: as_u64("version", 1).max(1),
+        version,
         created_at,
         updated_at: as_u64("updatedAt", created_at),
     })
@@ -1917,6 +1928,19 @@ mod tests {
         match decode_server_message(legacy_snap).expect("decode legacy snapshot") {
             ServerMessage::Snapshot(got) => assert!(got.items.is_empty()),
             other => panic!("unexpected snapshot: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decode_bot_item_rejects_invalid_version() {
+        for bad_version in ["0", "-1", "1.5", r#""1""#] {
+            let raw = format!(
+                r#"{{"id":"item-1","fromBot":"bot-2","toBot":"bot-3","kind":"task","status":"open","title":"t","version":{bad_version}}}"#
+            );
+            let json = Json::parse(&raw).expect("parse bot item json");
+            let err = decode_bot_item(&json)
+                .expect_err(&format!("expected error for version={bad_version}"));
+            assert!(err.contains("version"), "unexpected error: {err}");
         }
     }
 }

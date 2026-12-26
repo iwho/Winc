@@ -14,7 +14,6 @@ winc-backend.workspace = true
 winc-config.workspace = true
 winc-core.workspace = true
 winc-editor.workspace = true
-winc-version.workspace = true
 
 [lints]
 workspace = true
