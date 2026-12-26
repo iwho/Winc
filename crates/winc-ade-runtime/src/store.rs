@@ -12,8 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use winc_config::Json;
 
 use crate::types::{
-    BotRecord, BotSessionRecord, DispatchRecord, DispatchStatus, InboxItem, InboxKind, InboxState,
-    ProjectRecord, SavedAgentTab, SessionRecord, SessionStatus, UiPreferences, backend_from_key,
+    BotItemKind, BotItemRecord, BotItemStatus, BotItemVerdict, BotRecord, BotSessionRecord,
+    DispatchRecord, DispatchStatus, InboxItem, InboxKind, InboxState, ProjectRecord, SavedAgentTab,
+    SessionRecord, SessionStatus, UiPreferences, backend_from_key,
 };
 
 /// 当前 `ade-state.json` 格式版本号。
@@ -39,6 +40,8 @@ pub struct PersistedState {
     pub bots: Vec<BotRecord>,
     /// 已发起的派工记录列表（最新在前）。
     pub dispatches: Vec<DispatchRecord>,
+    /// Bot Item 任务单列表（最新在前）。
+    pub items: Vec<BotItemRecord>,
     /// 已记录会话（重启后活跃连接状态统一复位为 [`SessionStatus::Idle`]）。
     pub sessions: Vec<SessionRecord>,
     /// 当前激活会话 ID。
@@ -57,6 +60,7 @@ impl Default for PersistedState {
             agent_tabs: Vec::new(),
             bots: Vec::new(),
             dispatches: Vec::new(),
+            items: Vec::new(),
             sessions: Vec::new(),
             active_session: None,
             inbox: Vec::new(),
@@ -295,6 +299,35 @@ pub fn encode_state(state: &PersistedState) -> Json {
         })
         .collect();
 
+    let items: Vec<Json> = state
+        .items
+        .iter()
+        .map(|it| {
+            let mut fields = vec![
+                ("id", Json::String(it.id.clone())),
+                ("fromBot", Json::String(it.from_bot.clone())),
+                ("toBot", Json::String(it.to_bot.clone())),
+                ("kind", Json::String(it.kind.as_key().to_owned())),
+                ("status", Json::String(it.status.as_key().to_owned())),
+                ("title", Json::String(it.title.clone())),
+                ("note", Json::String(it.note.clone())),
+                ("version", Json::Number(it.version as f64)),
+                ("createdAt", Json::Number(it.created_at as f64)),
+                ("updatedAt", Json::Number(it.updated_at as f64)),
+            ];
+            if let Some(wt) = &it.worktree {
+                fields.push(("worktree", Json::String(wt.to_string_lossy().into_owned())));
+            }
+            if let Some(br) = &it.branch {
+                fields.push(("branch", Json::String(br.clone())));
+            }
+            if let Some(verdict) = it.verdict {
+                fields.push(("verdict", Json::String(verdict.as_key().to_owned())));
+            }
+            Json::object(fields)
+        })
+        .collect();
+
     let mut root = vec![
         ("version", Json::Number(f64::from(state.version))),
         ("projects", Json::Array(projects)),
@@ -303,6 +336,7 @@ pub fn encode_state(state: &PersistedState) -> Json {
         ("agentTabs", Json::Array(agent_tabs)),
         ("bots", Json::Array(bots)),
         ("dispatches", Json::Array(dispatches)),
+        ("items", Json::Array(items)),
         ("sessions", Json::Array(sessions)),
         ("inbox", Json::Array(inbox)),
     ];
@@ -751,6 +785,77 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
         })
         .unwrap_or_default();
 
+    let items = json
+        .get("items")
+        .and_then(Json::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let id = item.get("id")?.as_str()?.to_owned();
+                    let from_bot = item.get("fromBot")?.as_str()?.to_owned();
+                    let to_bot = item.get("toBot")?.as_str()?.to_owned();
+                    let worktree = item
+                        .get("worktree")
+                        .and_then(Json::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from);
+                    let branch = item
+                        .get("branch")
+                        .and_then(Json::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let kind = BotItemKind::from_key(item.get("kind")?.as_str()?)?;
+                    let status = item
+                        .get("status")
+                        .and_then(Json::as_str)
+                        .and_then(BotItemStatus::from_key)
+                        .unwrap_or(BotItemStatus::Open);
+                    let title = item
+                        .get("title")
+                        .and_then(Json::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let verdict = item
+                        .get("verdict")
+                        .and_then(Json::as_str)
+                        .and_then(BotItemVerdict::from_key);
+                    let note = item
+                        .get("note")
+                        .and_then(Json::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let version = match item.get("version") {
+                        Some(Json::Number(n)) if *n >= 1.0 => *n as u64,
+                        _ => 1,
+                    };
+                    let created_at = match item.get("createdAt") {
+                        Some(Json::Number(n)) if *n >= 0.0 => *n as u64,
+                        _ => 0,
+                    };
+                    let updated_at = match item.get("updatedAt") {
+                        Some(Json::Number(n)) if *n >= 0.0 => *n as u64,
+                        _ => created_at,
+                    };
+                    Some(BotItemRecord {
+                        id,
+                        from_bot,
+                        to_bot,
+                        worktree,
+                        branch,
+                        kind,
+                        status,
+                        title,
+                        verdict,
+                        note,
+                        version,
+                        created_at,
+                        updated_at,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     let active_session = json
         .get("activeSession")
         .and_then(Json::as_str)
@@ -764,6 +869,7 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
         agent_tabs,
         bots,
         dispatches,
+        items,
         sessions,
         active_session,
         inbox,
@@ -899,6 +1005,7 @@ mod tests {
                 created_at: 1_700_000_100,
             }],
             dispatches: Vec::new(),
+            items: Vec::new(),
             sessions: vec![SessionRecord {
                 id: "s-1".to_owned(),
                 backend: Backend::Claude,
@@ -1024,6 +1131,55 @@ mod tests {
         assert_eq!(decoded.dispatches[0].retry_at, None);
         assert_eq!(decoded.dispatches[0].requested_backend, None);
         assert_eq!(decoded.dispatches[0].fallback_reason, None);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn bot_items_round_trip_and_missing_items_default_empty() {
+        let path = temp_file("ade-state-items.json");
+        let state = PersistedState {
+            items: vec![
+                BotItemRecord {
+                    id: "item-1".to_owned(),
+                    from_bot: "bot-2".to_owned(),
+                    to_bot: "bot-3".to_owned(),
+                    worktree: Some(PathBuf::from("/repo/demo.worktrees/feat")),
+                    branch: Some("feat/review".to_owned()),
+                    kind: BotItemKind::Review,
+                    status: BotItemStatus::Open,
+                    title: "审查 Task 16".to_owned(),
+                    verdict: None,
+                    note: "请重点看乐观锁".to_owned(),
+                    version: 1,
+                    created_at: 1_700_000_010,
+                    updated_at: 1_700_000_010,
+                },
+                BotItemRecord {
+                    id: "item-2".to_owned(),
+                    from_bot: "bot-2".to_owned(),
+                    to_bot: "bot-1".to_owned(),
+                    worktree: None,
+                    branch: None,
+                    kind: BotItemKind::Task,
+                    status: BotItemStatus::Done,
+                    title: "归档说明".to_owned(),
+                    verdict: Some(BotItemVerdict::Pass),
+                    note: "已通过".to_owned(),
+                    version: 2,
+                    created_at: 1_700_000_020,
+                    updated_at: 1_700_000_030,
+                },
+            ],
+            ..PersistedState::default()
+        };
+        save_state(&path, &state).expect("save items state");
+        let loaded = load_state(&path).expect("load items state");
+        assert_eq!(loaded.items, state.items);
+
+        let legacy = Json::parse(r#"{"version": 1, "projects": []}"#).expect("parse legacy json");
+        let decoded = decode_state(&legacy).expect("decode legacy state");
+        assert!(decoded.items.is_empty());
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }

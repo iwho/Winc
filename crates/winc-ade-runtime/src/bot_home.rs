@@ -539,6 +539,48 @@ pub fn format_workspace_context(snapshot: &crate::types::RuntimeSnapshot) -> Opt
     Some(truncate_to_tokens(&body, MAX_WORKSPACE_CONTEXT_TOKENS))
 }
 
+/// 将指定 Bot 当前待处理（`open`）的 Bot Item 任务单格式化为只读摘要；无待办时返回 `None`。
+#[must_use]
+pub fn format_open_items_context(
+    snapshot: &crate::types::RuntimeSnapshot,
+    bot_id: &str,
+) -> Option<String> {
+    let open: Vec<&crate::types::BotItemRecord> = snapshot
+        .items
+        .iter()
+        .filter(|it| it.status == crate::types::BotItemStatus::Open && it.to_bot == bot_id)
+        .collect();
+    if open.is_empty() {
+        return None;
+    }
+    let mut lines = Vec::with_capacity(open.len() + 1);
+    lines.push(format!("以下是当前指派给 `{bot_id}` 的待处理任务单（open items）："));
+    for it in open {
+        let mut meta = Vec::new();
+        if let Some(br) = &it.branch {
+            meta.push(format!("branch: {br}"));
+        }
+        if let Some(wt) = &it.worktree {
+            meta.push(format!("worktree: {}", wt.display()));
+        }
+        let meta_suffix = if meta.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", meta.join(", "))
+        };
+        lines.push(format!(
+            "- `{}` v{} [{}] from `{}`: {}{}",
+            it.id,
+            it.version,
+            it.kind.as_key(),
+            it.from_bot,
+            it.title,
+            meta_suffix
+        ));
+    }
+    Some(lines.join("\n"))
+}
+
 /// 构建 Bot 首轮会话上下文（不包含工作区快照）。
 #[must_use]
 pub fn build_bot_context(

@@ -20,14 +20,14 @@ pub use bot_home::{
     BotHomePaths, BotMemoryError, BotMemoryRecall, DEFAULT_BOT_MEMORY_MAX_ITEMS,
     DEFAULT_BOT_MEMORY_MAX_TOKENS, MemoryWriteResult, append_bot_memory, build_bot_context,
     build_bot_context_with_workspaces, check_text_sensitive, default_bots_root, ensure_bot_home,
-    estimate_tokens, forget_bot_memory, format_workspace_context, list_bot_skills, read_bot_soul,
-    recall_bot_memory,
+    estimate_tokens, forget_bot_memory, format_open_items_context, format_workspace_context,
+    list_bot_skills, read_bot_soul, recall_bot_memory,
 };
 
 pub use ipc::{
     DISCOVERY_VERSION, DaemonHandle, DaemonServer, DiscoveryRecord, EmbeddedIpcHandle,
     IpcTransport, default_discovery_path, read_discovery, run_dispatch_cli,
-    run_dispatch_status_cli, run_workspaces_cli,
+    run_dispatch_status_cli, run_item_cli, run_workspaces_cli,
 };
 pub use quota::{
     AgentQuotaSnapshot, QuotaBucket, format_countdown, format_window_label, parse_agy_usage_json,
@@ -38,8 +38,9 @@ pub use transport::{
     DefaultProviderFactory, InProcessTransport, ProviderFactory, RuntimeConfig, RuntimeTransport,
 };
 pub use types::{
-    BotRecord, BotSessionRecord, DiffChange, DiffFileSummary, DiffReport, DispatchRecord,
-    DispatchRequest, DispatchStatus, FileDiff, InboxItem, InboxKind, InboxState, MAX_DIFF_BYTES,
+    BotItemKind, BotItemRecord, BotItemRequest, BotItemStatus, BotItemVerdict, BotRecord,
+    BotSessionRecord, DiffChange, DiffFileSummary, DiffReport, DispatchRecord, DispatchRequest,
+    DispatchStatus, FileDiff, InboxItem, InboxKind, InboxState, MAX_DIFF_BYTES,
     MAX_TRANSCRIPT_ITEMS, MAX_TRANSCRIPT_TEXT_BYTES, ProjectRecord, RuntimeCommand, RuntimeError,
     RuntimeEvent, RuntimeSnapshot, SavedAgentTab, SessionRecord, SessionStatus, TranscriptEntry,
     TranscriptKind, UiPreferences, WorktreeCheckSummary, WorktreeRecord, backend_from_key,

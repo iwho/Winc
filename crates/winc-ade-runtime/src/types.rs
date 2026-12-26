@@ -223,6 +223,8 @@ pub enum InboxKind {
     TurnCompleted,
     /// 某个 Turn 失败或异常中断。
     TurnFailed,
+    /// Bot Item 任务单创建、转派或完成回执。
+    BotItem,
 }
 
 impl InboxKind {
@@ -234,6 +236,7 @@ impl InboxKind {
             Self::ElicitationPending => "elicitation_pending",
             Self::TurnCompleted => "turn_completed",
             Self::TurnFailed => "turn_failed",
+            Self::BotItem => "bot_item",
         }
     }
 
@@ -245,6 +248,7 @@ impl InboxKind {
             "elicitation_pending" => Some(Self::ElicitationPending),
             "turn_completed" => Some(Self::TurnCompleted),
             "turn_failed" => Some(Self::TurnFailed),
+            "bot_item" => Some(Self::BotItem),
             _ => None,
         }
     }
@@ -572,6 +576,155 @@ pub struct DispatchRecord {
     pub updated_at: u64,
 }
 
+/// Bot Item 任务单类别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BotItemKind {
+    /// 普通任务移交。
+    Task,
+    /// 代码或方案审查移交。
+    Review,
+}
+
+impl BotItemKind {
+    /// 持久化与 CLI 使用的稳定字符串键。
+    #[must_use]
+    pub const fn as_key(self) -> &'static str {
+        match self {
+            Self::Task => "task",
+            Self::Review => "review",
+        }
+    }
+
+    /// 从持久化或 CLI 字符串键解析。
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "task" => Some(Self::Task),
+            "review" => Some(Self::Review),
+            _ => None,
+        }
+    }
+}
+
+/// Bot Item 任务单状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BotItemStatus {
+    /// 待处理。
+    #[default]
+    Open,
+    /// 已完成。
+    Done,
+    /// 已取消。
+    Cancelled,
+}
+
+impl BotItemStatus {
+    /// 持久化与 CLI 使用的稳定字符串键。
+    #[must_use]
+    pub const fn as_key(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Done => "done",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// 从持久化或 CLI 字符串键解析。
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "open" => Some(Self::Open),
+            "done" => Some(Self::Done),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+}
+
+/// Bot Item 任务单完成结论。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BotItemVerdict {
+    /// 审查通过。
+    Pass,
+    /// 需要修改。
+    ChangesRequested,
+    /// 驳回。
+    Reject,
+}
+
+impl BotItemVerdict {
+    /// 持久化与 CLI 使用的稳定字符串键。
+    #[must_use]
+    pub const fn as_key(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::ChangesRequested => "changes_requested",
+            Self::Reject => "reject",
+        }
+    }
+
+    /// 从持久化或 CLI 字符串键解析。
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "pass" => Some(Self::Pass),
+            "changes_requested" => Some(Self::ChangesRequested),
+            "reject" => Some(Self::Reject),
+            _ => None,
+        }
+    }
+}
+
+/// 创建 Bot Item 任务单的请求载荷。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotItemRequest {
+    /// 发起方 Bot ID。
+    pub from_bot: String,
+    /// 接收方 Bot ID。
+    pub to_bot: String,
+    /// 可选关联工作树路径。
+    pub worktree: Option<PathBuf>,
+    /// 可选关联分支名。
+    pub branch: Option<String>,
+    /// 任务单类别。
+    pub kind: BotItemKind,
+    /// 任务单标题。
+    pub title: String,
+    /// 附加说明。
+    pub note: String,
+}
+
+/// 已持久化的 Bot Item 任务单记录。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotItemRecord {
+    /// 任务单唯一 ID（如 `"item-1"`）。
+    pub id: String,
+    /// 发起方 Bot ID。
+    pub from_bot: String,
+    /// 当前接收方 Bot ID。
+    pub to_bot: String,
+    /// 可选关联工作树路径。
+    pub worktree: Option<PathBuf>,
+    /// 可选关联分支名。
+    pub branch: Option<String>,
+    /// 任务单类别。
+    pub kind: BotItemKind,
+    /// 当前状态。
+    pub status: BotItemStatus,
+    /// 任务单标题。
+    pub title: String,
+    /// 完成时的结论（仅完成时可选）。
+    pub verdict: Option<BotItemVerdict>,
+    /// 说明或完成备注。
+    pub note: String,
+    /// 乐观锁版本号（创建时为 `1`，每次 `reassign` / `done` 递增 `+1`）。
+    pub version: u64,
+    /// 创建时间（Unix 秒）。
+    pub created_at: u64,
+    /// 最后更新时间（Unix 秒）。
+    pub updated_at: u64,
+}
+
 /// 界面可即时拉取的只读运行时快照。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RuntimeSnapshot {
@@ -589,6 +742,8 @@ pub struct RuntimeSnapshot {
     pub bots: Vec<BotRecord>,
     /// 已发起的 Bot 派工记录列表（最新在前）。
     pub dispatches: Vec<DispatchRecord>,
+    /// Bot Item 任务单列表（最新在前）。
+    pub items: Vec<BotItemRecord>,
     /// 全部会话记录（按更新顺序或创建顺序排列）。
     pub sessions: Vec<SessionRecord>,
     /// 当前激活会话 ID。
@@ -771,6 +926,30 @@ pub enum RuntimeCommand {
     },
     /// 上报最新的 CLI Agent 额度窗口快照（供派发前额度预检使用）。
     ReportAgentQuotas(Vec<crate::quota::AgentQuotaSnapshot>),
+    /// 创建一条 Bot Item 任务单。
+    CreateBotItem(BotItemRequest),
+    /// 转派一条处于 `open` 状态的 Bot Item 任务单（带乐观锁版本校验）。
+    ReassignBotItem {
+        /// 任务单 ID。
+        id: String,
+        /// 新的接收方 Bot ID。
+        to_bot: String,
+        /// 可选更新备注。
+        note: Option<String>,
+        /// 期望的当前版本号。
+        expected_version: u64,
+    },
+    /// 完成一条处于 `open` 状态的 Bot Item 任务单（带乐观锁版本校验）。
+    CompleteBotItem {
+        /// 任务单 ID。
+        id: String,
+        /// 可选结论。
+        verdict: Option<BotItemVerdict>,
+        /// 完成备注。
+        note: String,
+        /// 期望的当前版本号。
+        expected_version: u64,
+    },
     /// 优雅停止运行时并落盘状态。
     Shutdown,
 }
@@ -806,6 +985,8 @@ pub enum RuntimeEvent {
     TaskDispatched(DispatchRecord),
     /// 已有派工任务状态或摘要已更新。
     DispatchUpdated(DispatchRecord),
+    /// Bot Item 任务单已创建、转派或完成。
+    BotItemUpdated(BotItemRecord),
     /// 运行时遇到可报告错误。
     Error(RuntimeError),
 }

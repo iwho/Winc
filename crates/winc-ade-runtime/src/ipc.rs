@@ -908,11 +908,15 @@ fn parse_dispatch_cli_args(
 }
 
 fn read_brief_file(path: &Path) -> Result<String, String> {
+    read_utf8_text_file(path, "--brief-file")
+}
+
+fn read_utf8_text_file(path: &Path, flag: &str) -> Result<String, String> {
     let raw = fs::read_to_string(path)
-        .map_err(|err| format!("failed to read --brief-file {}: {err}", path.display()))?;
+        .map_err(|err| format!("failed to read {flag} {}: {err}", path.display()))?;
     let content = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     if content.trim().is_empty() {
-        return Err(format!("--brief-file {} is empty", path.display()));
+        return Err(format!("{flag} {} is empty", path.display()));
     }
     Ok(content.to_owned())
 }
@@ -1099,6 +1103,384 @@ pub fn run_dispatch_status_cli(args: &[String]) -> Result<String, String> {
     let snap = transport.snapshot();
     transport.shutdown();
     format_dispatch_status_json(&snap.dispatches, id.as_deref())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ItemCliAction {
+    Add {
+        req: crate::types::BotItemRequest,
+        discovery: Option<PathBuf>,
+    },
+    List {
+        to_bot: Option<String>,
+        from_bot: Option<String>,
+        status: Option<crate::types::BotItemStatus>,
+        discovery: Option<PathBuf>,
+    },
+    Reassign {
+        id: String,
+        to_bot: String,
+        note: Option<String>,
+        expected_version: u64,
+        discovery: Option<PathBuf>,
+    },
+    Done {
+        id: String,
+        verdict: Option<crate::types::BotItemVerdict>,
+        note: String,
+        expected_version: u64,
+        discovery: Option<PathBuf>,
+    },
+}
+
+fn parse_item_cli_args(args: &[String]) -> Result<ItemCliAction, String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err("missing item subcommand: expected add, list, reassign, or done".to_owned());
+    };
+    let rest = &args[1..];
+    let next_val = |idx: &mut usize, flag: &str| -> Result<String, String> {
+        *idx += 1;
+        rest.get(*idx)
+            .cloned()
+            .ok_or_else(|| format!("missing value for {flag}"))
+    };
+    let resolve_note = |note: Option<String>,
+                        note_file: Option<PathBuf>|
+     -> Result<Option<String>, String> {
+        match (note, note_file) {
+            (Some(_), Some(_)) => Err("cannot specify both --note and --note-file".to_owned()),
+            (Some(text), None) => Ok(Some(text)),
+            (None, Some(path)) => Ok(Some(read_utf8_text_file(&path, "--note-file")?)),
+            (None, None) => Ok(None),
+        }
+    };
+    let mut discovery = default_discovery_path();
+
+    match sub {
+        "add" => {
+            let mut from_bot: Option<String> = None;
+            let mut to_bot: Option<String> = None;
+            let mut kind: Option<crate::types::BotItemKind> = None;
+            let mut title: Option<String> = None;
+            let mut worktree: Option<PathBuf> = None;
+            let mut branch: Option<String> = None;
+            let mut note: Option<String> = None;
+            let mut note_file: Option<PathBuf> = None;
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--from" => from_bot = Some(next_val(&mut i, "--from")?),
+                    "--to" => to_bot = Some(next_val(&mut i, "--to")?),
+                    "--kind" => {
+                        let raw = next_val(&mut i, "--kind")?;
+                        kind = Some(crate::types::BotItemKind::from_key(&raw).ok_or_else(|| {
+                            format!("invalid --kind value '{raw}': expected task or review")
+                        })?);
+                    }
+                    "--title" => title = Some(next_val(&mut i, "--title")?),
+                    "--worktree" => worktree = Some(PathBuf::from(next_val(&mut i, "--worktree")?)),
+                    "--branch" => branch = Some(next_val(&mut i, "--branch")?),
+                    "--note" => note = Some(next_val(&mut i, "--note")?),
+                    "--note-file" => {
+                        note_file = Some(PathBuf::from(next_val(&mut i, "--note-file")?));
+                    }
+                    "--discovery" => {
+                        discovery = Some(PathBuf::from(next_val(&mut i, "--discovery")?));
+                    }
+                    other => return Err(format!("unknown item add argument: {other}")),
+                }
+                i += 1;
+            }
+            let from_bot = from_bot.ok_or_else(|| "missing required --from".to_owned())?;
+            let to_bot = to_bot.ok_or_else(|| "missing required --to".to_owned())?;
+            let kind = kind.ok_or_else(|| "missing required --kind".to_owned())?;
+            let title = title.ok_or_else(|| "missing required --title".to_owned())?;
+            let note = resolve_note(note, note_file)?.unwrap_or_default();
+            Ok(ItemCliAction::Add {
+                req: crate::types::BotItemRequest {
+                    from_bot,
+                    to_bot,
+                    worktree,
+                    branch,
+                    kind,
+                    title,
+                    note,
+                },
+                discovery,
+            })
+        }
+        "list" => {
+            let mut to_bot: Option<String> = None;
+            let mut from_bot: Option<String> = None;
+            let mut status: Option<crate::types::BotItemStatus> = None;
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--to" => to_bot = Some(next_val(&mut i, "--to")?),
+                    "--from" => from_bot = Some(next_val(&mut i, "--from")?),
+                    "--status" => {
+                        let raw = next_val(&mut i, "--status")?;
+                        status = Some(crate::types::BotItemStatus::from_key(&raw).ok_or_else(
+                            || {
+                                format!(
+                                    "invalid --status value '{raw}': expected open, done, or cancelled"
+                                )
+                            },
+                        )?);
+                    }
+                    "--discovery" => {
+                        discovery = Some(PathBuf::from(next_val(&mut i, "--discovery")?));
+                    }
+                    other => return Err(format!("unknown item list argument: {other}")),
+                }
+                i += 1;
+            }
+            Ok(ItemCliAction::List {
+                to_bot,
+                from_bot,
+                status,
+                discovery,
+            })
+        }
+        "reassign" => {
+            let mut id: Option<String> = None;
+            let mut to_bot: Option<String> = None;
+            let mut expected_version: Option<u64> = None;
+            let mut note: Option<String> = None;
+            let mut note_file: Option<PathBuf> = None;
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--to" => to_bot = Some(next_val(&mut i, "--to")?),
+                    "--expected-version" => {
+                        let raw = next_val(&mut i, "--expected-version")?;
+                        let v = raw.parse::<u64>().map_err(|_| {
+                            format!("invalid --expected-version value '{raw}': expected positive integer")
+                        })?;
+                        expected_version = Some(v);
+                    }
+                    "--note" => note = Some(next_val(&mut i, "--note")?),
+                    "--note-file" => {
+                        note_file = Some(PathBuf::from(next_val(&mut i, "--note-file")?));
+                    }
+                    "--discovery" => {
+                        discovery = Some(PathBuf::from(next_val(&mut i, "--discovery")?));
+                    }
+                    flag if flag.starts_with('-') => {
+                        return Err(format!("unknown item reassign argument: {flag}"));
+                    }
+                    positional => {
+                        if id.is_some() {
+                            return Err(format!(
+                                "unexpected extra item reassign argument: {positional}"
+                            ));
+                        }
+                        id = Some(positional.to_owned());
+                    }
+                }
+                i += 1;
+            }
+            let id = id.ok_or_else(|| "missing required item <id>".to_owned())?;
+            let to_bot = to_bot.ok_or_else(|| "missing required --to".to_owned())?;
+            let expected_version = expected_version
+                .ok_or_else(|| "missing required --expected-version".to_owned())?;
+            let note = resolve_note(note, note_file)?;
+            Ok(ItemCliAction::Reassign {
+                id,
+                to_bot,
+                note,
+                expected_version,
+                discovery,
+            })
+        }
+        "done" => {
+            let mut id: Option<String> = None;
+            let mut expected_version: Option<u64> = None;
+            let mut verdict: Option<crate::types::BotItemVerdict> = None;
+            let mut note: Option<String> = None;
+            let mut note_file: Option<PathBuf> = None;
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--expected-version" => {
+                        let raw = next_val(&mut i, "--expected-version")?;
+                        let v = raw.parse::<u64>().map_err(|_| {
+                            format!("invalid --expected-version value '{raw}': expected positive integer")
+                        })?;
+                        expected_version = Some(v);
+                    }
+                    "--verdict" => {
+                        let raw = next_val(&mut i, "--verdict")?;
+                        verdict = Some(crate::types::BotItemVerdict::from_key(&raw).ok_or_else(
+                            || {
+                                format!(
+                                    "invalid --verdict value '{raw}': expected pass, changes_requested, or reject"
+                                )
+                            },
+                        )?);
+                    }
+                    "--note" => note = Some(next_val(&mut i, "--note")?),
+                    "--note-file" => {
+                        note_file = Some(PathBuf::from(next_val(&mut i, "--note-file")?));
+                    }
+                    "--discovery" => {
+                        discovery = Some(PathBuf::from(next_val(&mut i, "--discovery")?));
+                    }
+                    flag if flag.starts_with('-') => {
+                        return Err(format!("unknown item done argument: {flag}"));
+                    }
+                    positional => {
+                        if id.is_some() {
+                            return Err(format!(
+                                "unexpected extra item done argument: {positional}"
+                            ));
+                        }
+                        id = Some(positional.to_owned());
+                    }
+                }
+                i += 1;
+            }
+            let id = id.ok_or_else(|| "missing required item <id>".to_owned())?;
+            let expected_version = expected_version
+                .ok_or_else(|| "missing required --expected-version".to_owned())?;
+            let note = resolve_note(note, note_file)?.unwrap_or_default();
+            Ok(ItemCliAction::Done {
+                id,
+                verdict,
+                note,
+                expected_version,
+                discovery,
+            })
+        }
+        other => Err(format!(
+            "unknown item subcommand '{other}': expected add, list, reassign, or done"
+        )),
+    }
+}
+
+fn encode_bot_item_cli_json(rec: &crate::types::BotItemRecord) -> Json {
+    let mut fields = vec![
+        ("id", Json::String(rec.id.clone())),
+        ("fromBot", Json::String(rec.from_bot.clone())),
+        ("toBot", Json::String(rec.to_bot.clone())),
+        ("kind", Json::String(rec.kind.as_key().to_owned())),
+        ("status", Json::String(rec.status.as_key().to_owned())),
+        ("title", Json::String(rec.title.clone())),
+        ("note", Json::String(rec.note.clone())),
+        ("version", Json::Number(rec.version as f64)),
+        ("createdAt", Json::Number(rec.created_at as f64)),
+        ("updatedAt", Json::Number(rec.updated_at as f64)),
+    ];
+    if let Some(wt) = &rec.worktree {
+        fields.push(("worktree", Json::String(wt.to_string_lossy().into_owned())));
+    }
+    if let Some(br) = &rec.branch {
+        fields.push(("branch", Json::String(br.clone())));
+    }
+    if let Some(verdict) = rec.verdict {
+        fields.push(("verdict", Json::String(verdict.as_key().to_owned())));
+    }
+    Json::object(fields)
+}
+
+/// 通过 `winc-aded` IPC 管理 Bot Item 任务单（`add` / `list` / `reassign` / `done`）。
+///
+/// # Errors
+///
+/// 参数无效、未找到运行中的 `winc-ade` / `winc-aded`、连接失败或运行时拒收命令时返回错误。
+pub fn run_item_cli(args: &[String]) -> Result<String, String> {
+    let action = parse_item_cli_args(args)?;
+    let (cmd_opt, discovery_path, filter) = match action {
+        ItemCliAction::Add { req, discovery } => {
+            (Some(RuntimeCommand::CreateBotItem(req)), discovery, None)
+        }
+        ItemCliAction::List {
+            to_bot,
+            from_bot,
+            status,
+            discovery,
+        } => (None, discovery, Some((to_bot, from_bot, status))),
+        ItemCliAction::Reassign {
+            id,
+            to_bot,
+            note,
+            expected_version,
+            discovery,
+        } => (
+            Some(RuntimeCommand::ReassignBotItem {
+                id,
+                to_bot,
+                note,
+                expected_version,
+            }),
+            discovery,
+            None,
+        ),
+        ItemCliAction::Done {
+            id,
+            verdict,
+            note,
+            expected_version,
+            discovery,
+        } => (
+            Some(RuntimeCommand::CompleteBotItem {
+                id,
+                verdict,
+                note,
+                expected_version,
+            }),
+            discovery,
+            None,
+        ),
+    };
+
+    let discovery =
+        discovery_path.ok_or_else(|| "cannot resolve winc-aded.json path".to_owned())?;
+    let mut transport = IpcTransport::connect_from_discovery(&discovery, || {}).map_err(|e| {
+        format!(
+            "failed to connect to winc-aded ({}): {e}",
+            discovery.display()
+        )
+    })?;
+
+    if let Some((to_bot, from_bot, status)) = filter {
+        let snap = transport.snapshot();
+        transport.shutdown();
+        let items: Vec<Json> = snap
+            .items
+            .iter()
+            .filter(|it| to_bot.as_deref().is_none_or(|t| it.to_bot == t))
+            .filter(|it| from_bot.as_deref().is_none_or(|f| it.from_bot == f))
+            .filter(|it| status.is_none_or(|s| it.status == s))
+            .map(encode_bot_item_cli_json)
+            .collect();
+        return Ok(Json::Array(items).write(0));
+    }
+
+    let cmd = cmd_opt.expect("non-list action must carry command");
+    transport
+        .send(cmd)
+        .map_err(|e| format!("failed to send item command: {e}"))?;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
+        for ev in transport.drain_events() {
+            match ev {
+                RuntimeEvent::BotItemUpdated(rec) => {
+                    transport.shutdown();
+                    return Ok(encode_bot_item_cli_json(&rec).write(0));
+                }
+                RuntimeEvent::Error(err) => {
+                    transport.shutdown();
+                    return Err(format!("item rejected: {err}"));
+                }
+                _ => {}
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    transport.shutdown();
+    Err("timed out waiting for winc-aded item acknowledgement".to_owned())
 }
 
 /// 只读查询当前 Winc ADE 已登记项目与工作树列表，返回 JSON 字符串。
@@ -1998,5 +2380,136 @@ mod tests {
             drained,
             vec![RuntimeEvent::Error(RuntimeError::Disconnected)]
         );
+    }
+
+    #[test]
+    fn parse_item_cli_args_covers_subcommands_bom_and_mutual_exclusion() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        let dir = std::env::temp_dir().join(format!("winc-ade-item-cli-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let note_path = dir.join("note.md");
+        fs::write(&note_path, "\u{feff}审查备注\n第二行").unwrap();
+
+        match parse_item_cli_args(&s(&[
+            "add",
+            "--from",
+            "bot-2",
+            "--to",
+            "bot-3",
+            "--kind",
+            "review",
+            "--title",
+            "审查 Task 16",
+            "--worktree",
+            "/repo/wt",
+            "--branch",
+            "feat/item",
+            "--note-file",
+            note_path.to_str().unwrap(),
+        ]))
+        .expect("parse item add")
+        {
+            ItemCliAction::Add { req, .. } => {
+                assert_eq!(req.from_bot, "bot-2");
+                assert_eq!(req.to_bot, "bot-3");
+                assert_eq!(req.kind, crate::types::BotItemKind::Review);
+                assert_eq!(req.title, "审查 Task 16");
+                assert_eq!(req.worktree, Some(PathBuf::from("/repo/wt")));
+                assert_eq!(req.branch.as_deref(), Some("feat/item"));
+                assert_eq!(req.note, "审查备注\n第二行");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        let err = parse_item_cli_args(&s(&[
+            "add",
+            "--from",
+            "bot-2",
+            "--to",
+            "bot-3",
+            "--kind",
+            "task",
+            "--title",
+            "x",
+            "--note",
+            "a",
+            "--note-file",
+            note_path.to_str().unwrap(),
+        ]))
+        .expect_err("must reject --note + --note-file");
+        assert!(err.contains("--note"));
+
+        match parse_item_cli_args(&s(&["list", "--to", "bot-3", "--status", "open"]))
+            .expect("parse item list")
+        {
+            ItemCliAction::List {
+                to_bot,
+                from_bot,
+                status,
+                ..
+            } => {
+                assert_eq!(to_bot.as_deref(), Some("bot-3"));
+                assert_eq!(from_bot, None);
+                assert_eq!(status, Some(crate::types::BotItemStatus::Open));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        match parse_item_cli_args(&s(&[
+            "reassign",
+            "item-1",
+            "--to",
+            "bot-4",
+            "--expected-version",
+            "1",
+            "--note",
+            "转派",
+        ]))
+        .expect("parse item reassign")
+        {
+            ItemCliAction::Reassign {
+                id,
+                to_bot,
+                note,
+                expected_version,
+                ..
+            } => {
+                assert_eq!(id, "item-1");
+                assert_eq!(to_bot, "bot-4");
+                assert_eq!(note.as_deref(), Some("转派"));
+                assert_eq!(expected_version, 1);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        match parse_item_cli_args(&s(&[
+            "done",
+            "item-1",
+            "--expected-version",
+            "2",
+            "--verdict",
+            "changes_requested",
+            "--note",
+            "补测试",
+        ]))
+        .expect("parse item done")
+        {
+            ItemCliAction::Done {
+                id,
+                verdict,
+                note,
+                expected_version,
+                ..
+            } => {
+                assert_eq!(id, "item-1");
+                assert_eq!(verdict, Some(crate::types::BotItemVerdict::ChangesRequested));
+                assert_eq!(note, "补测试");
+                assert_eq!(expected_version, 2);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

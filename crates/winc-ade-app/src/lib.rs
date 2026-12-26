@@ -747,6 +747,9 @@ impl WincAdeShell {
                     }
                     redraw = true;
                 }
+                RuntimeEvent::BotItemUpdated(_) => {
+                    redraw = true;
+                }
                 RuntimeEvent::Error(err) => {
                     notices.push(err.to_string());
                     redraw = true;
