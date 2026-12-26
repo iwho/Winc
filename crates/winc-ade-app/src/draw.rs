@@ -4707,26 +4707,70 @@ fn compact_quota_label(
     snap: &winc_ade_runtime::AgentQuotaSnapshot,
     now: u64,
 ) -> (String, Option<f64>) {
-    // Pick the tightest active window (lowest remaining %, preferring 5h on tie).
-    let best = snap.buckets.iter().min_by(|a, b| {
+    // 按模型组分组（保留插入顺序），避免多分组后端因单个已耗尽组误显 0%。
+    let mut groups: Vec<(&str, Vec<&winc_ade_runtime::QuotaBucket>)> = Vec::new();
+    for bucket in &snap.buckets {
+        if let Some((_, list)) = groups.iter_mut().find(|(g, _)| *g == bucket.group.as_str()) {
+            list.push(bucket);
+        } else {
+            groups.push((bucket.group.as_str(), vec![bucket]));
+        }
+    }
+
+    let cmp_bucket = |a: &&winc_ade_runtime::QuotaBucket, b: &&winc_ade_runtime::QuotaBucket| {
         a.remaining_pct
             .partial_cmp(&b.remaining_pct)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.window_minutes.cmp(&b.window_minutes))
-    });
-    let Some(bucket) = best else {
-        return if snap.error.is_some() {
-            ("!".to_owned(), None)
-        } else {
-            ("已连接".to_owned(), None)
-        };
     };
-    let mut text = format!("{:.0}%", bucket.remaining_pct);
-    if let Some(reset) = bucket.resets_at {
-        text.push(' ');
-        text.push_str(&winc_ade_runtime::format_countdown(reset, now));
+
+    let mut available_bottlenecks: Vec<&winc_ade_runtime::QuotaBucket> = Vec::new();
+    let mut earliest_exhausted_reset: Option<u64> = None;
+
+    for (_, buckets) in groups {
+        // 已耗尽窗口：remaining_pct <= 0 且重置时间在未来；组恢复时间取最晚。
+        let exhausted_reset = buckets
+            .iter()
+            .filter(|b| b.remaining_pct <= 0.0)
+            .filter_map(|b| b.resets_at.filter(|&ts| ts > now))
+            .max();
+        if let Some(group_reset) = exhausted_reset {
+            earliest_exhausted_reset = Some(
+                earliest_exhausted_reset.map_or(group_reset, |cur| cur.min(group_reset)),
+            );
+            continue;
+        }
+
+        // 排除“已过期且为 0%”的窗口；若全部被排除则视为可用但无活跃限制。
+        let active_best = buckets
+            .iter()
+            .copied()
+            .filter(|b| !(b.remaining_pct <= 0.0 && b.resets_at.is_some_and(|ts| ts <= now)))
+            .min_by(cmp_bucket);
+        if let Some(bucket) = active_best {
+            available_bottlenecks.push(bucket);
+        }
     }
-    (text, Some(bucket.remaining_pct))
+
+    if let Some(bucket) = available_bottlenecks.into_iter().min_by(cmp_bucket) {
+        let mut text = format!("{:.0}%", bucket.remaining_pct);
+        if let Some(reset) = bucket.resets_at {
+            text.push(' ');
+            text.push_str(&winc_ade_runtime::format_countdown(reset, now));
+        }
+        return (text, Some(bucket.remaining_pct));
+    }
+
+    if let Some(reset) = earliest_exhausted_reset {
+        let text = format!("0% {}", winc_ade_runtime::format_countdown(reset, now));
+        return (text, Some(0.0));
+    }
+
+    if snap.error.is_some() {
+        ("!".to_owned(), None)
+    } else {
+        ("已连接".to_owned(), None)
+    }
 }
 
 /// 在所有原生挂载面板之上绘制底部 CLI Agent 额度详情浮窗（含进度条与重置倒计时）。
@@ -5106,5 +5150,149 @@ mod tests {
         assert!(clear_rect.right() <= search_rect.right());
         assert!(clear_rect.y >= search_rect.y);
         assert!(clear_rect.bottom() <= search_rect.bottom());
+    }
+
+    #[test]
+    fn compact_quota_label_scopes_multigroup_and_ignores_expired_zero() {
+        use winc_ade_runtime::{AgentQuotaSnapshot, QuotaBucket, format_countdown};
+        let now = 1_700_000_000;
+
+        // 1) Antigravity 双组：Gemini 可用（周 27%、5h 39%），Claude/GPT 的 5h 已耗尽 → 取 Gemini 瓶颈 27%。
+        let gemini_week_reset = now + 86_400;
+        let snap_multi = AgentQuotaSnapshot {
+            backend: Backend::Antigravity,
+            tier: None,
+            buckets: vec![
+                QuotaBucket {
+                    group: "Gemini Models".to_owned(),
+                    label: "周".to_owned(),
+                    window_minutes: 10_080,
+                    remaining_pct: 27.0,
+                    resets_at: Some(gemini_week_reset),
+                    note: None,
+                },
+                QuotaBucket {
+                    group: "Gemini Models".to_owned(),
+                    label: "5h".to_owned(),
+                    window_minutes: 300,
+                    remaining_pct: 39.0,
+                    resets_at: Some(now + 3_600),
+                    note: None,
+                },
+                QuotaBucket {
+                    group: "Claude and GPT models".to_owned(),
+                    label: "周".to_owned(),
+                    window_minutes: 10_080,
+                    remaining_pct: 50.0,
+                    resets_at: Some(now + 86_400),
+                    note: None,
+                },
+                QuotaBucket {
+                    group: "Claude and GPT models".to_owned(),
+                    label: "5h".to_owned(),
+                    window_minutes: 300,
+                    remaining_pct: 0.0,
+                    resets_at: Some(now + 2 * 3_600 + 18 * 60),
+                    note: None,
+                },
+            ],
+            updated_at: now,
+            error: None,
+        };
+        let (label, pct) = compact_quota_label(&snap_multi, now);
+        assert_eq!(pct, Some(27.0));
+        assert_eq!(
+            label,
+            format!("27% {}", format_countdown(gemini_week_reset, now))
+        );
+
+        // 2) 双组全部耗尽：组内取最晚重置时间，跨组取最早恢复时间。
+        let group_a_5h = now + 2 * 3_600;
+        let group_a_week = now + 10 * 3_600;
+        let group_b_5h = now + 4 * 3_600;
+        let snap_all_exhausted = AgentQuotaSnapshot {
+            backend: Backend::Antigravity,
+            tier: None,
+            buckets: vec![
+                QuotaBucket {
+                    group: "Gemini Models".to_owned(),
+                    label: "5h".to_owned(),
+                    window_minutes: 300,
+                    remaining_pct: 0.0,
+                    resets_at: Some(group_a_5h),
+                    note: None,
+                },
+                QuotaBucket {
+                    group: "Gemini Models".to_owned(),
+                    label: "周".to_owned(),
+                    window_minutes: 10_080,
+                    remaining_pct: 0.0,
+                    resets_at: Some(group_a_week),
+                    note: None,
+                },
+                QuotaBucket {
+                    group: "Claude and GPT models".to_owned(),
+                    label: "5h".to_owned(),
+                    window_minutes: 300,
+                    remaining_pct: 0.0,
+                    resets_at: Some(group_b_5h),
+                    note: None,
+                },
+            ],
+            updated_at: now,
+            error: None,
+        };
+        let (label, pct) = compact_quota_label(&snap_all_exhausted, now);
+        assert_eq!(pct, Some(0.0));
+        assert_eq!(label, format!("0% {}", format_countdown(group_b_5h, now)));
+
+        // 3) 单组 0% 但 resets_at <= now（已过期）→ 回落到未过期窗口或“已连接”。
+        let snap_expired_only = AgentQuotaSnapshot {
+            backend: Backend::Codex,
+            tier: None,
+            buckets: vec![QuotaBucket {
+                group: "Codex".to_owned(),
+                label: "5h".to_owned(),
+                window_minutes: 300,
+                remaining_pct: 0.0,
+                resets_at: Some(now),
+                note: None,
+            }],
+            updated_at: now,
+            error: None,
+        };
+        assert_eq!(
+            compact_quota_label(&snap_expired_only, now),
+            ("已连接".to_owned(), None)
+        );
+
+        let valid_reset = now + 7_200;
+        let snap_expired_with_valid = AgentQuotaSnapshot {
+            backend: Backend::Codex,
+            tier: None,
+            buckets: vec![
+                QuotaBucket {
+                    group: "Codex".to_owned(),
+                    label: "5h".to_owned(),
+                    window_minutes: 300,
+                    remaining_pct: 0.0,
+                    resets_at: Some(now - 10),
+                    note: None,
+                },
+                QuotaBucket {
+                    group: "Codex".to_owned(),
+                    label: "周".to_owned(),
+                    window_minutes: 10_080,
+                    remaining_pct: 42.0,
+                    resets_at: Some(valid_reset),
+                    note: None,
+                },
+            ],
+            updated_at: now,
+            error: None,
+        };
+        let (label, pct) = compact_quota_label(&snap_expired_with_valid, now);
+        assert_eq!(pct, Some(42.0));
+        assert_eq!(label, format!("42% {}", format_countdown(valid_reset, now)));
     }
 }

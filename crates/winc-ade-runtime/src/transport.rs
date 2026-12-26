@@ -599,7 +599,7 @@ impl Engine {
                 );
             }
             RuntimeCommand::ReportAgentQuotas(quotas) => {
-                self.agent_quotas = quotas;
+                merge_agent_quotas(&mut self.agent_quotas, quotas);
             }
             RuntimeCommand::CreateBotItem(req) => {
                 self.create_bot_item(req);
@@ -3386,6 +3386,91 @@ mod tests {
         rt2.shutdown();
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn report_agent_quotas_keeps_latest_updated_at() {
+        let make_snap = |backend: Backend, updated_at: u64, remaining_pct: f64| {
+            crate::quota::AgentQuotaSnapshot {
+                backend,
+                tier: None,
+                buckets: vec![crate::quota::QuotaBucket {
+                    group: backend.name().to_owned(),
+                    label: "5h".to_owned(),
+                    window_minutes: 300,
+                    remaining_pct,
+                    resets_at: Some(updated_at + 3_600),
+                    note: None,
+                }],
+                updated_at,
+                error: None,
+            }
+        };
+
+        let mut quotas = Vec::new();
+        merge_agent_quotas(
+            &mut quotas,
+            vec![
+                make_snap(Backend::Antigravity, 200, 40.0),
+                make_snap(Backend::Codex, 150, 80.0),
+            ],
+        );
+
+        // 更旧时间戳（100 < 200）不应覆盖 Antigravity 的新快照，Codex 不受影响。
+        merge_agent_quotas(&mut quotas, vec![make_snap(Backend::Antigravity, 100, 0.0)]);
+        let agy = quotas
+            .iter()
+            .find(|q| q.backend == Backend::Antigravity)
+            .expect("agy snapshot");
+        assert_eq!(agy.updated_at, 200);
+        assert_eq!(agy.buckets[0].remaining_pct, 40.0);
+
+        // 更新时间戳（300 >= 200）应替换 Antigravity。
+        merge_agent_quotas(
+            &mut quotas,
+            vec![make_snap(Backend::Antigravity, 300, 55.0)],
+        );
+        let agy = quotas
+            .iter()
+            .find(|q| q.backend == Backend::Antigravity)
+            .expect("agy snapshot");
+        assert_eq!(agy.updated_at, 300);
+        assert_eq!(agy.buckets[0].remaining_pct, 55.0);
+
+        // 同时间戳（300 == 300）允许覆盖；另一个后端 Codex 保持不变。
+        merge_agent_quotas(
+            &mut quotas,
+            vec![make_snap(Backend::Antigravity, 300, 62.0)],
+        );
+        let agy = quotas
+            .iter()
+            .find(|q| q.backend == Backend::Antigravity)
+            .expect("agy snapshot");
+        assert_eq!(agy.updated_at, 300);
+        assert_eq!(agy.buckets[0].remaining_pct, 62.0);
+
+        let codex = quotas
+            .iter()
+            .find(|q| q.backend == Backend::Codex)
+            .expect("codex snapshot");
+        assert_eq!(codex.updated_at, 150);
+        assert_eq!(codex.buckets[0].remaining_pct, 80.0);
+    }
+}
+
+/// 按 `backend` 合并上报额度，仅当新快照时间戳不早于现有快照时才覆盖。
+fn merge_agent_quotas(
+    existing: &mut Vec<crate::quota::AgentQuotaSnapshot>,
+    incoming: Vec<crate::quota::AgentQuotaSnapshot>,
+) {
+    for snap in incoming {
+        if let Some(cur) = existing.iter_mut().find(|q| q.backend == snap.backend) {
+            if snap.updated_at >= cur.updated_at {
+                *cur = snap;
+            }
+        } else {
+            existing.push(snap);
+        }
     }
 }
 
