@@ -519,6 +519,8 @@ pub struct DispatchRequest {
     pub effort: Option<String>,
     /// 可选权限模式（`"ask"` / `"auto"` / `"full"` / `"skip"`）。
     pub permissions: Option<String>,
+    /// 显式配置的降级候选后端（按顺序尝试；为空时绝不静默切换）。
+    pub fallback_backends: Vec<Backend>,
 }
 
 /// 已持久化并跟踪状态的派工记录。
@@ -544,12 +546,22 @@ pub struct DispatchRecord {
     pub effort: Option<String>,
     /// 可选权限模式（`"ask"` / `"auto"` / `"full"` / `"skip"`）。
     pub permissions: Option<String>,
+    /// 显式配置的降级候选后端列表（按顺序尝试；为空时绝不自动切换）。
+    pub fallback_backends: Vec<Backend>,
     /// 关联的运行时会话 ID。
     pub session_id: String,
     /// 当前派工状态。
     pub status: DispatchStatus,
     /// 完成/失败时的简要摘要。
     pub summary: Option<String>,
+    /// 失败时的结构化稳定错误码（如 `quota_exceeded` / `auth_required`）。
+    pub error_code: Option<String>,
+    /// 额度耗尽时可安全展示的恢复时间提示。
+    pub retry_at: Option<String>,
+    /// 发生降级时最初请求的后端。
+    pub requested_backend: Option<Backend>,
+    /// 发生降级时的原因代码（如 `quota_exceeded` / `auth_required`）。
+    pub fallback_reason: Option<String>,
     /// 创建时间（Unix 秒）。
     pub created_at: u64,
     /// 最后更新时间（Unix 秒）。
@@ -748,7 +760,13 @@ pub enum RuntimeCommand {
         summary: Option<String>,
         /// 宿主真实客户端会话 ID（宿主托管模式下回填到派工记录的 session_id）。
         provider_session_id: Option<String>,
+        /// 失败时的结构化稳定错误码（可选）。
+        error_code: Option<String>,
+        /// 额度耗尽时可安全展示的恢复时间提示（可选）。
+        retry_at: Option<String>,
     },
+    /// 上报最新的 CLI Agent 额度窗口快照（供派发前额度预检使用）。
+    ReportAgentQuotas(Vec<crate::quota::AgentQuotaSnapshot>),
     /// 优雅停止运行时并落盘状态。
     Shutdown,
 }

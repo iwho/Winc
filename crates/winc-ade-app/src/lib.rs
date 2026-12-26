@@ -254,8 +254,16 @@ struct DispatchTrack {
     last_running: bool,
     last_failed: bool,
     reported_terminal: bool,
+    repo: PathBuf,
+    worktree: PathBuf,
     branch: String,
+    brief: String,
     from_bot: Option<String>,
+    backend: Backend,
+    model: Option<String>,
+    effort: Option<String>,
+    permissions: Option<String>,
+    fallback_backends: Vec<Backend>,
 }
 
 fn resolve_ipc_enabled(pref: bool) -> bool {
@@ -294,7 +302,7 @@ impl WincAdeShell {
             state_path: ade_state_path(),
             host_managed_dispatch: true,
         };
-        let runtime = RuntimeClient::start_in_process(config, move || {
+        let mut runtime = RuntimeClient::start_in_process(config, move || {
             wake_for_runtime.wake();
         });
         let mut shell = Self::with_runtime(wake, runtime);
@@ -631,8 +639,16 @@ impl WincAdeShell {
                 last_running: false,
                 last_failed: false,
                 reported_terminal: false,
+                repo: rec.repo,
+                worktree: rec.worktree.clone(),
                 branch: rec.branch,
+                brief: rec.brief.clone(),
                 from_bot: rec.from_bot,
+                backend: rec.backend,
+                model: rec.model.clone(),
+                effort: rec.effort.clone(),
+                permissions: rec.permissions.clone(),
+                fallback_backends: rec.fallback_backends,
             },
         );
         ctx.actions.agent_action = Some(ShellAgentAction::DispatchSession {
@@ -649,51 +665,7 @@ impl WincAdeShell {
     }
 
     fn poll_host_dispatches(&mut self, live: &[ShellAgentSession]) {
-        let mut updates = Vec::new();
-        for (dispatch_id, track) in &mut self.active_host_dispatches {
-            if track.reported_terminal {
-                continue;
-            }
-            let Some(session) = live
-                .iter()
-                .find(|s| s.dispatch_id.as_deref() == Some(dispatch_id.as_str()))
-            else {
-                continue;
-            };
-            if session.running {
-                track.last_running = true;
-            }
-            let provider_id = (!session.id.starts_with("__pending__:")).then(|| session.id.clone());
-            let from = track.from_bot.as_deref().unwrap_or("Bot");
-            if session.failed && !track.last_failed {
-                track.last_failed = true;
-                track.reported_terminal = true;
-                updates.push((
-                    dispatch_id.clone(),
-                    winc_ade_runtime::DispatchStatus::Failed,
-                    format!("派工 {dispatch_id}（来自 {from}）执行失败：{}", track.branch),
-                    provider_id,
-                ));
-            } else if track.last_running && !session.running && !session.waiting {
-                track.reported_terminal = true;
-                updates.push((
-                    dispatch_id.clone(),
-                    winc_ade_runtime::DispatchStatus::Completed,
-                    format!("派工 {dispatch_id}（来自 {from}）已完成，分支 {}", track.branch),
-                    provider_id,
-                ));
-            }
-        }
-        for (dispatch_id, status, summary, provider_session_id) in updates {
-            let _ = self
-                .runtime
-                .send(RuntimeCommand::UpdateDispatchStatus {
-                    dispatch_id,
-                    status,
-                    summary: Some(summary),
-                    provider_session_id,
-                });
-        }
+        poll_host_dispatches_on(&mut self.runtime, &mut self.active_host_dispatches, live);
     }
 
     fn build_display_sessions(&self, live: &[ShellAgentSession]) -> Vec<ShellAgentSession> {
@@ -2266,8 +2238,13 @@ impl ShellHost for WincAdeShell {
         self.last_git_panel_cut = ctx.git.panel_cut;
         let _ = self.drain_agy_quota_probe();
         self.maybe_spawn_agy_quota_probe(ctx.agent_sessions, false);
-        self.last_quota_snapshots =
-            self.build_connected_quotas(ctx.agent_sessions, ctx.agent_quotas);
+        let next_quotas = self.build_connected_quotas(ctx.agent_sessions, ctx.agent_quotas);
+        if next_quotas != self.last_quota_snapshots {
+            self.last_quota_snapshots = next_quotas;
+            let _ = self
+                .runtime
+                .send(RuntimeCommand::ReportAgentQuotas(self.last_quota_snapshots.clone()));
+        }
 
         self.sync_agent_tabs(ctx.agent_sessions);
         self.flush_pending_dispatches(ctx);
@@ -2612,6 +2589,8 @@ fn merge_display_sessions(
             running: false,
             waiting: false,
             failed: false,
+            error_code: None,
+            retry_at: None,
             order: saved.order,
         });
     }
@@ -2694,6 +2673,136 @@ fn reconcile_refreshed_worktrees(
     (changed, removed)
 }
 
+fn poll_host_dispatches_on(
+    runtime: &mut RuntimeClient,
+    active_host_dispatches: &mut BTreeMap<String, DispatchTrack>,
+    live: &[ShellAgentSession],
+) {
+    let mut updates = Vec::new();
+    let mut fallbacks = Vec::new();
+    for (dispatch_id, track) in active_host_dispatches.iter_mut() {
+        if track.reported_terminal {
+            continue;
+        }
+        let Some(session) = live
+            .iter()
+            .find(|s| s.dispatch_id.as_deref() == Some(dispatch_id.as_str()))
+        else {
+            continue;
+        };
+        if session.running {
+            track.last_running = true;
+        }
+        let provider_id = (!session.id.starts_with("__pending__:")).then(|| session.id.clone());
+        let from = track.from_bot.as_deref().unwrap_or("Bot");
+        if session.failed && !track.last_failed {
+            track.last_failed = true;
+            track.reported_terminal = true;
+            let error_code = session
+                .error_code
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let retry_at = if error_code.as_deref() == Some("quota_exceeded") {
+                session
+                    .retry_at
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            } else {
+                None
+            };
+            let mut summary = match (error_code.as_deref(), retry_at.as_deref()) {
+                (Some("quota_exceeded"), Some(hint)) => {
+                    format!(
+                        "派工 {dispatch_id}（来自 {from}）执行失败（quota_exceeded，{hint} 恢复）：{}",
+                        track.branch
+                    )
+                }
+                (Some(code), _) => {
+                    format!(
+                        "派工 {dispatch_id}（来自 {from}）执行失败（{code}）：{}",
+                        track.branch
+                    )
+                }
+                (None, _) => format!("派工 {dispatch_id}（来自 {from}）执行失败：{}", track.branch),
+            };
+            // 仅对明确可降级的错误（quota_exceeded / executable_not_found / auth_required）
+            // 且配置了尚未尝试的 --fallback 时，复用同一 worktree 切换至下一个后端。
+            let fallbackable = matches!(
+                error_code.as_deref(),
+                Some("quota_exceeded" | "executable_not_found" | "auth_required")
+            );
+            if fallbackable
+                && let Some(pos) = track
+                    .fallback_backends
+                    .iter()
+                    .position(|b| *b != track.backend)
+            {
+                let next_backend = track.fallback_backends[pos];
+                let remaining: Vec<Backend> = track
+                    .fallback_backends
+                    .iter()
+                    .skip(pos + 1)
+                    .copied()
+                    .filter(|b| *b != track.backend && *b != next_backend)
+                    .collect();
+                summary.push_str(&format!(
+                    "；已按 --fallback 切换至 {}（{} → {}，复用 worktree）",
+                    next_backend.key(),
+                    track.backend.key(),
+                    next_backend.key(),
+                ));
+                fallbacks.push(winc_ade_runtime::DispatchRequest {
+                    repo: track.repo.clone(),
+                    branch: track.branch.clone(),
+                    backend: next_backend,
+                    brief: track.brief.clone(),
+                    from_bot: track.from_bot.clone(),
+                    worktree_path: Some(track.worktree.clone()),
+                    model: track.model.clone(),
+                    effort: track.effort.clone(),
+                    permissions: track.permissions.clone(),
+                    fallback_backends: remaining,
+                });
+            }
+            updates.push((
+                dispatch_id.clone(),
+                winc_ade_runtime::DispatchStatus::Failed,
+                summary,
+                provider_id,
+                error_code,
+                retry_at,
+            ));
+        } else if track.last_running && !session.running && !session.waiting {
+            track.reported_terminal = true;
+            updates.push((
+                dispatch_id.clone(),
+                winc_ade_runtime::DispatchStatus::Completed,
+                format!("派工 {dispatch_id}（来自 {from}）已完成，分支 {}", track.branch),
+                provider_id,
+                None,
+                None,
+            ));
+        }
+    }
+    for (dispatch_id, status, summary, provider_session_id, error_code, retry_at) in updates {
+        let _ = runtime.send(RuntimeCommand::UpdateDispatchStatus {
+            dispatch_id,
+            status,
+            summary: Some(summary),
+            provider_session_id,
+            error_code,
+            retry_at,
+        });
+    }
+    for req in fallbacks {
+        let _ = runtime.send(RuntimeCommand::DispatchTask(req));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2725,6 +2834,8 @@ mod tests {
             running: false,
             waiting: false,
             failed: false,
+            error_code: None,
+            retry_at: None,
             order: 1,
             completed_at: None,
         }];
@@ -2902,6 +3013,8 @@ mod tests {
             running: false,
             waiting: false,
             failed: false,
+            error_code: None,
+            retry_at: None,
             completed_at: None,
             order,
         }
@@ -3078,5 +3191,162 @@ mod tests {
         assert_eq!(local[&repo], vec![repo, dispatched]);
         assert!(!local[&PathBuf::from("/repo")].contains(&hidden_locally));
         assert_eq!(local[&other_repo], vec![other_repo]);
+    }
+
+    #[test]
+    fn poll_host_dispatches_reports_error_code_and_handles_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "winc-ade-poll-fb-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let wt = dir.join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+
+        let mut runtime = RuntimeClient::start_in_process(
+            RuntimeConfig {
+                state_path: None,
+                host_managed_dispatch: true,
+            },
+            || {},
+        );
+        // 1) quota_exceeded with fallback -> updates summary with code/retry_at and dispatches next backend on same worktree.
+        runtime
+            .send(RuntimeCommand::DispatchTask(winc_ade_runtime::DispatchRequest {
+                repo: dir.clone(),
+                branch: "feat/fb".to_owned(),
+                backend: Backend::Codex,
+                brief: "fix bug".to_owned(),
+                from_bot: Some("bot-2".to_owned()),
+                worktree_path: Some(wt.clone()),
+                model: None,
+                effort: None,
+                permissions: None,
+                fallback_backends: vec![Backend::Claude],
+            }))
+            .unwrap();
+        // Wait for dispatch-1
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && runtime.snapshot().dispatches.is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let d1 = runtime.snapshot().dispatches[0].clone();
+
+        let mut active_host_dispatches = BTreeMap::new();
+        active_host_dispatches.insert(
+            d1.id.clone(),
+            DispatchTrack {
+                last_running: true,
+                last_failed: false,
+                reported_terminal: false,
+                repo: d1.repo.clone(),
+                worktree: d1.worktree.clone(),
+                branch: d1.branch.clone(),
+                brief: d1.brief.clone(),
+                from_bot: d1.from_bot.clone(),
+                backend: d1.backend,
+                model: None,
+                effort: None,
+                permissions: None,
+                fallback_backends: d1.fallback_backends.clone(),
+            },
+        );
+        let failed_quota_session = ShellAgentSession {
+            bot_id: None,
+            dispatch_id: Some(d1.id.clone()),
+            worktree: wt.clone(),
+            backend_key: "codex",
+            id: "thread-1".to_owned(),
+            title: "d1".to_owned(),
+            active: false,
+            selected_in_worktree: false,
+            running: false,
+            waiting: false,
+            failed: true,
+            error_code: Some("quota_exceeded".to_owned()),
+            retry_at: Some("4:09 AM".to_owned()),
+            completed_at: None,
+            order: 1,
+        };
+        poll_host_dispatches_on(
+            &mut runtime,
+            &mut active_host_dispatches,
+            &[failed_quota_session],
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && runtime.snapshot().dispatches.len() < 2 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let snap = runtime.snapshot();
+        assert_eq!(snap.dispatches.len(), 2, "expected fallback dispatch");
+        let updated_d1 = snap.dispatches.iter().find(|d| d.id == d1.id).unwrap();
+        assert_eq!(updated_d1.error_code.as_deref(), Some("quota_exceeded"));
+        assert_eq!(updated_d1.retry_at.as_deref(), Some("4:09 AM"));
+        let sum = updated_d1.summary.as_deref().unwrap_or("");
+        assert!(sum.contains("quota_exceeded"), "summary: {sum}");
+        assert!(sum.contains("4:09 AM"), "summary: {sum}");
+        assert!(sum.contains("claude"), "summary: {sum}");
+        let d2 = snap.dispatches.iter().find(|d| d.id != d1.id).unwrap();
+        assert_eq!(d2.backend, Backend::Claude);
+        assert_eq!(d2.worktree, d1.worktree);
+
+        // 2) Plain "failed" must NOT trigger fallback even when fallback_backends is configured.
+        active_host_dispatches.insert(
+            d2.id.clone(),
+            DispatchTrack {
+                last_running: true,
+                last_failed: false,
+                reported_terminal: false,
+                repo: d2.repo.clone(),
+                worktree: d2.worktree.clone(),
+                branch: d2.branch.clone(),
+                brief: d2.brief.clone(),
+                from_bot: d2.from_bot.clone(),
+                backend: d2.backend,
+                model: None,
+                effort: None,
+                permissions: None,
+                fallback_backends: vec![Backend::Antigravity],
+            },
+        );
+        let plain_failed_session = ShellAgentSession {
+            bot_id: None,
+            dispatch_id: Some(d2.id.clone()),
+            worktree: wt.clone(),
+            backend_key: "claude",
+            id: "thread-2".to_owned(),
+            title: "d2".to_owned(),
+            active: false,
+            selected_in_worktree: false,
+            running: false,
+            waiting: false,
+            failed: true,
+            error_code: Some("failed".to_owned()),
+            retry_at: None,
+            completed_at: None,
+            order: 2,
+        };
+        poll_host_dispatches_on(
+            &mut runtime,
+            &mut active_host_dispatches,
+            &[plain_failed_session],
+        );
+        runtime.send(RuntimeCommand::Ping).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if runtime.drain_events().contains(&RuntimeEvent::Pong) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            runtime.snapshot().dispatches.len(),
+            2,
+            "plain failed must not trigger fallback"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

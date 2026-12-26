@@ -911,8 +911,43 @@ pub(crate) struct SessionTabItem {
     pub(crate) running: bool,
     pub(crate) waiting: bool,
     pub(crate) failed: bool,
+    pub(crate) error_code: Option<String>,
+    pub(crate) retry_at: Option<String>,
     pub(crate) completed_at: Option<Instant>,
     pub(crate) order: u64,
+}
+
+fn known_error_code(raw: &str) -> Option<&'static str> {
+    match raw.trim() {
+        "quota_exceeded" => Some("quota_exceeded"),
+        "auth_required" => Some("auth_required"),
+        "executable_not_found" => Some("executable_not_found"),
+        "rejected" => Some("rejected"),
+        "failed" => Some("failed"),
+        _ => None,
+    }
+}
+
+fn latest_turn_error_meta(conv: &Conversation) -> (Option<String>, Option<String>) {
+    let Some(card) = conv
+        .transcript
+        .cards
+        .iter()
+        .rev()
+        .find(|c| c.item.kind == ItemKind::Error && c.item.id == "\0turn-error")
+    else {
+        return (None, None);
+    };
+    let Some(code) = known_error_code(&card.item.status) else {
+        return (None, None);
+    };
+    let retry_at = if code == "quota_exceeded" {
+        let trimmed = card.item.output.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    } else {
+        None
+    };
+    (Some(code.to_owned()), retry_at)
 }
 
 impl Panel {
@@ -936,6 +971,11 @@ impl Panel {
                 } else {
                     conv.session.title.clone()
                 };
+                let (error_code, retry_at) = if failed {
+                    latest_turn_error_meta(conv)
+                } else {
+                    (None, None)
+                };
                 out.push(SessionTabItem {
                     bot_id: conv.bot_id.clone(),
                     dispatch_id: conv.dispatch_id.clone(),
@@ -946,6 +986,8 @@ impl Panel {
                     running,
                     waiting,
                     failed,
+                    error_code,
+                    retry_at,
                     completed_at: conv.completed_at,
                     order: conv.order,
                 });
@@ -975,6 +1017,8 @@ impl Panel {
                     running: panel.connection != Connection::Ready || panel.opening.is_some(),
                     waiting: false,
                     failed: false,
+                    error_code: None,
+                    retry_at: None,
                     completed_at: None,
                     order: panel
                         .pending_session_order

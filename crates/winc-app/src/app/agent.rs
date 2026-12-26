@@ -1314,6 +1314,8 @@ impl App {
                     running: item.running,
                     waiting: item.waiting,
                     failed: item.failed,
+                    error_code: item.error_code,
+                    retry_at: item.retry_at,
                     completed_at: item.completed_at,
                     order: item.order,
                 });

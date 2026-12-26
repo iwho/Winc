@@ -147,6 +147,10 @@ pub struct ShellAgentSession {
     pub waiting: bool,
     /// 最近一轮是否失败或中断。
     pub failed: bool,
+    /// 最近一轮失败的结构化稳定错误码（如 `quota_exceeded` / `auth_required`）。
+    pub error_code: Option<String>,
+    /// 额度耗尽时可安全展示的恢复时间提示（仅在 `quota_exceeded` 时填充）。
+    pub retry_at: Option<String>,
     /// 最近一次实时任务成功结束的时刻，不含历史回放。
     pub completed_at: Option<std::time::Instant>,
     /// 创建/访问顺序号（越大越新）。

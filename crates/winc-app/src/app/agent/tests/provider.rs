@@ -1917,6 +1917,49 @@ fn shell_bot_threads_keep_owner_when_sharing_a_worktree() {
 }
 
 #[test]
+fn dispatch_shell_session_forwards_model_effort_and_permissions() {
+    struct TestShell;
+    impl crate::shell::ShellHost for TestShell {}
+
+    let (mut app, _) = test_panel(0);
+    app.shell = Some(Box::new(TestShell));
+    app.config.agent_enabled = Some(true);
+    let path = PathBuf::from("/dispatch-wt");
+    let panel = app.agent.as_mut().unwrap();
+    panel.workspace_root = Some(path.clone());
+    panel.root = Some(path.clone());
+    panel.connection = Connection::Ready;
+    panel.provider = Some(Box::new(RecordingProvider::new().0));
+    panel.conversations.clear();
+    panel.selected = None;
+
+    app.dispatch_shell_session(
+        path.clone(),
+        "codex",
+        "dispatch-42".to_owned(),
+        "[bot-2] feat/args".to_owned(),
+        "run checks".to_owned(),
+        Vec::new(),
+        Some("gpt-5.4".to_owned()),
+        Some("high".to_owned()),
+        Some("skip".to_owned()),
+    );
+
+    let panel = app.agent.as_mut().unwrap();
+    let pending = panel
+        .dispatch_queue
+        .back()
+        .expect("dispatch should be queued");
+    assert_eq!(pending.dispatch_id, "dispatch-42");
+    assert_eq!(pending.title, "[bot-2] feat/args");
+    assert_eq!(pending.brief, "run checks");
+    assert_eq!(pending.model.as_deref(), Some("gpt-5.4"));
+    assert_eq!(pending.effort.as_deref(), Some("high"));
+    assert_eq!(pending.permissions, Some(PermissionMode::FullAccess));
+    assert_eq!(pending.skip_permissions, Some(true));
+}
+
+#[test]
 fn open_shell_session_switches_parked_backend_without_creating_new_session() {
     struct TestShell;
     impl crate::shell::ShellHost for TestShell {}
