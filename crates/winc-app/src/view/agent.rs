@@ -1397,7 +1397,7 @@ pub(super) fn tooltip(app: &App) -> Option<(Rect, String)> {
                 }
                 Hit::TogglePermissions => {
                     let detail = if panel.backend == Backend::Antigravity
-                        && panel.antigravity_skip_permissions
+                        && panel.current_skip_permissions()
                     {
                         t!("agent-antigravity-skip-permissions-detail")
                     } else if panel.backend == Backend::Codex {

@@ -67,7 +67,7 @@ pub(super) fn draw_permissions(
             items.push((
                 t!("agent-antigravity-skip-permissions").to_owned(),
                 t!("agent-antigravity-skip-permissions-detail").to_owned(),
-                panel.antigravity_skip_permissions,
+                panel.current_skip_permissions(),
                 true,
                 Hit::ToggleAntigravitySkipPermissions,
             ));

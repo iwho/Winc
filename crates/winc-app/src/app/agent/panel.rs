@@ -1295,6 +1295,13 @@ impl Panel {
             .map_or(self.permissions, |conv| conv.permissions)
     }
 
+    pub(crate) fn current_skip_permissions(&self) -> bool {
+        self.current()
+            .map_or(self.antigravity_skip_permissions, |conv| {
+                conv.skip_permissions
+            })
+    }
+
     pub(crate) fn session_preferences_key(&self, session: &str) -> String {
         format!("{}:{session}", self.backend.key())
     }

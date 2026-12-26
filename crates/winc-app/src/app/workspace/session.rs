@@ -457,7 +457,10 @@ impl App {
     /// 打开目录时为应对进程异常中止而记下的 `last` 一并清除：之后再中止，下次启动是开始页。
     pub(in crate::app) fn close_folder_now(&mut self) {
         // `last` 是别的 winc 进程写的（指向别的目录）时不动，该进程异常中止后仍需用它恢复。
-        if let Some(root) = self.session_key() {
+        if self.shell.is_none()
+            && !self.shell_skip_classic_restore
+            && let Some(root) = self.session_key()
+        {
             let files = self.take_recent_files();
             self.update_state(move |state| {
                 state.remember_files(&files);
@@ -532,6 +535,9 @@ impl App {
     /// 设置中停用了记录最近打开的目录（`editor.recordRecentFolders`）时不动最近列表，上次的
     /// 目录和现场仍然记下，启动时仍能恢复。
     pub(crate) fn remember_workspace(&mut self) {
+        if self.shell.is_some() || self.shell_skip_classic_restore {
+            return;
+        }
         let Some(root) = self.session_key() else {
             return;
         };
@@ -604,6 +610,9 @@ impl App {
     /// 下次启动显示开始页；只是 `last` 指向的目录正开在另一个窗口里时不清，那是它记下的。
     /// 目录的现场仍然记下，以后打开它时恢复标签和未保存的内容。
     pub(in crate::app) fn save_session(&mut self) {
+        if self.shell.is_some() || self.shell_skip_classic_restore {
+            return;
+        }
         let reopen = self.config.restore_folder != Some(false);
         let root = self.session_key();
         let open = self.link.shared.open_roots();
@@ -671,6 +680,9 @@ impl App {
     /// 现场的内容包括：有路径且仍在磁盘上的标签、有备份的未保存内容、书签、折叠的块、大纲里
     /// 收起的符号，以及当前标签。
     pub(in crate::app) fn remember_session(&mut self) {
+        if self.shell.is_some() || self.shell_skip_classic_restore {
+            return;
+        }
         // 上次的标签还没有恢复：这时记下的现场是空的，会盖掉要恢复的那一份。
         if self.restoring_tabs() {
             return;

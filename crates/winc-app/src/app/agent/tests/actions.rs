@@ -1577,3 +1577,140 @@ fn restore_shell_tabs_restores_per_session_preferences_and_falls_back_when_missi
         PermissionMode::AutoReview
     );
 }
+
+#[test]
+fn current_skip_permissions_follows_selected_conversation_and_falls_back() {
+    let (mut app, _) = test_panel(0);
+    let panel = app.agent.as_mut().unwrap();
+    panel.backend = Backend::Antigravity;
+    panel.conversations.clear();
+    panel.selected = None;
+
+    panel.antigravity_skip_permissions = false;
+    assert!(!panel.current_skip_permissions());
+    panel.antigravity_skip_permissions = true;
+    assert!(panel.current_skip_permissions());
+
+    let mut conv_a = Conversation::new(Session {
+        id: "ag-a".into(),
+        cwd: PathBuf::from("/workspace"),
+        title: "A".into(),
+        model: None,
+        effort: None,
+        updated_at: None,
+    });
+    conv_a.skip_permissions = false;
+    let mut conv_b = Conversation::new(Session {
+        id: "ag-b".into(),
+        cwd: PathBuf::from("/workspace"),
+        title: "B".into(),
+        model: None,
+        effort: None,
+        updated_at: None,
+    });
+    conv_b.skip_permissions = true;
+    panel.conversations.insert("ag-a".into(), conv_a);
+    panel.conversations.insert("ag-b".into(), conv_b);
+
+    panel.select("ag-a".into());
+    assert!(!panel.current_skip_permissions());
+    panel.select("ag-b".into());
+    assert!(panel.current_skip_permissions());
+    panel.antigravity_skip_permissions = false;
+    assert!(panel.current_skip_permissions());
+    panel.select("ag-a".into());
+    assert!(!panel.current_skip_permissions());
+}
+
+#[test]
+fn shell_mode_persists_agent_preferences_without_classic_window_or_recent_state() {
+    struct TestShell;
+    impl crate::shell::ShellHost for TestShell {}
+
+    let dir = std::env::temp_dir().join(format!(
+        "winc-ade-persist-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state_path = dir.join("state.json");
+    let dummy_file = dir.join("note.txt");
+    std::fs::write(&dummy_file, "hello").unwrap();
+
+    let (mut app, _) = test_panel(0);
+    app.shell = Some(Box::new(TestShell));
+    app.shell_skip_classic_restore = true;
+    app.store.state_path = Some(state_path.clone());
+    app.editor.workspace = Some(winc_editor::Workspace::open(&dir).unwrap());
+
+    app.update_state(|state| {
+        state.agent_permissions = PermissionMode::FullAccess;
+    });
+    if let Some(panel) = app.agent.as_mut() {
+        panel.backend = Backend::Antigravity;
+        panel.saved_preferences = winc_config::AgentPreferences {
+            mode: Some("default".into()),
+            model: Some("gemini-test".into()),
+            effort: Some("high".into()),
+        };
+        panel.preferences_dirty = true;
+        panel.dirty_session_preferences.insert(
+            "antigravity:sess-1".into(),
+            winc_config::AgentSessionPreferences {
+                mode: Some("default".into()),
+                model: Some("gemini-session".into()),
+                effort: Some("medium".into()),
+                permissions: Some(PermissionMode::AutoReview),
+                skip_permissions: Some(true),
+                updated: 42,
+            },
+        );
+    }
+    app.persist_agent_preferences();
+
+    // 尝试触发所有经典 Winc 状态写入路径；外壳模式下均应被守卫跳过。
+    app.remember_workspace();
+    app.note_opened_file(&dummy_file);
+    app.save_session();
+    app.remember_session();
+    app.persist_window_frame();
+    app.remember_window();
+    app.remember_panel_width();
+
+    let reloaded = winc_config::State::load_from(&state_path);
+    assert_eq!(reloaded.agent_permissions, PermissionMode::FullAccess);
+    assert_eq!(
+        reloaded
+            .agent_preferences
+            .get("antigravity")
+            .and_then(|p| p.model.as_deref()),
+        Some("gemini-test")
+    );
+    assert_eq!(
+        reloaded
+            .agent_preferences
+            .get("antigravity")
+            .and_then(|p| p.effort.as_deref()),
+        Some("high")
+    );
+    let sess = reloaded
+        .agent_session_preferences
+        .get("antigravity:sess-1")
+        .expect("session preferences should persist to disk");
+    assert_eq!(sess.skip_permissions, Some(true));
+    assert_eq!(sess.permissions, Some(PermissionMode::AutoReview));
+    assert_eq!(sess.model.as_deref(), Some("gemini-session"));
+    assert_eq!(sess.effort.as_deref(), Some("medium"));
+
+    // 经典 Winc 窗口与最近目录状态未被写入污染。
+    assert!(reloaded.last.is_none());
+    assert!(reloaded.recent.is_empty());
+    assert!(reloaded.recent_files.is_empty());
+    assert!(reloaded.sessions.is_empty());
+    assert!(reloaded.window.is_none());
+    assert!(reloaded.panel_width.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

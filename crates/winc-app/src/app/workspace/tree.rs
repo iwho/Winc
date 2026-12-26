@@ -140,6 +140,9 @@ impl App {
 
     /// 把侧栏宽度记进状态文件：以后打开的窗口、下次启动都用这个宽度。
     pub(in crate::app) fn remember_panel_width(&mut self) {
+        if self.shell.is_some() || self.shell_skip_classic_restore {
+            return;
+        }
         let width = self.panels.sidebar.width.round();
         self.update_state(move |state| state.panel_width = Some(width));
     }

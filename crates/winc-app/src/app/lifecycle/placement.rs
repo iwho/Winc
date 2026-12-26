@@ -493,7 +493,11 @@ impl App {
     ///
     /// 进程被结束或关机后再次启动，多窗口各自的最大化状态仍可恢复；与上次写入相同时跳过。
     pub(crate) fn persist_window_frame(&mut self) {
-        if self.frame.bench.silent() || self.store.state_path.is_none() {
+        if self.frame.bench.silent()
+            || self.store.state_path.is_none()
+            || self.shell.is_some()
+            || self.shell_skip_classic_restore
+        {
             return;
         }
         let Some(frame) = self.current_window_frame() else {
@@ -529,6 +533,9 @@ impl App {
 
     /// 窗口要关了：记下它的大小和位置；有多个窗口时最后关闭的算数。
     pub(in crate::app) fn remember_window(&mut self) {
+        if self.shell.is_some() || self.shell_skip_classic_restore {
+            return;
+        }
         let settings = self.is_settings_window();
         if let Some(frame) = self.window_frame_now() {
             self.update_state(move |state| {
