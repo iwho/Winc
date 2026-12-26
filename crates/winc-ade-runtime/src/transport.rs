@@ -1,0 +1,1430 @@
+//! 进程内协调线程、多会话 `AgentProvider` 调度与未来 `winc-aded` 传输接缝。
+//!
+//! [`RuntimeTransport`] 抽象了客户端与运行时后端之间的通信协议；阶段 I 使用
+//! [`InProcessTransport`] 在单一协调线程上运行，后续可无缝替换为本地 IPC 客户端。
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use winc_agent::{AgentProvider, Backend, Command as AgentCommand, Event as AgentEvent, TurnKey, TurnStatus};
+
+use crate::store::{PersistedState, default_name, load_state, save_state};
+use crate::types::{
+    InboxItem, InboxKind, InboxState, ProjectRecord, RuntimeCommand, RuntimeError, RuntimeEvent,
+    RuntimeSnapshot, SessionRecord, SessionStatus, WorktreeRecord,
+};
+use crate::worktree;
+
+/// 运行时客户端与后台引擎（进程内或未来 `winc-aded` 守护进程）之间的传输抽象。
+pub trait RuntimeTransport {
+    /// 向运行时投递一条命令。
+    ///
+    /// # Errors
+    ///
+    /// 当传输通道已断开或已关闭时返回 [`RuntimeError::Disconnected`]。
+    fn send(&mut self, command: RuntimeCommand) -> Result<(), RuntimeError>;
+
+    /// 拉取已排队的事件批次。
+    fn drain_events(&mut self) -> Vec<RuntimeEvent>;
+
+    /// 获取当前最新只读快照（不阻塞等待协调线程处理完耗时命令）。
+    fn snapshot(&self) -> RuntimeSnapshot;
+
+    /// 请求优雅关闭运行时并等待后台线程落盘退出。
+    fn shutdown(&mut self);
+}
+
+/// 创建 [`AgentProvider`] 实例的工厂接口，便于测试注入 Mock 提供商。
+pub trait ProviderFactory: Send + Sync + 'static {
+    /// 在指定工作目录启动对应后端的提供商连接。
+    ///
+    /// # Errors
+    ///
+    /// 启动进程或传输线程失败时返回 I/O 错误。
+    fn connect(
+        &self,
+        backend: Backend,
+        root: PathBuf,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> std::io::Result<Box<dyn AgentProvider>>;
+}
+
+/// 默认工厂：直接调用 [`Backend::connect_with_path`] 启动真实 Agent 后端。
+#[derive(Debug, Default)]
+pub struct DefaultProviderFactory;
+
+impl ProviderFactory for DefaultProviderFactory {
+    fn connect(
+        &self,
+        backend: Backend,
+        root: PathBuf,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> std::io::Result<Box<dyn AgentProvider>> {
+        backend.connect_with_path(
+            root,
+            true,
+            None,
+            || std::env::var_os("PATH"),
+            false,
+            move || wake(),
+        )
+    }
+}
+
+/// 进程内运行时配置。
+#[derive(Debug, Clone, Default)]
+pub struct RuntimeConfig {
+    /// `ade-state.json` 持久化路径；为 `None` 时仅在内存运行（测试常用）。
+    pub state_path: Option<PathBuf>,
+}
+
+/// 协调线程内部消息。
+enum InternalMsg {
+    Command(RuntimeCommand),
+    ProviderWake(String),
+}
+
+/// 全局审批/提问句柄到具体会话和提供商局部句柄的映射。
+#[derive(Debug, Clone)]
+struct PendingRequestRef {
+    session_id: String,
+    provider_id: u64,
+}
+
+/// 单个运行中会话的连接状态。
+struct SessionConn {
+    provider: Box<dyn AgentProvider>,
+    pending_open: bool,
+    pending_resume_id: Option<String>,
+}
+
+/// 基于单一协调线程的进程内传输实现。
+pub struct InProcessTransport {
+    tx: Sender<InternalMsg>,
+    events_rx: Receiver<RuntimeEvent>,
+    snapshot: Arc<Mutex<RuntimeSnapshot>>,
+    handle: Option<JoinHandle<()>>,
+    stopped: bool,
+}
+
+impl InProcessTransport {
+    /// 启动进程内协调线程。
+    ///
+    /// # Panics
+    ///
+    /// 当操作系统无法创建协调线程时 panic。
+    pub fn start(
+        config: RuntimeConfig,
+        factory: Arc<dyn ProviderFactory>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let (events_tx, events_rx) = mpsc::channel();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+        let snapshot = Arc::new(Mutex::new(RuntimeSnapshot::default()));
+        let snapshot_worker = Arc::clone(&snapshot);
+        let tx_worker = tx.clone();
+
+        let handle = thread::Builder::new()
+            .name("winc-ade-runtime".to_owned())
+            .spawn(move || {
+                let mut engine = Engine::new(
+                    config,
+                    factory,
+                    tx_worker,
+                    events_tx,
+                    snapshot_worker,
+                    wake,
+                );
+                engine.run(rx);
+            })
+            .expect("failed to spawn winc-ade-runtime thread");
+
+        Self {
+            tx,
+            events_rx,
+            snapshot,
+            handle: Some(handle),
+            stopped: false,
+        }
+    }
+}
+
+impl RuntimeTransport for InProcessTransport {
+    fn send(&mut self, command: RuntimeCommand) -> Result<(), RuntimeError> {
+        if self.stopped {
+            return Err(RuntimeError::Disconnected);
+        }
+        let is_shutdown = matches!(command, RuntimeCommand::Shutdown);
+        self.tx
+            .send(InternalMsg::Command(command))
+            .map_err(|_| RuntimeError::Disconnected)?;
+        if is_shutdown {
+            self.stopped = true;
+        }
+        Ok(())
+    }
+
+    fn drain_events(&mut self) -> Vec<RuntimeEvent> {
+        let mut out = Vec::new();
+        while let Ok(event) = self.events_rx.try_recv() {
+            out.push(event);
+        }
+        out
+    }
+
+    fn snapshot(&self) -> RuntimeSnapshot {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn shutdown(&mut self) {
+        if !self.stopped {
+            self.stopped = true;
+            let _ = self.tx.send(InternalMsg::Command(RuntimeCommand::Shutdown));
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for InProcessTransport {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// 运行时协调引擎（仅在协调线程内部拥有可变状态）。
+struct Engine {
+    config: RuntimeConfig,
+    factory: Arc<dyn ProviderFactory>,
+    self_tx: Sender<InternalMsg>,
+    events_tx: Sender<RuntimeEvent>,
+    snapshot: Arc<Mutex<RuntimeSnapshot>>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    state: PersistedState,
+    conns: HashMap<String, SessionConn>,
+    worktrees: BTreeMap<PathBuf, Vec<WorktreeRecord>>,
+    diff_report: Option<crate::types::DiffReport>,
+    file_diff: Option<crate::types::FileDiff>,
+    approvals: HashMap<u64, PendingRequestRef>,
+    elicitations: HashMap<u64, PendingRequestRef>,
+    next_id: u64,
+    dirty: bool,
+}
+
+impl Engine {
+    fn new(
+        config: RuntimeConfig,
+        factory: Arc<dyn ProviderFactory>,
+        self_tx: Sender<InternalMsg>,
+        events_tx: Sender<RuntimeEvent>,
+        snapshot: Arc<Mutex<RuntimeSnapshot>>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        let mut startup_err = None;
+        let state = match &config.state_path {
+            Some(path) => match load_state(path) {
+                Ok(loaded) => loaded,
+                Err(err) => {
+                    startup_err = Some(RuntimeError::Persistence(err));
+                    PersistedState::default()
+                }
+            },
+            None => PersistedState::default(),
+        };
+
+        let engine = Self {
+            config,
+            factory,
+            self_tx,
+            events_tx,
+            snapshot,
+            wake,
+            state,
+            conns: HashMap::new(),
+            worktrees: BTreeMap::new(),
+            diff_report: None,
+            file_diff: None,
+            approvals: HashMap::new(),
+            elicitations: HashMap::new(),
+            next_id: 1,
+            dirty: false,
+        };
+        engine.publish_snapshot();
+        if let Some(err) = startup_err {
+            engine.emit(RuntimeEvent::Error(err));
+        }
+        engine
+    }
+
+    fn run(&mut self, rx: Receiver<InternalMsg>) {
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                InternalMsg::Command(RuntimeCommand::Shutdown) => {
+                    self.shutdown_all();
+                    break;
+                }
+                InternalMsg::Command(cmd) => {
+                    self.handle_command(cmd);
+                }
+                InternalMsg::ProviderWake(session_id) => {
+                    self.drain_session(&session_id);
+                }
+            }
+            if self.dirty {
+                self.dirty = false;
+                self.persist();
+            }
+        }
+        if self.dirty {
+            self.dirty = false;
+            self.persist();
+        }
+    }
+
+    fn shutdown_all(&mut self) {
+        self.conns.clear();
+        for session in &mut self.state.sessions {
+            session.status = SessionStatus::Idle;
+            session.active_turn = None;
+            session.pending_approvals.clear();
+            session.pending_elicitations.clear();
+        }
+        self.approvals.clear();
+        self.elicitations.clear();
+        self.publish_snapshot();
+        self.persist();
+    }
+
+    fn handle_command(&mut self, cmd: RuntimeCommand) {
+        match cmd {
+            RuntimeCommand::Ping => {
+                self.emit(RuntimeEvent::Pong);
+            }
+            RuntimeCommand::AddProject { root, name } => {
+                self.add_project(root, name);
+            }
+            RuntimeCommand::ListWorktrees { repo } => match worktree::list_worktrees(&repo) {
+                Ok(list) => {
+                    self.worktrees.insert(repo.clone(), list.clone());
+                    self.publish_snapshot();
+                    self.emit(RuntimeEvent::WorktreesUpdated {
+                        repo,
+                        worktrees: list,
+                    });
+                    self.emit(RuntimeEvent::StateChanged);
+                }
+                Err(err) => self.emit(RuntimeEvent::Error(RuntimeError::Git(err))),
+            },
+            RuntimeCommand::CreateWorktree {
+                repo,
+                branch,
+                base_ref,
+                create_branch,
+                root_override,
+                copy_ignored,
+            } => match worktree::create_worktree(
+                &repo,
+                &branch,
+                base_ref.as_deref(),
+                create_branch,
+                root_override.as_deref(),
+                &copy_ignored,
+            ) {
+                Ok(_) => match worktree::list_worktrees(&repo) {
+                    Ok(list) => {
+                        self.worktrees.insert(repo.clone(), list.clone());
+                        self.publish_snapshot();
+                        self.emit(RuntimeEvent::WorktreesUpdated {
+                            repo,
+                            worktrees: list,
+                        });
+                        self.emit(RuntimeEvent::StateChanged);
+                    }
+                    Err(err) => self.emit(RuntimeEvent::Error(RuntimeError::Git(err))),
+                },
+                Err(err) => self.emit(RuntimeEvent::Error(RuntimeError::Git(err))),
+            },
+            RuntimeCommand::CheckWorktree { repo, path } => {
+                match worktree::check_worktree(&repo, &path) {
+                    Ok(summary) => self.emit(RuntimeEvent::WorktreeChecked {
+                        repo,
+                        path,
+                        summary,
+                    }),
+                    Err(err) => self.emit(RuntimeEvent::Error(RuntimeError::Git(err))),
+                }
+            }
+            RuntimeCommand::RemoveWorktree { repo, path, force } => {
+                match worktree::remove_worktree(&repo, &path, force) {
+                    Ok(()) => match worktree::list_worktrees(&repo) {
+                        Ok(list) => {
+                            self.worktrees.insert(repo.clone(), list.clone());
+                            self.publish_snapshot();
+                            self.emit(RuntimeEvent::WorktreesUpdated {
+                                repo,
+                                worktrees: list,
+                            });
+                            self.emit(RuntimeEvent::StateChanged);
+                        }
+                        Err(err) => self.emit(RuntimeEvent::Error(RuntimeError::Git(err))),
+                    },
+                    Err(err) => self.emit(RuntimeEvent::Error(RuntimeError::Git(err))),
+                }
+            }
+            RuntimeCommand::StartSession {
+                backend,
+                project_root,
+                worktree_path,
+                title,
+            } => {
+                self.start_session(backend, project_root, worktree_path, title);
+            }
+            RuntimeCommand::ResumeSession { session_id } => {
+                self.resume_session(&session_id);
+            }
+            RuntimeCommand::SelectSession { session_id } => {
+                if let Some(id) = &session_id
+                    && !self.state.sessions.iter().any(|s| &s.id == id)
+                {
+                    self.emit(RuntimeEvent::Error(RuntimeError::SessionNotFound(
+                        id.clone(),
+                    )));
+                    return;
+                }
+                self.state.active_session = session_id;
+                self.mark_changed();
+            }
+            RuntimeCommand::SendPrompt {
+                session_id,
+                text,
+                model,
+                effort,
+                permissions,
+                plan_mode,
+            } => {
+                self.send_prompt(&session_id, text, model, effort, permissions, plan_mode);
+            }
+            RuntimeCommand::StopTurn { session_id } => {
+                self.stop_turn(&session_id);
+            }
+            RuntimeCommand::RespondApproval {
+                approval_id,
+                decision,
+            } => {
+                self.respond_approval(approval_id, decision);
+            }
+            RuntimeCommand::RespondElicitation {
+                elicitation_id,
+                response,
+            } => {
+                self.respond_elicitation(elicitation_id, response);
+            }
+            RuntimeCommand::CloseSession { session_id } => {
+                self.close_session(&session_id);
+            }
+            RuntimeCommand::MarkInboxRead { id } => {
+                self.set_inbox_state(&id, InboxState::Read);
+            }
+            RuntimeCommand::ArchiveInboxItem { id } => {
+                self.set_inbox_state(&id, InboxState::Archived);
+            }
+            RuntimeCommand::LoadDiffFiles { root, base_ref } => {
+                match worktree::list_diff_files(&root, base_ref.as_deref()) {
+                    Ok(report) => {
+                        self.diff_report = Some(report.clone());
+                        self.publish_snapshot();
+                        self.emit(RuntimeEvent::DiffReportUpdated(report));
+                        self.emit(RuntimeEvent::StateChanged);
+                    }
+                    Err(err) => self.emit(RuntimeEvent::Error(RuntimeError::Git(err))),
+                }
+            }
+            RuntimeCommand::LoadFileDiff {
+                root,
+                path,
+                base_ref,
+            } => match worktree::file_diff(&root, &path, base_ref.as_deref()) {
+                Ok(diff) => {
+                    self.file_diff = Some(diff.clone());
+                    self.publish_snapshot();
+                    self.emit(RuntimeEvent::FileDiffUpdated(diff));
+                    self.emit(RuntimeEvent::StateChanged);
+                }
+                Err(err) => self.emit(RuntimeEvent::Error(RuntimeError::Git(err))),
+            },
+            RuntimeCommand::Shutdown => {
+                self.shutdown_all();
+            }
+        }
+    }
+
+    fn add_project(&mut self, root: PathBuf, name: Option<String>) {
+        let now = now_secs();
+        let display_name = name
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default_name(&root));
+        if let Some(existing) = self.state.projects.iter_mut().find(|p| p.root == root) {
+            existing.name = display_name;
+            existing.last_opened_at = now;
+        } else {
+            self.state.projects.push(ProjectRecord {
+                root,
+                name: display_name,
+                last_opened_at: now,
+            });
+        }
+        self.mark_changed();
+    }
+
+    fn start_session(
+        &mut self,
+        backend: Backend,
+        project_root: PathBuf,
+        worktree_path: PathBuf,
+        title: Option<String>,
+    ) {
+        self.add_project(project_root.clone(), None);
+        let session_id = format!("session-{}", self.alloc_id());
+        let now = now_secs();
+        let display_title = title
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("{} session", backend.name()));
+
+        let mut record = SessionRecord {
+            id: session_id.clone(),
+            backend,
+            provider_session_id: None,
+            project_root,
+            worktree_path: worktree_path.clone(),
+            title: display_title,
+            status: SessionStatus::Starting,
+            active_turn: None,
+            last_turn_status: None,
+            last_error: None,
+            pending_approvals: Vec::new(),
+            pending_elicitations: Vec::new(),
+            updated_at: now,
+        };
+
+        match self.connect_provider(backend, worktree_path, &session_id) {
+            Ok(mut provider) => {
+                if let Err(err) = provider.submit(AgentCommand::NewSession) {
+                    record.status = SessionStatus::Disconnected;
+                    record.last_error = Some(format!("{err:?}"));
+                    self.state.sessions.push(record);
+                    self.state.active_session = Some(session_id);
+                    self.mark_changed();
+                    self.emit(RuntimeEvent::Error(RuntimeError::Provider(format!(
+                        "{err:?}"
+                    ))));
+                    return;
+                }
+                self.conns.insert(
+                    session_id.clone(),
+                    SessionConn {
+                        provider,
+                        pending_open: true,
+                        pending_resume_id: None,
+                    },
+                );
+                self.state.sessions.push(record);
+                self.state.active_session = Some(session_id.clone());
+                self.mark_changed();
+                self.drain_session(&session_id);
+            }
+            Err(err) => {
+                record.status = SessionStatus::Disconnected;
+                record.last_error = Some(err.to_string());
+                self.state.sessions.push(record);
+                self.state.active_session = Some(session_id);
+                self.mark_changed();
+                self.emit(RuntimeEvent::Error(RuntimeError::Provider(err.to_string())));
+            }
+        }
+    }
+
+    fn resume_session(&mut self, session_id: &str) {
+        let Some((backend, worktree_path, provider_session_id)) = self
+            .state
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .map(|s| {
+                (
+                    s.backend,
+                    s.worktree_path.clone(),
+                    s.provider_session_id.clone(),
+                )
+            })
+        else {
+            self.emit(RuntimeEvent::Error(RuntimeError::SessionNotFound(
+                session_id.to_owned(),
+            )));
+            return;
+        };
+
+        if self.conns.contains_key(session_id) {
+            self.state.active_session = Some(session_id.to_owned());
+            self.mark_changed();
+            return;
+        }
+
+        match self.connect_provider(backend, worktree_path, session_id) {
+            Ok(mut provider) => {
+                let cmd = match &provider_session_id {
+                    Some(pid) => AgentCommand::Resume(pid.clone()),
+                    None => AgentCommand::NewSession,
+                };
+                if let Err(err) = provider.submit(cmd) {
+                    if let Some(s) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+                        s.status = SessionStatus::Disconnected;
+                        s.last_error = Some(format!("{err:?}"));
+                        s.updated_at = now_secs();
+                    }
+                    self.mark_changed();
+                    self.emit(RuntimeEvent::Error(RuntimeError::Provider(format!(
+                        "{err:?}"
+                    ))));
+                    return;
+                }
+                self.conns.insert(
+                    session_id.to_owned(),
+                    SessionConn {
+                        provider,
+                        pending_open: provider_session_id.is_none(),
+                        pending_resume_id: provider_session_id,
+                    },
+                );
+                if let Some(s) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+                    s.status = SessionStatus::Starting;
+                    s.last_error = None;
+                    s.updated_at = now_secs();
+                }
+                self.state.active_session = Some(session_id.to_owned());
+                self.mark_changed();
+                self.drain_session(session_id);
+            }
+            Err(err) => {
+                if let Some(s) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+                    s.status = SessionStatus::Disconnected;
+                    s.last_error = Some(err.to_string());
+                    s.updated_at = now_secs();
+                }
+                self.mark_changed();
+                self.emit(RuntimeEvent::Error(RuntimeError::Provider(err.to_string())));
+            }
+        }
+    }
+
+    fn send_prompt(
+        &mut self,
+        session_id: &str,
+        text: String,
+        model: Option<String>,
+        effort: Option<String>,
+        permissions: winc_agent::PermissionMode,
+        plan_mode: bool,
+    ) {
+        let Some(provider_session_id) = self
+            .state
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .and_then(|s| s.provider_session_id.clone())
+        else {
+            self.emit(RuntimeEvent::Error(RuntimeError::SessionNotFound(
+                session_id.to_owned(),
+            )));
+            return;
+        };
+
+        let Some(conn) = self.conns.get_mut(session_id) else {
+            self.emit(RuntimeEvent::Error(RuntimeError::Provider(format!(
+                "session {session_id} is not connected"
+            ))));
+            return;
+        };
+
+        let cmd = AgentCommand::Send {
+            session: provider_session_id,
+            text,
+            context: None,
+            images: Vec::new(),
+            model,
+            effort,
+            permissions,
+            plan_mode,
+        };
+        if let Err(err) = conn.provider.submit(cmd) {
+            self.emit(RuntimeEvent::Error(RuntimeError::Provider(format!(
+                "{err:?}"
+            ))));
+            return;
+        }
+        if let Some(s) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+            s.status = SessionStatus::Running;
+            s.updated_at = now_secs();
+        }
+        self.mark_changed();
+        self.drain_session(session_id);
+    }
+
+    fn stop_turn(&mut self, session_id: &str) {
+        let Some((provider_session_id, active_turn)) = self
+            .state
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .map(|s| (s.provider_session_id.clone(), s.active_turn.clone()))
+        else {
+            self.emit(RuntimeEvent::Error(RuntimeError::SessionNotFound(
+                session_id.to_owned(),
+            )));
+            return;
+        };
+        let (Some(session), Some(turn)) = (provider_session_id, active_turn) else {
+            return;
+        };
+        if let Some(conn) = self.conns.get_mut(session_id) {
+            let _ = conn.provider.submit(AgentCommand::Stop(TurnKey {
+                session,
+                turn,
+            }));
+        }
+        self.drain_session(session_id);
+    }
+
+    fn respond_approval(&mut self, approval_id: u64, decision: winc_agent::ApprovalDecision) {
+        let Some(target) = self.approvals.remove(&approval_id) else {
+            self.emit(RuntimeEvent::Error(RuntimeError::ApprovalNotFound(
+                approval_id,
+            )));
+            return;
+        };
+        if let Some(conn) = self.conns.get_mut(&target.session_id) {
+            let _ = conn.provider.submit(AgentCommand::Approve {
+                approval: target.provider_id,
+                decision,
+            });
+        }
+        self.resolve_pending_approval(&target.session_id, approval_id);
+        self.drain_session(&target.session_id);
+    }
+
+    fn respond_elicitation(
+        &mut self,
+        elicitation_id: u64,
+        response: winc_agent::ElicitationResponse,
+    ) {
+        let Some(target) = self.elicitations.remove(&elicitation_id) else {
+            self.emit(RuntimeEvent::Error(RuntimeError::ElicitationNotFound(
+                elicitation_id,
+            )));
+            return;
+        };
+        if let Some(conn) = self.conns.get_mut(&target.session_id) {
+            let _ = conn.provider.submit(AgentCommand::AnswerElicitation {
+                elicitation: target.provider_id,
+                response,
+            });
+        }
+        self.resolve_pending_elicitation(&target.session_id, elicitation_id);
+        self.drain_session(&target.session_id);
+    }
+
+    fn close_session(&mut self, session_id: &str) {
+        self.conns.remove(session_id);
+        self.approvals.retain(|_, v| v.session_id != session_id);
+        self.elicitations.retain(|_, v| v.session_id != session_id);
+        let Some(session) = self.state.sessions.iter_mut().find(|s| s.id == session_id) else {
+            self.emit(RuntimeEvent::Error(RuntimeError::SessionNotFound(
+                session_id.to_owned(),
+            )));
+            return;
+        };
+        session.status = SessionStatus::Idle;
+        session.active_turn = None;
+        session.pending_approvals.clear();
+        session.pending_elicitations.clear();
+        session.updated_at = now_secs();
+        self.mark_changed();
+    }
+
+    fn set_inbox_state(&mut self, id: &str, state: InboxState) {
+        if let Some(item) = self.state.inbox.iter_mut().find(|i| i.id == id)
+            && item.state != state
+        {
+            item.state = state;
+            self.mark_changed();
+        }
+    }
+
+    fn connect_provider(
+        &self,
+        backend: Backend,
+        worktree_path: PathBuf,
+        session_id: &str,
+    ) -> std::io::Result<Box<dyn AgentProvider>> {
+        let tx = self.self_tx.clone();
+        let sid = session_id.to_owned();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = tx.send(InternalMsg::ProviderWake(sid.clone()));
+        });
+        self.factory.connect(backend, worktree_path, wake)
+    }
+
+    fn drain_session(&mut self, session_id: &str) {
+        let events = match self.conns.get_mut(session_id) {
+            Some(conn) => conn.provider.drain(),
+            None => return,
+        };
+        if events.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for event in events {
+            changed |= self.apply_agent_event(session_id, event);
+        }
+        if changed {
+            self.mark_changed();
+        }
+    }
+
+    fn apply_agent_event(&mut self, session_id: &str, event: AgentEvent) -> bool {
+        let now = now_secs();
+        match event {
+            AgentEvent::Ready { .. } => {
+                if let Some(s) = self.state.sessions.iter_mut().find(|s| s.id == session_id)
+                    && s.status == SessionStatus::Starting
+                {
+                    s.status = SessionStatus::Ready;
+                    s.updated_at = now;
+                    return true;
+                }
+                false
+            }
+            AgentEvent::SessionOpened(_, info, _, _) => {
+                if let Some(conn) = self.conns.get_mut(session_id) {
+                    conn.pending_open = false;
+                    conn.pending_resume_id = None;
+                }
+                if let Some(s) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+                    s.provider_session_id = Some(info.id);
+                    if !info.title.trim().is_empty() {
+                        s.title = info.title;
+                    }
+                    s.status = SessionStatus::Ready;
+                    s.last_error = None;
+                    s.updated_at = now;
+                    return true;
+                }
+                false
+            }
+            AgentEvent::SessionTitle(_, title) => {
+                if let Some(title) = title.filter(|t| !t.trim().is_empty())
+                    && let Some(s) = self.state.sessions.iter_mut().find(|s| s.id == session_id)
+                {
+                    s.title = title;
+                    s.updated_at = now;
+                    return true;
+                }
+                false
+            }
+            AgentEvent::TurnStarted(_, key) => {
+                if let Some(s) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+                    s.active_turn = Some(key.turn);
+                    s.status = SessionStatus::Running;
+                    s.updated_at = now;
+                    return true;
+                }
+                false
+            }
+            AgentEvent::TurnEnded(key, status) => {
+                let title = if let Some(s) =
+                    self.state.sessions.iter_mut().find(|s| s.id == session_id)
+                {
+                    if s.active_turn.as_deref() == Some(key.turn.as_str()) {
+                        s.active_turn = None;
+                    }
+                    s.last_turn_status = Some(status);
+                    s.status = if s.pending_approvals.is_empty()
+                        && s.pending_elicitations.is_empty()
+                    {
+                        SessionStatus::Ready
+                    } else {
+                        SessionStatus::WaitingInput
+                    };
+                    s.updated_at = now;
+                    s.title.clone()
+                } else {
+                    session_id.to_owned()
+                };
+                match status {
+                    TurnStatus::Completed => {
+                        self.push_inbox(
+                            InboxKind::TurnCompleted,
+                            session_id,
+                            format!("已完成：{title}"),
+                            format!("Turn {} 已完成", key.turn),
+                            None,
+                        );
+                    }
+                    TurnStatus::Failed | TurnStatus::Interrupted => {
+                        self.push_inbox(
+                            InboxKind::TurnFailed,
+                            session_id,
+                            format!("执行失败：{title}"),
+                            format!("Turn {} 状态：{status:?}", key.turn),
+                            None,
+                        );
+                    }
+                    TurnStatus::Running => {}
+                }
+                true
+            }
+            AgentEvent::Approval(approval) => {
+                let global_id = self.alloc_id();
+                self.approvals.insert(
+                    global_id,
+                    PendingRequestRef {
+                        session_id: session_id.to_owned(),
+                        provider_id: approval.id,
+                    },
+                );
+                if let Some(s) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+                    s.pending_approvals.push(global_id);
+                    s.status = SessionStatus::WaitingInput;
+                    s.updated_at = now;
+                }
+                let summary = approval
+                    .command
+                    .as_ref()
+                    .and_then(|c| c.command.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(approval.details);
+                self.push_inbox(
+                    InboxKind::ApprovalPending,
+                    session_id,
+                    "需要审批",
+                    summary,
+                    Some(global_id),
+                );
+                true
+            }
+            AgentEvent::ApprovalResolved(provider_id)
+            | AgentEvent::ApprovalExpired(provider_id) => {
+                let global_id = self
+                    .approvals
+                    .iter()
+                    .find(|(_, v)| v.session_id == session_id && v.provider_id == provider_id)
+                    .map(|(&k, _)| k);
+                if let Some(id) = global_id {
+                    self.approvals.remove(&id);
+                    self.resolve_pending_approval(session_id, id);
+                    return true;
+                }
+                false
+            }
+            AgentEvent::Elicitation(elicitation) => {
+                let global_id = self.alloc_id();
+                self.elicitations.insert(
+                    global_id,
+                    PendingRequestRef {
+                        session_id: session_id.to_owned(),
+                        provider_id: elicitation.id,
+                    },
+                );
+                if let Some(s) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+                    s.pending_elicitations.push(global_id);
+                    s.status = SessionStatus::WaitingInput;
+                    s.updated_at = now;
+                }
+                self.push_inbox(
+                    InboxKind::ElicitationPending,
+                    session_id,
+                    "等待补充信息",
+                    elicitation.message,
+                    Some(global_id),
+                );
+                true
+            }
+            AgentEvent::ElicitationResolved(provider_id)
+            | AgentEvent::ElicitationExpired(provider_id) => {
+                let global_id = self
+                    .elicitations
+                    .iter()
+                    .find(|(_, v)| v.session_id == session_id && v.provider_id == provider_id)
+                    .map(|(&k, _)| k);
+                if let Some(id) = global_id {
+                    self.elicitations.remove(&id);
+                    self.resolve_pending_elicitation(session_id, id);
+                    return true;
+                }
+                false
+            }
+            AgentEvent::Disconnected(failure) => {
+                self.conns.remove(session_id);
+                if let Some(s) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+                    s.status = SessionStatus::Disconnected;
+                    s.active_turn = None;
+                    s.last_error = Some(format!("{failure:?}"));
+                    s.updated_at = now;
+                }
+                true
+            }
+            AgentEvent::RequestFailed(_, failure) => {
+                if let Some(s) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+                    s.last_error = Some(format!("{failure:?}"));
+                    s.updated_at = now;
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn resolve_pending_approval(&mut self, session_id: &str, approval_id: u64) {
+        let connected = self.conns.contains_key(session_id);
+        if let Some(s) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+            s.pending_approvals.retain(|&id| id != approval_id);
+            Self::refresh_session_wait_status(s, connected);
+            s.updated_at = now_secs();
+        }
+        self.state.inbox.retain(|item| {
+            !(item.kind == InboxKind::ApprovalPending && item.request_id == Some(approval_id))
+        });
+        self.mark_changed();
+    }
+
+    fn resolve_pending_elicitation(&mut self, session_id: &str, elicitation_id: u64) {
+        let connected = self.conns.contains_key(session_id);
+        if let Some(s) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+            s.pending_elicitations.retain(|&id| id != elicitation_id);
+            Self::refresh_session_wait_status(s, connected);
+            s.updated_at = now_secs();
+        }
+        self.state.inbox.retain(|item| {
+            !(item.kind == InboxKind::ElicitationPending
+                && item.request_id == Some(elicitation_id))
+        });
+        self.mark_changed();
+    }
+
+fn refresh_session_wait_status(session: &mut SessionRecord, connected: bool) {
+    if session.status == SessionStatus::WaitingInput
+        && session.pending_approvals.is_empty()
+        && session.pending_elicitations.is_empty()
+    {
+        session.status = if session.active_turn.is_some() {
+            SessionStatus::Running
+        } else if connected {
+            SessionStatus::Ready
+        } else {
+            SessionStatus::Idle
+        };
+    }
+}
+
+    fn push_inbox(
+        &mut self,
+        kind: InboxKind,
+        session_id: &str,
+        title: impl Into<String>,
+        summary: impl Into<String>,
+        request_id: Option<u64>,
+    ) {
+        let id = format!("inbox-{}", self.alloc_id());
+        self.state.inbox.insert(
+            0,
+            InboxItem {
+                id,
+                kind,
+                session_id: session_id.to_owned(),
+                title: title.into(),
+                summary: summary.into(),
+                request_id,
+                state: InboxState::Unread,
+                created_at: now_secs(),
+            },
+        );
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn mark_changed(&mut self) {
+        self.dirty = true;
+        self.publish_snapshot();
+        self.emit(RuntimeEvent::StateChanged);
+    }
+
+    fn publish_snapshot(&self) {
+        let snap = RuntimeSnapshot {
+            projects: self.state.projects.clone(),
+            worktrees: self.worktrees.clone(),
+            sessions: self.state.sessions.clone(),
+            active_session: self.state.active_session.clone(),
+            inbox: self.state.inbox.clone(),
+            diff_report: self.diff_report.clone(),
+            file_diff: self.file_diff.clone(),
+            initialized: true,
+        };
+        *self
+            .snapshot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = snap;
+    }
+
+    fn persist(&mut self) {
+        let Some(path) = self.config.state_path.as_deref() else {
+            return;
+        };
+        if let Err(err) = save_state(path, &self.state) {
+            self.emit(RuntimeEvent::Error(RuntimeError::Persistence(err)));
+        }
+    }
+
+    fn emit(&self, event: RuntimeEvent) {
+        let _ = self.events_tx.send(event);
+        (self.wake)();
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::time::Duration;
+    use winc_agent::{
+        Approval, ApprovalDecision, ApprovalKind, CommandApproval, Elicitation,
+        ElicitationResponse, PermissionMode, Session, SubmitError,
+    };
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct MockProvider {
+        root: PathBuf,
+        queue: VecDeque<AgentEvent>,
+        submitted: Arc<Mutex<Vec<(PathBuf, String)>>>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    }
+
+    impl AgentProvider for MockProvider {
+        fn submit(&mut self, command: AgentCommand) -> Result<u64, SubmitError> {
+            match command {
+                AgentCommand::NewSession => {
+                    let prov_id = format!("p-{}", self.root.display());
+                    self.queue.push_back(AgentEvent::SessionOpened(
+                        1,
+                        Session {
+                            id: prov_id,
+                            cwd: self.root.clone(),
+                            title: format!("Session@{}", self.root.display()),
+                            model: None,
+                            effort: None,
+                        },
+                        Vec::new(),
+                        None,
+                    ));
+                    self.submitted
+                        .lock()
+                        .unwrap()
+                        .push((self.root.clone(), "NewSession".to_owned()));
+                    (self.wake)();
+                    Ok(1)
+                }
+                AgentCommand::Send { session, text, .. } => {
+                    self.submitted
+                        .lock()
+                        .unwrap()
+                        .push((self.root.clone(), format!("Send:{text}")));
+                    let key = TurnKey {
+                        session: session.clone(),
+                        turn: "t-1".to_owned(),
+                    };
+                    self.queue.push_back(AgentEvent::TurnStarted(Some(2), key.clone()));
+                    // 每个 MockProvider 都故意返回相同的局部 ID=1，验证运行时全局 ID 隔离。
+                    self.queue.push_back(AgentEvent::Approval(Approval {
+                        id: 1,
+                        turn: key.clone(),
+                        item: "i-1".to_owned(),
+                        kind: ApprovalKind::Command,
+                        details: "Run test".to_owned(),
+                        command: Some(CommandApproval {
+                            command: Some(format!("echo {text}")),
+                            ..Default::default()
+                        }),
+                        reviewable: true,
+                        decisions: vec![ApprovalDecision::Accept, ApprovalDecision::Decline],
+                    }));
+                    self.queue.push_back(AgentEvent::Elicitation(Elicitation {
+                        id: 1,
+                        session,
+                        message: format!("Question for {text}"),
+                        fields: Vec::new(),
+                    }));
+                    (self.wake)();
+                    Ok(2)
+                }
+                AgentCommand::Approve { approval, decision } => {
+                    self.submitted.lock().unwrap().push((
+                        self.root.clone(),
+                        format!("Approve:{approval}:{decision:?}"),
+                    ));
+                    let key = TurnKey {
+                        session: format!("p-{}", self.root.display()),
+                        turn: "t-1".to_owned(),
+                    };
+                    self.queue.push_back(AgentEvent::ApprovalResolved(approval));
+                    self.queue
+                        .push_back(AgentEvent::TurnEnded(key, TurnStatus::Completed));
+                    (self.wake)();
+                    Ok(3)
+                }
+                AgentCommand::AnswerElicitation {
+                    elicitation,
+                    response,
+                } => {
+                    self.submitted.lock().unwrap().push((
+                        self.root.clone(),
+                        format!("Elicitation:{elicitation}:{response:?}"),
+                    ));
+                    self.queue
+                        .push_back(AgentEvent::ElicitationResolved(elicitation));
+                    (self.wake)();
+                    Ok(4)
+                }
+                _ => Ok(99),
+            }
+        }
+
+        fn drain(&mut self) -> Vec<AgentEvent> {
+            self.queue.drain(..).collect()
+        }
+    }
+
+    struct MockFactory {
+        submitted: Arc<Mutex<Vec<(PathBuf, String)>>>,
+    }
+
+    impl ProviderFactory for MockFactory {
+        fn connect(
+            &self,
+            _backend: Backend,
+            root: PathBuf,
+            wake: Arc<dyn Fn() + Send + Sync>,
+        ) -> std::io::Result<Box<dyn AgentProvider>> {
+            Ok(Box::new(MockProvider {
+                root,
+                queue: VecDeque::new(),
+                submitted: Arc::clone(&self.submitted),
+                wake,
+            }))
+        }
+    }
+
+    fn wait_until(mut cond: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if cond() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for runtime condition");
+    }
+
+    #[test]
+    fn routes_concurrent_sessions_and_isolates_approval_ids_and_persists() {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let state_dir = std::env::temp_dir().join(format!(
+            "winc-ade-rt-test-{}-{seq}",
+            std::process::id()
+        ));
+        let state_path = state_dir.join("ade-state.json");
+        let submitted = Arc::new(Mutex::new(Vec::new()));
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+
+        let mut rt = InProcessTransport::start(
+            RuntimeConfig {
+                state_path: Some(state_path.clone()),
+            },
+            Arc::new(MockFactory {
+                submitted: Arc::clone(&submitted),
+            }),
+            move || {
+                wakes_cb.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+
+        rt.send(RuntimeCommand::Ping).unwrap();
+        wait_until(|| rt.drain_events().contains(&RuntimeEvent::Pong));
+
+        rt.send(RuntimeCommand::StartSession {
+            backend: Backend::Codex,
+            project_root: PathBuf::from("/repo/a"),
+            worktree_path: PathBuf::from("/repo/a"),
+            title: Some("Alpha".to_owned()),
+        })
+        .unwrap();
+        rt.send(RuntimeCommand::StartSession {
+            backend: Backend::Claude,
+            project_root: PathBuf::from("/repo/b"),
+            worktree_path: PathBuf::from("/repo/b/wt"),
+            title: Some("Beta".to_owned()),
+        })
+        .unwrap();
+
+        wait_until(|| {
+            let snap = rt.snapshot();
+            snap.sessions.len() == 2
+                && snap
+                    .sessions
+                    .iter()
+                    .all(|s| s.provider_session_id.is_some() && s.status == SessionStatus::Ready)
+        });
+
+        let snap = rt.snapshot();
+        let s1 = snap.sessions[0].id.clone();
+        let s2 = snap.sessions[1].id.clone();
+
+        rt.send(RuntimeCommand::SendPrompt {
+            session_id: s1.clone(),
+            text: "one".to_owned(),
+            model: None,
+            effort: None,
+            permissions: PermissionMode::default(),
+            plan_mode: false,
+        })
+        .unwrap();
+        rt.send(RuntimeCommand::SendPrompt {
+            session_id: s2.clone(),
+            text: "two".to_owned(),
+            model: None,
+            effort: None,
+            permissions: PermissionMode::default(),
+            plan_mode: false,
+        })
+        .unwrap();
+
+        wait_until(|| {
+            let snap = rt.snapshot();
+            snap.inbox
+                .iter()
+                .filter(|i| i.kind == InboxKind::ApprovalPending)
+                .count()
+                == 2
+                && snap
+                    .inbox
+                    .iter()
+                    .filter(|i| i.kind == InboxKind::ElicitationPending)
+                    .count()
+                    == 2
+        });
+
+        let snap = rt.snapshot();
+        let a1 = snap
+            .inbox
+            .iter()
+            .find(|i| i.kind == InboxKind::ApprovalPending && i.session_id == s1)
+            .unwrap()
+            .request_id
+            .unwrap();
+        let a2 = snap
+            .inbox
+            .iter()
+            .find(|i| i.kind == InboxKind::ApprovalPending && i.session_id == s2)
+            .unwrap()
+            .request_id
+            .unwrap();
+        assert_ne!(a1, a2, "global approval IDs must not collide");
+
+        let e1 = snap
+            .inbox
+            .iter()
+            .find(|i| i.kind == InboxKind::ElicitationPending && i.session_id == s1)
+            .unwrap()
+            .request_id
+            .unwrap();
+
+        rt.send(RuntimeCommand::RespondApproval {
+            approval_id: a1,
+            decision: ApprovalDecision::Accept,
+        })
+        .unwrap();
+        rt.send(RuntimeCommand::RespondElicitation {
+            elicitation_id: e1,
+            response: ElicitationResponse::Accept(Vec::new()),
+        })
+        .unwrap();
+
+        wait_until(|| {
+            let snap = rt.snapshot();
+            !snap.inbox.iter().any(|i| i.request_id == Some(a1))
+                && !snap.inbox.iter().any(|i| i.request_id == Some(e1))
+                && snap
+                    .inbox
+                    .iter()
+                    .any(|i| i.kind == InboxKind::TurnCompleted && i.session_id == s1)
+        });
+
+        let completed_id = rt
+            .snapshot()
+            .inbox
+            .iter()
+            .find(|i| i.kind == InboxKind::TurnCompleted && i.session_id == s1)
+            .unwrap()
+            .id
+            .clone();
+        rt.send(RuntimeCommand::MarkInboxRead {
+            id: completed_id.clone(),
+        })
+        .unwrap();
+        wait_until(|| {
+            rt.snapshot()
+                .inbox
+                .iter()
+                .find(|i| i.id == completed_id)
+                .is_some_and(|i| i.state == InboxState::Read)
+        });
+
+        assert!(wakes.load(Ordering::Relaxed) > 0);
+        rt.shutdown();
+
+        // 验证持久化后重启加载能恢复项目、会话和收件箱状态。
+        let loaded = load_state(&state_path).expect("persisted ade-state.json should load");
+        assert_eq!(loaded.projects.len(), 2);
+        assert_eq!(loaded.sessions.len(), 2);
+        assert!(loaded.sessions.iter().all(|s| s.status == SessionStatus::Idle));
+        assert!(
+            loaded
+                .inbox
+                .iter()
+                .any(|i| i.id == completed_id && i.state == InboxState::Read)
+        );
+
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+}

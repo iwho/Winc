@@ -1,0 +1,448 @@
+//! 基于 `winc-config::Json` 的 `ade-state.json` 原子持久化实现。
+//!
+//! 零新依赖复用工作区已有 JSON 读写能力，文件默认存放在 [`winc_config::state_path`]
+//! 同级目录下的 `ade-state.json`，与经典 `winc` 的 `state.json` 完全隔离。
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use winc_config::Json;
+
+use crate::types::{
+    InboxItem, InboxKind, InboxState, ProjectRecord, SessionRecord, SessionStatus, backend_from_key,
+};
+
+/// 当前 `ade-state.json` 格式版本号。
+pub const STATE_SCHEMA_VERSION: u32 = 1;
+
+/// 临时文件序号，保证同进程多次并发保存不冲突。
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 需要落盘的 ADE 运行时状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedState {
+    /// schema 版本号。
+    pub version: u32,
+    /// 已登记项目。
+    pub projects: Vec<ProjectRecord>,
+    /// 已记录会话（重启后活跃连接状态统一复位为 [`SessionStatus::Idle`]）。
+    pub sessions: Vec<SessionRecord>,
+    /// 当前激活会话 ID。
+    pub active_session: Option<String>,
+    /// 持久化收件箱条目。
+    pub inbox: Vec<InboxItem>,
+}
+
+impl Default for PersistedState {
+    fn default() -> Self {
+        Self {
+            version: STATE_SCHEMA_VERSION,
+            projects: Vec::new(),
+            sessions: Vec::new(),
+            active_session: None,
+            inbox: Vec::new(),
+        }
+    }
+}
+
+/// 返回默认的 `ade-state.json` 路径（与经典 `winc` 的 `state.json` 同级但文件名独立）。
+#[must_use]
+pub fn ade_state_path() -> Option<PathBuf> {
+    let classic = winc_config::state_path()?;
+    Some(classic.parent()?.join("ade-state.json"))
+}
+
+/// 将 [`PersistedState`] 编码为 [`Json`]。
+#[must_use]
+pub fn encode_state(state: &PersistedState) -> Json {
+    let projects = state
+        .projects
+        .iter()
+        .map(|p| {
+            Json::object([
+                ("root", Json::String(p.root.to_string_lossy().into_owned())),
+                ("name", Json::String(p.name.clone())),
+                ("lastOpenedAt", Json::Number(p.last_opened_at as f64)),
+            ])
+        })
+        .collect();
+
+    let sessions = state
+        .sessions
+        .iter()
+        .map(|s| {
+            let mut items = vec![
+                ("id", Json::String(s.id.clone())),
+                ("backend", Json::String(s.backend.key().to_owned())),
+                (
+                    "projectRoot",
+                    Json::String(s.project_root.to_string_lossy().into_owned()),
+                ),
+                (
+                    "worktreePath",
+                    Json::String(s.worktree_path.to_string_lossy().into_owned()),
+                ),
+                ("title", Json::String(s.title.clone())),
+                ("status", Json::String(s.status.as_key().to_owned())),
+                ("updatedAt", Json::Number(s.updated_at as f64)),
+            ];
+            if let Some(id) = &s.provider_session_id {
+                items.push(("providerSessionId", Json::String(id.clone())));
+            }
+            if let Some(err) = &s.last_error {
+                items.push(("lastError", Json::String(err.clone())));
+            }
+            Json::object(items)
+        })
+        .collect();
+
+    let inbox = state
+        .inbox
+        .iter()
+        .map(|i| {
+            let mut items = vec![
+                ("id", Json::String(i.id.clone())),
+                ("kind", Json::String(i.kind.as_key().to_owned())),
+                ("sessionId", Json::String(i.session_id.clone())),
+                ("title", Json::String(i.title.clone())),
+                ("summary", Json::String(i.summary.clone())),
+                ("state", Json::String(i.state.as_key().to_owned())),
+                ("createdAt", Json::Number(i.created_at as f64)),
+            ];
+            if let Some(req) = i.request_id {
+                items.push(("requestId", Json::Number(req as f64)));
+            }
+            Json::object(items)
+        })
+        .collect();
+
+    let mut root = vec![
+        ("version", Json::Number(f64::from(state.version))),
+        ("projects", Json::Array(projects)),
+        ("sessions", Json::Array(sessions)),
+        ("inbox", Json::Array(inbox)),
+    ];
+    if let Some(active) = &state.active_session {
+        root.push(("activeSession", Json::String(active.clone())));
+    }
+    Json::object(root)
+}
+
+/// 从 [`Json`] 解析 [`PersistedState`]。
+///
+/// # Errors
+///
+/// 当顶层不是对象或 JSON 结构损坏时返回错误说明。
+pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
+    if json.as_object().is_none() {
+        return Err("ade-state.json 顶层必须为 JSON 对象".to_owned());
+    }
+    let version = json
+        .get("version")
+        .and_then(Json::as_number)
+        .map_or(STATE_SCHEMA_VERSION, |n| n as u32);
+
+    let projects = json
+        .get("projects")
+        .and_then(Json::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let root = PathBuf::from(item.get("root")?.as_str()?);
+                    let name = item
+                        .get("name")
+                        .and_then(Json::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| default_name(&root));
+                    let last_opened_at = item
+                        .get("lastOpenedAt")
+                        .and_then(Json::as_number)
+                        .map_or(0, |n| n.max(0.0) as u64);
+                    Some(ProjectRecord {
+                        root,
+                        name,
+                        last_opened_at,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let sessions = json
+        .get("sessions")
+        .and_then(Json::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let id = item.get("id")?.as_str()?.to_owned();
+                    let backend = item
+                        .get("backend")
+                        .and_then(Json::as_str)
+                        .map_or_else(|| backend_from_key("codex"), backend_from_key);
+                    let project_root = PathBuf::from(item.get("projectRoot")?.as_str()?);
+                    let worktree_path = item
+                        .get("worktreePath")
+                        .and_then(Json::as_str)
+                        .map_or_else(|| project_root.clone(), PathBuf::from);
+                    let title = item
+                        .get("title")
+                        .and_then(Json::as_str)
+                        .unwrap_or("Session")
+                        .to_owned();
+                    let provider_session_id = item
+                        .get("providerSessionId")
+                        .and_then(Json::as_str)
+                        .map(str::to_owned);
+                    let last_error = item
+                        .get("lastError")
+                        .and_then(Json::as_str)
+                        .map(str::to_owned);
+                    let updated_at = item
+                        .get("updatedAt")
+                        .and_then(Json::as_number)
+                        .map_or(0, |n| n.max(0.0) as u64);
+                    let status = item
+                        .get("status")
+                        .and_then(Json::as_str)
+                        .map(SessionStatus::from_key)
+                        .map_or(SessionStatus::Idle, |s| match s {
+                            // 进程重启后不存在活跃连接，统一复位为 Idle。
+                            SessionStatus::Starting
+                            | SessionStatus::Ready
+                            | SessionStatus::Running
+                            | SessionStatus::WaitingInput => SessionStatus::Idle,
+                            other => other,
+                        });
+                    Some(SessionRecord {
+                        id,
+                        backend,
+                        provider_session_id,
+                        project_root,
+                        worktree_path,
+                        title,
+                        status,
+                        active_turn: None,
+                        last_turn_status: None,
+                        last_error,
+                        pending_approvals: Vec::new(),
+                        pending_elicitations: Vec::new(),
+                        updated_at,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let inbox = json
+        .get("inbox")
+        .and_then(Json::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let id = item.get("id")?.as_str()?.to_owned();
+                    let kind = InboxKind::from_key(item.get("kind")?.as_str()?)?;
+                    let session_id = item.get("sessionId")?.as_str()?.to_owned();
+                    let title = item
+                        .get("title")
+                        .and_then(Json::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let summary = item
+                        .get("summary")
+                        .and_then(Json::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let request_id = item
+                        .get("requestId")
+                        .and_then(Json::as_number)
+                        .map(|n| n.max(0.0) as u64);
+                    let state = item
+                        .get("state")
+                        .and_then(Json::as_str)
+                        .map_or(InboxState::Unread, InboxState::from_key);
+                    let created_at = item
+                        .get("createdAt")
+                        .and_then(Json::as_number)
+                        .map_or(0, |n| n.max(0.0) as u64);
+                    Some(InboxItem {
+                        id,
+                        kind,
+                        session_id,
+                        title,
+                        summary,
+                        request_id,
+                        state,
+                        created_at,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let active_session = json
+        .get("activeSession")
+        .and_then(Json::as_str)
+        .map(str::to_owned);
+
+    Ok(PersistedState {
+        version,
+        projects,
+        sessions,
+        active_session,
+        inbox,
+    })
+}
+
+/// 从磁盘加载状态文件；文件不存在时返回空默认状态。
+///
+/// # Errors
+///
+/// 文件无法读取或 JSON 格式错误时返回原因说明。
+pub fn load_state(path: &Path) -> Result<PersistedState, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PersistedState::default());
+        }
+        Err(err) => return Err(format!("读取 {} 失败：{err}", path.display())),
+    };
+    let json = Json::parse(&text).ok_or_else(|| format!("解析 {} 失败：无效 JSON", path.display()))?;
+    decode_state(&json)
+}
+
+/// 将状态原子写入磁盘：先写同目录临时文件并 `sync_all`，再改名覆盖目标文件。
+///
+/// # Errors
+///
+/// 目录创建、临时文件写入、落盘或原子重命名失败时返回原因说明。
+pub fn save_state(path: &Path, state: &PersistedState) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|err| format!("创建状态目录 {} 失败：{err}", parent.display()))?;
+
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp = parent.join(format!(".ade-state.{pid}.{seq}.tmp"));
+    let body = encode_state(state).write(2);
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("写入临时状态文件 {} 失败：{err}", tmp.display()));
+    }
+
+    if let Err(err) = fs::rename(&tmp, path) {
+        // Windows 上目标文件存在时 `rename` 可能失败，回退为删除后重命名前先尝试直接替换。
+        #[cfg(windows)]
+        {
+            if path.exists() {
+                let _ = fs::remove_file(path);
+                if fs::rename(&tmp, path).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("原子替换状态文件 {} 失败：{err}", path.display()));
+    }
+    Ok(())
+}
+
+/// 根据路径推导默认项目显示名。
+#[must_use]
+pub fn default_name(path: &Path) -> String {
+    path.file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winc_agent::Backend;
+
+    fn temp_file(name: &str) -> PathBuf {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir()
+            .join(format!("winc-ade-store-test-{}-{seq}", std::process::id()))
+            .join(name)
+    }
+
+    #[test]
+    fn round_trips_state_atomically_and_resets_live_status() {
+        let path = temp_file("ade-state.json");
+        let state = PersistedState {
+            version: STATE_SCHEMA_VERSION,
+            projects: vec![ProjectRecord {
+                root: PathBuf::from("/repo/demo"),
+                name: "demo".to_owned(),
+                last_opened_at: 1_700_000_000,
+            }],
+            sessions: vec![SessionRecord {
+                id: "s-1".to_owned(),
+                backend: Backend::Claude,
+                provider_session_id: Some("prov-42".to_owned()),
+                project_root: PathBuf::from("/repo/demo"),
+                worktree_path: PathBuf::from("/repo/demo.worktrees/feat"),
+                title: "Fix bug".to_owned(),
+                status: SessionStatus::Running,
+                active_turn: Some("t-1".to_owned()),
+                last_turn_status: None,
+                last_error: None,
+                pending_approvals: vec![7],
+                pending_elicitations: vec![],
+                updated_at: 1_700_000_123,
+            }],
+            active_session: Some("s-1".to_owned()),
+            inbox: vec![InboxItem {
+                id: "i-1".to_owned(),
+                kind: InboxKind::ApprovalPending,
+                session_id: "s-1".to_owned(),
+                title: "Command approval".to_owned(),
+                summary: "cargo test".to_owned(),
+                request_id: Some(7),
+                state: InboxState::Unread,
+                created_at: 1_700_000_124,
+            }],
+        };
+
+        save_state(&path, &state).expect("save should succeed");
+        let loaded = load_state(&path).expect("load should succeed");
+
+        assert_eq!(loaded.version, STATE_SCHEMA_VERSION);
+        assert_eq!(loaded.projects, state.projects);
+        assert_eq!(loaded.active_session, state.active_session);
+        assert_eq!(loaded.inbox, state.inbox);
+        assert_eq!(loaded.sessions.len(), 1);
+        assert_eq!(loaded.sessions[0].backend, Backend::Claude);
+        assert_eq!(loaded.sessions[0].status, SessionStatus::Idle);
+        assert!(loaded.sessions[0].active_turn.is_none());
+        assert!(loaded.sessions[0].pending_approvals.is_empty());
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn missing_file_returns_default_and_corrupt_json_errors() {
+        let missing = temp_file("does-not-exist.json");
+        assert_eq!(load_state(&missing).unwrap(), PersistedState::default());
+
+        let bad = temp_file("corrupt.json");
+        fs::create_dir_all(bad.parent().unwrap()).unwrap();
+        fs::write(&bad, "{not json").unwrap();
+        assert!(load_state(&bad).is_err());
+
+        let _ = fs::remove_dir_all(bad.parent().unwrap());
+    }
+}
