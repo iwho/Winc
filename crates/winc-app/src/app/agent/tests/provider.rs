@@ -1544,3 +1544,84 @@ fn status_bar_switches_to_force_retry_button_when_stalled() {
     );
     assert!(!panel.hits.iter().any(|(_, hit)| matches!(hit, Hit::Stop)));
 }
+
+#[test]
+fn restore_shell_tabs_populates_stubs_and_resumes_active_on_ready() {
+    struct TestShell;
+    impl crate::shell::ShellHost for TestShell {}
+
+    let (mut app, _) = test_panel(0);
+    app.shell = Some(Box::new(TestShell));
+    app.config.agent_enabled = Some(true);
+    app.config.agent_executable = Some("winc-nonexistent-test-cli".to_owned());
+    let worktree = app
+        .agent
+        .as_ref()
+        .and_then(|p| p.root.clone())
+        .unwrap_or_else(|| PathBuf::from("/workspace"));
+    if let Some(panel) = app.agent.as_mut() {
+        panel.root = None;
+        panel.workspace_root = None;
+        panel.selected_worktree = None;
+        panel.conversations.clear();
+        panel.parked_backends.clear();
+        panel.selected = None;
+        panel.provider = None;
+        panel.connection = Connection::Unavailable;
+    }
+
+    app.restore_shell_tabs(
+        worktree.clone(),
+        vec![
+            crate::shell::ShellSavedTab {
+                backend_key: "codex".to_owned(),
+                session_id: "codex-real-1".to_owned(),
+                title: "Restored Codex".to_owned(),
+                active: true,
+                order: 10,
+            },
+            crate::shell::ShellSavedTab {
+                backend_key: "claude".to_owned(),
+                session_id: "claude-real-2".to_owned(),
+                title: "Restored Claude".to_owned(),
+                active: false,
+                order: 20,
+            },
+        ],
+    );
+
+    let (provider, commands, _) = RecordingProvider::new();
+    {
+        let panel = app.agent.as_mut().unwrap();
+        assert_eq!(panel.backend, Backend::Codex);
+        assert_eq!(panel.selected.as_deref(), Some("codex-real-1"));
+        assert!(!panel.pending_new_session);
+        let codex_conv = panel.conversations.get("codex-real-1").expect("codex stub");
+        assert!(!codex_conv.loaded);
+        assert_eq!(codex_conv.order, 10);
+        assert_eq!(codex_conv.session.title, "Restored Codex");
+
+        let parked = panel
+            .parked_backends
+            .get(&Backend::Claude)
+            .expect("claude parked panel");
+        let claude_conv = parked.conversations.get("claude-real-2").expect("claude stub");
+        assert!(!claude_conv.loaded);
+        assert_eq!(claude_conv.order, 20);
+        assert_eq!(claude_conv.session.title, "Restored Claude");
+        assert!(panel::next_global_session_order() > 20);
+
+        panel.provider = Some(Box::new(provider));
+        panel.event(Event::Ready {
+            login_required: false,
+        });
+    }
+
+    assert!(
+        commands
+            .borrow()
+            .iter()
+            .any(|(_, cmd)| matches!(cmd, Command::Resume(id) if id == "codex-real-1")),
+        "Ready after restore_shell_tabs should resume active session ID"
+    );
+}

@@ -751,6 +751,129 @@ impl App {
         }
     }
 
+    /// 供反转控制外壳在启动或首次打开工作树时恢复持久化会话标签与真实客户端 session ID。
+    ///
+    /// 会为每个已保存标签建立未加载的占位 `Conversation`（保留原始 `order` 与 `title`），
+    /// 并对激活标签对应的后端发起连接；`Event::Ready` 到达后会自动发送 `Command::Resume(session_id)`
+    /// 拉回历史对话记录。其余标签在用户点击时再按需连接并恢复。
+    pub(in crate::app) fn restore_shell_tabs(
+        &mut self,
+        worktree: PathBuf,
+        tabs: Vec<crate::shell::ShellSavedTab>,
+    ) {
+        if !self.agent_enabled() {
+            return;
+        }
+        if tabs.is_empty() {
+            self.mount_shell_agent(worktree, None);
+            return;
+        }
+        let active_tab = tabs
+            .iter()
+            .find(|t| t.active)
+            .or_else(|| tabs.last())
+            .cloned()
+            .expect("tabs is non-empty");
+        let active_backend = backend_from_key(&active_tab.backend_key);
+
+        let same_ws = self
+            .agent
+            .as_ref()
+            .is_some_and(|p| p.workspace_root.as_ref() == Some(&worktree));
+        if !same_ws {
+            if let Some(prev_root) = self
+                .agent
+                .as_ref()
+                .and_then(|p| p.workspace_root.clone())
+                && self.agent.is_some()
+            {
+                let ctx = self.take_agent_context();
+                self.park_agent_context(prev_root, ctx);
+            }
+            self.restore_agent_context(&worktree, Some((true, active_backend)));
+        }
+
+        let panel = self.agent.get_or_insert_with(|| Box::new(Panel::new()));
+        // 若该工作树已有实时会话，不覆盖。
+        if !panel.conversations.is_empty() || !panel.parked_backends.is_empty() {
+            self.mount_shell_agent(worktree, Some(active_backend.key()));
+            return;
+        }
+        panel.backend = active_backend;
+        panel.root = Some(worktree.clone());
+        panel.workspace_root = Some(worktree.clone());
+        panel.selected_worktree = Some(worktree.clone());
+        panel.standalone = false;
+        panel.shown = true;
+        panel.pending_new_session = false;
+        panel.pending_session_order = None;
+        panel.permissions = self.state.agent_permissions;
+        panel.apply_saved_preferences(&self.state);
+
+        let mut active_set = false;
+        for tab in tabs {
+            if tab.session_id.is_empty() || tab.session_id.starts_with("__pending__:") {
+                continue;
+            }
+            let backend = backend_from_key(&tab.backend_key);
+            bump_global_session_order(tab.order);
+            let target = if backend == active_backend {
+                &mut *panel
+            } else {
+                let entry = panel.parked_backends.entry(backend).or_insert_with(|| {
+                    let mut p = Panel::new();
+                    p.backend = backend;
+                    p.root = Some(worktree.clone());
+                    p.workspace_root = Some(worktree.clone());
+                    p.selected_worktree = Some(worktree.clone());
+                    p.standalone = false;
+                    p.shown = true;
+                    Box::new(p)
+                });
+                &mut **entry
+            };
+            target.next_session_order = target.next_session_order.max(tab.order);
+            let session = winc_agent::Session {
+                id: tab.session_id.clone(),
+                cwd: worktree.clone(),
+                title: tab.title.clone(),
+                model: None,
+                effort: None,
+            };
+            let mut conv = Conversation::new(session);
+            conv.loaded = false;
+            conv.order = tab.order;
+            target.conversations.insert(tab.session_id.clone(), conv);
+            if backend == active_backend && tab.session_id == active_tab.session_id {
+                target.selected = Some(tab.session_id);
+                active_set = true;
+            } else if target.selected.is_none() {
+                target.selected = Some(tab.session_id);
+            }
+        }
+        if !active_set && panel.selected.is_none() {
+            panel.selected = panel.conversations.keys().next().cloned();
+        }
+        panel.show_tab(Tab::Chat);
+
+        if self.editor.workspace.as_ref().map(|w| w.root.as_path()) != Some(worktree.as_path()) {
+            self.register_exclude(&worktree);
+            let opened = match self.link.proxy {
+                Some(_) => self.editor.open_folder_later(&worktree),
+                None => self.editor.open_folder(&worktree),
+            };
+            if opened.is_ok() {
+                self.reset_folder_views();
+                self.watch_folder();
+                self.panels.sidebar.visible = true;
+            }
+        }
+        self.connect_agent();
+        self.focus = Focus::Agent;
+        self.reset_blink();
+        self.request_redraw();
+    }
+
     /// 供反转控制外壳在指定工作树下切换到指定后端与会话。
     pub(in crate::app) fn open_shell_session(
         &mut self,
@@ -762,7 +885,12 @@ impl App {
         if let Some(panel) = &mut self.agent {
             panel.pending_retry = None;
             panel.client_picker_open = false;
-            panel.choose(session_id);
+            panel.pending_new_session = false;
+            if panel.connection != Connection::Ready && panel.conversations.contains_key(&session_id) {
+                panel.selected = Some(session_id);
+            } else {
+                panel.choose(session_id);
+            }
         }
         self.request_redraw();
     }

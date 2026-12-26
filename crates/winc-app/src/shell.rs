@@ -110,6 +110,21 @@ pub struct ShellAgentSession {
     pub order: u64,
 }
 
+/// 持久化后交由宿主在启动或切换工作树时恢复的原生 `winc-agent` 标签记录。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellSavedTab {
+    /// 客户端后端标识（`"codex"` / `"claude"` / `"antigravity"` / `"opencode"`）。
+    pub backend_key: String,
+    /// 客户端真实会话 ID。
+    pub session_id: String,
+    /// 上次展示的标签标题。
+    pub title: String,
+    /// 是否为该工作树下的当前激活标签。
+    pub active: bool,
+    /// 全局单调顺序号。
+    pub order: u64,
+}
+
 /// 外壳请求宿主挂载/控制原生 `winc-agent` 面板的命令。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShellAgentAction {
@@ -119,6 +134,13 @@ pub enum ShellAgentAction {
         path: PathBuf,
         /// 可选后端标识（`"codex"` / `"claude"` / `"antigravity"` / `"opencode"`）。
         backend_key: Option<String>,
+    },
+    /// 恢复指定工作树下已持久化的会话标签并自动连接恢复激活会话的历史记录。
+    RestoreTabs {
+        /// 工作树根目录。
+        path: PathBuf,
+        /// 待恢复的会话标签列表。
+        tabs: Vec<ShellSavedTab>,
     },
     /// 切换到指定工作树下的某个具体会话（按需切换后端）。
     OpenSession {
@@ -232,6 +254,8 @@ pub trait ShellHost {
     fn on_folder_picked(&mut self, _ctx: &mut HostContext<'_>, _path: Option<PathBuf>) {}
     /// 宿主打开文件/Diff 时通知外壳切换右栏审阅区或全屏编辑器。
     fn on_file_opened(&mut self, _ctx: &mut HostContext<'_>, _source: ShellFileOpenSource) {}
+    /// 指针离开外壳区域（滑入原生挂载面板且未处于拖拽捕获中）时清除悬停状态。
+    fn on_pointer_leave(&mut self) {}
     /// 返回当前帧的底色矩形、拖动区、IME 光标与鼠标指针形状。
     fn frame_meta(&self, _viewport: (f32, f32)) -> FrameMeta {
         FrameMeta::default()

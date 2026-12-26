@@ -188,8 +188,24 @@ impl Link {
             return None;
         }
         let decoded = crate::app::preview::markdown::percent_decode(path);
+        let decoded = strip_windows_url_slash(&decoded);
         let path = PathBuf::from(decoded.trim_end_matches('.'));
         (!path.as_os_str().is_empty()).then_some(Self { path, line, column })
+    }
+}
+
+/// 去掉 Windows 盘符 URL 路径前多余的前导斜杠（如 `/G:/foo`、`file:///G:/foo` 解码后）。
+fn strip_windows_url_slash(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && bytes.get(3).is_none_or(|&b| b == b'/' || b == b'\\')
+    {
+        &path[1..]
+    } else {
+        path
     }
 }
 
@@ -478,6 +494,11 @@ mod tests {
         let link = Link::parse("file:///winc/src/a%20b.rs#L23-L25", true).unwrap();
         assert_eq!(link.path, Path::new("/winc/src/a b.rs"));
         assert_eq!(link.line, Some(22));
+        let link = Link::parse("/G:/code/Winc.worktrees/winc-ade/AGENTS.md", true).unwrap();
+        assert_eq!(link.path, Path::new("G:/code/Winc.worktrees/winc-ade/AGENTS.md"));
+        let link = Link::parse("file:///g%3A/code/a%20b.rs:5:2", true).unwrap();
+        assert_eq!(link.path, Path::new("g:/code/a b.rs"));
+        assert_eq!((link.line, link.column), (Some(4), Some(1)));
         assert!(Link::parse("https://example.org/src/lib.rs", true).is_none());
         assert!(Link::parse("file://host/winc/a", true).is_none());
         assert!(project_path(Path::new("/winc"), Path::new("../escape")).is_none());

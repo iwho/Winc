@@ -472,20 +472,35 @@ impl App {
                     _ => false,
                 };
             if route_to_native {
+                // 鼠标从分栏分隔条滑入原生面板（如右侧文件树 / 主工作区）时，立刻清除悬停态与 ColResize 光标。
+                if !capturing && matches!(event, WindowEvent::CursorMoved { .. }) {
+                    let had_col_resize =
+                        self.shell_meta.cursor_icon == Some(winit::window::CursorIcon::ColResize);
+                    if let Some(shell) = self.shell.as_mut() {
+                        shell.on_pointer_leave();
+                    }
+                    if had_col_resize {
+                        self.shell_meta.cursor_icon = Some(winit::window::CursorIcon::Default);
+                        if let Some(window) = &self.window.handle {
+                            window.set_cursor(winit::window::CursorIcon::Default);
+                        }
+                        self.request_redraw();
+                    }
+                }
                 self.apply_shell_layout();
             }
-            if !route_to_native
-                && self.with_shell(|shell, ctx| shell.on_window_event(ctx, &event))
-                    == Some(crate::shell::EventFlow::Handled)
-            {
+            if !route_to_native {
+                let prev_cursor = self.shell_meta.cursor_icon;
+                let flow = self.with_shell(|shell, ctx| shell.on_window_event(ctx, &event));
                 if matches!(
                     event,
                     WindowEvent::MouseInput { .. } | WindowEvent::CursorMoved { .. }
                 ) {
-                    let prev_cursor = self.shell_meta.cursor_icon;
                     self.refresh_shell_meta((self.layout.window.w, self.layout.window.h));
                     #[cfg(windows)]
-                    self.sync_window_input();
+                    if flow == Some(crate::shell::EventFlow::Handled) {
+                        self.sync_window_input();
+                    }
                     if self.shell_meta.cursor_icon != prev_cursor
                         && let Some(window) = &self.window.handle
                     {
@@ -496,7 +511,9 @@ impl App {
                         );
                     }
                 }
-                return;
+                if flow == Some(crate::shell::EventFlow::Handled) {
+                    return;
+                }
             }
         }
         match event {

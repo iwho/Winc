@@ -286,6 +286,26 @@ impl AdeLayout {
         nav_ratio: Option<f32>,
         right_ratio: Option<f32>,
     ) -> Self {
+        Self::compute_with_review_ratio(
+            bounds,
+            right_open,
+            right_mode,
+            nav_ratio,
+            right_ratio,
+            None,
+        )
+    }
+
+    /// 根据右边栏模式、常驻栏宽比例以及审阅区临时分屏比例（默认 `0.5`，即占导航栏右侧一半）计算布局。
+    #[must_use]
+    pub fn compute_with_review_ratio(
+        bounds: Rect,
+        right_open: bool,
+        right_mode: RightPaneMode,
+        nav_ratio: Option<f32>,
+        right_ratio: Option<f32>,
+        review_ratio: Option<f32>,
+    ) -> Self {
         let status_h = STATUS_HEIGHT.min(bounds.h);
         let status_bar = Rect::new(bounds.x, bounds.bottom() - status_h, bounds.w, status_h);
 
@@ -330,10 +350,14 @@ impl AdeLayout {
             }
             RightPaneMode::Review => {
                 if can_split {
-                    let main_w = (rest_w - ISLAND_GAP - side_w).max(0.0);
+                    let usable = (rest_w - ISLAND_GAP).max(0.0);
+                    let min_pane = DIFF_MIN_WIDTH.min(usable * 0.5);
+                    let rev_w = (usable * review_ratio.unwrap_or(0.5))
+                        .clamp(min_pane, (usable - min_pane).max(min_pane));
+                    let main_w = (usable - rev_w).max(0.0);
                     let main_r = Rect::new(rest_x, top, main_w, card_h);
                     let div_r = Rect::new(main_r.right(), top, ISLAND_GAP, card_h);
-                    let rev_r = Rect::new(div_r.right(), top, side_w, card_h);
+                    let rev_r = Rect::new(div_r.right(), top, rev_w, card_h);
                     (main_r, true, Some(rev_r), Some(div_r), None)
                 } else {
                     (

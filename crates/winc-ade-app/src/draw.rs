@@ -260,7 +260,7 @@ pub fn draw_shell(
             p.border.alpha(0.32),
             rev,
         );
-        let body = Rect::new(rev.x + 2.0, header.bottom(), (rev.w - 4.0).max(0.0), (rev.bottom() - header.bottom() - 2.0).max(0.0));
+        let body = Rect::new(rev.x + 4.0, header.bottom(), (rev.w - 6.0).max(0.0), (rev.bottom() - header.bottom() - 2.0).max(0.0));
         if state.mount_real_agent {
             out.editor_rect = Some(body);
         } else {
@@ -269,11 +269,12 @@ pub fn draw_shell(
     }
     if let Some(tools_rect) = layout.diff {
         if state.mount_real_agent {
-            // 与顶部窗口控制按钮（— □ ×）同一行对齐，让「文件 / 搜索 / Git」按钮紧贴右栏顶部左侧。
+            // 与顶部窗口控制按钮（— □ ×）同一行对齐，让「文件 / 搜索 / Git」按钮紧贴右栏顶部左侧；
+            // 左侧留出 4px 间距，避免与分隔条 ±2px 命中热区重叠导致拖拽抢占。
             let body = Rect::new(
-                tools_rect.x + 2.0,
+                tools_rect.x + 4.0,
                 tools_rect.y + 2.0,
-                (tools_rect.w - 4.0).max(0.0),
+                (tools_rect.w - 6.0).max(0.0),
                 (tools_rect.h - 4.0).max(0.0),
             );
             out.tools_rect = Some(body);
@@ -837,15 +838,15 @@ fn draw_nav_card(
                     let card = Rect::new(list.x + pad + 8.0, y, (inner_w - 16.0).max(0.0), card_h);
                     let header_card = Rect::new(card.x, card.y, card.w, 46.0);
                     if card.bottom() >= list.y && card.y <= list.bottom() {
-                        let hovered = header_card.contains(state.hover.0, state.hover.1);
+                        let hovered = card.contains(state.hover.0, state.hover.1);
                         if active_wt {
                             // 对齐 Orca 风格：选中工作区使用克制的中性灰底色，无强调色描边。
                             frame.rect_clipped(card, RADIUS_TAB, p.selected_inactive, list);
                         } else {
-                            // 未选中工作区保持极淡近乎透明背景，仅悬停时微弱提示。
+                            // 未选中工作区保持极淡近乎透明背景，悬停时整张卡片（含展开的会话）显示柔和灰底。
                             frame.rect_clipped(card, RADIUS_TAB, p.group_bg.alpha(0.04), list);
                             if hovered {
-                                frame.rect_clipped(header_card, RADIUS_TAB, p.hover, list);
+                                frame.rect_clipped(card, RADIUS_TAB, p.hover, list);
                             }
                         }
 
@@ -991,7 +992,7 @@ fn draw_nav_card(
                                     let srow = Rect::new(card.x + 8.0, sy, (card.w - 16.0).max(20.0), 24.0);
                                     if srow.bottom() >= list.y && srow.y <= list.bottom() {
                                         let shover = srow.contains(state.hover.0, state.hover.1);
-                                        if is_active_s {
+                                        if is_active_s || shover {
                                             frame.rect_clipped(srow, RADIUS_ROW, p.hover, list);
                                         }
                                         if s.waiting {
@@ -1062,7 +1063,7 @@ fn draw_nav_card(
                                     let srow = Rect::new(card.x + 8.0, sy, (card.w - 16.0).max(20.0), 24.0);
                                     if srow.bottom() >= list.y && srow.y <= list.bottom() {
                                         let shover = srow.contains(state.hover.0, state.hover.1);
-                                        if is_active_s {
+                                        if is_active_s || shover {
                                             frame.rect_clipped(srow, RADIUS_ROW, p.hover, list);
                                         }
                                         if s.status == SessionStatus::Running {

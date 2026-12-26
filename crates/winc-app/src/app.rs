@@ -1347,6 +1347,9 @@ impl App {
                 crate::shell::ShellAgentAction::OpenWorktree { path, backend_key } => {
                     self.mount_shell_agent(path, backend_key.as_deref());
                 }
+                crate::shell::ShellAgentAction::RestoreTabs { path, tabs } => {
+                    self.restore_shell_tabs(path, tabs);
+                }
                 crate::shell::ShellAgentAction::OpenSession {
                     path,
                     backend_key,

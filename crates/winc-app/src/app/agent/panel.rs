@@ -729,9 +729,17 @@ impl Panel {
     }
 }
 
+static GLOBAL_SESSION_ORDER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
 pub(crate) fn next_global_session_order() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    GLOBAL_SESSION_ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 推进全局会话顺序计数器至大于 `order`，确保恢复旧标签后新建标签仍排在最右侧。
+pub(crate) fn bump_global_session_order(order: u64) {
+    let next = order.saturating_add(1);
+    GLOBAL_SESSION_ORDER.fetch_max(next, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub(crate) struct SessionTabItem {

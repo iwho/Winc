@@ -15,11 +15,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use cpui_render::{Frame, Rect};
 use winc_ade_runtime::{
     Backend, ElicitationResponse, PermissionMode, RuntimeClient, RuntimeCommand, RuntimeConfig,
-    RuntimeEvent, RuntimeSnapshot, UiPreferences, ade_state_path,
+    RuntimeEvent, RuntimeSnapshot, SavedAgentTab, UiPreferences, ade_state_path, backend_from_key,
 };
 use winc_app::shell::{
-    EventFlow, FrameMeta, HostContext, ShellAgentAction, ShellFactory, ShellFileOpenSource,
-    ShellHost, ShellOptions, ShellWake,
+    EventFlow, FrameMeta, HostContext, ShellAgentAction, ShellAgentSession, ShellFactory,
+    ShellFileOpenSource, ShellHost, ShellOptions, ShellSavedTab, ShellWake,
 };
 use winc_app::ui_kit::{TextField, Unit};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
@@ -85,6 +85,11 @@ pub struct WincAdeShell {
     client_picker_open: bool,
     nav_ratio: Option<f32>,
     right_ratio: Option<f32>,
+    review_ratio: Option<f32>,
+    saved_agent_tabs: Vec<SavedAgentTab>,
+    last_persisted_tabs: Vec<SavedAgentTab>,
+    restored_worktrees: BTreeSet<PathBuf>,
+    seen_live_worktrees: BTreeSet<PathBuf>,
     dragging_divider: Option<DragDivider>,
     hover_divider: Option<DragDivider>,
     focus: FocusTarget,
@@ -151,6 +156,8 @@ impl WincAdeShell {
             .right_ratio
             .map(|r| r.clamp(MIN_PANE_RATIO, MAX_PANE_RATIO));
         let diff_open = snapshot.ui.diff_open;
+        let saved_agent_tabs = snapshot.agent_tabs.clone();
+        let last_persisted_tabs = saved_agent_tabs.clone();
         Self {
             wake,
             runtime,
@@ -177,6 +184,11 @@ impl WincAdeShell {
             client_picker_open: false,
             nav_ratio,
             right_ratio,
+            review_ratio: None,
+            saved_agent_tabs,
+            last_persisted_tabs,
+            restored_worktrees: BTreeSet::new(),
+            seen_live_worktrees: BTreeSet::new(),
             dragging_divider: None,
             hover_divider: None,
             focus: FocusTarget::None,
@@ -241,6 +253,101 @@ impl WincAdeShell {
     fn save_ui_prefs(&mut self) {
         let prefs = self.current_ui_prefs();
         let _ = self.runtime.send(RuntimeCommand::SaveUiPreferences(prefs));
+    }
+
+    fn save_agent_tabs_if_dirty(&mut self) {
+        if self.saved_agent_tabs != self.last_persisted_tabs {
+            self.last_persisted_tabs = self.saved_agent_tabs.clone();
+            let _ = self
+                .runtime
+                .send(RuntimeCommand::SaveAgentTabs(self.saved_agent_tabs.clone()));
+        }
+    }
+
+    fn open_or_restore_worktree(&mut self, wt: PathBuf) -> ShellAgentAction {
+        if self.restored_worktrees.insert(wt.clone()) {
+            let mut tabs: Vec<ShellSavedTab> = self
+                .saved_agent_tabs
+                .iter()
+                .filter(|t| t.worktree == wt)
+                .map(|t| ShellSavedTab {
+                    backend_key: t.backend.key().to_owned(),
+                    session_id: t.session_id.clone(),
+                    title: t.title.clone(),
+                    active: t.active,
+                    order: t.order,
+                })
+                .collect();
+            tabs.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.session_id.cmp(&b.session_id)));
+            if !tabs.is_empty() {
+                return ShellAgentAction::RestoreTabs { path: wt, tabs };
+            }
+        }
+        ShellAgentAction::OpenWorktree {
+            path: wt,
+            backend_key: None,
+        }
+    }
+
+    fn sync_agent_tabs(&mut self, live: &[ShellAgentSession]) {
+        let mut live_by_wt: BTreeMap<PathBuf, Vec<SavedAgentTab>> = BTreeMap::new();
+        for s in live {
+            if s.id.is_empty() || s.id.starts_with("__pending__:") {
+                continue;
+            }
+            live_by_wt
+                .entry(s.worktree.clone())
+                .or_default()
+                .push(SavedAgentTab {
+                    worktree: s.worktree.clone(),
+                    backend: backend_from_key(s.backend_key),
+                    session_id: s.id.clone(),
+                    title: s.title.clone(),
+                    active: s.active,
+                    order: s.order,
+                });
+        }
+        for wt in live_by_wt.keys() {
+            self.seen_live_worktrees.insert(wt.clone());
+            self.restored_worktrees.insert(wt.clone());
+        }
+        // 只更新本进程已出现过真实会话的工作树，避免尚未访问的工作树持久化记录被清空。
+        let mut next: Vec<SavedAgentTab> = self
+            .saved_agent_tabs
+            .iter()
+            .filter(|t| !self.seen_live_worktrees.contains(&t.worktree))
+            .cloned()
+            .collect();
+        for (_wt, mut items) in live_by_wt {
+            items.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.session_id.cmp(&b.session_id)));
+            next.extend(items);
+        }
+        next.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.session_id.cmp(&b.session_id)));
+        if next != self.saved_agent_tabs {
+            self.saved_agent_tabs = next;
+            self.save_agent_tabs_if_dirty();
+        }
+    }
+
+    fn build_display_sessions(&self, live: &[ShellAgentSession]) -> Vec<ShellAgentSession> {
+        let mut out = live.to_vec();
+        for saved in &self.saved_agent_tabs {
+            if self.seen_live_worktrees.contains(&saved.worktree) {
+                continue;
+            }
+            out.push(ShellAgentSession {
+                worktree: saved.worktree.clone(),
+                backend_key: saved.backend.key(),
+                id: saved.session_id.clone(),
+                title: saved.title.clone(),
+                active: saved.active,
+                running: false,
+                waiting: false,
+                failed: false,
+                order: saved.order,
+            });
+        }
+        out
     }
 
     fn save_visible_worktrees(&mut self, repo: &PathBuf) {
@@ -551,6 +658,7 @@ impl WincAdeShell {
             }
             HitTarget::CloseReview => {
                 self.right_mode = RightPaneMode::Tools;
+                self.review_ratio = None;
                 self.diff_open = true;
                 self.save_ui_prefs();
             }
@@ -563,10 +671,7 @@ impl WincAdeShell {
                 if view == MainView::Inbox {
                     ctx.actions.agent_action = Some(ShellAgentAction::Hide);
                 } else if let Some(wt) = self.selected_worktree.clone() {
-                    ctx.actions.agent_action = Some(ShellAgentAction::OpenWorktree {
-                        path: wt,
-                        backend_key: None,
-                    });
+                    ctx.actions.agent_action = Some(self.open_or_restore_worktree(wt));
                 }
             }
             HitTarget::ToggleProject(root) => {
@@ -634,31 +739,8 @@ impl WincAdeShell {
                 self.save_visible_worktrees(&repo);
                 self.save_ui_prefs();
                 self.view = MainView::Session;
-                // 若目标工作区没有任何会话，默认用第一个 Agent 客户端（Codex）自动创建会话 Tab。
-                let existing = self
-                    .snapshot
-                    .sessions
-                    .iter()
-                    .find(|s| s.worktree_path == path)
-                    .map(|s| s.id.clone());
-                if let Some(session_id) = existing {
-                    self.send_cmd(RuntimeCommand::ResumeSession { session_id }, ctx);
-                } else {
-                    self.send_cmd(
-                        RuntimeCommand::StartSession {
-                            backend: Backend::Codex,
-                            project_root: repo,
-                            worktree_path: path.clone(),
-                            title: None,
-                        },
-                        ctx,
-                    );
-                }
                 self.focus = FocusTarget::None;
-                ctx.actions.agent_action = Some(ShellAgentAction::OpenWorktree {
-                    path: path.clone(),
-                    backend_key: None,
-                });
+                ctx.actions.agent_action = Some(self.open_or_restore_worktree(path.clone()));
                 self.send_cmd(
                     RuntimeCommand::LoadDiffFiles {
                         root: path,
@@ -719,11 +801,22 @@ impl WincAdeShell {
                 self.selected_worktree = Some(worktree.clone());
                 self.view = MainView::Session;
                 self.focus = FocusTarget::None;
-                ctx.actions.agent_action = Some(ShellAgentAction::OpenSession {
-                    path: worktree.clone(),
-                    backend_key,
-                    session_id,
-                });
+                if !self.restored_worktrees.contains(&worktree) {
+                    for tab in &mut self.saved_agent_tabs {
+                        if tab.worktree == worktree {
+                            tab.active = tab.session_id == session_id
+                                && tab.backend.key() == backend_key;
+                        }
+                    }
+                    self.save_agent_tabs_if_dirty();
+                    ctx.actions.agent_action = Some(self.open_or_restore_worktree(worktree.clone()));
+                } else {
+                    ctx.actions.agent_action = Some(ShellAgentAction::OpenSession {
+                        path: worktree.clone(),
+                        backend_key,
+                        session_id,
+                    });
+                }
                 self.send_cmd(
                     RuntimeCommand::LoadDiffFiles {
                         root: worktree,
@@ -737,6 +830,15 @@ impl WincAdeShell {
                 backend_key,
                 session_id,
             } => {
+                let prev_len = self.saved_agent_tabs.len();
+                self.saved_agent_tabs.retain(|t| {
+                    !(t.worktree == worktree
+                        && t.backend.key() == backend_key
+                        && t.session_id == session_id)
+                });
+                if self.saved_agent_tabs.len() != prev_len {
+                    self.save_agent_tabs_if_dirty();
+                }
                 ctx.actions.agent_action = Some(ShellAgentAction::CloseSession {
                     path: worktree,
                     backend_key,
@@ -1056,10 +1158,7 @@ impl ShellHost for WincAdeShell {
             .clone()
             .or_else(|| self.selected_project.clone())
         {
-            ctx.actions.agent_action = Some(ShellAgentAction::OpenWorktree {
-                path: root.clone(),
-                backend_key: None,
-            });
+            ctx.actions.agent_action = Some(self.open_or_restore_worktree(root.clone()));
             self.send_cmd(
                 RuntimeCommand::LoadDiffFiles {
                     root,
@@ -1080,11 +1179,15 @@ impl ShellHost for WincAdeShell {
     }
 
     fn on_file_opened(&mut self, ctx: &mut HostContext<'_>, source: ShellFileOpenSource) {
-        self.diff_open = true;
-        self.right_mode = match source {
+        let next_mode = match source {
             ShellFileOpenSource::Agent => RightPaneMode::Review,
             ShellFileOpenSource::Tools => RightPaneMode::FullscreenEditor,
         };
+        if next_mode == RightPaneMode::Review && self.right_mode != RightPaneMode::Review {
+            self.review_ratio = None;
+        }
+        self.diff_open = true;
+        self.right_mode = next_mode;
         if self.right_mode == RightPaneMode::FullscreenEditor {
             ctx.actions.agent_action = Some(ShellAgentAction::Blur);
         }
@@ -1139,24 +1242,34 @@ impl ShellHost for WincAdeShell {
                 self.hover = (x, y);
                 if let Some(div) = self.dragging_divider {
                     let inner_w = (self.last_layout.bounds.w - winc_theme::ISLAND_MARGIN * 2.0).max(1.0);
+                    let half_gap = winc_theme::ISLAND_GAP * 0.5;
                     match div {
                         DragDivider::Nav => {
-                            let new_w = (x - self.last_layout.nav.x).clamp(NAV_MIN_WIDTH, NAV_MAX_WIDTH);
+                            let new_w = (x - half_gap - self.last_layout.nav.x).clamp(NAV_MIN_WIDTH, NAV_MAX_WIDTH);
                             self.nav_ratio = Some((new_w / inner_w).clamp(MIN_PANE_RATIO, MAX_PANE_RATIO));
                         }
                         DragDivider::Diff => {
                             let right_edge = self.last_layout.bounds.right() - winc_theme::ISLAND_MARGIN;
-                            let new_w = (right_edge - x).clamp(DIFF_MIN_WIDTH, DIFF_MAX_WIDTH);
-                            self.right_ratio = Some((new_w / inner_w).clamp(MIN_PANE_RATIO, MAX_PANE_RATIO));
+                            if self.right_mode == RightPaneMode::Review {
+                                let rest_w = (right_edge - (self.last_layout.nav.right() + winc_theme::ISLAND_GAP)).max(1.0);
+                                let usable = (rest_w - winc_theme::ISLAND_GAP).max(1.0);
+                                let min_pane = DIFF_MIN_WIDTH.min(usable * 0.5);
+                                let new_w = (right_edge - (x + half_gap)).clamp(min_pane, (usable - min_pane).max(min_pane));
+                                self.review_ratio = Some((new_w / usable).clamp(0.15, 0.85));
+                            } else {
+                                let new_w = (right_edge - (x + half_gap)).clamp(DIFF_MIN_WIDTH, DIFF_MAX_WIDTH);
+                                self.right_ratio = Some((new_w / inner_w).clamp(MIN_PANE_RATIO, MAX_PANE_RATIO));
+                            }
                         }
                     }
                     // 立即同步几何与原生面板区域，避免快速拖动时上一帧边界滞后。
-                    let layout = AdeLayout::compute_with_mode(
+                    let layout = AdeLayout::compute_with_review_ratio(
                         self.last_layout.bounds,
                         self.diff_open,
                         self.right_mode,
                         self.nav_ratio,
                         self.right_ratio,
+                        self.review_ratio,
                     );
                     self.last_layout = layout;
                     self.last_agent_rect = (layout.main_visible
@@ -1165,16 +1278,19 @@ impl ShellHost for WincAdeShell {
                     .then(|| layout.main.inset(6.0, 6.0));
                     self.last_editor_rect = layout.review.map(|rev| {
                         let hh = 30.0_f32.min(rev.h);
-                        Rect::new(rev.x + 2.0, rev.y + hh, (rev.w - 4.0).max(0.0), (rev.h - hh - 2.0).max(0.0))
+                        Rect::new(rev.x + 4.0, rev.y + hh, (rev.w - 6.0).max(0.0), (rev.h - hh - 2.0).max(0.0))
                     });
                     self.last_tools_rect = layout.diff.map(|tr| {
-                        Rect::new(tr.x + 2.0, tr.y + 2.0, (tr.w - 4.0).max(0.0), (tr.h - 4.0).max(0.0))
+                        Rect::new(tr.x + 4.0, tr.y + 2.0, (tr.w - 6.0).max(0.0), (tr.h - 4.0).max(0.0))
                     });
                     ctx.actions.request_redraw = true;
                     return EventFlow::Handled;
                 }
+                let prev_divider = self.hover_divider;
                 self.hover_divider = self.last_layout.divider_at(x, y);
-                ctx.actions.request_redraw = true;
+                if self.hover_divider != prev_divider {
+                    ctx.actions.request_redraw = true;
+                }
                 EventFlow::PassToHost
             }
             WindowEvent::MouseInput {
@@ -1207,8 +1323,10 @@ impl ShellHost for WincAdeShell {
                 button: MouseButton::Left,
                 ..
             } => {
-                if self.dragging_divider.take().is_some() {
-                    self.save_ui_prefs();
+                if let Some(div) = self.dragging_divider.take() {
+                    if div == DragDivider::Nav || self.right_mode != RightPaneMode::Review {
+                        self.save_ui_prefs();
+                    }
                     ctx.actions.request_redraw = true;
                     return EventFlow::Handled;
                 }
@@ -1242,7 +1360,21 @@ impl ShellHost for WincAdeShell {
                 }
                 EventFlow::Handled
             }
+            WindowEvent::CursorLeft { .. } => {
+                if self.dragging_divider.is_none() && (self.hover_divider.take().is_some() || self.hover != (-1.0, -1.0)) {
+                    self.hover = (-1.0, -1.0);
+                    ctx.actions.request_redraw = true;
+                }
+                EventFlow::PassToHost
+            }
             _ => EventFlow::PassToHost,
+        }
+    }
+
+    fn on_pointer_leave(&mut self) {
+        if self.dragging_divider.is_none() {
+            self.hover_divider = None;
+            self.hover = (-1.0, -1.0);
         }
     }
 
@@ -1293,12 +1425,15 @@ impl ShellHost for WincAdeShell {
         self.scale_factor = ctx.scale_factor;
         self.last_frame_bg = ctx.palette.frame_bg;
 
-        let layout = AdeLayout::compute_with_mode(
+        self.sync_agent_tabs(ctx.agent_sessions);
+        let display_sessions = self.build_display_sessions(ctx.agent_sessions);
+        let layout = AdeLayout::compute_with_review_ratio(
             bounds,
             self.diff_open,
             self.right_mode,
             self.nav_ratio,
             self.right_ratio,
+            self.review_ratio,
         );
         self.last_layout = layout;
         let state = DrawState {
@@ -1338,7 +1473,7 @@ impl ShellHost for WincAdeShell {
             active_divider: self.dragging_divider.or(self.hover_divider),
             mount_real_agent: true,
             right_mode: self.right_mode,
-            agent_sessions: ctx.agent_sessions,
+            agent_sessions: &display_sessions,
             now_secs: now_secs(),
         };
         let out = draw::draw_shell(frame, ctx.palette, ctx.fonts, &state);
@@ -1359,6 +1494,7 @@ impl ShellHost for WincAdeShell {
 
     fn on_exit(&mut self) {
         self.save_ui_prefs();
+        self.save_agent_tabs_if_dirty();
         self.runtime.shutdown();
     }
 }
@@ -1428,10 +1564,29 @@ mod tests {
         assert!((custom.nav.w / custom_total - 0.18).abs() < 0.01);
         assert!((custom_r.w / custom_total - 0.22).abs() < 0.01);
 
-        let review = AdeLayout::compute_with_mode(bounds, true, RightPaneMode::Review, None, None);
+        let review = AdeLayout::compute_with_mode(bounds, true, RightPaneMode::Review, None, Some(0.22));
         assert!(review.main_visible);
-        assert!(review.review.is_some());
+        let rev_r = review.review.expect("review mode shows review pane");
         assert!(review.diff.is_none());
+        // 审阅区默认与主工作区平分导航栏右侧空间（忽略常驻 right_ratio）。
+        assert!((review.main.w - rev_r.w).abs() < 0.5);
+
+        let restored = AdeLayout::compute_with_mode(bounds, true, RightPaneMode::Tools, None, Some(0.22));
+        let restored_r = restored.diff.expect("closing review restores tools pane");
+        let restored_total = restored.nav.w + restored.main.w + restored_r.w;
+        assert!((restored_r.w / restored_total - 0.22).abs() < 0.01);
+
+        let dragged_review = AdeLayout::compute_with_review_ratio(
+            bounds,
+            true,
+            RightPaneMode::Review,
+            None,
+            Some(0.22),
+            Some(0.35),
+        );
+        let dragged_r = dragged_review.review.expect("custom review split");
+        let usable = dragged_review.main.w + dragged_r.w;
+        assert!((dragged_r.w / usable - 0.35).abs() < 0.01);
 
         let full = AdeLayout::compute_with_mode(
             bounds,

@@ -70,8 +70,12 @@ Phase 2 extends `ShellHost` / `HostContext` / `HostActions` with:
 - `ShellClipboard`: lazy `get_text` / `set_text` access used only on copy/paste.
 - `ShellAgentSession`: read-only summary of mounted and parked `winc-agent`
   sessions passed to the shell so the left navigation island stays in sync.
-- `ShellAgentAction`: `OpenWorktree`, `OpenSession`, `CloseSession`,
-  `NewSession`, `Hide`, and `Blur`.
+- `ShellAgentAction`: `OpenWorktree`, `RestoreTabs`, `OpenSession`,
+  `CloseSession`, `NewSession`, `Hide`, and `Blur`. Real open `winc-agent` tabs
+  (with provider `sessionId`, `backend`, `worktree`, `title`, `active`, `order`)
+  are persisted in `ade-state.json` under `agentTabs`; on restart or first
+  visit, `restore_shell_tabs` populates unloaded stubs and auto-resumes the
+  active session's transcript via `Command::Resume`.
 - `ShellFileOpenSource` (`Agent`, `Tools`) and `ShellHost::on_file_opened`:
   automatically transitions `RightPaneMode` when opening a file/diff.
 - `FrameMeta`: `agent_rect`, `editor_rect`, `tools_rect`, and
@@ -105,9 +109,13 @@ Phase 2 extends `ShellHost` / `HostContext` / `HostActions` with:
     aligned with window controls and no project-switcher chevron).
   - **`Review`** (entered when clicking a file/diff in `main`): `nav` + `main` +
     `review` (editor/diff/preview with `×` close button); `tools` hidden.
+    `review` and `main` split the space right of `nav` **`50% / 50%`** by
+    default (dragging adjusts a transient `review_ratio` without overwriting
+    `rightRatio`).
   - **`FullscreenEditor`** (entered when clicking a file in `tools`): `nav` +
     `review` + `tools`; `main` hidden for full-featured editing.
-  - Closing `review` returns to `Tools` and restores `main`.
+  - Closing `review` returns to `Tools`, restores `main`, and brings back the
+    previous `rightRatio` width.
   - Default column ratios are **`15% : 70% : 15%`** (`navRatio` / `rightRatio`
     in `ade-state.json`); dragged ratios are persisted and restored across
     launches and window resizes.

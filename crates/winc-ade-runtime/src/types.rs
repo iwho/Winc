@@ -401,6 +401,23 @@ impl Default for UiPreferences {
     }
 }
 
+/// 持久化保存的原生 `winc-agent` 会话标签快照（关联真实客户端 session ID）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedAgentTab {
+    /// 所属工作树根目录。
+    pub worktree: PathBuf,
+    /// 客户端后端。
+    pub backend: Backend,
+    /// 客户端真实会话 ID（不含 `__pending__:` 占位标签）。
+    pub session_id: String,
+    /// 上次展示的标签标题。
+    pub title: String,
+    /// 是否为该工作树下当前激活的标签。
+    pub active: bool,
+    /// 全局单调顺序号（用于恢复 Tab 排列顺序）。
+    pub order: u64,
+}
+
 /// 界面可即时拉取的只读运行时快照。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RuntimeSnapshot {
@@ -412,6 +429,8 @@ pub struct RuntimeSnapshot {
     pub visible_worktrees: BTreeMap<PathBuf, Vec<PathBuf>>,
     /// 已保存的界面分栏与选中偏好。
     pub ui: UiPreferences,
+    /// 已打开的原生 `winc-agent` 会话标签快照（关联真实客户端 session ID）。
+    pub agent_tabs: Vec<SavedAgentTab>,
     /// 全部会话记录（按更新顺序或创建顺序排列）。
     pub sessions: Vec<SessionRecord>,
     /// 当前激活会话 ID。
@@ -571,6 +590,8 @@ pub enum RuntimeCommand {
     },
     /// 保存界面分栏宽度、Diff 开关及选中项目/工作树偏好。
     SaveUiPreferences(UiPreferences),
+    /// 保存已打开的原生 `winc-agent` 会话标签列表（关联真实客户端 session ID）。
+    SaveAgentTabs(Vec<SavedAgentTab>),
     /// 优雅停止运行时并落盘状态。
     Shutdown,
 }

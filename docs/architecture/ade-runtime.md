@@ -50,8 +50,9 @@ wake callback (`ShellWake::wake` in `winc-ade-app`).
   place.
 - Schema version is stored in `version` (`STATE_SCHEMA_VERSION = 1`).
 - Persists `projects`, `visibleWorktrees`, `ui` (`selectedProject`,
-  `selectedWorktree`, `navRatio`, `rightRatio`, `diffOpen`), `sessions`,
-  `activeSession`, and `inbox`.
+  `selectedWorktree`, `navRatio`, `rightRatio`, `diffOpen`), `agentTabs`
+  (real `winc-agent` tab `sessionId`, `backend`, `worktree`, `title`, `active`,
+  `order`), `sessions`, `activeSession`, and `inbox`.
 - `InProcessTransport::start` waits on a one-shot readiness channel until the
   initial snapshot is loaded and published so the first UI frame restores saved
   state synchronously.

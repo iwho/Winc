@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use winc_config::Json;
 
 use crate::types::{
-    InboxItem, InboxKind, InboxState, ProjectRecord, SessionRecord, SessionStatus, UiPreferences,
-    backend_from_key,
+    InboxItem, InboxKind, InboxState, ProjectRecord, SavedAgentTab, SessionRecord, SessionStatus,
+    UiPreferences, backend_from_key,
 };
 
 /// 当前 `ade-state.json` 格式版本号。
@@ -33,6 +33,8 @@ pub struct PersistedState {
     pub visible_worktrees: BTreeMap<PathBuf, Vec<PathBuf>>,
     /// 界面分栏宽度、显隐与上次选中项目/工作树偏好。
     pub ui: UiPreferences,
+    /// 已打开的原生 `winc-agent` 会话标签快照（关联真实客户端 session ID）。
+    pub agent_tabs: Vec<SavedAgentTab>,
     /// 已记录会话（重启后活跃连接状态统一复位为 [`SessionStatus::Idle`]）。
     pub sessions: Vec<SessionRecord>,
     /// 当前激活会话 ID。
@@ -48,6 +50,7 @@ impl Default for PersistedState {
             projects: Vec::new(),
             visible_worktrees: BTreeMap::new(),
             ui: UiPreferences::default(),
+            agent_tabs: Vec::new(),
             sessions: Vec::new(),
             active_session: None,
             inbox: Vec::new(),
@@ -153,11 +156,27 @@ pub fn encode_state(state: &PersistedState) -> Json {
         ui_items.push(("rightRatio", Json::Number(f64::from(rr))));
     }
 
+    let agent_tabs: Vec<Json> = state
+        .agent_tabs
+        .iter()
+        .map(|t| {
+            Json::object(vec![
+                ("worktree", Json::String(t.worktree.to_string_lossy().into_owned())),
+                ("backend", Json::String(t.backend.key().to_owned())),
+                ("sessionId", Json::String(t.session_id.clone())),
+                ("title", Json::String(t.title.clone())),
+                ("active", Json::Bool(t.active)),
+                ("order", Json::Number(t.order as f64)),
+            ])
+        })
+        .collect();
+
     let mut root = vec![
         ("version", Json::Number(f64::from(state.version))),
         ("projects", Json::Array(projects)),
         ("visibleWorktrees", Json::object(visible_wt)),
         ("ui", Json::object(ui_items)),
+        ("agentTabs", Json::Array(agent_tabs)),
         ("sessions", Json::Array(sessions)),
         ("inbox", Json::Array(inbox)),
     ];
@@ -364,6 +383,48 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
         })
         .unwrap_or_default();
 
+    let agent_tabs = json
+        .get("agentTabs")
+        .and_then(Json::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let worktree = item.get("worktree").and_then(Json::as_str)?;
+                    let backend = item
+                        .get("backend")
+                        .and_then(Json::as_str)
+                        .map(backend_from_key)
+                        .unwrap_or(winc_agent::Backend::Codex);
+                    let session_id = item.get("sessionId").and_then(Json::as_str)?;
+                    if session_id.is_empty() || session_id.starts_with("__pending__:") {
+                        return None;
+                    }
+                    let title = item
+                        .get("title")
+                        .and_then(Json::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let active = item
+                        .get("active")
+                        .and_then(Json::as_bool)
+                        .unwrap_or(false);
+                    let order = item
+                        .get("order")
+                        .and_then(Json::as_number)
+                        .map_or(0, |n| n.max(0.0) as u64);
+                    Some(SavedAgentTab {
+                        worktree: PathBuf::from(worktree),
+                        backend,
+                        session_id: session_id.to_owned(),
+                        title,
+                        active,
+                        order,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     let active_session = json
         .get("activeSession")
         .and_then(Json::as_str)
@@ -374,6 +435,7 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
         projects,
         visible_worktrees,
         ui,
+        agent_tabs,
         sessions,
         active_session,
         inbox,
@@ -480,6 +542,14 @@ mod tests {
                 right_ratio: Some(0.22),
                 ..UiPreferences::default()
             },
+            agent_tabs: vec![SavedAgentTab {
+                worktree: PathBuf::from("/repo/demo.worktrees/feat"),
+                backend: Backend::Codex,
+                session_id: "01a2b155-real-id".to_owned(),
+                title: "Fix bug".to_owned(),
+                active: true,
+                order: 7,
+            }],
             sessions: vec![SessionRecord {
                 id: "s-1".to_owned(),
                 backend: Backend::Claude,
@@ -515,6 +585,7 @@ mod tests {
         assert_eq!(loaded.projects, state.projects);
         assert_eq!(loaded.ui.nav_ratio, Some(0.18));
         assert_eq!(loaded.ui.right_ratio, Some(0.22));
+        assert_eq!(loaded.agent_tabs, state.agent_tabs);
         assert_eq!(loaded.active_session, state.active_session);
         assert_eq!(loaded.inbox, state.inbox);
         assert_eq!(loaded.sessions.len(), 1);

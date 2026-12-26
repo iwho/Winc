@@ -490,6 +490,11 @@ impl Engine {
                 self.dirty = true;
                 self.publish_snapshot();
             }
+            RuntimeCommand::SaveAgentTabs(tabs) => {
+                self.state.agent_tabs = tabs;
+                self.dirty = true;
+                self.publish_snapshot();
+            }
             RuntimeCommand::Shutdown => {
                 self.shutdown_all();
             }
@@ -1230,6 +1235,7 @@ fn refresh_session_wait_status(session: &mut SessionRecord, connected: bool) {
             worktrees: self.worktrees.clone(),
             visible_worktrees: self.state.visible_worktrees.clone(),
             ui: self.state.ui.clone(),
+            agent_tabs: self.state.agent_tabs.clone(),
             sessions: self.state.sessions.clone(),
             active_session: self.state.active_session.clone(),
             inbox: self.state.inbox.clone(),
