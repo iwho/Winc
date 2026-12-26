@@ -3935,7 +3935,6 @@ dependencies = [
  "winc-config",
  "winc-core",
  "winc-editor",
- "winc-version",
 ]
 
 [[package]]
