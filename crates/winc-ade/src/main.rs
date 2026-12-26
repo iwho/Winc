@@ -4,6 +4,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
+#[allow(unsafe_code)] // 仅 CLI 子命令按需附加父控制台，保持 GUI 启动无黑框
 fn attach_parent_console() {
     const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
     #[link(name = "kernel32")]
