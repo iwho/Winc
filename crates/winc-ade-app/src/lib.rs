@@ -340,6 +340,31 @@ fn unread_worktrees<'a>(
     unread
 }
 
+fn unread_bots<'a>(
+    viewed: &mut BTreeMap<String, Instant>,
+    sessions: &'a [ShellAgentSession],
+    active_bot_id: Option<&str>,
+) -> BTreeSet<&'a str> {
+    let mut unread = BTreeSet::new();
+    for session in sessions {
+        let Some(bot_id) = session.bot_id.as_deref() else {
+            continue;
+        };
+        let Some(done) = session.completed_at else {
+            continue;
+        };
+        if viewed.get(bot_id).is_some_and(|seen| *seen >= done) {
+            continue;
+        }
+        if active_bot_id == Some(bot_id) {
+            viewed.insert(bot_id.to_owned(), done);
+        } else {
+            unread.insert(bot_id);
+        }
+    }
+    unread
+}
+
 fn bot_entry_from_record(rec: &BotRecord) -> BotEntry {
     let preview = if rec.system_prompt.trim().is_empty() {
         format!("默认客户端：{}", rec.backend.name())
@@ -440,6 +465,7 @@ pub struct WincAdeShell {
     restored_worktrees: BTreeSet<PathBuf>,
     seen_live_worktrees: BTreeSet<PathBuf>,
     viewed_completions: BTreeMap<PathBuf, Instant>,
+    viewed_bot_completions: BTreeMap<String, Instant>,
     dragging_divider: Option<DragDivider>,
     hover_divider: Option<DragDivider>,
     focus: FocusTarget,
@@ -655,6 +681,7 @@ impl WincAdeShell {
             restored_worktrees: BTreeSet::new(),
             seen_live_worktrees: BTreeSet::new(),
             viewed_completions: BTreeMap::new(),
+            viewed_bot_completions: BTreeMap::new(),
             dragging_divider: None,
             hover_divider: None,
             focus: FocusTarget::None,
@@ -2741,6 +2768,19 @@ impl ShellHost for WincAdeShell {
             ctx.agent_sessions,
             active_worktree,
         );
+        let active_bot_id = (self.view == MainView::Session)
+            .then(|| {
+                ctx.agent_sessions
+                    .iter()
+                    .find(|s| s.active && s.bot_id.is_some())
+                    .and_then(|s| s.bot_id.as_deref())
+            })
+            .flatten();
+        let unread_bot_ids = unread_bots(
+            &mut self.viewed_bot_completions,
+            ctx.agent_sessions,
+            active_bot_id,
+        );
         let layout = AdeLayout::compute_with_bottom_cut(
             bounds,
             self.diff_open,
@@ -2831,6 +2871,7 @@ impl ShellHost for WincAdeShell {
             git: &ctx.git,
             agent_sessions: &display_sessions,
             unread_worktrees: &unread,
+            unread_bots: &unread_bot_ids,
             active_worktree,
             agent_quotas: &self.last_quota_snapshots,
             quota_popover_open: self.quota_popover_open,
@@ -3494,6 +3535,43 @@ mod tests {
         assert!(unread_worktrees(&mut seen, &tabs, None).contains(path));
         tabs[0].bot_id = Some("bot".into());
         assert!(unread_worktrees(&mut seen, &tabs, None).is_empty());
+    }
+
+    #[test]
+    fn bot_completion_stays_until_visited_and_rearms() {
+        let done = Instant::now();
+        let mut seen = BTreeMap::new();
+        let mut tabs = [ShellAgentSession {
+            worktree: PathBuf::from("shared"),
+            bot_id: None,
+            dispatch_id: None,
+            backend_key: "codex",
+            id: "thread".into(),
+            title: String::new(),
+            active: false,
+            selected_in_worktree: false,
+            running: false,
+            waiting: false,
+            failed: false,
+            error_code: None,
+            retry_at: None,
+            order: 1,
+            completed_at: Some(done),
+        }];
+        // 普通 worktree 会话（bot_id: None）不进入 unread_bots
+        assert!(unread_bots(&mut seen, &tabs, None).is_empty());
+
+        // 非活跃 Bot 完成进入未读
+        tabs[0].bot_id = Some("bot-1".into());
+        assert!(unread_bots(&mut seen, &tabs, None).contains("bot-1"));
+        // 切换到其他 Bot 仍保持未读
+        assert!(unread_bots(&mut seen, &tabs, Some("bot-2")).contains("bot-1"));
+        // 切到该 Bot 清除未读
+        assert!(unread_bots(&mut seen, &tabs, Some("bot-1")).is_empty());
+        assert!(unread_bots(&mut seen, &tabs, None).is_empty());
+        // 再次有更新的 completed_at 重新进入未读
+        tabs[0].completed_at = Some(done + Duration::from_secs(1));
+        assert!(unread_bots(&mut seen, &tabs, None).contains("bot-1"));
     }
 
     #[test]
