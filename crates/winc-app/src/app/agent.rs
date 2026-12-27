@@ -94,6 +94,18 @@ pub(crate) struct AgentNotification {
     pub(crate) backend: Backend,
 }
 
+/// Sidebar status ordered by which task needs attention first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ProjectAgentState {
+    #[default]
+    Idle,
+    Completed,
+    Failed,
+    Running,
+    Input,
+    Approval,
+}
+
 /// 一个工作树停放期间保留的 Agent 界面。
 ///
 /// 面板中的会话、草稿和审批保持原样；非活动且空闲一段时间后的 provider 会被释放，正在执行的
@@ -155,6 +167,21 @@ impl WorktreeAgentContext {
 }
 
 impl App {
+    /// Summarizes Agent tasks across this project's panes, worktrees, and backends.
+    pub(crate) fn project_agent_state(&self) -> ProjectAgentState {
+        self.agent
+            .iter()
+            .chain(&self.agent_split.peer)
+            .chain(
+                self.worktree_agents
+                    .values()
+                    .flat_map(|context| context.primary.iter().chain(&context.secondary)),
+            )
+            .map(|panel| panel.project_state())
+            .max()
+            .unwrap_or_default()
+    }
+
     /// 当前面板和后台工作树中是否有尚未结束的 Agent 操作。
     pub(in crate::app) fn agent_busy_on_quit(&self) -> bool {
         self.agent

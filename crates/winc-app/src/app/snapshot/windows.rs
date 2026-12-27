@@ -24,7 +24,7 @@ fn two_windows(
 }
 
 #[test]
-fn open_project_rows_above_outline_focus_existing_windows() {
+fn open_project_rows_below_outline_focus_existing_windows() {
     let (mut winc, first, second, dir) = two_windows("windows-project-list");
     // 两个窗口打开同名的文件夹：列表里要用路径区分。
     let other = dir.join("nested/src");
@@ -37,8 +37,9 @@ fn open_project_rows_above_outline_focus_existing_windows() {
     let section = app.layout.project_windows;
     let list = app.project_window_list();
     let row = crate::app::workspace::project_windows::PROJECT_ROW;
-    assert_eq!(section.y, app.layout.tree.bottom());
-    assert_eq!(section.bottom(), app.layout.outline.y);
+    assert_eq!(app.layout.tree.bottom(), app.layout.outline.y);
+    assert_eq!(app.layout.outline.bottom(), section.y);
+    assert_eq!(section.bottom(), app.layout.sidebar.bottom());
     assert_eq!(list.h, 2.0 * row);
     {
         let projects = app.link.shared.projects.borrow();
@@ -85,7 +86,10 @@ fn a_single_project_is_still_listed() {
     let header = crate::app::workspace::project_windows::PROJECT_HEADER;
     assert_eq!(app.project_window_list().h, row);
     assert_eq!(app.layout.project_windows.h, header + row);
-    assert_eq!(app.layout.tree.bottom(), app.layout.project_windows.y);
+    assert_eq!(
+        app.layout.sidebar.bottom(),
+        app.layout.project_windows.bottom()
+    );
 
     #[cfg(target_os = "macos")]
     {
@@ -140,6 +144,7 @@ fn open_project_rows_show_in_search_and_commit_views() {
     let row = crate::app::workspace::project_windows::PROJECT_ROW;
     let header = crate::app::workspace::project_windows::PROJECT_HEADER;
 
+    let files_section = winc.app(first).layout.project_windows;
     for view in [SidebarView::Search, SidebarView::Commit] {
         {
             let app = winc.app(first);
@@ -147,7 +152,7 @@ fn open_project_rows_show_in_search_and_commit_views() {
             paint(app);
             let section = app.layout.project_windows;
             let list = app.project_window_list();
-            assert_eq!(section.bottom(), app.layout.sidebar.bottom(), "{view:?}");
+            assert_eq!(section, files_section, "{view:?}");
             assert_eq!(list.h, 2.0 * row, "{view:?}");
             assert_eq!(section.h, header + 2.0 * row, "{view:?}");
             assert_eq!(app.panel_rect().bottom(), section.y, "{view:?}");
@@ -481,7 +486,7 @@ fn tabs_moved_to_a_new_window_keep_unsaved_changes_and_undo() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 截图：文件树与大纲之间的已打开项目列表，鼠标停在第二个项目上；深浅两套配色。
+/// 截图：位于大纲下方的已打开项目列表，鼠标停在第二个项目上；深浅两套配色。
 #[test]
 #[ignore = "截图"]
 fn shoot_project_windows() {

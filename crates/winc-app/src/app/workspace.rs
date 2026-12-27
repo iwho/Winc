@@ -5,7 +5,7 @@
 //! 监视磁盘变化（`watch`）、打开与保存（`loading`、`files`、`background_save`）、
 //! 标签切换与拖动（`tab_drag`）、按最近使用切换标签页（`tab_switch`）、快速打开（`picker`）、
 //! 最近打开的目录（`recent`）、全局搜索（`global`）、在文件中查找的对话框（`search_dialog`）、
-//! 排除的条目（`exclude`）、拖入文件（`file_drop`）和文件树与大纲之间的已打开项目列表
+//! 排除的条目（`exclude`）、拖入文件（`file_drop`）和侧栏底部的已打开项目列表
 //! （`project_windows`）。文件视图中的 Git 工作区切换及每个 worktree 的编辑现场在 `worktree`。
 
 use super::*;

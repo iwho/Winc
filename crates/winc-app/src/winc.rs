@@ -27,7 +27,7 @@ use winit::window::{Window, WindowId};
 use winc_config::State;
 use winc_editor::Editor;
 
-use crate::app::{App, UserEvent, font_set};
+use crate::app::{App, UserEvent, agent::ProjectAgentState, font_set};
 use crate::bench::Bench;
 use crate::cli::Target;
 use crate::instance::{AppLock, Listener};
@@ -304,6 +304,7 @@ pub(crate) struct ProjectWindow {
     pub(crate) name: String,
     pub(crate) root: PathBuf,
     pub(crate) unread_agent_completion: bool,
+    pub(crate) agent_state: ProjectAgentState,
 }
 
 /// 返回 `path` 解开符号链接后的路径。路径不存在时（例如 `winc 新目录/新文件.txt`）解开最近
@@ -912,6 +913,7 @@ impl Winc {
                     app.editor.root()?,
                     app.project_name()?,
                     app.window.unread_agent_completion,
+                    app.project_agent_state(),
                 ))
             })
         };
@@ -919,22 +921,26 @@ impl Winc {
             let known = self.shared.projects.borrow();
             known.len() == projects().count()
                 && known.iter().zip(projects()).all(
-                    |(project, (key, root, name, unread_agent_completion))| {
+                    |(project, (key, root, name, unread_agent_completion, agent_state))| {
                         project.key == key
                             && project.root == root
                             && project.name == name
                             && project.unread_agent_completion == unread_agent_completion
+                            && project.agent_state == agent_state
                     },
                 )
         };
         if !same {
             *self.shared.projects.borrow_mut() = projects()
-                .map(|(key, root, name, unread_agent_completion)| ProjectWindow {
-                    key,
-                    name: name.into_owned(),
-                    root: root.to_path_buf(),
-                    unread_agent_completion,
-                })
+                .map(
+                    |(key, root, name, unread_agent_completion, agent_state)| ProjectWindow {
+                        key,
+                        name: name.into_owned(),
+                        root: root.to_path_buf(),
+                        unread_agent_completion,
+                        agent_state,
+                    },
+                )
                 .collect();
             for slot in &mut self.windows {
                 slot.app.relayout();

@@ -12,6 +12,7 @@ use winc_editor::{Entry, EntryKind};
 use winc_i18n::t;
 
 use super::*;
+use crate::app::agent::ProjectAgentState;
 use crate::app::animation::stage;
 use crate::app::{DropZone, Focus, LabelCause, LabelView, NameInput, TreeMotion};
 use crate::icons::Direction;
@@ -44,21 +45,19 @@ pub(in crate::view) fn draw_sidebar(app: &mut App, frame: &mut Frame<'_>) {
             if let Some(caret) = panel::draw_panel(app, frame) {
                 app.ime.cursor = Some(caret);
             }
-            draw_project_windows(app, frame);
         }
         SidebarView::Commit => {
             draw_commit_view(app, frame);
-            draw_project_windows(app, frame);
         }
         SidebarView::Files => {
             draw_project_header(app, frame);
             draw_tree(app, frame);
-            draw_project_windows(app, frame);
             if !app.outline_docked() {
                 outline::draw_outline(app, frame);
             }
         }
     }
+    draw_project_windows(app, frame);
 }
 
 fn draw_project_windows(app: &App, frame: &mut Frame<'_>) {
@@ -144,17 +143,42 @@ fn draw_project_windows(app: &App, frame: &mut Frame<'_>) {
             right -= 8.0;
         }
         let x = row.x + 30.0;
-        let dot_size = 5.0;
-        let dot = Rect::new(
-            right - dot_size,
-            row.y + (row.h - dot_size) / 2.0,
-            dot_size,
-            dot_size,
-        );
-        if project.unread_agent_completion && dot.x >= x {
-            frame.rect_clipped(dot, dot_size / 2.0, p.accent, clip);
+        if project.unread_agent_completion && right - 5.0 >= x {
+            let dot = Rect::new(right - 5.0, row.y + (row.h - 5.0) / 2.0, 5.0, 5.0);
+            frame.rect_clipped(dot, 2.5, p.accent, clip);
+            right = dot.x - 6.0;
         }
-        right = dot.x - 6.0;
+        let status = match project.agent_state {
+            ProjectAgentState::Idle => None,
+            ProjectAgentState::Running => Some((t!("agent-running-tool"), p.accent)),
+            ProjectAgentState::Approval => Some((t!("workspace-agent-approval"), p.warning)),
+            ProjectAgentState::Input => Some((t!("workspace-agent-input"), p.warning)),
+            ProjectAgentState::Completed => Some((t!("workspace-agent-completed"), p.accent)),
+            ProjectAgentState::Failed => Some((t!("workspace-agent-unsuccessful"), p.error)),
+        };
+        if let Some((label, color)) = status {
+            let width = frame.measure(Font::ui(app.fonts.ui_small), label);
+            if right - width >= x + 24.0 {
+                right -= width;
+                ui_text_small(frame, app, right, row, label, color, clip);
+                right -= 8.0;
+            } else if right - 14.0 >= x {
+                let center = (right - 7.0, row.y + row.h / 2.0);
+                match project.agent_state {
+                    ProjectAgentState::Running => {
+                        let dot = Rect::new(center.0 - 2.5, center.1 - 2.5, 5.0, 5.0);
+                        frame.rect_clipped(dot, 2.5, color, clip);
+                    }
+                    ProjectAgentState::Approval | ProjectAgentState::Input => {
+                        icons::warning(frame, center, color, clip);
+                    }
+                    ProjectAgentState::Completed => icons::done(frame, center, color, clip),
+                    ProjectAgentState::Failed => icons::error(frame, center, color, clip),
+                    ProjectAgentState::Idle => {}
+                }
+                right -= 20.0;
+            }
+        }
         if right > x {
             let label = project_label(&projects, index);
             let name = truncate_end(frame, &label, app.fonts.ui, right - x);

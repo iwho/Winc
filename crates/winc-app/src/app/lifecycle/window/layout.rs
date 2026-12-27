@@ -130,8 +130,8 @@ impl App {
             self.layout.picker.y = bottom - self.layout.picker.h;
         }
 
-        self.place_outline();
         self.place_project_windows();
+        self.place_outline();
         self.place_tree_filter();
         // 搜索有自己的列表，不能命中工作区文件树原来的区域。
         if self.panels.sidebar.view == SidebarView::Search {

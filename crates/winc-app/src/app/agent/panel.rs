@@ -1115,6 +1115,26 @@ impl Panel {
             || !self.elicitations.is_empty()
     }
 
+    pub(super) fn project_state(&self) -> ProjectAgentState {
+        let state = if !self.approvals.is_empty() {
+            ProjectAgentState::Approval
+        } else if !self.elicitations.is_empty() {
+            ProjectAgentState::Input
+        } else if self.has_active_task() {
+            ProjectAgentState::Running
+        } else {
+            match self.finished_workspace_state() {
+                WorktreeAgentState::Completed => ProjectAgentState::Completed,
+                WorktreeAgentState::Failed => ProjectAgentState::Failed,
+                _ => ProjectAgentState::Idle,
+            }
+        };
+        self.parked_backends
+            .values()
+            .map(|panel| panel.project_state())
+            .fold(state, Ord::max)
+    }
+
     /// Returns the state summarized by the worktree tab icon.
     pub(crate) fn workspace_state(&self) -> WorktreeAgentState {
         if !self.approvals.is_empty() || !self.elicitations.is_empty() {
@@ -1128,6 +1148,10 @@ impl Panel {
         {
             return WorktreeAgentState::Running;
         }
+        self.finished_workspace_state()
+    }
+
+    fn finished_workspace_state(&self) -> WorktreeAgentState {
         let status = self
             .current()
             .and_then(|session| session.status)

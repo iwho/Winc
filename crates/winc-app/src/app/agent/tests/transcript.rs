@@ -1943,7 +1943,7 @@ fn opencode_usage_is_remembered_and_restored_when_the_session_is_reopened() {
 }
 
 #[test]
-fn background_agent_completion_marks_its_project_until_the_window_is_focused() {
+fn background_agent_updates_its_project_status_across_windows() {
     use crate::winc::Winc;
 
     let root = test_temp_dir("agent-background-completion");
@@ -1976,16 +1976,48 @@ fn background_agent_completion_marks_its_project_until_the_window_is_focused() {
     };
     assert!(marked(&mut winc).is_empty());
 
-    events.borrow_mut().extend([
-        Event::TurnStarted(None, turn.clone()),
-        Event::TurnEnded(turn, TurnStatus::Completed),
-    ]);
-    winc.app(background_key).poll_agent();
-    winc.settle_for_test();
+    let state = |winc: &mut Winc| {
+        winc.app(foreground_key)
+            .link
+            .shared
+            .projects
+            .borrow()
+            .iter()
+            .find(|project| project.key == background_key)
+            .unwrap()
+            .agent_state
+    };
+    let publish = |winc: &mut Winc, event| {
+        events.borrow_mut().push(event);
+        winc.app(background_key).poll_agent();
+        winc.settle_for_test();
+    };
+
+    publish(&mut winc, Event::TurnStarted(None, turn.clone()));
+    assert_eq!(state(&mut winc), ProjectAgentState::Running);
+    publish(
+        &mut winc,
+        Event::Approval(Approval {
+            id: 42,
+            turn: turn.clone(),
+            item: "cmd".into(),
+            kind: winc_agent::ApprovalKind::Command,
+            details: "cargo test".into(),
+            command: None,
+            reviewable: true,
+            decisions: vec![ApprovalDecision::Accept, ApprovalDecision::Decline],
+        }),
+    );
+    assert_eq!(state(&mut winc), ProjectAgentState::Approval);
+    publish(&mut winc, Event::ApprovalResolved(42));
+    assert_eq!(state(&mut winc), ProjectAgentState::Running);
+    publish(&mut winc, Event::TurnEnded(turn, TurnStatus::Completed));
+    assert_eq!(state(&mut winc), ProjectAgentState::Completed);
     assert_eq!(marked(&mut winc), vec![background_key]);
 
     winc.app(background_key).focus_changed(true);
     winc.settle_for_test();
+    assert_eq!(state(&mut winc), ProjectAgentState::Completed);
     assert!(marked(&mut winc).is_empty());
     std::fs::remove_dir_all(root).unwrap();
 }
