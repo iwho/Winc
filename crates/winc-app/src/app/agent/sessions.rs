@@ -639,25 +639,127 @@ impl Panel {
     }
 
     pub(super) fn seed_title(&mut self, id: &str, prompt: &str) {
-        if self
-            .conversations
-            .get(id)
-            .is_some_and(|session| session.session.title.trim().is_empty())
-        {
-            self.title_received(id, prompt_title(prompt));
+        let state = self
+            .title_states
+            .entry(id.to_owned())
+            .or_insert_with(|| title::ThreadTitle::new_default(""));
+        if state.apply_placeholder(prompt) {
+            let display = state.display_title.clone();
+            if let Some(session) = self.conversations.get_mut(id) {
+                session.session.title.clone_from(&display);
+            }
+            if let Some(entry) = self.catalog.history.iter_mut().find(|entry| entry.id == id) {
+                entry.title = display;
+            }
         }
     }
 
     pub(super) fn title_received(&mut self, id: &str, title: Option<String>) {
-        let Some(title) = title.filter(|title| !title.trim().is_empty()) else {
+        let Some(raw) = title.filter(|title| !title.trim().is_empty()) else {
             return;
         };
+        let state = self
+            .title_states
+            .entry(id.to_owned())
+            .or_insert_with(|| title::ThreadTitle::new_default(""));
+        let applied = state.apply_native(&raw, self.title_settings.mode);
+        let display = state.display_title.clone();
+        let expected_rev = state.revision;
+        let can_convert = state.source != title::TitleSource::User;
+        if applied {
+            if let Some(session) = self.conversations.get_mut(id) {
+                session.session.title.clone_from(&display);
+            }
+            if let Some(entry) = self.catalog.history.iter_mut().find(|entry| entry.id == id) {
+                entry.title = display;
+            }
+        }
+        if can_convert
+            && self.title_settings.mode == title::TitleGenerationMode::SmartNormalize
+            && !title::title_matches_language(&raw, self.title_settings.language)
+            && self
+                .title_tasks
+                .try_start(id, expected_rev, self.title_settings.revision)
+        {
+            let prompt = title::convert_title_prompt(&raw, self.title_settings.language);
+            self.pending_title_jobs.push((
+                id.to_owned(),
+                expected_rev,
+                self.title_settings.revision,
+                prompt,
+            ));
+        }
+    }
+
+    pub(crate) fn apply_title_job_result(&mut self, result: title::TitleJobResult) -> bool {
+        self.title_tasks.finish(
+            &result.thread_id,
+            result.expected_revision,
+            result.settings_revision,
+        );
+        let Some(output) = result.output else {
+            return false;
+        };
+        let Some(state) = self.title_states.get_mut(&result.thread_id) else {
+            return false;
+        };
+        if !state.apply_generated(&output, result.expected_revision, result.explicit_regenerate) {
+            return false;
+        }
+        let display = state.display_title.clone();
+        if let Some(session) = self.conversations.get_mut(&result.thread_id) {
+            session.session.title.clone_from(&display);
+        }
+        if let Some(entry) = self
+            .catalog
+            .history
+            .iter_mut()
+            .find(|entry| entry.id == result.thread_id)
+        {
+            entry.title = display;
+        }
+        true
+    }
+
+    /// Applies an explicit user manual rename with highest priority and cancels any
+    /// in-flight automatic title generation task for `id`.
+    pub(super) fn apply_user_title(&mut self, id: &str, raw_title: &str) -> Option<String> {
+        let state = self
+            .title_states
+            .entry(id.to_owned())
+            .or_insert_with(|| title::ThreadTitle::new_default(""));
+        if !state.apply_user_rename(raw_title) {
+            return None;
+        }
+        self.title_tasks.cancel(id);
+        let display = state.display_title.clone();
         if let Some(session) = self.conversations.get_mut(id) {
-            session.session.title.clone_from(&title);
+            session.session.title.clone_from(&display);
         }
         if let Some(entry) = self.catalog.history.iter_mut().find(|entry| entry.id == id) {
-            entry.title = title;
+            entry.title.clone_from(&display);
         }
+        Some(display)
+    }
+
+    /// Restores the saved provider native title as an explicit user choice.
+    #[allow(dead_code)]
+    pub(crate) fn restore_provider_title(&mut self, id: &str) -> bool {
+        let Some(state) = self.title_states.get_mut(id) else {
+            return false;
+        };
+        if !state.restore_provider_title() {
+            return false;
+        }
+        self.title_tasks.cancel(id);
+        let display = state.display_title.clone();
+        if let Some(session) = self.conversations.get_mut(id) {
+            session.session.title.clone_from(&display);
+        }
+        if let Some(entry) = self.catalog.history.iter_mut().find(|entry| entry.id == id) {
+            entry.title = display;
+        }
+        true
     }
 
     pub(super) fn remember_session(&mut self, session: &Session) {

@@ -788,6 +788,12 @@ pub(crate) struct Panel {
     pub(crate) provider: Option<Box<dyn AgentProvider>>,
     pub(crate) accepts_images: bool,
     pub(crate) conversations: HashMap<String, Conversation>,
+    pub(crate) title_states: HashMap<String, title::ThreadTitle>,
+    pub(crate) title_settings: title::ThreadTitleSettings,
+    pub(crate) title_tasks: title::TitleTaskTracker,
+    pub(crate) title_results_tx: std::sync::mpsc::Sender<title::TitleJobResult>,
+    pub(crate) title_results_rx: std::sync::mpsc::Receiver<title::TitleJobResult>,
+    pub(crate) pending_title_jobs: Vec<(String, u64, u64, String)>,
     // Backend has no Ord implementation; its stable key keeps this map Agent-local.
     pub(crate) viewed_tab_completions: BTreeMap<(&'static str, String), Instant>,
     pub(crate) access_seq: u64,
@@ -812,6 +818,7 @@ pub(crate) struct Panel {
 
 impl Panel {
     pub(crate) fn new() -> Self {
+        let (title_results_tx, title_results_rx) = std::sync::mpsc::channel();
         Self {
             shown: true,
             review_guard_previous_all_locked: None,
@@ -891,6 +898,12 @@ impl Panel {
             provider: None,
             accepts_images: true,
             conversations: HashMap::new(),
+            title_states: HashMap::new(),
+            title_settings: title::ThreadTitleSettings::default(),
+            title_tasks: title::TitleTaskTracker::default(),
+            title_results_tx,
+            title_results_rx,
+            pending_title_jobs: Vec::new(),
             selected: None,
             follow_up: None,
             follow_up_origin: None,

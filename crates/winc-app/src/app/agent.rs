@@ -19,6 +19,7 @@ mod revert;
 mod scrollbar;
 mod sessions;
 mod stream;
+pub(crate) mod title;
 pub(crate) use editor::Link;
 pub(crate) use revert::TurnCheckpoint;
 use sessions::Catalog;
@@ -1854,8 +1855,33 @@ impl App {
         }
         let in_shell = self.shell.is_some();
         let animations_on = self.animations_on();
+        let mut title_updated = false;
         let Some(panel) = &mut self.agent else { return };
+        let pending_title_jobs: Vec<_> = panel.pending_title_jobs.drain(..).collect();
+        let title_results: Vec<_> = panel.title_results_rx.try_iter().collect();
+        let title_tx = panel.title_results_tx.clone();
+        for res in title_results {
+            title_updated |= panel.apply_title_job_result(res);
+        }
+        for (thread_id, expected_rev, settings_rev, prompt) in pending_title_jobs {
+            if super::agent::title::spawn_title_job(
+                &self.config,
+                thread_id.clone(),
+                expected_rev,
+                settings_rev,
+                false,
+                prompt,
+                title_tx.clone(),
+            )
+            .is_none()
+            {
+                panel.title_tasks.finish(&thread_id, expected_rev, settings_rev);
+            }
+        }
         let Some(events) = panel.provider.as_mut().map(|provider| provider.drain()) else {
+            if title_updated {
+                self.request_redraw();
+            }
             return;
         };
         let smooth = animations_on
