@@ -156,7 +156,11 @@ pub fn encode_state(state: &PersistedState) -> Json {
     let mut ui_items = vec![
         ("diffOpen", Json::Bool(state.ui.diff_open)),
         ("ipcEnabled", Json::Bool(state.ui.ipc_enabled)),
+        ("botsAutoSync", Json::Bool(state.ui.bots_auto_sync)),
     ];
+    if let Some(url) = &state.ui.bots_repo_url {
+        ui_items.push(("botsRepoUrl", Json::String(url.clone())));
+    }
     if let Some(p) = &state.ui.bots_root {
         ui_items.push(("botsRoot", Json::String(p.to_string_lossy().into_owned())));
     }
@@ -527,6 +531,14 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
         .get("ui")
         .and_then(|u| u.as_object().map(|_| u))
         .map(|u| UiPreferences {
+            bots_repo_url: u
+                .get("botsRepoUrl")
+                .and_then(Json::as_str)
+                .map(str::to_owned),
+            bots_auto_sync: u
+                .get("botsAutoSync")
+                .and_then(Json::as_bool)
+                .unwrap_or(true),
             bots_root: u.get("botsRoot").and_then(Json::as_str).map(PathBuf::from),
             selected_project: u
                 .get("selectedProject")
@@ -982,6 +994,19 @@ pub fn default_name(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repo_preferences_roundtrip_and_legacy() {
+        let mut state = PersistedState::default();
+        state.ui.bots_repo_url = Some("https://example.com/bots.git".into());
+        state.ui.bots_auto_sync = false;
+        assert_eq!(decode_state(&encode_state(&state)).unwrap().ui, state.ui);
+        for raw in [r#"{"version":1}"#, r#"{"version":1,"ui":{}}"#] {
+            let ui = decode_state(&Json::parse(raw).unwrap()).unwrap().ui;
+            assert!(ui.bots_auto_sync);
+            assert_eq!(ui.bots_repo_url, None);
+        }
+    }
+
     use super::*;
     use winc_agent::Backend;
 

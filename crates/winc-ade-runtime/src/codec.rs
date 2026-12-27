@@ -1608,6 +1608,33 @@ fn req_u64(json: &Json, key: &str) -> Result<u64, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repo_preferences_command_roundtrip_and_legacy() {
+        let ui = UiPreferences {
+            bots_repo_url: Some("git@host:bots.git".into()),
+            bots_auto_sync: false,
+            ..UiPreferences::default()
+        };
+        let msg = ClientMessage::Command(RuntimeCommand::SaveUiPreferences(ui.clone()));
+        match decode_client_message(&encode_client_message(&msg)).unwrap() {
+            ClientMessage::Command(RuntimeCommand::SaveUiPreferences(decoded)) => {
+                assert_eq!(decoded, ui)
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match decode_client_message(
+            r#"{"op":"cmd","command":{"kind":"saveUiPreferences","state":{"version":1,"ui":{}}}}"#,
+        )
+        .unwrap()
+        {
+            ClientMessage::Command(RuntimeCommand::SaveUiPreferences(decoded)) => {
+                assert!(decoded.bots_auto_sync);
+                assert_eq!(decoded.bots_repo_url, None);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
     use super::*;
     use crate::types::{BotRecord, BotSessionRecord, ProjectRecord, SavedAgentTab, UiPreferences};
     use winc_agent::Backend;
@@ -1653,6 +1680,8 @@ mod tests {
             }],
             ui: UiPreferences {
                 bots_root: Some(PathBuf::from("/shared/ade-bots")),
+                bots_repo_url: Some("https://example.com/bots.git".into()),
+                bots_auto_sync: false,
                 nav_ratio: Some(0.16),
                 right_ratio: Some(0.2),
                 diff_open: true,
