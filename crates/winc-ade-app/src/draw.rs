@@ -223,6 +223,8 @@ pub struct DrawState<'a> {
     pub agent_sessions: &'a [ShellAgentSession],
     /// 有后台任务成功完成且尚未查看的工作区。
     pub unread_worktrees: &'a BTreeSet<&'a Path>,
+    /// 有后台任务成功完成且尚未查看的 Bot ID 集合。
+    pub unread_bots: &'a BTreeSet<&'a str>,
     /// 当前正在查看的普通工作区，排除共享目录的 Bot 聊天。
     pub active_worktree: Option<&'a Path>,
     /// 已连接 CLI Agent 的聚合额度快照（Codex 实时上报 + Antigravity `agy -p "/usage"` 后台探测）。
@@ -475,6 +477,45 @@ pub fn draw_shell(
         draw_bot_modal(frame, p, fonts, state, modal, &mut out);
     }
     out
+}
+
+/// 左侧导航栏 Bot 卡片与收起态头像的聚合主状态（按展示优先级排序）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BotNavStatus {
+    Waiting,
+    Failed,
+    Running,
+    Completed,
+}
+
+/// 聚合某个 Bot 的所有会话状态与未读完成状态，按 `waiting > failed > running > completed` 返回主状态。
+fn bot_nav_status(
+    bot_id: &str,
+    sessions: &[ShellAgentSession],
+    unread_bots: &BTreeSet<&str>,
+) -> Option<BotNavStatus> {
+    let mut waiting = false;
+    let mut failed = false;
+    let mut running = false;
+    for s in sessions {
+        if s.bot_id.as_deref() != Some(bot_id) {
+            continue;
+        }
+        waiting |= s.waiting;
+        failed |= s.failed;
+        running |= s.running;
+    }
+    if waiting {
+        Some(BotNavStatus::Waiting)
+    } else if failed {
+        Some(BotNavStatus::Failed)
+    } else if running {
+        Some(BotNavStatus::Running)
+    } else if unread_bots.contains(bot_id) {
+        Some(BotNavStatus::Completed)
+    } else {
+        None
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -839,6 +880,24 @@ fn draw_nav_card(
                     fonts.ui_small,
                     list,
                 );
+                if let Some(status) =
+                    bot_nav_status(&bot.id, state.agent_sessions, state.unread_bots)
+                {
+                    let dot_color = match status {
+                        BotNavStatus::Waiting => p.warning,
+                        BotNavStatus::Failed => p.error,
+                        BotNavStatus::Running => {
+                            out.nav_animating = true;
+                            p.accent
+                        }
+                        BotNavStatus::Completed => p.git_added,
+                    };
+                    let badge_outer = Rect::new(tr.right() - 6.0, tr.y - 2.0, 8.0, 8.0);
+                    let badge_inner =
+                        Rect::new(badge_outer.x + 1.0, badge_outer.y + 1.0, 6.0, 6.0);
+                    frame.rect_clipped(badge_outer, 4.0, p.group_bg, list);
+                    frame.rect_clipped(badge_inner, 3.0, dot_color, list);
+                }
                 push_hit(out, tr, list, HitTarget::OpenBot(bot.id.clone()));
                 tx += thumb + gap;
             }
@@ -948,7 +1007,45 @@ fn draw_nav_card(
                 // 右侧展开/收起箭头按钮（默认收起，点击才展开子会话列表）
                 let arrow_rect = Rect::new(row.right() - 24.0, row.y + 12.0, 20.0, 20.0);
                 let arrow_hovered = arrow_rect.contains(state.hover.0, state.hover.1);
-                let right_reserve = 26.0;
+                let status = bot_nav_status(&bot.id, state.agent_sessions, state.unread_bots);
+                let right_reserve = if status.is_some() { 46.0 } else { 26.0 };
+
+                if let Some(status) = status {
+                    let cx = arrow_rect.x - 10.0;
+                    let cy = row.y + 22.0;
+                    match status {
+                        BotNavStatus::Waiting => {
+                            frame.rect_clipped(
+                                Rect::new(cx - 3.0, cy - 3.0, 6.0, 6.0),
+                                3.0,
+                                p.warning,
+                                list,
+                            );
+                        }
+                        BotNavStatus::Failed => {
+                            frame.rect_clipped(
+                                Rect::new(cx - 3.0, cy - 3.0, 6.0, 6.0),
+                                3.0,
+                                p.error,
+                                list,
+                            );
+                        }
+                        BotNavStatus::Running => {
+                            icons::spinner(
+                                frame,
+                                (cx, cy),
+                                4.5,
+                                icons::spin_turn() * 0.5,
+                                p.accent,
+                                list,
+                            );
+                            out.nav_animating = true;
+                        }
+                        BotNavStatus::Completed => {
+                            icons::check(frame, (cx, cy), 12.0, p.git_added, list);
+                        }
+                    }
+                }
 
                 let name = ellipsize(
                     frame,
@@ -6248,5 +6345,73 @@ mod tests {
         let (label, pct) = compact_quota_label(&snap_expired_with_valid, now);
         assert_eq!(pct, Some(42.0));
         assert_eq!(label, format!("42% {}", format_countdown(valid_reset, now)));
+    }
+
+    #[test]
+    fn bot_nav_status_respects_priority() {
+        let make = |bot_id: Option<&str>, waiting: bool, failed: bool, running: bool| {
+            ShellAgentSession {
+                worktree: PathBuf::from("shared"),
+                bot_id: bot_id.map(str::to_owned),
+                dispatch_id: None,
+                backend_key: "codex",
+                id: "s".into(),
+                title: String::new(),
+                active: false,
+                selected_in_worktree: false,
+                running,
+                waiting,
+                failed,
+                error_code: None,
+                retry_at: None,
+                order: 0,
+                completed_at: None,
+            }
+        };
+        let empty = BTreeSet::new();
+        let mut unread = BTreeSet::new();
+        unread.insert("bot-1");
+
+        // 无会话且未读为空 -> None
+        assert_eq!(bot_nav_status("bot-1", &[], &empty), None);
+        // 其他 bot 的会话不影响当前 bot
+        assert_eq!(
+            bot_nav_status("bot-1", &[make(Some("bot-2"), true, true, true)], &empty),
+            None
+        );
+        // completed
+        assert_eq!(
+            bot_nav_status("bot-1", &[], &unread),
+            Some(BotNavStatus::Completed)
+        );
+        // running > completed
+        assert_eq!(
+            bot_nav_status("bot-1", &[make(Some("bot-1"), false, false, true)], &unread),
+            Some(BotNavStatus::Running)
+        );
+        // failed > running > completed
+        assert_eq!(
+            bot_nav_status(
+                "bot-1",
+                &[
+                    make(Some("bot-1"), false, false, true),
+                    make(Some("bot-1"), false, true, false),
+                ],
+                &unread,
+            ),
+            Some(BotNavStatus::Failed)
+        );
+        // waiting > failed > running > completed
+        assert_eq!(
+            bot_nav_status(
+                "bot-1",
+                &[
+                    make(Some("bot-1"), false, true, true),
+                    make(Some("bot-1"), true, false, false),
+                ],
+                &unread,
+            ),
+            Some(BotNavStatus::Waiting)
+        );
     }
 }
