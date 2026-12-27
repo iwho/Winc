@@ -9,6 +9,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::schedule::ScheduleRunState;
 use winc_config::Json;
 
 use crate::types::{
@@ -26,6 +27,8 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// 需要落盘的 ADE 运行时状态。
 #[derive(Debug, Clone, PartialEq)]
 pub struct PersistedState {
+    /// 本机计划执行态，不随 Bot 计划定义共享。
+    pub schedule_runs: BTreeMap<String, ScheduleRunState>,
     /// schema 版本号。
     pub version: u32,
     /// 已登记项目。
@@ -54,6 +57,7 @@ impl Default for PersistedState {
     fn default() -> Self {
         Self {
             version: STATE_SCHEMA_VERSION,
+            schedule_runs: BTreeMap::new(),
             projects: Vec::new(),
             visible_worktrees: BTreeMap::new(),
             ui: UiPreferences::default(),
@@ -336,6 +340,28 @@ pub fn encode_state(state: &PersistedState) -> Json {
         .collect();
 
     let mut root = vec![
+        (
+            "scheduleRuns",
+            Json::Object(
+                state
+                    .schedule_runs
+                    .iter()
+                    .map(|(key, run)| {
+                        let mut fields = Vec::new();
+                        if let Some(at) = run.last_run_at {
+                            fields.push(("lastRunAt", schedule_timestamp(at)));
+                        }
+                        if let Some(status) = &run.last_status {
+                            fields.push(("lastStatus", Json::String(status.clone())));
+                        }
+                        if let Some(at) = run.next_run_at {
+                            fields.push(("nextRunAt", schedule_timestamp(at)));
+                        }
+                        (key.clone(), Json::object(fields))
+                    })
+                    .collect(),
+            ),
+        ),
         ("version", Json::Number(f64::from(state.version))),
         ("projects", Json::Array(projects)),
         ("visibleWorktrees", Json::object(visible_wt)),
@@ -907,6 +933,32 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
         .map(str::to_owned);
 
     Ok(PersistedState {
+        schedule_runs: json
+            .get("scheduleRuns")
+            .and_then(Json::as_object)
+            .map(|runs| {
+                runs.iter()
+                    .filter_map(|(key, value)| {
+                        value.as_object()?;
+                        Some((
+                            key.clone(),
+                            ScheduleRunState {
+                                last_run_at: value
+                                    .get("lastRunAt")
+                                    .and_then(parse_schedule_timestamp),
+                                last_status: value
+                                    .get("lastStatus")
+                                    .and_then(Json::as_str)
+                                    .map(str::to_owned),
+                                next_run_at: value
+                                    .get("nextRunAt")
+                                    .and_then(parse_schedule_timestamp),
+                            },
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
         version,
         projects,
         visible_worktrees,
@@ -919,6 +971,27 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
         active_session,
         inbox,
     })
+}
+
+// JSON's f64 numbers cannot represent every u64. Preserve large values as decimal strings.
+fn schedule_timestamp(at: u64) -> Json {
+    if at <= (1_u64 << 53) {
+        Json::Number(at as f64)
+    } else {
+        Json::String(at.to_string())
+    }
+}
+
+fn parse_schedule_timestamp(value: &Json) -> Option<u64> {
+    match value {
+        Json::Number(n)
+            if n.is_finite() && *n >= 0.0 && *n <= (1_u64 << 53) as f64 && n.fract() == 0.0 =>
+        {
+            Some(*n as u64)
+        }
+        Json::String(s) => s.parse().ok(),
+        _ => None,
+    }
 }
 
 /// 从磁盘加载状态文件；文件不存在时返回空默认状态。
@@ -1063,6 +1136,7 @@ mod tests {
         let path = temp_file("ade-state.json");
         let state = PersistedState {
             version: STATE_SCHEMA_VERSION,
+            schedule_runs: BTreeMap::new(),
             projects: vec![ProjectRecord {
                 root: PathBuf::from("/repo/demo"),
                 name: "demo".to_owned(),
