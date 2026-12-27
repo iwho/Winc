@@ -199,6 +199,8 @@ pub struct DrawState<'a> {
     pub visible_worktrees: &'a BTreeMap<PathBuf, Vec<PathBuf>>,
     /// 通过派工创建的临时工作区路径集合（UI 标注 `临时` 徽章）。
     pub temp_worktrees: &'a BTreeSet<PathBuf>,
+    /// Source Bot identifiers for temporary dispatched worktrees.
+    pub temp_worktree_bots: &'a BTreeMap<PathBuf, String>,
     /// 当前打开了 `···` 工作区显隐菜单的项目路径。
     pub wt_menu_project: Option<&'a PathBuf>,
     /// 当前打开了工作区卡片 `+` 客户端选择浮层的 `(repo, worktree)`。
@@ -1761,12 +1763,19 @@ fn draw_nav_card(
                             tw + 14.0
                         };
 
-                        let is_temp = !is_main
-                            && state
-                                .temp_worktrees
-                                .iter()
-                                .any(|p| same_path(p, &wt_path));
-                        let temp_badge_label = "临时";
+                        let is_temp =
+                            !is_main && state.temp_worktrees.iter().any(|p| same_path(p, &wt_path));
+                        let source_bot = state
+                            .temp_worktree_bots
+                            .iter()
+                            .find(|(path, _)| same_path(path, &wt_path))
+                            .map(|(_, bot)| bot)
+                            .filter(|bot| !bot.trim().is_empty());
+                        let temp_badge_label = if source_bot.is_some() {
+                            "bot"
+                        } else {
+                            "临时"
+                        };
                         let temp_badge_w = if is_temp {
                             frame.measure(Font::ui(fonts.ui_small), temp_badge_label) + 8.0
                         } else {
@@ -1803,12 +1812,35 @@ fn draw_nav_card(
                         if is_temp {
                             let badge =
                                 Rect::new(after_title_x + 6.0, card.y + 5.0, temp_badge_w, 16.0);
-                            frame.rect_clipped(badge, 4.0, p.warning.alpha(0.14), list);
+                            let color = if source_bot.is_some() {
+                                p.accent
+                            } else {
+                                p.warning
+                            };
+                            let alpha = if source_bot.is_some()
+                                && badge.contains(state.hover.0, state.hover.1)
+                            {
+                                0.24
+                            } else {
+                                0.14
+                            };
+                            frame.rect_clipped(badge, 4.0, color.alpha(alpha), list);
+                            if let Some(bot_id) = source_bot {
+                                push_hit(
+                                    out,
+                                    badge,
+                                    list,
+                                    HitTarget::OpenDispatchBot {
+                                        bot_id: bot_id.clone(),
+                                        worktree: wt_path.clone(),
+                                    },
+                                );
+                            }
                             frame.text(
                                 Font::ui(fonts.ui_small),
                                 (badge.x + 4.0, badge.y + 11.5),
                                 temp_badge_label,
-                                p.warning,
+                                color,
                                 list,
                             );
                             after_title_x = badge.right();

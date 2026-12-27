@@ -203,6 +203,13 @@ pub enum HitTarget {
     ToggleBot(String),
     /// 打开某个 Bot 下的会话。
     OpenBot(String),
+    /// Open the dispatch source Bot and its session Tab.
+    OpenDispatchBot {
+        /// Source Bot identifier.
+        bot_id: String,
+        /// Dispatched worktree path.
+        worktree: PathBuf,
+    },
     /// 展开/折叠整个 `项目` 分区。
     ToggleProjectsSection,
     /// 切换主区视图（会话 / 收件箱）。

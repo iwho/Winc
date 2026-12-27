@@ -542,6 +542,7 @@ pub struct WincAdeShell {
     codex_probe_tx: mpsc::Sender<Result<AgentQuotaSnapshot, String>>,
     codex_probe_rx: mpsc::Receiver<Result<AgentQuotaSnapshot, String>>,
     last_git_panel_cut: f32,
+    dispatch_source_tabs: BTreeMap<PathBuf, DispatchSourceTab>,
     /// 待下发给宿主 `winc-app` 创建真实 thread 的派工记录队列。
     pending_dispatches: std::collections::VecDeque<winc_ade_runtime::DispatchRecord>,
     /// 已下发给宿主的派工跟踪状态（`dispatch_id -> DispatchTrack`）。
@@ -770,6 +771,7 @@ impl WincAdeShell {
             codex_probe_tx,
             codex_probe_rx,
             last_git_panel_cut: 0.0,
+            dispatch_source_tabs: BTreeMap::new(),
             pending_dispatches: std::collections::VecDeque::new(),
             active_host_dispatches: BTreeMap::new(),
             temp_wt_last_interaction: BTreeMap::new(),
@@ -997,6 +999,27 @@ impl WincAdeShell {
         let Some(rec) = self.pending_dispatches.pop_front() else {
             return;
         };
+        if let Some(bot_id) = rec
+            .from_bot
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            && let Some(source) = pick_preferred_session(
+                ctx.agent_sessions
+                    .iter()
+                    .filter(|s| s.bot_id.as_deref() == Some(bot_id)),
+            )
+        {
+            self.dispatch_source_tabs.insert(
+                rec.worktree.clone(),
+                DispatchSourceTab {
+                    bot_id: bot_id.to_owned(),
+                    worktree: source.worktree.clone(),
+                    backend_key: source.backend_key.to_owned(),
+                    session_id: source.id.clone(),
+                },
+            );
+        }
         let restore = if self.restored_worktrees.contains(&rec.worktree) {
             Vec::new()
         } else {
@@ -1057,7 +1080,7 @@ impl WincAdeShell {
 
     fn poll_temp_worktrees(
         &mut self,
-        temp_worktrees: &BTreeMap<PathBuf, PathBuf>,
+        temp_worktrees: &BTreeMap<PathBuf, TempWorktreeMeta>,
         live: &[ShellAgentSession],
         now: u64,
         ctx: &mut HostContext<'_>,
@@ -1499,6 +1522,23 @@ impl WincAdeShell {
                 if let Some(bot) = self.bots.iter_mut().find(|b| b.id == bot_id) {
                     bot.collapsed = !bot.collapsed;
                 }
+            }
+            HitTarget::OpenDispatchBot { bot_id, worktree } => {
+                self.bot_menu = None;
+                self.set_active_bot_id(Some(bot_id.clone()));
+                let sessions = self.build_display_sessions(ctx.agent_sessions);
+                let hit = resolve_dispatch_source_tab(
+                    self.dispatch_source_tabs.get(&worktree),
+                    &bot_id,
+                    &sessions,
+                )
+                .map(|s| HitTarget::SelectAgentSession {
+                    worktree: s.worktree.clone(),
+                    backend_key: s.backend_key.to_owned(),
+                    session_id: s.id.clone(),
+                })
+                .unwrap_or(HitTarget::OpenBot(bot_id));
+                self.handle_hit(hit, ctx);
             }
             HitTarget::OpenBot(bot_id) => {
                 self.bot_menu = None;
@@ -2956,6 +2996,10 @@ impl ShellHost for WincAdeShell {
         let temp_worktrees_map = compute_temp_worktrees(&self.snapshot.dispatches);
         self.poll_temp_worktrees(&temp_worktrees_map, ctx.agent_sessions, now, ctx);
         let temp_worktrees: BTreeSet<PathBuf> = temp_worktrees_map.keys().cloned().collect();
+        let temp_worktree_bots = temp_worktrees_map
+            .iter()
+            .filter_map(|(wt, meta)| meta.from_bot.as_ref().map(|bot| (wt.clone(), bot.clone())))
+            .collect();
         let display_sessions = self.build_display_sessions(ctx.agent_sessions);
         sync_auto_expanded_worktrees(
             &mut self.expanded_worktrees,
@@ -3059,6 +3103,7 @@ impl ShellHost for WincAdeShell {
             wt_input_project: self.wt_input_project.as_ref(),
             visible_worktrees: &self.visible_worktrees,
             temp_worktrees: &temp_worktrees,
+            temp_worktree_bots: &temp_worktree_bots,
             wt_menu_project: self.wt_menu_project.as_ref(),
             wt_client_picker: self
                 .wt_client_picker
@@ -3393,24 +3438,67 @@ enum TempWorktreeAction {
     Delete { repo: PathBuf, worktree: PathBuf },
 }
 
-/// 从持久化派工记录推导临时工作区映射（`worktree -> repo`），排除仓库主目录本身。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TempWorktreeMeta {
+    repo: PathBuf,
+    from_bot: Option<String>,
+}
+
+struct DispatchSourceTab {
+    bot_id: String,
+    worktree: PathBuf,
+    backend_key: String,
+    session_id: String,
+}
+
+fn resolve_dispatch_source_tab<'a>(
+    target: Option<&DispatchSourceTab>,
+    bot_id: &str,
+    sessions: &'a [ShellAgentSession],
+) -> Option<&'a ShellAgentSession> {
+    let target = target.filter(|t| t.bot_id == bot_id)?;
+    sessions.iter().find(|s| {
+        s.bot_id.as_deref() == Some(bot_id)
+            && s.id == target.session_id
+            && s.worktree == target.worktree
+            && s.backend_key == target.backend_key
+    })
+}
+
 fn compute_temp_worktrees(
     dispatches: &[winc_ade_runtime::DispatchRecord],
-) -> BTreeMap<PathBuf, PathBuf> {
+) -> BTreeMap<PathBuf, TempWorktreeMeta> {
     let mut map = BTreeMap::new();
+    let mut bot_updated_at = BTreeMap::new();
     for d in dispatches {
         if d.worktree.as_os_str().is_empty() || draw::same_path(&d.worktree, &d.repo) {
             continue;
         }
-        map.entry(d.worktree.clone())
-            .or_insert_with(|| d.repo.clone());
+        let meta = map
+            .entry(d.worktree.clone())
+            .or_insert_with(|| TempWorktreeMeta {
+                repo: d.repo.clone(),
+                from_bot: None,
+            });
+        if let Some(bot_id) = d
+            .from_bot
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            && bot_updated_at
+                .get(&d.worktree)
+                .is_none_or(|&ts| d.updated_at > ts)
+        {
+            meta.from_bot = Some(bot_id.to_owned());
+            bot_updated_at.insert(d.worktree.clone(), d.updated_at);
+        }
     }
     map
 }
 
 #[allow(clippy::too_many_arguments)]
 fn evaluate_temp_worktree_actions(
-    temp_worktrees: &BTreeMap<PathBuf, PathBuf>,
+    temp_worktrees: &BTreeMap<PathBuf, TempWorktreeMeta>,
     dispatches: &[winc_ade_runtime::DispatchRecord],
     runtime_sessions: &[winc_ade_runtime::SessionRecord],
     live_sessions: &[ShellAgentSession],
@@ -3421,7 +3509,8 @@ fn evaluate_temp_worktree_actions(
     now: u64,
 ) -> Vec<TempWorktreeAction> {
     let mut actions = Vec::new();
-    for (wt, repo) in temp_worktrees {
+    for (wt, meta) in temp_worktrees {
+        let repo = &meta.repo;
         if active_worktree.is_some_and(|active| draw::same_path(active, wt)) {
             continue;
         }
@@ -4632,6 +4721,39 @@ mod tests {
     }
 
     #[test]
+    fn resolve_dispatch_source_tab_prefers_exact_source_or_falls_back() {
+        let wt = PathBuf::from("/bot");
+        let sessions = vec![
+            sample_session(&wt, Some("bot-1"), "source", false, false, 1),
+            sample_session(&wt, Some("bot-1"), "preferred", true, true, 2),
+        ];
+        let target = DispatchSourceTab {
+            bot_id: "bot-1".into(),
+            worktree: wt,
+            backend_key: sessions[0].backend_key.to_owned(),
+            session_id: "source".into(),
+        };
+        assert_eq!(
+            resolve_dispatch_source_tab(Some(&target), "bot-1", &sessions)
+                .unwrap()
+                .id,
+            "source"
+        );
+        assert!(resolve_dispatch_source_tab(None, "bot-1", &sessions).is_none());
+        assert!(resolve_dispatch_source_tab(Some(&target), "bot-2", &sessions).is_none());
+        assert!(resolve_dispatch_source_tab(Some(&target), "bot-1", &sessions[1..]).is_none());
+        let other_bot = vec![sample_session(
+            &target.worktree,
+            Some("bot-2"),
+            "source",
+            true,
+            true,
+            1,
+        )];
+        assert!(resolve_dispatch_source_tab(Some(&target), "bot-1", &other_bot).is_none());
+    }
+
+    #[test]
     fn compute_temp_worktrees_marks_linked_dispatch_and_skips_main_repo() {
         let repo = PathBuf::from("/repo");
         let wt = PathBuf::from("/repo.worktrees/task-1");
@@ -4685,7 +4807,37 @@ mod tests {
         ];
         let map = compute_temp_worktrees(&dispatches);
         assert_eq!(map.len(), 1);
-        assert_eq!(map.get(&wt), Some(&repo));
+        assert_eq!(map[&wt].repo, repo);
+        assert_eq!(map[&wt].from_bot.as_deref(), Some("bot-1"));
+        let mut records = dispatches.clone();
+        for (updated_at, from_bot) in [
+            (500, Some("  ")),
+            (400, None),
+            (300, Some(" bot-new ")),
+            (250, Some("bot-old")),
+        ] {
+            let mut record = dispatches[1].clone();
+            record.updated_at = updated_at;
+            record.from_bot = from_bot.map(str::to_owned);
+            records.push(record);
+        }
+        assert_eq!(
+            compute_temp_worktrees(&records)[&wt].from_bot.as_deref(),
+            Some("bot-new")
+        );
+        records.reverse();
+        assert_eq!(
+            compute_temp_worktrees(&records)[&wt].from_bot.as_deref(),
+            Some("bot-new")
+        );
+        records.iter_mut().for_each(|d| d.from_bot = None);
+        assert_eq!(compute_temp_worktrees(&records)[&wt].from_bot, None);
+        records
+            .iter_mut()
+            .for_each(|d| d.from_bot = Some(" ".into()));
+        assert_eq!(compute_temp_worktrees(&records)[&wt].from_bot, None);
+        records[0].worktree = PathBuf::new();
+        assert!(!compute_temp_worktrees(&records).contains_key(&PathBuf::new()));
     }
 
     #[test]
