@@ -14,8 +14,9 @@ use std::path::{Path, PathBuf};
 use cpui_render::{Color, Font, Frame, Rect, Stroke};
 use winc_ade_runtime::{
     ApprovalDecision, Backend, BotItemKind, BotItemRecord, BotItemStatus, BotItemVerdict,
-    DiffChange, InboxItem, InboxKind, InboxState, ProjectRecord, RuntimeSnapshot, SessionRecord,
-    SessionStatus, TranscriptEntry, TranscriptKind, WorktreeCheckSummary,
+    DiffChange, DispatchRecord, DispatchStatus, InboxItem, InboxKind, InboxState, ProjectRecord,
+    RuntimeSnapshot, SessionRecord, SessionStatus, TranscriptEntry, TranscriptKind,
+    WorktreeCheckSummary,
 };
 use winc_app::shell::{ShellAgentSession, ShellEditorLock, ShellFonts, ShellGitStatus};
 use winc_app::ui_kit::{
@@ -37,7 +38,7 @@ pub struct BotPanelState<'a> {
     pub active_bot_id: Option<&'a str>,
     /// 当前面板查看的 Bot 显示名。
     pub active_bot_name: Option<&'a str>,
-    /// 当前激活页签（`Items` / `Files`）。
+    /// 当前激活页签（`Items` / `Chats` / `Files`）。
     pub tab: BotPanelTab,
     /// 当前纵向滚动偏移。
     pub scroll: f32,
@@ -47,6 +48,10 @@ pub struct BotPanelState<'a> {
     pub inline_action: Option<&'a crate::BotItemInlineAction>,
     /// 过滤分组后的任务单引用。
     pub items: crate::BotItemGroups<'a>,
+    /// 当前 Bot 的会话引用列表。
+    pub sessions: Vec<&'a ShellAgentSession>,
+    /// 当前 Bot 的派工记录引用列表（已按更新时间降序排列）。
+    pub dispatches: Vec<&'a DispatchRecord>,
     /// 全部未完成任务单数量（用于底部状态栏 `Bot` 开关徽章）。
     pub total_open_items: usize,
     /// 当前 Bot 的可预览文件清单缓存。
@@ -227,6 +232,8 @@ pub struct DrawState<'a> {
     pub unread_worktrees: &'a BTreeSet<&'a Path>,
     /// 有后台任务成功完成且尚未查看的 Bot ID 集合。
     pub unread_bots: &'a BTreeSet<&'a str>,
+    /// 每个 Bot 的待处理（`Open`）任务单计数（按 `to_bot` 汇总）。
+    pub open_items_by_bot: &'a BTreeMap<String, usize>,
     /// 当前正在查看的普通工作区，排除共享目录的 Bot 聊天。
     pub active_worktree: Option<&'a Path>,
     /// 已连接 CLI Agent 的聚合额度快照（Codex 实时上报 + Antigravity `agy -p "/usage"` 后台探测）。
@@ -1051,10 +1058,12 @@ fn draw_nav_card(
                 let arrow_rect = Rect::new(row.right() - 24.0, row.y + 12.0, 20.0, 20.0);
                 let arrow_hovered = arrow_rect.contains(state.hover.0, state.hover.1);
                 let status = bot_nav_status(&bot.id, state.agent_sessions, state.unread_bots);
-                let right_reserve = if status.is_some() { 46.0 } else { 26.0 };
+                let open_count = state.open_items_by_bot.get(&bot.id).copied().unwrap_or(0);
+                let mut right_reserve = 26.0;
+                let mut badge_right = arrow_rect.x - 2.0;
 
                 if let Some(status) = status {
-                    let cx = arrow_rect.x - 10.0;
+                    let cx = badge_right - 8.0;
                     let cy = row.y + 22.0;
                     match status {
                         BotNavStatus::Waiting => {
@@ -1088,6 +1097,28 @@ fn draw_nav_card(
                             icons::check(frame, (cx, cy), 12.0, p.git_added, list);
                         }
                     }
+                    badge_right -= 18.0;
+                    right_reserve += 20.0;
+                }
+
+                if open_count > 0 {
+                    let font_badge = Font::ui(fonts.ui_small).bold();
+                    let label = open_count.to_string();
+                    let bw = (frame.measure(font_badge, &label) + 10.0).max(18.0);
+                    let badge = Rect::new(badge_right - bw, row.y + 14.0, bw, 16.0);
+                    frame.rect_clipped(badge, 8.0, p.accent_fill.alpha(0.18), list);
+                    let tw = frame.measure(font_badge, &label);
+                    frame.text(
+                        font_badge,
+                        (
+                            badge.x + (badge.w - tw) * 0.5,
+                            fonts.ui_baseline(badge, fonts.ui_small),
+                        ),
+                        &label,
+                        p.accent,
+                        list,
+                    );
+                    right_reserve += bw + 4.0;
                 }
 
                 let name = ellipsize(
@@ -4927,7 +4958,7 @@ fn draw_bot_panel_card(
     );
     push_top_hit(out, tool_btn, HitTarget::CloseBotPanel);
 
-    // 顶栏左侧：分段 Tab（Items / Files）
+    // 顶栏左侧：分段 Tab（Items / Chats / Files）
     let max_tab_right = tool_btn.x - 6.0;
     let needs_count = state.bot_panel.items.needs_you.len();
     let items_label = if needs_count > 0 {
@@ -4935,75 +4966,90 @@ fn draw_bot_panel_card(
     } else {
         "Items".to_owned()
     };
+    let chats_label = "Chats";
     let files_label = "Files";
     let font_small = Font::ui(fonts.ui_small);
-    let items_w = frame.measure(font_small, &items_label) + 14.0;
-    let files_w = frame.measure(font_small, files_label) + 14.0;
+    let mut pad_h = 12.0;
+    let tab_gap = 4.0;
+    let items_text_w = frame.measure(font_small, &items_label);
+    let chats_text_w = frame.measure(font_small, chats_label);
+    let files_text_w = frame.measure(font_small, files_label);
+    let avail_tabs_w = (max_tab_right - (hdr.x + 10.0)).max(0.0);
+    if items_text_w + chats_text_w + files_text_w + pad_h * 3.0 + tab_gap * 2.0 > avail_tabs_w {
+        pad_h = 8.0;
+    }
+    let items_w = items_text_w + pad_h;
+    let chats_w = chats_text_w + pad_h;
+    let files_w = files_text_w + pad_h;
 
     let mut tx = hdr.x + 10.0;
-    if tx + items_w <= max_tab_right + 8.0 {
-        let items_rect = Rect::new(tx, hdr.y + 6.0, items_w, BUTTON_SMALL);
+    for (tab, label, w, accent) in [
+        (BotPanelTab::Items, items_label.as_str(), items_w, needs_count > 0),
+        (BotPanelTab::Chats, chats_label, chats_w, false),
+        (BotPanelTab::Files, files_label, files_w, false),
+    ] {
+        if tx + w > max_tab_right + 1.0 {
+            break;
+        }
+        let rect = Rect::new(tx, hdr.y + 6.0, w, BUTTON_SMALL);
         draw_bot_panel_pill(
             frame,
             p,
             fonts,
-            items_rect,
+            rect,
             hdr,
-            &items_label,
-            state.bot_panel.tab == BotPanelTab::Items,
-            needs_count > 0,
+            label,
+            state.bot_panel.tab == tab,
+            accent,
             state.hover,
         );
-        push_top_hit(
-            out,
-            items_rect,
-            HitTarget::SelectBotPanelTab(BotPanelTab::Items),
-        );
-        tx = items_rect.right() + 4.0;
-    }
-    if tx + files_w <= max_tab_right + 8.0 {
-        let files_rect = Rect::new(tx, hdr.y + 6.0, files_w, BUTTON_SMALL);
-        draw_bot_panel_pill(
-            frame,
-            p,
-            fonts,
-            files_rect,
-            hdr,
-            files_label,
-            state.bot_panel.tab == BotPanelTab::Files,
-            false,
-            state.hover,
-        );
-        push_top_hit(
-            out,
-            files_rect,
-            HitTarget::SelectBotPanelTab(BotPanelTab::Files),
-        );
+        push_top_hit(out, rect, HitTarget::SelectBotPanelTab(tab));
+        tx = rect.right() + tab_gap;
     }
 
-    // Bot 切换条（展示当前 Bot 名称；超过 1 个 Bot 时可横排切换）
+    // Bot 切换条（展示当前 Bot 名称；超过 1 个 Bot 时可横排切换；带待处理计数）
     let mut content_top = hdr.bottom() + 6.0;
     if !state.bots.is_empty() {
         let bar = Rect::new(inner.x + 10.0, content_top, (inner.w - 20.0).max(0.0), 22.0);
         if state.bots.len() == 1 {
+            let bot = &state.bots[0];
             let name = state
                 .bot_panel
                 .active_bot_name
-                .unwrap_or_else(|| state.bots[0].name.as_str());
-            let label = ellipsize(frame, name, fonts.ui_small, bar.w);
+                .unwrap_or_else(|| bot.name.as_str());
+            let open_count = state.open_items_by_bot.get(&bot.id).copied().unwrap_or(0);
+            let raw = if open_count > 0 {
+                format!("{name} {open_count}")
+            } else {
+                name.to_owned()
+            };
+            let label = ellipsize(frame, &raw, fonts.ui_small, bar.w);
             frame.text(
                 Font::ui(fonts.ui_small).bold(),
                 (bar.x + 2.0, fonts.ui_baseline(bar, fonts.ui_small)),
                 &label,
-                p.text_muted,
+                if open_count > 0 { p.accent } else { p.text_muted },
                 bar,
             );
         } else {
             let mut bx = bar.x;
             for bot in state.bots {
                 let active = state.bot_panel.active_bot_id == Some(bot.id.as_str());
+                let open_count = state.open_items_by_bot.get(&bot.id).copied().unwrap_or(0);
                 let max_chip = (bar.w * 0.48).max(48.0);
-                let label = ellipsize(frame, &bot.name, fonts.ui_small, max_chip - 12.0);
+                let suffix = if open_count > 0 {
+                    format!(" {open_count}")
+                } else {
+                    String::new()
+                };
+                let suffix_w = if suffix.is_empty() {
+                    0.0
+                } else {
+                    frame.measure(font_small, &suffix)
+                };
+                let name_budget = (max_chip - 12.0 - suffix_w).max(20.0);
+                let short_name = ellipsize(frame, &bot.name, fonts.ui_small, name_budget);
+                let label = format!("{short_name}{suffix}");
                 let cw = (frame.measure(font_small, &label) + 12.0).min(max_chip);
                 if bx + cw > bar.right() {
                     break;
@@ -5017,7 +5063,7 @@ fn draw_bot_panel_card(
                     bar,
                     &label,
                     active,
-                    false,
+                    open_count > 0,
                     state.hover,
                 );
                 push_hit(out, chip, bar, HitTarget::SelectBotPanelBot(bot.id.clone()));
@@ -5049,6 +5095,7 @@ fn draw_bot_panel_card(
 
     let content_h = match state.bot_panel.tab {
         BotPanelTab::Items => draw_bot_panel_items_tab(frame, p, fonts, state, body, out),
+        BotPanelTab::Chats => draw_bot_panel_chats_tab(frame, p, fonts, state, body, out),
         BotPanelTab::Files => draw_bot_panel_files_tab(frame, p, fonts, state, body, out),
     };
     out.bot_panel_max_scroll = (content_h - body.h).max(0.0);
@@ -5501,6 +5548,393 @@ fn draw_bot_item_card(
                 );
             }
         }
+    }
+
+    next_y
+}
+
+fn dispatch_status_label(status: DispatchStatus) -> &'static str {
+    match status {
+        DispatchStatus::Queued => "排队中",
+        DispatchStatus::Running => "运行中",
+        DispatchStatus::Completed => "已完成",
+        DispatchStatus::Failed => "失败",
+    }
+}
+
+fn draw_bot_panel_chats_tab(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    state: &DrawState<'_>,
+    body: Rect,
+    out: &mut DrawOutput,
+) -> f32 {
+    let mut y = body.y - state.bot_panel.scroll;
+    let start_y = y;
+
+    if state.bot_panel.sessions.is_empty() && state.bot_panel.dispatches.is_empty() {
+        let empty = Rect::new(body.x, y, body.w, 40.0);
+        frame.rect_clipped(empty, RADIUS_ROW, p.group_bg, body);
+        frame.text(
+            Font::ui(fonts.ui_small),
+            (empty.x + 10.0, fonts.ui_baseline(empty, fonts.ui_small)),
+            "当前没有关联会话或派工记录",
+            p.text_dim,
+            body,
+        );
+        return empty.bottom() - start_y;
+    }
+
+    // 1. 会话（Sessions）
+    if !state.bot_panel.sessions.is_empty() {
+        y = draw_bot_panel_section_header(
+            frame,
+            p,
+            fonts,
+            body,
+            y,
+            "会话",
+            state.bot_panel.sessions.len(),
+        );
+        for s in &state.bot_panel.sessions {
+            y = draw_bot_session_card(frame, p, fonts, state, body, y, s, out);
+        }
+        y += 6.0;
+    }
+
+    // 2. 派工（Dispatches）
+    if !state.bot_panel.dispatches.is_empty() {
+        y = draw_bot_panel_section_header(
+            frame,
+            p,
+            fonts,
+            body,
+            y,
+            "派工",
+            state.bot_panel.dispatches.len(),
+        );
+        for d in &state.bot_panel.dispatches {
+            y = draw_bot_dispatch_card(frame, p, fonts, state, body, y, d, out);
+        }
+    }
+
+    (y - start_y).max(0.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_bot_session_card(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    state: &DrawState<'_>,
+    body: Rect,
+    y: f32,
+    s: &ShellAgentSession,
+    out: &mut DrawOutput,
+) -> f32 {
+    let pad = 8.0;
+    let card_h = pad + 18.0 + 16.0 + pad;
+    let card = Rect::new(body.x, y, body.w, card_h);
+    let next_y = card.bottom() + 6.0;
+    if card.bottom() < body.y - 20.0 || card.y > body.bottom() + 20.0 {
+        return next_y;
+    }
+
+    let hovered = card.contains(state.hover.0, state.hover.1) && body.contains(state.hover.0, state.hover.1);
+    let bg = if s.active {
+        p.selected_inactive
+    } else if hovered {
+        p.hover
+    } else {
+        p.group_bg
+    };
+    draw_surface(frame, card, bg, p.border.alpha(0.28), RADIUS_ROW, body);
+
+    let font_ui = Font::ui(fonts.ui);
+    let font_small = Font::ui(fonts.ui_small);
+    let cy = card.y + pad;
+
+    // 标题行：状态圆点/spinner + 客户端图标 + 标题
+    let status_cx = card.x + pad + 4.0;
+    let status_cy = cy + 8.0;
+    if s.waiting {
+        frame.rect_clipped(
+            Rect::new(status_cx - 3.0, status_cy - 3.0, 6.0, 6.0),
+            3.0,
+            p.warning,
+            body,
+        );
+    } else if s.running {
+        icons::spinner(
+            frame,
+            (status_cx, status_cy),
+            4.5,
+            icons::spin_turn() * 0.5,
+            p.accent,
+            body,
+        );
+        out.nav_animating = true;
+    } else if s.failed {
+        frame.rect_clipped(
+            Rect::new(status_cx - 3.0, status_cy - 3.0, 6.0, 6.0),
+            3.0,
+            p.error,
+            body,
+        );
+    } else {
+        frame.rect_clipped(
+            Rect::new(status_cx - 2.5, status_cy - 2.5, 5.0, 5.0),
+            2.5,
+            p.text_dim,
+            body,
+        );
+    }
+
+    draw_client_icon(
+        frame,
+        s.backend_key,
+        (card.x + pad + 18.0, status_cy),
+        12.0,
+        if s.active || hovered { p.text } else { p.text_muted },
+        body,
+    );
+
+    let status_hint = if s.waiting {
+        "待确认"
+    } else if s.running {
+        "运行中"
+    } else if s.failed {
+        "异常"
+    } else {
+        ""
+    };
+    let hint_w = if status_hint.is_empty() {
+        0.0
+    } else {
+        frame.measure(font_small, status_hint) + 8.0
+    };
+    let title_x = card.x + pad + 29.0;
+    let title_max_w = (card.right() - pad - hint_w - title_x).max(20.0);
+    let title_txt = ellipsize(frame, &s.title, fonts.ui, title_max_w);
+    let title_rect = Rect::new(title_x, cy - 1.0, title_max_w, 18.0);
+    frame.text(
+        font_ui.bold(),
+        (title_rect.x, fonts.ui_baseline(title_rect, fonts.ui)),
+        &title_txt,
+        p.text,
+        body,
+    );
+    if !status_hint.is_empty() {
+        let h_col = if s.waiting {
+            p.warning
+        } else if s.running {
+            p.accent
+        } else {
+            p.error
+        };
+        let hr = Rect::new(card.right() - pad - hint_w + 4.0, cy, hint_w - 4.0, 16.0);
+        frame.text(
+            font_small,
+            (hr.x, fonts.ui_baseline(hr, fonts.ui_small)),
+            status_hint,
+            h_col,
+            body,
+        );
+    }
+
+    // 元信息行：后端标签 · 工作树短名
+    let wt_name = s
+        .worktree
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| s.worktree.to_string_lossy().into_owned());
+    let meta = format!("{} · {}", s.backend_key, wt_name);
+    let inner_w = (card.w - pad * 2.0).max(20.0);
+    let meta_txt = ellipsize(frame, &meta, fonts.ui_small, inner_w);
+    let meta_rect = Rect::new(card.x + pad, cy + 18.0, inner_w, 15.0);
+    frame.text(
+        font_small,
+        (meta_rect.x, fonts.ui_baseline(meta_rect, fonts.ui_small)),
+        &meta_txt,
+        p.text_dim,
+        body,
+    );
+
+    push_hit(
+        out,
+        card,
+        body,
+        HitTarget::SelectAgentSession {
+            worktree: s.worktree.clone(),
+            backend_key: s.backend_key.to_owned(),
+            session_id: s.id.clone(),
+        },
+    );
+    next_y
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_bot_dispatch_card(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    state: &DrawState<'_>,
+    body: Rect,
+    y: f32,
+    d: &DispatchRecord,
+    out: &mut DrawOutput,
+) -> f32 {
+    let pad = 8.0;
+    let inner_w = (body.w - pad * 2.0).max(40.0);
+    let font_small = Font::ui(fonts.ui_small);
+    let font_ui = Font::ui(fonts.ui);
+
+    let mut detail_parts = Vec::new();
+    if let Some(code) = d.error_code.as_deref().filter(|s| !s.trim().is_empty()) {
+        detail_parts.push(format!("code: {}", code.trim()));
+    }
+    if let Some(retry) = d.retry_at.as_deref().filter(|s| !s.trim().is_empty()) {
+        detail_parts.push(format!("retry: {}", retry.trim()));
+    }
+    if let Some(summary) = d.summary.as_deref().filter(|s| !s.trim().is_empty()) {
+        detail_parts.push(summary.trim().to_owned());
+    }
+    let detail_lines: Vec<String> = if detail_parts.is_empty() {
+        Vec::new()
+    } else {
+        let joined = detail_parts.join(" · ");
+        let mut lines = wrap_lines(frame, &joined, fonts.ui_small, inner_w);
+        lines.truncate(2);
+        lines
+    };
+
+    let show_cancel = matches!(d.status, DispatchStatus::Queued | DispatchStatus::Running);
+    let show_retry = d.status == DispatchStatus::Failed;
+
+    let mut card_h = pad + 18.0 + 16.0;
+    if !detail_lines.is_empty() {
+        card_h += detail_lines.len() as f32 * 15.0 + 2.0;
+    }
+    if show_cancel || show_retry {
+        card_h += 24.0;
+    }
+    card_h += pad;
+
+    let card = Rect::new(body.x, y, body.w, card_h);
+    let next_y = card.bottom() + 6.0;
+    if card.bottom() < body.y - 20.0 || card.y > body.bottom() + 20.0 {
+        return next_y;
+    }
+
+    draw_surface(frame, card, p.group_bg, p.border.alpha(0.28), RADIUS_ROW, body);
+
+    let mut cy = card.y + pad;
+
+    // 状态 badge（右对齐）
+    let st_label = dispatch_status_label(d.status);
+    let st_w = frame.measure(font_small, st_label) + 12.0;
+    let st_rect = Rect::new(card.right() - pad - st_w, cy, st_w, 16.0);
+    let st_col = match d.status {
+        DispatchStatus::Queued => p.warning,
+        DispatchStatus::Running => p.accent,
+        DispatchStatus::Completed => p.git_added,
+        DispatchStatus::Failed => p.error,
+    };
+    frame.rect_clipped(st_rect, RADIUS_ROW - 1.0, st_col.alpha(0.16), body);
+    frame.text(
+        font_small,
+        (st_rect.x + 6.0, fonts.ui_baseline(st_rect, fonts.ui_small)),
+        st_label,
+        st_col,
+        body,
+    );
+
+    // 标题行：dispatch id + 分支名（点击跳转工作树）
+    let wt_name = d
+        .worktree
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| d.worktree.to_string_lossy().into_owned());
+    let title_raw = if d.branch.trim().is_empty() {
+        format!("{} · {}", d.id, wt_name)
+    } else {
+        format!("{} · {}", d.id, d.branch)
+    };
+    let title_max_w = (st_rect.x - 6.0 - (card.x + pad)).max(20.0);
+    let title_txt = ellipsize(frame, &title_raw, fonts.ui, title_max_w);
+    let title_rect = Rect::new(card.x + pad, cy - 1.0, title_max_w, 18.0);
+    let title_hovered =
+        title_rect.contains(state.hover.0, state.hover.1) && body.contains(state.hover.0, state.hover.1);
+    frame.text(
+        font_ui.bold(),
+        (title_rect.x, fonts.ui_baseline(title_rect, fonts.ui)),
+        &title_txt,
+        if title_hovered { p.accent } else { p.text },
+        body,
+    );
+    push_hit(
+        out,
+        title_rect,
+        body,
+        HitTarget::JumpBotItemWorktree(d.worktree.clone()),
+    );
+    cy += 18.0;
+
+    // 元信息行：后端 · 工作树 basename（可点击跳转工作树）
+    let meta = format!("{} · {}", d.backend.name(), wt_name);
+    let meta_txt = ellipsize(frame, &meta, fonts.ui_small, inner_w);
+    let meta_rect = Rect::new(card.x + pad, cy, inner_w, 15.0);
+    let meta_hovered =
+        meta_rect.contains(state.hover.0, state.hover.1) && body.contains(state.hover.0, state.hover.1);
+    frame.text(
+        font_small,
+        (meta_rect.x, fonts.ui_baseline(meta_rect, fonts.ui_small)),
+        &meta_txt,
+        if meta_hovered { p.accent } else { p.text_dim },
+        body,
+    );
+    push_hit(
+        out,
+        meta_rect,
+        body,
+        HitTarget::JumpBotItemWorktree(d.worktree.clone()),
+    );
+    cy += 16.0;
+
+    // 可选详情：error_code / retry_at / summary
+    for line in &detail_lines {
+        let lr = Rect::new(card.x + pad, cy, inner_w, 15.0);
+        frame.text(
+            font_small,
+            (lr.x, fonts.ui_baseline(lr, fonts.ui_small)),
+            line,
+            if d.status == DispatchStatus::Failed {
+                p.error
+            } else {
+                p.text_muted
+            },
+            body,
+        );
+        cy += 15.0;
+    }
+    if !detail_lines.is_empty() {
+        cy += 2.0;
+    }
+
+    // 操作按钮行
+    if show_cancel {
+        let label = "取消";
+        let bw = frame.measure(font_small, label) + 14.0;
+        let btn = Rect::new(card.x + pad, cy + 4.0, bw, 20.0);
+        draw_bot_panel_pill(frame, p, fonts, btn, body, label, false, false, state.hover);
+        push_hit(out, btn, body, HitTarget::CancelDispatch(d.id.clone()));
+    } else if show_retry {
+        let label = "重试";
+        let bw = frame.measure(font_small, label) + 14.0;
+        let btn = Rect::new(card.x + pad, cy + 4.0, bw, 20.0);
+        draw_bot_panel_pill(frame, p, fonts, btn, body, label, false, true, state.hover);
+        push_hit(out, btn, body, HitTarget::RetryDispatch(d.id.clone()));
     }
 
     next_y

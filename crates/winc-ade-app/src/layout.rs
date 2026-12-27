@@ -74,6 +74,8 @@ pub enum BotPanelTab {
     /// 任务单 / Needs-you 面板。
     #[default]
     Items,
+    /// 当前 Bot 的会话与派工记录。
+    Chats,
     /// Bot Home 人设、记忆与技能文件速览。
     Files,
 }
@@ -301,7 +303,7 @@ pub enum HitTarget {
     ToggleBotPanel,
     /// 指定 `bot_id` 并打开右栏 `BotPanel`。
     OpenBotPanel(String),
-    /// 切换 Bot 面板当前页签（`Items` / `Files`）。
+    /// 切换 Bot 面板当前页签（`Items` / `Chats` / `Files`）。
     SelectBotPanelTab(BotPanelTab),
     /// 关闭 Bot 面板，切回 `RightPaneMode::Tools`。
     CloseBotPanel,
@@ -337,6 +339,10 @@ pub enum HitTarget {
     OpenBotFile(PathBuf),
     /// 关闭文件只读预览，返回 Bot Home 文件列表。
     CloseBotFilePreview,
+    /// 取消处于 `queued` / `running` 状态的派工。
+    CancelDispatch(String),
+    /// 重试处于 `failed` 状态的派工。
+    RetryDispatch(String),
 }
 
 /// 一条带屏幕矩形的命中区域（后注册的项优先级更高）。

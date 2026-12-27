@@ -18,12 +18,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use cpui_render::{Frame, Rect};
 use winc_ade_runtime::{
     AgentQuotaSnapshot, Backend, BotHomePaths, BotItemRecord, BotItemStatus, BotRecord,
-    ElicitationResponse, EmbeddedIpcHandle, PermissionMode, QuotaBucket, RuntimeClient,
-    RuntimeCommand, RuntimeConfig, RuntimeEvent, RuntimeSnapshot, SavedAgentTab, SessionRecord,
-    UiPreferences, WorktreeRecord, ade_state_path, backend_from_key,
-    build_bot_context_with_workspaces, default_discovery_path, discover_bots_in_root,
-    ensure_bot_home, ensure_bots_root_gitignore, format_window_label, merge_discovered_bots,
-    probe_agy_quota, probe_codex_quota, resolve_bots_root,
+    DispatchRecord, DispatchRequest, DispatchStatus, ElicitationResponse, EmbeddedIpcHandle,
+    PermissionMode, QuotaBucket, RuntimeClient, RuntimeCommand, RuntimeConfig, RuntimeEvent,
+    RuntimeSnapshot, SavedAgentTab, SessionRecord, UiPreferences, WorktreeRecord, ade_state_path,
+    backend_from_key, build_bot_context_with_workspaces, default_discovery_path,
+    discover_bots_in_root, ensure_bot_home, ensure_bots_root_gitignore, format_window_label,
+    merge_discovered_bots, probe_agy_quota, probe_codex_quota, resolve_bots_root,
 };
 use winc_app::shell::{
     EventFlow, FrameMeta, HostContext, ShellAgentAction, ShellAgentSession, ShellFactory,
@@ -131,6 +131,35 @@ pub fn partition_bot_items<'a>(
         }
     }
     groups
+}
+
+/// 统计 `status == BotItemStatus::Open` 时每个 `to_bot` 的待处理任务单数量。
+#[must_use]
+pub fn count_open_items_by_bot(items: &[BotItemRecord]) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for item in items {
+        if item.status == BotItemStatus::Open {
+            *counts.entry(item.to_bot.clone()).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+/// 按 `active_bot_id` 过滤派工记录并按 `updated_at` 降序、`id` 降序排列。
+#[must_use]
+pub fn partition_bot_dispatches<'a>(
+    dispatches: &'a [DispatchRecord],
+    active_bot_id: Option<&str>,
+) -> Vec<&'a DispatchRecord> {
+    let mut out: Vec<&'a DispatchRecord> = dispatches
+        .iter()
+        .filter(|d| match active_bot_id {
+            Some(bot_id) => d.from_bot.as_deref() == Some(bot_id),
+            None => true,
+        })
+        .collect();
+    out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| b.id.cmp(&a.id)));
+    out
 }
 
 /// 收集 Bot Home 中存在的 `SOUL.md`、`MEMORY.md`、`memory/*.md` 与 `skills/<name>/SKILL.md`。
@@ -1894,6 +1923,50 @@ impl WincAdeShell {
                 }
                 ctx.actions.request_redraw = true;
             }
+            HitTarget::CancelDispatch(dispatch_id) => {
+                let can_cancel = self.snapshot.dispatches.iter().any(|d| {
+                    d.id == dispatch_id
+                        && matches!(d.status, DispatchStatus::Queued | DispatchStatus::Running)
+                });
+                if can_cancel {
+                    self.send_cmd(
+                        RuntimeCommand::UpdateDispatchStatus {
+                            dispatch_id,
+                            status: DispatchStatus::Failed,
+                            summary: Some("cancelled in bot panel".to_owned()),
+                            error_code: Some("cancelled".to_owned()),
+                            retry_at: None,
+                            provider_session_id: None,
+                        },
+                        ctx,
+                    );
+                }
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::RetryDispatch(dispatch_id) => {
+                let req = self
+                    .snapshot
+                    .dispatches
+                    .iter()
+                    .find(|d| d.id == dispatch_id && d.status == DispatchStatus::Failed)
+                    .map(|d| DispatchRequest {
+                        repo: d.repo.clone(),
+                        branch: d.branch.clone(),
+                        base_ref: d.base_ref.clone(),
+                        worktree_path: Some(d.worktree.clone()),
+                        backend: d.backend,
+                        brief: d.brief.clone(),
+                        from_bot: d.from_bot.clone(),
+                        model: d.model.clone(),
+                        effort: d.effort.clone(),
+                        permissions: d.permissions.clone(),
+                        fallback_backends: d.fallback_backends.clone(),
+                    });
+                if let Some(req) = req {
+                    self.send_cmd(RuntimeCommand::DispatchTask(req), ctx);
+                }
+                ctx.actions.request_redraw = true;
+            }
             HitTarget::OpenBotFolder(bot_id) => {
                 self.bot_menu = None;
                 if let Some(rec) = self.bot_records.iter().find(|b| b.id == bot_id) {
@@ -3006,13 +3079,18 @@ impl ShellHost for WincAdeShell {
             self.last_git_panel_cut,
         );
         self.last_layout = layout;
+        let open_items_by_bot = count_open_items_by_bot(&self.snapshot.items);
         let bot_item_groups = partition_bot_items(&self.snapshot.items, self.active_bot_id.as_deref());
-        let bot_open_count = self
-            .snapshot
-            .items
+        let bot_dispatches =
+            partition_bot_dispatches(&self.snapshot.dispatches, self.active_bot_id.as_deref());
+        let bot_sessions: Vec<&ShellAgentSession> = display_sessions
             .iter()
-            .filter(|it| it.status == BotItemStatus::Open)
-            .count();
+            .filter(|s| match self.active_bot_id.as_deref() {
+                Some(id) => s.bot_id.as_deref() == Some(id),
+                None => s.bot_id.is_some(),
+            })
+            .collect();
+        let bot_open_count = open_items_by_bot.values().copied().sum();
         let active_bot_rec = self
             .active_bot_id
             .as_deref()
@@ -3025,6 +3103,8 @@ impl ShellHost for WincAdeShell {
             show_done: self.bot_panel_show_done,
             inline_action: self.bot_item_inline_action.as_ref(),
             items: bot_item_groups,
+            sessions: bot_sessions,
+            dispatches: bot_dispatches,
             total_open_items: bot_open_count,
             files: &self.bot_home_files_cache,
             file_preview: self.bot_file_preview.as_ref(),
@@ -3088,6 +3168,7 @@ impl ShellHost for WincAdeShell {
             agent_sessions: &display_sessions,
             unread_worktrees: &unread,
             unread_bots: &unread_bot_ids,
+            open_items_by_bot: &open_items_by_bot,
             active_worktree,
             agent_quotas: &self.last_quota_snapshots,
             quota_popover_open: self.quota_popover_open,
@@ -4549,6 +4630,75 @@ mod tests {
         assert_eq!(ids(&all.needs_you), vec!["1", "2", "3"]);
         assert!(all.outgoing.is_empty());
         assert_eq!(ids(&all.done), vec!["4", "5", "6"]);
+    }
+
+    #[test]
+    fn count_open_items_by_bot_counts_only_open_by_to_bot() {
+        let items = vec![
+            make_test_item("1", "bot-a", "bot-b", BotItemStatus::Open),
+            make_test_item("2", "bot-c", "bot-b", BotItemStatus::Open),
+            make_test_item("3", "bot-b", "bot-a", BotItemStatus::Open),
+            make_test_item("4", "bot-a", "bot-b", BotItemStatus::Done),
+            make_test_item("5", "bot-a", "bot-c", BotItemStatus::Cancelled),
+        ];
+
+        let counts = count_open_items_by_bot(&items);
+        assert_eq!(counts.get("bot-b"), Some(&2));
+        assert_eq!(counts.get("bot-a"), Some(&1));
+        assert_eq!(counts.get("bot-c"), None);
+    }
+
+    #[test]
+    fn partition_bot_dispatches_filters_and_sorts_desc() {
+        fn make_dispatch(
+            id: &str,
+            from_bot: Option<&str>,
+            updated_at: u64,
+        ) -> DispatchRecord {
+            DispatchRecord {
+                id: id.to_owned(),
+                repo: PathBuf::from("/repo"),
+                branch: format!("branch-{id}"),
+                base_ref: None,
+                worktree: PathBuf::from(format!("/repo.worktrees/{id}")),
+                backend: Backend::Codex,
+                brief: "brief".to_owned(),
+                from_bot: from_bot.map(str::to_owned),
+                model: None,
+                effort: None,
+                permissions: None,
+                fallback_backends: Vec::new(),
+                session_id: format!("s-{id}"),
+                status: DispatchStatus::Running,
+                summary: None,
+                error_code: None,
+                retry_at: None,
+                requested_backend: None,
+                fallback_reason: None,
+                created_at: updated_at,
+                updated_at,
+            }
+        }
+
+        let dispatches = vec![
+            make_dispatch("d-1", Some("bot-a"), 100),
+            make_dispatch("d-2", Some("bot-b"), 300),
+            make_dispatch("d-3", Some("bot-a"), 200),
+            make_dispatch("d-4", Some("bot-a"), 200),
+            make_dispatch("d-5", None, 250),
+        ];
+
+        let a_ids: Vec<&str> = partition_bot_dispatches(&dispatches, Some("bot-a"))
+            .into_iter()
+            .map(|d| d.id.as_str())
+            .collect();
+        assert_eq!(a_ids, vec!["d-4", "d-3", "d-1"]);
+
+        let all_ids: Vec<&str> = partition_bot_dispatches(&dispatches, None)
+            .into_iter()
+            .map(|d| d.id.as_str())
+            .collect();
+        assert_eq!(all_ids, vec!["d-2", "d-5", "d-4", "d-3", "d-1"]);
     }
 
     #[test]
