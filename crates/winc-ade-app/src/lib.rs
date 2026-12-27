@@ -1838,6 +1838,16 @@ impl WincAdeShell {
                 self.save_ui_prefs();
                 ctx.actions.request_redraw = true;
             }
+            HitTarget::SelectToolsView(view) => {
+                select_right_tab(
+                    &mut self.right_mode,
+                    &mut self.diff_open,
+                    Some(view),
+                    ctx.actions,
+                );
+                self.sync_layout_rects();
+                self.save_ui_prefs();
+            }
             HitTarget::OpenBotPanel(bot_id) => {
                 self.bot_menu = None;
                 self.set_active_bot_id(Some(bot_id));
@@ -2678,7 +2688,35 @@ impl WincAdeShell {
     }
 }
 
+// Keep tab selection independent of the window/runtime so all transitions share
+// the same open/redraw contract.
+fn select_right_tab(
+    mode: &mut RightPaneMode,
+    open: &mut bool,
+    view: Option<winc_app::shell::ShellToolsView>,
+    actions: &mut winc_app::shell::HostActions,
+) {
+    *mode = if view.is_some() {
+        RightPaneMode::Tools
+    } else {
+        RightPaneMode::BotPanel
+    };
+    *open = true;
+    actions.switch_tools_view = view;
+    actions.request_redraw = true;
+}
+
 impl ShellHost for WincAdeShell {
+    fn on_bot_tab_clicked(&mut self, ctx: &mut HostContext<'_>) {
+        select_right_tab(&mut self.right_mode, &mut self.diff_open, None, ctx.actions);
+        self.ensure_active_bot_id();
+        if self.bot_panel_tab == BotPanelTab::Files && self.bot_file_preview.is_none() {
+            self.refresh_bot_home_files_cache();
+        }
+        self.sync_layout_rects();
+        self.save_ui_prefs();
+    }
+
     fn on_resumed(&mut self, ctx: &mut HostContext<'_>) {
         self.scale_factor = ctx.scale_factor;
         self.last_frame_bg = ctx.palette.frame_bg;
@@ -3985,6 +4023,54 @@ fn sync_auto_expanded_worktrees(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bot_tab_callback_selection_opens_from_every_right_mode_and_is_idempotent() {
+        for initial in [
+            RightPaneMode::Tools,
+            RightPaneMode::Review,
+            RightPaneMode::FullscreenEditor,
+            RightPaneMode::BotPanel,
+        ] {
+            for initially_open in [false, true] {
+                let mut mode = initial;
+                let mut open = initially_open;
+                let mut actions = winc_app::shell::HostActions::default();
+                for _ in 0..2 {
+                    select_right_tab(&mut mode, &mut open, None, &mut actions);
+                    assert_eq!(mode, RightPaneMode::BotPanel);
+                    assert!(open);
+                    assert!(actions.request_redraw);
+                    assert_eq!(actions.switch_tools_view, None);
+                    actions.request_redraw = false;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn select_tools_view_returns_to_each_classic_tab_and_keeps_pane_open() {
+        use winc_app::shell::{HostActions, ShellToolsView};
+        for view in [
+            ShellToolsView::Files,
+            ShellToolsView::Search,
+            ShellToolsView::Commit,
+        ] {
+            for initially_open in [false, true] {
+                let mut mode = RightPaneMode::BotPanel;
+                let mut open = initially_open;
+                let mut actions = HostActions::default();
+                select_right_tab(&mut mode, &mut open, Some(view), &mut actions);
+                assert_eq!(mode, RightPaneMode::Tools);
+                assert!(open);
+                assert!(actions.request_redraw);
+                assert_eq!(actions.switch_tools_view, Some(view));
+                select_right_tab(&mut mode, &mut open, None, &mut actions);
+                assert_eq!(mode, RightPaneMode::BotPanel);
+                assert_eq!(actions.switch_tools_view, None);
+            }
+        }
+    }
 
     #[test]
     fn sync_bots_from_root_discovers_and_rebuilds_without_overwriting_local_workspace() {

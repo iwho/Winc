@@ -3762,37 +3762,6 @@ fn draw_status_bar(
     push_hit(out, panel_rect, right_clip, HitTarget::ToggleDiff);
     rx = panel_rect.x - 6.0;
 
-    // Bot 右边栏（任务单 / 文件速览）紧凑开关 pill
-    {
-        let font = Font::ui(fonts.ui_small);
-        let bp_active = state.diff_open && state.right_mode == RightPaneMode::BotPanel;
-        let label = if state.bot_panel.total_open_items > 0 {
-            format!("Bot {}", state.bot_panel.total_open_items)
-        } else {
-            "Bot".to_owned()
-        };
-        let pill_w = frame.measure(font, &label) + 14.0;
-        let pill = Rect::new(rx - pill_w, bar.y + 3.0, pill_w, 20.0);
-        let hovered = pill.contains(state.hover.0, state.hover.1);
-        draw_winc_button(frame, p, pill, right_clip, hovered, bp_active);
-        let fg = if bp_active || hovered {
-            p.text
-        } else if state.bot_panel.total_open_items > 0 {
-            p.accent
-        } else {
-            p.text_muted
-        };
-        frame.text(
-            font,
-            (pill.x + 7.0, fonts.ui_baseline(pill, fonts.ui_small)),
-            &label,
-            fg,
-            right_clip,
-        );
-        push_hit(out, pill, right_clip, HitTarget::ToggleBotPanel);
-        rx = pill.x - 6.0;
-    }
-
     // 底部 Git 日志面板开关图标
     if state.git.panel_available {
         let git_panel_rect = Rect::new(rx - 22.0, bar.y + 3.0, 22.0, 20.0);
@@ -4936,6 +4905,32 @@ fn draw_bot_panel_pill(
     hovered
 }
 
+// Match the classic tools segment height; reduce padding before clipping on
+// narrow panes so navigation never overlaps the collapse/window controls.
+fn bot_tools_tab_rects(hdr: Rect, right: f32, text_widths: [f32; 4]) -> [Rect; 4] {
+    let mut x = hdr.x + 10.0;
+    let gap = 4.0;
+    let available = (right - x - gap * 3.0).max(0.0);
+    let text_width: f32 = text_widths.iter().sum();
+    let padding = ((available - text_width) / 4.0).clamp(0.0, 16.0);
+    let total = text_width + padding * 4.0;
+    let scale = if total > 0.0 {
+        (available / total).min(1.0)
+    } else {
+        1.0
+    };
+    text_widths.map(|text| {
+        let rect = Rect::new(
+            x,
+            hdr.y + (hdr.h - 22.0) * 0.5,
+            (text + padding) * scale,
+            22.0,
+        );
+        x = rect.right() + gap;
+        rect
+    })
+}
+
 fn draw_bot_panel_card(
     frame: &mut Frame<'_>,
     p: &Palette,
@@ -4957,7 +4952,7 @@ fn draw_bot_panel_card(
         p.border.alpha(0.28),
     );
 
-    // 顶栏右侧：折叠按钮（ToggleDiff）与「工具」切换按钮（CloseBotPanel）
+    // 顶栏右侧保留折叠按钮。
     let close_btn = Rect::new(
         hdr.right() - right_inset - BUTTON_SMALL,
         hdr.y + 6.0,
@@ -4969,29 +4964,36 @@ fn draw_bot_panel_card(
     });
     push_top_hit(out, close_btn, HitTarget::ToggleDiff);
 
-    let tool_label = "工具";
-    let tool_w = (frame.measure(Font::ui(fonts.ui_small), tool_label) + 12.0).max(36.0);
-    let tool_btn = Rect::new(
-        close_btn.x - 4.0 - tool_w,
-        hdr.y + 6.0,
-        tool_w,
-        BUTTON_SMALL,
-    );
-    draw_bot_panel_pill(
-        frame,
-        p,
-        fonts,
-        tool_btn,
-        hdr,
-        tool_label,
-        false,
-        false,
-        state.hover,
-    );
-    push_top_hit(out, tool_btn, HitTarget::CloseBotPanel);
+    // 一级工具导航，Git 始终展示，Bot 为当前选中项。
+    use winc_app::shell::ShellToolsView;
+    let tabs = [
+        ("文件", Some(ShellToolsView::Files)),
+        ("搜索", Some(ShellToolsView::Search)),
+        ("Git", Some(ShellToolsView::Commit)),
+        ("Bot", None),
+    ];
+    let widths = tabs.map(|(label, _)| frame.measure(Font::ui(fonts.ui_small), label));
+    let rects = bot_tools_tab_rects(hdr, close_btn.x - 6.0, widths);
+    for ((label, view), rect) in tabs.into_iter().zip(rects) {
+        draw_bot_panel_pill(
+            frame,
+            p,
+            fonts,
+            rect,
+            rect.intersect(hdr),
+            label,
+            view.is_none(),
+            false,
+            state.hover,
+        );
+        if let Some(view) = view {
+            push_top_hit(out, rect, HitTarget::SelectToolsView(view));
+        }
+    }
 
-    // 顶栏左侧：分段 Tab（Items / Chats / Files）
-    let max_tab_right = tool_btn.x - 6.0;
+    // 二级导航独占一行，后续可在此扩展 Schedules。
+    let secondary = Rect::new(inner.x, hdr.bottom(), inner.w, 32.0);
+    let max_tab_right = secondary.right() - 10.0;
     let needs_count = state.bot_panel.items.needs_you.len();
     let items_label = if needs_count > 0 {
         format!("Items {needs_count}")
@@ -5016,20 +5018,25 @@ fn draw_bot_panel_card(
 
     let mut tx = hdr.x + 10.0;
     for (tab, label, w, accent) in [
-        (BotPanelTab::Items, items_label.as_str(), items_w, needs_count > 0),
+        (
+            BotPanelTab::Items,
+            items_label.as_str(),
+            items_w,
+            needs_count > 0,
+        ),
         (BotPanelTab::Chats, chats_label, chats_w, false),
         (BotPanelTab::Files, files_label, files_w, false),
     ] {
         if tx + w > max_tab_right + 1.0 {
             break;
         }
-        let rect = Rect::new(tx, hdr.y + 6.0, w, BUTTON_SMALL);
+        let rect = Rect::new(tx, secondary.y + 6.0, w, BUTTON_SMALL);
         draw_bot_panel_pill(
             frame,
             p,
             fonts,
             rect,
-            hdr,
+            secondary,
             label,
             state.bot_panel.tab == tab,
             accent,
@@ -5040,7 +5047,7 @@ fn draw_bot_panel_card(
     }
 
     // Bot 切换条（展示当前 Bot 名称；超过 1 个 Bot 时可横排切换；带待处理计数）
-    let mut content_top = hdr.bottom() + 6.0;
+    let mut content_top = secondary.bottom() + 6.0;
     if !state.bots.is_empty() {
         let bar = Rect::new(inner.x + 10.0, content_top, (inner.w - 20.0).max(0.0), 22.0);
         if state.bots.len() == 1 {
@@ -5060,7 +5067,11 @@ fn draw_bot_panel_card(
                 Font::ui(fonts.ui_small).bold(),
                 (bar.x + 2.0, fonts.ui_baseline(bar, fonts.ui_small)),
                 &label,
-                if open_count > 0 { p.accent } else { p.text_muted },
+                if open_count > 0 {
+                    p.accent
+                } else {
+                    p.text_muted
+                },
                 bar,
             );
         } else {
@@ -6614,6 +6625,27 @@ pub fn draw_quota_popover_overlay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bot_tools_tabs_fit_before_controls_and_align_with_classic_header() {
+        for width in [280.0, 360.0, 560.0] {
+            for inset in [8.0, 132.0] {
+                let hdr = Rect::new(800.0, 7.0, width, PANE_HEADER_HEIGHT);
+                let close_x = hdr.right() - inset - BUTTON_SMALL;
+                let rects = bot_tools_tab_rects(hdr, close_x - 6.0, [23.0, 23.0, 18.0, 19.0]);
+                assert!(rects[0].x >= hdr.x + 10.0);
+                assert!(rects[3].right() <= close_x - 5.99);
+                for rect in rects {
+                    assert!(rect.w > 0.0);
+                    assert_eq!(rect.y + rect.h * 0.5, hdr.y + hdr.h * 0.5);
+                    assert!(rect.bottom() <= hdr.bottom());
+                }
+                for pair in rects.windows(2) {
+                    assert!(pair[0].right() < pair[1].x);
+                }
+            }
+        }
+    }
 
     #[test]
     fn project_badge_colors_avoid_collisions_and_skip_home() {
