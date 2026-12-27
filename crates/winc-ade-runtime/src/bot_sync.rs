@@ -43,7 +43,20 @@ impl fmt::Display for BotSyncError {
             Self::DirectoryNotEmptyNotRepo => {
                 write!(f, "目录非空且不是 Git 仓库，请选择空目录或手动处理")
             }
-            other => write!(f, "{other:?}"),
+            Self::InvalidUrl(_) => {
+                write!(f, "仓库地址无效，请使用不含凭据、查询参数或片段的 Git 地址")
+            }
+            Self::RemoteMismatch { current, expected } => {
+                write!(
+                    f,
+                    "仓库绑定不一致：当前 origin 为 {current}，配置为 {expected}"
+                )
+            }
+            Self::SensitiveContent { path, reason } => {
+                write!(f, "检测到敏感内容，已停止推送：{path}（{reason}）")
+            }
+            Self::Conflict(detail) => write!(f, "同步发生冲突，请手动解决后重试：{detail}"),
+            Self::GitFailed { op, detail } => write!(f, "Git 同步失败（{op}）：{detail}"),
         }
     }
 }
@@ -70,11 +83,19 @@ pub fn normalize_repo_url(raw: &str) -> Option<String> {
     let url = raw.trim();
     if url.is_empty()
         || url.starts_with('-')
+        || url.contains(['?', '#'])
         || !["https://", "http://", "ssh://", "git@", "file://"]
             .iter()
             .any(|p| url.starts_with(p) && url.len() > p.len())
     {
         return None;
+    }
+    for scheme in ["http://", "https://", "ssh://"] {
+        if let Some(rest) = url.strip_prefix(scheme)
+            && rest.split('/').next().unwrap_or_default().contains('@')
+        {
+            return None;
+        }
     }
     Some(url.to_owned())
 }
@@ -163,6 +184,7 @@ pub fn ensure_bots_repo_bound(root: &Path, repo_url: &str) -> Result<bool, BotSy
     let mut c = command(parent);
     let o = c
         .arg("clone")
+        .arg("--")
         .arg(&url)
         .arg(&absolute)
         .output()
@@ -399,7 +421,21 @@ mod tests {
     }
     #[test]
     fn urls() {
-        for raw in ["", "  ", "-upload-pack=x", "https://x\n", "https://"] {
+        for raw in [
+            "",
+            "  ",
+            "-upload-pack=x",
+            "https://x\n",
+            "https://",
+            "https://host/repo?token=secret",
+            "https://host/repo#fragment",
+            "git@host:repo?query",
+            "file:///tmp/repo#fragment",
+            "https://token@host/repo",
+            "http://token@host/repo",
+            "ssh://user:pass@host/repo",
+            "ssh://git@host/repo",
+        ] {
             assert!(!is_valid_git_repo_url(raw));
         }
         for raw in [

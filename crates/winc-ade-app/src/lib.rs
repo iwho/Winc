@@ -8,6 +8,7 @@
 pub mod avatars;
 pub mod draw;
 pub mod layout;
+mod schedules;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -20,11 +21,12 @@ use winc_ade_runtime::{
     AgentQuotaSnapshot, Backend, BotHomePaths, BotItemRecord, BotItemStatus, BotRecord,
     BotSyncError, BotSyncOutcome, DispatchRecord, DispatchRequest, DispatchStatus,
     ElicitationResponse, EmbeddedIpcHandle, PermissionMode, QuotaBucket, RuntimeClient,
-    RuntimeCommand, RuntimeConfig, RuntimeEvent, RuntimeSnapshot, SavedAgentTab, SessionRecord,
-    UiPreferences, WorktreeRecord, ade_state_path, backend_from_key,
-    build_bot_context_with_workspaces, default_discovery_path, discover_bots_in_root,
-    ensure_bot_home, ensure_bots_root_gitignore, format_window_label, merge_discovered_bots,
-    normalize_repo_url, probe_agy_quota, probe_codex_quota, resolve_bots_root, sync_bots_repo,
+    RuntimeCommand, RuntimeConfig, RuntimeEvent, RuntimeSnapshot, SavedAgentTab, ScheduleRecord,
+    ScheduleRunState, SessionRecord, UiPreferences, WorktreeRecord, ade_state_path,
+    backend_from_key, build_bot_context_with_workspaces, default_discovery_path,
+    discover_bots_in_root, ensure_bot_home, ensure_bots_root_gitignore, format_window_label,
+    merge_discovered_bots, normalize_repo_url, probe_agy_quota, probe_codex_quota,
+    resolve_bots_root, sync_bots_repo,
 };
 use winc_app::shell::{
     EventFlow, FrameMeta, HostContext, ShellAgentAction, ShellAgentSession, ShellFactory,
@@ -355,19 +357,9 @@ impl BotSyncModalDraft {
         if self.url.text().trim().is_empty() {
             return Ok(None);
         }
-        let raw = self.url.text().trim();
-        if let Some((scheme, rest)) = raw.split_once("://") {
-            let authority = rest.split('/').next().unwrap_or_default();
-            let userinfo = authority.rsplit_once('@').map(|(user, _)| user);
-            if userinfo.is_some_and(|user| scheme != "ssh" || user.contains(':'))
-                || raw.contains(['?', '#'])
-            {
-                return Err("请勿在仓库地址中包含 Token 或密码，请使用系统 Git 凭据管理器".into());
-            }
-        }
         normalize_repo_url(self.url.text())
             .map(Some)
-            .ok_or_else(|| "仓库地址格式无效，请使用 https://、git@ 或 file:// 地址".to_owned())
+            .ok_or_else(|| "仓库地址无效，请使用不含凭据、查询参数或片段的 https://、git@ 或 file:// 地址".to_owned())
     }
 }
 
@@ -581,6 +573,11 @@ pub struct WincAdeShell {
     bot_records: Vec<BotRecord>,
     active_bot_id: Option<String>,
     bot_panel_tab: BotPanelTab,
+    bot_schedules_cache: BTreeMap<String, Vec<ScheduleRecord>>,
+    schedule_runs: BTreeMap<String, ScheduleRunState>,
+    schedule_state_path: Option<PathBuf>,
+    last_schedule_tick_at: Option<Instant>,
+    _schedule_timer: mpsc::Sender<()>,
     bot_panel_scroll: f32,
     bot_panel_max_scroll: f32,
     bot_panel_show_done: bool,
@@ -720,6 +717,7 @@ impl WincAdeShell {
         {
             let mut shell = Self::with_runtime(wake, runtime);
             shell.external_daemon = true;
+            shell.enable_schedule_persistence();
             return shell;
         }
         let wake_for_runtime = wake.clone();
@@ -731,6 +729,7 @@ impl WincAdeShell {
             wake_for_runtime.wake();
         });
         let mut shell = Self::with_runtime(wake, runtime);
+        shell.enable_schedule_persistence();
         shell.ipc_enabled = resolve_ipc_enabled(shell.snapshot.ui.ipc_enabled);
         if shell.ipc_enabled {
             shell.start_embedded_ipc();
@@ -844,7 +843,21 @@ impl WincAdeShell {
             .filter(|url| !url.trim().is_empty());
         let bots_auto_sync = snapshot.ui.bots_auto_sync;
         let active_bot_id = bot_records.first().map(|b| b.id.clone());
-        Self {
+        let (schedule_timer, schedule_rx) = mpsc::channel();
+        let schedule_wake = wake.clone();
+        if let Err(err) = std::thread::Builder::new()
+            .name("bot-schedule-timer".into())
+            .spawn(move || {
+                while let Err(mpsc::RecvTimeoutError::Timeout) =
+                    schedule_rx.recv_timeout(Duration::from_secs(15))
+                {
+                    schedule_wake.wake();
+                }
+            })
+        {
+            startup_notices.push(format!("无法启动计划定时器：{err}"));
+        }
+        let mut shell = Self {
             wake,
             runtime,
             snapshot,
@@ -868,6 +881,11 @@ impl WincAdeShell {
             bot_records,
             active_bot_id,
             bot_panel_tab: BotPanelTab::Items,
+            bot_schedules_cache: BTreeMap::new(),
+            schedule_runs: BTreeMap::new(),
+            schedule_state_path: None,
+            last_schedule_tick_at: None,
+            _schedule_timer: schedule_timer,
             bot_panel_scroll: 0.0,
             bot_panel_max_scroll: 0.0,
             bot_panel_show_done: false,
@@ -954,7 +972,9 @@ impl WincAdeShell {
             temp_wt_last_check_at: 0,
             temp_wt_delete_attempted: BTreeMap::new(),
             last_frame_bg: cpui_render::Color::hex(0x161616),
-        }
+        };
+        shell.reload_all_bot_schedules();
+        shell
     }
 
     /// 返回内部无界面运行时客户端是否已就绪。
@@ -2178,6 +2198,43 @@ impl WincAdeShell {
                 self.save_ui_prefs();
                 ctx.actions.request_redraw = true;
             }
+            HitTarget::ToggleScheduleEnabled {
+                bot_id,
+                schedule_id,
+            } => {
+                self.toggle_schedule_enabled(&bot_id, &schedule_id);
+                ctx.actions
+                    .notices
+                    .extend(std::mem::take(&mut self.runtime_notices));
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::RunScheduleNow {
+                bot_id,
+                schedule_id,
+            } => {
+                self.run_schedule_now(&bot_id, &schedule_id, now_secs());
+                ctx.actions
+                    .notices
+                    .extend(std::mem::take(&mut self.runtime_notices));
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::DeleteSchedule {
+                bot_id,
+                schedule_id,
+            } => {
+                self.delete_schedule(&bot_id, &schedule_id);
+                ctx.actions
+                    .notices
+                    .extend(std::mem::take(&mut self.runtime_notices));
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::RefreshSchedules => {
+                self.reload_all_bot_schedules();
+                ctx.actions
+                    .notices
+                    .extend(std::mem::take(&mut self.runtime_notices));
+                ctx.actions.request_redraw = true;
+            }
             HitTarget::SelectBotPanelTab(tab) => {
                 if self.bot_panel_tab != tab {
                     self.bot_panel_tab = tab;
@@ -2740,8 +2797,10 @@ impl WincAdeShell {
         } else {
             raw_name
         };
-        self.bot_sync_dirty = true;
-        let _ = self.bot_sync_timer.send(Duration::from_secs(5));
+        if self.bots_repo_url.is_some() && self.bots_auto_sync {
+            self.bot_sync_dirty = true;
+            let _ = self.bot_sync_timer.send(Duration::from_secs(5));
+        }
         let root = self.active_bots_root();
         if let Some(edit_id) = draft.editing_bot_id {
             if let Some(rec) = self.bot_records.iter_mut().find(|b| b.id == edit_id) {
@@ -3066,6 +3125,7 @@ impl ShellHost for WincAdeShell {
 
     fn on_resumed(&mut self, ctx: &mut HostContext<'_>) {
         self.maybe_auto_sync_bots();
+        self.maybe_tick_schedules();
         self.scale_factor = ctx.scale_factor;
         self.last_frame_bg = ctx.palette.frame_bg;
         let (_redraw, notices) = self.pump_runtime(ctx);
@@ -3097,9 +3157,10 @@ impl ShellHost for WincAdeShell {
     }
 
     fn on_wake(&mut self, ctx: &mut HostContext<'_>) {
+        let schedule_tick = self.maybe_tick_schedules();
         let sync_changed = self.drain_bot_sync();
         let (mut redraw, notices) = self.pump_runtime(ctx);
-        redraw |= sync_changed;
+        redraw |= sync_changed || schedule_tick;
         let previous_status = self.bot_sync_status.clone();
         self.maybe_auto_sync_bots();
         redraw |= previous_status != self.bot_sync_status;
@@ -3564,6 +3625,12 @@ impl ShellHost for WincAdeShell {
             .as_deref()
             .and_then(|id| self.bot_records.iter().find(|b| b.id == id));
         let bot_panel_state = BotPanelState {
+            schedules: self
+                .active_bot_id
+                .as_ref()
+                .and_then(|id| self.bot_schedules_cache.get(id))
+                .map_or(&[], Vec::as_slice),
+            schedule_runs: &self.schedule_runs,
             active_bot_id: self.active_bot_id.as_deref(),
             active_bot_name: active_bot_rec.map(|b| b.name.as_str()),
             tab: self.bot_panel_tab,
@@ -3698,6 +3765,10 @@ impl ShellHost for WincAdeShell {
         self.save_ui_prefs();
         self.save_agent_tabs_if_dirty();
         self.runtime.shutdown();
+        self.persist_schedule_runs();
+        if !self.external_daemon {
+            self.merge_schedule_runs_on_exit();
+        }
     }
 }
 

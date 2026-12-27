@@ -411,6 +411,7 @@ fn decode_bot_item(json: &Json) -> Result<BotItemRecord, String> {
 pub fn encode_snapshot(snap: &RuntimeSnapshot) -> Json {
     let persisted = PersistedState {
         version: STATE_SCHEMA_VERSION,
+        schedule_runs: Default::default(),
         projects: snap.projects.clone(),
         visible_worktrees: snap.visible_worktrees.clone(),
         ui: snap.ui.clone(),

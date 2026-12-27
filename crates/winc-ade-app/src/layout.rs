@@ -78,6 +78,8 @@ pub enum BotPanelTab {
     Chats,
     /// Bot Home 人设、记忆与技能文件速览。
     Files,
+    /// Machine-local scheduled Bot prompts.
+    Schedules,
 }
 
 /// 中间主区当前展示的视图。
@@ -328,8 +330,31 @@ pub enum HitTarget {
     SelectToolsView(winc_app::shell::ShellToolsView),
     /// 指定 `bot_id` 并打开右栏 `BotPanel`。
     OpenBotPanel(String),
-    /// 切换 Bot 面板当前页签（`Items` / `Chats` / `Files`）。
+    /// 切换 Bot 面板当前页签（`Items` / `Chats` / `Files` / `Schedules`）。
     SelectBotPanelTab(BotPanelTab),
+    /// Toggle a shared schedule definition.
+    ToggleScheduleEnabled {
+        /// Owning Bot ID.
+        bot_id: String,
+        /// Schedule ID within the Bot.
+        schedule_id: String,
+    },
+    /// Trigger one local run immediately.
+    RunScheduleNow {
+        /// Owning Bot ID.
+        bot_id: String,
+        /// Schedule ID within the Bot.
+        schedule_id: String,
+    },
+    /// Delete a definition and its local run state.
+    DeleteSchedule {
+        /// Owning Bot ID.
+        bot_id: String,
+        /// Schedule ID within the Bot.
+        schedule_id: String,
+    },
+    /// Reload all Bot schedule files.
+    RefreshSchedules,
     /// 关闭 Bot 面板，切回 `RightPaneMode::Tools`。
     CloseBotPanel,
     /// 在 Bot 面板内切换当前查看的 Bot。

@@ -14,6 +14,7 @@ pub use bot_sync::{
 pub mod codec;
 pub mod ipc;
 pub mod quota;
+pub mod schedule;
 pub mod store;
 pub mod transport;
 pub mod types;
@@ -39,6 +40,11 @@ pub use ipc::{
 pub use quota::{
     AgentQuotaSnapshot, QuotaBucket, format_countdown, format_window_label, parse_agy_usage_json,
     parse_codex_rate_limits_json, parse_iso8601_utc, probe_agy_quota, probe_codex_quota,
+};
+pub use schedule::{
+    MissedRunPolicy, ScheduleRecord, ScheduleRunState, collect_due_schedules,
+    format_schedule_cadence, format_schedule_next_hint, load_bot_schedules, next_run_after,
+    save_bot_schedules, schedule_run_key,
 };
 pub use store::{PersistedState, STATE_SCHEMA_VERSION, ade_state_path, load_state, save_state};
 pub use transport::{
