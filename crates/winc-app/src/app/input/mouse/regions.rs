@@ -30,6 +30,15 @@ impl App {
             return Some(Hover::ShellBotTab);
         }
         // 第二行的项目和分支，三个视图都一样。
+        if self
+            .shell_tools_collapse_rect()
+            .is_some_and(|r| r.contains(x, y))
+        {
+            return Some(Hover::ShellToolsCollapse);
+        }
+        if self.shell_meta.tools_shell_content {
+            return None;
+        }
         if self.hits.project.contains(x, y) {
             return Some(Hover::ProjectName);
         }
@@ -523,6 +532,14 @@ impl App {
 
         // 点击切换按钮：已在该页时也把焦点交给它（文件树或搜索输入框）。
         if let Some(view) = hit(&self.sidebar_tabs(), x, y) {
+            let shell_view = match view {
+                SidebarView::Files => crate::shell::ShellToolsView::Files,
+                SidebarView::Search => crate::shell::ShellToolsView::Search,
+                SidebarView::Commit => crate::shell::ShellToolsView::Commit,
+            };
+            self.with_shell(|shell, ctx| shell.on_tools_tab_clicked(ctx, shell_view));
+            self.refresh_shell_meta((self.layout.window.w, self.layout.window.h));
+            self.apply_shell_layout();
             match view {
                 SidebarView::Files => self.show_files(),
                 SidebarView::Search => self.show_global_search(false, None),
@@ -533,7 +550,21 @@ impl App {
         }
         if self.shell_bot_tab_rect().is_some_and(|r| r.contains(x, y)) {
             self.with_shell(|shell, ctx| shell.on_bot_tab_clicked(ctx));
+            self.refresh_shell_meta((self.layout.window.w, self.layout.window.h));
+            self.apply_shell_layout();
             return true;
+        }
+        if self
+            .shell_tools_collapse_rect()
+            .is_some_and(|r| r.contains(x, y))
+        {
+            self.with_shell(|shell, ctx| shell.on_tools_collapsed(ctx));
+            self.refresh_shell_meta((self.layout.window.w, self.layout.window.h));
+            self.apply_shell_layout();
+            return true;
+        }
+        if self.shell_meta.tools_shell_content {
+            return false;
         }
         if self.hits.project.contains(x, y) {
             self.open_project_menu();
@@ -971,7 +1002,7 @@ mod shell_bot_tab_tests {
         app.layout.sidebar = Rect::new(600.0, 0.0, 300.0, 700.0);
         let rect = app.shell_bot_tab_rect().unwrap();
         let last = app.sidebar_tabs().last().unwrap().0;
-        assert_eq!(rect.x, last.right() + 8.0);
+        assert_eq!(rect.x, last.right() + winc_layout::SEGMENT_SPACING);
         assert_eq!(rect.y, last.y);
         assert_eq!(rect.h, last.h);
         assert!(rect.right() <= app.layout.sidebar.right() - 28.0);
@@ -1001,5 +1032,99 @@ mod shell_bot_tab_tests {
         app.git.root = Some(std::path::PathBuf::from("G:/fake-repo"));
         app.with_shell(|_, ctx| ctx.actions.switch_tools_view = Some(ShellToolsView::Commit));
         assert_eq!(app.panels.sidebar.view, SidebarView::Commit);
+    }
+
+    #[test]
+    fn shell_bot_tab_shared_geometry_and_body_routing() {
+        let mut app = crate::app::snapshot::blank_app(false);
+        app.shell = Some(Box::new(BotShell));
+        app.git.root = Some(std::path::PathBuf::from("G:/fake-repo"));
+        for (controls, width) in [false, true]
+            .into_iter()
+            .flat_map(|controls| [280.0, 360.0, 560.0].map(|w| (controls, w)))
+        {
+            app.window.controls = controls;
+            app.window.buttons = Default::default();
+            app.window.fullscreen = false;
+            app.shell_meta.tools_rect = Some(Rect::new(600.0, 8.0, width, 600.0));
+            app.shell_meta.tools_shell_content = true;
+            app.focus = Focus::GlobalQuery;
+            app.apply_shell_layout();
+            assert_eq!(
+                app.focus,
+                Focus::Agent,
+                "hidden search input must lose focus"
+            );
+            let tabs = app.sidebar_tabs();
+            let bot = app
+                .shell_bot_tab_rect()
+                .expect("Bot must fit with Git and window controls");
+            assert_eq!(bot.w, tabs[0].0.w);
+            assert_eq!(bot.h, tabs[0].0.h);
+            assert!(bot.right() < app.shell_tools_collapse_rect().unwrap().x);
+            assert!(app.shell_native_tools_at(bot.x + 1.0, bot.y + 1.0));
+            let body = (610.0, 200.0);
+            assert!(!app.shell_native_tools_at(body.0, body.1));
+            assert_eq!(app.panel_hover_at(body.0, body.1), None);
+            assert!(!app.click_panel(body.0, body.1));
+            assert_eq!(app.layout.tree, Rect::default());
+            app.panels.sidebar.view = SidebarView::Search;
+            assert!(!app.panel_shown());
+            app.panels.sidebar.view = SidebarView::Commit;
+            assert!(!app.commit_shown());
+            app.shell_meta.tools_shell_content = false;
+            app.apply_shell_layout();
+            assert!(app.commit_shown());
+            assert!(app.shell_native_tools_at(body.0, body.1));
+            assert!(app.layout.tree.h > 0.0);
+        }
+    }
+
+    #[test]
+    fn shell_bot_tab_clicks_sync_metadata_before_the_next_frame() {
+        struct ToolsShell {
+            bot: bool,
+            open: bool,
+        }
+        impl ShellHost for ToolsShell {
+            fn frame_meta(&self, _: (f32, f32)) -> crate::shell::FrameMeta {
+                crate::shell::FrameMeta {
+                    tools_rect: self.open.then(|| Rect::new(600.0, 8.0, 300.0, 600.0)),
+                    tools_shell_content: self.bot,
+                    ..Default::default()
+                }
+            }
+            fn on_bot_tab_clicked(&mut self, _: &mut HostContext<'_>) {
+                self.bot = true;
+            }
+            fn on_tools_tab_clicked(&mut self, _: &mut HostContext<'_>, _: ShellToolsView) {
+                self.bot = false;
+            }
+            fn on_tools_collapsed(&mut self, _: &mut HostContext<'_>) {
+                self.open = false;
+            }
+        }
+        let mut app = crate::app::snapshot::blank_app(false);
+        app.shell = Some(Box::new(ToolsShell {
+            bot: false,
+            open: true,
+        }));
+        app.refresh_shell_meta((1000.0, 700.0));
+        app.apply_shell_layout();
+        app.focus = Focus::GlobalQuery;
+        let bot = app.shell_bot_tab_rect().unwrap();
+        assert!(app.click_panel(bot.x + 1.0, bot.y + 1.0));
+        assert!(app.shell_meta.tools_shell_content);
+        assert_eq!(app.focus, Focus::Agent);
+        assert!(!app.shell_native_tools_at(610.0, 200.0));
+        let files = app.sidebar_tabs()[0].0;
+        assert!(app.click_panel(files.x + 1.0, files.y + 1.0));
+        assert!(!app.shell_meta.tools_shell_content);
+        assert!(app.shell_native_tools_at(610.0, 200.0));
+        app.focus = Focus::CommitMessage;
+        let collapse = app.shell_tools_collapse_rect().unwrap();
+        assert!(app.click_panel(collapse.x + 1.0, collapse.y + 1.0));
+        assert!(app.shell_meta.tools_rect.is_none());
+        assert_eq!(app.focus, Focus::Agent);
     }
 }

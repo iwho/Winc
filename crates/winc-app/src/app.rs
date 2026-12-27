@@ -90,7 +90,9 @@ pub(crate) use plugins::rulers;
 pub(crate) use scroll::ScrollTarget;
 pub(crate) use settings::about::UpdateAction;
 pub(crate) use settings::shortcuts::KeyEdit;
-pub(crate) use settings::{CommunityInlineReadme, agent_client_order_text, exclude_text, rulers_text};
+pub(crate) use settings::{
+    CommunityInlineReadme, agent_client_order_text, exclude_text, rulers_text,
+};
 pub use settings::{DialogCache, SettingsState};
 pub(crate) use status::install_extension_languages;
 pub(crate) use status::language_picker::LanguageRow;
@@ -1430,6 +1432,27 @@ impl App {
         if self.shell.is_none() {
             return;
         }
+        if (self.shell_meta.tools_shell_content || self.shell_meta.tools_rect.is_none())
+            && matches!(
+                self.focus,
+                Focus::Tree
+                    | Focus::TreeFilter
+                    | Focus::GlobalQuery
+                    | Focus::GlobalReplace
+                    | Focus::GlobalInclude
+                    | Focus::GlobalExclude
+                    | Focus::Results
+                    | Focus::CommitMessage
+                    | Focus::CommitList
+                    | Focus::Outline
+            )
+        {
+            self.set_focus(if self.shell_meta.editor_rect.is_some() {
+                Focus::Editor
+            } else {
+                Focus::Agent
+            });
+        }
         self.layout.splitter = Rect::default();
         self.layout.project_windows = Rect::default();
         self.layout.outline = Rect::default();
@@ -1460,6 +1483,21 @@ impl App {
                 tools.w,
                 (tools.bottom() - self.layout.sidebar_header.bottom()).max(0.0),
             );
+            if self.shell_meta.tools_shell_content {
+                self.layout.sidebar_header = Rect::default();
+                self.layout.tree = Rect::default();
+                self.hits.project = Rect::default();
+                self.hits.tree_tools.clear();
+                self.hits.tree_more = None;
+                self.hits.tree_hovered = None;
+                self.hits.tree_segments.clear();
+                self.hits.plugin_sidebar.clear();
+                self.hits.commit.clear();
+                self.hits.search_open_folder = None;
+                self.panels.tree.overflow = None;
+                self.panels.global.overflow = None;
+                self.git.commit.overflow = None;
+            }
         } else {
             self.layout.sidebar = Rect::default();
             self.layout.sidebar_header = Rect::default();

@@ -279,6 +279,8 @@ pub struct FrameMeta {
     pub editor_rect: Option<Rect>,
     /// 宿主将经典 Winc 左侧功能栏（文件树 / 搜索 / Git）挂载绘制到的矩形（为空时隐藏）。
     pub tools_rect: Option<Rect>,
+    /// Shell owns the tools body; host still draws and handles the shared header.
+    pub tools_shell_content: bool,
     /// 外壳底部状态栏中 Git 分支按钮的矩形（供原生分支选择器向上贴齐锚点）。
     pub git_branch_rect: Option<Rect>,
     /// 外壳当前是否正在独占捕获指针拖动（如拖动分栏分隔条）；为 `true` 时跨过 `agent_rect` 也不移交事件。
@@ -383,6 +385,11 @@ pub struct HostContext<'a> {
 pub trait ShellHost {
     /// 用户点击右栏顶栏 `Bot` 子标签时通知外壳切入 Bot 子面板。
     fn on_bot_tab_clicked(&mut self, _ctx: &mut HostContext<'_>) {}
+
+    /// Select a native segment in the shared tools header.
+    fn on_tools_tab_clicked(&mut self, _ctx: &mut HostContext<'_>, _view: ShellToolsView) {}
+    /// Collapse the shared tools island, including shell supplied content.
+    fn on_tools_collapsed(&mut self, _ctx: &mut HostContext<'_>) {}
 
     /// 窗口首次就绪后的回调。
     fn on_resumed(&mut self, _ctx: &mut HostContext<'_>) {}

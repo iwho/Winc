@@ -28,6 +28,9 @@ use winc_theme::{
     TAB_GAP, TAB_HEIGHT, TREE_ROW,
 };
 
+mod bot_overview;
+use bot_overview::draw_bot_panel_overview;
+
 use crate::layout::{
     AdeLayout, BotPanelTab, COMPOSER_HEIGHT, DRAG_STRIP_HEIGHT, FocusTarget, HitRegion, HitTarget,
     MainView, PANE_HEADER_HEIGHT, RightPaneMode,
@@ -47,6 +50,8 @@ pub struct BotPanelState<'a> {
     pub tab: BotPanelTab,
     /// 当前纵向滚动偏移。
     pub scroll: f32,
+    /// One-shot detail record to bring into view.
+    pub focus: Option<&'a str>,
     /// 是否展开「已完成」分组。
     pub show_done: bool,
     /// 某条任务单当前展开的内联操作。
@@ -292,6 +297,8 @@ pub struct DrawOutput {
     pub diff_max_scroll: f32,
     /// Bot 右边栏可滚动最大范围。
     pub bot_panel_max_scroll: f32,
+    /// Resolved offset of a requested detail record.
+    pub bot_panel_scroll_to: Option<f32>,
     /// 本帧请求宿主挂载真实 `winc-agent` 面板的逻辑矩形。
     pub agent_rect: Option<Rect>,
     /// 本帧请求宿主挂载原生审阅区 / 全屏编辑器的逻辑矩形。
@@ -446,7 +453,12 @@ pub fn draw_shell(
     }
     if let Some(tools_rect) = layout.diff {
         if state.right_mode == RightPaneMode::BotPanel {
-            out.tools_rect = None;
+            out.tools_rect = Some(Rect::new(
+                tools_rect.x + 4.0,
+                tools_rect.y + 2.0,
+                (tools_rect.w - 6.0).max(0.0),
+                (tools_rect.h - 4.0).max(0.0),
+            ));
             draw_bot_panel_card(frame, p, fonts, state, tools_rect, &mut out);
         } else if state.mount_real_agent {
             // 与顶部窗口控制按钮（— □ ×）同一行对齐，让「文件 / 搜索 / Git」按钮紧贴右栏顶部左侧；
@@ -5132,32 +5144,6 @@ fn draw_bot_panel_pill(
     hovered
 }
 
-// Match the classic tools segment height; reduce padding before clipping on
-// narrow panes so navigation never overlaps the collapse/window controls.
-fn bot_tools_tab_rects(hdr: Rect, right: f32, text_widths: [f32; 4]) -> [Rect; 4] {
-    let mut x = hdr.x + 10.0;
-    let gap = 4.0;
-    let available = (right - x - gap * 3.0).max(0.0);
-    let text_width: f32 = text_widths.iter().sum();
-    let padding = ((available - text_width) / 4.0).clamp(0.0, 16.0);
-    let total = text_width + padding * 4.0;
-    let scale = if total > 0.0 {
-        (available / total).min(1.0)
-    } else {
-        1.0
-    };
-    text_widths.map(|text| {
-        let rect = Rect::new(
-            x,
-            hdr.y + (hdr.h - 22.0) * 0.5,
-            (text + padding) * scale,
-            22.0,
-        );
-        x = rect.right() + gap;
-        rect
-    })
-}
-
 fn draw_bot_panel_card(
     frame: &mut Frame<'_>,
     p: &Palette,
@@ -5166,121 +5152,43 @@ fn draw_bot_panel_card(
     area: Rect,
     out: &mut DrawOutput,
 ) {
-    let inner = area.inset(1.0, 1.0);
-    let hdr = Rect::new(inner.x, inner.y, inner.w, PANE_HEADER_HEIGHT.min(inner.h));
-    let right_inset = (state.controls_right_inset - ISLAND_MARGIN).max(8.0);
-    frame.rect(
-        Rect::new(
-            hdr.x + 12.0,
-            hdr.bottom() - 1.0,
-            (hdr.w - 24.0).max(0.0),
-            1.0,
-        ),
-        p.border.alpha(0.28),
+    // Host owns TOP_BAR and all primary tool navigation.
+    let inner = Rect::new(
+        area.x + 4.0,
+        area.y + 2.0 + PANE_HEADER_HEIGHT,
+        (area.w - 6.0).max(0.0),
+        (area.h - 4.0 - PANE_HEADER_HEIGHT).max(0.0),
     );
-
-    // 顶栏右侧保留折叠按钮。
-    let close_btn = Rect::new(
-        hdr.right() - right_inset - BUTTON_SMALL,
-        hdr.y + 6.0,
-        BUTTON_SMALL,
-        BUTTON_SMALL,
-    );
-    draw_icon_btn(frame, p, close_btn, state.hover, hdr, |f, c, col, cl| {
-        icons::close(f, c, 9.0, col, cl);
-    });
-    push_top_hit(out, close_btn, HitTarget::ToggleDiff);
-
-    // 一级工具导航，Git 始终展示，Bot 为当前选中项。
-    use winc_app::shell::ShellToolsView;
-    let tabs = [
-        ("文件", Some(ShellToolsView::Files)),
-        ("搜索", Some(ShellToolsView::Search)),
-        ("Git", Some(ShellToolsView::Commit)),
-        ("Bot", None),
-    ];
-    let widths = tabs.map(|(label, _)| frame.measure(Font::ui(fonts.ui_small), label));
-    let rects = bot_tools_tab_rects(hdr, close_btn.x - 6.0, widths);
-    for ((label, view), rect) in tabs.into_iter().zip(rects) {
-        draw_bot_panel_pill(
-            frame,
-            p,
-            fonts,
-            rect,
-            rect.intersect(hdr),
-            label,
-            view.is_none(),
-            false,
-            state.hover,
-        );
-        if let Some(view) = view {
-            push_top_hit(out, rect, HitTarget::SelectToolsView(view));
-        }
-    }
-
-    // 二级导航独占一行，按紧凑文本宽度排列四个页签。
+    let hdr = Rect::new(inner.x, inner.y, inner.w, 0.0);
     let secondary = Rect::new(inner.x, hdr.bottom(), inner.w, 32.0);
-    let max_tab_right = secondary.right() - 10.0;
-    let needs_count = state.bot_panel.items.needs_you.len();
-    let items_label = if needs_count > 0 {
-        format!("Items {needs_count}")
-    } else {
-        "Items".to_owned()
-    };
-    let chats_label = "Chats";
-    let files_label = "Files";
-    let schedules_label = "计划";
     let font_small = Font::ui(fonts.ui_small);
-    let mut pad_h = 12.0;
-    let tab_gap = 4.0;
-    let items_text_w = frame.measure(font_small, &items_label);
-    let chats_text_w = frame.measure(font_small, chats_label);
-    let files_text_w = frame.measure(font_small, files_label);
-    let schedules_text_w = frame.measure(font_small, schedules_label);
-    let avail_tabs_w = (max_tab_right - (hdr.x + 10.0)).max(0.0);
-    if items_text_w + chats_text_w + files_text_w + schedules_text_w + pad_h * 4.0 + tab_gap * 3.0
-        > avail_tabs_w
-    {
-        pad_h = 8.0;
-    }
-    let items_w = items_text_w + pad_h;
-    let chats_w = chats_text_w + pad_h;
-    let files_w = files_text_w + pad_h;
-
-    let mut tx = hdr.x + 10.0;
-    for (tab, label, w, accent) in [
-        (
-            BotPanelTab::Items,
-            items_label.as_str(),
-            items_w,
-            needs_count > 0,
-        ),
-        (BotPanelTab::Chats, chats_label, chats_w, false),
-        (BotPanelTab::Files, files_label, files_w, false),
-        (
-            BotPanelTab::Schedules,
-            schedules_label,
-            schedules_text_w + pad_h,
-            false,
-        ),
-    ] {
-        if tx + w > max_tab_right + 1.0 {
-            break;
-        }
-        let rect = Rect::new(tx, secondary.y + 6.0, w, BUTTON_SMALL);
+    let tabs = [
+        (BotPanelTab::Overview, "\u{6982}\u{89c8}"),
+        (BotPanelTab::Items, "\u{4efb}\u{52a1}"),
+        (BotPanelTab::Chats, "\u{4f1a}\u{8bdd}"),
+        (BotPanelTab::Files, "\u{6587}\u{4ef6}"),
+        (BotPanelTab::Schedules, "\u{8ba1}\u{5212}"),
+    ];
+    let width = ((secondary.w - 20.0 - 4.0 * 4.0) / 5.0).max(0.0);
+    for (i, (tab, label)) in tabs.into_iter().enumerate() {
+        let rect = Rect::new(
+            secondary.x + 10.0 + i as f32 * (width + 4.0),
+            secondary.y + 6.0,
+            width,
+            BUTTON_SMALL,
+        );
         draw_bot_panel_pill(
             frame,
             p,
             fonts,
             rect,
-            secondary,
+            rect.intersect(secondary),
             label,
             state.bot_panel.tab == tab,
-            accent,
+            false,
             state.hover,
         );
-        push_top_hit(out, rect, HitTarget::SelectBotPanelTab(tab));
-        tx = rect.right() + tab_gap;
+        push_hit(out, rect, secondary, HitTarget::SelectBotPanelTab(tab));
     }
 
     // 当前 Bot 身份栏（绑定单个 Bot 实例，不展示多 Bot 切换条）
@@ -5313,7 +5221,7 @@ fn draw_bot_panel_card(
             bar,
         );
 
-        let open_count = state.bot_panel.items.needs_you.len();
+        let open_count = state.bot_panel.items.received.len();
         let badge_text = if open_count > 0 {
             format!("{open_count} 待处理")
         } else {
@@ -5325,8 +5233,8 @@ fn draw_bot_panel_card(
             frame.measure(font_small, &badge_text) + 12.0
         };
         let name_x = avatar_rect.right() + 6.0;
-        let name_budget = (bar.right() - name_x - if badge_w > 0.0 { badge_w + 6.0 } else { 0.0 })
-            .max(24.0);
+        let name_budget =
+            (bar.right() - name_x - if badge_w > 0.0 { badge_w + 6.0 } else { 0.0 }).max(24.0);
         let label = ellipsize(frame, name, fonts.ui_small, name_budget);
         frame.text(
             Font::ui(fonts.ui_small).bold(),
@@ -5406,6 +5314,7 @@ fn draw_bot_panel_card(
     }
 
     let content_h = match state.bot_panel.tab {
+        BotPanelTab::Overview => draw_bot_panel_overview(frame, p, fonts, state, body, out),
         BotPanelTab::Items => draw_bot_panel_items_tab(frame, p, fonts, state, body, out),
         BotPanelTab::Chats => draw_bot_panel_chats_tab(frame, p, fonts, state, body, out),
         BotPanelTab::Files => draw_bot_panel_files_tab(frame, p, fonts, state, body, out),
@@ -5464,6 +5373,9 @@ fn draw_bot_panel_schedules_tab(
     let bot_id = state.bot_panel.active_bot_id.unwrap_or_default();
     let now = crate::now_secs();
     for sched in state.bot_panel.schedules {
+        if state.bot_panel.focus == Some(sched.id.as_str()) {
+            out.bot_panel_scroll_to = Some(y - start);
+        }
         let card = Rect::new(body.x, y, body.w, 146.0);
         frame.rect_clipped(card, RADIUS_ROW, p.group_bg, body);
         let toggle = Rect::new(card.right() - 54.0, y + 6.0, 48.0, BUTTON_SMALL);
@@ -5616,7 +5528,7 @@ fn draw_bot_panel_items_tab(
     let mut y = body.y - state.bot_panel.scroll;
     let start_y = y;
 
-    // 1. 待处理（needs_you）
+    // 1. 待处理（received）
     y = draw_bot_panel_section_header(
         frame,
         p,
@@ -5624,9 +5536,9 @@ fn draw_bot_panel_items_tab(
         body,
         y,
         "待处理",
-        state.bot_panel.items.needs_you.len(),
+        state.bot_panel.items.received.len(),
     );
-    if state.bot_panel.items.needs_you.is_empty() {
+    if state.bot_panel.items.received.is_empty() {
         let empty = Rect::new(body.x, y, body.w, 34.0);
         frame.rect_clipped(empty, RADIUS_ROW, p.group_bg, body);
         frame.text(
@@ -5638,7 +5550,10 @@ fn draw_bot_panel_items_tab(
         );
         y = empty.bottom() + 10.0;
     } else {
-        for item in &state.bot_panel.items.needs_you {
+        for item in &state.bot_panel.items.received {
+            if state.bot_panel.focus == Some(item.id.as_str()) {
+                out.bot_panel_scroll_to = Some(y - start_y);
+            }
             y = draw_bot_item_card(frame, p, fonts, state, body, y, item, out);
         }
         y += 6.0;
@@ -5656,6 +5571,9 @@ fn draw_bot_panel_items_tab(
             state.bot_panel.items.outgoing.len(),
         );
         for item in &state.bot_panel.items.outgoing {
+            if state.bot_panel.focus == Some(item.id.as_str()) {
+                out.bot_panel_scroll_to = Some(y - start_y);
+            }
             y = draw_bot_item_card(frame, p, fonts, state, body, y, item, out);
         }
         y += 6.0;
@@ -5695,6 +5613,9 @@ fn draw_bot_panel_items_tab(
 
         if state.bot_panel.show_done {
             for item in &state.bot_panel.items.done {
+                if state.bot_panel.focus == Some(item.id.as_str()) {
+                    out.bot_panel_scroll_to = Some(y - start_y);
+                }
                 y = draw_bot_item_card(frame, p, fonts, state, body, y, item, out);
             }
         }
@@ -7078,27 +6999,6 @@ pub fn draw_quota_popover_overlay(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn bot_tools_tabs_fit_before_controls_and_align_with_classic_header() {
-        for width in [280.0, 360.0, 560.0] {
-            for inset in [8.0, 132.0] {
-                let hdr = Rect::new(800.0, 7.0, width, PANE_HEADER_HEIGHT);
-                let close_x = hdr.right() - inset - BUTTON_SMALL;
-                let rects = bot_tools_tab_rects(hdr, close_x - 6.0, [23.0, 23.0, 18.0, 19.0]);
-                assert!(rects[0].x >= hdr.x + 10.0);
-                assert!(rects[3].right() <= close_x - 5.99);
-                for rect in rects {
-                    assert!(rect.w > 0.0);
-                    assert_eq!(rect.y + rect.h * 0.5, hdr.y + hdr.h * 0.5);
-                    assert!(rect.bottom() <= hdr.bottom());
-                }
-                for pair in rects.windows(2) {
-                    assert!(pair[0].right() < pair[1].x);
-                }
-            }
-        }
-    }
 
     #[test]
     fn project_badge_colors_avoid_collisions_and_skip_home() {

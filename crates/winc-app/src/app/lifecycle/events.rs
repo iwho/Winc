@@ -430,7 +430,7 @@ impl App {
             };
             let in_native_rect = in_rect(self.shell_meta.agent_rect, mx, my)
                 || in_rect(self.shell_meta.editor_rect, mx, my)
-                || in_rect(self.shell_meta.tools_rect, mx, my)
+                || self.shell_native_tools_at(mx, my)
                 || in_git_panel_area(self, mx, my)
                 || self.in_tree_overflow(mx, my)
                 || self.in_commit_overflow(mx, my);
@@ -501,7 +501,7 @@ impl App {
                                 let (x, y) = (position.x as f32 / scale, position.y as f32 / scale);
                                 let now_in = in_rect(self.shell_meta.agent_rect, x, y)
                                     || in_rect(self.shell_meta.editor_rect, x, y)
-                                    || in_rect(self.shell_meta.tools_rect, x, y)
+                                    || self.shell_native_tools_at(x, y)
                                     || in_git_panel_area(self, x, y)
                                     || self.in_tree_overflow(x, y)
                                     || self.in_commit_overflow(x, y);
@@ -726,7 +726,7 @@ impl App {
                         .shell_meta
                         .editor_rect
                         .is_some_and(|r| r.contains(x, y));
-                    let in_tools = self.shell_meta.tools_rect.is_some_and(|r| r.contains(x, y));
+                    let in_tools = self.shell_native_tools_at(x, y);
                     let in_git_panel = self.in_git_panel(x, y)
                         || (self.git_panel_shown() && self.layout.git_divider.contains(x, y));
                     let has_native_overlay = self.popup().is_some()
@@ -748,6 +748,8 @@ impl App {
                     {
                         self.on_mouse_move(x, y);
                     } else {
+                        // Native header hover/tooltip must end when entering shell content.
+                        self.set_hover(Hover::None);
                         let icon = if self.window_control_at(x, y).is_some() {
                             CursorIcon::Default
                         } else {

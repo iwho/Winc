@@ -134,6 +134,32 @@ Phase 2 extends `ShellHost` / `HostContext` / `HostActions` with:
 - `FrameMeta`: `agent_rect`, `editor_rect`, `tools_rect`, and
   `capturing_pointer` (prevents native islands from stealing pointer events
   during divider drags).
+- The tools island has **one host-owned icon segment track**, including Bot
+  only when a shell is mounted. `tools_rect` always describes the whole island
+  in Files/Search/Git/Bot modes. `tools_shell_content` selects Bot and delegates
+  only the body below `TOP_BAR` to ADE. Host drawing, tooltips, native window
+  hit testing and pointer routing retain the shared header; native tree/search/
+  commit drawing and body hit regions are suppressed for shell content.
+  `on_tools_tab_clicked`, `on_bot_tab_clicked` and `on_tools_collapsed` update
+  ADE mode and geometry synchronously. The segment widths adapt together to
+  leave room for collapse and native window controls. Classic Winc keeps its
+  existing three-segment behavior and has no Bot segment.
+
+The Bot tools integration requires these reviewed `winc-app` adapters:
+
+| Source under `crates/winc-app/src/` | Responsibility |
+| --- | --- |
+| `shell.rs` | Content ownership metadata and selection/collapse callbacks |
+| `app.rs` | Immediate layout, stale body-hit cleanup and focus handoff |
+| `app/git/commit/view_state.rs` | Shared segment geometry and native content bounds |
+| `app/workspace/global.rs` | Hidden search view visibility |
+| `app/hover.rs` | Shared collapse target |
+| `app/input/mouse/regions.rs` | Shared header selection, hover and regression tests |
+| `app/input/mouse/target.rs` | Header controls excluded from caption dragging |
+| `app/lifecycle/events.rs` | Header/body pointer routing and hover cleanup |
+| `icons/agent.rs` | Bot icon in the native stroke style |
+| `view/workspace/panel.rs` | Single icon track, selection, collapse and tooltips |
+| `view/workspace/sidebar.rs` | Native body drawing suppressed for Bot content |
 - `HostContext::controls_right_inset`: width reserved for native window control
   buttons on frameless Windows/Linux title bars.
 - `HostActions::pick_folder` and `ShellHost::on_folder_picked`: reuses the host
@@ -199,6 +225,26 @@ Phase 2 extends `ShellHost` / `HostContext` / `HostActions` with:
   keyboard, clipboard, IME preedit/commit, folder picker callback, Bot modal and
   right-click menu lifecycle, immediate `sync_layout_rects()` panel switches,
   and `RuntimeClient` via `ShellWake`.
+- Bot content uses secondary tabs **概览 / 任务 / 会话 / 文件 / 计划**. Explicit
+  entry into Bot or a change of Bot selects Overview; rendering the same Bot
+  preserves the user's detail tab and scroll. Following the active host
+  session happens only when its worktree/backend/session identity changes,
+  so a manual Bot selection is not overwritten by the next frame.
+- `draw/bot_overview.rs` projects the existing scoped items, live sessions,
+  dispatches, schedule definitions and local run state. Received Open Items
+  are Bot tasks, separate from owner attention (`ShellAgentSession.waiting`,
+  derived from actual approval/elicitation queues). Worker sessions are linked
+  by `dispatch_id` to that Bot's dispatches, never by shared worktree path.
+  Active sessions and queued/
+  running dispatches describe ongoing work without progress estimates.
+  Next steps include only enabled schedules with a recorded `next_run_at`;
+  there is no generated suggestion or inferred continuation. Recent activity
+  uses positive `updated_at` values on items/dispatches and `last_run_at` on
+  schedules, sorted newest first and bounded to twelve rows. Live monotonic
+  completion instants are not presented as wall-clock event timestamps.
+  Task and schedule links bring the exact record into its detail tab; session
+  and worktree links reuse existing navigation. No event store, runtime
+  persistence, IPC or approval policy is added.
 
 ## Deferred / TODO
 

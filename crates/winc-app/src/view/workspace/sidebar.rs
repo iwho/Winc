@@ -44,6 +44,16 @@ use winc_theme::SCROLLBAR_HIT;
 ///   面板或提交视图；三个视图都会显示已打开项目列表（[`draw_project_windows`]）。
 pub(in crate::view) fn draw_sidebar(app: &mut App, frame: &mut Frame<'_>) {
     panel::draw_view_tabs(app, frame);
+    if app.shell_meta.tools_shell_content {
+        app.hits.plugin_sidebar.clear();
+        app.hits.project = Rect::default();
+        app.hits.commit.clear();
+        app.hits.outline.clear();
+        app.panels.tree.overflow = None;
+        app.panels.global.overflow = None;
+        app.git.commit.overflow = None;
+        return;
+    }
     if app.panels.sidebar.view != SidebarView::Files {
         app.hits.plugin_sidebar.clear();
     }

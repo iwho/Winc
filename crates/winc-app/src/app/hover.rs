@@ -115,6 +115,7 @@ pub enum Hover {
     ViewTab(SidebarView),
     /// 宿主右栏顶部的 Bot 标签。
     ShellBotTab,
+    ShellToolsCollapse,
     /// 搜索面板中的按钮。
     Panel(PanelButton),
     /// 搜索结果的行序号。
@@ -213,6 +214,7 @@ impl Hover {
                 | Hover::BarButton(_)
                 | Hover::ViewTab(_)
                 | Hover::ShellBotTab
+                | Hover::ShellToolsCollapse
                 | Hover::Outline(OutlineTarget::FoldAll)
                 | Hover::Debug(
                     debug::DebugHit::Start

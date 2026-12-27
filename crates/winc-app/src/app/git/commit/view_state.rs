@@ -27,13 +27,19 @@ impl App {
             .collect();
         let mut tabs =
             winc_layout::view_tabs(self.layout.sidebar_button, self.layout.sidebar, &views);
-        if self.shell.is_some()
-            && let Some(first) = tabs.first()
-        {
-            // ADE 模式下把右栏「文件 / 搜索 / Git」切换条靠左摆放。
-            let dx = (self.layout.sidebar.x + 10.0) - first.0.x;
+        if self.shell.is_some() {
+            let left = self.layout.sidebar.x + 6.0;
+            let right = self
+                .shell_tools_collapse_rect()
+                .map_or(self.layout.sidebar.right(), |r| r.x - 4.0);
+            let full = tabs.iter().map(|(r, _)| r.w).sum::<f32>() + winc_layout::SEGMENT_W;
+            let gaps = tabs.len() as f32 * winc_layout::SEGMENT_SPACING;
+            let scale = ((right - left - gaps).max(0.0) / full.max(1.0)).min(1.0);
+            let mut x = left;
             for (rect, _) in &mut tabs {
-                rect.x += dx;
+                rect.x = x;
+                rect.w *= scale;
+                x = rect.right() + winc_layout::SEGMENT_SPACING;
             }
         }
         tabs
@@ -43,9 +49,33 @@ impl App {
     pub(crate) fn shell_bot_tab_rect(&self) -> Option<Rect> {
         self.shell.as_ref()?;
         let (last, _) = self.sidebar_tabs().last().copied()?;
-        let x = last.right() + 2.0 + 6.0;
-        let right = self.layout.sidebar.right() - 28.0;
-        (x + 38.0 <= right).then(|| Rect::new(x, last.y, 38.0, last.h))
+        let x = last.right() + winc_layout::SEGMENT_SPACING;
+        let right = self.shell_tools_collapse_rect()?.x - 4.0;
+        let width = self.sidebar_tabs().first()?.0.w;
+        (width >= 12.0 && x + width <= right + 0.01).then(|| Rect::new(x, last.y, width, last.h))
+    }
+
+    pub(crate) fn shell_tools_collapse_rect(&self) -> Option<Rect> {
+        self.shell.as_ref()?;
+        let area = self.layout.sidebar;
+        (area.w > 0.0).then(|| {
+            Rect::new(
+                area.right()
+                    - self.shell_controls_right_inset().max(8.0)
+                    - winc_theme::BUTTON_SMALL,
+                area.y + (winc_theme::TOP_BAR - winc_theme::BUTTON_SMALL) * 0.5,
+                winc_theme::BUTTON_SMALL,
+                winc_theme::BUTTON_SMALL,
+            )
+        })
+    }
+
+    /// Only the header belongs to the host when the shell supplies the body.
+    pub(crate) fn shell_native_tools_at(&self, x: f32, y: f32) -> bool {
+        self.shell_meta.tools_rect.is_some_and(|r| {
+            r.contains(x, y)
+                && (!self.shell_meta.tools_shell_content || y < r.y + winc_theme::TOP_BAR)
+        })
     }
 
     /// 视图 `view` 那一段的显示比例：「提交」一段出现、消失途中小于 1。
@@ -84,7 +114,8 @@ impl App {
 
     /// 提交视图是否正在显示。
     pub(crate) fn commit_shown(&self) -> bool {
-        self.panels.sidebar.view == winc_layout::SidebarView::Commit
+        !self.shell_meta.tools_shell_content
+            && self.panels.sidebar.view == winc_layout::SidebarView::Commit
             && self.layout.sidebar.right() > 0.0
     }
 
