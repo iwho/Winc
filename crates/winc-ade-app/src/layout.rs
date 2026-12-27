@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 use cpui_render::Rect;
-use winc_ade_runtime::{ApprovalDecision, Backend};
+use winc_ade_runtime::{ApprovalDecision, Backend, BotItemVerdict};
 use winc_theme::{ISLAND_GAP, ISLAND_MARGIN, STATUS_HEIGHT, TOP_BAR};
 
 /// 顶部空白拖动带高度（覆盖卡片上留白与卡片内无框标题行）。
@@ -64,6 +64,18 @@ pub enum RightPaneMode {
     Review,
     /// 从功能区点击文件进入：主工作区隐藏，审阅区 + 功能区全屏展现（完整文件编辑器模式）。
     FullscreenEditor,
+    /// 右侧展示 Bot 面板（任务单 Items / 人设与记忆文件 Files 速览），宿主工具栏隐藏。
+    BotPanel,
+}
+
+/// Bot 右边栏当前激活的页签。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BotPanelTab {
+    /// 任务单 / Needs-you 面板。
+    #[default]
+    Items,
+    /// Bot Home 人设、记忆与技能文件速览。
+    Files,
 }
 
 /// 中间主区当前展示的视图。
@@ -279,6 +291,48 @@ pub enum HitTarget {
     RefreshDiff,
     /// 选中某个文件拉取只读 unified diff。
     SelectDiffFile(PathBuf),
+
+    // 右侧 Bot 面板
+    /// 在 `RightPaneMode::Tools` 与 `RightPaneMode::BotPanel` 之间切换（切入 `BotPanel` 时置 `diff_open = true`）。
+    ToggleBotPanel,
+    /// 指定 `bot_id` 并打开右栏 `BotPanel`。
+    OpenBotPanel(String),
+    /// 切换 Bot 面板当前页签（`Items` / `Files`）。
+    SelectBotPanelTab(BotPanelTab),
+    /// 关闭 Bot 面板，切回 `RightPaneMode::Tools`。
+    CloseBotPanel,
+    /// 在 Bot 面板内切换当前查看的 Bot。
+    SelectBotPanelBot(String),
+    /// 展开或折叠「已完成」任务单分组。
+    ToggleBotItemSectionDone,
+    /// 展开或收起某条任务单的「完成」内联操作栏。
+    ToggleBotItemActionComplete(String),
+    /// 展开或收起某条任务单的「转交」内联操作栏。
+    ToggleBotItemActionReassign(String),
+    /// 提交完成一条 Bot Item 任务单。
+    CompleteBotItem {
+        /// 任务单 ID。
+        id: String,
+        /// 可选结论（审查类任务单可用）。
+        verdict: Option<BotItemVerdict>,
+        /// 期望的当前版本号（乐观锁）。
+        expected_version: u64,
+    },
+    /// 提交转交一条 Bot Item 任务单给其他 Bot。
+    ReassignBotItem {
+        /// 任务单 ID。
+        id: String,
+        /// 目标 Bot ID。
+        to_bot: String,
+        /// 期望的当前版本号（乐观锁）。
+        expected_version: u64,
+    },
+    /// 跳转到任务单关联的工作树。
+    JumpBotItemWorktree(PathBuf),
+    /// 在 `Files` 页签内打开指定文件的只读预览。
+    OpenBotFile(PathBuf),
+    /// 关闭文件只读预览，返回 Bot Home 文件列表。
+    CloseBotFilePreview,
 }
 
 /// 一条带屏幕矩形的命中区域（后注册的项优先级更高）。
@@ -458,7 +512,7 @@ impl AdeLayout {
                     )
                 }
             }
-            RightPaneMode::Tools => {
+            RightPaneMode::Tools | RightPaneMode::BotPanel => {
                 if right_open && can_split {
                     let main_w = (rest_w - ISLAND_GAP - side_w).max(0.0);
                     let main_r = Rect::new(rest_x, top, main_w, card_h);
@@ -521,4 +575,39 @@ pub fn hit_test(regions: &[HitRegion], x: f32, y: f32) -> Option<HitTarget> {
         .rev()
         .find(|r| r.rect.contains(x, y))
         .map(|r| r.target.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bot_panel_matches_tools_geometry_when_open_and_closed() {
+        let bounds = Rect::new(0.0, 0.0, 1280.0, 720.0);
+        for right_open in [true, false] {
+            let tools = AdeLayout::compute_with_bottom_cut(
+                bounds,
+                right_open,
+                RightPaneMode::Tools,
+                Some(0.18),
+                Some(0.24),
+                None,
+                0.0,
+            );
+            let bot = AdeLayout::compute_with_bottom_cut(
+                bounds,
+                right_open,
+                RightPaneMode::BotPanel,
+                Some(0.18),
+                Some(0.24),
+                None,
+                0.0,
+            );
+            assert_eq!(bot, tools);
+            assert_eq!(bot.diff.is_some(), right_open);
+            assert_eq!(bot.diff_divider.is_some(), right_open);
+            assert!(bot.main_visible);
+            assert!(bot.review.is_none());
+        }
+    }
 }

@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 
 use cpui_render::{Color, Font, Frame, Rect, Stroke};
 use winc_ade_runtime::{
-    ApprovalDecision, Backend, DiffChange, InboxItem, InboxKind, InboxState, ProjectRecord,
-    RuntimeSnapshot, SessionRecord, SessionStatus, TranscriptEntry, TranscriptKind,
-    WorktreeCheckSummary,
+    ApprovalDecision, Backend, BotItemKind, BotItemRecord, BotItemStatus, BotItemVerdict,
+    DiffChange, InboxItem, InboxKind, InboxState, ProjectRecord, RuntimeSnapshot, SessionRecord,
+    SessionStatus, TranscriptEntry, TranscriptKind, WorktreeCheckSummary,
 };
 use winc_app::shell::{ShellAgentSession, ShellEditorLock, ShellFonts, ShellGitStatus};
 use winc_app::ui_kit::{
@@ -27,9 +27,33 @@ use winc_theme::{
 };
 
 use crate::layout::{
-    AdeLayout, COMPOSER_HEIGHT, DRAG_STRIP_HEIGHT, FocusTarget, HitRegion, HitTarget, MainView,
-    PANE_HEADER_HEIGHT,
+    AdeLayout, BotPanelTab, COMPOSER_HEIGHT, DRAG_STRIP_HEIGHT, FocusTarget, HitRegion, HitTarget,
+    MainView, PANE_HEADER_HEIGHT, RightPaneMode,
 };
+
+/// Bot 右边栏绘制所需的只读视图状态。
+pub struct BotPanelState<'a> {
+    /// 当前面板查看的 Bot ID。
+    pub active_bot_id: Option<&'a str>,
+    /// 当前面板查看的 Bot 显示名。
+    pub active_bot_name: Option<&'a str>,
+    /// 当前激活页签（`Items` / `Files`）。
+    pub tab: BotPanelTab,
+    /// 当前纵向滚动偏移。
+    pub scroll: f32,
+    /// 是否展开「已完成」分组。
+    pub show_done: bool,
+    /// 某条任务单当前展开的内联操作。
+    pub inline_action: Option<&'a crate::BotItemInlineAction>,
+    /// 过滤分组后的任务单引用。
+    pub items: crate::BotItemGroups<'a>,
+    /// 全部未完成任务单数量（用于底部状态栏 `Bot` 开关徽章）。
+    pub total_open_items: usize,
+    /// 当前 Bot 的可预览文件清单缓存。
+    pub files: &'a [crate::BotHomeFileEntry],
+    /// 当前打开的文件只读预览。
+    pub file_preview: Option<&'a crate::BotFilePreview>,
+}
 
 /// 左侧 `Bots` 分区下的单个 Bot 项（阶段 II 先为本地占位与折叠结构，阶段 III 接入 Bot 运行时）。
 #[derive(Debug, Clone)]
@@ -211,6 +235,8 @@ pub struct DrawState<'a> {
     pub client_order: [Backend; 4],
     /// 当前 Unix 秒时间戳（用于相对时间展示）。
     pub now_secs: u64,
+    /// Bot 右边栏状态（任务单 / 文件速览）。
+    pub bot_panel: BotPanelState<'a>,
 }
 
 /// 一帧绘制完成后的输出元数据。
@@ -230,6 +256,8 @@ pub struct DrawOutput {
     pub nav_animating: bool,
     /// Diff 正文可滚动最大范围。
     pub diff_max_scroll: f32,
+    /// Bot 右边栏可滚动最大范围。
+    pub bot_panel_max_scroll: f32,
     /// 本帧请求宿主挂载真实 `winc-agent` 面板的逻辑矩形。
     pub agent_rect: Option<Rect>,
     /// 本帧请求宿主挂载原生审阅区 / 全屏编辑器的逻辑矩形。
@@ -383,7 +411,10 @@ pub fn draw_shell(
         }
     }
     if let Some(tools_rect) = layout.diff {
-        if state.mount_real_agent {
+        if state.right_mode == RightPaneMode::BotPanel {
+            out.tools_rect = None;
+            draw_bot_panel_card(frame, p, fonts, state, tools_rect, &mut out);
+        } else if state.mount_real_agent {
             // 与顶部窗口控制按钮（— □ ×）同一行对齐，让「文件 / 搜索 / Git」按钮紧贴右栏顶部左侧；
             // 左侧留出 4px 间距，避免与分隔条 ±2px 命中热区重叠导致拖拽抢占。
             let body = Rect::new(
@@ -3483,6 +3514,37 @@ fn draw_status_bar(
     push_hit(out, panel_rect, right_clip, HitTarget::ToggleDiff);
     rx = panel_rect.x - 6.0;
 
+    // Bot 右边栏（任务单 / 文件速览）紧凑开关 pill
+    {
+        let font = Font::ui(fonts.ui_small);
+        let bp_active = state.diff_open && state.right_mode == RightPaneMode::BotPanel;
+        let label = if state.bot_panel.total_open_items > 0 {
+            format!("Bot {}", state.bot_panel.total_open_items)
+        } else {
+            "Bot".to_owned()
+        };
+        let pill_w = frame.measure(font, &label) + 14.0;
+        let pill = Rect::new(rx - pill_w, bar.y + 3.0, pill_w, 20.0);
+        let hovered = pill.contains(state.hover.0, state.hover.1);
+        draw_winc_button(frame, p, pill, right_clip, hovered, bp_active);
+        let fg = if bp_active || hovered {
+            p.text
+        } else if state.bot_panel.total_open_items > 0 {
+            p.accent
+        } else {
+            p.text_muted
+        };
+        frame.text(
+            font,
+            (pill.x + 7.0, fonts.ui_baseline(pill, fonts.ui_small)),
+            &label,
+            fg,
+            right_clip,
+        );
+        push_hit(out, pill, right_clip, HitTarget::ToggleBotPanel);
+        rx = pill.x - 6.0;
+    }
+
     // 底部 Git 日志面板开关图标
     if state.git.panel_available {
         let git_panel_rect = Rect::new(rx - 22.0, bar.y + 3.0, 22.0, 20.0);
@@ -4584,6 +4646,876 @@ fn draw_bot_modal(
     });
 }
 
+fn draw_bot_panel_pill(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    rect: Rect,
+    clip: Rect,
+    label: &str,
+    active: bool,
+    accent: bool,
+    hover: (f32, f32),
+) -> bool {
+    let hovered = rect.contains(hover.0, hover.1) && clip.contains(hover.0, hover.1);
+    let bg = if active {
+        p.accent_fill
+    } else if hovered {
+        p.hover
+    } else {
+        p.group_bg
+    };
+    let fg = if active {
+        p.text_on_accent
+    } else if accent {
+        p.accent
+    } else if hovered {
+        p.text
+    } else {
+        p.text_muted
+    };
+    frame.rect_clipped(rect, RADIUS_ROW - 1.0, bg, clip);
+    let font = Font::ui(fonts.ui_small);
+    let tw = frame.measure(font, label);
+    let tx = (rect.x + (rect.w - tw) * 0.5).max(rect.x + 4.0);
+    frame.text(
+        font,
+        (tx, fonts.ui_baseline(rect, fonts.ui_small)),
+        label,
+        fg,
+        clip,
+    );
+    hovered
+}
+
+fn draw_bot_panel_card(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    state: &DrawState<'_>,
+    area: Rect,
+    out: &mut DrawOutput,
+) {
+    let inner = area.inset(1.0, 1.0);
+    let hdr = Rect::new(inner.x, inner.y, inner.w, PANE_HEADER_HEIGHT.min(inner.h));
+    let right_inset = (state.controls_right_inset - ISLAND_MARGIN).max(8.0);
+    frame.rect(
+        Rect::new(
+            hdr.x + 12.0,
+            hdr.bottom() - 1.0,
+            (hdr.w - 24.0).max(0.0),
+            1.0,
+        ),
+        p.border.alpha(0.28),
+    );
+
+    // 顶栏右侧：折叠按钮（ToggleDiff）与「工具」切换按钮（CloseBotPanel）
+    let close_btn = Rect::new(
+        hdr.right() - right_inset - BUTTON_SMALL,
+        hdr.y + 6.0,
+        BUTTON_SMALL,
+        BUTTON_SMALL,
+    );
+    draw_icon_btn(frame, p, close_btn, state.hover, hdr, |f, c, col, cl| {
+        icons::close(f, c, 9.0, col, cl);
+    });
+    push_top_hit(out, close_btn, HitTarget::ToggleDiff);
+
+    let tool_label = "工具";
+    let tool_w = (frame.measure(Font::ui(fonts.ui_small), tool_label) + 12.0).max(36.0);
+    let tool_btn = Rect::new(
+        close_btn.x - 4.0 - tool_w,
+        hdr.y + 6.0,
+        tool_w,
+        BUTTON_SMALL,
+    );
+    draw_bot_panel_pill(
+        frame,
+        p,
+        fonts,
+        tool_btn,
+        hdr,
+        tool_label,
+        false,
+        false,
+        state.hover,
+    );
+    push_top_hit(out, tool_btn, HitTarget::CloseBotPanel);
+
+    // 顶栏左侧：分段 Tab（Items / Files）
+    let max_tab_right = tool_btn.x - 6.0;
+    let needs_count = state.bot_panel.items.needs_you.len();
+    let items_label = if needs_count > 0 {
+        format!("Items {needs_count}")
+    } else {
+        "Items".to_owned()
+    };
+    let files_label = "Files";
+    let font_small = Font::ui(fonts.ui_small);
+    let items_w = frame.measure(font_small, &items_label) + 14.0;
+    let files_w = frame.measure(font_small, files_label) + 14.0;
+
+    let mut tx = hdr.x + 10.0;
+    if tx + items_w <= max_tab_right + 8.0 {
+        let items_rect = Rect::new(tx, hdr.y + 6.0, items_w, BUTTON_SMALL);
+        draw_bot_panel_pill(
+            frame,
+            p,
+            fonts,
+            items_rect,
+            hdr,
+            &items_label,
+            state.bot_panel.tab == BotPanelTab::Items,
+            needs_count > 0,
+            state.hover,
+        );
+        push_top_hit(
+            out,
+            items_rect,
+            HitTarget::SelectBotPanelTab(BotPanelTab::Items),
+        );
+        tx = items_rect.right() + 4.0;
+    }
+    if tx + files_w <= max_tab_right + 8.0 {
+        let files_rect = Rect::new(tx, hdr.y + 6.0, files_w, BUTTON_SMALL);
+        draw_bot_panel_pill(
+            frame,
+            p,
+            fonts,
+            files_rect,
+            hdr,
+            files_label,
+            state.bot_panel.tab == BotPanelTab::Files,
+            false,
+            state.hover,
+        );
+        push_top_hit(
+            out,
+            files_rect,
+            HitTarget::SelectBotPanelTab(BotPanelTab::Files),
+        );
+    }
+
+    // Bot 切换条（展示当前 Bot 名称；超过 1 个 Bot 时可横排切换）
+    let mut content_top = hdr.bottom() + 6.0;
+    if !state.bots.is_empty() {
+        let bar = Rect::new(inner.x + 10.0, content_top, (inner.w - 20.0).max(0.0), 22.0);
+        if state.bots.len() == 1 {
+            let name = state
+                .bot_panel
+                .active_bot_name
+                .unwrap_or_else(|| state.bots[0].name.as_str());
+            let label = ellipsize(frame, name, fonts.ui_small, bar.w);
+            frame.text(
+                Font::ui(fonts.ui_small).bold(),
+                (bar.x + 2.0, fonts.ui_baseline(bar, fonts.ui_small)),
+                &label,
+                p.text_muted,
+                bar,
+            );
+        } else {
+            let mut bx = bar.x;
+            for bot in state.bots {
+                let active = state.bot_panel.active_bot_id == Some(bot.id.as_str());
+                let max_chip = (bar.w * 0.48).max(48.0);
+                let label = ellipsize(frame, &bot.name, fonts.ui_small, max_chip - 12.0);
+                let cw = (frame.measure(font_small, &label) + 12.0).min(max_chip);
+                if bx + cw > bar.right() {
+                    break;
+                }
+                let chip = Rect::new(bx, bar.y, cw, 20.0);
+                draw_bot_panel_pill(
+                    frame,
+                    p,
+                    fonts,
+                    chip,
+                    bar,
+                    &label,
+                    active,
+                    false,
+                    state.hover,
+                );
+                push_hit(out, chip, bar, HitTarget::SelectBotPanelBot(bot.id.clone()));
+                bx = chip.right() + 4.0;
+            }
+        }
+        content_top = bar.bottom() + 6.0;
+        frame.rect(
+            Rect::new(
+                inner.x + 10.0,
+                content_top - 3.0,
+                (inner.w - 20.0).max(0.0),
+                1.0,
+            ),
+            p.border.alpha(0.18),
+        );
+    }
+
+    let body = Rect::new(
+        inner.x + 8.0,
+        content_top,
+        (inner.w - 16.0).max(0.0),
+        (inner.bottom() - content_top - 8.0).max(0.0),
+    );
+    if body.w <= 8.0 || body.h <= 8.0 {
+        out.bot_panel_max_scroll = 0.0;
+        return;
+    }
+
+    let content_h = match state.bot_panel.tab {
+        BotPanelTab::Items => draw_bot_panel_items_tab(frame, p, fonts, state, body, out),
+        BotPanelTab::Files => draw_bot_panel_files_tab(frame, p, fonts, state, body, out),
+    };
+    out.bot_panel_max_scroll = (content_h - body.h).max(0.0);
+}
+
+fn draw_bot_panel_section_header(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    body: Rect,
+    y: f32,
+    title: &str,
+    count: usize,
+) -> f32 {
+    let row = Rect::new(body.x, y, body.w, 20.0);
+    let label = format!("{title} ({count})");
+    frame.text(
+        Font::ui(fonts.ui_small).bold(),
+        (row.x + 2.0, fonts.ui_baseline(row, fonts.ui_small)),
+        &label,
+        p.text_dim,
+        body,
+    );
+    row.bottom() + 4.0
+}
+
+fn verdict_label(verdict: BotItemVerdict) -> &'static str {
+    match verdict {
+        BotItemVerdict::Pass => "通过",
+        BotItemVerdict::ChangesRequested => "需修改",
+        BotItemVerdict::Reject => "驳回",
+    }
+}
+
+fn draw_bot_panel_items_tab(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    state: &DrawState<'_>,
+    body: Rect,
+    out: &mut DrawOutput,
+) -> f32 {
+    let mut y = body.y - state.bot_panel.scroll;
+    let start_y = y;
+
+    // 1. 待处理（needs_you）
+    y = draw_bot_panel_section_header(
+        frame,
+        p,
+        fonts,
+        body,
+        y,
+        "待处理",
+        state.bot_panel.items.needs_you.len(),
+    );
+    if state.bot_panel.items.needs_you.is_empty() {
+        let empty = Rect::new(body.x, y, body.w, 34.0);
+        frame.rect_clipped(empty, RADIUS_ROW, p.group_bg, body);
+        frame.text(
+            Font::ui(fonts.ui_small),
+            (empty.x + 10.0, fonts.ui_baseline(empty, fonts.ui_small)),
+            "当前没有待处理任务单",
+            p.text_dim,
+            body,
+        );
+        y = empty.bottom() + 10.0;
+    } else {
+        for item in &state.bot_panel.items.needs_you {
+            y = draw_bot_item_card(frame, p, fonts, state, body, y, item, out);
+        }
+        y += 6.0;
+    }
+
+    // 2. 已发出（outgoing，非空才显示）
+    if !state.bot_panel.items.outgoing.is_empty() {
+        y = draw_bot_panel_section_header(
+            frame,
+            p,
+            fonts,
+            body,
+            y,
+            "已发出",
+            state.bot_panel.items.outgoing.len(),
+        );
+        for item in &state.bot_panel.items.outgoing {
+            y = draw_bot_item_card(frame, p, fonts, state, body, y, item, out);
+        }
+        y += 6.0;
+    }
+
+    // 3. 已完成（done，默认折叠）
+    if !state.bot_panel.items.done.is_empty() {
+        let hdr_row = Rect::new(body.x, y, body.w, 22.0);
+        let done_label = format!("已完成 ({})", state.bot_panel.items.done.len());
+        frame.text(
+            Font::ui(fonts.ui_small).bold(),
+            (hdr_row.x + 2.0, fonts.ui_baseline(hdr_row, fonts.ui_small)),
+            &done_label,
+            p.text_dim,
+            body,
+        );
+        let toggle_label = if state.bot_panel.show_done {
+            "收起"
+        } else {
+            "展开"
+        };
+        let tw = frame.measure(Font::ui(fonts.ui_small), toggle_label) + 12.0;
+        let toggle_rect = Rect::new(hdr_row.right() - tw, hdr_row.y + 1.0, tw, 18.0);
+        draw_bot_panel_pill(
+            frame,
+            p,
+            fonts,
+            toggle_rect,
+            body,
+            toggle_label,
+            false,
+            false,
+            state.hover,
+        );
+        push_hit(out, toggle_rect, body, HitTarget::ToggleBotItemSectionDone);
+        y = hdr_row.bottom() + 4.0;
+
+        if state.bot_panel.show_done {
+            for item in &state.bot_panel.items.done {
+                y = draw_bot_item_card(frame, p, fonts, state, body, y, item, out);
+            }
+        }
+    }
+
+    (y - start_y).max(0.0)
+}
+
+fn draw_bot_item_card(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    state: &DrawState<'_>,
+    body: Rect,
+    y: f32,
+    item: &BotItemRecord,
+    out: &mut DrawOutput,
+) -> f32 {
+    let is_open = item.status == BotItemStatus::Open;
+    let pad = 8.0;
+    let inner_w = (body.w - pad * 2.0).max(40.0);
+    let font_small = Font::ui(fonts.ui_small);
+    let font_ui = Font::ui(fonts.ui);
+
+    let note_lines: Vec<String> = if item.note.trim().is_empty() {
+        Vec::new()
+    } else {
+        let mut lines = wrap_lines(frame, item.note.trim(), fonts.ui_small, inner_w);
+        lines.truncate(2);
+        lines
+    };
+
+    let inline_complete = matches!(
+        state.bot_panel.inline_action,
+        Some(crate::BotItemInlineAction::Complete(id)) if id == &item.id
+    );
+    let inline_reassign = matches!(
+        state.bot_panel.inline_action,
+        Some(crate::BotItemInlineAction::Reassign(id)) if id == &item.id
+    );
+    let has_verdict_row = item.verdict.is_some();
+
+    let mut card_h = pad + 18.0 + 16.0; // title + meta
+    if has_verdict_row {
+        card_h += 18.0;
+    }
+    if !note_lines.is_empty() {
+        card_h += note_lines.len() as f32 * 15.0 + 2.0;
+    }
+    if is_open {
+        card_h += 26.0;
+        if inline_complete || inline_reassign {
+            card_h += 26.0;
+        }
+    }
+    card_h += pad;
+
+    let card = Rect::new(body.x, y, body.w, card_h);
+    let next_y = card.bottom() + 6.0;
+    if card.bottom() < body.y - 20.0 || card.y > body.bottom() + 20.0 {
+        return next_y;
+    }
+
+    draw_surface(frame, card, p.group_bg, p.border.alpha(0.28), RADIUS_ROW, body);
+
+    let mut cy = card.y + pad;
+
+    // 标题行：[审查]/[任务] + 标题（有 worktree 时可点击跳转）
+    let kind_label = match item.kind {
+        BotItemKind::Review => "[审查]",
+        BotItemKind::Task => "[任务]",
+    };
+    let kind_w = frame.measure(font_small, kind_label) + 4.0;
+    let kind_rect = Rect::new(card.x + pad, cy, kind_w, 16.0);
+    frame.text(
+        font_small.bold(),
+        (kind_rect.x, fonts.ui_baseline(kind_rect, fonts.ui_small)),
+        kind_label,
+        if item.kind == BotItemKind::Review {
+            p.accent
+        } else {
+            p.text_muted
+        },
+        body,
+    );
+    let title_x = kind_rect.right() + 4.0;
+    let title_max_w = (card.right() - pad - title_x).max(20.0);
+    let title_txt = ellipsize(frame, &item.title, fonts.ui, title_max_w);
+    let title_rect = Rect::new(title_x, cy - 1.0, title_max_w, 18.0);
+    let title_hovered =
+        item.worktree.is_some() && title_rect.contains(state.hover.0, state.hover.1) && body.contains(state.hover.0, state.hover.1);
+    frame.text(
+        font_ui.bold(),
+        (title_rect.x, fonts.ui_baseline(title_rect, fonts.ui)),
+        &title_txt,
+        if title_hovered { p.accent } else { p.text },
+        body,
+    );
+    if let Some(wt) = item.worktree.as_ref() {
+        push_hit(
+            out,
+            title_rect,
+            body,
+            HitTarget::JumpBotItemWorktree(wt.clone()),
+        );
+    }
+    cy += 18.0;
+
+    // 元信息行：from → to · v{version} · 可选 worktree 短名
+    let wt_suffix = item
+        .worktree
+        .as_ref()
+        .and_then(|wt| wt.file_name())
+        .map(|n| format!(" · {}", n.to_string_lossy()))
+        .unwrap_or_default();
+    let meta = format!(
+        "{} → {} · v{}{}",
+        item.from_bot, item.to_bot, item.version, wt_suffix
+    );
+    let meta_txt = ellipsize(frame, &meta, fonts.ui_small, inner_w);
+    let meta_rect = Rect::new(card.x + pad, cy, inner_w, 15.0);
+    frame.text(
+        font_small,
+        (meta_rect.x, fonts.ui_baseline(meta_rect, fonts.ui_small)),
+        &meta_txt,
+        p.text_dim,
+        body,
+    );
+    cy += 16.0;
+
+    // 可选 verdict 徽章
+    if let Some(verdict) = item.verdict {
+        let vl = verdict_label(verdict);
+        let vw = frame.measure(font_small, vl) + 12.0;
+        let vr = Rect::new(card.x + pad, cy, vw, 16.0);
+        let vcol = match verdict {
+            BotItemVerdict::Pass => p.accent,
+            BotItemVerdict::ChangesRequested => p.text,
+            BotItemVerdict::Reject => p.error,
+        };
+        frame.rect_clipped(vr, RADIUS_ROW - 1.0, vcol.alpha(0.16), body);
+        frame.text(
+            font_small,
+            (vr.x + 6.0, fonts.ui_baseline(vr, fonts.ui_small)),
+            vl,
+            vcol,
+            body,
+        );
+        cy += 18.0;
+    }
+
+    // 可选 note 摘要
+    if !note_lines.is_empty() {
+        for line in &note_lines {
+            let lr = Rect::new(card.x + pad, cy, inner_w, 15.0);
+            frame.text(
+                font_small,
+                (lr.x, fonts.ui_baseline(lr, fonts.ui_small)),
+                line,
+                p.text_muted,
+                body,
+            );
+            cy += 15.0;
+        }
+        cy += 2.0;
+    }
+
+    // Open 操作按钮行
+    if is_open {
+        cy += 4.0;
+        let btn_h = 20.0;
+        let done_label = "完成";
+        let done_w = frame.measure(font_small, done_label) + 14.0;
+        let done_btn = Rect::new(card.x + pad, cy, done_w, btn_h);
+        draw_bot_panel_pill(
+            frame,
+            p,
+            fonts,
+            done_btn,
+            body,
+            done_label,
+            inline_complete,
+            false,
+            state.hover,
+        );
+        push_hit(
+            out,
+            done_btn,
+            body,
+            HitTarget::ToggleBotItemActionComplete(item.id.clone()),
+        );
+
+        let reassign_label = "转交";
+        let reassign_w = frame.measure(font_small, reassign_label) + 14.0;
+        let reassign_btn = Rect::new(done_btn.right() + 6.0, cy, reassign_w, btn_h);
+        draw_bot_panel_pill(
+            frame,
+            p,
+            fonts,
+            reassign_btn,
+            body,
+            reassign_label,
+            inline_reassign,
+            false,
+            state.hover,
+        );
+        push_hit(
+            out,
+            reassign_btn,
+            body,
+            HitTarget::ToggleBotItemActionReassign(item.id.clone()),
+        );
+
+        if let Some(wt) = item.worktree.as_ref() {
+            let jump_label = "跳转工作树";
+            let jw = frame.measure(font_small, jump_label) + 12.0;
+            if reassign_btn.right() + 6.0 + jw <= card.right() - pad {
+                let jump_btn = Rect::new(card.right() - pad - jw, cy, jw, btn_h);
+                draw_bot_panel_pill(
+                    frame,
+                    p,
+                    fonts,
+                    jump_btn,
+                    body,
+                    jump_label,
+                    false,
+                    true,
+                    state.hover,
+                );
+                push_hit(
+                    out,
+                    jump_btn,
+                    body,
+                    HitTarget::JumpBotItemWorktree(wt.clone()),
+                );
+            }
+        }
+        cy += btn_h + 6.0;
+
+        if inline_complete {
+            let mut px = card.x + pad;
+            if item.kind == BotItemKind::Review {
+                for (label, verdict) in [
+                    ("通过", BotItemVerdict::Pass),
+                    ("需修改", BotItemVerdict::ChangesRequested),
+                    ("驳回", BotItemVerdict::Reject),
+                ] {
+                    let pw = frame.measure(font_small, label) + 12.0;
+                    let pr = Rect::new(px, cy, pw, btn_h);
+                    draw_bot_panel_pill(
+                        frame,
+                        p,
+                        fonts,
+                        pr,
+                        body,
+                        label,
+                        false,
+                        verdict == BotItemVerdict::Pass,
+                        state.hover,
+                    );
+                    push_hit(
+                        out,
+                        pr,
+                        body,
+                        HitTarget::CompleteBotItem {
+                            id: item.id.clone(),
+                            verdict: Some(verdict),
+                            expected_version: item.version,
+                        },
+                    );
+                    px = pr.right() + 4.0;
+                }
+            } else {
+                let label = "确认完成";
+                let pw = frame.measure(font_small, label) + 14.0;
+                let pr = Rect::new(px, cy, pw, btn_h);
+                draw_bot_panel_pill(frame, p, fonts, pr, body, label, true, false, state.hover);
+                push_hit(
+                    out,
+                    pr,
+                    body,
+                    HitTarget::CompleteBotItem {
+                        id: item.id.clone(),
+                        verdict: None,
+                        expected_version: item.version,
+                    },
+                );
+            }
+        } else if inline_reassign {
+            let mut px = card.x + pad;
+            let mut any = false;
+            for bot in state.bots {
+                if bot.id == item.to_bot {
+                    continue;
+                }
+                any = true;
+                let label = ellipsize(frame, &bot.name, fonts.ui_small, 72.0);
+                let pw = frame.measure(font_small, &label) + 12.0;
+                if px + pw > card.right() - pad {
+                    break;
+                }
+                let pr = Rect::new(px, cy, pw, btn_h);
+                draw_bot_panel_pill(frame, p, fonts, pr, body, &label, false, true, state.hover);
+                push_hit(
+                    out,
+                    pr,
+                    body,
+                    HitTarget::ReassignBotItem {
+                        id: item.id.clone(),
+                        to_bot: bot.id.clone(),
+                        expected_version: item.version,
+                    },
+                );
+                px = pr.right() + 4.0;
+            }
+            if !any {
+                frame.text(
+                    font_small,
+                    (
+                        px,
+                        fonts.ui_baseline(Rect::new(px, cy, inner_w, btn_h), fonts.ui_small),
+                    ),
+                    "没有其他可转交的 Bot",
+                    p.text_dim,
+                    body,
+                );
+            }
+        }
+    }
+
+    next_y
+}
+
+fn draw_bot_panel_files_tab(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    state: &DrawState<'_>,
+    body: Rect,
+    out: &mut DrawOutput,
+) -> f32 {
+    let font_small = Font::ui(fonts.ui_small);
+
+    // 预览模式
+    if let Some(preview) = state.bot_panel.file_preview {
+        let mut y = body.y;
+        let bar = Rect::new(body.x, y, body.w, 24.0);
+        let back_label = "← 返回列表";
+        let bw = frame.measure(font_small, back_label) + 12.0;
+        let back_btn = Rect::new(bar.x, bar.y + 1.0, bw, 20.0);
+        draw_bot_panel_pill(
+            frame,
+            p,
+            fonts,
+            back_btn,
+            body,
+            back_label,
+            false,
+            false,
+            state.hover,
+        );
+        push_hit(out, back_btn, body, HitTarget::CloseBotFilePreview);
+
+        let mut title_max = (bar.right() - back_btn.right() - 8.0).max(20.0);
+        if let Some(bot_id) = state.bot_panel.active_bot_id {
+            let open_label = "打开目录";
+            let ow = frame.measure(font_small, open_label) + 10.0;
+            let open_btn = Rect::new(bar.right() - ow, bar.y + 1.0, ow, 20.0);
+            draw_bot_panel_pill(
+                frame,
+                p,
+                fonts,
+                open_btn,
+                body,
+                open_label,
+                false,
+                false,
+                state.hover,
+            );
+            push_hit(
+                out,
+                open_btn,
+                body,
+                HitTarget::OpenBotFolder(bot_id.to_owned()),
+            );
+            title_max = (open_btn.x - back_btn.right() - 12.0).max(20.0);
+        }
+        let title_txt = ellipsize(frame, &preview.title, fonts.ui_small, title_max);
+        frame.text(
+            font_small.bold(),
+            (
+                back_btn.right() + 6.0,
+                fonts.ui_baseline(bar, fonts.ui_small),
+            ),
+            &title_txt,
+            p.text,
+            body,
+        );
+        y = bar.bottom() + 6.0;
+
+        let text_clip = Rect::new(body.x, y, body.w, (body.bottom() - y).max(0.0));
+        let line_h = 16.0;
+        let max_w = (text_clip.w - 12.0).max(40.0);
+        let mono = Font::mono(fonts.code);
+        let mut cy = text_clip.y - state.bot_panel.scroll;
+        let start_cy = cy;
+
+        let box_rect = Rect::new(text_clip.x, text_clip.y, text_clip.w, text_clip.h);
+        frame.rect_clipped(box_rect, RADIUS_ROW, p.group_bg, text_clip);
+
+        for raw_line in preview.content.lines() {
+            let wrapped = wrap_lines(frame, raw_line, fonts.code, max_w);
+            if wrapped.is_empty() {
+                cy += line_h;
+                continue;
+            }
+            for line in wrapped {
+                if cy + line_h >= text_clip.y - 16.0 && cy <= text_clip.bottom() + 16.0 {
+                    let lr = Rect::new(text_clip.x + 6.0, cy, max_w, line_h);
+                    frame.text(
+                        mono,
+                        (lr.x, fonts.ui_baseline(lr, fonts.code)),
+                        &line,
+                        p.text,
+                        text_clip,
+                    );
+                }
+                cy += line_h;
+            }
+        }
+        if preview.truncated {
+            cy += 6.0;
+            let lr = Rect::new(text_clip.x + 6.0, cy, max_w, line_h);
+            frame.text(
+                font_small.bold(),
+                (lr.x, fonts.ui_baseline(lr, fonts.ui_small)),
+                "[已截断 · 仅显示前 64 KiB]",
+                p.accent,
+                text_clip,
+            );
+            cy += line_h;
+        }
+        let header_h = text_clip.y - body.y;
+        return header_h + (cy - start_cy + 12.0).max(0.0);
+    }
+
+    // 列表模式
+    let mut y = body.y - state.bot_panel.scroll;
+    let start_y = y;
+
+    if let Some(bot_id) = state.bot_panel.active_bot_id {
+        let open_label = "打开目录";
+        let ow = frame.measure(font_small, open_label) + 14.0;
+        let open_btn = Rect::new(body.right() - ow, y, ow, 20.0);
+        draw_bot_panel_pill(
+            frame,
+            p,
+            fonts,
+            open_btn,
+            body,
+            open_label,
+            false,
+            false,
+            state.hover,
+        );
+        push_hit(
+            out,
+            open_btn,
+            body,
+            HitTarget::OpenBotFolder(bot_id.to_owned()),
+        );
+        y += 26.0;
+    }
+
+    if state.bot_panel.files.is_empty() {
+        let empty = Rect::new(body.x, y, body.w, 34.0);
+        frame.rect_clipped(empty, RADIUS_ROW, p.group_bg, body);
+        frame.text(
+            font_small,
+            (empty.x + 10.0, fonts.ui_baseline(empty, fonts.ui_small)),
+            "当前 Bot 目录暂无可预览文件",
+            p.text_dim,
+            body,
+        );
+        return (empty.bottom() - start_y + 8.0).max(0.0);
+    }
+
+    for (title, group) in [
+        ("人设与记忆", crate::BotHomeFileGroup::Core),
+        ("专题记忆", crate::BotHomeFileGroup::Memory),
+        ("技能", crate::BotHomeFileGroup::Skill),
+    ] {
+        let entries: Vec<&crate::BotHomeFileEntry> = state
+            .bot_panel
+            .files
+            .iter()
+            .filter(|e| e.group == group)
+            .collect();
+        if entries.is_empty() {
+            continue;
+        }
+        y = draw_bot_panel_section_header(frame, p, fonts, body, y, title, entries.len());
+        for entry in entries {
+            let row = Rect::new(body.x, y, body.w, 26.0);
+            let hovered = row.contains(state.hover.0, state.hover.1) && body.contains(state.hover.0, state.hover.1);
+            frame.rect_clipped(
+                row,
+                RADIUS_ROW,
+                if hovered { p.hover } else { p.group_bg },
+                body,
+            );
+            let label = ellipsize(frame, &entry.title, fonts.ui_small, row.w - 16.0);
+            frame.text(
+                font_small,
+                (row.x + 8.0, fonts.ui_baseline(row, fonts.ui_small)),
+                &label,
+                if hovered { p.text } else { p.text_muted },
+                body,
+            );
+            push_hit(out, row, body, HitTarget::OpenBotFile(entry.path.clone()));
+            y = row.bottom() + 4.0;
+        }
+        y += 6.0;
+    }
+
+    (y - start_y).max(0.0)
+}
+
 fn draw_bot_context_menu(
     frame: &mut Frame<'_>,
     p: &Palette,
@@ -4600,7 +5532,7 @@ fn draw_bot_context_menu(
     let mw = 156.0_f32.min((nav.w - 12.0).max(120.0));
     let row_h = 28.0;
     let sep_h = 9.0;
-    let mh = row_h * 6.0 + sep_h + 8.0;
+    let mh = row_h * 7.0 + sep_h + 8.0;
     let max_x = (nav.right() - mw - 6.0).max(nav.x + 4.0);
     let mx = menu.pos.0.clamp(nav.x + 4.0, max_x);
     let my = menu
@@ -4622,6 +5554,11 @@ fn draw_bot_context_menu(
         v.push((
             "打开聊天".to_owned(),
             HitTarget::OpenBot(bot.id.clone()),
+            false,
+        ));
+        v.push((
+            "打开 Bot 面板".to_owned(),
+            HitTarget::OpenBotPanel(bot.id.clone()),
             false,
         ));
         v.push((
