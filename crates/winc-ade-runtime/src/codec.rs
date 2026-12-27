@@ -1652,6 +1652,7 @@ mod tests {
                 color: Some(4),
             }],
             ui: UiPreferences {
+                bots_root: Some(PathBuf::from("/shared/ade-bots")),
                 nav_ratio: Some(0.16),
                 right_ratio: Some(0.2),
                 diff_open: true,

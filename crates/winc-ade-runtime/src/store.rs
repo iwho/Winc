@@ -157,6 +157,9 @@ pub fn encode_state(state: &PersistedState) -> Json {
         ("diffOpen", Json::Bool(state.ui.diff_open)),
         ("ipcEnabled", Json::Bool(state.ui.ipc_enabled)),
     ];
+    if let Some(p) = &state.ui.bots_root {
+        ui_items.push(("botsRoot", Json::String(p.to_string_lossy().into_owned())));
+    }
     if let Some(p) = &state.ui.selected_project {
         ui_items.push((
             "selectedProject",
@@ -524,6 +527,7 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
         .get("ui")
         .and_then(|u| u.as_object().map(|_| u))
         .map(|u| UiPreferences {
+            bots_root: u.get("botsRoot").and_then(Json::as_str).map(PathBuf::from),
             selected_project: u
                 .get("selectedProject")
                 .and_then(Json::as_str)
@@ -980,6 +984,40 @@ pub fn default_name(path: &Path) -> String {
 mod tests {
     use super::*;
     use winc_agent::Backend;
+
+    #[test]
+    fn bots_root_round_trip_and_legacy_default() {
+        let mut state = PersistedState::default();
+        state.ui.bots_root = Some(PathBuf::from("shared bots/机器人"));
+        let encoded = encode_state(&state);
+        assert_eq!(
+            encoded
+                .get("ui")
+                .unwrap()
+                .get("botsRoot")
+                .and_then(Json::as_str),
+            Some("shared bots/机器人")
+        );
+        assert_eq!(decode_state(&encoded).unwrap().ui, state.ui);
+        for raw in [
+            r#"{"version":1,"ui":{}}"#,
+            r#"{"version":1}"#,
+            r#"{"version":1,"ui":{"botsRoot":null}}"#,
+        ] {
+            assert_eq!(
+                decode_state(&Json::parse(raw).unwrap())
+                    .unwrap()
+                    .ui
+                    .bots_root,
+                None
+            );
+        }
+        state.ui.bots_root = None;
+        assert_eq!(
+            decode_state(&encode_state(&state)).unwrap().ui.bots_root,
+            None
+        );
+    }
 
     fn temp_file(name: &str) -> PathBuf {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
