@@ -19,9 +19,10 @@ use std::sync::Arc;
 pub use bot_home::{
     BotHomePaths, BotMemoryError, BotMemoryRecall, DEFAULT_BOT_MEMORY_MAX_ITEMS,
     DEFAULT_BOT_MEMORY_MAX_TOKENS, MemoryWriteResult, append_bot_memory, build_bot_context,
-    build_bot_context_with_workspaces, check_text_sensitive, default_bots_root, ensure_bot_home,
-    estimate_tokens, forget_bot_memory, format_open_items_context, format_workspace_context,
-    list_bot_skills, read_bot_soul, recall_bot_memory,
+    build_bot_context_with_workspaces, check_text_sensitive, default_bots_root,
+    discover_bots_in_root, ensure_bot_home, ensure_bots_root_gitignore, estimate_tokens,
+    forget_bot_memory, format_open_items_context, format_workspace_context, list_bot_skills,
+    merge_discovered_bots, parse_bot_json, read_bot_soul, recall_bot_memory, resolve_bots_root,
 };
 
 pub use ipc::{

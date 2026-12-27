@@ -758,6 +758,105 @@ pub fn check_text_sensitive(text: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Resolves a configured nonempty Bot root, falling back to the state directory.
+#[must_use]
+pub fn resolve_bots_root(configured: Option<&Path>) -> PathBuf {
+    configured
+        .filter(|path| !path.as_os_str().is_empty())
+        .map_or_else(default_bots_root, Path::to_path_buf)
+}
+
+/// Parses shared metadata; local-only fields start empty (creation time is zero).
+#[must_use]
+pub fn parse_bot_json(raw: &str) -> Option<BotRecord> {
+    let json = Json::parse(raw)?;
+    let id = json.get("id")?.as_str()?;
+    let name = json.get("name")?.as_str()?;
+    if id.trim().is_empty() || name.trim().is_empty() {
+        return None;
+    }
+    let agent = json.get("agent")?.as_str()?;
+    let backend = winc_agent::Backend::ALL
+        .into_iter()
+        .find(|b| b.key() == agent)?;
+    Some(BotRecord {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        backend,
+        avatar: json.get("avatar").and_then(Json::as_str).map(str::to_owned),
+        color: json
+            .get("color")
+            .and_then(Json::as_number)
+            .filter(|n| n.is_finite() && *n >= 0.0 && *n <= 255.0 && n.fract() == 0.0)
+            .map(|n| n as u8),
+        workspace_dir: json
+            .get("workingDir")
+            .and_then(Json::as_str)
+            .map(PathBuf::from),
+        memory_enabled: json
+            .get("memoryEnabled")
+            .and_then(Json::as_bool)
+            .unwrap_or(true),
+        system_prompt: String::new(),
+        sessions: Vec::new(),
+        created_at: 0,
+    })
+}
+
+/// Discovers bounded, valid metadata files in direct child directories, sorted by ID.
+#[must_use]
+pub fn discover_bots_in_root(bots_root: &Path) -> Vec<BotRecord> {
+    let Ok(entries) = fs::read_dir(bots_root) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    let mut bots: Vec<_> = entries
+        .into_iter()
+        .filter_map(|entry| {
+            if !entry.file_type().ok()?.is_dir() {
+                return None;
+            }
+            parse_bot_json(&read_bounded_utf8(&entry.path().join("bot.json"))?)
+        })
+        .collect();
+    bots.sort_by(|a, b| a.id.cmp(&b.id));
+    bots
+}
+
+/// Merges shared fields while retaining local state, workspace paths and local-only Bots.
+#[must_use]
+pub fn merge_discovered_bots(existing: &[BotRecord], discovered: &[BotRecord]) -> Vec<BotRecord> {
+    let mut merged = existing.to_vec();
+    for bot in discovered {
+        if let Some(local) = merged.iter_mut().find(|local| local.id == bot.id) {
+            local.name.clone_from(&bot.name);
+            local.backend = bot.backend;
+            local.avatar.clone_from(&bot.avatar);
+            local.color = bot.color;
+            local.memory_enabled = bot.memory_enabled;
+        } else {
+            let mut bot = bot.clone();
+            if bot.workspace_dir.as_ref().is_some_and(|dir| !dir.is_dir()) {
+                bot.workspace_dir = None;
+            }
+            merged.push(bot);
+        }
+    }
+    merged
+}
+
+/// Creates the default ignore template without replacing an existing file.
+///
+/// # Errors
+/// Returns filesystem errors encountered while creating the root or file.
+pub fn ensure_bots_root_gitignore(bots_root: &Path) -> io::Result<()> {
+    write_if_missing(
+        &bots_root.join(".gitignore"),
+        "**/AGENTS.md\n**/CLAUDE.md\n**/.agents/\n**/.claude/\n",
+    )
+}
+
 fn render_bot_json(rec: &BotRecord) -> String {
     let mut fields = std::collections::BTreeMap::new();
     fields.insert("id".to_owned(), Json::String(rec.id.clone()));
@@ -1312,6 +1411,136 @@ mod tests {
             sessions: Vec::new(),
             created_at: 1_700_000_000,
         }
+    }
+
+    #[test]
+    fn resolves_configured_or_default_root() {
+        assert_eq!(resolve_bots_root(None), default_bots_root());
+        assert_eq!(resolve_bots_root(Some(Path::new(""))), default_bots_root());
+        assert_eq!(
+            resolve_bots_root(Some(Path::new("shared bots"))),
+            PathBuf::from("shared bots")
+        );
+    }
+
+    #[test]
+    fn bot_json_round_trip_and_validation() {
+        for backend in Backend::ALL {
+            for optional in [false, true] {
+                let mut bot = sample_bot(optional.then(|| PathBuf::from("project/机器人")));
+                bot.backend = backend;
+                bot.memory_enabled = optional;
+                bot.system_prompt.clear();
+                bot.created_at = 0;
+                if !optional {
+                    bot.avatar = None;
+                    bot.color = None;
+                }
+                assert_eq!(parse_bot_json(&render_bot_json(&bot)), Some(bot));
+            }
+        }
+        for raw in [
+            "broken",
+            r#"{"name":"x","agent":"codex"}"#,
+            r#"{"id":"x","agent":"codex"}"#,
+            r#"{"id":"","name":"x","agent":"codex"}"#,
+            r#"{"id":"x","name":" ","agent":"codex"}"#,
+            r#"{"id":"x","name":"x","agent":"unknown"}"#,
+        ] {
+            assert!(parse_bot_json(raw).is_none(), "{raw}");
+        }
+        assert!(
+            parse_bot_json(r#"{"id":"x","name":"x","agent":"codex"}"#)
+                .unwrap()
+                .memory_enabled
+        );
+    }
+
+    #[test]
+    fn discovers_only_valid_direct_children_sorted_by_id() {
+        let root = temp_root("discovery");
+        for (dir, id) in [("first", "z"), ("last", "a")] {
+            fs::create_dir(root.join(dir)).unwrap();
+            let mut bot = sample_bot(None);
+            bot.id = id.into();
+            fs::write(root.join(dir).join("bot.json"), render_bot_json(&bot)).unwrap();
+        }
+        for dir in ["missing", "broken", "large"] {
+            fs::create_dir(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("broken/bot.json"), "broken").unwrap();
+        fs::write(
+            root.join("large/bot.json"),
+            " ".repeat(MAX_MD_READ_BYTES as usize + 1),
+        )
+        .unwrap();
+        fs::write(root.join("file"), "not a directory").unwrap();
+        fs::create_dir_all(root.join("missing/nested")).unwrap();
+        fs::write(
+            root.join("missing/nested/bot.json"),
+            render_bot_json(&sample_bot(None)),
+        )
+        .unwrap();
+        assert_eq!(
+            discover_bots_in_root(&root)
+                .iter()
+                .map(|b| b.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "z"]
+        );
+        assert!(discover_bots_in_root(&root.join("absent")).is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn merges_shared_metadata_and_preserves_local_state() {
+        let root = temp_root("merge");
+        let local = sample_bot(Some(root.join("local-workspace")));
+        let mut local_only = sample_bot(None);
+        local_only.id = "local-only".into();
+        let mut shared = sample_bot(Some(root.join("foreign-workspace")));
+        shared.name = "shared".into();
+        shared.backend = Backend::Claude;
+        shared.avatar = None;
+        shared.color = Some(5);
+        shared.memory_enabled = false;
+        shared.system_prompt.clear();
+        shared.created_at = 0;
+        let mut new = shared.clone();
+        new.id = "new".into();
+        let mut valid = shared.clone();
+        valid.id = "valid".into();
+        valid.workspace_dir = Some(root.clone());
+        let merged = merge_discovered_bots(
+            &[local.clone(), local_only.clone()],
+            &[shared.clone(), new, valid.clone()],
+        );
+        let mut expected = local;
+        expected.name = shared.name;
+        expected.backend = shared.backend;
+        expected.avatar = shared.avatar;
+        expected.color = shared.color;
+        expected.memory_enabled = shared.memory_enabled;
+        assert_eq!(merged[0], expected);
+        assert_eq!(merged[1], local_only);
+        assert_eq!(merged[2].workspace_dir, None);
+        assert_eq!(merged[3], valid);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn gitignore_template_is_created_once() {
+        let root = temp_root("gitignore").join("new-root");
+        ensure_bots_root_gitignore(&root).unwrap();
+        let path = root.join(".gitignore");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "**/AGENTS.md\n**/CLAUDE.md\n**/.agents/\n**/.claude/\n"
+        );
+        fs::write(&path, "user rules\n").unwrap();
+        ensure_bots_root_gitignore(&root).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "user rules\n");
+        fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
     #[test]

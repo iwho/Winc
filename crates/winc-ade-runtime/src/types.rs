@@ -383,6 +383,8 @@ pub fn backend_from_key(key: &str) -> Backend {
 /// 界面布局与显隐持久化偏好（随 `ade-state.json` 保存）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiPreferences {
+    /// 可选的共享 Bot 根目录；未设置时使用默认状态目录。
+    pub bots_root: Option<PathBuf>,
     /// 上次选中的项目根目录。
     pub selected_project: Option<PathBuf>,
     /// 上次选中的工作树路径。
@@ -400,6 +402,7 @@ pub struct UiPreferences {
 impl Default for UiPreferences {
     fn default() -> Self {
         Self {
+            bots_root: None,
             selected_project: None,
             selected_worktree: None,
             nav_ratio: None,
