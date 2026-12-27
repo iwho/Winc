@@ -102,8 +102,10 @@ pub struct ModuleFx {
     pub branch_label: Option<String>,
     /// 标签栏右端「源代码 / 分栏 / 预览」三个按钮的显示状态。
     pub preview: Presence,
-    /// 最近一帧绘制时三个按钮中选中的模式，供切换到不可预览的文件后按钮收起的动画使用。
+    /// 最近一帧绘制时按钮组中选中的模式，供切换到不可预览的文件后按钮收起的动画使用。
     pub preview_mode: Option<winc_editor::PreviewMode>,
+    /// 最近一帧绘制的预览按钮组是否为 Markdown 的四段切换。
+    pub preview_markdown: bool,
     /// 标签栏右端「在浏览器中打开」按钮的显示状态。
     pub browser: Presence,
     /// 标签栏右端「运行当前文件」按钮的显示状态。

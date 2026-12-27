@@ -46,22 +46,24 @@ Existing tools leave an awkward gap:
 
 **Winc Agent bridges this gap**: an AI-first workbench pairing top coding agents with a **sub-second, low-memory native code reader, diff reviewer, and editor**.
 
-## What's New in Winc Agent
+## What's New in Winc Agent & Winc ADE
 
-Built on top of Winc's ultra-fast core, the `winc-agent` branch adds:
+Built on top of Winc's ultra-fast core, this fork now provides both the classic editor Agent sidebar (`winc`) and the standalone **Winc ADE** desktop workbench (`winc-ade`):
 
-- **Native Zero-Bloat Agent Sidebar**: Rendered directly with Winc's Rust + `cpui-render` engine (no Electron or WebView). Spawns zero background agent subprocesses while closed, preserving Winc's ~0.1s startup and low memory footprint.
+- **Winc ADE Floating-Island Shell (`winc-ade`)**: An Orca-inspired native Rust + `cpui-render` desktop shell (`nav`, `main`, and `review` / `tools` split panes plus a bottom Git status bar and optional `winc-aded` loopback daemon) that mounts the real `winc-agent` panel, editor/diff reviewer, and file/search/Git sidebar with zero Electron/WebView bloat.
+- **Bot-First Architecture (Bot Home & Built-in Memory)**: Bots are first-class role containers (`<ade_state_dir>/ade-bots/<id>/`) with managed `bot.json`, `AGENTS.md`, `CLAUDE.md` (`@AGENTS.md`), and multi-agent `skills/` links (`.agents/skills` & `.claude/skills` Junctions/symlinks), plus user-owned `SOUL.md`, `MEMORY.md`, and `memory/<topic>.md`. External project folders (`working_dir`) stay strictly isolated so managed files never pollute Git repositories. A pure-Rust built-in memory engine provides fail-closed secret filtering, deduplication, keyword/CJK-bigram recall, and strict token-budget truncation (replacing the legacy external `personal-harness` CLI).
+- **Native Zero-Bloat Agent Integration**: Rendered directly with Winc's Rust + `cpui-render` engine. Spawns zero background agent subprocesses while closed, preserving Winc's ~0.1s startup and low memory footprint.
 - **Protocol-Neutral Multi-Backend Support**:
   - Native **Codex** (`codex app-server`);
-  - **ACP v1 (Agent Client Protocol)** support for **Claude** (`claude-agent-acp`) and **Antigravity** (`agy acp`), extensible to future ACP-compatible CLIs.
-- **Split Dual-Pane Agents & Git Worktrees**: Run two independent Agent sessions side by side in the sidebar, with per-pane Git worktree switching and creation to avoid workspace write conflicts.
+  - **ACP v1 (Agent Client Protocol)** support for **Claude** (`claude-agent-acp`), **Antigravity** (`agy acp`), and **OpenCode**, with pooled backend reuse across worktrees.
+- **Multi-Session Tabs & Git Worktrees**: Run parallel sessions across backends and worktrees with instant draft tabs, non-blocking tab prewarm, and isolated Git worktrees to avoid write conflicts.
 - **Human-in-the-Loop Code Review Flow**:
   - Streaming Markdown with syntax-highlighted code blocks, one-click code copy, tables, and math;
   - Granular approval cards (allow once / session / decline / cancel) and per-turn **Revert checkpoints**;
-  - Clickable file links that jump straight to editor lines or open Winc's native side-by-side word-level **Git Diff**, automatically protecting unsaved buffers;
+  - Clickable file links that jump straight to editor lines or open Winc's native hunk-level / side-by-side word-level **Git Diff**, automatically protecting unsaved buffers;
   - **Plan / Review / Compact** workflows, session history search/rename/fork, multi-file and image attachments, plus `@` project file and `/` command completion.
 
-> For full architecture, protocol mapping, shortcuts, and fork sync guidelines, see [Winc Agent Architecture & Setup](crates/winc-agent/README.md).
+> Architecture docs: [Bot Home & Built-in Memory](docs/architecture/bot-home.md) · [ADE Runtime](docs/architecture/ade-runtime.md) · [ADE UI](docs/architecture/ade-ui.md) · [Winc Agent Setup](crates/winc-agent/README.md).
 
 ### Roadmap
 
@@ -102,6 +104,7 @@ git clone -b winc-agent https://github.com/iwho/Winc.git
 cd Winc
 cargo build --locked --release -p winc -p winc-pty
 cargo run --locked --release -p winc -- <path>  # omit <path> to start with an empty window
+cargo run --locked --release -p winc-ade         # standalone Winc ADE desktop workbench
 ```
 
 Keep `winc` and `winc-pty` together in `target/release/` so the integrated terminal works (on Windows, fetch ConPTY via `./release/windows/conpty.ps1 -Destination target/release`).
@@ -196,7 +199,10 @@ The interface is written in Rust. Windows come from `winit`, and rendering is do
 
 | Crate | Responsibility |
 | --- | --- |
-| `winc-agent` | **(Fork addition)** UI-independent coding agent client: Codex App Server and ACP v1 protocols, sessions, approvals, and events |
+| `winc-ade` | **(Fork addition)** Standalone Winc ADE desktop executable entry point |
+| `winc-ade-app` | **(Fork addition)** Orca-style floating-island ADE shell, Bot UI, unified search, and review/tools split layout |
+| `winc-ade-runtime` | **(Fork addition)** UI-independent ADE runtime: Bot Home & pure-Rust memory engine, persistence (`ade-state.json`), worktree/diff helpers, and `winc-aded` daemon/IPC |
+| `winc-agent` | **(Fork addition)** UI-independent coding agent client: Codex App Server, ACP v1 protocols, pooled backends, sessions, approvals, and events |
 | `winc-core` | Text, editing, undo, and diffing, independent of the interface |
 | `winc-syntax` | Syntax highlighting: built-in `limn` grammars and runtime hybrid-DFA language definitions |
 | `winc-search` | Project search, `.gitignore` and `files.exclude` filtering, and background search workers |

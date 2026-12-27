@@ -288,14 +288,16 @@ impl PreviewKind {
     }
 }
 
-/// 可预览文件（SVG、Markdown）的显示方式。
+/// 可预览文件（SVG、Markdown 等）的显示方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewMode {
     /// 只显示源代码。
     Source,
     /// 左侧显示源代码（可以继续编辑），右侧随文字实时预览。
     Split,
-    /// 只显示预览，文档暂时只读。
+    /// Markdown 可视化编辑：编辑区绘制排版后的文档，光标所在的块显示原文，可以直接编辑。
+    Visual,
+    /// 只显示纯预览，文档暂时只读。
     Preview,
 }
 
@@ -529,13 +531,17 @@ pub struct Document {
     pub hex: Option<Box<crate::hex::HexView>>,
     /// 编辑区显示终端而不是文本；会话由界面层管理，没有对应的文件。
     pub terminal: bool,
-    /// 切换到预览之前的 `readonly`：SVG 的预览期间强制只读，切回源代码时恢复该值。
+    /// 切换到预览之前的 `readonly`：纯预览期间强制只读，切回源代码时恢复该值。
     readonly_before_preview: bool,
     /// 分栏预览（`PreviewMode::Split`）：文本仍然显示，右侧的预览由界面管理。
     split: bool,
-    /// 是否为 Markdown 仅预览模式：编辑区绘制排版后的文档，光标所在的块显示原文，可以直接编辑。
+    /// 是否为 Markdown 可视化编辑模式（`PreviewMode::Visual`）：与 `rendered` 同时为真，
+    /// 编辑区绘制排版后的文档且可以直接编辑。
+    visual: bool,
+    /// 是否为排版预览模式（Markdown、LaTeX、Mermaid）：编辑区绘制排版后的文档。
     ///
-    /// SVG 的预览使用 `picture`。
+    /// 纯预览（`PreviewMode::Preview`）时文档只读；可视化编辑（`PreviewMode::Visual`，仅
+    /// Markdown）时可直接编辑。SVG 的预览使用 `picture`。
     rendered: bool,
     /// 不对应文件的只读标签（格式化工具的输出、安装说明）的标题。
     pub title: Option<String>,
@@ -702,6 +708,7 @@ impl Document {
             terminal: false,
             readonly_before_preview: false,
             split: false,
+            visual: false,
             rendered: false,
             title: None,
             untitled_name: None,
@@ -958,10 +965,10 @@ impl Document {
         self.locked = locked;
     }
 
-    /// 是否正在只看 Markdown 的预览、可以锁定预览里的编辑：文档自身可以编辑，窗口也没有把全部
-    /// 文档设为只读。
+    /// 是否正在 Markdown 可视化编辑模式下、可以锁定预览里的编辑：文档自身可以编辑，窗口也没有
+    /// 把全部文档设为只读。
     pub fn preview_lockable(&self) -> bool {
-        self.rendered
+        self.visual
             && self.preview_kind() == Some(PreviewKind::Markdown)
             && self.can_lock()
             && !self.all_locked
@@ -989,7 +996,7 @@ impl Document {
 
     /// 是否被用户或预览模式锁定为只读。
     pub(crate) fn is_user_locked(&self) -> bool {
-        self.locked || self.all_locked || (self.preview_locked && self.rendered)
+        self.locked || self.all_locked || (self.preview_locked && self.visual)
     }
 
     /// 是否是仅因「存在超长行」而只读打开的 UTF-8 大文件（不含用户锁定、预览、二进制等情况）。
@@ -1013,7 +1020,7 @@ impl Document {
         let locked = || self.locked.then(|| t!("editor-readonly-locked"));
         let all = || self.all_locked.then(|| t!("editor-readonly-all"));
         let preview =
-            || (self.preview_locked && self.rendered).then(|| t!("editor-readonly-preview-locked"));
+            || (self.preview_locked && self.visual).then(|| t!("editor-readonly-preview-locked"));
         self.unwritable_reason()
             .or_else(overlong)
             .or_else(locked)

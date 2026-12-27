@@ -13,6 +13,7 @@ impl Setting {
                 | Setting::DebugAdapter(_)
                 | Setting::TerminalStartFolder
                 | Setting::EditorRulers
+                | Setting::AgentClientOrder
                 | Setting::WordSeparators
                 | Setting::FilesExclude
                 | Setting::AiHeader(_)
@@ -21,8 +22,6 @@ impl Setting {
                 | Setting::RemoteEnv(_)
                 | Setting::HostServerDir
                 | Setting::HostEnv(_)
-                | Setting::HarnessExecutable
-                | Setting::HarnessDir
         ) || matches!(
             self,
             Setting::PluginValue(
@@ -41,13 +40,7 @@ impl Setting {
     pub fn is_plain_text(self) -> bool {
         self.is_ai_text()
             || self.is_markdown_image()
-            || matches!(
-                self,
-                Setting::TerminalStartFolder
-                    | Setting::WordSeparators
-                    | Setting::HarnessExecutable
-                    | Setting::HarnessDir
-            )
+            || matches!(self, Setting::TerminalStartFolder | Setting::WordSeparators)
     }
 
     /// 是否为插件的文件或文件夹设置：输入框右端带「浏览」按钮。
@@ -126,9 +119,8 @@ impl Setting {
             | Setting::TabWidth
             | Setting::MaxTabs
             | Setting::AgentUserMessagePreviewLines
-            | Setting::HarnessMaxMemories
-            | Setting::HarnessMaxTokens
             | Setting::AgentStallTimeout
+            | Setting::AgentContentMaxWidth
             | Setting::GitScanDepth
             | Setting::LspInitializeTimeout
             | Setting::AiTimeout => SettingControl::Stepper,
@@ -236,11 +228,6 @@ impl Setting {
             | Setting::TerminalModule
             | Setting::AgentExpandProcess
             | Setting::AgentShowPet
-            | Setting::HarnessEnabled
-            | Setting::HarnessGeneralEnabled
-            | Setting::HarnessPersonalEnabled
-            | Setting::HarnessRecallEnabled
-            | Setting::HarnessLearnEnabled
             | Setting::RemoteModule
             | Setting::LspModule
             | Setting::PluginsModule
@@ -267,13 +254,12 @@ impl Setting {
             | Setting::Proxy
             | Setting::GitPath
             | Setting::LatexPath
-            | Setting::HarnessExecutable
-            | Setting::HarnessDir
             | Setting::DebugAdapter(_)
             | Setting::MarkdownImageFolder
             | Setting::MarkdownImageName
             | Setting::TerminalStartFolder
             | Setting::EditorRulers
+            | Setting::AgentClientOrder
             | Setting::WordSeparators
             | Setting::FilesExclude
             | Setting::AiBaseUrl

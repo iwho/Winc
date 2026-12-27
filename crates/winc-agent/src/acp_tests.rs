@@ -1552,11 +1552,11 @@ fn edit_tool_update_populates_file_change_stats_and_unified_diff() {
 }
 
 #[test]
-fn acp_injects_memory_context_as_separate_block_without_mutating_user_item() {
+fn acp_injects_context_as_separate_block_without_mutating_user_item() {
     let (wire, outbound) = std::sync::mpsc::sync_channel(16);
     let mut client = AcpClient::new(PathBuf::from("workspace"), &wire);
     client.sessions.insert("s-mem".into());
-    let ctx = crate::harness::format_memory_context("## Relevant\n- Keep adapters small.").unwrap();
+    let ctx = "<bot_system_instructions>\n## Relevant\n- Keep adapters small.\n</bot_system_instructions>".to_owned();
     let mut events = Vec::new();
     client
         .command(
@@ -1586,4 +1586,147 @@ fn acp_injects_memory_context_as_separate_block_without_mutating_user_item() {
         _ => None,
     });
     assert_eq!(user_item.map(String::as_str), Some("Refactor agent"));
+}
+
+#[test]
+fn acp_command_in_uses_per_request_root_for_session_new_and_list() {
+    let (wire, outbound) = std::sync::mpsc::sync_channel(16);
+    let wt_a = PathBuf::from("/wt-a");
+    let wt_b = PathBuf::from("/wt-b");
+    let mut client = AcpClient::new(wt_a, &wire);
+    client.can_list = true;
+    let mut events = Vec::new();
+    client
+        .command_in(2, Command::NewSession, &wt_b, &mut events)
+        .unwrap();
+    let new_req = outbound.recv().unwrap();
+    assert_eq!(new_req["method"], "session/new");
+    assert_eq!(new_req["params"]["cwd"], "/wt-b");
+
+    client
+        .receive_impl(
+            json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-b"}}),
+            &mut events,
+        )
+        .unwrap();
+    let opened = events.iter().find_map(|e| match e {
+        Event::SessionOpened(2, session, _, _) => Some(session),
+        _ => None,
+    });
+    assert_eq!(opened.map(|s| s.cwd.as_path()), Some(wt_b.as_path()));
+
+    client
+        .command_in(3, Command::History(None), &wt_b, &mut events)
+        .unwrap();
+    let list_req = outbound.recv().unwrap();
+    assert_eq!(list_req["method"], "session/list");
+    assert_eq!(list_req["params"]["cwd"], "/wt-b");
+}
+
+#[test]
+fn skip_permissions_auto_answers_first_allow_once() {
+    let (wire, outbound) = std::sync::mpsc::sync_channel(8);
+    let mut client = AcpClient::new(PathBuf::new(), &wire).with_skip_permissions(true);
+    let mut events = Vec::new();
+    let turn = TurnKey {
+        session: "s1".into(),
+        turn: "t1".into(),
+    };
+    client.turns.insert("s1".into(), ActiveTurn::new(turn));
+    client
+        .receive_impl(
+            json!({
+                "id": "perm-1",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "s1",
+                    "toolCall": {"toolCallId": "tool-1", "title": "Write file"},
+                    "options": [
+                        {"optionId": "always", "name": "Allow always", "kind": "allow_always"},
+                        {"optionId": "once-1", "name": "Allow once", "kind": "allow_once"},
+                        {"optionId": "once-2", "name": "Allow once alt", "kind": "allow_once"}
+                    ]
+                }
+            }),
+            &mut events,
+        )
+        .unwrap();
+
+    assert!(events.is_empty(), "expected no approval event: {events:?}");
+    assert!(client.approvals.is_empty());
+    let response = outbound.recv().unwrap();
+    assert_eq!(response["id"], "perm-1");
+    assert_eq!(response["result"]["outcome"]["outcome"], "selected");
+    assert_eq!(response["result"]["outcome"]["optionId"], "once-1");
+}
+
+#[test]
+fn skip_permissions_false_emits_approval_event() {
+    let (wire, outbound) = std::sync::mpsc::sync_channel(8);
+    let mut client = AcpClient::new(PathBuf::new(), &wire).with_skip_permissions(false);
+    let mut events = Vec::new();
+    let turn = TurnKey {
+        session: "s1".into(),
+        turn: "t1".into(),
+    };
+    client.turns.insert("s1".into(), ActiveTurn::new(turn));
+    client
+        .receive_impl(
+            json!({
+                "id": "perm-2",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "s1",
+                    "toolCall": {"toolCallId": "tool-2", "title": "Write file"},
+                    "options": [
+                        {"optionId": "once-1", "name": "Allow once", "kind": "allow_once"}
+                    ]
+                }
+            }),
+            &mut events,
+        )
+        .unwrap();
+
+    assert!(
+        outbound.try_recv().is_err(),
+        "must not auto-reply when skip_permissions is false"
+    );
+    assert!(events.iter().any(|e| matches!(e, Event::Approval(_))));
+    assert_eq!(client.approvals.len(), 1);
+}
+
+#[test]
+fn skip_permissions_without_allow_once_falls_back_to_approval() {
+    let (wire, outbound) = std::sync::mpsc::sync_channel(8);
+    let mut client = AcpClient::new(PathBuf::new(), &wire).with_skip_permissions(true);
+    let mut events = Vec::new();
+    let turn = TurnKey {
+        session: "s1".into(),
+        turn: "t1".into(),
+    };
+    client.turns.insert("s1".into(), ActiveTurn::new(turn));
+    client
+        .receive_impl(
+            json!({
+                "id": "perm-3",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "s1",
+                    "toolCall": {"toolCallId": "tool-3", "title": "Delete file"},
+                    "options": [
+                        {"optionId": "always", "name": "Allow always", "kind": "allow_always"},
+                        {"optionId": "reject", "name": "Reject", "kind": "reject_once"}
+                    ]
+                }
+            }),
+            &mut events,
+        )
+        .unwrap();
+
+    assert!(
+        outbound.try_recv().is_err(),
+        "must fall back to approval dialog when no allow_once option is offered"
+    );
+    assert!(events.iter().any(|e| matches!(e, Event::Approval(_))));
+    assert_eq!(client.approvals.len(), 1);
 }

@@ -10,6 +10,7 @@ impl Panel {
         match event {
             Event::Ready { login_required } => {
                 self.connecting_since = None;
+                self.history_probe_failed = false;
                 self.connection = if login_required {
                     Connection::Login
                 } else {
@@ -21,24 +22,44 @@ impl Panel {
                     }
                     self.error = None;
                     self.opening = None;
+                    self.pending_new_session = false;
+                    self.send_when_opened = false;
+                    self.deferred_discover = false;
+                    self.preload_requests.clear();
                     self.auto_resume_request = None;
                     self.catalog_reset_pending();
                 } else {
+                    let send_queued = std::mem::take(&mut self.send_when_opened);
                     if !self.in_follow_up() {
-                        if let Some(selected) = self.selected.clone() {
+                        if self.pending_new_session {
+                            self.pending_new_session = false;
+                            self.new_conversation(send_queued);
+                        } else if !self.dispatch_queue.is_empty() && self.opening.is_none() {
+                            self.dispatch_opening = true;
+                            self.new_conversation(false);
+                        } else if let Some(selected) = self.selected.clone() {
                             self.choose(selected);
                             self.auto_resume_request = self
                                 .opening
                                 .filter(|opening| !opening.is_new)
                                 .map(|opening| opening.request);
-                        } else {
-                            self.new_conversation(false);
+                        } else if self.auto_create_session {
+                            self.new_conversation(send_queued);
                         }
                     }
-                    self.discover();
-                    if self.backend == Backend::Codex {
-                        self.rate_limits_request = self.submit(Command::RateLimits);
-                        self.rate_limits_refresh = Some(Instant::now() + Duration::from_secs(60));
+                    // 优先让 NewSession / Resume 独占通道；模型列表仍立即拉取以保持选择可用，
+                    // 较重的 History / Skills / RateLimits 延后到 SessionOpened 后再异步刷新。
+                    if self.opening.is_some() {
+                        self.deferred_discover = true;
+                        self.discover_models();
+                    } else {
+                        self.deferred_discover = false;
+                        self.discover();
+                        if self.backend == Backend::Codex {
+                            self.rate_limits_request = self.submit(Command::RateLimits);
+                            self.rate_limits_refresh =
+                                Some(Instant::now() + Duration::from_secs(60));
+                        }
                     }
                 }
             }
@@ -58,12 +79,14 @@ impl Panel {
                 self.provider = None;
                 self.connection = Connection::Unavailable;
                 self.connecting_since = None;
+                self.history_probe_failed = true;
                 if let Some(retry) = self.pending_retry.take() {
                     self.restore_retry_draft(retry.message);
                 }
                 self.follow_up_opening = None;
                 self.error = Some(failure(self.backend, error));
                 self.opening = None;
+                self.preload_requests.clear();
                 self.approvals.clear();
                 self.elicitations.clear();
                 for session in self.conversations.values_mut() {
@@ -199,6 +222,7 @@ impl Panel {
                     session.last_activity = None;
                     session.turn_has_output = false;
                     if status == TurnStatus::Completed {
+                        session.completed_at = Some(Instant::now());
                         session.last_submission = None;
                     }
                     session.status = Some(status);
@@ -269,21 +293,9 @@ impl Panel {
                             session.note_change(&turn, file, true, stat);
                         }
                     }
-                    let attached_memories = if item.kind == ItemKind::User
-                        && !turn_finished
-                        && !session.pending_memories.is_empty()
-                    {
-                        std::mem::take(&mut session.pending_memories)
-                    } else {
-                        Vec::new()
-                    };
                     session
                         .transcript
                         .update(turn, item.id.clone(), item.kind, |card| {
-                            if !attached_memories.is_empty() && card.memories.is_empty() {
-                                card.memories = attached_memories;
-                                card.dirty = true;
-                            }
                             let mut item = item;
                             let was_done = card.done;
                             let kind_changed = card.item.kind != item.kind;
@@ -450,6 +462,7 @@ impl Panel {
             Event::SessionModes(session, modes, current) => {
                 let mut apply_mode = None;
                 let mut trigger_deferred_send = false;
+                let mut should_record = false;
                 let is_selected = self.selected.as_deref() == Some(session.as_str());
                 if let Some(conv) = self.conversations.get_mut(&session) {
                     conv.modes = modes;
@@ -485,6 +498,10 @@ impl Panel {
                             conv.mode = Some(expected);
                         }
                     }
+                    should_record = !self.plan_only
+                        && apply_mode.is_none()
+                        && conv.pending_restore.mode.is_none()
+                        && conv.pending_restore.awaiting_mode.is_none();
                     if is_selected
                         && conv.pending_restore.send_after_restore
                         && !conv.pending_restore.has_pending_work()
@@ -493,8 +510,8 @@ impl Panel {
                         trigger_deferred_send = true;
                     }
                 }
-                if is_selected {
-                    self.remember_active_preferences();
+                if should_record {
+                    self.record_conversation_session_preferences(&session);
                 }
                 if let Some(mode) = apply_mode {
                     if let Some(req_id) = self.submit(Command::SetMode {

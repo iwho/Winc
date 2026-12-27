@@ -462,19 +462,19 @@ impl App {
         }
     }
 
-    /// 切换源代码与预览（SVG、Markdown）；当前文件不能预览时在状态栏提示。
+    /// 切换源代码与纯预览；当前文件不能预览时在状态栏提示。
     pub(in crate::app) fn toggle_preview(&mut self) {
         let Some(doc) = self.editor.active() else {
             return;
         };
         let mode = match doc.preview_mode() {
-            PreviewMode::Preview => PreviewMode::Source,
+            PreviewMode::Preview | PreviewMode::Visual => PreviewMode::Source,
             PreviewMode::Source | PreviewMode::Split => PreviewMode::Preview,
         };
         self.choose_preview_mode(mode);
     }
 
-    /// 用户选择以 `mode` 显示当前标签（标签栏右端的三段切换、切换预览的命令）：切换成功时
+    /// 用户选择以 `mode` 显示当前标签（标签栏右端模式切换、切换预览的命令）：切换成功时
     /// 为同类文件记住该方式，之后打开的同类文件按它显示，下次启动沿用。
     pub(in crate::app) fn choose_preview_mode(&mut self, mode: PreviewMode) {
         self.set_preview_mode(mode);
@@ -486,8 +486,9 @@ impl App {
         };
         self.editor.preview_defaults[kind as usize] = mode;
         let saved = match mode {
-            PreviewMode::Source => None,
+            PreviewMode::Source => (kind == PreviewKind::Markdown).then_some("source"),
             PreviewMode::Split => Some("split"),
+            PreviewMode::Visual => Some("visual"),
             PreviewMode::Preview => Some("preview"),
         };
         let key = preview_key(kind).to_owned();
@@ -526,7 +527,7 @@ impl App {
             return;
         }
         match mode {
-            PreviewMode::Preview => {
+            PreviewMode::Preview | PreviewMode::Visual => {
                 if let Some(picture) = from_split {
                     doc.picture = Some(PictureState::Ready(picture));
                 }
@@ -603,8 +604,11 @@ pub(crate) fn preview_defaults(
             .get(preview_key(kind))
             .map(String::as_str)
         {
+            Some("source") => PreviewMode::Source,
             Some("split") => PreviewMode::Split,
+            Some("visual") if kind == PreviewKind::Markdown => PreviewMode::Visual,
             Some("preview") => PreviewMode::Preview,
+            _ if kind == PreviewKind::Markdown => PreviewMode::Preview,
             _ => PreviewMode::Source,
         }
     })

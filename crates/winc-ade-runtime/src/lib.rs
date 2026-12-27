@@ -1,0 +1,215 @@
+//! Winc ADE 的无界面运行时层。
+//!
+//! 本 crate 严格保持 UI 无关（不依赖 `winit`、`cpui-render`、`winc-app` 或 `winc-theme`），
+//! 对外通过命令/事件/快照契约与 [`RuntimeTransport`] 接缝解耦界面线程与后台调度。
+//! 阶段 I 在进程内单一协调线程中运行（[`InProcessTransport`]），并预留后续拆分为
+//! 独立守护进程（`winc-aded`）的接缝。
+
+pub mod bot_home;
+pub mod bot_sync;
+pub use bot_sync::{
+    BotSyncError, BotSyncOutcome, ensure_bots_repo_bound, is_valid_git_repo_url,
+    normalize_repo_url, sync_bots_repo,
+};
+pub mod codec;
+pub mod ipc;
+pub mod quota;
+pub mod store;
+pub mod transport;
+pub mod types;
+pub mod worktree;
+
+use std::sync::Arc;
+
+pub use bot_home::{
+    BotHomePaths, BotMemoryError, BotMemoryRecall, DEFAULT_BOT_MEMORY_MAX_ITEMS,
+    DEFAULT_BOT_MEMORY_MAX_TOKENS, MemoryWriteResult, append_bot_memory, build_bot_context,
+    build_bot_context_with_workspaces, check_text_sensitive, default_bots_root,
+    discover_bots_in_root, ensure_bot_home, ensure_bots_root_gitignore, estimate_tokens,
+    forget_bot_memory, format_open_items_context, format_workspace_context, list_bot_skills,
+    merge_discovered_bots, parse_bot_json, read_bot_soul, recall_bot_memory, resolve_bots_root,
+};
+
+pub use ipc::{
+    DISCOVERY_VERSION, DaemonHandle, DaemonServer, DiscoveryRecord, EmbeddedIpcHandle,
+    IpcTransport, default_discovery_path, read_discovery, run_dispatch_cancel_cli,
+    run_dispatch_cli, run_dispatch_retry_cli, run_dispatch_status_cli, run_item_cli,
+    run_workspaces_cli,
+};
+pub use quota::{
+    AgentQuotaSnapshot, QuotaBucket, format_countdown, format_window_label, parse_agy_usage_json,
+    parse_codex_rate_limits_json, parse_iso8601_utc, probe_agy_quota, probe_codex_quota,
+};
+pub use store::{PersistedState, STATE_SCHEMA_VERSION, ade_state_path, load_state, save_state};
+pub use transport::{
+    DefaultProviderFactory, InProcessTransport, ProviderFactory, RuntimeConfig, RuntimeTransport,
+};
+pub use types::{
+    BotItemKind, BotItemRecord, BotItemRequest, BotItemStatus, BotItemVerdict, BotRecord,
+    BotSessionRecord, DiffChange, DiffFileSummary, DiffReport, DispatchRecord, DispatchRequest,
+    DispatchStatus, FileDiff, InboxItem, InboxKind, InboxState, MAX_DIFF_BYTES,
+    MAX_TRANSCRIPT_ITEMS, MAX_TRANSCRIPT_TEXT_BYTES, ProjectRecord, RuntimeCommand, RuntimeError,
+    RuntimeEvent, RuntimeSnapshot, SavedAgentTab, SessionRecord, SessionStatus, TranscriptEntry,
+    TranscriptKind, UiPreferences, WorktreeCheckSummary, WorktreeRecord, backend_from_key,
+};
+pub use winc_agent::{ApprovalDecision, Backend, ElicitationResponse, PermissionMode, TurnStatus};
+
+/// 面向外壳层的运行时客户端封装。
+pub struct RuntimeClient {
+    transport: Option<Box<dyn RuntimeTransport>>,
+    initialized: bool,
+}
+
+impl Default for RuntimeClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for RuntimeClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimeClient")
+            .field("initialized", &self.initialized)
+            .field("connected", &self.transport.is_some())
+            .finish()
+    }
+}
+
+impl RuntimeClient {
+    /// 创建一个未启动后台线程的轻量客户端骨架（兼容最小单元测试）。
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            transport: None,
+            initialized: true,
+        }
+    }
+
+    /// 使用默认提供商工厂启动进程内运行时。
+    #[must_use]
+    pub fn start_in_process(
+        config: RuntimeConfig,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self::start_with_factory(config, Arc::new(DefaultProviderFactory), wake)
+    }
+
+    /// 使用指定 [`ProviderFactory`] 启动进程内运行时（便于测试注入 Mock 提供商）。
+    #[must_use]
+    pub fn start_with_factory(
+        config: RuntimeConfig,
+        factory: Arc<dyn ProviderFactory>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let transport = InProcessTransport::start(config, factory, wake);
+        Self::with_transport(Box::new(transport))
+    }
+
+    /// 绑定自定义 [`RuntimeTransport`] 实现（如未来 `winc-aded` IPC 客户端）。
+    #[must_use]
+    pub fn with_transport(transport: Box<dyn RuntimeTransport>) -> Self {
+        Self {
+            transport: Some(transport),
+            initialized: true,
+        }
+    }
+
+    /// 尝试通过发现文件连接已运行的 `winc-aded` 守护进程。
+    ///
+    /// # Errors
+    ///
+    /// 发现文件缺失、非法或握手失败时返回 I/O 错误。
+    pub fn connect_daemon(
+        discovery_path: &std::path::Path,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
+        let transport = IpcTransport::connect_from_discovery(discovery_path, wake)?;
+        Ok(Self::with_transport(Box::new(transport)))
+    }
+
+    /// 在当前进程内运行时上启动内嵌回环 IPC 监听（供 `winc-ade dispatch` 直接连入）。
+    ///
+    /// 若当前客户端已连接到独立 `winc-aded` 守护进程或未绑定传输层，则返回 `InvalidInput` 错误。
+    ///
+    /// # Errors
+    ///
+    /// 非进程内模式、绑定端口失败或写入发现文件失败时返回 I/O 错误。
+    pub fn start_embedded_ipc(
+        &self,
+        discovery_path: Option<std::path::PathBuf>,
+    ) -> std::io::Result<EmbeddedIpcHandle> {
+        let bridge = self
+            .transport
+            .as_ref()
+            .and_then(|t| t.ipc_bridge())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "embedded ipc requires an in-process runtime",
+                )
+            })?;
+        EmbeddedIpcHandle::start(bridge, discovery_path)
+    }
+
+    /// 返回客户端是否已初始化。
+    #[must_use]
+    pub const fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+
+    /// 返回当前是否已绑定活跃传输层。
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        self.transport.is_some()
+    }
+
+    /// 向运行时投递一条命令。
+    ///
+    /// # Errors
+    ///
+    /// 未连接传输层或传输层已断开时返回 [`RuntimeError::Disconnected`]。
+    pub fn send(&mut self, command: RuntimeCommand) -> Result<(), RuntimeError> {
+        let Some(transport) = self.transport.as_mut() else {
+            return Err(RuntimeError::Disconnected);
+        };
+        transport.send(command)
+    }
+
+    /// 拉取已排队的事件批次。
+    pub fn drain_events(&mut self) -> Vec<RuntimeEvent> {
+        self.transport
+            .as_mut()
+            .map_or_else(Vec::new, |t| t.drain_events())
+    }
+
+    /// 拉取当前只读快照。
+    #[must_use]
+    pub fn snapshot(&self) -> RuntimeSnapshot {
+        self.transport.as_ref().map_or_else(
+            || RuntimeSnapshot {
+                initialized: self.initialized,
+                ..Default::default()
+            },
+            |t| t.snapshot(),
+        )
+    }
+
+    /// 优雅关闭运行时并等待状态落盘完成。
+    pub fn shutdown(&mut self) {
+        if let Some(transport) = self.transport.as_mut() {
+            transport.shutdown();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_client_initializes() {
+        let client = RuntimeClient::new();
+        assert!(client.is_initialized());
+        assert!(!client.is_connected());
+    }
+}

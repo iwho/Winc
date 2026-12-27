@@ -547,7 +547,8 @@ fn draw_terminal_return(app: &App, frame: &mut Frame<'_>) {
     );
 }
 
-/// 绘制标签栏右端的「源代码 / 分栏 / 预览」三段切换，当前模式的按钮显示按下底色和正文色图标。
+/// 绘制标签栏右端的预览模式切换（Markdown 为「源代码 / 分栏 / 可视化编辑 / 纯预览」四段，
+/// 其余可预览文件为「源代码 / 分栏 / 预览」三段），当前模式的按钮显示按下底色和正文色图标。
 ///
 /// 在可预览与不可预览的文件之间切换时（`App::track_modules`），按钮按比例收窄或展开
 /// （`Layout::preview`），图标随之淡入淡出并缩放，只绘制在按钮内；收窄途中按下状态沿用
@@ -558,20 +559,30 @@ fn draw_preview_button(app: &mut App, frame: &mut Frame<'_>) {
     let present = app.editor.active().is_some_and(|d| d.can_preview());
     if present {
         app.motion.module_fx.preview_mode = app.editor.active().map(|d| d.preview_mode());
+        app.motion.module_fx.preview_markdown = app
+            .editor
+            .active()
+            .is_some_and(|d| d.preview_kind() == Some(winc_editor::PreviewKind::Markdown));
     }
     let Some(current) = app.motion.module_fx.preview_mode.filter(|_| group.w > 0.0) else {
         return;
     };
+    let is_md = app.motion.module_fx.preview_markdown;
     let p = &*app.palette;
-    let share = app.motion.module_fx.preview.share(present);
-    let opacity = app.motion.module_fx.preview.opacity(present);
-    let segments = winc_layout::preview_segments(group);
+    let (share, opacity) = if app.shell.is_some() && present {
+        (1.0, 1.0)
+    } else {
+        (
+            app.motion.module_fx.preview.share(present),
+            app.motion.module_fx.preview.opacity(present),
+        )
+    };
     // 分栏按钮的图标随分栏的方向画成左右或上下两半。
     let rows = app.split_position().vertical();
     let hover = app.pointer.hover;
     // 按下底色与图标一同淡入淡出，宽度变化途中不显示随按钮移动的底色。
     frame.with_opacity(opacity, |frame| {
-        for (mode, button) in [Source, Split, Preview].into_iter().zip(segments) {
+        let draw_item = |frame: &mut Frame<'_>, mode, button| {
             let hovered = present && hover == Hover::Preview(mode);
             let on = current == mode;
             draw_button(frame, p, button, app.layout.top_bar, hovered, on);
@@ -581,7 +592,23 @@ fn draw_preview_button(app: &mut App, frame: &mut Frame<'_>) {
             match mode {
                 Source => icons::code_scaled(frame, center(button), k, color, clip),
                 Split => icons::split_scaled(frame, center(button), k, rows, color, clip),
+                Visual => icons::pencil_scaled(frame, center(button), k, color, clip),
                 Preview => icons::eye(frame, center(button), k, color, clip),
+            }
+        };
+        if is_md {
+            for (mode, button) in [Source, Split, Visual, Preview]
+                .into_iter()
+                .zip(winc_layout::preview_segments_4(group))
+            {
+                draw_item(frame, mode, button);
+            }
+        } else {
+            for (mode, button) in [Source, Split, Preview]
+                .into_iter()
+                .zip(winc_layout::preview_segments(group))
+            {
+                draw_item(frame, mode, button);
             }
         }
     });

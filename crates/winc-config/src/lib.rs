@@ -41,9 +41,9 @@ pub use run::{
 };
 pub use state::writer as state_writer;
 pub use state::{
-    AgentPreferences, AgentUsage, ApprovalKey, AuxKind, AuxPanel, AuxSearch, AuxSession,
-    BADGE_COLORS, Changelist, ChangelistNameError, FilePlace, LspState, MAX_AGENT_USAGE,
-    MAX_COMMIT_MESSAGES, MAX_PLACES, MAX_PLUGIN_INPUT_PROJECTS, MAX_RECENT, MAX_RECENT_FILES,
+    AgentPreferences, AgentSessionPreferences, AgentUsage, ApprovalKey, AuxKind, AuxPanel,
+    AuxSearch, AuxSession, BADGE_COLORS, Changelist, ChangelistNameError, FilePlace, LspState,
+    MAX_AGENT_SESSION_PREFERENCES, MAX_AGENT_USAGE, MAX_COMMIT_MESSAGES, MAX_PLACES, MAX_PLUGIN_INPUT_PROJECTS, MAX_RECENT, MAX_RECENT_FILES,
     MAX_SESSIONS, PaneNode, PermissionMode, PluginSource, PluginUpdate, RECENT_IN_MENU,
     RegistrySource, RegistryStatus, RepoChangelists, Session, SessionPane, SessionPanes,
     SessionRepositories, State, Tab, TerminalEditor, TerminalGroup, TerminalSession, WindowFrame,

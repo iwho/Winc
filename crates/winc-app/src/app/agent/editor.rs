@@ -188,8 +188,24 @@ impl Link {
             return None;
         }
         let decoded = crate::app::preview::markdown::percent_decode(path);
+        let decoded = strip_windows_url_slash(&decoded);
         let path = PathBuf::from(decoded.trim_end_matches('.'));
         (!path.as_os_str().is_empty()).then_some(Self { path, line, column })
+    }
+}
+
+/// 去掉 Windows 盘符 URL 路径前多余的前导斜杠（如 `/G:/foo`、`file:///G:/foo` 解码后）。
+fn strip_windows_url_slash(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && bytes.get(3).is_none_or(|&b| b == b'/' || b == b'\\')
+    {
+        &path[1..]
+    } else {
+        path
     }
 }
 
@@ -369,6 +385,11 @@ impl App {
             self.flash(t!("agent-invalid-path"));
             return;
         };
+        // ADE 本地审阅路径直接同步校验，省去一次后台线程往返，确保点击后首帧立即切换审阅区。
+        if self.shell.is_some() && !winc_backend::is_remote(&path) {
+            self.finish_agent_link(root, secure_path(path), link, diff);
+            return;
+        }
         let Some(proxy) = self.link.proxy.clone() else {
             self.finish_agent_link(root, secure_path(path), link, diff);
             return;
@@ -415,15 +436,78 @@ impl App {
             self.flash(t!("agent-invalid-path"));
             return;
         };
-        if diff {
-            self.fetch_changes(&path, super::super::git::Target::Open);
+        if self.shell.is_some() {
+            // ADE 审阅区每次只打开一个文件：打开新文件前关闭其它未修改的标签（保留未保存修改与同文件复用）。
+            let stale_ids: Vec<_> = self
+                .editor
+                .documents
+                .iter()
+                .filter(|doc| {
+                    !doc.is_dirty() && (diff || doc.path.as_deref() != Some(path.as_path()))
+                })
+                .map(|doc| doc.id)
+                .collect();
+            if !stale_ids.is_empty() {
+                self.close_documents(&stale_ids);
+            }
+        }
+        let open_as_diff = diff
+            || (self.shell.is_some()
+                && link.line.is_none()
+                && self.repo_of(&path).is_some_and(|(repo_root, rel)| {
+                    self.status_in(&repo_root, |s| s.entries.iter().any(|e| e.path == rel))
+                        .unwrap_or(false)
+                }));
+        if open_as_diff {
+            if self.shell.is_some() {
+                if !self.open_changes_now(&path) {
+                    if self.editor.documents.is_empty() {
+                        self.notify_shell_review_empty();
+                    }
+                    return;
+                }
+            } else {
+                self.fetch_changes(&path, super::super::git::Target::Open);
+            }
         } else {
+            let ade_mode = self.shell.is_some();
             self.preview_path_then(&path, move |app| {
+                if ade_mode
+                    && link.line.is_none()
+                    && !app.state.preview_modes.contains_key("markdown")
+                    && app.editor.active().is_some_and(|d| {
+                        d.preview_kind() == Some(winc_editor::PreviewKind::Markdown)
+                    })
+                {
+                    app.set_preview_mode(winc_editor::PreviewMode::Preview);
+                }
                 if let Some(line) = link.line {
+                    if ade_mode
+                        && app.editor.active().is_some_and(|d| {
+                            matches!(
+                                d.preview_mode(),
+                                winc_editor::PreviewMode::Preview
+                                    | winc_editor::PreviewMode::Visual
+                            )
+                        })
+                    {
+                        app.set_preview_mode(winc_editor::PreviewMode::Source);
+                    }
                     app.go_to(line, link.column.unwrap_or(0), 0);
                 }
             });
+            if ade_mode {
+                // ADE 打开审阅区时不暂缓首帧绘制，避免等磁盘读取把审阅区和标签一起拖延最多 100ms。
+                self.disk.loads.since = None;
+                self.disk.loads.held = false;
+            }
         }
+        if self.shell.is_some() {
+            // 审阅标签秒显：直接同步标签列表并清空打开动画，避免首帧从 0 宽度展开和淡入。
+            self.tabs.known = Some(self.editor.tabs().iter().map(|d| d.id).collect());
+            self.tabs.opening.clear();
+        }
+        self.notify_shell_file_opened(crate::shell::ShellFileOpenSource::Agent);
     }
 }
 
@@ -477,6 +561,14 @@ mod tests {
         let link = Link::parse("file:///winc/src/a%20b.rs#L23-L25", true).unwrap();
         assert_eq!(link.path, Path::new("/winc/src/a b.rs"));
         assert_eq!(link.line, Some(22));
+        let link = Link::parse("/G:/code/Winc.worktrees/winc-ade/AGENTS.md", true).unwrap();
+        assert_eq!(
+            link.path,
+            Path::new("G:/code/Winc.worktrees/winc-ade/AGENTS.md")
+        );
+        let link = Link::parse("file:///g%3A/code/a%20b.rs:5:2", true).unwrap();
+        assert_eq!(link.path, Path::new("g:/code/a b.rs"));
+        assert_eq!((link.line, link.column), (Some(4), Some(1)));
         assert!(Link::parse("https://example.org/src/lib.rs", true).is_none());
         assert!(Link::parse("file://host/winc/a", true).is_none());
         assert!(project_path(Path::new("/winc"), Path::new("../escape")).is_none());

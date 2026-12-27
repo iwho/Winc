@@ -379,6 +379,7 @@ pub enum Action {
     TogglePreview,
     ShowPreviewSource,
     ShowPreviewSplit,
+    ShowPreviewVisual,
     ShowPreviewOnly,
     /// 把当前标签设为只读或恢复为可以编辑。
     ToggleReadOnly,

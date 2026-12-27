@@ -57,6 +57,8 @@ pub(crate) enum DiffKind {
 pub(in crate::app) enum Target {
     /// 新建差异标签（或替换同名的差异标签）并切换到该标签。
     Open,
+    /// 先以占位标签秒开，后台计算完成后原地替换该标签；若占位标签已关闭则丢弃结果。
+    OpenIn(DocumentId),
     /// 提交视图的预览标签，参数为请求序号。只采用最新的请求，快速切换选择时，
     /// 先发出而后送达的结果被丢弃。
     Preview(u64),
@@ -508,6 +510,40 @@ impl App {
         self.fetch_diff(path, target, DiffKind::Whole);
     }
 
+    /// 立即打开 `path` 的差异占位标签，同时在后台读取 Git 改动并原地填充。
+    ///
+    /// 返回是否已打开标签（文件不在已知仓库内或无法快照时返回 `false`）。
+    pub(in crate::app) fn open_changes_now(&mut self, path: &Path) -> bool {
+        let Some((_root, repo_path)) = self.repo_of(path) else {
+            self.flash(match self.git.root {
+                Some(_) => t!("git-file-outside-repository"),
+                None => t!("git-not-a-repository"),
+            });
+            return false;
+        };
+        if self.editor_snapshot(&repo_path).is_err() {
+            let name = winc_editor::display_name(&repo_path).into_owned();
+            self.flash(t!("git-diff-too-large", name = name));
+            return false;
+        }
+        let name = winc_editor::display_name(&repo_path).into_owned();
+        let title = diff_title(&repo_path, DiffKind::Whole);
+        let language = winc_syntax::detect(&name);
+        let left = DiffSide::new("HEAD", "", None, language).with_missing(true);
+        let right = DiffSide::new(worktree_title(false), "", None, language).with_missing(true);
+        let placeholder = DiffView::new_with(left, right, self.editor.diff_indent_heuristic);
+        let combined = self.combined_tab().map(|tab| tab.doc);
+        let index = self
+            .editor
+            .show_diff_in(None, &title, placeholder, combined);
+        let id = self.editor.documents[index].id;
+        if !self.git.diff_tabs.contains_key(&id) {
+            self.git.pending_diffs.insert(id);
+        }
+        self.fetch_diff(&repo_path, Target::OpenIn(id), DiffKind::Whole);
+        true
+    }
+
     /// 在后台准备 `path` 的差异 `kind`，完成后按 `target` 交给界面线程。
     ///
     /// 文件在所在的已知仓库中比较（见 [`App::repo_of`]），可以不是当前仓库。
@@ -575,6 +611,13 @@ impl App {
             {
                 continue;
             }
+            // 占位标签已关闭（或被后续点击替换）时丢弃过期结果。
+            if let Target::OpenIn(id) = prepared.target
+                && !self.editor.documents.iter().any(|d| d.id == id)
+            {
+                self.git.pending_diffs.remove(&id);
+                continue;
+            }
             let (_, entry, index_stamp) =
                 self.diff_status_fingerprint(&prepared.root, &prepared.path);
             let disk_stamp = file_stamp(&prepared.path);
@@ -591,6 +634,16 @@ impl App {
                 // 原地更新失败（文件变为二进制、无法读取）时不提示，标签保留上一次的内容。
                 Err(_) if matches!(prepared.target, Target::Refresh(_)) => continue,
                 Err(e) => {
+                    if let Target::OpenIn(id) = prepared.target {
+                        let placeholder = self.git.pending_diffs.remove(&id)
+                            && !self.git.diff_tabs.contains_key(&id);
+                        if placeholder {
+                            self.close_documents(&[id]);
+                            if self.shell.is_some() && self.editor.documents.is_empty() {
+                                self.notify_shell_review_empty();
+                            }
+                        }
+                    }
                     self.diff.land = None;
                     self.flash(e);
                     continue;
@@ -613,6 +666,16 @@ impl App {
                     continue;
                 }
                 _ if view.is_identical() => {
+                    if let Target::OpenIn(id) = prepared.target {
+                        let placeholder = self.git.pending_diffs.remove(&id)
+                            && !self.git.diff_tabs.contains_key(&id);
+                        if placeholder {
+                            self.close_documents(&[id]);
+                            if self.shell.is_some() && self.editor.documents.is_empty() {
+                                self.notify_shell_review_empty();
+                            }
+                        }
+                    }
                     self.diff.land = None;
                     // 逐行比较不计换行符的写法，没有改动时两侧的内容仍可能只差换行符。这类差别
                     // 是否算作修改由 `git` 按 `core.autocrlf` 和文件属性判定，提示只说明差别所在。
@@ -641,6 +704,10 @@ impl App {
                         self.git.commit.preview = Some(id);
                     }
                     index
+                }
+                Target::OpenIn(id) => {
+                    self.git.pending_diffs.remove(&id);
+                    self.editor.show_diff_in(Some(id), &title, view, combined)
                 }
                 Target::Open => self.editor.show_diff_in(None, &title, view, combined),
             };

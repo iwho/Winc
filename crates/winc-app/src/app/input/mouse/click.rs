@@ -215,6 +215,15 @@ impl App {
             return;
         }
 
+        // 状态栏的 Git 选择器和菜单一样，点在外面只收起，避免同一次按下又展开它。
+        if self.picker_is_git()
+            && self.status_anchor_item().is_some()
+            && !self.layout.picker.contains(x, y)
+        {
+            self.close_picker();
+            return;
+        }
+
         let control_click = cfg!(target_os = "macos")
             && button == MouseButton::Left
             && self.pointer.modifiers.control_key();

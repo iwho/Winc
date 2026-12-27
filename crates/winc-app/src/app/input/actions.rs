@@ -592,6 +592,7 @@ impl App {
             TogglePreview => self.toggle_preview(),
             ShowPreviewSource => self.choose_preview_mode(winc_editor::PreviewMode::Source),
             ShowPreviewSplit => self.choose_preview_mode(winc_editor::PreviewMode::Split),
+            ShowPreviewVisual => self.choose_preview_mode(winc_editor::PreviewMode::Visual),
             ShowPreviewOnly => self.choose_preview_mode(winc_editor::PreviewMode::Preview),
             ToggleReadOnly => self.toggle_read_only(),
             ToggleReadOnlyAll => self.set_read_only_all(!self.editor.all_locked()),
@@ -928,6 +929,11 @@ impl App {
             }
             Action::RunCurrentFile if !self.may_run_active_file() => return false,
             Action::OpenInBrowser if self.browser_page().is_none() => return false,
+            Action::ShowPreviewVisual => {
+                return self.editor.active().is_some_and(|doc| {
+                    doc.preview_kind() == Some(winc_editor::PreviewKind::Markdown)
+                });
+            }
             Action::ShowPreviewSource | Action::ShowPreviewSplit | Action::ShowPreviewOnly => {
                 return self.editor.active().is_some_and(|doc| doc.can_preview());
             }

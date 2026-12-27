@@ -14,6 +14,25 @@ pub enum PermissionMode {
     FullAccess,
 }
 
+impl PermissionMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::AutoReview => "autoReview",
+            Self::FullAccess => "fullAccess",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "ask" => Some(Self::Ask),
+            "autoReview" => Some(Self::AutoReview),
+            "fullAccess" => Some(Self::FullAccess),
+            _ => None,
+        }
+    }
+}
+
 /// Per-agent saved defaults restored for new sessions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentPreferences {
@@ -29,6 +48,34 @@ impl AgentPreferences {
     /// Returns whether no preference has been stored.
     pub fn is_empty(&self) -> bool {
         self.mode.is_none() && self.model.is_none() && self.effort.is_none()
+    }
+}
+
+/// Per-session saved preferences restored when reopening or switching sessions.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentSessionPreferences {
+    /// Last selected execution/permission mode ID (for ACP agents).
+    pub mode: Option<String>,
+    /// Last selected model ID.
+    pub model: Option<String>,
+    /// Last selected reasoning effort / thinking level.
+    pub effort: Option<String>,
+    /// Last selected Codex permission mode.
+    pub permissions: Option<PermissionMode>,
+    /// Whether Antigravity skips permission prompts.
+    pub skip_permissions: Option<bool>,
+    /// Last updated Unix timestamp in seconds; oldest entries are evicted past the cap.
+    pub updated: u64,
+}
+
+impl AgentSessionPreferences {
+    /// Returns whether no session preference field has been stored (ignoring `updated`).
+    pub fn is_empty(&self) -> bool {
+        self.mode.is_none()
+            && self.model.is_none()
+            && self.effort.is_none()
+            && self.permissions.is_none()
+            && self.skip_permissions.is_none()
     }
 }
 
@@ -192,6 +239,88 @@ pub(super) fn write_agent_usage(
         .collect();
     if !entries.is_empty() {
         fields.push(("agentUsage", Json::Object(entries.into_iter().collect())));
+    }
+}
+
+/// 从 `state.json` 的 `agentSessionPreferences` 一节读出各会话保存的偏好。
+pub(super) fn read_agent_session_preferences(
+    root: &BTreeMap<String, Json>,
+) -> BTreeMap<String, AgentSessionPreferences> {
+    let Some(entries) = root.get("agentSessionPreferences").and_then(Json::as_object) else {
+        return BTreeMap::new();
+    };
+    let text = |obj: &BTreeMap<String, Json>, key: &str| {
+        obj.get(key)
+            .and_then(Json::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let number = |obj: &BTreeMap<String, Json>, key: &str| {
+        obj.get(key)
+            .and_then(Json::as_number)
+            .filter(|n| n.is_finite() && *n > 0.0)
+            .map(|n| n as u64)
+    };
+    entries
+        .iter()
+        .filter(|(session, _)| !session.is_empty())
+        .filter_map(|(session, value)| {
+            let obj = value.as_object()?;
+            let prefs = AgentSessionPreferences {
+                mode: text(obj, "mode"),
+                model: text(obj, "model"),
+                effort: text(obj, "effort"),
+                permissions: obj
+                    .get("permissions")
+                    .and_then(Json::as_str)
+                    .and_then(PermissionMode::parse),
+                skip_permissions: obj.get("skipPermissions").and_then(Json::as_bool),
+                updated: number(obj, "updated").unwrap_or_default(),
+            };
+            (!prefs.is_empty()).then(|| (session.clone(), prefs))
+        })
+        .collect()
+}
+
+/// 把各会话的偏好写进 `state.json`；没有内容时不写。
+pub(super) fn write_agent_session_preferences(
+    preferences: &BTreeMap<String, AgentSessionPreferences>,
+    fields: &mut Vec<(&'static str, Json)>,
+) {
+    let entries: Vec<(String, Json)> = preferences
+        .iter()
+        .filter(|(session, prefs)| !session.is_empty() && !prefs.is_empty())
+        .filter_map(|(session, prefs)| {
+            let mut items = Vec::new();
+            if let Some(mode) = prefs.mode.as_deref().filter(|s| !s.is_empty()) {
+                items.push(("mode", Json::String(mode.to_owned())));
+            }
+            if let Some(model) = prefs.model.as_deref().filter(|s| !s.is_empty()) {
+                items.push(("model", Json::String(model.to_owned())));
+            }
+            if let Some(effort) = prefs.effort.as_deref().filter(|s| !s.is_empty()) {
+                items.push(("effort", Json::String(effort.to_owned())));
+            }
+            if let Some(permissions) = prefs.permissions {
+                items.push(("permissions", Json::String(permissions.as_str().to_owned())));
+            }
+            if let Some(skip_permissions) = prefs.skip_permissions {
+                items.push(("skipPermissions", Json::Bool(skip_permissions)));
+            }
+            if items.is_empty() {
+                return None;
+            }
+            if prefs.updated > 0 {
+                items.push(("updated", Json::Number(prefs.updated as f64)));
+            }
+            Some((session.clone(), Json::object(items)))
+        })
+        .collect();
+    if !entries.is_empty() {
+        fields.push((
+            "agentSessionPreferences",
+            Json::Object(entries.into_iter().collect()),
+        ));
     }
 }
 
@@ -393,5 +522,119 @@ mod tests {
                 .agent_usage
                 .contains_key(&format!("session-{}", super::super::MAX_AGENT_USAGE))
         );
+    }
+
+    #[test]
+    fn agent_session_preferences_round_trip_and_tolerate_malformed_entries() {
+        let state = State {
+            agent_session_preferences: [
+                (
+                    "codex:thread-1".into(),
+                    AgentSessionPreferences {
+                        mode: None,
+                        model: Some("gpt-5".into()),
+                        effort: Some("high".into()),
+                        permissions: Some(PermissionMode::Ask),
+                        skip_permissions: None,
+                        updated: 1_700_000_010,
+                    },
+                ),
+                (
+                    "antigravity:ses-2".into(),
+                    AgentSessionPreferences {
+                        mode: Some("auto".into()),
+                        model: Some("gemini-4-neon".into()),
+                        effort: None,
+                        permissions: None,
+                        skip_permissions: Some(false),
+                        updated: 1_700_000_020,
+                    },
+                ),
+                (
+                    "empty".into(),
+                    AgentSessionPreferences {
+                        updated: 1_700_000_030,
+                        ..AgentSessionPreferences::default()
+                    },
+                ),
+            ]
+            .into(),
+            ..State::default()
+        };
+        let parsed = State::parse(&state.to_json());
+        assert_eq!(parsed.agent_session_preferences.len(), 2);
+        assert_eq!(
+            parsed.agent_session_preferences.get("codex:thread-1"),
+            Some(&AgentSessionPreferences {
+                mode: None,
+                model: Some("gpt-5".into()),
+                effort: Some("high".into()),
+                permissions: Some(PermissionMode::Ask),
+                skip_permissions: None,
+                updated: 1_700_000_010,
+            })
+        );
+        assert_eq!(
+            parsed.agent_session_preferences.get("antigravity:ses-2"),
+            Some(&AgentSessionPreferences {
+                mode: Some("auto".into()),
+                model: Some("gemini-4-neon".into()),
+                effort: None,
+                permissions: None,
+                skip_permissions: Some(false),
+                updated: 1_700_000_020,
+            })
+        );
+        assert!(!parsed.agent_session_preferences.contains_key("empty"));
+
+        let malformed = State::parse(
+            r#"{"agentSessionPreferences":{"": {"model":"x"}, "bad": 123, "blank": {"mode":"", "permissions":"invalid", "skipPermissions":"yes"}, "partial": {"permissions":"fullAccess", "skipPermissions": true, "updated": -5}}}"#,
+        );
+        assert_eq!(malformed.agent_session_preferences.len(), 1);
+        assert_eq!(
+            malformed.agent_session_preferences.get("partial"),
+            Some(&AgentSessionPreferences {
+                mode: None,
+                model: None,
+                effort: None,
+                permissions: Some(PermissionMode::FullAccess),
+                skip_permissions: Some(true),
+                updated: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn agent_session_preferences_evict_oldest_and_remove_empty() {
+        let mut state = State::default();
+        for index in 0..=super::super::MAX_AGENT_SESSION_PREFERENCES {
+            state.remember_agent_session_preferences(
+                format!("codex:thread-{index}"),
+                AgentSessionPreferences {
+                    permissions: Some(PermissionMode::AutoReview),
+                    updated: index as u64 + 1,
+                    ..AgentSessionPreferences::default()
+                },
+            );
+        }
+        assert_eq!(
+            state.agent_session_preferences.len(),
+            super::super::MAX_AGENT_SESSION_PREFERENCES
+        );
+        assert!(!state.agent_session_preferences.contains_key("codex:thread-0"));
+        assert!(state.agent_session_preferences.contains_key(&format!(
+            "codex:thread-{}",
+            super::super::MAX_AGENT_SESSION_PREFERENCES
+        )));
+
+        let latest = format!(
+            "codex:thread-{}",
+            super::super::MAX_AGENT_SESSION_PREFERENCES
+        );
+        state.remember_agent_session_preferences(
+            latest.clone(),
+            AgentSessionPreferences::default(),
+        );
+        assert!(!state.agent_session_preferences.contains_key(&latest));
     }
 }

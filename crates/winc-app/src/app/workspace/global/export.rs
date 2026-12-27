@@ -127,6 +127,10 @@ impl App {
         } else {
             self.open_path_then(path, then);
         }
+        if self.shell.is_some() {
+            self.notify_shell_file_opened(crate::shell::ShellFileOpenSource::Tools);
+            self.set_focus(Focus::Editor);
+        }
     }
 
     /// 将搜索结果整理为按文件分组、行号右对齐的纯文本（同一行多处匹配仅输出一次），同时返回

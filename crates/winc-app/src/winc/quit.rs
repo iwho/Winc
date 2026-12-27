@@ -135,6 +135,16 @@ impl Winc {
 
     /// 记下各窗口退出时的现场并写入磁盘。
     pub(super) fn record_exit(&mut self) {
+        // 独立外壳（如 `winc-ade`）自行管理工作区与窗口现场，不覆写经典 `winc` 的现场状态；
+        // 但仍需刷完后台待写入的共享 Agent 偏好。
+        if self
+            .windows
+            .iter()
+            .any(|slot| slot.app.shell_skip_classic_restore || slot.app.shell.is_some())
+        {
+            winc_config::state_writer::flush();
+            return;
+        }
         // 当前窗口最后记现场：下次启动打开的是它的目录（`State::last`）。
         let active = self.active_key();
         self.windows.sort_by_key(|slot| Some(slot.key) == active);
@@ -207,7 +217,14 @@ impl Winc {
     /// [`Self::remember_windows`] 记下最终的现场。
     pub(super) fn record_windows(&mut self) {
         let stored = self.template.as_ref().and_then(|t| t.state_path.as_ref());
-        if stored.is_none() || self.quitting.is_some() || self.left_screen {
+        if stored.is_none()
+            || self.quitting.is_some()
+            || self.left_screen
+            || self
+                .windows
+                .iter()
+                .any(|slot| slot.app.shell_skip_classic_restore || slot.app.shell.is_some())
+        {
             return;
         }
         let active = self.active_editor_key();

@@ -35,6 +35,48 @@ impl App {
                 ..Default::default()
             };
         }
+        if self.shell.is_some() {
+            let caption_height = self
+                .shell_meta
+                .caption_drag_rect
+                .map_or(0.0, |r| r.bottom() * zoom);
+            let mut client: Vec<_> = self
+                .shell_meta
+                .caption_exclude_rects
+                .iter()
+                .map(|r| cpui_render::Rect::new(r.x * zoom, r.y * zoom, r.w * zoom, r.h * zoom))
+                .collect();
+            if self.window.controls {
+                client.extend(self.window_control_areas().map(|(r, _)| {
+                    cpui_render::Rect::new(r.x * zoom, r.y * zoom, r.w * zoom, r.h * zoom)
+                }));
+            }
+            // 原生挂载的 Agent / 编辑器 / 右侧功能区顶部交互条（会话 Tab、`+`、文件标签、视图切换）
+            // 必须排除出标题栏拖动区，否则 Windows WM_NCHITTEST 会吞掉左键点击。
+            for rect in [
+                self.shell_meta.agent_rect,
+                self.shell_meta.editor_rect,
+                self.shell_meta.tools_rect,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let h = (TOP_BAR + 8.0).min(rect.h);
+                client.push(cpui_render::Rect::new(
+                    rect.x * zoom,
+                    rect.y * zoom,
+                    rect.w * zoom,
+                    h * zoom,
+                ));
+            }
+            return crate::windows::WindowHitTest {
+                caption_height,
+                resize_border,
+                control_gap: TAB_GAP * zoom,
+                client,
+                new_file_area: None,
+            };
+        }
         let new_file_area = (self.config.new_file_on_double_click == Some(true))
             .then_some(self.layout.tabs)
             .filter(|r| r.w > 0.0 && r.h > 0.0)
@@ -122,6 +164,7 @@ impl App {
         client.extend(self.background_tab_controls());
         client.extend(self.pane_divider_grips());
         client.extend(self.sidebar_tabs().iter().map(|(r, _)| *r));
+        client.extend(self.shell_bot_tab_rect());
         client.extend(self.hits.tree_tools.iter().map(|(r, _)| *r));
         client.extend(self.hits.terminal.iter().map(|(r, _)| *r));
         client.extend(self.hits.terminal_groups.iter().flatten().map(|(r, _)| *r));
@@ -657,12 +700,23 @@ impl App {
         if self.tabs.list.is_some_and(|r| r.contains(x, y)) {
             return Target::TabList;
         }
-        // 切换到不可预览的文件后，三段切换收起的动画过程中不响应点击。
+        // 切换到不可预览的文件后，模式切换按钮收起的动画过程中不响应点击。
         if l.preview.contains(x, y) && self.editor.active().is_some_and(|d| d.can_preview()) {
             use winc_editor::PreviewMode::*;
-            let segments = winc_layout::preview_segments(l.preview);
+            let is_md = self
+                .editor
+                .active()
+                .is_some_and(|d| d.preview_kind() == Some(winc_editor::PreviewKind::Markdown));
             // 按钮之间的空隙归属于距离较近的一段，否则点击空隙时没有响应。
             let gap = |s: &cpui_render::Rect| (s.x - x).max(x - s.right()).max(0.0);
+            if is_md {
+                let segments = winc_layout::preview_segments_4(l.preview);
+                let at = (0..4)
+                    .min_by(|&a, &b| gap(&segments[a]).total_cmp(&gap(&segments[b])))
+                    .unwrap_or(0);
+                return Target::Preview([Source, Split, Visual, Preview][at]);
+            }
+            let segments = winc_layout::preview_segments(l.preview);
             let at = (0..3)
                 .min_by(|&a, &b| gap(&segments[a]).total_cmp(&gap(&segments[b])))
                 .unwrap_or(0);

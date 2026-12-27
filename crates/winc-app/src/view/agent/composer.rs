@@ -61,6 +61,7 @@ pub(super) struct ComposerLayout {
     pub(super) send: Rect,
     pub(super) focused: bool,
     pub(super) worktree_button: Option<Rect>,
+    pub(super) usage_ring: Option<Rect>,
 }
 
 pub(super) fn draw_composer(
@@ -80,8 +81,8 @@ pub(super) fn draw_composer(
         && !panel.history_field_focused();
     let has_permissions = panel.plan_only || panel.has_permission_control();
     let has_models = panel.has_model_control();
-    let composer_pad = 10.0;
-    let composer_pad_y = 8.0;
+    let composer_pad = 12.0;
+    let composer_pad_y = 10.0;
     let images_h = if panel.images.is_empty() {
         0.0
     } else {
@@ -158,8 +159,8 @@ pub(super) fn draw_composer(
             t!("agent-side-plan-unavailable").into()
         }
     } else if native_controls {
-        std::borrow::Cow::Borrowed(permission_label(panel.permissions))
-    } else if panel.backend == Backend::Antigravity && panel.antigravity_skip_permissions {
+        std::borrow::Cow::Borrowed(permission_label(panel.current_permissions()))
+    } else if panel.backend == Backend::Antigravity && panel.current_skip_permissions() {
         std::borrow::Cow::Borrowed(t!("agent-antigravity-skip-permissions"))
     } else {
         std::borrow::Cow::Owned(
@@ -173,7 +174,17 @@ pub(super) fn draw_composer(
     } else {
         t!("agent-follow-up")
     };
+    let in_shell = app.shell.is_some();
     let follow_up_end = if can_review { changes.x } else { send.x };
+    let usage_ring = in_shell.then(|| {
+        Rect::new(
+            follow_up_end - BUTTON_GAP - BUTTON_SMALL,
+            footer.y,
+            BUTTON_SMALL,
+            footer.h,
+        )
+    });
+    let follow_up_end = usage_ring.map_or(follow_up_end, |r| r.x);
     let bubble_gutter = 18.0;
     let follow_up_w = if panel.has_follow_up() {
         (button_width(app, frame, follow_up_label) + bubble_gutter)
@@ -213,8 +224,8 @@ pub(super) fn draw_composer(
     };
     let full_access = !follow_up
         && !panel.plan_only
-        && ((native_controls && panel.permissions == PermissionMode::FullAccess)
-            || (panel.backend == Backend::Antigravity && panel.antigravity_skip_permissions));
+        && ((native_controls && panel.current_permissions() == PermissionMode::FullAccess)
+            || (panel.backend == Backend::Antigravity && panel.current_skip_permissions()));
     let shield_gutter = 15.0;
     let permission_width = if has_permissions {
         button_width(app, frame, &permission_label) + if full_access { shield_gutter } else { 0.0 }
@@ -277,8 +288,16 @@ pub(super) fn draw_composer(
         ),
         project_matches,
     );
-    let queue = Rect::new(body.x, status_top - STATUS_PAD_Y - queue_h, body.w, queue_h);
+    let queue_bottom = status_top - STATUS_PAD_Y;
+    let queue = Rect::new(body.x, queue_bottom - queue_h, body.w, queue_h);
     panel.queue_viewport = queue;
+    let dock_bottom = if queue_count > 0 {
+        queue.y
+    } else {
+        queue_bottom
+    };
+    let dock_max_h = ((composer.y - top).max(0.0) - queue_h) * 0.48;
+    let task_dock_h = super::plan::draw_task_dock(app, frame, panel, body, dock_bottom, dock_max_h);
 
     let field = Rect::new(
         composer.x + composer_pad,
@@ -297,15 +316,18 @@ pub(super) fn draw_composer(
         composer,
         p.group_bg,
         if focused {
-            p.accent.alpha(0.5)
+            p.accent.alpha(0.55)
         } else {
             p.border
         },
-        RADIUS_ROW + 3.0,
+        10.0,
         body,
     );
     if has_models {
         draw_session_controls(app, frame, panel, model_control, &model_text);
+    }
+    if let Some(ring) = usage_ring {
+        super::status::draw_usage_ring(app, frame, panel, ring);
     }
     p0::draw_images_strip(app, frame, panel, images_area, composer);
     if queue_count > 0 {
@@ -517,15 +539,17 @@ pub(super) fn draw_composer(
     if focused {
         app.ime.cursor = cursor;
     }
-    frame.rect_clipped_compat(
-        Rect::new(body.x, status_top - STATUS_PAD_Y - 1.0, body.w, 1.0),
-        p.border.alpha(0.55),
-        0.0,
-        body,
-    );
-    let chat_end = queue.y - STATUS_TOP_GAP;
+    if task_dock_h == 0.0 || queue_count > 0 {
+        frame.rect_clipped_compat(
+            Rect::new(body.x, status_top - STATUS_PAD_Y - 1.0, body.w, 1.0),
+            p.border.alpha(0.55),
+            0.0,
+            body,
+        );
+    }
+    let chat_end = queue.y - task_dock_h - STATUS_TOP_GAP;
     let area = Rect::new(body.x, top, body.w, (chat_end - top).max(0.0));
-    if panel.token_summary().is_some() || panel.account_tier.is_some() {
+    if app.shell.is_none() && (panel.token_summary().is_some() || panel.account_tier.is_some()) {
         frame.rect_clipped_compat(
             Rect::new(body.x, top - SIDEBAR_LIST_GAP, body.w, 1.0),
             p.border.alpha(0.55),
@@ -540,5 +564,6 @@ pub(super) fn draw_composer(
         permission,
         focused,
         worktree_button,
+        usage_ring,
     }
 }

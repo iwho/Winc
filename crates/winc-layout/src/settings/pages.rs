@@ -574,21 +574,9 @@ impl SettingsPage {
                         S::AgentExpandProcess,
                         S::AgentUserMessagePreviewLines,
                         S::AgentStallTimeout,
+                        S::AgentContentMaxWidth,
+                        S::AgentClientOrder,
                         S::AgentShowPet,
-                    ],
-                ),
-                group(
-                    t!("settings-harness-section"),
-                    vec![
-                        S::HarnessEnabled,
-                        S::HarnessGeneralEnabled,
-                        S::HarnessPersonalEnabled,
-                        S::HarnessRecallEnabled,
-                        S::HarnessLearnEnabled,
-                        S::HarnessMaxMemories,
-                        S::HarnessMaxTokens,
-                        S::HarnessExecutable,
-                        S::HarnessDir,
                     ],
                 ),
             ],
@@ -893,16 +881,9 @@ impl Setting {
             | S::AgentExpandProcess
             | S::AgentShowPet
             | S::AgentUserMessagePreviewLines
-            | S::HarnessEnabled
-            | S::HarnessGeneralEnabled
-            | S::HarnessPersonalEnabled
-            | S::HarnessRecallEnabled
-            | S::HarnessLearnEnabled
-            | S::HarnessMaxMemories
-            | S::HarnessMaxTokens
-            | S::HarnessExecutable
-            | S::HarnessDir
-            | S::AgentStallTimeout => SettingsPage::Modules,
+            | S::AgentStallTimeout
+            | S::AgentContentMaxWidth
+            | S::AgentClientOrder => SettingsPage::Modules,
             S::DebugAdapter(_) => SettingsPage::Debug,
             S::RemoteRememberPasswords | S::RemoteGitIdentity => SettingsPage::Remote,
             S::RemoteServerDir

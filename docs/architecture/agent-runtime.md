@@ -23,6 +23,9 @@
 
 ## 数据流
 
+Windows 上 Codex 可执行文件按显式配置、PATH、已注册的 `OpenAI.Codex` 桌面应用包、
+旧版 LocalAppData 缓存的顺序发现。桌面应用升级后可能留下旧缓存，不应优先于当前应用包。
+
 ```text
 Panel::send
   → Command::Send / Command::Steer

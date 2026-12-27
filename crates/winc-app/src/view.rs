@@ -235,6 +235,112 @@ fn draw_contents(app: &mut App, frame: &mut Frame<'_>) {
         draw_over_settings(app, frame);
         return;
     }
+    if app.shell.is_some() {
+        app.hits.clear();
+        app.place_git_panel();
+        if !app.shell_meta.base_rects.is_empty() {
+            frame.base(&app.shell_meta.base_rects);
+        }
+        let bounds = app.layout.window;
+        app.shell_draw(frame, bounds);
+        app.refresh_shell_meta((bounds.w, bounds.h));
+        app.apply_shell_layout();
+        if !app.frame.incremental.partial {
+            app.panels.tree.overflow = tree_overflow(app, frame);
+            app.panels.global.overflow = workspace::panel::result_overflow(app, frame);
+            app.git.commit.overflow = git::commit::commit_overflow(app, frame);
+            tooltip::keep_long_names_in_place(app, frame);
+            let (x, y) = app.mouse();
+            if app.panels.tree.overflow.is_none()
+                && matches!(app.pointer.hover, Hover::TreeRow(_))
+                && !app.layout.tree.contains(x, y)
+            {
+                app.set_hover(Hover::None);
+            }
+            app.begin_scrollbars();
+        }
+        let git_full = app.git.panel.full && app.git_panel_shown();
+        if !git_full {
+            if app.shell_meta.tools_rect.is_some() {
+                draw_sidebar(app, frame);
+            }
+            let editor_top_bar = app.layout.top_bar;
+            if app.shell_meta.editor_rect.is_some() {
+                draw_pane(app, frame, true);
+            }
+            if let Some(agent_rect) = app.shell_meta.agent_rect {
+                app.layout.top_bar = Rect::new(agent_rect.x, agent_rect.y, agent_rect.w, TOP_BAR);
+                if let Some(panel) = &mut app.agent {
+                    panel.rects.body = agent_rect;
+                    panel.rects.divider = Rect::default();
+                    panel.shown = true;
+                }
+                agent::draw(app, frame);
+            } else if let Some(panel) = &mut app.agent {
+                panel.rects.body = Rect::default();
+                panel.rects.divider = Rect::default();
+            }
+            app.layout.top_bar = editor_top_bar;
+        }
+        if app.layout.git_panel.h > 0.0 {
+            git::panel::draw_git_panel(app, frame);
+            round_island(app, frame, app.layout.git_panel);
+        }
+        draw_window_controls(app, frame);
+        app.shell_draw_overlay(frame, bounds);
+
+        // 原生挂载的文件树、编辑器、Git 面板与功能区对应的浮层（右键菜单、重命名/新建输入、查找条、弹窗、通知与悬停提示）。
+        draw_tree_overflow_closing(app, frame);
+        draw_tree_overflow(app, frame);
+        git::commit::draw_commit_overflow_closing(app, frame);
+        git::commit::draw_commit_overflow(app, frame);
+        workspace::panel::draw_result_overflow_closing(app, frame);
+        workspace::panel::draw_result_overflow(app, frame);
+        git::changes::draw_change_popup(app, frame);
+        git::log::draw_refs_popover(app, frame);
+        editor::color_picker::draw_color_picker(app, frame);
+        if app.layout.search.h > 0.0 {
+            draw_search(app, frame);
+        }
+        workspace::search_dialog::draw(app, frame);
+        let bar_open = app.bars.goto_input.is_some() && !app.bars.prompt_kind.is_vim();
+        app.hits.prompt_bar = app.bars.goto_input.is_some().then(|| app.prompt_bar());
+        let picker_visible = app.overlays.picker.open && app.layout.picker.h > 0.0;
+        let picker_open = picker_visible && app.overlays.picker.places.is_none();
+        if bar_open {
+            let rect = app.prompt_bar();
+            draw_moving_card(app, frame, Card::Bar, rect, draw_goto);
+        }
+        let form_picker = app.picker_chooses_form_base();
+        if picker_open && !form_picker {
+            let rect = app.layout.picker;
+            draw_moving_card(app, frame, Card::Picker, rect, draw_picker);
+        } else if picker_visible && !form_picker {
+            draw_picker(app, frame);
+        }
+        editor::hint::draw_name_hint(app, frame);
+        draw_notices(app, frame);
+        suggest::draw_suggest(app, frame);
+        draw_tree_drag(app, frame);
+        draw_commit_drag(app, frame);
+        draw_tab_drag(app, frame);
+        if app.overlays.form_dialog.is_some() {
+            dialog::draw(app, frame);
+            if form_picker {
+                let rect = app.layout.picker;
+                draw_moving_card(app, frame, Card::Picker, rect, draw_picker);
+            }
+        }
+        if app.overlays.plugin_input.is_some() {
+            plugin_input::draw(app, frame);
+        }
+        let modal = app.popup().is_some() || app.overlays.alert.is_some();
+        draw_modal(app, frame);
+        if !modal {
+            app.in_hovered_pane(|app| tooltip::draw_tooltip(app, frame));
+        }
+        return;
+    }
     let partial = app.frame.incremental.partial;
     if !partial {
         // 上一帧没有绘制或内容已改变的语言提示卡片回到顶部，其中的选区清除。

@@ -3,14 +3,11 @@
 mod acp;
 mod codex;
 mod diff;
-pub mod harness;
+mod pool;
 mod protocol;
 
 pub use codex::CodexProvider;
-pub use harness::{
-    CliHarnessConfig, CliHarnessProvider, HarnessError, HarnessProvider, HarnessStats, LearnQueue,
-    LearnResult, PendingLearnJob, RecallMemory, RecallRequest, RecallResult, SessionSnapshot,
-};
+pub use protocol::parse_turn_error;
 pub use winc_config::PermissionMode;
 
 use std::path::PathBuf;
@@ -30,6 +27,44 @@ pub enum Backend {
 }
 
 impl Backend {
+    /// All selectable agent backends in default display order.
+    pub const ALL: [Self; 4] = [Self::Codex, Self::Antigravity, Self::OpenCode, Self::Claude];
+
+    /// Parses a backend identifier (case-insensitive); accepts `"agy"` for Antigravity.
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "codex" => Some(Self::Codex),
+            "antigravity" | "agy" => Some(Self::Antigravity),
+            "opencode" => Some(Self::OpenCode),
+            "claude" => Some(Self::Claude),
+            _ => None,
+        }
+    }
+
+    /// Returns all backends ordered according to `order`, ignoring unknown/duplicate entries
+    /// and appending any omitted backends in [`Self::ALL`] order.
+    #[must_use]
+    pub fn ordered(order: &[String]) -> [Self; 4] {
+        let mut out = [Self::Codex; 4];
+        let mut len = 0;
+        for key in order {
+            if let Some(backend) = Self::from_key(key)
+                && !out[..len].contains(&backend)
+            {
+                out[len] = backend;
+                len += 1;
+            }
+        }
+        for backend in Self::ALL {
+            if !out[..len].contains(&backend) {
+                out[len] = backend;
+                len += 1;
+            }
+        }
+        out
+    }
+
     /// Display name used by the backend picker.
     pub const fn name(self) -> &'static str {
         match self {
@@ -48,6 +83,11 @@ impl Backend {
             Self::Antigravity => "antigravity",
             Self::OpenCode => "opencode",
         }
+    }
+
+    /// Resolves the Codex executable path, checking configured path, `PATH`, and platform installs.
+    pub fn resolve_codex_executable(configured: Option<PathBuf>) -> Option<PathBuf> {
+        codex::resolve_codex_executable(configured)
     }
 
     /// Starts the selected backend on a supervised connection.
@@ -87,6 +127,33 @@ impl Backend {
             self,
             root,
             standalone,
+            codex_executable,
+            Some(Box::new(resolve_path)),
+            skip_permissions,
+            wake,
+        )
+    }
+
+    /// 连接到跨工作树共享的常驻后端进程池。
+    ///
+    /// 按 `(Backend, skip_permissions, executable)` 复用同一个常驻子进程，
+    /// 各个工作树的请求级 `cwd` 相互隔离，空闲 30 分钟自动回收，崩溃或配置变更时自动重建。
+    ///
+    /// # Errors
+    ///
+    /// 当后台进程池监督线程无法启动时返回 I/O 错误。
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_pooled(
+        self,
+        root: PathBuf,
+        codex_executable: Option<PathBuf>,
+        resolve_path: impl FnOnce() -> Option<std::ffi::OsString> + Send + 'static,
+        skip_permissions: bool,
+        wake: impl Fn() + Send + 'static,
+    ) -> std::io::Result<Box<dyn AgentProvider>> {
+        pool::connect_pooled(
+            self,
+            root,
             codex_executable,
             Some(Box::new(resolve_path)),
             skip_permissions,
@@ -404,6 +471,8 @@ pub struct Session {
     pub model: Option<String>,
     /// Reasoning effort stored with the session, when available.
     pub effort: Option<String>,
+    /// Last updated timestamp in UTC Unix epoch seconds, when reported by the provider.
+    pub updated_at: Option<i64>,
 }
 
 /// A model advertised by the provider.
@@ -628,6 +697,58 @@ pub enum Failure {
     Rejected(i64),
 }
 
+impl Failure {
+    /// Converts this connection or request failure into a structured reason.
+    pub const fn reason(&self) -> FailureReason {
+        match self {
+            Self::ExecutableNotFound => FailureReason::ExecutableNotFound,
+            Self::Rejected(code) => FailureReason::Rejected(*code),
+            Self::Start | Self::Workspace | Self::Exited | Self::Protocol | Self::Timeout => {
+                FailureReason::Other
+            }
+        }
+    }
+}
+
+/// Structured, UI-independent failure reason safe for display and logging.
+///
+/// Raw server error bodies and credentials are never stored in this type; only known
+/// categories, numeric error codes, and bounded safe retry-time hints are retained.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FailureReason {
+    /// Account or API usage/rate limit was exceeded.
+    QuotaExceeded {
+        /// Optional bounded retry-after hint (for example `"4:09 AM"` or an ISO timestamp).
+        retry_at: Option<String>,
+    },
+    /// Authentication is required or current credentials are invalid/expired.
+    AuthRequired,
+    /// The backend executable could not be found.
+    ExecutableNotFound,
+    /// The server rejected an operation with a numeric error code.
+    Rejected(i64),
+    /// An unclassified failure occurred.
+    Other,
+}
+
+impl FailureReason {
+    /// Returns the stable machine-readable key for this failure reason.
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::QuotaExceeded { .. } => "quota_exceeded",
+            Self::AuthRequired => "auth_required",
+            Self::ExecutableNotFound => "executable_not_found",
+            Self::Rejected(_) => "rejected",
+            Self::Other => "failed",
+        }
+    }
+
+    /// Classifies a Codex `turn.error` JSON payload into a safe [`FailureReason`].
+    pub fn from_codex_error(error: &serde_json::Value) -> Self {
+        protocol::parse_turn_error(error)
+    }
+}
+
 /// Events delivered in wire order, with adjacent text deltas batched.
 #[derive(Debug)]
 pub enum Event {
@@ -716,4 +837,162 @@ pub enum Event {
     ElicitationResolved(u64),
     /// A pending elicitation expired past the local deadline.
     ElicitationExpired(u64),
+}
+
+/// Parses a provider timestamp (`updatedAt` / `createdAt`) into UTC Unix epoch seconds.
+///
+/// Accepts Unix timestamps (seconds or milliseconds) as JSON numbers/numeric strings, or
+/// ISO-8601 / RFC3339 strings (`YYYY-MM-DDTHH:MM:SS[.fff](Z|±HH:MM)`).
+pub(crate) fn parse_timestamp_secs(value: &serde_json::Value) -> Option<i64> {
+    if let Some(n) = value.as_i64() {
+        return Some(normalize_epoch_secs(n));
+    }
+    if let Some(n) = value.as_u64() {
+        return i64::try_from(n).ok().map(normalize_epoch_secs);
+    }
+    if let Some(n) = value.as_f64().filter(|n| n.is_finite()) {
+        return Some(normalize_epoch_secs(n as i64));
+    }
+    let text = value.as_str()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Ok(n) = text.parse::<i64>() {
+        return Some(normalize_epoch_secs(n));
+    }
+    parse_rfc3339_secs(text)
+}
+
+fn normalize_epoch_secs(raw: i64) -> i64 {
+    if raw.abs() >= 1_000_000_000_000 {
+        raw / 1_000
+    } else {
+        raw
+    }
+}
+
+fn parse_rfc3339_secs(input: &str) -> Option<i64> {
+    let bytes = input.as_bytes();
+    if bytes.len() < 19
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    if !matches!(bytes[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    let year: i64 = input.get(0..4)?.parse().ok()?;
+    let month: u32 = input.get(5..7)?.parse().ok()?;
+    let day: u32 = input.get(8..10)?.parse().ok()?;
+    let hour: i64 = input.get(11..13)?.parse().ok()?;
+    let min: i64 = input.get(14..16)?.parse().ok()?;
+    let sec: i64 = input.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    let mut rest = &input[19..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        rest = &after_dot[digits..];
+    }
+    let tz_offset: i64 = if rest.is_empty() || rest.eq_ignore_ascii_case("Z") {
+        0
+    } else {
+        let sign_rest = rest.strip_prefix('+').or_else(|| rest.strip_prefix('-'))?;
+        let sign = if rest.starts_with('-') { -1 } else { 1 };
+        let (hh, mm) = if sign_rest.len() >= 5 && sign_rest.as_bytes()[2] == b':' {
+            (
+                sign_rest.get(0..2)?.parse::<i64>().ok()?,
+                sign_rest.get(3..5)?.parse::<i64>().ok()?,
+            )
+        } else if sign_rest.len() >= 4 {
+            (
+                sign_rest.get(0..2)?.parse::<i64>().ok()?,
+                sign_rest.get(2..4)?.parse::<i64>().ok()?,
+            )
+        } else {
+            return None;
+        };
+        sign * (hh * 3600 + mm * 60)
+    };
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400 + hour * 3600 + min * 60 + sec - tz_offset)
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::parse_timestamp_secs;
+    use serde_json::json;
+
+    #[test]
+    fn parses_unix_and_rfc3339_timestamps() {
+        assert_eq!(
+            parse_timestamp_secs(&json!(1_700_000_000)),
+            Some(1_700_000_000)
+        );
+        assert_eq!(
+            parse_timestamp_secs(&json!(1_700_000_000_123_i64)),
+            Some(1_700_000_000)
+        );
+        assert_eq!(
+            parse_timestamp_secs(&json!("1970-01-01T00:00:00Z")),
+            Some(0)
+        );
+        assert_eq!(
+            parse_timestamp_secs(&json!("2026-11-28T08:03:43.456Z")),
+            parse_timestamp_secs(&json!("2026-11-28T16:03:43+08:00"))
+        );
+        assert!(
+            parse_timestamp_secs(&json!("2026-11-28T08:03:43Z"))
+                > parse_timestamp_secs(&json!("2026-11-28T04:58:15Z"))
+        );
+    }
+
+    #[test]
+    fn backend_default_and_custom_order() {
+        use super::Backend;
+
+        assert_eq!(
+            Backend::ALL,
+            [
+                Backend::Codex,
+                Backend::Antigravity,
+                Backend::OpenCode,
+                Backend::Claude,
+            ]
+        );
+        assert_eq!(Backend::ordered(&[]), Backend::ALL);
+        assert_eq!(
+            Backend::ordered(&[
+                "claude".to_owned(),
+                "agy".to_owned(),
+                "unknown".to_owned(),
+                "CLAUDE".to_owned(),
+            ]),
+            [
+                Backend::Claude,
+                Backend::Antigravity,
+                Backend::Codex,
+                Backend::OpenCode,
+            ]
+        );
+    }
 }

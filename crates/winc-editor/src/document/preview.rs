@@ -28,13 +28,13 @@ impl Document {
             && !self.terminal
     }
 
-    /// 是否能编辑文本：显示文本（见 [`Document::shows_text`]），或者是 Markdown 的预览（预览
-    /// 上直接编辑，光标所在的块显示原文）。
+    /// 是否能编辑文本：显示文本（见 [`Document::shows_text`]），或者是 Markdown 的可视化编辑模式
+    /// （排版视图上直接编辑，光标所在的块显示原文）。
     ///
-    /// 编辑命令、粘贴、查找按它判断；只与编辑区的文本区有关的（折叠、粘滞滚动、逐行追溯）
-    /// 仍按 [`Document::shows_text`]。
+    /// 纯预览（[`PreviewMode::Preview`]）为只读，返回 `false`。编辑命令、粘贴、查找按它判断；
+    /// 只与编辑区的文本区有关的（折叠、粘滞滚动、逐行追溯）仍按 [`Document::shows_text`]。
     pub fn edits_text(&self) -> bool {
-        self.shows_text() || self.rendered
+        self.shows_text() || self.visual
     }
 
     /// 是否可以切换到预览：语言是 SVG、Markdown、LaTeX、Mermaid、CSV 或 TSV 的文本，且不是大文件。
@@ -75,6 +75,8 @@ impl Document {
     pub fn preview_mode(&self) -> PreviewMode {
         if !self.can_preview() {
             PreviewMode::Source
+        } else if self.visual {
+            PreviewMode::Visual
         } else if self.previewing() {
             PreviewMode::Preview
         } else if self.split {
@@ -86,19 +88,23 @@ impl Document {
 
     /// 换成 `mode` 显示。
     ///
-    /// 只看 SVG、表格、LaTeX 的预览期间文档只读（看不到文字），离开时恢复原来的只读状态；
-    /// Markdown 的预览可以直接编辑，不改只读状态。不满足 [`Document::can_preview`] 时不切换，
-    /// 返回 `false`。
+    /// 纯预览（[`PreviewMode::Preview`]）期间文档强制只读，离开时恢复原来的只读状态；
+    /// Markdown 的可视化编辑（[`PreviewMode::Visual`]）可以直接编辑，不改只读状态。
+    /// 不满足 [`Document::can_preview`] 时（或非 Markdown 文件请求 `Visual` 时）不切换，返回 `false`。
     pub fn set_preview_mode(&mut self, mode: PreviewMode) -> bool {
         let Some(kind) = self.preview_kind() else {
             return false;
         };
+        if mode == PreviewMode::Visual && kind != PreviewKind::Markdown {
+            return false;
+        }
         if self.previewing() {
             self.picture = None;
             self.rendered = false;
+            self.visual = false;
             self.readonly = self.readonly_before_preview;
         }
-        if mode != PreviewMode::Preview {
+        if mode != PreviewMode::Visual {
             self.preview_locked = false;
         }
         // 表格在只看预览和分栏时都有，换显示方式时一律重新读。
@@ -107,28 +113,34 @@ impl Document {
         if self.split && kind == PreviewKind::Table {
             self.table = Some(TableView::loading(self.revision));
         }
-        if mode == PreviewMode::Preview {
-            self.readonly_before_preview = self.readonly;
-            if kind != PreviewKind::Markdown {
+        match mode {
+            PreviewMode::Visual => {
+                self.readonly_before_preview = self.readonly;
+                self.rendered = true;
+                self.visual = true;
+            }
+            PreviewMode::Preview => {
+                self.readonly_before_preview = self.readonly;
                 self.readonly = true;
-            }
-            match kind {
-                PreviewKind::Svg => self.picture = Some(PictureState::Loading),
-                PreviewKind::Markdown | PreviewKind::Latex | PreviewKind::Mermaid => {
-                    self.rendered = true
+                match kind {
+                    PreviewKind::Svg => self.picture = Some(PictureState::Loading),
+                    PreviewKind::Markdown | PreviewKind::Latex | PreviewKind::Mermaid => {
+                        self.rendered = true
+                    }
+                    PreviewKind::Table => self.table = Some(TableView::loading(self.revision)),
                 }
-                PreviewKind::Table => self.table = Some(TableView::loading(self.revision)),
             }
+            PreviewMode::Source | PreviewMode::Split => {}
         }
         true
     }
 
-    /// 在 SVG 的源代码（或分栏）和只看预览之间切换，返回切换后是否处于预览。
+    /// 在源代码（或分栏）和纯预览之间切换，返回切换后是否处于纯预览。
     ///
     /// 不满足 [`Document::can_preview`] 时不切换，返回 `false`。
     pub fn toggle_preview(&mut self) -> bool {
         let mode = match self.preview_mode() {
-            PreviewMode::Preview => PreviewMode::Source,
+            PreviewMode::Preview | PreviewMode::Visual => PreviewMode::Source,
             PreviewMode::Source | PreviewMode::Split => PreviewMode::Preview,
         };
         self.set_preview_mode(mode) && mode == PreviewMode::Preview

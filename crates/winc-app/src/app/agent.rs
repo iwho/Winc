@@ -8,8 +8,8 @@ mod attachments;
 mod composer;
 mod editor;
 mod events;
+pub(crate) mod execution;
 mod follow_up;
-pub(crate) mod harness;
 mod heights;
 mod keyboard;
 mod management;
@@ -41,8 +41,21 @@ const ESTIMATED_HEIGHT: f32 = 52.0;
 const MAX_BODY: usize = winc_agent::MAX_PROMPT;
 const MAX_OUTPUT: usize = 24 * 1024;
 const PARKED_PROVIDER_GRACE: Duration = Duration::from_secs(30);
+/// ADE 模式下停放工作区会话的空闲保活时长（30 分钟），优先保证切换工作区秒开不重连。
+const SHELL_PARKED_PROVIDER_GRACE: Duration = Duration::from_secs(30 * 60);
 
 pub(crate) const PROCESS_ROW: f32 = 28.0;
+/// 统一工具滚动列表内单条收起工具行的默认高度（标题行 + 行间距）。
+pub(crate) const TOOL_BOX_ROW_HEIGHT: f32 = winc_theme::TREE_ROW + winc_theme::BUTTON_GAP;
+/// 执行过程内统一工具滚动列表默认最多展示的工具行数。
+pub(crate) const TOOL_BOX_MAX_ROWS: usize = 5;
+/// 执行过程内统一工具滚动列表收起状态的最大高度（5 行工具 + 行间距）。
+pub(crate) const TOOL_BOX_MAX_HEIGHT: f32 = TOOL_BOX_MAX_ROWS as f32 * TOOL_BOX_ROW_HEIGHT;
+/// 工具框内有工具卡片展开时，允许在 5 行基础高度上额外增加的高度上限，避免一次撑开过多。
+pub(crate) const TOOL_BOX_EXPANDED_MAX_EXTRA: f32 = 280.0;
+/// 工具框在展开工具卡片时的总高度上限。
+pub(crate) const TOOL_BOX_EXPANDED_MAX_HEIGHT: f32 =
+    TOOL_BOX_MAX_HEIGHT + TOOL_BOX_EXPANDED_MAX_EXTRA;
 const PROCESS_COLLAPSE: Duration = Duration::from_millis(300);
 
 mod panel;
@@ -94,6 +107,15 @@ pub(crate) struct AgentNotification {
     pub(crate) backend: Backend,
 }
 
+fn backend_from_key(key: &str) -> Backend {
+    match key {
+        "claude" => Backend::Claude,
+        "antigravity" => Backend::Antigravity,
+        "opencode" => Backend::OpenCode,
+        _ => Backend::Codex,
+    }
+}
+
 /// 一个工作树停放期间保留的 Agent 界面。
 ///
 /// 面板中的会话、草稿和审批保持原样；非活动且空闲一段时间后的 provider 会被释放，正在执行的
@@ -107,7 +129,12 @@ pub(crate) struct WorktreeAgentContext {
 }
 
 impl WorktreeAgentContext {
+    #[cfg(test)]
     fn release_expired_idle_provider(&mut self, now: Instant) {
+        self.release_expired_idle_provider_with_grace(now, PARKED_PROVIDER_GRACE);
+    }
+
+    fn release_expired_idle_provider_with_grace(&mut self, now: Instant, grace: Duration) {
         for (panel, idle) in [
             (&mut self.primary, &mut self.idle_since),
             (&mut self.secondary, &mut self.secondary_idle_since),
@@ -115,20 +142,23 @@ impl WorktreeAgentContext {
             let Some(panel) = panel else { continue };
             if panel.provider.is_none() || panel.any_active() {
                 *idle = None;
-            } else if now.saturating_duration_since(*idle.get_or_insert(now))
-                >= PARKED_PROVIDER_GRACE
-            {
+            } else if now.saturating_duration_since(*idle.get_or_insert(now)) >= grace {
                 panel.provider = None;
                 *idle = None;
             }
         }
     }
 
+    #[cfg(test)]
     fn next_provider_release(&self) -> Option<Instant> {
+        self.next_provider_release_with_grace(PARKED_PROVIDER_GRACE)
+    }
+
+    fn next_provider_release_with_grace(&self, grace: Duration) -> Option<Instant> {
         [self.idle_since, self.secondary_idle_since]
             .into_iter()
             .flatten()
-            .map(|idle| idle + PARKED_PROVIDER_GRACE)
+            .map(|idle| idle + grace)
             .min()
     }
 
@@ -151,6 +181,16 @@ impl WorktreeAgentContext {
             primary,
             ..Self::default()
         }
+    }
+}
+
+fn parse_dispatch_permissions(raw: &str) -> (Option<PermissionMode>, Option<bool>) {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ask" => (Some(PermissionMode::Ask), Some(false)),
+        "auto" => (Some(PermissionMode::AutoReview), Some(false)),
+        "full" => (Some(PermissionMode::FullAccess), Some(false)),
+        "skip" => (Some(PermissionMode::FullAccess), Some(true)),
+        _ => (None, None),
     }
 }
 
@@ -180,7 +220,9 @@ impl App {
     /// 实际有没有画出来：关掉 Agent 模块、把 Git 面板放到最大，或窗口窄到放不下时，审阅锁都
     /// 应当解除，否则没有侧边栏的工作区仍会无法编辑。
     pub(in crate::app) fn sync_agent_guard(&mut self) {
-        let visible = self.agent_enabled() && self.agent_rects().body.w > 0.0;
+        // ADE 外壳模式下审阅区与编辑器有各自独立的只读/读写模式，不再因 Agent 面板可见而强制锁死编辑器与文件树。
+        let visible =
+            self.shell.is_none() && self.agent_enabled() && self.agent_rects().body.w > 0.0;
         let locked = self.config.agent_read_only_while_open.unwrap_or(true) && visible;
         let Some(panel) = &mut self.agent else {
             return;
@@ -230,12 +272,6 @@ impl App {
         true
     }
 
-    pub(in crate::app) fn sync_harness_config(&mut self) {
-        if let Ok(mut guard) = self.harness.lock() {
-            guard.sync_config(&self.config);
-        }
-    }
-
     pub(in crate::app) fn on_agent_event(&mut self, event: AgentEvent) {
         match event {
             AgentEvent::Batch => {
@@ -269,9 +305,18 @@ impl App {
         }
     }
 
+    fn parked_provider_grace(&self) -> Duration {
+        if self.shell.is_some() {
+            SHELL_PARKED_PROVIDER_GRACE
+        } else {
+            PARKED_PROVIDER_GRACE
+        }
+    }
+
     /// 把一个工作树的 Agent 面板停放到窗口内；空闲连接保留一段宽限期后再释放。
     pub(crate) fn park_agent_context(&mut self, root: PathBuf, mut context: WorktreeAgentContext) {
-        context.release_expired_idle_provider(Instant::now());
+        let grace = self.parked_provider_grace();
+        context.release_expired_idle_provider_with_grace(Instant::now(), grace);
         self.worktree_agents.insert(root, context);
     }
 
@@ -290,12 +335,18 @@ impl App {
             let mut panel = Box::new(Panel::new());
             panel.shown = shown;
             panel.backend = backend;
+            if self.shell.is_some() {
+                panel.workspace_root = Some(target.to_path_buf());
+                panel.selected_worktree = Some(target.to_path_buf());
+            }
             self.agent = Some(panel);
         }
-        if self
-            .agent
-            .as_deref()
-            .is_some_and(|panel| panel.provider.is_none() && panel.shown)
+        // ADE 模式下交由 mount_shell_agent 统一先初始化乐观 Tab 再按需连接，避免竞态重连到旧工作区。
+        if self.shell.is_none()
+            && self
+                .agent
+                .as_deref()
+                .is_some_and(|panel| panel.provider.is_none() && panel.shown)
         {
             self.connect_agent();
         }
@@ -321,11 +372,16 @@ impl App {
             .map_or(WorktreeAgentState::Idle, |(_, context)| context.state())
     }
 
-    /// Whether this window retains the editor or Agent state for `target`.
-    pub(crate) fn owns_agent_workspace(&self, target: &Path) -> bool {
+    pub(crate) fn current_agent_workspace_is(&self, target: &Path) -> bool {
         self.editor
             .root()
+            .or_else(|| self.agent.as_ref()?.root.as_deref())
             .is_some_and(|root| winc_editor::same_folder(root, target))
+    }
+
+    /// Whether this window retains the editor or Agent state for `target`.
+    pub(crate) fn owns_agent_workspace(&self, target: &Path) -> bool {
+        self.current_agent_workspace_is(target)
             || self
                 .worktree_contexts
                 .keys()
@@ -336,14 +392,43 @@ impl App {
                 .any(|root| winc_editor::same_folder(root, target))
     }
 
-    /// Restores the workspace and Agent conversation referenced by a completion notification.
-    pub(crate) fn focus_agent_notification(&mut self, notification: &AgentNotification) {
-        if !self
-            .editor
-            .root()
-            .is_some_and(|root| winc_editor::same_folder(root, &notification.workspace))
+    /// A parked conversation can still own a pending approval in the original window.
+    pub(crate) fn retains_agent_session(&self, notice: &AgentNotification) -> bool {
+        let contains = |panel: &Panel| {
+            std::iter::once(panel)
+                .chain(panel.parked_backends.values().map(Box::as_ref))
+                .any(|p| {
+                    p.backend == notice.backend && p.conversations.contains_key(&notice.session)
+                })
+        };
+        let (primary, secondary) = if self.current_agent_workspace_is(&notice.workspace) {
+            (self.agent.as_deref(), self.agent_split.peer.as_deref())
+        } else if let Some((_, context)) = self
+            .worktree_agents
+            .iter()
+            .find(|(path, _)| winc_editor::same_folder(path, &notice.workspace))
         {
-            self.switch_worktree(&notification.workspace);
+            (context.primary.as_deref(), context.secondary.as_deref())
+        } else {
+            return false;
+        };
+        primary.is_some_and(contains) || secondary.is_some_and(contains)
+    }
+
+    /// Restores the workspace and Agent conversation referenced by a notification.
+    pub(crate) fn focus_agent_notification(&mut self, notification: &AgentNotification) {
+        if !self.current_agent_workspace_is(&notification.workspace) {
+            // Use the stored key even when the notification uses a different spelling of the path.
+            let target = self
+                .worktree_agents
+                .keys()
+                .chain(self.worktree_contexts.keys())
+                .find(|root| winc_editor::same_folder(root, &notification.workspace))
+                .cloned();
+            self.switch_worktree(target.as_deref().unwrap_or(&notification.workspace));
+            if !self.current_agent_workspace_is(&notification.workspace) {
+                return;
+            }
         }
         if !self.agent.as_ref().is_some_and(|panel| panel.shown) {
             self.toggle_agent();
@@ -375,7 +460,9 @@ impl App {
                 panel.choose(notification.session.clone());
             }
         }
+        self.sync_antigravity_permission_pool_for_selected();
         self.focus = Focus::Agent;
+        self.reveal_current_project();
         self.request_redraw();
     }
 
@@ -388,33 +475,43 @@ impl App {
         for context in self.worktree_agents.values_mut() {
             let previous = context.state();
             for panel in context.primary.iter_mut().chain(&mut context.secondary) {
-                let Some(provider) = panel.provider.as_mut() else {
-                    continue;
-                };
-                for event in provider.drain() {
-                    notices.extend(panel.completion_notice(&event, false));
-                    notices.extend(panel.attention_notice(&event, false));
-                    if matches!(event, Event::Approval(_) | Event::Elicitation(_)) {
-                        hidden_approval = Some(panel.backend.name());
+                let mut parked_backends = std::mem::take(&mut panel.parked_backends);
+                for p in std::iter::once(panel.as_mut()).chain(parked_backends.values_mut().map(Box::as_mut)) {
+                    let Some(provider) = p.provider.as_mut() else {
+                        continue;
+                    };
+                    for event in provider.drain() {
+                        notices.extend(p.completion_notice(&event, false));
+                        notices.extend(p.attention_notice(&event, false));
+                        if matches!(event, Event::Approval(_) | Event::Elicitation(_)) {
+                            hidden_approval = Some(p.backend.name());
+                        }
+                        if let Event::TurnStarted(_, turn) = &event
+                            && !p.standalone
+                            && p.follow_up.as_ref() != Some(&turn.session)
+                            && let Some(root) = p.root.as_ref()
+                            && !winc_backend::is_remote(root)
+                            && p.conversations
+                                .get(&turn.session)
+                                .is_some_and(|session| !session.turn_checkpoints.contains_key(turn))
+                        {
+                            checkpoints.push((root.clone(), turn.clone()));
+                        }
+                        p.ingest_event(event, false);
                     }
-                    if let Event::TurnStarted(_, turn) = &event
-                        && !panel.standalone
-                        && panel.follow_up.as_ref() != Some(&turn.session)
-                        && let Some(root) = panel.root.as_ref()
-                        && !winc_backend::is_remote(root)
-                        && panel
-                            .conversations
-                            .get(&turn.session)
-                            .is_some_and(|session| !session.turn_checkpoints.contains_key(turn))
-                    {
-                        checkpoints.push((root.clone(), turn.clone()));
-                    }
-                    panel.ingest_event(event, false);
+                    p.poll_follow_up();
+                    p.limit_transcripts();
                 }
-                panel.poll_follow_up();
-                panel.limit_transcripts();
+                panel.parked_backends = parked_backends;
             }
-            context.release_expired_idle_provider(Instant::now());
+            context.release_expired_idle_provider_with_grace(
+                Instant::now(),
+                if self.shell.is_some() {
+                    SHELL_PARKED_PROVIDER_GRACE
+                } else {
+                    PARKED_PROVIDER_GRACE
+                },
+            );
             status_changed |= context.state() != previous;
         }
         if status_changed {
@@ -524,6 +621,12 @@ impl App {
     }
 
     pub(crate) fn set_agent_parallel(&mut self, parallel: bool) {
+        // ADE 外壳下允许同一工作区无限并行多会话，多写控制交由用户自行管理。
+        let parallel = if self.shell.is_some() {
+            false
+        } else {
+            parallel
+        };
         let mut redraw = false;
         for panel in self.agent.iter_mut().chain(&mut self.agent_split.peer) {
             if panel.workspace_parallel != parallel {
@@ -606,13 +709,737 @@ impl App {
         self.request_redraw();
     }
 
+    /// 供反转控制外壳（如 `winc-ade`）将原生 `winc-agent` 面板完整挂载到指定工作树，
+    /// 保留原有会话、流式输出、审批、附件、记忆召回、历史与全部功能。
+    pub(in crate::app) fn mount_shell_agent(
+        &mut self,
+        worktree: PathBuf,
+        backend_key: Option<&str>,
+        system_prompt: Option<String>,
+    ) {
+        if !self.agent_enabled() {
+            return;
+        }
+        let requested_backend = backend_key.map(|key| match key {
+            "claude" => Backend::Claude,
+            "antigravity" => Backend::Antigravity,
+            "opencode" => Backend::OpenCode,
+            _ => Backend::Codex,
+        });
+        let same_ws = self
+            .agent
+            .as_ref()
+            .is_some_and(|p| p.workspace_root.as_ref() == Some(&worktree));
+        let template = requested_backend
+            .map(|b| (true, b))
+            .or_else(|| self.agent.as_ref().map(|p| (p.shown, p.backend)));
+        if !same_ws {
+            if let Some(prev_root) = self.agent.as_ref().and_then(|p| p.workspace_root.clone())
+                && self.agent.is_some()
+            {
+                let ctx = self.take_agent_context();
+                self.park_agent_context(prev_root, ctx);
+            }
+            self.restore_agent_context(&worktree, template);
+        }
+        let panel = self.agent.get_or_insert_with(|| Box::new(Panel::new()));
+        let root_mismatch = panel.workspace_root.as_ref() != Some(&worktree);
+        panel.workspace_root = Some(worktree.clone());
+        panel.selected_worktree = Some(worktree.clone());
+        panel.standalone = false;
+        panel.shown = true;
+        panel.auto_create_session = false;
+        panel.permissions = self.state.agent_permissions;
+        panel.apply_saved_preferences(&self.state);
+        // 若已有会话或停放后端，切换后端必须走 choose_agent_backend 正确换入/换出停放面板，
+        // 避免直接覆盖 panel.backend 导致会话列表错配或误触发新建会话。
+        let has_sessions = !panel.conversations.is_empty() || !panel.parked_backends.is_empty();
+        let mut backend_changed_in_place = false;
+        let mut switched_via_park = false;
+        if let Some(backend) = requested_backend
+            && panel.backend != backend
+        {
+            if has_sessions {
+                switched_via_park = true;
+            } else {
+                panel.backend = backend;
+                backend_changed_in_place = true;
+            }
+        }
+        // 先同步经典 Winc 右侧功能栏（文件树 / 全局搜索 / Git 提交）到当前工作树，
+        // 确保后续 connect_agent / choose_agent_backend 看到的是目标工作树而非上一个工作树。
+        if self.editor.workspace.as_ref().map(|w| w.root.as_path()) != Some(worktree.as_path()) {
+            self.register_exclude(&worktree);
+            let opened = match self.link.proxy {
+                Some(_) => self.editor.open_folder_later(&worktree),
+                None => self.editor.open_folder(&worktree),
+            };
+            if opened.is_ok() {
+                self.reset_folder_views();
+                self.watch_folder();
+                self.panels.sidebar.visible = true;
+            }
+        }
+        if switched_via_park {
+            let backend = requested_backend.expect("checked above");
+            self.choose_agent_backend(backend);
+            if let Some(panel) = self.agent.as_mut() {
+                panel.workspace_root = Some(worktree.clone());
+                panel.selected_worktree = Some(worktree.clone());
+                panel.standalone = false;
+                panel.shown = true;
+                panel.auto_create_session = false;
+                panel.permissions = self.state.agent_permissions;
+                panel.apply_saved_preferences(&self.state);
+            }
+        }
+        let panel = self.agent.as_mut().expect("active agent");
+        if panel.conversations.is_empty()
+            && panel
+                .parked_backends
+                .values()
+                .all(|parked| parked.conversations.is_empty())
+            && !panel.pending_new_session
+            && !panel.opening.is_some_and(|o| o.is_new)
+            && let Some(prompt) = system_prompt.filter(|s| !s.trim().is_empty())
+        {
+            panel.pending_system_prompt = Some(prompt);
+        }
+        let needs_connect = if switched_via_park {
+            false
+        } else {
+            root_mismatch || backend_changed_in_place || panel.provider.is_none()
+        };
+        if needs_connect {
+            self.connect_agent();
+        }
+        self.focus = Focus::Agent;
+        self.reset_blink();
+        self.request_redraw();
+    }
+
+    /// 供反转控制外壳隐藏原生 `winc-agent` 面板（后台任务继续运行）。
+    pub(in crate::app) fn hide_shell_agent(&mut self) {
+        if let Some(panel) = &mut self.agent {
+            panel.shown = false;
+            panel.rects = PanelRects::default();
+            panel.permissions_open = false;
+            panel.worktree_open = false;
+            panel.hide_scrollbar();
+        }
+        self.agent_pet.hide();
+        if self.focus == Focus::Agent {
+            self.focus = Focus::Editor;
+            self.ime.field_preedit.clear();
+        }
+    }
+
+    /// 供反转控制外壳将焦点从原生 `winc-agent` 面板移开（例如点击左侧搜索框）。
+    pub(in crate::app) fn blur_shell_agent(&mut self) {
+        if self.focus == Focus::Agent {
+            self.focus = Focus::Editor;
+            self.ime.field_preedit.clear();
+        }
+    }
+
+    /// 供反转控制外壳在启动或首次打开工作树时恢复持久化会话标签与真实客户端 session ID。
+    ///
+    /// 会为每个已保存标签建立未加载的占位 `Conversation`（保留原始 `order` 与 `title`），
+    /// 并对激活标签对应的后端发起连接；`Event::Ready` 到达后会自动发送 `Command::Resume(session_id)`
+    /// 拉回历史对话记录。其余标签在用户点击时再按需连接并恢复。
+    pub(in crate::app) fn restore_shell_tabs(
+        &mut self,
+        worktree: PathBuf,
+        tabs: Vec<crate::shell::ShellSavedTab>,
+    ) {
+        if !self.agent_enabled() {
+            return;
+        }
+        if tabs.is_empty() {
+            self.mount_shell_agent(worktree, None, None);
+            return;
+        }
+        let active_tab = tabs
+            .iter()
+            .find(|t| t.active)
+            .or_else(|| tabs.last())
+            .cloned()
+            .expect("tabs is non-empty");
+        let active_backend = backend_from_key(&active_tab.backend_key);
+
+        let same_ws = self
+            .agent
+            .as_ref()
+            .is_some_and(|p| p.workspace_root.as_ref() == Some(&worktree));
+        if !same_ws {
+            if let Some(prev_root) = self.agent.as_ref().and_then(|p| p.workspace_root.clone())
+                && self.agent.is_some()
+            {
+                let ctx = self.take_agent_context();
+                self.park_agent_context(prev_root, ctx);
+            }
+            self.restore_agent_context(&worktree, Some((true, active_backend)));
+        }
+
+        let panel = self.agent.get_or_insert_with(|| Box::new(Panel::new()));
+        // 若该工作树已有实时会话，不覆盖。
+        if !panel.conversations.is_empty() || !panel.parked_backends.is_empty() {
+            self.mount_shell_agent(worktree, Some(active_backend.key()), None);
+            return;
+        }
+        panel.backend = active_backend;
+        panel.root = Some(worktree.clone());
+        panel.workspace_root = Some(worktree.clone());
+        panel.selected_worktree = Some(worktree.clone());
+        panel.standalone = false;
+        panel.shown = true;
+        panel.auto_create_session = false;
+        panel.pending_new_session = false;
+        panel.pending_session_order = None;
+        panel.permissions = self.state.agent_permissions;
+        panel.apply_saved_preferences(&self.state);
+
+        let mut active_set = false;
+        for tab in tabs {
+            if tab.session_id.is_empty() || tab.session_id.starts_with("__pending__:") {
+                continue;
+            }
+            let backend = backend_from_key(&tab.backend_key);
+            bump_global_session_order(tab.order);
+            let target = if backend == active_backend {
+                &mut *panel
+            } else {
+                let entry = panel.parked_backends.entry(backend).or_insert_with(|| {
+                    let mut p = Panel::new();
+                    p.backend = backend;
+                    p.root = Some(worktree.clone());
+                    p.workspace_root = Some(worktree.clone());
+                    p.selected_worktree = Some(worktree.clone());
+                    p.standalone = false;
+                    p.shown = true;
+                    p.auto_create_session = false;
+                    p.permissions = self.state.agent_permissions;
+                    p.apply_saved_preferences(&self.state);
+                    Box::new(p)
+                });
+                &mut **entry
+            };
+            target.next_session_order = target.next_session_order.max(tab.order);
+            let session = winc_agent::Session {
+                id: tab.session_id.clone(),
+                cwd: worktree.clone(),
+                title: tab.title.clone(),
+                model: None,
+                effort: None,
+                updated_at: None,
+            };
+            let mut conv = Conversation::new(session);
+            conv.loaded = false;
+            conv.system_prompt_sent = true;
+            conv.bot_id = tab.bot_id;
+            conv.order = tab.order;
+            conv.permissions = target.permissions;
+            conv.skip_permissions = target.antigravity_skip_permissions;
+            let pref_key = format!("{}:{}", backend.key(), tab.session_id);
+            if let Some(saved) = self.state.agent_session_preferences.get(&pref_key) {
+                if let Some(permissions) = saved.permissions {
+                    conv.permissions = permissions;
+                }
+                if let Some(skip_permissions) = saved.skip_permissions {
+                    conv.skip_permissions = skip_permissions;
+                }
+                if !target.plan_only && saved.mode.is_some() {
+                    conv.mode.clone_from(&saved.mode);
+                }
+                if saved.model.is_some() {
+                    conv.model.clone_from(&saved.model);
+                }
+                if saved.effort.is_some() {
+                    conv.effort.clone_from(&saved.effort);
+                }
+            }
+            target.conversations.insert(tab.session_id.clone(), conv);
+            if backend == active_backend && tab.session_id == active_tab.session_id {
+                target.selected = Some(tab.session_id);
+                active_set = true;
+            } else if target.selected.is_none() {
+                target.selected = Some(tab.session_id);
+            }
+        }
+        if !active_set && panel.selected.is_none() {
+            panel.selected = panel.conversations.keys().next().cloned();
+        }
+        panel.show_tab(Tab::Chat);
+        panel.antigravity_skip_permissions = panel.current_skip_permissions();
+        for parked in panel.parked_backends.values_mut() {
+            parked.antigravity_skip_permissions = parked.current_skip_permissions();
+        }
+
+        if self.editor.workspace.as_ref().map(|w| w.root.as_path()) != Some(worktree.as_path()) {
+            self.register_exclude(&worktree);
+            let opened = match self.link.proxy {
+                Some(_) => self.editor.open_folder_later(&worktree),
+                None => self.editor.open_folder(&worktree),
+            };
+            if opened.is_ok() {
+                self.reset_folder_views();
+                self.watch_folder();
+                self.panels.sidebar.visible = true;
+            }
+        }
+        self.connect_agent();
+        self.prewarm_parked_backends(&worktree);
+        self.focus = Focus::Agent;
+        self.reset_blink();
+        self.request_redraw();
+    }
+
+    /// 首次恢复多客户端标签后，并行在后台为停放后端建立共享进程池连接，避免点击跨客户端标签时冷启动等待。
+    fn prewarm_parked_backends(&mut self, worktree: &Path) {
+        if self.shell.is_none() || self.link.proxy.is_none() {
+            return;
+        }
+        let executable = self.config.agent_executable.as_deref().map(PathBuf::from);
+        let Some(proxy) = self.link.proxy.clone() else {
+            return;
+        };
+        let Some(panel) = &mut self.agent else {
+            return;
+        };
+        for parked in panel.parked_backends.values_mut() {
+            if parked.provider.is_some() || parked.conversations.is_empty() {
+                continue;
+            }
+            if winc_backend::is_remote(worktree) {
+                continue;
+            }
+            parked.root = Some(worktree.to_path_buf());
+            parked.workspace_root = Some(worktree.to_path_buf());
+            parked.selected_worktree = Some(worktree.to_path_buf());
+            parked.standalone = false;
+            parked.permissions = self.state.agent_permissions;
+            parked.apply_saved_preferences(&self.state);
+            let wake_proxy = proxy.clone();
+            let wake = move || {
+                let _ = wake_proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
+            };
+            let shell = self.format.formatter.shell().clone();
+            let resolve_path = move || {
+                shell.resolve();
+                shell.path_now()
+            };
+            let skip_permissions =
+                parked.backend == Backend::Antigravity && parked.current_skip_permissions();
+            parked.antigravity_skip_permissions = skip_permissions;
+            if let Ok(provider) = parked.backend.connect_pooled(
+                worktree.to_path_buf(),
+                executable.clone(),
+                resolve_path,
+                skip_permissions,
+                wake,
+            ) {
+                parked.provider = Some(provider);
+                parked.connection = Connection::Connecting;
+                parked.connecting_since = Some(Instant::now());
+                parked.error = None;
+            }
+        }
+    }
+
+    /// 供反转控制外壳在指定工作树下切换到指定后端与会话。
+    pub(in crate::app) fn open_shell_session(
+        &mut self,
+        worktree: PathBuf,
+        backend_key: &str,
+        session_id: String,
+    ) {
+        self.mount_shell_agent(worktree, Some(backend_key), None);
+        if let Some(panel) = &mut self.agent {
+            panel.pending_retry = None;
+            panel.client_picker_open = false;
+            panel.pending_new_session = false;
+            panel.show_tab(Tab::Chat);
+            if session_id.starts_with("__pending__:") {
+                panel.selected = None;
+            } else if panel.connection != Connection::Ready
+                && panel.conversations.contains_key(&session_id)
+            {
+                panel.selected = Some(session_id);
+            } else {
+                panel.choose(session_id);
+            }
+        }
+        self.sync_antigravity_permission_pool_for_selected();
+        self.request_redraw();
+    }
+
+    /// 供反转控制外壳在指定工作树下使用指定客户端新建会话（允许与已有会话并行）。
+    pub(in crate::app) fn new_shell_session(
+        &mut self,
+        worktree: PathBuf,
+        backend_key: &str,
+        system_prompt: Option<String>,
+        bot_id: Option<String>,
+    ) {
+        if !self.agent_enabled() {
+            return;
+        }
+        let backend = backend_from_key(backend_key);
+        if !self
+            .agent
+            .as_ref()
+            .is_some_and(|p| p.workspace_root.as_ref() == Some(&worktree))
+        {
+            self.mount_shell_agent(worktree, Some(backend_key), None);
+        }
+        self.start_new_session_with_backend(
+            backend,
+            system_prompt.filter(|s| !s.trim().is_empty()),
+            bot_id,
+        );
+    }
+
+    /// 供反转控制外壳在指定工作树下后台创建派工线程并自动发送 `brief`（不强行切换前台视图）。
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::app) fn dispatch_shell_session(
+        &mut self,
+        worktree: PathBuf,
+        backend_key: &str,
+        dispatch_id: String,
+        title: String,
+        brief: String,
+        restore: Vec<crate::shell::ShellSavedTab>,
+        model: Option<String>,
+        effort: Option<String>,
+        permissions: Option<String>,
+    ) {
+        if !self.agent_enabled() {
+            return;
+        }
+        let backend = backend_from_key(backend_key);
+        let is_current = self
+            .agent
+            .as_ref()
+            .is_some_and(|p| p.workspace_root.as_ref() == Some(&worktree));
+        let target_root_panel: &mut Panel = if is_current {
+            self.agent.as_deref_mut().expect("checked is_current")
+        } else {
+            let entry = self
+                .worktree_agents
+                .entry(worktree.clone())
+                .or_default();
+            entry
+                .primary
+                .get_or_insert_with(|| {
+                    let mut p = Panel::new();
+                    p.backend = backend;
+                    p.root = Some(worktree.clone());
+                    p.workspace_root = Some(worktree.clone());
+                    p.selected_worktree = Some(worktree.clone());
+                    p.standalone = false;
+                    p.shown = true;
+                    p.auto_create_session = false;
+                    Box::new(p)
+                })
+                .as_mut()
+        };
+
+        // 为停放工作树补齐历史标签占位（不覆盖已有会话）。
+        if !is_current
+            && target_root_panel.conversations.is_empty()
+            && target_root_panel.parked_backends.is_empty()
+        {
+            for tab in restore {
+                if tab.session_id.is_empty() || tab.session_id.starts_with("__pending__:") {
+                    continue;
+                }
+                let tab_backend = backend_from_key(&tab.backend_key);
+                bump_global_session_order(tab.order);
+                let slot: &mut Panel = if tab_backend == target_root_panel.backend {
+                    target_root_panel
+                } else {
+                    target_root_panel
+                        .parked_backends
+                        .entry(tab_backend)
+                        .or_insert_with(|| {
+                            let mut p = Panel::new();
+                            p.backend = tab_backend;
+                            p.root = Some(worktree.clone());
+                            p.workspace_root = Some(worktree.clone());
+                            p.selected_worktree = Some(worktree.clone());
+                            p.standalone = false;
+                            p.shown = true;
+                            p.auto_create_session = false;
+                            Box::new(p)
+                        })
+                        .as_mut()
+                };
+                slot.next_session_order = slot.next_session_order.max(tab.order);
+                let mut conv = Conversation::new(winc_agent::Session {
+                    id: tab.session_id.clone(),
+                    cwd: worktree.clone(),
+                    title: tab.title,
+                    model: None,
+                    effort: None,
+                    updated_at: None,
+                });
+                conv.loaded = false;
+                conv.system_prompt_sent = true;
+                conv.bot_id = tab.bot_id;
+                conv.order = tab.order;
+                slot.conversations.insert(tab.session_id, conv);
+            }
+        }
+
+        // 选择不干扰当前前台展示的目标后端槽位。
+        let slot: &mut Panel = if target_root_panel.backend == backend {
+            target_root_panel
+        } else {
+            target_root_panel
+                .parked_backends
+                .entry(backend)
+                .or_insert_with(|| {
+                    let mut p = Panel::new();
+                    p.backend = backend;
+                    p.root = Some(worktree.clone());
+                    p.workspace_root = Some(worktree.clone());
+                    p.selected_worktree = Some(worktree.clone());
+                    p.standalone = false;
+                    p.shown = true;
+                    p.auto_create_session = false;
+                    Box::new(p)
+                })
+                .as_mut()
+        };
+        let (dispatch_permissions, dispatch_skip_permissions) = permissions
+            .as_deref()
+            .map(parse_dispatch_permissions)
+            .unwrap_or((None, None));
+        slot.pending_session_order = Some(next_global_session_order());
+        slot.dispatch_queue.push_back(PendingDispatch {
+            dispatch_id,
+            title,
+            brief,
+            model,
+            effort,
+            permissions: dispatch_permissions,
+            skip_permissions: dispatch_skip_permissions,
+        });
+
+        let needs_connect = slot.provider.is_none() && !winc_backend::is_remote(&worktree);
+        if needs_connect && let Some(proxy) = self.link.proxy.clone() {
+            slot.root = Some(worktree.clone());
+            slot.workspace_root = Some(worktree.clone());
+            slot.selected_worktree = Some(worktree.clone());
+            slot.standalone = false;
+            slot.permissions = self.state.agent_permissions;
+            slot.apply_saved_preferences(&self.state);
+            let executable = self.config.agent_executable.as_deref().map(PathBuf::from);
+            let shell = self.format.formatter.shell().clone();
+            let resolve_path = move || {
+                shell.resolve();
+                shell.path_now()
+            };
+            let wake_proxy = proxy.clone();
+            let wake = move || {
+                let _ = wake_proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
+            };
+            let skip_permissions = slot.backend == Backend::Antigravity
+                && dispatch_skip_permissions.unwrap_or(slot.antigravity_skip_permissions);
+            if let Ok(provider) = slot.backend.connect_pooled(
+                worktree,
+                executable,
+                resolve_path,
+                skip_permissions,
+                wake,
+            ) {
+                slot.provider = Some(provider);
+                slot.connection = Connection::Connecting;
+                slot.connecting_since = Some(Instant::now());
+                slot.error = None;
+            }
+        } else if slot.connection == Connection::Ready && slot.opening.is_none() {
+            slot.dispatch_opening = true;
+            slot.new_conversation(false);
+        }
+        self.request_redraw();
+    }
+
+    /// 供反转控制外壳关闭指定工作树下的单个会话标签。
+    pub(in crate::app) fn close_shell_session(
+        &mut self,
+        worktree: PathBuf,
+        backend_key: &str,
+        session_id: &str,
+    ) {
+        let backend = backend_from_key(backend_key);
+        let is_current = self
+            .agent
+            .as_ref()
+            .is_some_and(|p| p.workspace_root.as_ref() == Some(&worktree));
+        if is_current {
+            let neighbor = self
+                .agent
+                .as_mut()
+                .and_then(|panel| panel.remove_session_tab(backend, session_id));
+            if let Some((next_backend, next_id)) = neighbor {
+                self.choose_agent_backend(next_backend);
+                if let Some(panel) = &mut self.agent {
+                    panel.choose(next_id);
+                }
+                self.sync_antigravity_permission_pool_for_selected();
+            }
+            self.request_redraw();
+            return;
+        }
+        if let Some(ctx) = self.worktree_agents.get_mut(&worktree)
+            && let Some(panel) = ctx.primary.as_mut()
+        {
+            let _ = panel.remove_session_tab(backend, session_id);
+            self.request_redraw();
+        }
+    }
+
+    /// 收集所有工作树（当前挂载与已停放）下原生 `winc-agent` 的会话摘要，供左侧导航栏只读展示。
+    pub(in crate::app) fn collect_shell_agent_sessions(
+        &self,
+    ) -> Vec<crate::shell::ShellAgentSession> {
+        let mut out = Vec::new();
+        let push_panel = |panel: &Panel,
+                          wt: &Path,
+                          is_active_ws: bool,
+                          out: &mut Vec<crate::shell::ShellAgentSession>| {
+            for item in panel.session_tabs() {
+                out.push(crate::shell::ShellAgentSession {
+                    bot_id: item.bot_id,
+                    dispatch_id: item.dispatch_id,
+                    worktree: wt.to_path_buf(),
+                    backend_key: item.backend.key(),
+                    id: item.id,
+                    title: item.title,
+                    active: is_active_ws && item.active,
+                    selected_in_worktree: item.active,
+                    running: item.running,
+                    waiting: item.waiting,
+                    failed: item.failed,
+                    error_code: item.error_code,
+                    retry_at: item.retry_at,
+                    completed_at: item.completed_at,
+                    order: item.order,
+                });
+            }
+        };
+        if let Some(panel) = self.agent.as_deref()
+            && let Some(wt) = panel.workspace_root.as_deref()
+        {
+            push_panel(panel, wt, true, &mut out);
+        }
+        for (wt, ctx) in &self.worktree_agents {
+            if let Some(panel) = ctx.primary.as_deref() {
+                push_panel(panel, wt, false, &mut out);
+            }
+        }
+        out
+    }
+
+    /// 收集当前已挂载与停放后端上报的账号额度窗口，按后端去重供底部状态栏与浮窗展示。
+    pub(in crate::app) fn collect_shell_agent_quotas(&self) -> Vec<crate::shell::ShellAgentQuota> {
+        let now = unix_now();
+        let mut by_backend: std::collections::BTreeMap<
+            &'static str,
+            crate::shell::ShellAgentQuota,
+        > = std::collections::BTreeMap::new();
+        let mut push_panel = |panel: &Panel| {
+            let key = panel.backend.key();
+            let has_limits = !panel.rate_limits.is_empty();
+            let tier = panel.account_tier.clone();
+            let windows: Vec<crate::shell::ShellAgentQuotaWindow> = panel
+                .rate_limits
+                .iter()
+                .map(|w| crate::shell::ShellAgentQuotaWindow {
+                    minutes: w.minutes,
+                    remaining: w.remaining,
+                    resets_at: w.resets_at,
+                })
+                .collect();
+            by_backend
+                .entry(key)
+                .and_modify(|existing| {
+                    if has_limits
+                        && should_replace_quota_windows(&existing.windows, &windows, now)
+                    {
+                        existing.windows = windows.clone();
+                    }
+                    if existing.tier.is_none() && tier.is_some() {
+                        existing.tier = tier.clone();
+                    }
+                })
+                .or_insert(crate::shell::ShellAgentQuota {
+                    backend_key: key,
+                    tier,
+                    windows,
+                });
+        };
+        if let Some(panel) = self.agent.as_deref() {
+            push_panel(panel);
+            for parked in panel.parked_backends.values() {
+                push_panel(parked);
+            }
+        }
+        for ctx in self.worktree_agents.values() {
+            if let Some(panel) = ctx.primary.as_deref() {
+                push_panel(panel);
+                for parked in panel.parked_backends.values() {
+                    push_panel(parked);
+                }
+            }
+        }
+        by_backend.into_values().collect()
+    }
+
+    fn start_new_session_with_backend(
+        &mut self,
+        backend: Backend,
+        system_prompt: Option<String>,
+        bot_id: Option<String>,
+    ) {
+        self.choose_agent_backend(backend);
+        if let Some(panel) = &mut self.agent {
+            // 每个后端只有一个新建请求槽，不能用下一次点击覆盖在途会话的归属与提示词。
+            if panel.opening.is_some_and(|opening| opening.is_new) || panel.pending_new_session {
+                return;
+            }
+            panel.client_picker_open = false;
+            panel.pending_retry = None;
+            panel.selected = None;
+            panel.pending_session_order = Some(next_global_session_order());
+            panel.pending_bot_id = bot_id;
+            panel.pending_system_prompt = system_prompt;
+            panel.pending_new_session = true;
+            panel.show_tab(Tab::Chat);
+            if panel.connection == Connection::Ready && panel.opening.is_none() {
+                panel.pending_new_session = false;
+                panel.new_conversation(false);
+            }
+        }
+        self.focus = Focus::Agent;
+        self.request_redraw();
+    }
+
     fn connect_agent(&mut self) {
         self.persist_agent_preferences();
-        let workspace_root = self
-            .editor
-            .workspace
-            .as_ref()
-            .map(|workspace| workspace.root.clone());
+        // ADE 模式下以 panel.workspace_root 为准，绝不误用尚未切换完的 self.editor.workspace。
+        let workspace_root = if self.shell.is_some() {
+            self.agent
+                .as_ref()
+                .and_then(|p| p.workspace_root.clone())
+                .or_else(|| self.editor.workspace.as_ref().map(|w| w.root.clone()))
+        } else {
+            self.editor
+                .workspace
+                .as_ref()
+                .map(|workspace| workspace.root.clone())
+        };
         let standalone = workspace_root.is_none();
         let executable = self.config.agent_executable.as_deref().map(PathBuf::from);
         let known_git_root = self.git.root.clone();
@@ -706,28 +1533,27 @@ impl App {
             let wake = move || {
                 let _ = proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
             };
-            let harness_proxy = self.link.proxy.clone();
-            let harness_wake: Option<harness::HarnessWake> = harness_proxy.map(|proxy| {
-                let cb: harness::HarnessWake = std::sync::Arc::new(move || {
-                    let _ = proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
-                });
-                cb
-            });
-            panel.set_harness(std::sync::Arc::clone(&self.harness), harness_wake);
             let resolve_path = move || {
                 shell.resolve();
                 shell.path_now()
             };
             let skip_permissions =
-                panel.backend == Backend::Antigravity && panel.antigravity_skip_permissions;
-            let connection = panel.backend.connect_with_path(
-                root,
-                standalone,
-                executable,
-                resolve_path,
-                skip_permissions,
-                wake,
-            );
+                panel.backend == Backend::Antigravity && panel.current_skip_permissions();
+            panel.antigravity_skip_permissions = skip_permissions;
+            let connection = if self.shell.is_some() && !standalone {
+                panel
+                    .backend
+                    .connect_pooled(root, executable, resolve_path, skip_permissions, wake)
+            } else {
+                panel.backend.connect_with_path(
+                    root,
+                    standalone,
+                    executable,
+                    resolve_path,
+                    skip_permissions,
+                    wake,
+                )
+            };
             match connection {
                 Ok(provider) => {
                     panel.provider = Some(provider);
@@ -756,6 +1582,104 @@ impl App {
         self.request_redraw();
     }
 
+    /// 切换 Antigravity `skip_permissions` 进程池时仅重绑 `provider` 并重置当前目标会话的 `loaded`，
+    /// 保留 `catalog` 以及其他标签页的 `loaded`、`transcript`、`draft`、`queue` 与 `pending_restore` 状态。
+    ///
+    /// 说明：受限于当前单 `Panel` 单 `provider` 架构，新连接仍会绑定到目标池键
+    /// `(Backend::Antigravity, skip_permissions, executable)`，但不会粗暴清空无关会话状态。
+    pub(super) fn toggle_antigravity_skip_permissions(&mut self) {
+        let Some(panel) = &mut self.agent else {
+            return;
+        };
+        if panel.backend != Backend::Antigravity {
+            return;
+        }
+        let skip_permissions = !panel.current_skip_permissions();
+        if let Some(session) = panel.selected.clone()
+            && let Some(conv) = panel.conversations.get_mut(&session)
+        {
+            conv.skip_permissions = skip_permissions;
+            panel.update_session_preferences(&session, |prefs| {
+                prefs.skip_permissions = Some(skip_permissions);
+            });
+        }
+        self.persist_agent_preferences();
+        self.rebind_antigravity_pool(skip_permissions);
+    }
+
+    fn pending_antigravity_pool_rebind(&self) -> Option<bool> {
+        let panel = self.agent.as_ref()?;
+        if panel.backend != Backend::Antigravity || panel.provider.is_none() {
+            return None;
+        }
+        let target_skip = panel.current_skip_permissions();
+        (target_skip != panel.antigravity_skip_permissions).then_some(target_skip)
+    }
+
+    fn sync_antigravity_permission_pool_for_selected(&mut self) {
+        let Some(target_skip) = self.pending_antigravity_pool_rebind() else {
+            return;
+        };
+        self.rebind_antigravity_pool(target_skip);
+    }
+
+    fn rebind_antigravity_pool(&mut self, skip_permissions: bool) {
+        let executable = self.config.agent_executable.as_deref().map(PathBuf::from);
+        let shell = self.format.formatter.shell().clone();
+        let Some(proxy) = self.link.proxy.clone() else {
+            return;
+        };
+        let Some((root, standalone)) = self.agent.as_mut().and_then(|panel| {
+            if panel.backend != Backend::Antigravity {
+                return None;
+            }
+            panel.antigravity_skip_permissions = skip_permissions;
+            Some((panel.root.clone(), panel.standalone))
+        }) else {
+            return;
+        };
+        let Some(root) = root else {
+            self.connect_agent();
+            return;
+        };
+        let Some(panel) = &mut self.agent else {
+            return;
+        };
+        panel.prepare_permission_pool_switch();
+        let wake = move || {
+            let _ = proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
+        };
+        let resolve_path = move || {
+            shell.resolve();
+            shell.path_now()
+        };
+        let connection = if self.shell.is_some() && !standalone {
+            panel
+                .backend
+                .connect_pooled(root, executable, resolve_path, skip_permissions, wake)
+        } else {
+            panel.backend.connect_with_path(
+                root,
+                standalone,
+                executable,
+                resolve_path,
+                skip_permissions,
+                wake,
+            )
+        };
+        match connection {
+            Ok(provider) => {
+                panel.finish_permission_pool_switch(provider);
+            }
+            Err(_) => {
+                panel.provider = None;
+                panel.connection = Connection::Unavailable;
+                panel.connecting_since = None;
+                panel.error = Some(failure(panel.backend, Failure::Start));
+            }
+        }
+    }
+
     pub(super) fn agent_timer_tick(&mut self, now: Instant) -> Option<Instant> {
         let parked_wake = self.release_expired_parked_providers(now);
         let pet_wake = self.agent_pet_timer(now);
@@ -772,12 +1696,13 @@ impl App {
     }
 
     fn release_expired_parked_providers(&mut self, now: Instant) -> Option<Instant> {
+        let grace = self.parked_provider_grace();
         for context in self.worktree_agents.values_mut() {
-            context.release_expired_idle_provider(now);
+            context.release_expired_idle_provider_with_grace(now, grace);
         }
         self.worktree_agents
             .values()
-            .filter_map(WorktreeAgentContext::next_provider_release)
+            .filter_map(|ctx| ctx.next_provider_release_with_grace(grace))
             .min()
     }
 
@@ -786,9 +1711,9 @@ impl App {
         let (scrollbar_wake, scrollbar_redraw) = {
             let panel = self.agent.as_mut()?;
             if panel.shown {
-                panel.scrollbar.tick(now, animations_on)
+                panel.tick_scrollbars(now, animations_on)
             } else {
-                panel.scrollbar.hide();
+                panel.hide_all_scrollbars();
                 (None, false)
             }
         };
@@ -801,10 +1726,8 @@ impl App {
         let stall_changed = current_stall != panel.last_stall;
         panel.last_stall = current_stall;
         let stall_wake = panel.next_stall_wake(now, stall_timeout);
-        let quota_wake = if panel.shown
-            && panel.connection == Connection::Ready
-            && panel.backend == Backend::Codex
-        {
+        let quota_wake =
+            if panel.connection == Connection::Ready && panel.backend == Backend::Codex {
             let due = panel.rate_limits_refresh.unwrap_or(now);
             if now >= due {
                 if panel.rate_limits_request.is_none() {
@@ -899,6 +1822,7 @@ impl App {
             panel.shown
                 && (panel.copied.is_some()
                     || panel.scrollbar_animating(now)
+                    || (panel.tab == Tab::History && panel.history_loading())
                     || (panel.tab == Tab::Chat
                         && panel.approval().is_none()
                         && panel.elicitation().is_none()
@@ -920,9 +1844,6 @@ impl App {
     }
 
     fn poll_agent_pane(&mut self, focused: bool) {
-        if let Some(panel) = &mut self.agent {
-            panel.drain_harness_events();
-        }
         if self
             .agent
             .as_ref()
@@ -931,8 +1852,8 @@ impl App {
             self.restore_agent_usage();
             return;
         }
+        let in_shell = self.shell.is_some();
         let animations_on = self.animations_on();
-        let harness_runtime = std::sync::Arc::clone(&self.harness);
         let Some(panel) = &mut self.agent else { return };
         let Some(events) = panel.provider.as_mut().map(|provider| provider.drain()) else {
             return;
@@ -947,16 +1868,12 @@ impl App {
         let mut notices = Vec::new();
         let mut checkpoints = Vec::new();
         let mut ended = Vec::new();
-        let mut learn_snapshots = Vec::new();
         for event in events {
-            let ended_turn = if let Event::TurnEnded(turn, status) = &event
+            if let Event::TurnEnded(turn, _) = &event
                 && panel.follow_up.as_ref() != Some(&turn.session)
             {
                 ended.push(turn.session.clone());
-                Some((turn.clone(), *status))
-            } else {
-                None
-            };
+            }
             notices.extend(panel.completion_notice(&event, focused));
             notices.extend(panel.attention_notice(&event, focused));
             if !panel.shown && matches!(event, Event::Approval(_) | Event::Elicitation(_)) {
@@ -980,17 +1897,6 @@ impl App {
                 touched.extend(editor::reported_files(panel.root.as_deref(), &item.files));
             }
             panel.ingest_event(event, smooth);
-            if let Some((turn, status)) = ended_turn
-                && let Some(conversation) = panel.conversations.get(&turn.session)
-                && let Some(snapshot) =
-                    harness::collect_session_snapshot(panel.backend, conversation, &turn, status)
-            {
-                learn_snapshots.push(snapshot);
-            }
-        }
-        let harness_wake = panel.harness_wake.clone();
-        for snapshot in learn_snapshots {
-            harness::HarnessRuntime::submit_learn(&harness_runtime, snapshot, harness_wake.clone());
         }
         panel.poll_follow_up();
         let queued_sessions: Vec<_> = panel
@@ -1010,6 +1916,20 @@ impl App {
             panel.send_queued(&id, 0, false);
         }
         panel.limit_transcripts();
+        // 同步排空停放后端事件：既支持 ADE 多客户端并行流式输出，也支持后台静默拉取跨客户端历史会话。
+        let mut parked_redraw = false;
+        if in_shell || !panel.parked_backends.is_empty() {
+            for parked in panel.parked_backends.values_mut() {
+                let Some(provider) = parked.provider.as_mut() else {
+                    continue;
+                };
+                for event in provider.drain() {
+                    parked.ingest_event(event, false);
+                    parked_redraw = true;
+                }
+                parked.limit_transcripts();
+            }
+        }
         let shown = panel.shown;
         if !shown
             && !panel.any_active()
@@ -1029,7 +1949,7 @@ impl App {
         for (root, turn) in checkpoints {
             self.capture_agent_checkpoint(root, turn);
         }
-        if shown {
+        if shown || parked_redraw {
             self.request_redraw();
         } else if let Some(name) = hidden_approval {
             self.flash(t!("agent-hidden-approval", name = name));
@@ -1182,7 +2102,7 @@ impl App {
                 let panel = self.agent.as_mut().expect("active agent");
                 panel.field.set_text("");
                 panel.completion = composer::Completion::default();
-                panel.show_tab(Tab::History);
+                self.open_agent_history();
                 true
             }
             "/diff" if rest.is_empty() && panel.current().is_some() => {
@@ -1287,6 +2207,9 @@ impl App {
     }
 
     pub(crate) fn agent_matches_workspace(&self, panel: &Panel) -> bool {
+        if self.shell.is_some() {
+            return !panel.standalone && panel.workspace_root.is_some();
+        }
         match &self.editor.workspace {
             None => panel.standalone,
             Some(workspace) => {
@@ -1388,7 +2311,9 @@ impl App {
             if let Some(panel) = &mut self.agent {
                 let prompt_closed = panel.cancel_workspace_prompt();
                 let overlay_closed = std::mem::take(&mut panel.permissions_open)
-                    || std::mem::take(&mut panel.worktree_open);
+                    || std::mem::take(&mut panel.worktree_open)
+                    || std::mem::take(&mut panel.client_picker_open)
+                    || std::mem::take(&mut panel.usage_popover_open);
                 if prompt_closed || overlay_closed {
                     self.request_redraw();
                 }
@@ -1444,12 +2369,12 @@ impl App {
             }) {
                 match hit {
                     Hit::SetPermissions(mode) => {
-                        panel.permissions = mode;
+                        panel.choose_permissions(mode);
                         self.update_state(move |state| state.agent_permissions = mode);
+                        self.persist_agent_preferences();
                     }
                     Hit::ToggleAntigravitySkipPermissions => {
-                        panel.antigravity_skip_permissions = !panel.antigravity_skip_permissions;
-                        self.connect_agent();
+                        self.toggle_antigravity_skip_permissions();
                     }
                     Hit::SetMode(mode) => {
                         panel.choose_mode(mode);
@@ -1457,6 +2382,32 @@ impl App {
                     }
                     _ => {}
                 }
+            }
+            self.request_redraw();
+            return true;
+        }
+        if panel.usage_popover_open {
+            let inside = panel.usage_popover_rect.contains(x, y)
+                || panel.hits.iter().any(|(rect, hit)| {
+                    matches!(hit, Hit::Compact | Hit::ToggleUsagePopover) && rect.contains(x, y)
+                });
+            if !inside {
+                panel.usage_popover_open = false;
+            }
+        }
+        if panel.client_picker_open {
+            panel.client_picker_open = false;
+            if let Some(backend) = panel.hits.iter().find_map(|(rect, hit)| {
+                if let Hit::NewSessionWithBackend(backend) = hit
+                    && rect.contains(x, y)
+                {
+                    Some(*backend)
+                } else {
+                    None
+                }
+            }) {
+                self.start_new_session_with_backend(backend, None, None);
+                return true;
             }
             self.request_redraw();
             return true;
@@ -1504,16 +2455,60 @@ impl App {
         {
             if !matches!(
                 hit,
-                Hit::HistorySearchFocus | Hit::HistoryRenameFocus | Hit::StartRenameSession(_)
+                Hit::HistorySearchFocus | Hit::HistoryRenameFocus | Hit::StartRenameSession(_, _)
             ) {
                 panel.clear_history_focus();
             }
             match hit {
                 Hit::New => {
-                    if self.agent_project_matches() {
+                    if self.shell.is_some() {
+                        panel.client_picker_open = !panel.client_picker_open;
+                        panel.permissions_open = false;
+                        self.focus = Focus::Agent;
+                    } else if self.agent_project_matches() {
                         let panel = self.agent.as_mut().expect("panel in hit area");
                         panel.pending_retry = None;
                         panel.new_conversation(false);
+                    }
+                }
+                Hit::ToggleUsagePopover => {
+                    panel.usage_popover_open = !panel.usage_popover_open;
+                    panel.client_picker_open = false;
+                    panel.permissions_open = false;
+                }
+                Hit::ToggleClientPicker => {
+                    panel.client_picker_open = !panel.client_picker_open;
+                    panel.permissions_open = false;
+                    self.focus = Focus::Agent;
+                }
+                Hit::NewSessionWithBackend(backend) => {
+                    self.start_new_session_with_backend(backend, None, None);
+                    return true;
+                }
+                Hit::SessionTab(backend, id) => {
+                    if panel.backend != backend {
+                        self.choose_agent_backend(backend);
+                    }
+                    if let Some(panel) = &mut self.agent {
+                        panel.pending_retry = None;
+                        panel.show_tab(Tab::Chat);
+                        if id.starts_with("__pending__:") {
+                            panel.selected = None;
+                        } else {
+                            panel.choose(id);
+                        }
+                    }
+                    self.sync_antigravity_permission_pool_for_selected();
+                    self.focus = Focus::Agent;
+                }
+                Hit::CloseSession(backend, id) => {
+                    let neighbor = panel.remove_session_tab(backend, &id);
+                    if let Some((next_backend, next_id)) = neighbor {
+                        self.choose_agent_backend(next_backend);
+                        if let Some(panel) = &mut self.agent {
+                            panel.choose(next_id);
+                        }
+                        self.sync_antigravity_permission_pool_for_selected();
                     }
                 }
                 Hit::Close => self.toggle_agent(),
@@ -1711,28 +2706,52 @@ impl App {
                 }
                 Hit::Expand(index) => {
                     panel.selection = None;
-                    if let Some(chat) = panel.transcript()
-                        && let Some(card) = chat.card_mut(index)
-                    {
-                        card.expanded = !card.expanded;
-                        card.dirty = true;
-                        if card.expanded && card.is_command_card() {
-                            card.output_follow = true;
+                    if let Some(chat) = panel.transcript() {
+                        let mut reveal_in_box: Option<(TurnKey, f32)> = None;
+                        if let Some(card) = chat.card_mut(index) {
+                            card.expanded = !card.expanded;
+                            card.dirty = true;
+                            if card.expanded && card.is_command_card() {
+                                card.output_follow = true;
+                            }
+                            if card.item.kind == ItemKind::User {
+                                chat.anchor = Some((index, 0.0));
+                            } else if card.expanded
+                                && (card.in_tool_box || card.tool_box_head.is_some())
+                            {
+                                let turn = card.turn.clone();
+                                let rel = index.saturating_sub(chat.first);
+                                let mut top = 0.0_f32;
+                                let row_default = winc_theme::TREE_ROW + winc_theme::BUTTON_GAP;
+                                if let Some(head) = chat
+                                    .cards
+                                    .iter()
+                                    .find(|c| c.turn == turn && c.tool_box_head.is_some())
+                                    && let Some(info) = &head.tool_box_head
+                                {
+                                    for &m in &info.members {
+                                        if m == rel {
+                                            break;
+                                        }
+                                        let h = chat.cards[m].height;
+                                        top += if h > 0.0 { h } else { row_default };
+                                    }
+                                    reveal_in_box = Some((turn, top));
+                                }
+                            }
+                            chat.mark_groups_dirty();
+                            chat.reset_follow_state();
                         }
-                        if card.item.kind == ItemKind::User {
-                            chat.anchor = Some((index, 0.0));
+                        if let Some((turn, top)) = reveal_in_box {
+                            let scroll = chat.tool_box_scrolls.entry(turn).or_default();
+                            scroll.offset = top;
+                            scroll.follow_bottom = false;
                         }
                     }
                 }
-                Hit::ToggleMemory(index) => {
-                    panel.selection = None;
-                    if let Some(chat) = panel.transcript()
-                        && let Some(card) = chat.card_mut(index)
-                        && !card.memories.is_empty()
-                    {
-                        card.memories_expanded = !card.memories_expanded;
-                        card.dirty = true;
-                        chat.anchor = Some((index, 0.0));
+                Hit::ToggleTaskDock => {
+                    if let Some(session) = panel.current_mut() {
+                        session.task_dock_open = !session.task_dock_open;
                     }
                 }
                 Hit::ToggleProcess(index) => {
@@ -1743,6 +2762,7 @@ impl App {
                     {
                         card.process_expanded = Some(!summary.expanded);
                         chat.mark_processes_dirty();
+                        chat.reset_follow_state();
                     }
                 }
                 Hit::DragTableScrollbar(target, scale) => {
@@ -1776,23 +2796,30 @@ impl App {
                     panel.clear_history_filter();
                     self.focus = Focus::Agent;
                 }
+                Hit::HistoryBackendFilter(filter) => {
+                    panel.history_ui.backend_filter = filter;
+                    panel.scroll = 0.0;
+                    if let Some(backend) = filter {
+                        self.fetch_all_agent_histories(Some(backend));
+                    }
+                }
                 Hit::HistoryRenameFocus => {
                     self.focus = Focus::Agent;
                     self.click_field(x, y);
                 }
-                Hit::StartRenameSession(id) => {
-                    panel.start_rename_session(id);
+                Hit::StartRenameSession(backend, id) => {
+                    panel.start_rename_session_for(backend, id);
                     self.focus = Focus::Agent;
                 }
-                Hit::ArchiveSession(id) => {
-                    if panel.pending(&id) {
+                Hit::ArchiveSession(backend, id) => {
+                    if panel.pending_for(backend, &id) {
                         self.flash(t!("agent-archive-busy"));
                     } else {
-                        panel.archive_session(id);
+                        panel.archive_session_for(backend, id);
                     }
                 }
-                Hit::ForkSession(id) => {
-                    panel.fork_session(id);
+                Hit::ForkSession(backend, id) => {
+                    self.fork_agent_history_session(backend, id);
                 }
                 Hit::TogglePermissions => {
                     panel.worktree_open = false;
@@ -1857,10 +2884,15 @@ impl App {
                 Hit::ElicitDecline => panel.respond_elicitation(ElicitationResponse::Decline),
                 Hit::ElicitCancel => panel.respond_elicitation(ElicitationResponse::Cancel),
                 Hit::ChooseBackend(backend) => self.choose_agent_backend(backend),
-                Hit::Show(tab) => panel.show_tab(if panel.tab == tab { Tab::Chat } else { tab }),
-                Hit::ChooseSession(id) => {
-                    panel.pending_retry = None;
-                    panel.choose(id);
+                Hit::Show(tab) => {
+                    if tab == Tab::History && panel.tab != Tab::History {
+                        self.open_agent_history();
+                    } else {
+                        panel.show_tab(if panel.tab == tab { Tab::Chat } else { tab });
+                    }
+                }
+                Hit::ChooseSession(backend, id) => {
+                    self.open_agent_history_session(backend, id);
                 }
                 Hit::ChooseModel(id) => panel.choose_model(id),
                 Hit::ChooseEffort(effort) => panel.choose_effort(effort),
@@ -1881,11 +2913,8 @@ impl App {
             self.persist_agent_preferences();
         } else if y < TOP_BAR_END {
             return false;
-        } else if let Some((card, point, words, paragraphs, section_len)) = panel
-            .text_hits
-            .iter()
-            .find(|hit| hit.rect.contains(x, y))
-            .map(|hit| {
+        } else if let Some((card, point, words, paragraphs, section_len)) =
+            agent_text_hit_at(panel, x, y).map(|hit| {
                 (
                     hit.card,
                     hit.position(x),
@@ -1912,6 +2941,81 @@ impl App {
         }
         self.request_redraw();
         true
+    }
+
+    pub(in crate::app) fn agent_cursor_icon(
+        &self,
+        x: f32,
+        y: f32,
+    ) -> Option<winit::window::CursorIcon> {
+        use winit::window::CursorIcon;
+        let panel = self.agent.as_ref().filter(|p| p.shown)?;
+        if matches!(self.pointer.drag, Drag::AgentText) {
+            return Some(CursorIcon::Text);
+        }
+        if matches!(self.pointer.drag, Drag::AgentTableScrollbar { .. }) {
+            return Some(CursorIcon::Default);
+        }
+        if !panel.rects.body.contains(x, y) {
+            return None;
+        }
+        if self.field_at(x, y).is_some() {
+            return Some(CursorIcon::Text);
+        }
+        if panel.workspace_prompt_open() {
+            let on_btn = panel.hits.iter().any(|(rect, hit)| {
+                rect.contains(x, y)
+                    && matches!(
+                        hit,
+                        Hit::SelectWorktree(_)
+                            | Hit::WorkspacePromptConfirm
+                            | Hit::WorkspacePromptCancel
+                    )
+            });
+            return Some(if on_btn {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            });
+        }
+        if panel.client_picker_open {
+            let on_btn = panel.hits.iter().any(|(rect, hit)| {
+                rect.contains(x, y) && matches!(hit, Hit::NewSessionWithBackend(_))
+            });
+            return Some(if on_btn {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            });
+        }
+        if panel.worktree_open {
+            let on_btn = panel.hits.iter().any(|(rect, hit)| {
+                rect.contains(x, y) && matches!(hit, Hit::SelectWorktree(_) | Hit::CreateWorktree)
+            });
+            return Some(if on_btn {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            });
+        }
+        if let Some(hit) = panel
+            .hits
+            .iter()
+            .find_map(|(rect, hit)| rect.contains(x, y).then_some(hit))
+        {
+            return Some(match hit {
+                Hit::HistorySearchFocus | Hit::HistoryRenameFocus | Hit::ElicitFocusField(_) => {
+                    CursorIcon::Text
+                }
+                Hit::DragTableScrollbar(..) | Hit::SetPermissions(_) => CursorIcon::Default,
+                Hit::TogglePermissions if panel.permissions_open => CursorIcon::Default,
+                _ => CursorIcon::Pointer,
+            });
+        }
+        if agent_text_hit_at(panel, x, y).is_some() {
+            return Some(CursorIcon::Text);
+        }
+        Some(CursorIcon::Default)
     }
 
     pub(in crate::app) fn drag_agent_text(&mut self, x: f32, y: f32) {
@@ -1980,12 +3084,28 @@ impl App {
 
     pub(in crate::app) fn sync_agent_preferences(&mut self) {
         let sync_panel = |panel: &mut Panel, state: &winc_config::State| {
-            if !panel.preferences_dirty {
-                panel.apply_saved_preferences(state);
+            let saved = panel.saved_preferences.clone();
+            let default_model = panel.default_model.clone();
+            let default_effort = panel.default_effort.clone();
+            let dirty = panel.preferences_dirty;
+            panel.apply_saved_preferences(state);
+            if dirty {
+                panel.saved_preferences = saved;
+                panel.default_model = default_model;
+                panel.default_effort = default_effort;
+                panel.preferences_dirty = true;
             }
             for parked in panel.parked_backends.values_mut() {
-                if !parked.preferences_dirty {
-                    parked.apply_saved_preferences(state);
+                let saved = parked.saved_preferences.clone();
+                let default_model = parked.default_model.clone();
+                let default_effort = parked.default_effort.clone();
+                let dirty = parked.preferences_dirty;
+                parked.apply_saved_preferences(state);
+                if dirty {
+                    parked.saved_preferences = saved;
+                    parked.default_model = default_model;
+                    parked.default_effort = default_effort;
+                    parked.preferences_dirty = true;
                 }
             }
         };
@@ -1996,13 +3116,19 @@ impl App {
 
     pub(in crate::app) fn persist_agent_preferences(&mut self) {
         let mut updates = Vec::new();
+        let mut session_updates = Vec::new();
         let collect =
-            |panel: &mut Panel, updates: &mut Vec<(String, winc_config::AgentPreferences)>| {
+            |panel: &mut Panel,
+             updates: &mut Vec<(String, winc_config::AgentPreferences)>,
+             session_updates: &mut Vec<(String, winc_config::AgentSessionPreferences)>| {
                 if std::mem::take(&mut panel.preferences_dirty) {
                     updates.push((
                         panel.backend.key().to_owned(),
                         panel.saved_preferences.clone(),
                     ));
+                }
+                for (key, prefs) in std::mem::take(&mut panel.dirty_session_preferences) {
+                    session_updates.push((key, prefs));
                 }
                 for parked in panel.parked_backends.values_mut() {
                     if std::mem::take(&mut parked.preferences_dirty) {
@@ -2011,12 +3137,15 @@ impl App {
                             parked.saved_preferences.clone(),
                         ));
                     }
+                    for (key, prefs) in std::mem::take(&mut parked.dirty_session_preferences) {
+                        session_updates.push((key, prefs));
+                    }
                 }
             };
         if let Some(panel) = &mut self.agent {
-            collect(panel, &mut updates);
+            collect(panel, &mut updates, &mut session_updates);
         }
-        if updates.is_empty() {
+        if updates.is_empty() && session_updates.is_empty() {
             return;
         }
         self.update_state(move |state| {
@@ -2026,6 +3155,9 @@ impl App {
                 } else {
                     state.agent_preferences.insert(key, prefs);
                 }
+            }
+            for (key, prefs) in session_updates {
+                state.remember_agent_session_preferences(key, prefs);
             }
         });
         self.sync_agent_preferences();
@@ -2040,7 +3172,7 @@ impl App {
             panel.show_tab(Tab::Chat);
             return;
         }
-        if panel.backend_switch_blocked() {
+        if self.shell.is_none() && panel.backend_switch_blocked() {
             return;
         }
 
@@ -2063,6 +3195,8 @@ impl App {
         next.worktrees = panel.worktrees.clone();
         next.worktree_creating = panel.worktree_creating;
         next.worktree_open = false;
+        next.client_picker_open = false;
+        next.auto_create_session = panel.auto_create_session;
         next.show_tab(Tab::Chat);
         panel.show_tab(Tab::Chat);
         let mut old = std::mem::replace(panel, next);
@@ -2087,6 +3221,220 @@ impl App {
             self.poll_agent();
         }
         self.request_redraw();
+    }
+
+    /// 打开历史会话视图，并并行刷新/后台探测当前工作区下所有可用客户端的历史记录。
+    pub(super) fn open_agent_history(&mut self) {
+        if let Some(panel) = self.agent.as_mut() {
+            panel.show_tab(Tab::History);
+        }
+        self.fetch_all_agent_histories(None);
+        self.request_redraw();
+    }
+
+    /// 在后台静默连接当前工作区下尚未连接的客户端并拉取第一页历史会话（未安装或连接失败时静默跳过）。
+    fn fetch_all_agent_histories(&mut self, retry_backend: Option<Backend>) {
+        let Some(panel) = self.agent.as_ref() else {
+            return;
+        };
+        let active_backend = panel.backend;
+        let standalone = panel.standalone;
+        let workspace_root = panel.workspace_root.clone();
+        let selected_worktree = panel.selected_worktree.clone();
+        let git_repo = panel.git_repo.clone();
+        let worktrees = panel.worktrees.clone();
+        let active_root = panel.root.clone();
+        let shown = panel.shown;
+        let width = panel.width;
+        let maximized = panel.maximized;
+        let rects = panel.rects;
+        let plan_only = panel.plan_only;
+        let auto_create_session = false;
+        let executable = self.config.agent_executable.as_deref().map(PathBuf::from);
+        let permissions = self.state.agent_permissions;
+        let in_shell = self.shell.is_some();
+
+        for backend in Backend::ALL {
+            if backend == active_backend {
+                if retry_backend == Some(backend)
+                    && let Some(panel) = self.agent.as_mut()
+                    && panel.connection == Connection::Ready
+                {
+                    panel.refresh_history();
+                }
+                continue;
+            }
+            let standalone_dir = match backend {
+                Backend::Codex => "codex-chat",
+                Backend::Claude => "claude-chat",
+                Backend::Antigravity => "antigravity-chat",
+                Backend::OpenCode => "opencode-chat",
+            };
+            let target_root = if standalone {
+                winc_config::config_path().map(|path| path.with_file_name(standalone_dir))
+            } else {
+                selected_worktree
+                    .clone()
+                    .or_else(|| workspace_root.clone())
+                    .or_else(|| active_root.clone())
+            };
+            let Some(root) = target_root else {
+                continue;
+            };
+            if winc_backend::is_remote(&root) {
+                continue;
+            }
+            let Some(panel) = self.agent.as_mut() else {
+                return;
+            };
+            let existing_matches = panel.parked_backends.get(&backend).is_some_and(|parked| {
+                parked.standalone == standalone
+                    && parked
+                        .root
+                        .as_ref()
+                        .is_some_and(|r| r == &root || winc_editor::same_folder(r, &root))
+            });
+            if existing_matches {
+                let parked = panel.parked_backends.get_mut(&backend).expect("checked");
+                if parked.connection == Connection::Ready {
+                    parked.refresh_history();
+                    continue;
+                }
+                if parked.provider.is_some() || parked.connection == Connection::Connecting {
+                    continue;
+                }
+                if parked.history_probe_failed && retry_backend != Some(backend) {
+                    continue;
+                }
+            }
+            let Some(proxy) = self.link.proxy.clone() else {
+                continue;
+            };
+            let parked = panel.parked_backends.entry(backend).or_insert_with(|| {
+                let mut next = Box::new(Panel::new());
+                next.backend = backend;
+                next
+            });
+            if !existing_matches {
+                parked.catalog = Catalog::default();
+                parked.conversations.clear();
+                parked.selected = None;
+                parked.opening = None;
+            }
+            parked.backend = backend;
+            parked.root = Some(root.clone());
+            parked.workspace_root = workspace_root.clone();
+            parked.git_repo = git_repo.clone();
+            parked.selected_worktree = selected_worktree.clone();
+            parked.worktrees = worktrees.clone();
+            parked.standalone = standalone;
+            parked.shown = shown;
+            parked.width = width;
+            parked.maximized = maximized;
+            parked.rects = rects;
+            parked.plan_only = plan_only;
+            parked.permissions = permissions;
+            parked.auto_create_session = auto_create_session;
+            parked.pending_new_session = false;
+            parked.accepts_images = backend == Backend::Codex;
+            parked.apply_saved_preferences(&self.state);
+            parked.history_probe_failed = false;
+            parked.error = None;
+
+            let shell = self.format.formatter.shell().clone();
+            let wake_proxy = proxy.clone();
+            let wake = move || {
+                let _ = wake_proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
+            };
+            let resolve_path = move || {
+                shell.resolve();
+                shell.path_now()
+            };
+            let skip_permissions =
+                backend == Backend::Antigravity && parked.current_skip_permissions();
+            parked.antigravity_skip_permissions = skip_permissions;
+            let connection = if in_shell && !standalone {
+                backend.connect_pooled(
+                    root,
+                    executable.clone(),
+                    resolve_path,
+                    skip_permissions,
+                    wake,
+                )
+            } else {
+                backend.connect_with_path(
+                    root,
+                    standalone,
+                    executable.clone(),
+                    resolve_path,
+                    skip_permissions,
+                    wake,
+                )
+            };
+            match connection {
+                Ok(provider) => {
+                    parked.provider = Some(provider);
+                    parked.connection = Connection::Connecting;
+                    parked.connecting_since = Some(Instant::now());
+                }
+                Err(_) => {
+                    parked.provider = None;
+                    parked.connection = Connection::Unavailable;
+                    parked.history_probe_failed = true;
+                }
+            }
+        }
+    }
+
+    /// 从合并历史列表中打开指定客户端的历史会话（若属于其他客户端，先切换后端再恢复）。
+    pub(super) fn open_agent_history_session(&mut self, backend: Backend, id: String) {
+        let need_switch = self
+            .agent
+            .as_ref()
+            .is_some_and(|panel| panel.backend != backend);
+        if need_switch {
+            self.choose_agent_backend(backend);
+            if self
+                .agent
+                .as_ref()
+                .is_none_or(|panel| panel.backend != backend)
+            {
+                return;
+            }
+        }
+        if let Some(panel) = self.agent.as_mut() {
+            panel.pending_retry = None;
+            panel.pending_new_session = false;
+            panel.clear_history_focus();
+            panel.show_tab(Tab::Chat);
+            if panel.connection != Connection::Ready {
+                panel.selected = Some(id);
+            } else {
+                panel.choose(id);
+            }
+        }
+        self.sync_antigravity_permission_pool_for_selected();
+    }
+
+    /// 从合并历史列表中分叉指定客户端的历史会话（若属于其他客户端，先切换后端再分叉）。
+    fn fork_agent_history_session(&mut self, backend: Backend, id: String) {
+        let need_switch = self
+            .agent
+            .as_ref()
+            .is_some_and(|panel| panel.backend != backend);
+        if need_switch {
+            self.choose_agent_backend(backend);
+            if self
+                .agent
+                .as_ref()
+                .is_none_or(|panel| panel.backend != backend)
+            {
+                return;
+            }
+        }
+        if let Some(panel) = self.agent.as_mut() {
+            panel.fork_session(id);
+        }
     }
 
     pub(super) fn refresh_agent_worktrees(&mut self) {
@@ -2260,6 +3608,82 @@ impl App {
 /// `state.json` 里一个 Agent 会话的键：Agent 标识加会话 ID，避免不同后端撞号。
 fn agent_usage_key(backend: Backend, session: &str) -> String {
     format!("{}:{session}", backend.key())
+}
+
+/// 在 `panel.text_hits` 中查找 `(x, y)` 命中的可选文字片段；
+/// 若未精确命中但位于对话视口内的行间细缝或行尾/边框内侧空白，则吸附到同行最近片段。
+fn agent_text_hit_at(panel: &Panel, x: f32, y: f32) -> Option<&TextHit> {
+    if let Some(hit) = panel.text_hits.iter().find(|hit| hit.rect.contains(x, y)) {
+        return Some(hit);
+    }
+    if !panel.viewport.contains(x, y) {
+        return None;
+    }
+    let h_dist = |rect: Rect| (rect.x - x).max(x - rect.right()).max(0.0);
+    let v_dist = |rect: Rect| (rect.y - y).max(y - rect.bottom()).max(0.0);
+    panel
+        .text_hits
+        .iter()
+        .filter(|hit| v_dist(hit.rect) <= 4.0 && h_dist(hit.rect) <= 18.0)
+        .min_by(|a, b| {
+            v_dist(a.rect)
+                .total_cmp(&v_dist(b.rect))
+                .then_with(|| h_dist(a.rect).total_cmp(&h_dist(b.rect)))
+        })
+}
+
+/// 判断新上报的面板额度窗口是否应该替换已收集的同一后端额度窗口：
+/// - 优先保留包含未过期窗口的集合（避免停放面板的过期 `0%` 覆盖新窗口）；
+/// - 按 5h 窗口（否则全局最大 `resets_at`）比较重置周期，更新的周期优先；
+/// - 同一周期内取最低剩余百分比（更接近最新消耗），并列时取窗口数量更多者。
+fn should_replace_quota_windows(
+    existing: &[crate::shell::ShellAgentQuotaWindow],
+    candidate: &[crate::shell::ShellAgentQuotaWindow],
+    now: u64,
+) -> bool {
+    if candidate.is_empty() {
+        return false;
+    }
+    if existing.is_empty() {
+        return true;
+    }
+    let is_expired =
+        |w: &crate::shell::ShellAgentQuotaWindow| w.remaining <= 0.0 && w.resets_at.is_some_and(|ts| ts <= now);
+    let existing_active = existing.iter().any(|w| !is_expired(w));
+    let candidate_active = candidate.iter().any(|w| !is_expired(w));
+    if candidate_active != existing_active {
+        return candidate_active;
+    }
+
+    let period_reset = |windows: &[crate::shell::ShellAgentQuotaWindow]| {
+        windows
+            .iter()
+            .filter(|w| w.minutes == 300)
+            .filter_map(|w| w.resets_at)
+            .max()
+            .or_else(|| windows.iter().filter_map(|w| w.resets_at).max())
+    };
+    if let (Some(old_reset), Some(new_reset)) = (period_reset(existing), period_reset(candidate))
+        && old_reset != new_reset
+    {
+        return new_reset > old_reset;
+    }
+
+    let min_remaining = |windows: &[crate::shell::ShellAgentQuotaWindow]| {
+        windows
+            .iter()
+            .filter(|w| !is_expired(w))
+            .map(|w| w.remaining)
+            .reduce(f64::min)
+            .or_else(|| windows.iter().map(|w| w.remaining).reduce(f64::min))
+    };
+    match (min_remaining(existing), min_remaining(candidate)) {
+        (None, Some(_)) => true,
+        (Some(old), Some(new)) => {
+            new < old || (new == old && candidate.len() > existing.len())
+        }
+        _ => false,
+    }
 }
 
 /// 当前时间的 Unix 秒数，用于判断 token 用量条目的新旧。

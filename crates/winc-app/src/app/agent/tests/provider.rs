@@ -82,8 +82,10 @@ fn reconnect_resume_failure_falls_back_to_a_new_session() {
         title: "Old session".into(),
         model: None,
         effort: None,
+        updated_at: None,
     });
     conversation.loaded = false;
+    conversation.order = 42;
     panel.conversations.insert("old".into(), conversation);
     panel.selected = Some("old".into());
 
@@ -106,6 +108,11 @@ fn reconnect_resume_failure_falls_back_to_a_new_session() {
     assert!(panel.error.is_none());
     assert!(matches!(panel.connection, Connection::Ready));
     assert_eq!(panel.selected, None);
+    assert!(
+        !panel.conversations.contains_key("old"),
+        "dead empty stub should be removed in place when auto-resume fails"
+    );
+    assert_eq!(panel.pending_session_order, Some(42));
     assert!(
         commands.borrow().iter().any(|(id, command)| {
             *id == opening.request && matches!(command, Command::NewSession)
@@ -399,6 +406,7 @@ fn acp_preferences_save_per_agent_and_restore_on_new_session() {
             title: String::new(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -493,6 +501,7 @@ fn acp_preferences_save_per_agent_and_restore_on_new_session() {
             title: String::new(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -569,6 +578,7 @@ fn acp_preferences_save_per_agent_and_restore_on_new_session() {
             title: "Past".into(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -611,6 +621,7 @@ fn acp_preferences_save_per_agent_and_restore_on_new_session() {
             title: String::new(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -701,6 +712,7 @@ fn antigravity_discovers_and_opens_historical_sessions() {
             title: String::new(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -713,6 +725,7 @@ fn antigravity_discovers_and_opens_historical_sessions() {
             title: "Saved Antigravity Chat".into(),
             model: None,
             effort: None,
+            updated_at: None,
         }],
         None,
     ));
@@ -728,7 +741,7 @@ fn antigravity_discovers_and_opens_historical_sessions() {
         .unwrap()
         .hits
         .iter()
-        .find_map(|(r, h)| matches!(h, Hit::ChooseSession(id) if id == "past-1").then_some(*r))
+        .find_map(|(r, h)| matches!(h, Hit::ChooseSession(_, id) if id == "past-1").then_some(*r))
         .unwrap();
     assert!(app.agent_click(row.x + row.w / 2.0, row.y + row.h / 2.0));
 
@@ -744,6 +757,7 @@ fn antigravity_discovers_and_opens_historical_sessions() {
             title: String::new(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         vec![winc_agent::Turn {
             key: turn,
@@ -1040,6 +1054,7 @@ fn renders_streamed_code_and_exposes_approval_actions() {
             title: "Sample".into(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -1331,7 +1346,10 @@ fn stall_state_detects_idle_turn_respects_config_and_ignores_pending_approval() 
     }));
     let after_approval = panel.current().unwrap().last_activity.unwrap();
     assert_eq!(
-        panel.stall_state(after_approval + limit + Duration::from_secs(60), Some(limit)),
+        panel.stall_state(
+            after_approval + limit + Duration::from_secs(60),
+            Some(limit)
+        ),
         None
     );
 
@@ -1417,7 +1435,9 @@ fn force_reconnect_auto_retries_stalled_turn_without_output() {
     let resume_id = next_commands
         .borrow()
         .iter()
-        .find_map(|(id, cmd)| matches!(cmd, Command::Resume(s) if s == &turn.session).then_some(*id))
+        .find_map(|(id, cmd)| {
+            matches!(cmd, Command::Resume(s) if s == &turn.session).then_some(*id)
+        })
         .expect("reconnect should resume active session");
     let models_id = next_commands
         .borrow()
@@ -1433,6 +1453,7 @@ fn force_reconnect_auto_retries_stalled_turn_without_output() {
             title: "Session".into(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -1488,7 +1509,9 @@ fn force_reconnect_restores_draft_without_auto_sending_after_partial_output() {
     let resume_id = next_commands
         .borrow()
         .iter()
-        .find_map(|(id, cmd)| matches!(cmd, Command::Resume(s) if s == &turn.session).then_some(*id))
+        .find_map(|(id, cmd)| {
+            matches!(cmd, Command::Resume(s) if s == &turn.session).then_some(*id)
+        })
         .expect("reconnect should resume active session");
     let models_id = next_commands
         .borrow()
@@ -1504,6 +1527,7 @@ fn force_reconnect_restores_draft_without_auto_sending_after_partial_output() {
             title: "Session".into(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -1543,4 +1567,1235 @@ fn status_bar_switches_to_force_retry_button_when_stalled() {
             .any(|(_, hit)| matches!(hit, Hit::ForceReconnect))
     );
     assert!(!panel.hits.iter().any(|(_, hit)| matches!(hit, Hit::Stop)));
+}
+
+#[test]
+fn stall_state_relaxes_idle_timeout_while_tool_is_active() {
+    assert_eq!(
+        effective_idle_timeout(Duration::from_secs(180), false),
+        Duration::from_secs(180)
+    );
+    assert_eq!(
+        effective_idle_timeout(Duration::from_secs(180), true),
+        ACTIVE_TOOL_IDLE_MIN_TIMEOUT
+    );
+    assert_eq!(
+        effective_idle_timeout(Duration::from_secs(600), true),
+        Duration::from_secs(1200)
+    );
+    assert_eq!(
+        effective_idle_timeout(Duration::from_secs(1200), true),
+        ACTIVE_TOOL_IDLE_MAX_TIMEOUT
+    );
+    assert_eq!(
+        effective_idle_timeout(Duration::from_secs(2400), true),
+        Duration::from_secs(2400)
+    );
+
+    let (mut app, turn) = test_panel(0);
+    let panel = app.agent.as_mut().unwrap();
+    panel.event(Event::TurnStarted(None, turn.clone()));
+    let base = Duration::from_secs(180);
+    let started = panel.current().unwrap().last_activity.unwrap();
+    assert!(!panel.current().unwrap().has_active_tool());
+    assert_eq!(panel.next_stall_wake(started, Some(base)), Some(started + base));
+    assert_eq!(panel.stall_state(started + base, Some(base)), Some(StallReason::Idle));
+
+    let cmd = Item {
+        id: "cmd-1".into(),
+        kind: ItemKind::Command,
+        text: "cargo test --workspace".into(),
+        output: String::new(),
+        files: Vec::new(),
+        file_stats: Vec::new(),
+        status: "in_progress".into(),
+        cwd: None,
+        exit_code: None,
+        duration_ms: None,
+    };
+    panel.event(Event::Item(turn.clone(), cmd.clone(), false));
+    let tool_started = panel.current().unwrap().last_activity.unwrap();
+    assert!(panel.current().unwrap().has_active_tool());
+    assert_eq!(panel.stall_state(tool_started + base, Some(base)), None);
+    assert_eq!(
+        panel.stall_state(
+            tool_started + ACTIVE_TOOL_IDLE_MIN_TIMEOUT - Duration::from_secs(1),
+            Some(base)
+        ),
+        None
+    );
+    assert_eq!(
+        panel.next_stall_wake(tool_started, Some(base)),
+        Some(tool_started + ACTIVE_TOOL_IDLE_MIN_TIMEOUT)
+    );
+    assert_eq!(
+        panel.stall_state(tool_started + ACTIVE_TOOL_IDLE_MIN_TIMEOUT, Some(base)),
+        Some(StallReason::Idle)
+    );
+    assert_eq!(
+        panel.stall_state(tool_started + ACTIVE_TOOL_IDLE_MIN_TIMEOUT, None),
+        None
+    );
+
+    // 工具完成后恢复按基础阈值判定静默。
+    let mut cmd_done = cmd;
+    cmd_done.status = "completed".into();
+    panel.event(Event::Item(turn, cmd_done, true));
+    let finished = panel.current().unwrap().last_activity.unwrap();
+    assert!(!panel.current().unwrap().has_active_tool());
+    assert_eq!(
+        panel.next_stall_wake(finished, Some(base)),
+        Some(finished + base)
+    );
+    assert_eq!(
+        panel.stall_state(finished + base, Some(base)),
+        Some(StallReason::Idle)
+    );
+}
+
+#[test]
+fn force_reconnect_does_not_auto_send_with_active_tool() {
+    let (mut app, turn) = test_panel(0);
+    let (provider, commands, _) = RecordingProvider::new();
+    let panel = app.agent.as_mut().unwrap();
+    panel.provider = Some(Box::new(provider));
+    panel.field.set_text("Run long build");
+    panel.send();
+    let send_id = commands
+        .borrow()
+        .iter()
+        .find_map(|(id, cmd)| matches!(cmd, Command::Send { .. }).then_some(*id))
+        .expect("initial send");
+    panel.event(Event::TurnStarted(Some(send_id), turn.clone()));
+    panel.event(Event::Item(
+        turn,
+        Item {
+            id: "cmd-long".into(),
+            kind: ItemKind::Command,
+            text: "cargo build --release".into(),
+            output: String::new(),
+            files: Vec::new(),
+            file_stats: Vec::new(),
+            status: "in_progress".into(),
+            cwd: None,
+            exit_code: None,
+            duration_ms: None,
+        },
+        false,
+    ));
+    // 即使标记为尚无文本输出，只要存在活跃工具调用也不应自动重发。
+    panel.current_mut().unwrap().turn_has_output = false;
+
+    panel.prepare_force_reconnect();
+    assert!(panel.pending_retry.as_ref().is_some_and(|r| !r.auto_send));
+}
+
+#[test]
+fn restore_shell_tabs_populates_stubs_and_resumes_active_on_ready() {
+    struct TestShell;
+    impl crate::shell::ShellHost for TestShell {}
+
+    let (mut app, _) = test_panel(0);
+    app.shell = Some(Box::new(TestShell));
+    app.config.agent_enabled = Some(true);
+    app.config.agent_executable = Some("winc-nonexistent-test-cli".to_owned());
+    let worktree = app
+        .agent
+        .as_ref()
+        .and_then(|p| p.root.clone())
+        .unwrap_or_else(|| PathBuf::from("/workspace"));
+    if let Some(panel) = app.agent.as_mut() {
+        panel.root = None;
+        panel.workspace_root = None;
+        panel.selected_worktree = None;
+        panel.conversations.clear();
+        panel.parked_backends.clear();
+        panel.selected = None;
+        panel.provider = None;
+        panel.connection = Connection::Unavailable;
+    }
+
+    app.restore_shell_tabs(
+        worktree.clone(),
+        vec![
+            crate::shell::ShellSavedTab {
+                bot_id: Some("bot-a".into()),
+                backend_key: "codex".to_owned(),
+                session_id: "codex-real-1".to_owned(),
+                title: "Restored Codex".to_owned(),
+                active: true,
+                order: 10,
+            },
+            crate::shell::ShellSavedTab {
+                bot_id: None,
+                backend_key: "claude".to_owned(),
+                session_id: "claude-real-2".to_owned(),
+                title: "Restored Claude".to_owned(),
+                active: false,
+                order: 20,
+            },
+        ],
+    );
+    let tabs = app.collect_shell_agent_sessions();
+    assert!(tabs.iter().all(|tab| tab.completed_at.is_none()));
+    assert_eq!(
+        tabs.iter()
+            .find(|s| s.id == "codex-real-1")
+            .unwrap()
+            .bot_id
+            .as_deref(),
+        Some("bot-a")
+    );
+    assert!(
+        tabs.iter()
+            .find(|s| s.id == "claude-real-2")
+            .unwrap()
+            .bot_id
+            .is_none()
+    );
+
+    let (provider, commands, _) = RecordingProvider::new();
+    {
+        let panel = app.agent.as_mut().unwrap();
+        assert_eq!(panel.backend, Backend::Codex);
+        assert_eq!(panel.selected.as_deref(), Some("codex-real-1"));
+        assert!(!panel.pending_new_session);
+        let codex_conv = panel.conversations.get("codex-real-1").expect("codex stub");
+        assert!(!codex_conv.loaded);
+        assert_eq!(codex_conv.order, 10);
+        assert_eq!(codex_conv.session.title, "Restored Codex");
+
+        let parked = panel
+            .parked_backends
+            .get(&Backend::Claude)
+            .expect("claude parked panel");
+        let claude_conv = parked
+            .conversations
+            .get("claude-real-2")
+            .expect("claude stub");
+        assert!(!claude_conv.loaded);
+        assert_eq!(claude_conv.order, 20);
+        assert_eq!(claude_conv.session.title, "Restored Claude");
+        assert!(panel::next_global_session_order() > 20);
+
+        panel.provider = Some(Box::new(provider));
+        panel.event(Event::Ready {
+            login_required: false,
+        });
+    }
+
+    assert!(
+        commands
+            .borrow()
+            .iter()
+            .any(|(_, cmd)| matches!(cmd, Command::Resume(id) if id == "codex-real-1")),
+        "Ready after restore_shell_tabs should resume active session ID"
+    );
+}
+
+#[test]
+fn prewarm_loads_inactive_tabs_silently_and_promotes_on_click() {
+    let (provider, commands, _) = RecordingProvider::new();
+    let mut panel = Panel::new();
+    panel.backend = Backend::Codex;
+    panel.connection = Connection::Ready;
+    panel.provider = Some(Box::new(provider));
+    for (id, order) in [("s1", 10), ("s2", 20), ("s3", 30)] {
+        let mut conv = Conversation::new(Session {
+            id: id.into(),
+            cwd: PathBuf::from("/wt"),
+            title: id.into(),
+            model: None,
+            effort: None,
+            updated_at: None,
+        });
+        conv.loaded = false;
+        conv.order = order;
+        panel.conversations.insert(id.into(), conv);
+    }
+    panel.selected = Some("s1".into());
+    let resume_s1 = panel.submit(Command::Resume("s1".into())).unwrap();
+    panel.opening = Some(Opening {
+        request: resume_s1,
+        send: false,
+        is_new: false,
+    });
+
+    // 激活会话 s1 打开后，应自动静默预热 s3、s2（按 order 倒序）。
+    panel.event(Event::SessionOpened(
+        resume_s1,
+        Session {
+            id: "s1".into(),
+            cwd: PathBuf::from("/wt"),
+            title: "s1".into(),
+            model: None,
+            effort: None,
+            updated_at: None,
+        },
+        Vec::new(),
+        None,
+    ));
+    assert_eq!(panel.selected.as_deref(), Some("s1"));
+    assert_eq!(panel.preload_requests.len(), 2);
+    let s3_req = panel
+        .preload_requests
+        .iter()
+        .find_map(|(&req, sid)| (sid == "s3").then_some(req))
+        .expect("s3 preloaded");
+    let s2_req = panel
+        .preload_requests
+        .iter()
+        .find_map(|(&req, sid)| (sid == "s2").then_some(req))
+        .expect("s2 preloaded");
+
+    // s3 预热完成：标记 loaded=true，但不能抢走当前选中的 s1。
+    panel.event(Event::SessionOpened(
+        s3_req,
+        Session {
+            id: "s3".into(),
+            cwd: PathBuf::from("/wt"),
+            title: "s3".into(),
+            model: None,
+            effort: None,
+            updated_at: None,
+        },
+        Vec::new(),
+        None,
+    ));
+    assert_eq!(panel.selected.as_deref(), Some("s1"));
+    assert!(panel.conversations["s3"].loaded);
+
+    // 用户点击仍在预热中的 s2：立即高亮 s2 并提升请求，不重复发送 Resume。
+    let resume_count_before = commands
+        .borrow()
+        .iter()
+        .filter(|(_, cmd)| matches!(cmd, Command::Resume(id) if id == "s2"))
+        .count();
+    panel.choose("s2".into());
+    assert_eq!(panel.selected.as_deref(), Some("s2"));
+    assert_eq!(panel.opening.map(|o| o.request), Some(s2_req));
+    let resume_count_after = commands
+        .borrow()
+        .iter()
+        .filter(|(_, cmd)| matches!(cmd, Command::Resume(id) if id == "s2"))
+        .count();
+    assert_eq!(resume_count_before, resume_count_after);
+
+    // s2 完成响应后正常变成 loaded 且保持选中。
+    panel.event(Event::SessionOpened(
+        s2_req,
+        Session {
+            id: "s2".into(),
+            cwd: PathBuf::from("/wt"),
+            title: "s2".into(),
+            model: None,
+            effort: None,
+            updated_at: None,
+        },
+        Vec::new(),
+        None,
+    ));
+    assert_eq!(panel.selected.as_deref(), Some("s2"));
+    assert!(panel.conversations["s2"].loaded);
+}
+
+#[test]
+fn mount_shell_agent_does_not_auto_create_session_until_explicit_new() {
+    struct TestShell;
+    impl crate::shell::ShellHost for TestShell {}
+
+    let (mut app, _) = test_panel(0);
+    app.shell = Some(Box::new(TestShell));
+    app.config.agent_enabled = Some(true);
+    app.config.agent_executable = Some("winc-nonexistent-test-cli".to_owned());
+    let worktree = app
+        .agent
+        .as_ref()
+        .and_then(|p| p.root.clone())
+        .unwrap_or_else(|| PathBuf::from("/workspace"));
+    if let Some(panel) = app.agent.as_mut() {
+        panel.root = None;
+        panel.workspace_root = None;
+        panel.selected_worktree = None;
+        panel.conversations.clear();
+        panel.parked_backends.clear();
+        panel.selected = None;
+        panel.provider = None;
+        panel.connection = Connection::Unavailable;
+    }
+
+    app.mount_shell_agent(worktree.clone(), None, None);
+
+    let (provider, commands, _) = RecordingProvider::new();
+    {
+        let panel = app.agent.as_mut().unwrap();
+        assert!(!panel.pending_new_session);
+        assert!(!panel.auto_create_session);
+        panel.provider = Some(Box::new(provider));
+        panel.event(Event::Ready {
+            login_required: false,
+        });
+    }
+
+    assert!(
+        !commands
+            .borrow()
+            .iter()
+            .any(|(_, cmd)| matches!(cmd, Command::NewSession)),
+        "mounting a worktree without clicking + must not create a new session"
+    );
+
+    // Explicit + path still creates a new session immediately when Ready.
+    app.new_shell_session(worktree, "codex", None, None);
+    assert!(
+        commands
+            .borrow()
+            .iter()
+            .any(|(_, cmd)| matches!(cmd, Command::NewSession)),
+        "explicit new_shell_session (+) must create a new session"
+    );
+}
+
+#[test]
+fn background_completion_requires_a_successful_live_turn() {
+    for status in [
+        TurnStatus::Failed,
+        TurnStatus::Interrupted,
+        TurnStatus::Completed,
+    ] {
+        let (mut app, key) = test_panel(0);
+        let panel = app.agent.as_mut().unwrap();
+        panel.event(Event::TurnStarted(None, key.clone()));
+        assert!(panel.session_tabs()[0].completed_at.is_none());
+        panel.event(Event::TurnEnded(key, status));
+        assert_eq!(
+            panel.session_tabs()[0].completed_at.is_some(),
+            status == TurnStatus::Completed
+        );
+    }
+}
+
+#[test]
+fn shell_bot_threads_keep_owner_when_sharing_a_worktree() {
+    struct TestShell;
+    impl crate::shell::ShellHost for TestShell {}
+    let (mut app, _) = test_panel(0);
+    app.shell = Some(Box::new(TestShell));
+    app.config.agent_enabled = Some(true);
+    let path = PathBuf::from("/shared");
+    let panel = app.agent.as_mut().unwrap();
+    panel.workspace_root = Some(path.clone());
+    panel.root = Some(path.clone());
+    panel.connection = Connection::Ready;
+    panel.provider = Some(Box::new(RecordingProvider::new().0));
+    panel.conversations.clear();
+    panel.selected = None;
+    for (id, owner) in [("first", Some("a")), ("second", Some("b")), ("plain", None)] {
+        app.new_shell_session(path.clone(), "codex", None, owner.map(str::to_owned));
+        let panel = app.agent.as_mut().unwrap();
+        let request = panel.opening.unwrap().request;
+        assert_eq!(
+            panel
+                .session_tabs()
+                .iter()
+                .find(|s| s.active)
+                .unwrap()
+                .bot_id
+                .as_deref(),
+            owner
+        );
+        panel.event(Event::SessionOpened(
+            request,
+            Session {
+                id: id.into(),
+                cwd: path.clone(),
+                title: id.into(),
+                model: None,
+                effort: None,
+                updated_at: None,
+            },
+            Vec::new(),
+            None,
+        ));
+    }
+    let tabs = app.collect_shell_agent_sessions();
+    assert_eq!(tabs.len(), 3);
+    for (id, owner) in [("first", Some("a")), ("second", Some("b")), ("plain", None)] {
+        assert_eq!(
+            tabs.iter().find(|s| s.id == id).unwrap().bot_id.as_deref(),
+            owner
+        );
+    }
+    app.open_shell_session(path.clone(), "codex", "first".into());
+    assert_eq!(
+        app.agent.as_ref().unwrap().selected.as_deref(),
+        Some("first")
+    );
+    app.close_shell_session(path, "codex", "second");
+    let remaining = app.collect_shell_agent_sessions();
+    assert_eq!(remaining.len(), 2);
+    assert!(!remaining.iter().any(|s| s.id == "second"));
+}
+
+#[test]
+fn dispatch_shell_session_forwards_model_effort_and_permissions() {
+    struct TestShell;
+    impl crate::shell::ShellHost for TestShell {}
+
+    let (mut app, _) = test_panel(0);
+    app.shell = Some(Box::new(TestShell));
+    app.config.agent_enabled = Some(true);
+    let path = PathBuf::from("/dispatch-wt");
+    let panel = app.agent.as_mut().unwrap();
+    panel.workspace_root = Some(path.clone());
+    panel.root = Some(path.clone());
+    panel.connection = Connection::Ready;
+    panel.provider = Some(Box::new(RecordingProvider::new().0));
+    panel.conversations.clear();
+    panel.selected = None;
+
+    app.dispatch_shell_session(
+        path.clone(),
+        "codex",
+        "dispatch-42".to_owned(),
+        "[bot-2] feat/args".to_owned(),
+        "run checks".to_owned(),
+        Vec::new(),
+        Some("gpt-5.4".to_owned()),
+        Some("high".to_owned()),
+        Some("skip".to_owned()),
+    );
+
+    let panel = app.agent.as_mut().unwrap();
+    let pending = panel
+        .dispatch_queue
+        .back()
+        .expect("dispatch should be queued");
+    assert_eq!(pending.dispatch_id, "dispatch-42");
+    assert_eq!(pending.title, "[bot-2] feat/args");
+    assert_eq!(pending.brief, "run checks");
+    assert_eq!(pending.model.as_deref(), Some("gpt-5.4"));
+    assert_eq!(pending.effort.as_deref(), Some("high"));
+    assert_eq!(pending.permissions, Some(PermissionMode::FullAccess));
+    assert_eq!(pending.skip_permissions, Some(true));
+}
+
+#[test]
+fn session_tabs_emit_queued_dispatches_before_ready_without_duplicates() {
+    let mut panel = Panel::new();
+    panel.backend = Backend::Codex;
+    panel.connection = Connection::Connecting;
+    panel.opening = None;
+    panel.pending_new_session = false;
+    panel.selected = None;
+    panel.dispatch_queue.push_back(PendingDispatch {
+        dispatch_id: "d-1".to_owned(),
+        title: "[bot-2] fix nav".to_owned(),
+        brief: "fix it".to_owned(),
+        model: None,
+        effort: None,
+        permissions: None,
+        skip_permissions: None,
+    });
+    panel.dispatch_queue.push_back(PendingDispatch {
+        dispatch_id: "d-2".to_owned(),
+        title: "   ".to_owned(),
+        brief: "second".to_owned(),
+        model: None,
+        effort: None,
+        permissions: None,
+        skip_permissions: None,
+    });
+
+    let tabs = panel.session_tabs();
+    assert_eq!(tabs.len(), 2);
+    assert_eq!(tabs[0].id, "__pending__:codex:dispatch:d-1");
+    assert_eq!(tabs[0].dispatch_id.as_deref(), Some("d-1"));
+    assert_eq!(tabs[0].title, "[bot-2] fix nav");
+    assert!(tabs[0].running);
+    assert!(!tabs[0].active, "queued dispatch must not steal focus");
+    assert_eq!(tabs[1].id, "__pending__:codex:dispatch:d-2");
+    assert_eq!(tabs[1].dispatch_id.as_deref(), Some("d-2"));
+    assert_eq!(tabs[1].title, Backend::Codex.name());
+    assert!(tabs[1].running);
+    assert!(!tabs[1].active);
+
+    // 即使 opening 已发起或 pending_new_session 为 true，也不能重复发射两条占位行。
+    panel.pending_new_session = true;
+    panel.dispatch_opening = true;
+    panel.opening = Some(Opening {
+        request: 99,
+        send: false,
+        is_new: true,
+    });
+    let tabs_opening = panel.session_tabs();
+    assert_eq!(tabs_opening.len(), 2);
+    assert_eq!(tabs_opening[0].id, "__pending__:codex:dispatch:d-1");
+    assert_eq!(tabs_opening[0].dispatch_id.as_deref(), Some("d-1"));
+    assert!(tabs_opening[0].active);
+    assert!(!tabs_opening[1].active);
+}
+
+#[test]
+fn open_shell_session_switches_parked_backend_without_creating_new_session() {
+    struct TestShell;
+    impl crate::shell::ShellHost for TestShell {}
+
+    let (mut app, _) = test_panel(0);
+    app.shell = Some(Box::new(TestShell));
+    app.config.agent_enabled = Some(true);
+    let worktree = PathBuf::from("/workspace");
+    let (codex_provider, codex_commands, _) = RecordingProvider::new();
+    let (claude_provider, claude_commands, _) = RecordingProvider::new();
+    {
+        let panel = app.agent.as_mut().unwrap();
+        panel.backend = Backend::Codex;
+        panel.root = Some(worktree.clone());
+        panel.workspace_root = Some(worktree.clone());
+        panel.selected_worktree = Some(worktree.clone());
+        panel.standalone = false;
+        panel.auto_create_session = false;
+        panel.connection = Connection::Ready;
+        panel.provider = Some(Box::new(codex_provider));
+        panel.conversations.clear();
+        panel.conversations.insert(
+            "codex-1".into(),
+            Conversation::new(Session {
+                id: "codex-1".into(),
+                cwd: worktree.clone(),
+                title: "Codex thread".into(),
+                model: None,
+                effort: None,
+                updated_at: None,
+            }),
+        );
+        panel.selected = Some("codex-1".into());
+
+        let mut parked_claude = Panel::new();
+        parked_claude.backend = Backend::Claude;
+        parked_claude.root = Some(worktree.clone());
+        parked_claude.workspace_root = Some(worktree.clone());
+        parked_claude.selected_worktree = Some(worktree.clone());
+        parked_claude.standalone = false;
+        parked_claude.auto_create_session = false;
+        parked_claude.connection = Connection::Ready;
+        parked_claude.provider = Some(Box::new(claude_provider));
+        let mut claude_conv = Conversation::new(Session {
+            id: "claude-2".into(),
+            cwd: worktree.clone(),
+            title: "Claude thread".into(),
+            model: None,
+            effort: None,
+            updated_at: None,
+        });
+        claude_conv.loaded = false;
+        parked_claude
+            .conversations
+            .insert("claude-2".into(), claude_conv);
+        parked_claude.selected = Some("claude-2".into());
+        panel
+            .parked_backends
+            .insert(Backend::Claude, Box::new(parked_claude));
+    }
+
+    app.open_shell_session(worktree, "claude", "claude-2".into());
+
+    let panel = app.agent.as_ref().unwrap();
+    assert_eq!(panel.backend, Backend::Claude);
+    assert_eq!(panel.selected.as_deref(), Some("claude-2"));
+    assert!(panel.conversations.contains_key("claude-2"));
+    assert!(!panel.pending_new_session);
+    assert!(
+        panel
+            .parked_backends
+            .get(&Backend::Codex)
+            .is_some_and(|p| p.conversations.contains_key("codex-1"))
+    );
+    assert!(
+        claude_commands
+            .borrow()
+            .iter()
+            .any(|(_, cmd)| matches!(cmd, Command::Resume(id) if id == "claude-2"))
+    );
+    assert!(
+        !claude_commands
+            .borrow()
+            .iter()
+            .any(|(_, cmd)| matches!(cmd, Command::NewSession))
+    );
+    assert!(
+        !codex_commands
+            .borrow()
+            .iter()
+            .any(|(_, cmd)| matches!(cmd, Command::NewSession))
+    );
+}
+
+#[test]
+fn restore_shell_tabs_failed_auto_resume_does_not_create_new_session() {
+    struct TestShell;
+    impl crate::shell::ShellHost for TestShell {}
+
+    let (mut app, _) = test_panel(0);
+    app.shell = Some(Box::new(TestShell));
+    app.config.agent_enabled = Some(true);
+    app.config.agent_executable = Some("winc-nonexistent-test-cli".to_owned());
+    let worktree = PathBuf::from("/workspace");
+    if let Some(panel) = app.agent.as_mut() {
+        panel.root = None;
+        panel.workspace_root = None;
+        panel.selected_worktree = None;
+        panel.conversations.clear();
+        panel.parked_backends.clear();
+        panel.selected = None;
+        panel.provider = None;
+        panel.connection = Connection::Unavailable;
+    }
+
+    app.restore_shell_tabs(
+        worktree,
+        vec![crate::shell::ShellSavedTab {
+            bot_id: None,
+            backend_key: "codex".to_owned(),
+            session_id: "stale-id".to_owned(),
+            title: "Stale".to_owned(),
+            active: true,
+            order: 10,
+        }],
+    );
+
+    let (provider, commands, _) = RecordingProvider::new();
+    {
+        let panel = app.agent.as_mut().unwrap();
+        panel.provider = Some(Box::new(provider));
+        panel.event(Event::Ready {
+            login_required: false,
+        });
+        let req = panel.auto_resume_request.expect("auto resume request");
+        panel.event(Event::RequestFailed(req, Failure::Rejected(-32600)));
+        assert!(panel.conversations.is_empty());
+        assert!(panel.selected.is_none());
+    }
+    assert!(
+        !commands
+            .borrow()
+            .iter()
+            .any(|(_, cmd)| matches!(cmd, Command::NewSession)),
+        "failed auto-resume in ADE mode must not silently spawn a new session"
+    );
+}
+
+#[test]
+fn shell_review_file_open_displays_tab_without_hold_or_animation() {
+    struct TestShell {
+        opened: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+    impl crate::shell::ShellHost for TestShell {
+        fn on_file_opened(
+            &mut self,
+            _ctx: &mut crate::shell::HostContext<'_>,
+            source: crate::shell::ShellFileOpenSource,
+        ) {
+            if source == crate::shell::ShellFileOpenSource::Agent {
+                self.opened.set(self.opened.get() + 1);
+            }
+        }
+    }
+
+    let base = test_temp_dir("shell-review-instant-open");
+    let file = base.join("demo.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+
+    let (mut app, _) = test_panel(0);
+    let opened = std::rc::Rc::new(std::cell::Cell::new(0));
+    app.shell = Some(Box::new(TestShell {
+        opened: opened.clone(),
+    }));
+    app.agent.as_mut().unwrap().root = Some(base.clone());
+    app.tabs.known = Some(Vec::new());
+    app.disk.loads.held = true;
+
+    app.finish_agent_link(
+        base.clone(),
+        Some(file.clone()),
+        Link::from_path(file),
+        false,
+    );
+
+    assert_eq!(opened.get(), 1, "shell review pane must open immediately");
+    assert!(
+        app.disk.loads.since.is_none() && !app.disk.loads.held,
+        "ADE review open must not defer the first frame for pending file load"
+    );
+    let id = app.editor.active().expect("review tab must exist").id;
+    assert!(
+        app.tabs
+            .known
+            .as_ref()
+            .is_some_and(|known| known.contains(&id)),
+        "review tab must be known immediately so TAB_SLIDE grow animation is skipped"
+    );
+    assert!(
+        app.tabs.opening.is_empty(),
+        "review tab must not start a grow/fade opening animation"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn shell_mode_disables_agent_guard_and_switches_lock_between_review_and_editor() {
+    struct LockShell {
+        editor_rect: Option<Rect>,
+    }
+    impl crate::shell::ShellHost for LockShell {
+        fn frame_meta(&self, _viewport: (f32, f32)) -> crate::shell::FrameMeta {
+            crate::shell::FrameMeta {
+                editor_rect: self.editor_rect,
+                ..Default::default()
+            }
+        }
+    }
+
+    let base = test_temp_dir("shell-review-editor-lock");
+    let file = base.join("demo.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+
+    let (mut app, _) = test_panel(0);
+    app.shell = Some(Box::new(LockShell {
+        editor_rect: Some(Rect::new(260.0, 6.0, 600.0, 600.0)),
+    }));
+    app.refresh_shell_meta((1200.0, 800.0));
+    app.sync_agent_guard();
+    assert!(
+        !app.agent_guard_active(),
+        "ADE shell mode must not activate the legacy Agent sidebar global lock"
+    );
+
+    app.open_path(&file);
+    app.notify_shell_file_opened(crate::shell::ShellFileOpenSource::Agent);
+    assert!(app.editor.all_locked());
+    assert_eq!(
+        app.with_shell(|_, ctx| ctx.editor_lock).flatten(),
+        Some(crate::shell::ShellEditorLock {
+            locked: true,
+            toggleable: true,
+        })
+    );
+
+    // Clicking the status bar lock button in Review unlocks the document.
+    app.with_shell(|_, ctx| {
+        ctx.actions.toggle_editor_lock = true;
+    });
+    assert_eq!(
+        app.with_shell(|_, ctx| ctx.editor_lock).flatten(),
+        Some(crate::shell::ShellEditorLock {
+            locked: false,
+            toggleable: true,
+        })
+    );
+
+    // Opening from the right-side file tree enters Editor mode unlocked by default.
+    app.notify_shell_file_opened(crate::shell::ShellFileOpenSource::Agent);
+    assert!(app.editor.all_locked());
+    app.notify_shell_file_opened(crate::shell::ShellFileOpenSource::Tools);
+    assert!(!app.editor.all_locked());
+    assert_eq!(
+        app.with_shell(|_, ctx| ctx.editor_lock).flatten(),
+        Some(crate::shell::ShellEditorLock {
+            locked: false,
+            toggleable: true,
+        })
+    );
+
+    // Clicking the status bar lock button in Editor locks and unlocks the active document.
+    app.with_shell(|_, ctx| {
+        ctx.actions.toggle_editor_lock = true;
+    });
+    assert_eq!(
+        app.with_shell(|_, ctx| ctx.editor_lock).flatten(),
+        Some(crate::shell::ShellEditorLock {
+            locked: true,
+            toggleable: true,
+        })
+    );
+    app.with_shell(|_, ctx| {
+        ctx.actions.toggle_editor_lock = true;
+    });
+    assert_eq!(
+        app.with_shell(|_, ctx| ctx.editor_lock).flatten(),
+        Some(crate::shell::ShellEditorLock {
+            locked: false,
+            toggleable: true,
+        })
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn shell_mode_exposes_git_status_and_places_bottom_git_panel_and_branch_picker() {
+    struct GitShell {
+        branch_rect: Option<Rect>,
+    }
+    impl crate::shell::ShellHost for GitShell {
+        fn frame_meta(&self, _viewport: (f32, f32)) -> crate::shell::FrameMeta {
+            crate::shell::FrameMeta {
+                git_branch_rect: self.branch_rect,
+                ..Default::default()
+            }
+        }
+    }
+
+    let (mut app, _) = test_panel(0);
+    app.config.git_enabled = Some(true);
+    app.config.git_log_placement = Some(winc_config::LogPlacement::Panel);
+    app.git.panel.docked = true;
+    app.layout.window = Rect::new(0.0, 0.0, 1280.0, 800.0);
+    let branch_rect = Rect::new(1080.0, 777.0, 96.0, 20.0);
+    app.shell = Some(Box::new(GitShell {
+        branch_rect: Some(branch_rect),
+    }));
+    app.refresh_shell_meta((1280.0, 800.0));
+    app.apply_shell_layout();
+
+    app.git.root = Some(PathBuf::from("G:/fake-repo"));
+    app.git.status = Some(winc_editor::git::Status {
+        head: Some(winc_editor::git::Head::Branch("feat/ade".to_owned())),
+        ahead: 2,
+        behind: 1,
+        ..Default::default()
+    });
+
+    let git = app.with_shell(|_, ctx| ctx.git.clone()).unwrap();
+    assert_eq!(git.branch.as_deref(), Some("feat/ade"));
+    assert_eq!(git.ahead, 2);
+    assert_eq!(git.behind, 1);
+    assert!(git.panel_available);
+    assert!(!git.panel_open);
+    assert_eq!(git.panel_cut, 0.0);
+
+    // Open docked Git log panel in shell mode without an active editor.
+    app.with_shell(|_, ctx| {
+        ctx.actions.toggle_git_panel = true;
+    });
+    app.git.panel.motion = None;
+    app.apply_shell_layout();
+    assert!(app.git_panel_shown());
+    let expected_bottom = app.layout.window.bottom() - winc_theme::STATUS_HEIGHT;
+    assert!((app.layout.git_panel.bottom() - expected_bottom).abs() < 0.01);
+    assert!((app.layout.git_divider.bottom() - app.layout.git_panel.y).abs() < 0.01);
+    let git_open = app.with_shell(|_, ctx| ctx.git.clone()).unwrap();
+    assert!(git_open.panel_open);
+    assert!((git_open.panel_cut - (app.layout.git_panel.h + winc_theme::ISLAND_GAP)).abs() < 0.01);
+
+    // Dragging the bottom Git panel divider works in shell mode even when editor_rect is None.
+    app.drag_git_panel(260.0);
+    app.place_git_panel();
+    assert!((app.layout.git_panel.h - 260.0).abs() < 0.01);
+
+    // Maximizing covers cards below TOP_BAR_END and releases bottom_cut.
+    app.toggle_git_panel_full();
+    app.place_git_panel();
+    assert!((app.layout.git_panel.y - winc_theme::TOP_BAR_END).abs() < 0.01);
+    assert_eq!(app.with_shell(|_, ctx| ctx.git.panel_cut).unwrap(), 0.0);
+
+    // Clicking the shell status-bar branch chip anchors the native branch picker above it.
+    app.with_shell(|_, ctx| {
+        ctx.actions.toggle_git_branch_picker = Some(branch_rect);
+    });
+    app.place_git_picker();
+    assert!(app.branch_picker_from(crate::app::GitAnchor::Status));
+    assert!(
+        app.hits
+            .status
+            .iter()
+            .any(|&(r, item)| r == branch_rect && item == crate::app::StatusItem::Branch)
+    );
+    assert!(app.layout.picker.h > 0.0);
+    assert!(app.layout.picker.bottom() <= branch_rect.y);
+}
+
+#[test]
+fn collect_shell_agent_sessions_keeps_parked_selected_in_worktree() {
+    let (mut app, _) = test_panel(0);
+    let active_ws = PathBuf::from("/workspace-active");
+    let parked_ws = PathBuf::from("/workspace-parked");
+
+    {
+        let panel = app.agent.as_mut().unwrap();
+        panel.backend = Backend::Codex;
+        panel.root = Some(active_ws.clone());
+        panel.workspace_root = Some(active_ws.clone());
+        panel.selected_worktree = Some(active_ws.clone());
+        panel.pending_new_session = false;
+        for id in ["active-1", "active-2"] {
+            panel.conversations.insert(
+                id.into(),
+                Conversation::new(Session {
+                    id: id.into(),
+                    cwd: active_ws.clone(),
+                    title: id.into(),
+                    model: None,
+                    effort: None,
+                    updated_at: None,
+                }),
+            );
+        }
+        panel.selected = Some("active-1".into());
+    }
+
+    let (mut parked_app, _) = test_panel(0);
+    let mut parked_panel = parked_app.agent.take().unwrap();
+    parked_panel.backend = Backend::Codex;
+    parked_panel.root = Some(parked_ws.clone());
+    parked_panel.workspace_root = Some(parked_ws.clone());
+    parked_panel.selected_worktree = Some(parked_ws.clone());
+    parked_panel.pending_new_session = false;
+    for (id, order) in [("parked-1", 10), ("parked-2", 20)] {
+        let mut conv = Conversation::new(Session {
+            id: id.into(),
+            cwd: parked_ws.clone(),
+            title: id.into(),
+            model: None,
+            effort: None,
+            updated_at: None,
+        });
+        conv.order = order;
+        parked_panel.conversations.insert(id.into(), conv);
+    }
+    parked_panel.selected = Some("parked-1".into());
+    app.worktree_agents.insert(
+        parked_ws.clone(),
+        crate::app::agent::WorktreeAgentContext::new(Some(parked_panel)),
+    );
+
+    let tabs = app.collect_shell_agent_sessions();
+    let find = |id: &str| tabs.iter().find(|s| s.id == id).unwrap();
+
+    // Active workspace: only the selected tab is foreground active.
+    assert!(find("active-1").active);
+    assert!(find("active-1").selected_in_worktree);
+    assert!(!find("active-2").active);
+    assert!(!find("active-2").selected_in_worktree);
+
+    // Parked workspace: active is always false, but selected_in_worktree stays true on the selected tab.
+    assert!(!find("parked-1").active);
+    assert!(find("parked-1").selected_in_worktree);
+    assert!(!find("parked-2").active);
+    assert!(!find("parked-2").selected_in_worktree);
+}
+
+#[test]
+fn antigravity_set_mode_does_not_reconnect_provider() {
+    let (mut app, _) = test_panel(0);
+    let (provider, commands, _) = RecordingProvider::new();
+    let panel = app.agent.as_mut().unwrap();
+    panel.backend = Backend::Antigravity;
+    panel.connection = Connection::Ready;
+    panel.provider = Some(Box::new(provider));
+    let mut s1 = Conversation::new(Session {
+        id: "s1".into(),
+        cwd: PathBuf::from("/workspace"),
+        title: "Session 1".into(),
+        model: None,
+        effort: None,
+        updated_at: None,
+    });
+    s1.loaded = true;
+    s1.modes = vec![
+        ModeOption {
+            id: "default".into(),
+            name: "Ask".into(),
+            description: String::new(),
+        },
+        ModeOption {
+            id: "auto".into(),
+            name: "Auto".into(),
+            description: String::new(),
+        },
+    ];
+    s1.mode = Some("default".into());
+    panel.conversations.insert("s1".into(), s1);
+    panel.selected = Some("s1".into());
+    panel.catalog.history.push(Session {
+        id: "s1".into(),
+        cwd: PathBuf::from("/workspace"),
+        title: "Session 1".into(),
+        model: None,
+        effort: None,
+        updated_at: None,
+    });
+    let history_len = panel.catalog.history.len();
+
+    panel.choose_mode("auto".into());
+
+    assert!(matches!(panel.connection, Connection::Ready));
+    assert!(panel.provider.is_some());
+    assert!(panel.conversations.get("s1").unwrap().loaded);
+    assert_eq!(panel.catalog.history.len(), history_len);
+    assert!(
+        commands
+            .borrow()
+            .iter()
+            .any(|(_, cmd)| matches!(cmd, Command::SetMode { session, mode } if session == "s1" && mode == "auto"))
+    );
+}
+
+#[test]
+fn antigravity_permission_pool_switch_preserves_other_sessions_and_resumes_target() {
+    let (mut app, _) = test_panel(0);
+    let (old_provider, _old_commands, _) = RecordingProvider::new();
+    let (new_provider, new_commands, _) = RecordingProvider::new();
+    let panel = app.agent.as_mut().unwrap();
+    panel.backend = Backend::Antigravity;
+    panel.connection = Connection::Ready;
+    panel.provider = Some(Box::new(old_provider));
+    panel.antigravity_skip_permissions = true;
+
+    let mut s1 = Conversation::new(Session {
+        id: "s1".into(),
+        cwd: PathBuf::from("/workspace"),
+        title: "Target".into(),
+        model: None,
+        effort: None,
+        updated_at: None,
+    });
+    s1.loaded = true;
+    s1.older_request = Some(99);
+    s1.draft.set_text("target draft");
+
+    let mut s2 = Conversation::new(Session {
+        id: "s2".into(),
+        cwd: PathBuf::from("/workspace"),
+        title: "Other tab".into(),
+        model: None,
+        effort: None,
+        updated_at: None,
+    });
+    s2.loaded = true;
+    s2.older_request = Some(77);
+    s2.draft.set_text("keep this draft");
+    s2.queue.push_back(QueuedMessage {
+        text: "queued follow-up".into(),
+        attachments: Vec::new(),
+        images: Vec::new(),
+    });
+    s2.transcript.cards.push_back(crate::app::agent::Card::new(
+        TurnKey {
+            session: "s2".into(),
+            turn: "t-other".into(),
+        },
+        Item {
+            id: "item-1".into(),
+            kind: ItemKind::User,
+            text: "hello from other tab".into(),
+            output: String::new(),
+            status: String::new(),
+            files: Vec::new(),
+            file_stats: Vec::new(),
+            cwd: None,
+            exit_code: None,
+            duration_ms: None,
+        },
+        true,
+    ));
+
+    panel.conversations.insert("s1".into(), s1);
+    panel.conversations.insert("s2".into(), s2);
+    panel.selected = Some("s1".into());
+    panel.catalog.history.push(Session {
+        id: "s1".into(),
+        cwd: PathBuf::from("/workspace"),
+        title: "Target".into(),
+        model: None,
+        effort: None,
+        updated_at: None,
+    });
+    let history_len = panel.catalog.history.len();
+
+    panel.prepare_permission_pool_switch();
+    panel.finish_permission_pool_switch(Box::new(new_provider));
+
+    assert!(matches!(panel.connection, Connection::Connecting));
+    assert_eq!(panel.catalog.history.len(), history_len);
+    let target = panel.conversations.get("s1").unwrap();
+    assert!(!target.loaded);
+    assert_eq!(target.older_request, None);
+    assert_eq!(target.draft.text(), "target draft");
+
+    let other = panel.conversations.get("s2").unwrap();
+    assert!(other.loaded);
+    assert_eq!(other.older_request, Some(77));
+    assert_eq!(other.draft.text(), "keep this draft");
+    assert_eq!(other.queue.len(), 1);
+    assert_eq!(other.transcript.cards.len(), 1);
+    assert_eq!(other.transcript.cards[0].item.text, "hello from other tab");
+
+    // When the new pool process emits Ready, only target session s1 is resumed.
+    panel.event(Event::Ready {
+        login_required: false,
+    });
+    assert!(
+        new_commands
+            .borrow()
+            .iter()
+            .any(|(_, cmd)| matches!(cmd, Command::Resume(id) if id == "s1"))
+    );
+    assert!(
+        !new_commands
+            .borrow()
+            .iter()
+            .any(|(_, cmd)| matches!(cmd, Command::Resume(id) if id == "s2"))
+    );
+}
+
+#[test]
+fn session_tab_completion_read_lifecycle_preserves_completion() {
+    let (mut app, key) = test_panel(0);
+    let panel = app.agent.as_mut().unwrap();
+    panel.event(Event::TurnStarted(None, key.clone()));
+    panel.event(Event::TurnEnded(key.clone(), TurnStatus::Completed));
+    let backend = panel.backend;
+    let done = panel.conversations[&key.session].completed_at.unwrap();
+    assert!(!panel.unread_session_tab(backend, &key.session, None, false));
+    assert!(panel.unread_session_tab(backend, &key.session, Some(done), false));
+    assert!(panel.viewed_tab_completions.is_empty());
+    assert!(!panel.unread_session_tab(backend, &key.session, Some(done), true));
+    assert!(!panel.unread_session_tab(backend, &key.session, Some(done), false));
+    assert_eq!(panel.conversations[&key.session].completed_at, Some(done));
+
+    let newer = done + Duration::from_secs(1);
+    panel
+        .conversations
+        .get_mut(&key.session)
+        .unwrap()
+        .completed_at = Some(newer);
+    assert!(panel.unread_session_tab(backend, &key.session, Some(newer), false));
+    assert!(!panel.unread_session_tab(backend, &key.session, Some(newer), true));
+    assert!(!panel.unread_session_tab(backend, &key.session, Some(newer), false));
+    assert_eq!(panel.conversations[&key.session].completed_at, Some(newer));
+    // The same session id from another backend has independent read state.
+    assert!(panel.unread_session_tab(Backend::Claude, &key.session, Some(done), false));
+    let mut parked = Box::new(Panel::new());
+    parked.backend = Backend::Claude;
+    panel.parked_backends.insert(Backend::Claude, parked);
+    assert!(!panel.unread_session_tab(Backend::Claude, &key.session, Some(done), true));
+    // Read state follows its owner when the backend becomes active.
+    let mut promoted = panel.parked_backends.remove(&Backend::Claude).unwrap();
+    assert!(!promoted.unread_session_tab(Backend::Claude, &key.session, Some(done), false));
+}
+
+#[test]
+fn background_session_tab_spinner_schedules_redraw() {
+    let (mut app, key) = test_panel(0);
+    let panel = app.agent.as_mut().unwrap();
+    panel.event(Event::TurnStarted(None, key));
+    panel.selected = None;
+    let now = Instant::now();
+    assert!(!panel.busy());
+    let (wake, redraw) = panel.tick_scrollbars(now, true);
+    assert!(redraw);
+    assert!(wake.is_some_and(|wake| wake <= now + Duration::from_millis(33)));
+    assert_eq!(panel.tick_scrollbars(now, false), (None, false));
 }

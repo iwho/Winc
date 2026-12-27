@@ -96,6 +96,8 @@ fn session(thread: &Value) -> Option<Session> {
         ),
         model: string(&thread["model"]),
         effort: string(&thread["reasoningEffort"]),
+        updated_at: crate::parse_timestamp_secs(&thread["updatedAt"])
+            .or_else(|| crate::parse_timestamp_secs(&thread["createdAt"])),
     })
 }
 
@@ -834,15 +836,24 @@ impl Protocol {
                             true
                         }
                     });
-                    if let Some(message) = params["turn"]["error"]["message"].as_str() {
+                    let error_value = &params["turn"]["error"];
+                    let reason = parse_turn_error(error_value);
+                    let message = error_value["message"].as_str();
+                    if message.is_some() || reason != FailureReason::Other {
+                        let output = match &reason {
+                            FailureReason::QuotaExceeded {
+                                retry_at: Some(hint),
+                            } => hint.clone(),
+                            _ => String::new(),
+                        };
                         events.push(Event::Item(
                             turn.key.clone(),
                             Item {
                                 id: "\0turn-error".into(),
                                 kind: ItemKind::Error,
-                                text: bounded(message, MAX_OUTPUT),
-                                output: String::new(),
-                                status: "failed".into(),
+                                text: bounded(message.unwrap_or_default(), MAX_OUTPUT),
+                                output,
+                                status: reason.code().into(),
                                 files: Vec::new(),
                                 file_stats: Vec::new(),
                                 cwd: None,
@@ -1226,6 +1237,173 @@ fn file_approval(root: &str, reason: &str, patch: Option<&str>) -> (String, bool
 
 fn same_root(a: &Path, b: &Path) -> bool {
     a == b || (cfg!(windows) && winc_config::files::canonicalize(a).is_ok_and(|real| real == b))
+}
+
+const MAX_RETRY_AT: usize = 48;
+
+/// Classifies a Codex `turn.error` JSON object into a safe, structured [`FailureReason`].
+///
+/// Only known error codes, numeric rejection codes, and bounded retry-time hints are
+/// extracted. Raw server error bodies and tokens are never copied into the returned value.
+pub fn parse_turn_error(error: &Value) -> FailureReason {
+    let message = error["message"].as_str().unwrap_or_default();
+    let retry_at = ["resetsAt", "resets_at", "retryAfter", "retry_after"]
+        .into_iter()
+        .find_map(|field| error[field].as_str().and_then(sanitize_retry_at))
+        .or_else(|| extract_retry_at_from_message(message));
+
+    if let Some(code) = extract_error_code_str(error) {
+        if let Some(reason) = classify_code_str(code, retry_at.clone()) {
+            return reason;
+        }
+    }
+
+    if let Some(info) = error
+        .get("codexErrorInfo")
+        .or_else(|| error.get("codex_error_info"))
+        && let Some(reason) = classify_codex_error_info(info, retry_at.clone())
+    {
+        return reason;
+    }
+
+    if let Some(err_type) = error["type"].as_str()
+        && let Some(reason) = classify_code_str(err_type, retry_at.clone())
+    {
+        return reason;
+    }
+
+    let lower = message.to_ascii_lowercase();
+    if [
+        "usage limit",
+        "usage_limit",
+        "rate limit",
+        "rate_limit",
+        "quota exceeded",
+        "insufficient_quota",
+        "too many requests",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return FailureReason::QuotaExceeded { retry_at };
+    }
+    if [
+        "auth_required",
+        "authentication required",
+        "not logged in",
+        "please log in",
+        "sign in required",
+        "unauthorized",
+        "invalid api key",
+        "invalid_api_key",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return FailureReason::AuthRequired;
+    }
+
+    if let Some(code) = error["code"].as_i64() {
+        return FailureReason::Rejected(code);
+    }
+
+    FailureReason::Other
+}
+
+fn extract_error_code_str(error: &Value) -> Option<&str> {
+    error["code"].as_str()
+}
+
+fn classify_codex_error_info(info: &Value, retry_at: Option<String>) -> Option<FailureReason> {
+    if let Some(s) = info.as_str() {
+        return classify_code_str(s, retry_at);
+    }
+    if let Some(obj) = info.as_object() {
+        if let Some(s) = obj
+            .get("type")
+            .or_else(|| obj.get("code"))
+            .and_then(Value::as_str)
+            && let Some(reason) = classify_code_str(s, retry_at.clone())
+        {
+            return Some(reason);
+        }
+        for key in obj.keys() {
+            if let Some(reason) = classify_code_str(key, retry_at.clone()) {
+                return Some(reason);
+            }
+        }
+    }
+    None
+}
+
+fn classify_code_str(raw: &str, retry_at: Option<String>) -> Option<FailureReason> {
+    let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match normalized.as_str() {
+        "usage_limit_exceeded"
+        | "usagelimitexceeded"
+        | "usage_limit"
+        | "rate_limit_exceeded"
+        | "ratelimitexceeded"
+        | "rate_limit"
+        | "ratelimit"
+        | "quota_exceeded"
+        | "quotaexceeded"
+        | "insufficient_quota" => Some(FailureReason::QuotaExceeded { retry_at }),
+        "auth_required"
+        | "authrequired"
+        | "unauthorized"
+        | "authentication_required"
+        | "authentication_error"
+        | "invalid_api_key"
+        | "not_logged_in"
+        | "login_required" => Some(FailureReason::AuthRequired),
+        "executable_not_found" | "executablenotfound" => Some(FailureReason::ExecutableNotFound),
+        _ => None,
+    }
+}
+
+fn extract_retry_at_from_message(message: &str) -> Option<String> {
+    let lower = message.to_ascii_lowercase();
+    for marker in ["try again at ", "resets at ", "retry after "] {
+        if let Some(idx) = lower.find(marker) {
+            let after = &message[idx + marker.len()..];
+            let end = after
+                .char_indices()
+                .find_map(|(i, ch)| {
+                    if matches!(ch, ';' | '\n' | '\r' | ')' | ']' | '"') {
+                        return Some(i);
+                    }
+                    if ch == '.' {
+                        let next = after[i + 1..].chars().next();
+                        if next.is_none_or(|n| !n.is_ascii_digit()) {
+                            return Some(i);
+                        }
+                    }
+                    None
+                })
+                .unwrap_or(after.len());
+            if let Some(hint) = sanitize_retry_at(&after[..end]) {
+                return Some(hint);
+            }
+        }
+    }
+    None
+}
+
+fn sanitize_retry_at(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches(['.', ',', ' ']);
+    if trimmed.is_empty() || trimmed.len() > MAX_RETRY_AT {
+        return None;
+    }
+    let has_digit = trimmed.bytes().any(|b| b.is_ascii_digit());
+    let all_safe = trimmed.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b' ' | b':' | b'-' | b'/' | b'+' | b'.' | b',')
+    });
+    if has_digit && all_safe {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
 }
 
 pub(super) fn request(id: u64, method: &str, params: Value) -> Value {

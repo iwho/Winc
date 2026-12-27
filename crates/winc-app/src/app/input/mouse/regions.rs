@@ -26,6 +26,9 @@ impl App {
         if let Some(view) = hit(&self.sidebar_tabs(), x, y) {
             return Some(Hover::ViewTab(view));
         }
+        if self.shell_bot_tab_rect().is_some_and(|r| r.contains(x, y)) {
+            return Some(Hover::ShellBotTab);
+        }
         // 第二行的项目和分支，三个视图都一样。
         if self.hits.project.contains(x, y) {
             return Some(Hover::ProjectName);
@@ -528,6 +531,10 @@ impl App {
 
             return true;
         }
+        if self.shell_bot_tab_rect().is_some_and(|r| r.contains(x, y)) {
+            self.with_shell(|shell, ctx| shell.on_bot_tab_clicked(ctx));
+            return true;
+        }
         if self.hits.project.contains(x, y) {
             self.open_project_menu();
             return true;
@@ -938,5 +945,61 @@ impl App {
             origin: (x, y),
             anchor: press,
         });
+    }
+}
+
+#[cfg(test)]
+mod shell_bot_tab_tests {
+    use super::*;
+    use crate::shell::{HostActions, HostContext, ShellHost, ShellToolsView};
+    use cpui_render::Rect;
+
+    struct BotShell;
+    impl ShellHost for BotShell {
+        fn on_bot_tab_clicked(&mut self, ctx: &mut HostContext<'_>) {
+            ctx.actions.switch_tools_view = Some(ShellToolsView::Search);
+        }
+    }
+
+    #[test]
+    fn shell_bot_tab_geometry_and_click() {
+        let mut app = crate::app::snapshot::blank_app(false);
+        let classic = app.sidebar_tabs();
+        assert!(app.shell_bot_tab_rect().is_none());
+        assert_eq!(classic, app.sidebar_tabs());
+        app.shell = Some(Box::new(BotShell));
+        app.layout.sidebar = Rect::new(600.0, 0.0, 300.0, 700.0);
+        let rect = app.shell_bot_tab_rect().unwrap();
+        let last = app.sidebar_tabs().last().unwrap().0;
+        assert_eq!(rect.x, last.right() + 8.0);
+        assert_eq!(rect.y, last.y);
+        assert_eq!(rect.h, last.h);
+        assert!(rect.right() <= app.layout.sidebar.right() - 28.0);
+        assert!(app.sidebar_tabs().iter().all(|(r, _)| r.right() < rect.x));
+        let (x, y) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+        assert_eq!(app.panel_hover_at(x, y), Some(Hover::ShellBotTab));
+        assert!(app.caption_controls().contains(&rect));
+        assert!(app.click_panel(x, y));
+        assert_eq!(app.panels.sidebar.view, SidebarView::Search);
+        app.layout.sidebar.w = 70.0;
+        assert!(app.shell_bot_tab_rect().is_none());
+    }
+
+    #[test]
+    fn shell_bot_tab_host_actions_switch_tools_view() {
+        let mut app = crate::app::snapshot::blank_app(false);
+        app.shell = Some(Box::new(BotShell));
+        assert_eq!(HostActions::default().switch_tools_view, None);
+        for (requested, expected) in [
+            (ShellToolsView::Search, SidebarView::Search),
+            (ShellToolsView::Files, SidebarView::Files),
+            (ShellToolsView::Commit, SidebarView::Files),
+        ] {
+            app.with_shell(|_, ctx| ctx.actions.switch_tools_view = Some(requested));
+            assert_eq!(app.panels.sidebar.view, expected);
+        }
+        app.git.root = Some(std::path::PathBuf::from("G:/fake-repo"));
+        app.with_shell(|_, ctx| ctx.actions.switch_tools_view = Some(ShellToolsView::Commit));
+        assert_eq!(app.panels.sidebar.view, SidebarView::Commit);
     }
 }

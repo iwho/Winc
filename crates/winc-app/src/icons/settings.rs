@@ -98,6 +98,29 @@ pub fn eye(frame: &mut Frame<'_>, center: (f32, f32), k: f32, color: Color, clip
     draw(frame, Icon::Eye, center, 15.0 * k, RING_STROKE, color, clip);
 }
 
+/// 绘制「可视化编辑」图标，约 13×13：斜置的铅笔轮廓和底线。
+///
+/// 图形按比例 `k` 缩放，线宽不变；出现、消失的动画中 `k` 逐渐变化。
+pub fn pencil_scaled(frame: &mut Frame<'_>, center: (f32, f32), k: f32, color: Color, clip: Rect) {
+    let s = grid(13.0 * k) / 13.0;
+    let at = |x: f32, y: f32| (center.0 + x * s, center.1 + y * s);
+    let p0 = at(-5.0, 5.0);
+    let p1 = at(-4.0, 1.5);
+    let p2 = at(2.5, -5.0);
+    let p3 = at(5.0, -2.5);
+    let p4 = at(-1.5, 4.0);
+    let p5 = at(0.5, -3.0);
+    let p6 = at(3.0, -0.5);
+    let mut strokes = Strokes::<8>::new();
+    strokes.push(Stroke::Line(p0.0, p0.1, p1.0, p1.1));
+    strokes.push(Stroke::Line(p1.0, p1.1, p2.0, p2.1));
+    strokes.push(Stroke::Line(p2.0, p2.1, p3.0, p3.1));
+    strokes.push(Stroke::Line(p3.0, p3.1, p4.0, p4.1));
+    strokes.push(Stroke::Line(p4.0, p4.1, p0.0, p0.1));
+    strokes.push(Stroke::Line(p5.0, p5.1, p6.0, p6.1));
+    frame.stroke(strokes.as_slice(), RING_STROKE, color, clip);
+}
+
 /// 绘制「在浏览器中打开」图标，13×13：一个地球，外圈一个圆，中间一道竖着的经线和一道横着的
 /// 赤道。
 ///

@@ -32,7 +32,7 @@ pub(super) fn draw_permissions(
             (
                 permission_label(mode).to_owned(),
                 description.to_owned(),
-                mode == panel.permissions,
+                mode == panel.current_permissions(),
                 mode == PermissionMode::FullAccess,
                 Hit::SetPermissions(mode),
             )
@@ -44,9 +44,19 @@ pub(super) fn draw_permissions(
             .modes()
             .iter()
             .map(|mode| {
+                let description = if panel.backend == Backend::Antigravity {
+                    let hint = t!("agent-permission-mode-instant");
+                    if mode.description.is_empty() {
+                        hint.to_owned()
+                    } else {
+                        format!("{} ({hint})", mode.description)
+                    }
+                } else {
+                    mode.description.clone()
+                };
                 (
                     mode.name.clone(),
-                    mode.description.clone(),
+                    description,
                     current == Some(mode.id.as_str()),
                     false,
                     Hit::SetMode(mode.id.clone()),
@@ -57,7 +67,7 @@ pub(super) fn draw_permissions(
             items.push((
                 t!("agent-antigravity-skip-permissions").to_owned(),
                 t!("agent-antigravity-skip-permissions-detail").to_owned(),
-                panel.antigravity_skip_permissions,
+                panel.current_skip_permissions(),
                 true,
                 Hit::ToggleAntigravitySkipPermissions,
             ));
@@ -307,6 +317,57 @@ pub(super) fn draw_workspace_prompt(
     );
     if can_confirm {
         panel.hits.push((confirm, Hit::WorkspacePromptConfirm));
+    }
+}
+
+pub(super) fn draw_client_picker(
+    app: &App,
+    frame: &mut Frame<'_>,
+    panel: &mut Panel,
+    body: Rect,
+    button: Rect,
+) {
+    let p = &*app.palette;
+    let clients = Backend::ordered(app.config.agent_client_order());
+    let row_h = 30.0;
+    let pad = 4.0;
+    let width = 184.0_f32.min(body.w.max(120.0));
+    let height = clients.len() as f32 * row_h + 2.0 * pad;
+    let x = button.x.clamp(body.x, (body.right() - width).max(body.x));
+    let y = (button.bottom() + BUTTON_GAP).min((body.bottom() - height).max(body.y));
+    let menu = Rect::new(x, y, width, height);
+    surface(frame, menu, p.popup_bg, p.border, RADIUS_ROW + 4.0, body);
+    let (mx, my) = app.mouse();
+    let hovered_ok = app.cursor_inside();
+    for (index, backend) in clients.into_iter().enumerate() {
+        let row = Rect::new(
+            menu.x + pad,
+            menu.y + pad + index as f32 * row_h,
+            (menu.w - 2.0 * pad).max(0.0),
+            row_h,
+        );
+        let hovered = hovered_ok && row.contains(mx, my);
+        draw_button(frame, p, row, menu, hovered, false);
+        let icon_color = if hovered { p.text } else { p.text_muted };
+        crate::ui_kit::draw_client_icon(
+            frame,
+            backend.key(),
+            (row.x + 14.0, center(row).1),
+            14.0,
+            icon_color,
+            row,
+        );
+        let label = ellipsize(frame, backend.name(), app.fonts.ui, (row.w - 34.0).max(0.0));
+        ui_text(
+            frame,
+            app,
+            row.x + 28.0,
+            row,
+            &label,
+            if hovered { p.text } else { p.text_muted },
+            row,
+        );
+        panel.hits.push((row, Hit::NewSessionWithBackend(backend)));
     }
 }
 

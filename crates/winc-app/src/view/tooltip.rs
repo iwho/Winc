@@ -280,11 +280,28 @@ fn button_tip(app: &App) -> Option<(Rect, String)> {
         },
         Hover::Preview(mode) => {
             use winc_editor::PreviewMode::*;
-            let [source, split, preview] = winc_layout::preview_segments(app.layout.preview);
-            // 「预览」对应 ⇧⌘V（在源代码与预览之间切换）。
+            let is_md = app
+                .editor
+                .active()
+                .is_some_and(|d| d.preview_kind() == Some(winc_editor::PreviewKind::Markdown));
+            let (source, split, visual, preview) = if is_md {
+                let [s, sp, v, p] = winc_layout::preview_segments_4(app.layout.preview);
+                (s, sp, Some(v), p)
+            } else {
+                let [s, sp, p] = winc_layout::preview_segments(app.layout.preview);
+                (s, sp, None, p)
+            };
+            // 「纯预览」对应 ⇧⌘V（在源代码与纯预览之间切换）。
             match mode {
                 Source => (source, t!("preview-mode-source").to_owned()),
                 Split => (split, t!("preview-mode-split").to_owned()),
+                Visual => (
+                    visual?,
+                    winc_layout::with_key(
+                        t!("preview-mode-visual"),
+                        Some(Action::ShowPreviewVisual),
+                    ),
+                ),
                 Preview => (
                     preview,
                     winc_layout::with_key(t!("preview-mode-preview"), Some(Action::TogglePreview)),

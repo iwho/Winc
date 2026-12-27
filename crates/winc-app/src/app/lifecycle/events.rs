@@ -49,8 +49,11 @@ impl ApplicationHandler<UserEvent> for App {
                 min_h,
             )
         } else {
-            let title =
-                (self.window_title()).unwrap_or_else(|| winc_layout::PRODUCT_NAME.to_owned());
+            let title = self
+                .shell_title
+                .clone()
+                .or_else(|| self.window_title())
+                .unwrap_or_else(|| winc_layout::PRODUCT_NAME.to_owned());
             let saved = self.saved_window_frame();
             // 从已有窗口打开的新窗口使用记录的大小（没有记录时使用默认大小），位置相对来源窗口向
             // 右下方偏移。偏移后的位置与记录的位置都按当前显示器校验，不在任何显示器上时由系统决定。
@@ -359,6 +362,9 @@ impl ApplicationHandler<UserEvent> for App {
             );
         }
 
+        if self.shell.is_some() {
+            self.with_shell(|shell, ctx| shell.on_resumed(ctx));
+        }
         window.request_redraw();
     }
 
@@ -402,6 +408,156 @@ impl App {
         } = &event
         {
             self.rescale_window(*scale_factor, inner_size_writer.clone());
+        }
+        // 宿主兜底窗口关闭、重绘、移动与缩放；挂载了原生 `winc-agent` 时，中心主区的
+        // 指针、滚轮、拖拽以及聚焦时的键盘/IME 直接交给宿主 `App` 原生路径处理，保留全部功能。
+        if self.shell.is_some()
+            && !matches!(
+                event,
+                WindowEvent::CloseRequested
+                    | WindowEvent::RedrawRequested
+                    | WindowEvent::Moved(_)
+                    | WindowEvent::Resized(_)
+                    | WindowEvent::ScaleFactorChanged { .. }
+            )
+        {
+            let in_rect =
+                |rect: Option<Rect>, x: f32, y: f32| rect.is_some_and(|r| r.contains(x, y));
+            let (mx, my) = self.pointer.mouse;
+            let in_git_panel_area = |app: &App, x: f32, y: f32| {
+                app.in_git_panel(x, y)
+                    || (app.git_panel_shown() && app.layout.git_divider.contains(x, y))
+            };
+            let in_native_rect = in_rect(self.shell_meta.agent_rect, mx, my)
+                || in_rect(self.shell_meta.editor_rect, mx, my)
+                || in_rect(self.shell_meta.tools_rect, mx, my)
+                || in_git_panel_area(self, mx, my)
+                || self.in_tree_overflow(mx, my)
+                || self.in_commit_overflow(mx, my);
+            let native_dragging = !matches!(self.pointer.drag, Drag::None);
+            let capturing = self.shell_meta.capturing_pointer;
+            let has_any_native = self.shell_meta.agent_rect.is_some()
+                || self.shell_meta.editor_rect.is_some()
+                || self.shell_meta.tools_rect.is_some()
+                || self.git_panel_shown();
+            let has_native_overlay = self.popup().is_some()
+                || self.overlays.alert.is_some()
+                || self.overlays.form_dialog.is_some()
+                || self.overlays.plugin_input.is_some()
+                || self.overlays.picker.open
+                || self.search_dialog.open
+                || self.bars.goto_input.is_some()
+                || self.panels.name_input.is_some()
+                || self.git.changes.popup.is_some()
+                || self.git.log.refs_popover.is_some()
+                || self.overlays.color_picker.is_some();
+            let shell_text_focused = self.shell_meta.ime_cursor.is_some();
+            let route_to_native = !capturing
+                && (has_native_overlay
+                    || (has_any_native
+                        && match &event {
+                            WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) => {
+                                !shell_text_focused
+                                    && matches!(
+                                        self.focus,
+                                        Focus::Agent
+                                            | Focus::Editor
+                                            | Focus::Tree
+                                            | Focus::TreeFilter
+                                            | Focus::Prompt
+                                            | Focus::Picker
+                                            | Focus::SearchDialog
+                                            | Focus::SearchMask
+                                            | Focus::GlobalQuery
+                                            | Focus::GlobalReplace
+                                            | Focus::GlobalInclude
+                                            | Focus::GlobalExclude
+                                            | Focus::Results
+                                            | Focus::SearchDock
+                                            | Focus::Search
+                                            | Focus::Replace
+                                            | Focus::CommitMessage
+                                            | Focus::GitPanel
+                                            | Focus::LogFilter
+                                            | Focus::LogBranchSearch
+                                    )
+                            }
+                            WindowEvent::MouseInput {
+                                state: ElementState::Pressed,
+                                ..
+                            }
+                            | WindowEvent::MouseWheel { .. }
+                            | WindowEvent::DroppedFile(_) => in_native_rect,
+                            WindowEvent::MouseInput {
+                                state: ElementState::Released,
+                                ..
+                            } => native_dragging || in_native_rect,
+                            WindowEvent::CursorMoved { position, .. } => {
+                                let scale = self
+                                    .frame
+                                    .renderer
+                                    .as_ref()
+                                    .map_or(1.0, |renderer| renderer.scale());
+                                let (x, y) = (position.x as f32 / scale, position.y as f32 / scale);
+                                let now_in = in_rect(self.shell_meta.agent_rect, x, y)
+                                    || in_rect(self.shell_meta.editor_rect, x, y)
+                                    || in_rect(self.shell_meta.tools_rect, x, y)
+                                    || in_git_panel_area(self, x, y)
+                                    || self.in_tree_overflow(x, y)
+                                    || self.in_commit_overflow(x, y);
+                                native_dragging || now_in
+                            }
+                            _ => false,
+                        }));
+            if route_to_native {
+                // 鼠标从分栏分隔条滑入原生面板（如右侧文件树 / 主工作区）时，立刻清除悬停态与 ColResize 光标。
+                if !capturing && matches!(event, WindowEvent::CursorMoved { .. }) {
+                    let had_col_resize =
+                        self.shell_meta.cursor_icon == Some(winit::window::CursorIcon::ColResize);
+                    if let Some(shell) = self.shell.as_mut() {
+                        shell.on_pointer_leave();
+                    }
+                    if had_col_resize {
+                        self.shell_meta.cursor_icon = Some(winit::window::CursorIcon::Default);
+                        if let Some(window) = &self.window.handle {
+                            window.set_cursor(winit::window::CursorIcon::Default);
+                        }
+                        self.request_redraw();
+                    }
+                }
+                self.apply_shell_layout();
+            }
+            if !route_to_native {
+                let prev_cursor = self.shell_meta.cursor_icon;
+                let flow = self.with_shell(|shell, ctx| shell.on_window_event(ctx, &event));
+                if matches!(
+                    event,
+                    WindowEvent::MouseInput { .. } | WindowEvent::CursorMoved { .. }
+                ) {
+                    self.refresh_shell_meta((self.layout.window.w, self.layout.window.h));
+                    #[cfg(windows)]
+                    if flow == Some(crate::shell::EventFlow::Handled) {
+                        self.sync_window_input();
+                    }
+                    if flow == Some(crate::shell::EventFlow::Handled)
+                        && matches!(event, WindowEvent::MouseInput { .. })
+                    {
+                        self.apply_shell_layout();
+                    }
+                    if self.shell_meta.cursor_icon != prev_cursor
+                        && let Some(window) = &self.window.handle
+                    {
+                        window.set_cursor(
+                            self.shell_meta
+                                .cursor_icon
+                                .unwrap_or(winit::window::CursorIcon::Default),
+                        );
+                    }
+                }
+                if flow == Some(crate::shell::EventFlow::Handled) {
+                    return;
+                }
+            }
         }
         match event {
             WindowEvent::CloseRequested => self.request_close_window(),
@@ -562,7 +718,54 @@ impl App {
                     .renderer
                     .as_ref()
                     .map_or(1.0, |renderer| renderer.scale());
-                self.on_mouse_move(position.x as f32 / scale, position.y as f32 / scale);
+                let (x, y) = (position.x as f32 / scale, position.y as f32 / scale);
+                if self.shell.is_some() {
+                    self.pointer.mouse = (x, y);
+                    let in_agent = self.shell_meta.agent_rect.is_some_and(|r| r.contains(x, y));
+                    let in_editor = self
+                        .shell_meta
+                        .editor_rect
+                        .is_some_and(|r| r.contains(x, y));
+                    let in_tools = self.shell_meta.tools_rect.is_some_and(|r| r.contains(x, y));
+                    let in_git_panel = self.in_git_panel(x, y)
+                        || (self.git_panel_shown() && self.layout.git_divider.contains(x, y));
+                    let has_native_overlay = self.popup().is_some()
+                        || self.overlays.alert.is_some()
+                        || self.overlays.form_dialog.is_some()
+                        || self.overlays.plugin_input.is_some()
+                        || self.overlays.picker.open
+                        || self.search_dialog.open
+                        || self.git.changes.popup.is_some()
+                        || self.git.log.refs_popover.is_some()
+                        || self.overlays.color_picker.is_some();
+                    let native_dragging = !matches!(self.pointer.drag, Drag::None);
+                    if in_agent
+                        || in_editor
+                        || in_tools
+                        || in_git_panel
+                        || has_native_overlay
+                        || native_dragging
+                    {
+                        self.on_mouse_move(x, y);
+                    } else {
+                        let icon = if self.window_control_at(x, y).is_some() {
+                            CursorIcon::Default
+                        } else {
+                            self.shell_meta.cursor_icon.unwrap_or(CursorIcon::Default)
+                        };
+                        if self.pointer.cursor_icon != icon {
+                            self.pointer.cursor_icon = icon;
+                            if let Some(window) = &self.window.handle {
+                                window.set_cursor(icon);
+                            }
+                        }
+                        if self.window.controls {
+                            self.request_redraw();
+                        }
+                    }
+                } else {
+                    self.on_mouse_move(x, y);
+                }
             }
             WindowEvent::CursorLeft { .. } => self.cursor_left(),
             WindowEvent::MouseInput {
@@ -698,8 +901,23 @@ impl App {
     /// 提示框由窗口自行绘制时，选中按钮的事件同样直接交给此处。
     pub(in crate::app) fn handle_event(&mut self, event: UserEvent) {
         match event {
+            UserEvent::ShellWake => {
+                self.with_shell(|shell, ctx| shell.on_wake(ctx));
+            }
             UserEvent::ThemeImportReady => self.finish_theme_import(),
-            UserEvent::Picked(kind, path) => self.on_picked(kind, path),
+            UserEvent::Picked(kind, path) => {
+                if self.shell.is_some()
+                    && matches!(kind, crate::app::workspace::files::Pick::OpenFolder)
+                {
+                    #[cfg(windows)]
+                    if let Some(window) = self.window.handle.as_deref() {
+                        crate::windows::restore_after_file_dialog(window);
+                    }
+                    self.with_shell(|shell, ctx| shell.on_folder_picked(ctx, path));
+                } else {
+                    self.on_picked(kind, path);
+                }
+            }
             UserEvent::ProjectIconSaved(result) => self.project_icon_saved(result),
             UserEvent::BrowserOpened(result, dirty) => self.browser_opened(result, dirty),
             #[cfg(all(unix, not(target_os = "macos")))]

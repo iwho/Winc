@@ -393,32 +393,14 @@ pub struct Config {
     ///
     /// 可用范围见 [`Config::AGENT_STALL_TIMEOUT_RANGE`]。
     pub agent_stall_timeout: Option<u64>,
+    /// Agent 主内容区居中最大宽度（逻辑像素），默认 [`Config::AGENT_CONTENT_MAX_WIDTH`]；0 表示不限宽铺满。
+    ///
+    /// 可用范围见 [`Config::AGENT_CONTENT_MAX_WIDTH_RANGE`]。
+    pub agent_content_max_width: Option<u64>,
+    /// Agent 客户端显示顺序（如 `["codex", "antigravity", "opencode", "claude"]`，支持别名 `"agy"`）。
+    pub agent_client_order: Option<Vec<String>>,
     /// Explicit path to the Codex executable, from user settings only.
     pub agent_executable: Option<String>,
-    /// Whether Personal Harness integration is enabled. Defaults to `true`.
-    pub harness_enabled: Option<bool>,
-    /// Optional path to the Personal Harness repository directory.
-    pub harness_dir: Option<String>,
-    /// Optional path to the `personal-harness` CLI executable.
-    pub harness_executable: Option<String>,
-    /// Whether General Harness experiences participate in recall. Defaults to `true`.
-    pub harness_general_enabled: Option<bool>,
-    /// Whether Personal Harness experiences participate in recall. Defaults to `true`.
-    pub harness_personal_enabled: Option<bool>,
-    /// Whether automatic recall before sending prompts is enabled. Defaults to `true`.
-    pub harness_recall_enabled: Option<bool>,
-    /// Maximum number of memories injected per prompt.
-    pub harness_max_memories: Option<usize>,
-    /// Maximum token budget for injected memory context per prompt.
-    pub harness_max_tokens: Option<usize>,
-    /// Timeout in milliseconds for a single recall call.
-    pub harness_timeout_ms: Option<u64>,
-    /// Whether automatic post-turn learning is enabled. Defaults to `true`.
-    pub harness_learn_enabled: Option<bool>,
-    /// Whether learning runs asynchronously off the UI thread. Defaults to `true`.
-    pub harness_learn_async: Option<bool>,
-    /// Explicit authorization for Personal Harness to send redacted summaries to an external LLM.
-    pub harness_allow_external: Option<bool>,
     /// 终端的等宽字体，写法同 [`Config::editor_font`]；未设置时与编辑区相同。
     pub terminal_font: Option<String>,
     /// 终端的字号（点）；未设置时用编辑区的默认字号，不随编辑区字号变化。
@@ -1096,70 +1078,6 @@ impl Config {
             .unwrap_or(Self::AGENT_USER_MESSAGE_PREVIEW_LINES)
     }
 
-    /// 默认单次最多注入的 Personal Harness 记忆条数。
-    pub const HARNESS_MAX_MEMORIES: usize = 5;
-    /// `harness.maxMemories` 的允许范围。
-    pub const HARNESS_MAX_MEMORIES_RANGE: std::ops::RangeInclusive<f32> = 1.0..=20.0;
-    /// 默认单次注入的 Personal Harness 上下文 Token 预算。
-    pub const HARNESS_MAX_TOKENS: usize = 500;
-    /// `harness.maxTokens` 的允许范围。
-    pub const HARNESS_MAX_TOKENS_RANGE: std::ops::RangeInclusive<f32> = 64.0..=4000.0;
-    /// 默认单次 Recall 超时（毫秒）。
-    pub const HARNESS_TIMEOUT_MS: u64 = 1500;
-    /// `harness.timeoutMs` 的允许范围。
-    pub const HARNESS_TIMEOUT_MS_RANGE: std::ops::RangeInclusive<f32> = 100.0..=10_000.0;
-
-    /// Whether Personal Harness integration is enabled.
-    pub fn harness_enabled(&self) -> bool {
-        self.harness_enabled.unwrap_or(true)
-    }
-
-    /// Whether the General Harness layer is enabled for recall.
-    pub fn harness_general_enabled(&self) -> bool {
-        self.harness_general_enabled.unwrap_or(true)
-    }
-
-    /// Whether the Personal Harness layer is enabled for recall.
-    pub fn harness_personal_enabled(&self) -> bool {
-        self.harness_personal_enabled.unwrap_or(true)
-    }
-
-    /// Whether automatic recall is enabled.
-    pub fn harness_recall_enabled(&self) -> bool {
-        self.harness_recall_enabled.unwrap_or(true)
-    }
-
-    /// Maximum number of memories injected per prompt.
-    pub fn harness_max_memories(&self) -> usize {
-        self.harness_max_memories
-            .unwrap_or(Self::HARNESS_MAX_MEMORIES)
-    }
-
-    /// Maximum token budget for injected memory context per prompt.
-    pub fn harness_max_tokens(&self) -> usize {
-        self.harness_max_tokens.unwrap_or(Self::HARNESS_MAX_TOKENS)
-    }
-
-    /// Recall timeout in milliseconds.
-    pub fn harness_timeout_ms(&self) -> u64 {
-        self.harness_timeout_ms.unwrap_or(Self::HARNESS_TIMEOUT_MS)
-    }
-
-    /// Whether automatic learning is enabled.
-    pub fn harness_learn_enabled(&self) -> bool {
-        self.harness_learn_enabled.unwrap_or(true)
-    }
-
-    /// Whether learning runs asynchronously.
-    pub fn harness_learn_async(&self) -> bool {
-        self.harness_learn_async.unwrap_or(true)
-    }
-
-    /// Whether sending redacted session summaries to external LLMs is authorized.
-    pub fn harness_allow_external(&self) -> bool {
-        self.harness_allow_external.unwrap_or(false)
-    }
-
     /// Agent 会话判定无响应的默认静默时长（秒）。
     pub const AGENT_STALL_TIMEOUT: u64 = 180;
 
@@ -1169,8 +1087,34 @@ impl Config {
     /// 当前配置的 Agent 无响应静默时长；返回 `None` 表示关闭静默检测。
     #[must_use]
     pub fn agent_stall_timeout(&self) -> Option<std::time::Duration> {
-        let secs = self.agent_stall_timeout.unwrap_or(Self::AGENT_STALL_TIMEOUT);
+        let secs = self
+            .agent_stall_timeout
+            .unwrap_or(Self::AGENT_STALL_TIMEOUT);
         (secs > 0).then(|| std::time::Duration::from_secs(secs))
+    }
+
+    /// `agent.contentMaxWidth` 默认值（逻辑像素）：宽屏居中留白，小于该宽度时自动铺满主工作区。
+    pub const AGENT_CONTENT_MAX_WIDTH: u64 = 880;
+
+    /// `agent.contentMaxWidth` 允许的取值范围（逻辑像素），0 表示不限宽铺满。
+    pub const AGENT_CONTENT_MAX_WIDTH_RANGE: std::ops::RangeInclusive<f32> = 0.0..=2400.0;
+
+    /// 当前配置的 Agent 主内容区居中最大宽度（逻辑像素）；返回 `None` 表示不限宽铺满。
+    #[must_use]
+    pub fn agent_content_max_width(&self) -> Option<f32> {
+        let width = self
+            .agent_content_max_width
+            .unwrap_or(Self::AGENT_CONTENT_MAX_WIDTH);
+        (width > 0).then_some(width as f32)
+    }
+
+    /// `agent.clientOrder` 默认顺序。
+    pub const AGENT_CLIENT_ORDER: [&'static str; 4] = ["codex", "antigravity", "opencode", "claude"];
+
+    /// 当前配置的 Agent 客户端显示顺序；未配置时返回空切片（由消费端回退到默认顺序）。
+    #[must_use]
+    pub fn agent_client_order(&self) -> &[String] {
+        self.agent_client_order.as_deref().unwrap_or(&[])
     }
 
     /// 编辑区字号的合法范围（点）。

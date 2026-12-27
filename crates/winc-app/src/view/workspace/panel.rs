@@ -103,6 +103,21 @@ pub(super) fn draw_view_tabs(app: &App, frame: &mut Frame<'_>) {
             draw_change_dot(frame, p, rect, base, clip);
         }
     }
+    if let Some(rect) = app.shell_bot_tab_rect() {
+        let hovered = app.pointer.hover == Hover::ShellBotTab;
+        if hovered {
+            frame.rect_clipped(rect, RADIUS_ROW, p.hover, clip);
+        }
+        label(
+            frame,
+            app,
+            app.fonts.ui_small,
+            (rect.x + 8.0, rect),
+            "Bot",
+            if hovered { p.text } else { p.text_muted },
+            rect.intersect(clip),
+        );
+    }
 }
 
 /// 分段控件里凸起那一段的底色和细边：浅色配色是叠了 [`SEGMENT_LIGHT`] 白色的卡片底色、淡黑边；

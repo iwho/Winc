@@ -282,6 +282,7 @@ pub const ACTIONS: &[Action] = {
         TogglePreview,
         ShowPreviewSource,
         ShowPreviewSplit,
+        ShowPreviewVisual,
         ShowPreviewOnly,
         ToggleReadOnly,
         ToggleReadOnlyAll,

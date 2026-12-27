@@ -14,26 +14,32 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 mod shutdown;
-use shutdown::Shutdown;
+pub(crate) use shutdown::Shutdown;
 
 use crate::protocol::{Protocol, Reply, request};
 use crate::*;
 
 const MAX_FRAME: usize = 8 * 1024 * 1024;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const BATCH_INTERVAL: Duration = Duration::from_millis(12);
-const MAX_PENDING: usize = 64;
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const BATCH_INTERVAL: Duration = Duration::from_millis(12);
+pub(crate) const MAX_PENDING: usize = 64;
 #[cfg(target_os = "macos")]
 const MACOS_BIN_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
 
 type Job = (u64, Command);
 pub(crate) type PathResolver = Box<dyn FnOnce() -> Option<OsString> + Send + 'static>;
 
+enum SupervisorMsg {
+    Job(Job),
+    Wire(Result<Value, Failure>),
+}
+
 /// A lazily launched connection to the locally installed Codex App Server.
 pub struct CodexProvider(Transport);
 
 struct Transport {
-    commands: SyncSender<Job>,
+    inbox: SyncSender<SupervisorMsg>,
+    job_count: Arc<std::sync::atomic::AtomicUsize>,
     events: Option<Receiver<Vec<Event>>>,
     wake_pending: Arc<AtomicBool>,
     shutdown: Arc<Shutdown>,
@@ -98,7 +104,10 @@ impl Transport {
         skip_permissions: bool,
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
-        let (commands, jobs) = mpsc::sync_channel(32);
+        let (inbox_tx, inbox_rx) = mpsc::sync_channel(64);
+        let job_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_job_count = Arc::clone(&job_count);
+        let wire_inbox = inbox_tx.clone();
         let (out, events) = mpsc::sync_channel(4);
         let wake_pending = Arc::new(AtomicBool::new(false));
         let wake_flag = Arc::clone(&wake_pending);
@@ -132,7 +141,9 @@ impl Transport {
                     executable,
                     resolve_path,
                     skip_permissions,
-                    jobs,
+                    inbox_rx,
+                    wire_inbox,
+                    worker_job_count,
                     &process_shutdown,
                     &publish,
                 ) {
@@ -140,7 +151,8 @@ impl Transport {
                 }
             })?;
         Ok(Self {
-            commands,
+            inbox: inbox_tx,
+            job_count,
             events: Some(events),
             wake_pending,
             shutdown,
@@ -151,10 +163,11 @@ impl Transport {
 
     #[cfg(test)]
     fn with_supervisor(supervisor: thread::JoinHandle<()>) -> Self {
-        let (commands, _jobs) = mpsc::sync_channel(1);
+        let (inbox, _rx) = mpsc::sync_channel(1);
         let (_events, events) = mpsc::sync_channel(1);
         Self {
-            commands,
+            inbox,
+            job_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             events: Some(events),
             wake_pending: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(Shutdown::default()),
@@ -198,12 +211,17 @@ impl AgentProvider for Transport {
             return Err(SubmitError::PromptTooLarge);
         }
         let id = self.next_id;
-        self.commands
-            .try_send((id, command))
-            .map_err(|error| match error {
+        if self.job_count.load(Ordering::Acquire) >= MAX_PENDING / 2 {
+            return Err(SubmitError::Busy);
+        }
+        self.job_count.fetch_add(1, Ordering::AcqRel);
+        if let Err(error) = self.inbox.try_send(SupervisorMsg::Job((id, command))) {
+            self.job_count.fetch_sub(1, Ordering::AcqRel);
+            return Err(match error {
                 TrySendError::Full(_) => SubmitError::Busy,
                 TrySendError::Disconnected(_) => SubmitError::Disconnected,
-            })?;
+            });
+        }
         self.next_id += 1;
         Ok(id)
     }
@@ -220,13 +238,179 @@ impl AgentProvider for Transport {
     }
 }
 
-struct ProcessGuard<'a>(Child, &'a Shutdown);
+pub(crate) struct ProcessGuard<'a>(pub(crate) Option<Child>, pub(crate) &'a Shutdown);
+
+impl<'a> ProcessGuard<'a> {
+    pub(crate) fn new(child: Child, shutdown: &'a Shutdown) -> Self {
+        Self(Some(child), shutdown)
+    }
+
+    fn take(&mut self) -> Child {
+        self.0.take().expect("child still owned")
+    }
+}
 
 impl Drop for ProcessGuard<'_> {
     fn drop(&mut self) {
-        self.1.release();
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if let Some(mut child) = self.0.take() {
+            self.1.release();
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+pub(crate) type SpawnedBackend = (
+    Child,
+    SyncSender<Value>,
+    Vec<thread::JoinHandle<()>>,
+    PathBuf,
+);
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_wire_backend(
+    backend: Backend,
+    root: &Path,
+    standalone: bool,
+    executable: Option<PathBuf>,
+    resolve_path: Option<PathResolver>,
+    skip_permissions: bool,
+    shutdown: &Shutdown,
+    on_wire: impl Fn(Result<Value, Failure>) + Send + 'static + Clone,
+) -> Result<SpawnedBackend, Failure> {
+    let resolved_path = resolve_path.and_then(|resolve| resolve());
+    let search_path = resolved_path
+        .as_deref()
+        .map(OsStr::to_os_string)
+        .or_else(|| std::env::var_os("PATH"));
+    let executable = match backend {
+        Backend::Codex => codex_path(executable, search_path.as_deref())?,
+        Backend::Antigravity => acp_path("agy", search_path.as_deref())?,
+        Backend::Claude => acp_path("claude-agent-acp", search_path.as_deref())?,
+        Backend::OpenCode => acp_path("opencode", search_path.as_deref())?,
+    };
+    let args = backend_args(backend, skip_permissions);
+    let root = if standalone {
+        standalone_directory(root)?
+    } else {
+        winc_config::files::canonicalize(root).map_err(|_| Failure::Workspace)?
+    };
+    if root.to_str().is_none() || !root.is_dir() {
+        return Err(Failure::Workspace);
+    }
+    let mut process = Process::new(executable);
+    process
+        .args(args)
+        .current_dir(&root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "macos")]
+    {
+        // The npm launcher uses /usr/bin/env node, even when the agent is found by absolute path.
+        let dirs = search_path.iter().flat_map(std::env::split_paths);
+        let path = std::env::join_paths(dirs.chain(MACOS_BIN_DIRS.map(PathBuf::from)))
+            .map_err(|_| Failure::Start)?;
+        process.env("PATH", path);
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(path) = &resolved_path {
+        process.env("PATH", path);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        process.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        process.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let spawned = process.spawn().map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => Failure::ExecutableNotFound,
+        _ => Failure::Start,
+    })?;
+    let mut child = ProcessGuard::new(spawned, shutdown);
+    let raw = child.0.as_mut().expect("child");
+    shutdown.register(raw).map_err(|_| Failure::Start)?;
+
+    let stdin = raw.stdin.take().ok_or(Failure::Start)?;
+    let stdout = raw.stdout.take().ok_or(Failure::Start)?;
+    let mut stderr = raw.stderr.take().ok_or(Failure::Start)?;
+    let (wire_out, outgoing) = mpsc::sync_channel::<Value>(32);
+    let on_wire_stdin = on_wire.clone();
+    let on_wire_stdout = on_wire;
+    let mut workers = Vec::new();
+    workers.push(
+        thread::Builder::new()
+            .name("winc-codex-stdin".into())
+            .spawn(move || {
+                let mut pipe = BufWriter::new(stdin);
+                for value in outgoing {
+                    if serde_json::to_writer(&mut pipe, &value).is_err()
+                        || pipe.write_all(b"\n").and_then(|()| pipe.flush()).is_err()
+                    {
+                        on_wire_stdin(Err(Failure::Exited));
+                        break;
+                    }
+                }
+            })
+            .map_err(|_| Failure::Start)?,
+    );
+    workers.push(
+        thread::Builder::new()
+            .name("winc-codex-stdout".into())
+            .spawn(move || {
+                let mut pipe = BufReader::new(stdout);
+                let mut line = Vec::new();
+                loop {
+                    let frame = read_frame(&mut pipe, &mut line);
+                    let done = frame.is_err();
+                    on_wire_stdout(frame);
+                    if done {
+                        break;
+                    }
+                }
+            })
+            .map_err(|_| Failure::Start)?,
+    );
+    workers.push(
+        thread::Builder::new()
+            .name("winc-codex-stderr".into())
+            .spawn(move || {
+                let _ = io::copy(&mut stderr, &mut io::sink());
+            })
+            .map_err(|_| Failure::Start)?,
+    );
+    Ok((child.take(), wire_out, workers, root))
+}
+
+pub(crate) fn init_wire_client<'a>(
+    backend: Backend,
+    root: PathBuf,
+    skip_permissions: bool,
+    wire_out: &'a SyncSender<Value>,
+) -> Result<Box<dyn WireClient + 'a>, Failure> {
+    if backend == Backend::Codex {
+        let mut client = Client::new(root, wire_out);
+        client.send_request(
+            0,
+            request(
+                0,
+                "initialize",
+                json!({
+                    "clientInfo": {"name": "winc", "title": "Winc", "version": "1"},
+                }),
+            ),
+            Reply::Initialize,
+        )?;
+        Ok(Box::new(client))
+    } else {
+        let client = crate::acp::AcpClient::new(root, wire_out)
+            .with_skip_permissions(backend == Backend::Antigravity && skip_permissions);
+        client.initialize()?;
+        Ok(Box::new(client))
     }
 }
 
@@ -248,7 +432,9 @@ fn supervise(
     executable: Option<PathBuf>,
     resolve_path: Option<PathResolver>,
     skip_permissions: bool,
-    jobs: Receiver<Job>,
+    inbox: Receiver<SupervisorMsg>,
+    wire_inbox: SyncSender<SupervisorMsg>,
+    job_count: Arc<std::sync::atomic::AtomicUsize>,
     shutdown: &Shutdown,
     publish: &impl Fn(Vec<Event>) -> Result<(), ()>,
 ) -> Result<(), Failure> {
@@ -305,15 +491,16 @@ fn supervise(
         io::ErrorKind::NotFound => Failure::ExecutableNotFound,
         _ => Failure::Start,
     })?;
-    let mut child = ProcessGuard(spawned, shutdown);
-    shutdown.register(&child.0).map_err(|_| Failure::Start)?;
+    let mut child = ProcessGuard::new(spawned, shutdown);
+    let raw = child.0.as_mut().expect("child");
+    shutdown.register(raw).map_err(|_| Failure::Start)?;
 
-    let stdin = child.0.stdin.take().ok_or(Failure::Start)?;
-    let stdout = child.0.stdout.take().ok_or(Failure::Start)?;
-    let mut stderr = child.0.stderr.take().ok_or(Failure::Start)?;
+    let stdin = raw.stdin.take().ok_or(Failure::Start)?;
+    let stdout = raw.stdout.take().ok_or(Failure::Start)?;
+    let mut stderr = raw.stderr.take().ok_or(Failure::Start)?;
     let (wire_out, outgoing) = mpsc::sync_channel::<Value>(32);
-    let (incoming, wire_in) = mpsc::sync_channel(8);
-    let incoming_writer = incoming.clone();
+    let incoming_writer = wire_inbox.clone();
+    let incoming_reader = wire_inbox;
     let mut workers = Vec::new();
     let result = (|| {
         workers.push(
@@ -325,7 +512,7 @@ fn supervise(
                         if serde_json::to_writer(&mut pipe, &value).is_err()
                             || pipe.write_all(b"\n").and_then(|()| pipe.flush()).is_err()
                         {
-                            let _ = incoming_writer.send(Err(Failure::Exited));
+                            let _ = incoming_writer.send(SupervisorMsg::Wire(Err(Failure::Exited)));
                             break;
                         }
                     }
@@ -341,7 +528,7 @@ fn supervise(
                     loop {
                         let frame = read_frame(&mut pipe, &mut line);
                         let done = frame.is_err();
-                        if incoming.send(frame).is_err() || done {
+                        if incoming_reader.send(SupervisorMsg::Wire(frame)).is_err() || done {
                             break;
                         }
                     }
@@ -374,37 +561,57 @@ fn supervise(
             )?;
             Box::new(client)
         } else {
-            let client = crate::acp::AcpClient::new(root, &wire_out);
+            let client = crate::acp::AcpClient::new(root, &wire_out)
+                .with_skip_permissions(backend == Backend::Antigravity && skip_permissions);
             client.initialize()?;
             Box::new(client)
         };
         loop {
             let mut events = Vec::new();
-            let deadline = Instant::now() + BATCH_INTERVAL;
-            for _ in 0..32 {
-                match jobs.try_recv() {
-                    Ok((id, cmd)) if client.ready() => client.command(id, cmd, &mut events)?,
-                    Ok((id, _)) => events.push(Event::RequestFailed(id, Failure::Rejected(-32000))),
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => return Ok(()),
-                }
-            }
             let mut failure = None;
-            for _ in 0..64 {
-                match wire_in.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                    Ok(Ok(value)) => client.receive(value, &mut events)?,
-                    Ok(Err(error)) => {
-                        failure = Some(error);
+            let mut first = match inbox.recv_timeout(Duration::from_millis(250)) {
+                Ok(msg) => Some(msg),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            };
+            if first.is_some() {
+                let deadline = Instant::now() + BATCH_INTERVAL;
+                for _ in 0..96 {
+                    let msg = if let Some(msg) = first.take() {
+                        msg
+                    } else if events.iter().any(|e| !matches!(e, Event::Delta(..))) {
+                        // 控制与生命周期事件（如 Ready / SessionOpened）立即推送，不等待流式合批窗口。
+                        match inbox.try_recv() {
+                            Ok(msg) => msg,
+                            Err(TryRecvError::Empty) => break,
+                            Err(TryRecvError::Disconnected) => return Ok(()),
+                        }
+                    } else {
+                        match inbox.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        {
+                            Ok(msg) => msg,
+                            Err(mpsc::RecvTimeoutError::Timeout) => break,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                        }
+                    };
+                    match msg {
+                        SupervisorMsg::Job((id, cmd)) => {
+                            job_count.fetch_sub(1, Ordering::AcqRel);
+                            if client.ready() {
+                                client.command(id, cmd, &mut events)?;
+                            } else {
+                                events.push(Event::RequestFailed(id, Failure::Rejected(-32000)));
+                            }
+                        }
+                        SupervisorMsg::Wire(Ok(value)) => client.receive(value, &mut events)?,
+                        SupervisorMsg::Wire(Err(error)) => {
+                            failure = Some(error);
+                            break;
+                        }
+                    }
+                    if Instant::now() >= deadline {
                         break;
                     }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        failure = Some(Failure::Exited);
-                        break;
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => break,
-                }
-                if Instant::now() >= deadline {
-                    break;
                 }
             }
             client.expire(&mut events)?;
@@ -418,7 +625,7 @@ fn supervise(
     })();
     drop(child);
     drop(wire_out);
-    drop(wire_in);
+    drop(inbox);
     // The supervisor reaps the process and joins the pipe workers outside the event loop.
     for worker in workers {
         if cfg!(any(unix, windows)) || worker.is_finished() {
@@ -476,6 +683,11 @@ fn acp_path(name: &str, search_path: Option<&OsStr>) -> Result<PathBuf, Failure>
         .ok_or(Failure::ExecutableNotFound)
 }
 
+pub(crate) fn resolve_codex_executable(configured: Option<PathBuf>) -> Option<PathBuf> {
+    let search_path = std::env::var_os("PATH");
+    codex_path(configured, search_path.as_deref()).ok()
+}
+
 fn codex_path(
     configured: Option<PathBuf>,
     search_path: Option<&OsStr>,
@@ -497,10 +709,42 @@ fn codex_path(
         .find(|path| path.is_file());
     #[cfg(windows)]
     let from_path = from_path.or_else(|| {
+        if let Some(installed) = packaged_codex_path() {
+            return Some(installed);
+        }
         let local_app_data = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
         desktop_codex_path(&local_app_data)
     });
     from_path.ok_or(Failure::ExecutableNotFound)
+}
+
+/// Store installations keep the current CLI inside the registered application package.
+/// The legacy LocalAppData cache can survive upgrades and contain an obsolete CLI.
+#[cfg(windows)]
+fn packaged_codex_path() -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    let powershell = PathBuf::from(std::env::var_os("SystemRoot")?)
+        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let output = std::process::Command::new(powershell)
+        .args([
+            "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | Select-Object -ExpandProperty InstallLocation",
+        ])
+        .creation_flags(0x08000000)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    packaged_codex_from_locations(std::str::from_utf8(&output.stdout).ok()?)
+}
+
+#[cfg(windows)]
+fn packaged_codex_from_locations(locations: &str) -> Option<PathBuf> {
+    locations.lines().filter_map(|line| {
+        let root = PathBuf::from(line.trim().trim_start_matches('\u{feff}'));
+        root.is_absolute().then(|| root.join("app/resources/codex.exe"))
+    }).find(|path| path.is_file())
 }
 
 /// The desktop app caches its CLI in versioned directories outside the user's PATH.
@@ -554,6 +798,17 @@ pub(crate) trait WireClient {
         command: Command,
         events: &mut Vec<Event>,
     ) -> Result<(), Failure>;
+    /// 以指定工作树根目录执行命令（供跨工作树共享进程池按请求隔离 `cwd`）。
+    fn command_in(
+        &mut self,
+        id: u64,
+        command: Command,
+        root: &Path,
+        events: &mut Vec<Event>,
+    ) -> Result<(), Failure> {
+        let _ = root;
+        self.command(id, command, events)
+    }
     fn receive(&mut self, value: Value, events: &mut Vec<Event>) -> Result<(), Failure>;
     fn expire(&mut self, events: &mut Vec<Event>) -> Result<(), Failure>;
 }
@@ -568,7 +823,16 @@ impl WireClient for Client<'_> {
         command: Command,
         events: &mut Vec<Event>,
     ) -> Result<(), Failure> {
-        self.command(id, command, events)
+        self.command_with_root(id, command, None, events)
+    }
+    fn command_in(
+        &mut self,
+        id: u64,
+        command: Command,
+        root: &Path,
+        events: &mut Vec<Event>,
+    ) -> Result<(), Failure> {
+        self.command_with_root(id, command, Some(root), events)
     }
     fn receive(&mut self, value: Value, events: &mut Vec<Event>) -> Result<(), Failure> {
         self.receive(value, events)
@@ -582,6 +846,7 @@ struct Client<'a> {
     root: PathBuf,
     wire: &'a SyncSender<Value>,
     requests: HashMap<u64, (Instant, Reply)>,
+    request_roots: HashMap<u64, PathBuf>,
     protocol: Protocol,
     next_approval: u64,
     ready: bool,
@@ -593,6 +858,7 @@ impl<'a> Client<'a> {
             root,
             wire,
             requests: HashMap::new(),
+            request_roots: HashMap::new(),
             protocol: Protocol::default(),
             next_approval: 0,
             ready: false,
@@ -610,7 +876,13 @@ impl<'a> Client<'a> {
         Ok(())
     }
 
-    fn command(&mut self, id: u64, cmd: Command, events: &mut Vec<Event>) -> Result<(), Failure> {
+    fn command_with_root(
+        &mut self,
+        id: u64,
+        cmd: Command,
+        root_override: Option<&Path>,
+        events: &mut Vec<Event>,
+    ) -> Result<(), Failure> {
         if self.requests.len() >= MAX_PENDING {
             events.push(Event::RequestFailed(id, Failure::Rejected(-32000)));
             return Ok(());
@@ -619,8 +891,17 @@ impl<'a> Client<'a> {
             Command::Approve { approval, .. } => Some(*approval),
             _ => None,
         };
-        match self.protocol.command(id, cmd, &self.root) {
-            Ok((message, Some(reply))) => self.send_request(id, message, reply)?,
+        let target_root = root_override.unwrap_or(&self.root);
+        match self.protocol.command(id, cmd, target_root) {
+            Ok((message, Some(reply))) => {
+                if let Some(custom) = root_override {
+                    self.request_roots.insert(id, custom.to_path_buf());
+                }
+                if let Err(error) = self.send_request(id, message, reply) {
+                    self.request_roots.remove(&id);
+                    return Err(error);
+                }
+            }
             Ok((message, None)) => {
                 self.write(message)?;
                 if let Some(approval) = approval {
@@ -656,8 +937,11 @@ impl<'a> Client<'a> {
             return Ok(());
         };
         let Some((_, reply)) = self.requests.remove(&id) else {
+            self.request_roots.remove(&id);
             return Ok(());
         };
+        let req_root_owned = self.request_roots.remove(&id);
+        let req_root = req_root_owned.as_deref().unwrap_or(&self.root);
         if let Some(code) = value["error"]["code"].as_i64() {
             if id < 2 {
                 return Err(Failure::Rejected(code));
@@ -681,14 +965,20 @@ impl<'a> Client<'a> {
             }
             Reply::Initialize => return Err(Failure::Protocol),
             Reply::ReadOnlyConfig => {
-                if let Some(message) = Protocol::start_read_only(id, &result, &self.root) {
+                if let Some(message) = Protocol::start_read_only(id, &result, req_root) {
+                    if let Some(custom) = req_root_owned {
+                        self.request_roots.insert(id, custom);
+                    }
                     self.send_request(id, message, Reply::ReadOnlySession)?;
                 } else {
                     events.push(Event::RequestFailed(id, Failure::Protocol));
                 }
             }
             Reply::Resume | Reply::ForkSession => {
-                if let Some(session) = self.protocol.opened(&result, &self.root) {
+                if let Some(session) = self.protocol.opened(&result, req_root) {
+                    if let Some(custom) = req_root_owned {
+                        self.request_roots.insert(id, custom);
+                    }
                     self.send_request(id, request(id, "thread/turns/list", json!({
                         "threadId": session.id, "limit": 16, "sortDirection": "desc", "itemsView": "full",
                     })), Reply::Recent(session))?;
@@ -713,7 +1003,7 @@ impl<'a> Client<'a> {
                 }
                 events.push(
                     self.protocol
-                        .reply(id, reply, &result, &self.root)
+                        .reply(id, reply, &result, req_root)
                         .unwrap_or(Event::RequestFailed(id, Failure::Protocol)),
                 );
             }
@@ -736,6 +1026,7 @@ impl<'a> Client<'a> {
                 // turn. Tear down this connection instead of resending.
                 fatal = true;
             }
+            self.request_roots.remove(&id);
             events.push(Event::RequestFailed(id, Failure::Timeout));
             false
         });
@@ -746,6 +1037,21 @@ impl<'a> Client<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn packaged_discovery_uses_existing_absolute_package_locations() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("winc-packaged-codex-{}", std::process::id()));
+        let resources = root.join("app/resources");
+        std::fs::create_dir_all(&resources)?;
+        let executable = resources.join("codex.exe");
+        std::fs::write(&executable, [])?;
+        let locations = format!("relative\r\n{}\r\n{}\r\n", root.join("missing").display(), root.display());
+        assert_eq!(packaged_codex_from_locations(&locations), Some(executable));
+        assert_eq!(packaged_codex_from_locations("relative\r\n"), None);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[cfg(windows)]
     #[test]
@@ -872,5 +1178,20 @@ mod tests {
         assert_eq!(backend_args(Backend::Codex, true), &["app-server"]);
         assert!(backend_args(Backend::Claude, true).is_empty());
         assert_eq!(backend_args(Backend::OpenCode, true), &["acp"]);
+    }
+
+    #[test]
+    fn client_command_in_uses_per_request_root_for_codex_cwd() {
+        let (wire, outgoing) = mpsc::sync_channel(4);
+        let wt_a = PathBuf::from("/wt-a");
+        let wt_b = PathBuf::from("/wt-b");
+        let mut client = Client::new(wt_a, &wire);
+        let mut events = Vec::new();
+        client
+            .command_in(10, Command::NewSession, &wt_b, &mut events)
+            .unwrap();
+        let req = outgoing.recv().unwrap();
+        assert_eq!(req["method"], "thread/start");
+        assert_eq!(req["params"]["cwd"], "/wt-b");
     }
 }

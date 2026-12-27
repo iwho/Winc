@@ -267,7 +267,7 @@ impl ChatTypeset<'_, '_> {
             },
             Mark::Fill {
                 rect: Rect::new(x + 1.0, y + CODE_HEADER, (width - 2.0).max(0.0), 1.0),
-                color: self.style.code_border.alpha(0.75),
+                color: self.style.code_border.alpha(0.55),
                 radius: 0.0,
             },
         ];
@@ -416,7 +416,7 @@ impl ChatTypeset<'_, '_> {
         out: &mut Out,
     ) -> Flow {
         let base = self.base;
-        let bar_w = 3.0;
+        let bar_w = 2.0;
         let pad_left = 12.0;
         let pad_right = 28.0;
         let pad_y = 6.0;

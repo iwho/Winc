@@ -154,7 +154,6 @@ pub(super) const SECTIONS: &[(&str, &[Field])] = &[
     ("update", UPDATE),
     ("terminal", TERMINAL),
     ("agent", AGENT),
-    ("harness", HARNESS),
     ("vim", VIM),
     ("git", GIT),
     ("ai", AI),
@@ -710,6 +709,55 @@ const AGENT: &[Field] = &[
                 .map(|secs| Json::Number(secs as f64))
         },
     },
+    Field {
+        key: "contentMaxWidth",
+        hint: Hint::Number,
+        read: |config, value, name, problems| {
+            let label = t!("settings-agent-content-max-width");
+            config.agent_content_max_width = read_u64(
+                value,
+                name,
+                Config::AGENT_CONTENT_MAX_WIDTH_RANGE,
+                label,
+                problems,
+            );
+        },
+        write: |config| {
+            config
+                .agent_content_max_width
+                .map(|width| Json::Number(width as f64))
+        },
+    },
+    Field {
+        key: "clientOrder",
+        hint: Hint::Array,
+        read: |config, value, name, problems| {
+            let Some(items) = value.as_array() else {
+                problems.push(t!("config-not-array", name = name));
+                return;
+            };
+            let mut order = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                let problems = &mut problems.index(index);
+                let Some(raw) = item.as_str() else {
+                    problems.push(t!("config-item-not-string", name = name));
+                    continue;
+                };
+                let key = raw.trim().to_ascii_lowercase();
+                if !key.is_empty() && !order.contains(&key) {
+                    order.push(key);
+                }
+            }
+            config.agent_client_order = (!order.is_empty()).then_some(order);
+        },
+        write: |config| {
+            config
+                .agent_client_order
+                .as_ref()
+                .filter(|order| !order.is_empty())
+                .map(|order| Json::Array(order.iter().cloned().map(Json::String).collect()))
+        },
+    },
     string_field!("executable", agent_executable),
 ];
 
@@ -1024,9 +1072,7 @@ mod ai;
 use ai::AI;
 mod commands;
 mod editor;
-mod harness;
 use commands::{DEBUG, commands_json, read_commands, read_server_commands, server_commands_json};
-use harness::HARNESS;
 use editor::EDITOR;
 pub(super) mod hosts;
 use hosts::{hosts_json, read_env, read_hosts, read_trimmed};

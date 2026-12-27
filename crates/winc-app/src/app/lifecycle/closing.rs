@@ -548,6 +548,9 @@ impl App {
         match request {
             CloseRequest::Tabs(ids) => {
                 self.remove_tabs(&ids);
+                if self.shell.is_some() && self.editor.documents.is_empty() {
+                    self.notify_shell_review_empty();
+                }
                 // 没有打开目录的窗口关掉了最后一个标签：开了「自动关闭空窗口」时随之关闭。
                 let empty = self.editor.workspace.is_none() && self.editor.documents.is_empty();
                 if empty && self.config.close_when_empty == Some(true) {

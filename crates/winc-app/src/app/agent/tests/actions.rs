@@ -54,6 +54,7 @@ fn p0_revert_checkpoints_and_turn_file_actions() {
             title: "Revert test".into(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -256,6 +257,7 @@ fn p0_plan_mode_and_review_flows() {
                 title: String::new(),
                 model: None,
                 effort: None,
+                updated_at: None,
             },
             Vec::new(),
             None,
@@ -349,6 +351,7 @@ fn p0_plan_mode_and_review_flows() {
             title: String::new(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -732,6 +735,7 @@ fn p0_history_search_focus_rename_archive_and_fork() {
                 title: "Fix login".into(),
                 model: None,
                 effort: None,
+                updated_at: None,
             },
             Vec::new(),
             None,
@@ -753,6 +757,7 @@ fn p0_history_search_focus_rename_archive_and_fork() {
                 title: "Fix login".into(),
                 model: None,
                 effort: None,
+                updated_at: None,
             },
             Session {
                 id: "s2".into(),
@@ -760,6 +765,7 @@ fn p0_history_search_focus_rename_archive_and_fork() {
                 title: "Add dark mode".into(),
                 model: None,
                 effort: None,
+                updated_at: None,
             },
         ],
         None,
@@ -809,7 +815,7 @@ fn p0_history_search_focus_rename_archive_and_fork() {
         .unwrap()
         .hits
         .iter()
-        .find_map(|(r, h)| matches!(h, Hit::ChooseSession(id) if id == "s1").then_some(*r))
+        .find_map(|(r, h)| matches!(h, Hit::ChooseSession(_, id) if id == "s1").then_some(*r))
         .expect("session s1 row");
     app.pointer.cursor_inside = true;
     app.on_mouse_move(row_s1.x + row_s1.w * 0.5, row_s1.y + row_s1.h * 0.5);
@@ -817,20 +823,20 @@ fn p0_history_search_focus_rename_archive_and_fork() {
     let hits = &app.agent.as_ref().unwrap().hits;
     assert!(
         hits.iter()
-            .any(|(_, h)| matches!(h, Hit::StartRenameSession(id) if id == "s1"))
+            .any(|(_, h)| matches!(h, Hit::StartRenameSession(_, id) if id == "s1"))
     );
     assert!(
         hits.iter()
-            .any(|(_, h)| matches!(h, Hit::ArchiveSession(id) if id == "s1"))
+            .any(|(_, h)| matches!(h, Hit::ArchiveSession(_, id) if id == "s1"))
     );
     assert!(
         hits.iter()
-            .any(|(_, h)| matches!(h, Hit::ForkSession(id) if id == "s1"))
+            .any(|(_, h)| matches!(h, Hit::ForkSession(_, id) if id == "s1"))
     );
 
     click_hit(
         &mut app,
-        |h| matches!(h, Hit::StartRenameSession(id) if id == "s1"),
+        |h| matches!(h, Hit::StartRenameSession(_, id) if id == "s1"),
     );
     app.agent
         .as_mut()
@@ -914,6 +920,7 @@ fn p0_history_search_focus_rename_archive_and_fork() {
             title: "Add dark mode".into(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -1010,4 +1017,922 @@ fn codex_side_chat_sends_plan_turns_without_changing_main_mode() {
     ));
     panel.plan_only = false;
     assert!(!panel.plan_mode());
+}
+
+#[test]
+fn history_tab_merges_all_clients_sorts_by_updated_at_and_routes_cross_client_actions() {
+    let (mut app, _) = test_panel(0);
+    let root = PathBuf::from("/project");
+    let (codex_provider, codex_cmds, _) = RecordingProvider::new();
+    let (claude_provider, claude_cmds, _) = RecordingProvider::new();
+
+    {
+        let panel = app.agent.as_mut().unwrap();
+        panel.root = Some(root.clone());
+        panel.workspace_root = None;
+        panel.standalone = true;
+        panel.provider = Some(Box::new(codex_provider));
+        panel.capabilities.rename = true;
+        panel.capabilities.archive = true;
+        panel.refresh_history();
+        let req = codex_cmds
+            .borrow()
+            .iter()
+            .find_map(|(id, cmd)| matches!(cmd, Command::History(None)).then_some(*id))
+            .expect("codex history request");
+        panel.event(Event::History(
+            req,
+            vec![Session {
+                id: "codex-1".into(),
+                cwd: root.clone(),
+                title: "Codex refactor".into(),
+                model: None,
+                effort: None,
+                updated_at: Some(1_700_000_200),
+            }],
+            None,
+        ));
+
+        let mut claude = Box::new(Panel::new());
+        claude.backend = Backend::Claude;
+        claude.root = Some(root.clone());
+        claude.workspace_root = None;
+        claude.standalone = true;
+        claude.connection = Connection::Ready;
+        claude.capabilities.rename = true;
+        claude.capabilities.archive = true;
+        claude.provider = Some(Box::new(claude_provider));
+        claude.refresh_history();
+        let claude_req = claude_cmds
+            .borrow()
+            .iter()
+            .find_map(|(id, cmd)| matches!(cmd, Command::History(None)).then_some(*id))
+            .expect("claude history request");
+        claude.event(Event::History(
+            claude_req,
+            vec![
+                Session {
+                    id: "claude-new".into(),
+                    cwd: root.clone(),
+                    title: "Claude newest task".into(),
+                    model: None,
+                    effort: None,
+                    updated_at: Some(1_700_000_500),
+                },
+                Session {
+                    id: "claude-old".into(),
+                    cwd: root.clone(),
+                    title: "Claude older task".into(),
+                    model: None,
+                    effort: None,
+                    updated_at: Some(1_700_000_100),
+                },
+            ],
+            None,
+        ));
+        panel.parked_backends.insert(Backend::Claude, claude);
+        panel.show_tab(Tab::History);
+    }
+
+    // Merged order is sorted newest-first across clients, with untimestamped entries last.
+    let ids: Vec<(Backend, &str)> = app
+        .agent
+        .as_ref()
+        .unwrap()
+        .filtered_history_entries()
+        .into_iter()
+        .map(|e| (e.backend, e.session.id.as_str()))
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            (Backend::Claude, "claude-new"),
+            (Backend::Codex, "codex-1"),
+            (Backend::Claude, "claude-old"),
+            (Backend::Codex, "sample"),
+        ]
+    );
+
+    // Filter pills narrow by client and restore to all.
+    paint(&mut app);
+    click_hit(&mut app, |h| {
+        matches!(h, Hit::HistoryBackendFilter(Some(Backend::Claude)))
+    });
+    let claude_only: Vec<&str> = app
+        .agent
+        .as_ref()
+        .unwrap()
+        .filtered_history_entries()
+        .into_iter()
+        .map(|e| e.session.id.as_str())
+        .collect();
+    assert_eq!(claude_only, vec!["claude-new", "claude-old"]);
+
+    click_hit(&mut app, |h| matches!(h, Hit::HistoryBackendFilter(None)));
+    assert_eq!(
+        app.agent.as_ref().unwrap().filtered_history_entries().len(),
+        4
+    );
+
+    // Cross-client inline rename and archive route directly to the parked Claude backend.
+    paint(&mut app);
+    let row = app
+        .agent
+        .as_ref()
+        .unwrap()
+        .hits
+        .iter()
+        .find_map(|(r, h)| {
+            matches!(h, Hit::ChooseSession(Backend::Claude, id) if id == "claude-old").then_some(*r)
+        })
+        .expect("claude-old row");
+    app.pointer.cursor_inside = true;
+    app.on_mouse_move(row.x + row.w * 0.5, row.y + row.h * 0.5);
+    paint(&mut app);
+    click_hit(
+        &mut app,
+        |h| matches!(h, Hit::StartRenameSession(Backend::Claude, id) if id == "claude-old"),
+    );
+    app.agent
+        .as_mut()
+        .unwrap()
+        .active_field_mut()
+        .set_text("Claude renamed");
+    assert!(app.agent.as_mut().unwrap().commit_rename_session());
+    assert!(claude_cmds.borrow().iter().any(|(_, cmd)| matches!(
+        cmd,
+        Command::RenameSession { session, title }
+            if session == "claude-old" && title == "Claude renamed"
+    )));
+
+    paint(&mut app);
+    app.on_mouse_move(row.x + row.w * 0.5, row.y + row.h * 0.5);
+    paint(&mut app);
+    click_hit(
+        &mut app,
+        |h| matches!(h, Hit::ArchiveSession(Backend::Claude, id) if id == "claude-old"),
+    );
+    assert!(claude_cmds.borrow().iter().any(|(_, cmd)| matches!(
+        cmd,
+        Command::ArchiveSession(id) if id == "claude-old"
+    )));
+
+    // Clicking a Claude history row while Codex is active switches to Claude and resumes it.
+    paint(&mut app);
+    click_hit(
+        &mut app,
+        |h| matches!(h, Hit::ChooseSession(Backend::Claude, id) if id == "claude-new"),
+    );
+    let panel = app.agent.as_ref().unwrap();
+    assert_eq!(panel.backend, Backend::Claude);
+    assert!(panel.tab == Tab::Chat);
+    assert!(claude_cmds.borrow().iter().any(|(_, cmd)| matches!(
+        cmd,
+        Command::Resume(id) if id == "claude-new"
+    )));
+}
+
+#[test]
+fn session_preferences_isolate_tabs_and_do_not_clobber_defaults_on_select() {
+    let (mut app, _) = test_panel(0);
+    let (provider, commands, _) = RecordingProvider::new();
+    {
+        let panel = app.agent.as_mut().unwrap();
+        panel.backend = Backend::Codex;
+        panel.provider = Some(Box::new(provider));
+        panel.connection = Connection::Ready;
+        panel.conversations.insert(
+            "s1".into(),
+            Conversation::new(Session {
+                id: "s1".into(),
+                cwd: PathBuf::from("/project"),
+                title: "One".into(),
+                model: None,
+                effort: None,
+                updated_at: None,
+            }),
+        );
+        panel.conversations.insert(
+            "s2".into(),
+            Conversation::new(Session {
+                id: "s2".into(),
+                cwd: PathBuf::from("/project"),
+                title: "Two".into(),
+                model: None,
+                effort: None,
+                updated_at: None,
+            }),
+        );
+
+        panel.select("s1".into());
+        panel.choose_permissions(PermissionMode::FullAccess);
+        panel.choose_model("model-a".into());
+        panel.choose_effort("high".into());
+
+        panel.select("s2".into());
+        panel.choose_permissions(PermissionMode::Ask);
+        panel.choose_model("model-b".into());
+        panel.choose_effort("low".into());
+
+        // Switching back to s1 must not clobber defaults (which stay at s2's latest explicit choice)
+        // or contaminate s2's per-session record.
+        panel.select("s1".into());
+        assert_eq!(panel.current_permissions(), PermissionMode::FullAccess);
+        assert_eq!(panel.conversations["s1"].model.as_deref(), Some("model-a"));
+        assert_eq!(panel.conversations["s1"].effort.as_deref(), Some("high"));
+        assert_eq!(panel.conversations["s2"].permissions, PermissionMode::Ask);
+        assert_eq!(panel.conversations["s2"].model.as_deref(), Some("model-b"));
+        assert_eq!(panel.conversations["s2"].effort.as_deref(), Some("low"));
+        assert_eq!(panel.default_model.as_deref(), Some("model-b"));
+        assert_eq!(panel.default_effort.as_deref(), Some("low"));
+        assert_eq!(panel.saved_preferences.model.as_deref(), Some("model-b"));
+        assert_eq!(panel.saved_preferences.effort.as_deref(), Some("low"));
+
+        panel.field.set_text("hello s1");
+        panel.send();
+        panel.select("s2".into());
+        panel.field.set_text("hello s2");
+        panel.send();
+    }
+    app.persist_agent_preferences();
+
+    let sent_permissions: Vec<(String, PermissionMode)> = commands
+        .borrow()
+        .iter()
+        .filter_map(|(_, cmd)| match cmd {
+            Command::Send {
+                session,
+                permissions,
+                ..
+            } => Some((session.clone(), *permissions)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sent_permissions,
+        vec![
+            ("s1".into(), PermissionMode::FullAccess),
+            ("s2".into(), PermissionMode::Ask),
+        ]
+    );
+    assert_eq!(
+        app.state
+            .agent_session_preferences
+            .get("codex:s1")
+            .and_then(|p| p.permissions),
+        Some(PermissionMode::FullAccess)
+    );
+    assert_eq!(
+        app.state
+            .agent_session_preferences
+            .get("codex:s2")
+            .and_then(|p| p.permissions),
+        Some(PermissionMode::Ask)
+    );
+}
+
+#[test]
+fn new_session_records_preferences_and_reopen_restores_via_pending_restore() {
+    let (mut app, _) = test_panel(0);
+    let (codex_provider, _, _) = RecordingProvider::new();
+    {
+        let panel = app.agent.as_mut().unwrap();
+        panel.backend = Backend::Codex;
+        panel.provider = Some(Box::new(codex_provider));
+        panel.connection = Connection::Ready;
+        panel.permissions = PermissionMode::AutoReview;
+        panel.default_model = Some("gpt-5".into());
+        panel.default_effort = Some("medium".into());
+        panel.saved_preferences = winc_config::AgentPreferences {
+            mode: None,
+            model: Some("gpt-5".into()),
+            effort: Some("medium".into()),
+        };
+        panel.opening = Some(Opening {
+            request: 42,
+            send: false,
+            is_new: true,
+        });
+        panel.event(Event::SessionOpened(
+            42,
+            Session {
+                id: "codex-new".into(),
+                cwd: PathBuf::from("/project"),
+                title: String::new(),
+                model: None,
+                effort: None,
+                updated_at: None,
+            },
+            Vec::new(),
+            None,
+        ));
+    }
+    app.persist_agent_preferences();
+    assert_eq!(
+        app.state
+            .agent_session_preferences
+            .get("codex:codex-new")
+            .and_then(|p| p.permissions),
+        Some(PermissionMode::AutoReview)
+    );
+
+    // ACP existing session restore: dispatches SetMode / SetModel / SetEffort asynchronously.
+    let (acp_provider, acp_cmds, _) = RecordingProvider::new();
+    {
+        let panel = app.agent.as_mut().unwrap();
+        panel.backend = Backend::Claude;
+        panel.provider = Some(Box::new(acp_provider));
+        panel.connection = Connection::Ready;
+        panel.saved_session_preferences.insert(
+            "claude:ses-saved".into(),
+            winc_config::AgentSessionPreferences {
+                mode: Some("plan".into()),
+                model: Some("sonnet".into()),
+                effort: Some("high".into()),
+                permissions: None,
+                skip_permissions: None,
+                updated: 100,
+            },
+        );
+        panel.opening = Some(Opening {
+            request: 51,
+            send: false,
+            is_new: false,
+        });
+        panel.event(Event::SessionOpened(
+            51,
+            Session {
+                id: "ses-saved".into(),
+                cwd: PathBuf::from("/project"),
+                title: "Saved".into(),
+                model: Some("haiku".into()),
+                effort: Some("low".into()),
+                updated_at: None,
+            },
+            Vec::new(),
+            None,
+        ));
+        assert_eq!(
+            panel.conversations["ses-saved"].mode.as_deref(),
+            Some("plan")
+        );
+        assert_eq!(
+            panel.conversations["ses-saved"].model.as_deref(),
+            Some("sonnet")
+        );
+        assert_eq!(
+            panel.conversations["ses-saved"].effort.as_deref(),
+            Some("high")
+        );
+        panel.event(Event::SessionModes(
+            "ses-saved".into(),
+            vec![
+                ModeOption {
+                    id: "default".into(),
+                    name: "Default".into(),
+                    description: String::new(),
+                },
+                ModeOption {
+                    id: "plan".into(),
+                    name: "Plan".into(),
+                    description: String::new(),
+                },
+            ],
+            Some("default".into()),
+        ));
+        panel.event(Event::SessionModels {
+            session: "ses-saved".into(),
+            models: vec![
+                winc_agent::Model {
+                    id: "haiku".into(),
+                    name: "Haiku".into(),
+                    efforts: vec!["low".into()],
+                    default_effort: Some("low".into()),
+                    is_default: false,
+                },
+                winc_agent::Model {
+                    id: "sonnet".into(),
+                    name: "Sonnet".into(),
+                    efforts: vec!["low".into(), "high".into()],
+                    default_effort: Some("low".into()),
+                    is_default: false,
+                },
+            ],
+            current_model: Some("haiku".into()),
+            current_effort: Some("low".into()),
+        });
+        panel.event(Event::SessionModels {
+            session: "ses-saved".into(),
+            models: vec![
+                winc_agent::Model {
+                    id: "haiku".into(),
+                    name: "Haiku".into(),
+                    efforts: vec!["low".into()],
+                    default_effort: Some("low".into()),
+                    is_default: false,
+                },
+                winc_agent::Model {
+                    id: "sonnet".into(),
+                    name: "Sonnet".into(),
+                    efforts: vec!["low".into(), "high".into()],
+                    default_effort: Some("low".into()),
+                    is_default: false,
+                },
+            ],
+            current_model: Some("sonnet".into()),
+            current_effort: Some("low".into()),
+        });
+
+        // Existing session without saved preferences keeps backend-reported values.
+        panel.opening = Some(Opening {
+            request: 52,
+            send: false,
+            is_new: false,
+        });
+        panel.event(Event::SessionOpened(
+            52,
+            Session {
+                id: "ses-unrecorded".into(),
+                cwd: PathBuf::from("/project"),
+                title: "Fresh".into(),
+                model: Some("haiku".into()),
+                effort: Some("low".into()),
+                updated_at: None,
+            },
+            Vec::new(),
+            None,
+        ));
+        assert_eq!(
+            panel.conversations["ses-unrecorded"].model.as_deref(),
+            Some("haiku")
+        );
+        assert_eq!(
+            panel.conversations["ses-unrecorded"].effort.as_deref(),
+            Some("low")
+        );
+        assert!(!panel.conversations["ses-unrecorded"].pending_restore.has_pending_work());
+    }
+
+    let cmds = acp_cmds.borrow();
+    assert!(cmds.iter().any(|(_, c)| matches!(
+        c,
+        Command::SetMode { session, mode } if session == "ses-saved" && mode == "plan"
+    )));
+    assert!(cmds.iter().any(|(_, c)| matches!(
+        c,
+        Command::SetModel { session, model } if session == "ses-saved" && model == "sonnet"
+    )));
+    assert!(cmds.iter().any(|(_, c)| matches!(
+        c,
+        Command::SetEffort { session, effort } if session == "ses-saved" && effort == "high"
+    )));
+}
+
+#[test]
+fn restore_shell_tabs_restores_per_session_preferences_and_falls_back_when_missing() {
+    struct TestShell;
+    impl crate::shell::ShellHost for TestShell {}
+
+    let (mut app, _) = test_panel(0);
+    app.shell = Some(Box::new(TestShell));
+    app.config.agent_enabled = Some(true);
+    app.config.agent_executable = Some("winc-nonexistent-test-cli".to_owned());
+    let root = app
+        .agent
+        .as_ref()
+        .and_then(|p| p.root.clone())
+        .unwrap_or_else(|| PathBuf::from("/workspace"));
+    if let Some(panel) = app.agent.as_mut() {
+        panel.root = None;
+        panel.workspace_root = None;
+        panel.selected_worktree = None;
+        panel.conversations.clear();
+        panel.parked_backends.clear();
+        panel.selected = None;
+        panel.provider = None;
+        panel.connection = Connection::Unavailable;
+    }
+    app.state.agent_permissions = PermissionMode::AutoReview;
+    app.state.remember_agent_session_preferences(
+        "codex:tab-a".into(),
+        winc_config::AgentSessionPreferences {
+            permissions: Some(PermissionMode::FullAccess),
+            model: Some("model-a".into()),
+            effort: Some("high".into()),
+            updated: 1,
+            ..winc_config::AgentSessionPreferences::default()
+        },
+    );
+    app.state.remember_agent_session_preferences(
+        "codex:tab-b".into(),
+        winc_config::AgentSessionPreferences {
+            permissions: Some(PermissionMode::Ask),
+            model: Some("model-b".into()),
+            effort: Some("low".into()),
+            updated: 2,
+            ..winc_config::AgentSessionPreferences::default()
+        },
+    );
+    app.restore_shell_tabs(
+        root,
+        vec![
+            crate::shell::ShellSavedTab {
+                session_id: "tab-a".into(),
+                backend_key: "codex".into(),
+                title: "A".into(),
+                bot_id: None,
+                order: 1,
+                active: true,
+            },
+            crate::shell::ShellSavedTab {
+                session_id: "tab-b".into(),
+                backend_key: "codex".into(),
+                title: "B".into(),
+                bot_id: None,
+                order: 2,
+                active: false,
+            },
+            crate::shell::ShellSavedTab {
+                session_id: "tab-c".into(),
+                backend_key: "codex".into(),
+                title: "C".into(),
+                bot_id: None,
+                order: 3,
+                active: false,
+            },
+        ],
+    );
+    let panel = app.agent.as_ref().unwrap();
+    assert_eq!(
+        panel.conversations["tab-a"].permissions,
+        PermissionMode::FullAccess
+    );
+    assert_eq!(panel.conversations["tab-a"].model.as_deref(), Some("model-a"));
+    assert_eq!(panel.conversations["tab-a"].effort.as_deref(), Some("high"));
+    assert_eq!(panel.conversations["tab-b"].permissions, PermissionMode::Ask);
+    assert_eq!(panel.conversations["tab-b"].model.as_deref(), Some("model-b"));
+    assert_eq!(panel.conversations["tab-b"].effort.as_deref(), Some("low"));
+    assert_eq!(
+        panel.conversations["tab-c"].permissions,
+        PermissionMode::AutoReview
+    );
+}
+
+#[test]
+fn current_skip_permissions_follows_selected_conversation_and_falls_back() {
+    let (mut app, _) = test_panel(0);
+    let panel = app.agent.as_mut().unwrap();
+    panel.backend = Backend::Antigravity;
+    panel.conversations.clear();
+    panel.selected = None;
+
+    panel.antigravity_skip_permissions = false;
+    assert!(!panel.current_skip_permissions());
+    panel.antigravity_skip_permissions = true;
+    assert!(panel.current_skip_permissions());
+
+    let mut conv_a = Conversation::new(Session {
+        id: "ag-a".into(),
+        cwd: PathBuf::from("/workspace"),
+        title: "A".into(),
+        model: None,
+        effort: None,
+        updated_at: None,
+    });
+    conv_a.skip_permissions = false;
+    let mut conv_b = Conversation::new(Session {
+        id: "ag-b".into(),
+        cwd: PathBuf::from("/workspace"),
+        title: "B".into(),
+        model: None,
+        effort: None,
+        updated_at: None,
+    });
+    conv_b.skip_permissions = true;
+    panel.conversations.insert("ag-a".into(), conv_a);
+    panel.conversations.insert("ag-b".into(), conv_b);
+
+    panel.select("ag-a".into());
+    assert!(!panel.current_skip_permissions());
+    panel.select("ag-b".into());
+    assert!(panel.current_skip_permissions());
+    panel.antigravity_skip_permissions = false;
+    assert!(panel.current_skip_permissions());
+    panel.select("ag-a".into());
+    assert!(!panel.current_skip_permissions());
+}
+
+#[test]
+fn restore_shell_tabs_syncs_antigravity_skip_permissions_to_panel_and_parked() {
+    struct TestShell;
+    impl crate::shell::ShellHost for TestShell {}
+
+    let (mut app, _) = test_panel(0);
+    app.shell = Some(Box::new(TestShell));
+    app.config.agent_enabled = Some(true);
+    app.config.agent_executable = Some("winc-nonexistent-test-cli".to_owned());
+    let root = app
+        .agent
+        .as_ref()
+        .and_then(|p| p.root.clone())
+        .unwrap_or_else(|| PathBuf::from("/workspace"));
+    if let Some(panel) = app.agent.as_mut() {
+        panel.root = None;
+        panel.workspace_root = None;
+        panel.selected_worktree = None;
+        panel.conversations.clear();
+        panel.parked_backends.clear();
+        panel.selected = None;
+        panel.provider = None;
+        panel.connection = Connection::Unavailable;
+        panel.antigravity_skip_permissions = false;
+    }
+    app.state.remember_agent_session_preferences(
+        "antigravity:ag-active".into(),
+        winc_config::AgentSessionPreferences {
+            skip_permissions: Some(true),
+            updated: 1,
+            ..winc_config::AgentSessionPreferences::default()
+        },
+    );
+    app.restore_shell_tabs(
+        root,
+        vec![
+            crate::shell::ShellSavedTab {
+                session_id: "codex-1".into(),
+                backend_key: "codex".into(),
+                title: "Codex".into(),
+                bot_id: None,
+                order: 1,
+                active: false,
+            },
+            crate::shell::ShellSavedTab {
+                session_id: "ag-active".into(),
+                backend_key: "antigravity".into(),
+                title: "AG".into(),
+                bot_id: None,
+                order: 2,
+                active: true,
+            },
+        ],
+    );
+    let panel = app.agent.as_ref().unwrap();
+    assert_eq!(panel.backend, Backend::Antigravity);
+    assert!(panel.current_skip_permissions());
+    assert!(panel.antigravity_skip_permissions);
+    let parked_codex = panel.parked_backends.get(&Backend::Codex).unwrap();
+    assert!(!parked_codex.antigravity_skip_permissions);
+}
+
+#[test]
+fn toggle_antigravity_skip_permissions_flips_from_conversation_state() {
+    let (mut app, _) = test_panel(0);
+    let panel = app.agent.as_mut().unwrap();
+    panel.backend = Backend::Antigravity;
+    panel.conversations.clear();
+    panel.antigravity_skip_permissions = false;
+    let mut conv = Conversation::new(Session {
+        id: "ag-1".into(),
+        cwd: PathBuf::from("/workspace"),
+        title: "AG-1".into(),
+        model: None,
+        effort: None,
+        updated_at: None,
+    });
+    conv.skip_permissions = true;
+    panel.conversations.insert("ag-1".into(), conv);
+    panel.selected = Some("ag-1".into());
+
+    app.toggle_antigravity_skip_permissions();
+
+    let panel = app.agent.as_ref().unwrap();
+    assert!(!panel.antigravity_skip_permissions);
+    assert!(!panel.current_skip_permissions());
+    assert!(!panel.conversations["ag-1"].skip_permissions);
+    assert_eq!(
+        app.state
+            .agent_session_preferences
+            .get("antigravity:ag-1")
+            .and_then(|prefs| prefs.skip_permissions),
+        Some(false)
+    );
+}
+
+#[test]
+fn pending_antigravity_pool_rebind_triggers_only_when_skip_permissions_differs() {
+    let (mut app, _) = test_panel(0);
+    let (provider, _commands, _) = RecordingProvider::new();
+    let panel = app.agent.as_mut().unwrap();
+    panel.backend = Backend::Antigravity;
+    panel.provider = Some(Box::new(provider));
+    panel.connection = Connection::Ready;
+    panel.antigravity_skip_permissions = false;
+    panel.conversations.clear();
+
+    let mut conv_normal = Conversation::new(Session {
+        id: "ag-normal".into(),
+        cwd: PathBuf::from("/workspace"),
+        title: "Normal".into(),
+        model: None,
+        effort: None,
+        updated_at: None,
+    });
+    conv_normal.skip_permissions = false;
+    let mut conv_skip = Conversation::new(Session {
+        id: "ag-skip".into(),
+        cwd: PathBuf::from("/workspace"),
+        title: "Skip".into(),
+        model: None,
+        effort: None,
+        updated_at: None,
+    });
+    conv_skip.skip_permissions = true;
+    panel.conversations.insert("ag-normal".into(), conv_normal);
+    panel.conversations.insert("ag-skip".into(), conv_skip);
+
+    panel.select("ag-normal".into());
+    assert_eq!(app.pending_antigravity_pool_rebind(), None);
+
+    app.agent.as_mut().unwrap().select("ag-skip".into());
+    assert_eq!(app.pending_antigravity_pool_rebind(), Some(true));
+
+    app.agent.as_mut().unwrap().antigravity_skip_permissions = true;
+    assert_eq!(app.pending_antigravity_pool_rebind(), None);
+
+    app.agent.as_mut().unwrap().select("ag-normal".into());
+    assert_eq!(app.pending_antigravity_pool_rebind(), Some(false));
+
+    app.agent.as_mut().unwrap().backend = Backend::Codex;
+    assert_eq!(app.pending_antigravity_pool_rebind(), None);
+}
+
+#[test]
+fn toggle_antigravity_skip_permissions_is_noop_on_other_backends() {
+    let (mut app, _) = test_panel(0);
+    let panel = app.agent.as_mut().unwrap();
+    panel.backend = Backend::Codex;
+    panel.antigravity_skip_permissions = false;
+    panel.conversations.clear();
+    let mut conv = Conversation::new(Session {
+        id: "codex-1".into(),
+        cwd: PathBuf::from("/workspace"),
+        title: "Codex-1".into(),
+        model: None,
+        effort: None,
+        updated_at: None,
+    });
+    conv.skip_permissions = false;
+    panel.conversations.insert("codex-1".into(), conv);
+    panel.selected = Some("codex-1".into());
+
+    app.toggle_antigravity_skip_permissions();
+
+    let panel = app.agent.as_ref().unwrap();
+    assert!(!panel.antigravity_skip_permissions);
+    assert!(!panel.conversations["codex-1"].skip_permissions);
+    assert!(
+        !app.state
+            .agent_session_preferences
+            .contains_key("codex:codex-1")
+    );
+}
+
+#[test]
+fn close_skip_permissions_tab_requests_rebind_to_normal_neighbor() {
+    let (mut app, _) = test_panel(0);
+    let (provider, _commands, _) = RecordingProvider::new();
+    let root = PathBuf::from("/workspace");
+    let panel = app.agent.as_mut().unwrap();
+    panel.backend = Backend::Antigravity;
+    panel.provider = Some(Box::new(provider));
+    panel.connection = Connection::Ready;
+    panel.workspace_root = Some(root.clone());
+    panel.root = Some(root.clone());
+    panel.antigravity_skip_permissions = true;
+    panel.conversations.clear();
+
+    let mut conv_normal = Conversation::new(Session {
+        id: "ag-normal".into(),
+        cwd: root.clone(),
+        title: "Normal".into(),
+        model: None,
+        effort: None,
+        updated_at: None,
+    });
+    conv_normal.order = 1;
+    conv_normal.skip_permissions = false;
+
+    let mut conv_skip = Conversation::new(Session {
+        id: "ag-skip".into(),
+        cwd: root.clone(),
+        title: "Skip".into(),
+        model: None,
+        effort: None,
+        updated_at: None,
+    });
+    conv_skip.order = 2;
+    conv_skip.skip_permissions = true;
+
+    panel.conversations.insert("ag-normal".into(), conv_normal);
+    panel.conversations.insert("ag-skip".into(), conv_skip);
+    panel.selected = Some("ag-skip".into());
+
+    app.close_shell_session(root, "antigravity", "ag-skip");
+
+    let panel = app.agent.as_ref().unwrap();
+    assert_eq!(panel.selected.as_deref(), Some("ag-normal"));
+    assert_eq!(app.pending_antigravity_pool_rebind(), Some(false));
+}
+
+#[test]
+fn shell_mode_persists_agent_preferences_without_classic_window_or_recent_state() {
+    struct TestShell;
+    impl crate::shell::ShellHost for TestShell {}
+
+    let dir = std::env::temp_dir().join(format!(
+        "winc-ade-persist-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state_path = dir.join("state.json");
+    let dummy_file = dir.join("note.txt");
+    std::fs::write(&dummy_file, "hello").unwrap();
+
+    let (mut app, _) = test_panel(0);
+    app.shell = Some(Box::new(TestShell));
+    app.shell_skip_classic_restore = true;
+    app.store.state_path = Some(state_path.clone());
+    app.editor.workspace = Some(winc_editor::Workspace::open(&dir).unwrap());
+
+    app.update_state(|state| {
+        state.agent_permissions = PermissionMode::FullAccess;
+    });
+    if let Some(panel) = app.agent.as_mut() {
+        panel.backend = Backend::Antigravity;
+        panel.saved_preferences = winc_config::AgentPreferences {
+            mode: Some("default".into()),
+            model: Some("gemini-test".into()),
+            effort: Some("high".into()),
+        };
+        panel.preferences_dirty = true;
+        panel.dirty_session_preferences.insert(
+            "antigravity:sess-1".into(),
+            winc_config::AgentSessionPreferences {
+                mode: Some("default".into()),
+                model: Some("gemini-session".into()),
+                effort: Some("medium".into()),
+                permissions: Some(PermissionMode::AutoReview),
+                skip_permissions: Some(true),
+                updated: 42,
+            },
+        );
+    }
+    app.persist_agent_preferences();
+
+    // 尝试触发所有经典 Winc 状态写入路径；外壳模式下均应被守卫跳过。
+    app.remember_workspace();
+    app.note_opened_file(&dummy_file);
+    app.save_session();
+    app.remember_session();
+    app.persist_window_frame();
+    app.remember_window();
+    app.remember_panel_width();
+
+    let reloaded = winc_config::State::load_from(&state_path);
+    assert_eq!(reloaded.agent_permissions, PermissionMode::FullAccess);
+    assert_eq!(
+        reloaded
+            .agent_preferences
+            .get("antigravity")
+            .and_then(|p| p.model.as_deref()),
+        Some("gemini-test")
+    );
+    assert_eq!(
+        reloaded
+            .agent_preferences
+            .get("antigravity")
+            .and_then(|p| p.effort.as_deref()),
+        Some("high")
+    );
+    let sess = reloaded
+        .agent_session_preferences
+        .get("antigravity:sess-1")
+        .expect("session preferences should persist to disk");
+    assert_eq!(sess.skip_permissions, Some(true));
+    assert_eq!(sess.permissions, Some(PermissionMode::AutoReview));
+    assert_eq!(sess.model.as_deref(), Some("gemini-session"));
+    assert_eq!(sess.effort.as_deref(), Some("medium"));
+
+    // 经典 Winc 窗口与最近目录状态未被写入污染。
+    assert!(reloaded.last.is_none());
+    assert!(reloaded.recent.is_empty());
+    assert!(reloaded.recent_files.is_empty());
+    assert!(reloaded.sessions.is_empty());
+    assert!(reloaded.window.is_none());
+    assert!(reloaded.panel_width.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

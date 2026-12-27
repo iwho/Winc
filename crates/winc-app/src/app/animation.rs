@@ -672,6 +672,7 @@ impl App {
             || (self.disk.loads.bar).is_some_and(|b| b.clock.is_some())
             || self.http_animating()
             || self.agent_animating()
+            || (self.animations_on() && self.shell.as_ref().is_some_and(|shell| shell.animating()))
             || self.plugin_buttons_spinning()
             || self.plugin_settings_animating()
             || ((self.git.branch.running.is_some()

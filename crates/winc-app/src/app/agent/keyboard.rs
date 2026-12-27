@@ -54,12 +54,18 @@ impl App {
                 .as_ref()
                 .is_some_and(|panel| panel.history_field_focused())
             {
-                if let Some(panel) = &mut self.agent {
+                let open_target = if let Some(panel) = &mut self.agent {
                     if panel.history_ui.renaming.is_some() {
                         panel.commit_rename_session();
+                        None
                     } else {
-                        panel.open_first_filtered_history();
+                        panel.first_filtered_history()
                     }
+                } else {
+                    None
+                };
+                if let Some((backend, id)) = open_target {
+                    self.open_agent_history_session(backend, id);
                 }
                 self.request_redraw();
             } else if self

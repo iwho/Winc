@@ -78,6 +78,25 @@ pub(crate) enum StallReason {
 pub(crate) const CONNECT_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// 发送停止请求后允许升级为强制断开的等待时长。
 pub(crate) const STOP_STALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// 存在活跃工具调用时，`Idle` 静默判定阈值的最小放宽时长。
+pub(crate) const ACTIVE_TOOL_IDLE_MIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// 存在活跃工具调用时，`Idle` 静默判定阈值的放宽上限。
+pub(crate) const ACTIVE_TOOL_IDLE_MAX_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// 根据是否存在活跃工具调用计算生效的 `Idle` 静默判定阈值。
+///
+/// 无活跃工具时保持原配置阈值；有活跃工具时放宽为至少
+/// `max(2×base, 10min)` 并以 `30min` 为上限，同时尊重更高的用户显式配置。
+pub(crate) fn effective_idle_timeout(base: Duration, has_active_tool: bool) -> Duration {
+    if !has_active_tool {
+        return base;
+    }
+    let relaxed = base
+        .saturating_mul(2)
+        .max(ACTIVE_TOOL_IDLE_MIN_TIMEOUT)
+        .min(ACTIVE_TOOL_IDLE_MAX_TIMEOUT);
+    relaxed.max(base)
+}
 
 pub(crate) struct Conversation {
     pub(crate) queue: VecDeque<QueuedMessage>,
@@ -99,12 +118,16 @@ pub(crate) struct Conversation {
     pub(crate) attachments: Vec<std::rc::Rc<editor::Attachment>>,
     pub(crate) images: Vec<std::rc::Rc<DraftImage>>,
     pub(crate) plan_mode: bool,
+    pub(crate) permissions: PermissionMode,
+    pub(crate) skip_permissions: bool,
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<String>,
     pub(crate) loaded: bool,
     pub(crate) older_cursor: Option<String>,
     pub(crate) older_request: Option<u64>,
     pub(crate) finished: Option<TurnKey>,
+    /// 仅记录本进程收到的成功结束事件，恢复历史不产生提醒。
+    pub(crate) completed_at: Option<Instant>,
     pub(crate) changes: BTreeMap<PathBuf, editor::Change>,
     pub(crate) change_turn: Option<TurnKey>,
     pub(crate) turn_changes: HashMap<TurnKey, BTreeMap<PathBuf, editor::Change>>,
@@ -120,8 +143,18 @@ pub(crate) struct Conversation {
     pub(crate) pending_restore: PendingRestore,
     pub(crate) last_used: u64,
     pub(crate) history_trimmed: Option<(usize, usize)>,
-    pub(crate) pending_recall: Option<u64>,
-    pub(crate) pending_memories: Vec<winc_agent::harness::RecallMemory>,
+    /// 创建顺序号，用于外壳会话标签稳定排序。
+    pub(crate) order: u64,
+    /// 会话所属 Bot，独立于工作目录。
+    pub(crate) bot_id: Option<String>,
+    /// 可选 Bot 系统提示词（仅在该会话首轮发送时作为独立前置上下文块注入）。
+    pub(crate) system_prompt: Option<String>,
+    /// 该会话是否已注入或跳过 Bot 系统提示词（恢复的历史会话或已发出首轮后置为 `true`）。
+    pub(crate) system_prompt_sent: bool,
+    /// 关联的派工记录 ID（由外壳 `DispatchSession` 后台创建时写入，标题被改写后仍可追踪）。
+    pub(crate) dispatch_id: Option<String>,
+    /// 输入框上方常驻任务进度卡片是否展开。
+    pub(crate) task_dock_open: bool,
 }
 
 impl Conversation {
@@ -145,6 +178,18 @@ impl Conversation {
         }
     }
 
+    /// 当前活跃回合是否存在尚未完成的工具或命令调用。
+    pub(crate) fn has_active_tool(&self) -> bool {
+        let Some(turn) = self.running.as_ref() else {
+            return false;
+        };
+        self.transcript.cards.iter().rev().any(|card| {
+            card.turn == *turn
+                && !card.done
+                && execution::ToolCategory::is_groupable(card.item.kind)
+        })
+    }
+
     pub(crate) fn new(session: Session) -> Self {
         Self {
             session,
@@ -166,12 +211,15 @@ impl Conversation {
             attachments: Vec::new(),
             images: Vec::new(),
             plan_mode: false,
+            permissions: PermissionMode::Ask,
+            skip_permissions: false,
             model: None,
             effort: None,
             loaded: true,
             older_cursor: None,
             older_request: None,
             finished: None,
+            completed_at: None,
             changes: BTreeMap::new(),
             change_turn: None,
             turn_changes: HashMap::new(),
@@ -187,9 +235,27 @@ impl Conversation {
             pending_restore: PendingRestore::default(),
             last_used: 0,
             history_trimmed: None,
-            pending_recall: None,
-            pending_memories: Vec::new(),
+            order: 0,
+            bot_id: None,
+            dispatch_id: None,
+            system_prompt: None,
+            system_prompt_sent: false,
+            task_dock_open: true,
         }
+    }
+
+    /// 返回当前运行轮次（或最近一轮）中最新的 `ItemKind::Plan` 任务列表正文。
+    pub(crate) fn active_plan_text(&self) -> Option<&str> {
+        let target_turn = self
+            .running
+            .as_ref()
+            .or_else(|| self.transcript.cards.back().map(|card| &card.turn))?;
+        self.transcript
+            .cards
+            .iter()
+            .rev()
+            .find(|card| card.turn == *target_turn && card.item.kind == ItemKind::Plan)
+            .map(|card| card.item.text.as_str())
     }
 
     pub(crate) fn finish_timing(&mut self) {
@@ -205,6 +271,91 @@ impl Conversation {
     pub(crate) fn advance_stream(&mut self, now: Instant) -> bool {
         self.transcript.advance_stream(now, self.finished.as_ref())
     }
+}
+
+/// 将 Bot `systemPrompt` 包装为独立的前置上下文块（不修改用户可见消息气泡）。
+pub(super) fn format_bot_system_prompt(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "<bot_system_instructions>\n{trimmed}\n</bot_system_instructions>"
+        ))
+    }
+}
+
+/// 扫描用户消息中显式 `@<bot_name>` 的引用（避开 `name@example.com` 邮箱），
+/// 将命中的 Bot 上下文打包为 `<mentioned_bots>` 前置上下文块，不修改可见气泡。
+pub(super) fn format_mentioned_bots_context(
+    text: &str,
+    bots: &[crate::shell::ShellBotMention],
+) -> Option<String> {
+    if bots.is_empty() || !text.contains('@') {
+        return None;
+    }
+    let mut blocks = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for bot in bots {
+        let name = bot.name.trim();
+        let ctx = bot.context.trim();
+        if name.is_empty() || ctx.is_empty() {
+            continue;
+        }
+        if contains_at_mention(text, name) && seen.insert(bot.id.as_str()) {
+            blocks.push(format!("<bot name=\"{name}\">\n{ctx}\n</bot>"));
+        }
+    }
+    if blocks.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "<mentioned_bots>\n{}\n</mentioned_bots>",
+            blocks.join("\n\n")
+        ))
+    }
+}
+
+fn contains_at_mention(text: &str, name: &str) -> bool {
+    let needle = format!("@{name}");
+    let mut search = 0usize;
+    while let Some(rel) = text[search..].find(&needle) {
+        let start = search + rel;
+        let end = start + needle.len();
+        let prev_ok = text[..start].chars().next_back().is_none_or(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '(' | '[' | '{' | ',' | '，' | '、' | ':' | '：' | ';' | '；'
+                )
+        });
+        let next_ok = text[end..].chars().next().is_none_or(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ')' | ']'
+                        | '}'
+                        | ','
+                        | '.'
+                        | '!'
+                        | '?'
+                        | '，'
+                        | '。'
+                        | '！'
+                        | '？'
+                        | ':'
+                        | '：'
+                        | ';'
+                        | '；'
+                        | '、'
+                )
+        });
+        if prev_ok && next_ok {
+            return true;
+        }
+        search = start + 1;
+    }
+    false
 }
 
 pub(crate) struct ElicitationDraft {
@@ -436,8 +587,9 @@ pub(crate) enum Hit {
     Complete(usize),
     CopyApproval,
     Expand(usize),
-    ToggleMemory(usize),
     ToggleProcess(usize),
+    /// 展开或收起输入框上方的任务进度卡片。
+    ToggleTaskDock,
     DragTableScrollbar([usize; 3], f32),
     Decide(u64, ApprovalDecision),
     Detach(usize),
@@ -450,10 +602,11 @@ pub(crate) enum Hit {
     WorkspacePromptCancel,
     HistorySearchFocus,
     HistorySearchClear,
+    HistoryBackendFilter(Option<Backend>),
     HistoryRenameFocus,
-    StartRenameSession(String),
-    ArchiveSession(String),
-    ForkSession(String),
+    StartRenameSession(Backend, String),
+    ArchiveSession(Backend, String),
+    ForkSession(Backend, String),
     TogglePermissions,
     SetPermissions(PermissionMode),
     ToggleAntigravitySkipPermissions,
@@ -464,6 +617,16 @@ pub(crate) enum Hit {
     WorkspaceTab(PathBuf),
     /// 工作区标签右端的关闭按钮。
     CloseWorkspace(PathBuf),
+    /// ADE 模式下主工作区顶部的单个会话标签。
+    SessionTab(Backend, String),
+    /// ADE 模式下关闭单个会话标签。
+    CloseSession(Backend, String),
+    /// ADE 模式下切换新建会话客户端选择器。
+    ToggleClientPicker,
+    /// ADE 模式下选择客户端并新建会话。
+    NewSessionWithBackend(Backend),
+    /// ADE 模式下锁定/关闭上下文用量圆环详情浮层。
+    ToggleUsagePopover,
     CreateWorktree,
     ElicitSelect(usize, String),
     ElicitToggle(usize, String),
@@ -473,7 +636,7 @@ pub(crate) enum Hit {
     ElicitDecline,
     ElicitCancel,
     Show(Tab),
-    ChooseSession(String),
+    ChooseSession(Backend, String),
     ChooseModel(String),
     ChooseEffort(String),
     More,
@@ -568,6 +731,7 @@ pub(crate) struct Panel {
     pub(crate) text_hits: Vec<TextHit>,
     pub(crate) table_hits: Vec<(Rect, [usize; 3])>,
     pub(crate) command_scroll_hits: Vec<(Rect, usize)>,
+    pub(crate) tool_scroll_hits: Vec<(Rect, TurnKey)>,
     pub(crate) selection: Option<TextSelection>,
     pub(crate) scroll: f32,
     pub(crate) max_scroll: f32,
@@ -583,17 +747,51 @@ pub(crate) struct Panel {
     pub(crate) permissions: PermissionMode,
     pub(crate) antigravity_skip_permissions: bool,
     pub(crate) permissions_open: bool,
+    /// ADE 模式下顶部 `+` 弹出的客户端选择器是否打开。
+    pub(crate) client_picker_open: bool,
+    /// ADE 模式下输入框下方圆环上下文详情浮层是否锁定打开（悬停也会临时展开）。
+    pub(crate) usage_popover_open: bool,
+    /// 上一帧上下文详情浮层矩形（用于悬停移入点击「压缩」时保持展开）。
+    pub(crate) usage_popover_rect: Rect,
+    /// ADE 模式下正在创建/连接中的乐观占位标签顺序号（连接完成后沿用，确保不跳位）。
+    pub(crate) pending_session_order: Option<u64>,
+    /// 会话所属 Bot，独立于工作目录。
+    pub(crate) pending_bot_id: Option<String>,
+    /// ADE 模式下待写入下一个新建 Bot 会话的系统提示词（消费于 `SessionOpened`）。
+    pub(crate) pending_system_prompt: Option<String>,
+    /// 连接就绪后是否立即新建会话（而非恢复上次选中会话）。
+    pub(crate) pending_new_session: bool,
+    /// 连接就绪且无选中会话（或自动恢复空占位失败）时是否自动创建新会话。
+    /// 经典 Winc 侧栏默认为 `true`；ADE 外壳挂载下为 `false`，仅在显式点击 `+` 或发送消息时创建。
+    pub(crate) auto_create_session: bool,
+    /// 连接就绪时为避免阻塞建会话/恢复会话而延后的目录发现（`History` / `Skills` / `RateLimits`）。
+    pub(crate) deferred_discover: bool,
+    /// 后台静默预热中的 `Command::Resume` 请求（`request_id -> session_id`），完成后不抢占焦点。
+    pub(crate) preload_requests: HashMap<u64, String>,
+    /// 草稿标签在连接或建会话完成前按下发送时，暂存标志并在 `SessionOpened` 后立即发出。
+    pub(crate) send_when_opened: bool,
+    /// 待在后台创建的派工会话队列（队首对应当前在途的派工新建请求）。
+    pub(crate) dispatch_queue: std::collections::VecDeque<PendingDispatch>,
+    /// 当前在途（或连接就绪后将发起）的新建请求是否属于队首派工。
+    pub(crate) dispatch_opening: bool,
     pub(crate) catalog: Catalog,
     pub(crate) default_model: Option<String>,
     pub(crate) default_effort: Option<String>,
     pub(crate) saved_preferences: winc_config::AgentPreferences,
     pub(crate) preferences_dirty: bool,
+    pub(crate) saved_session_preferences: BTreeMap<String, winc_config::AgentSessionPreferences>,
+    pub(crate) dirty_session_preferences: BTreeMap<String, winc_config::AgentSessionPreferences>,
     pub(crate) backend: Backend,
     pub(crate) parked_backends: HashMap<Backend, Box<Panel>>,
+    /// 后台历史会话探测连接是否已失败（用于避免每次点开历史反复重试未安装的 CLI）。
+    pub(crate) history_probe_failed: bool,
     pub(crate) provider: Option<Box<dyn AgentProvider>>,
     pub(crate) accepts_images: bool,
     pub(crate) conversations: HashMap<String, Conversation>,
+    // Backend has no Ord implementation; its stable key keeps this map Agent-local.
+    pub(crate) viewed_tab_completions: BTreeMap<(&'static str, String), Instant>,
     pub(crate) access_seq: u64,
+    pub(crate) next_session_order: u64,
     pub(crate) selected: Option<String>,
     pub(crate) follow_up: Option<String>,
     pub(crate) follow_up_origin: Option<DocumentId>,
@@ -608,10 +806,8 @@ pub(crate) struct Panel {
     pub(crate) timer_wake: Option<Instant>,
     /// 复制成功后哪个按钮正在短暂显示 ✓。
     pub(crate) copied: Option<CopiedFeedback>,
-    pub(crate) harness: Option<std::sync::Arc<std::sync::Mutex<harness::HarnessRuntime>>>,
-    pub(crate) harness_wake: Option<harness::HarnessWake>,
-    pub(super) pending_recalls: HashMap<u64, harness::PendingRecall>,
-    pub(super) next_recall_token: u64,
+    /// 外壳同步的 Bot 列表（用于工作区 `@bot` 补全与角色上下文临时注入）。
+    pub(crate) bot_mentions: Vec<crate::shell::ShellBotMention>,
 }
 
 impl Panel {
@@ -652,6 +848,7 @@ impl Panel {
             text_hits: Vec::new(),
             table_hits: Vec::new(),
             command_scroll_hits: Vec::new(),
+            tool_scroll_hits: Vec::new(),
             selection: None,
             scroll: 0.0,
             max_scroll: 0.0,
@@ -667,13 +864,30 @@ impl Panel {
             permissions: PermissionMode::Ask,
             antigravity_skip_permissions: false,
             permissions_open: false,
+            client_picker_open: false,
+            usage_popover_open: false,
+            usage_popover_rect: Rect::default(),
+            pending_session_order: None,
+            pending_bot_id: None,
+            pending_system_prompt: None,
+            pending_new_session: false,
+            auto_create_session: true,
+            deferred_discover: false,
+            preload_requests: HashMap::new(),
+            send_when_opened: false,
+            dispatch_queue: std::collections::VecDeque::new(),
+            dispatch_opening: false,
             catalog: Catalog::default(),
             default_model: None,
             default_effort: None,
             saved_preferences: winc_config::AgentPreferences::default(),
             preferences_dirty: false,
+            saved_session_preferences: BTreeMap::new(),
+            dirty_session_preferences: BTreeMap::new(),
             backend: Backend::default(),
             parked_backends: HashMap::new(),
+            viewed_tab_completions: BTreeMap::new(),
+            history_probe_failed: false,
             provider: None,
             accepts_images: true,
             conversations: HashMap::new(),
@@ -691,11 +905,310 @@ impl Panel {
             timer_wake: None,
             copied: None,
             access_seq: 0,
-            harness: None,
-            harness_wake: None,
-            pending_recalls: HashMap::new(),
-            next_recall_token: 1,
+            next_session_order: 0,
+            bot_mentions: Vec::new(),
         }
+    }
+}
+
+static GLOBAL_SESSION_ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn next_global_session_order() -> u64 {
+    GLOBAL_SESSION_ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 推进全局会话顺序计数器至大于 `order`，确保恢复旧标签后新建标签仍排在最右侧。
+pub(crate) fn bump_global_session_order(order: u64) {
+    let next = order.saturating_add(1);
+    GLOBAL_SESSION_ORDER.fetch_max(next, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 待在后台创建的派工会话（收到 `Ready` 后发 `NewSession`，收到 `SessionOpened` 后自动发 `brief`）。
+#[derive(Debug, Clone)]
+pub(crate) struct PendingDispatch {
+    pub(crate) dispatch_id: String,
+    pub(crate) title: String,
+    pub(crate) brief: String,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
+    pub(crate) permissions: Option<PermissionMode>,
+    pub(crate) skip_permissions: Option<bool>,
+}
+
+pub(crate) struct SessionTabItem {
+    pub(crate) bot_id: Option<String>,
+    pub(crate) dispatch_id: Option<String>,
+    pub(crate) backend: Backend,
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) active: bool,
+    pub(crate) running: bool,
+    pub(crate) waiting: bool,
+    pub(crate) failed: bool,
+    pub(crate) error_code: Option<String>,
+    pub(crate) retry_at: Option<String>,
+    pub(crate) completed_at: Option<Instant>,
+    pub(crate) order: u64,
+}
+
+fn known_error_code(raw: &str) -> Option<&'static str> {
+    match raw.trim() {
+        "quota_exceeded" => Some("quota_exceeded"),
+        "auth_required" => Some("auth_required"),
+        "executable_not_found" => Some("executable_not_found"),
+        "rejected" => Some("rejected"),
+        "failed" => Some("failed"),
+        _ => None,
+    }
+}
+
+fn latest_turn_error_meta(conv: &Conversation) -> (Option<String>, Option<String>) {
+    let Some(card) = conv
+        .transcript
+        .cards
+        .iter()
+        .rev()
+        .find(|c| c.item.kind == ItemKind::Error && c.item.id == "\0turn-error")
+    else {
+        return (None, None);
+    };
+    let Some(code) = known_error_code(&card.item.status) else {
+        return (None, None);
+    };
+    let retry_at = if code == "quota_exceeded" {
+        let trimmed = card.item.output.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    } else {
+        None
+    };
+    (Some(code.to_owned()), retry_at)
+}
+
+impl Panel {
+    /// Records only Tab-local read state; completion timestamps remain available to the shell.
+    pub(crate) fn unread_session_tab(
+        &mut self,
+        backend: Backend,
+        id: &str,
+        completed_at: Option<Instant>,
+        active: bool,
+    ) -> bool {
+        let Some(done) = completed_at else {
+            return false;
+        };
+        // Keep read state with its backend panel when backends are parked/swapped.
+        let owner = if backend != self.backend && self.parked_backends.contains_key(&backend) {
+            self.parked_backends.get_mut(&backend).unwrap()
+        } else {
+            self
+        };
+        let key = (backend.key(), id.to_owned());
+        if active {
+            owner
+                .viewed_tab_completions
+                .entry(key)
+                .and_modify(|seen| *seen = (*seen).max(done))
+                .or_insert(done);
+            false
+        } else {
+            owner
+                .viewed_tab_completions
+                .get(&key)
+                .is_none_or(|seen| done > *seen)
+        }
+    }
+
+    /// 收集当前工作树下所有后端（当前活跃 + 已停放）的会话标签，按创建顺序稳定排列。
+    pub(crate) fn session_tabs(&self) -> Vec<SessionTabItem> {
+        let mut items = Vec::new();
+        let collect = |panel: &Panel, is_active_backend: bool, out: &mut Vec<SessionTabItem>| {
+            for (id, conv) in &panel.conversations {
+                let waiting = panel.approvals.iter().any(|a| &a.turn.session == id)
+                    || panel.elicitations.iter().any(|e| &e.request.session == id);
+                let running = conv.running.is_some()
+                    || conv.send_request.is_some()
+                    || conv.compact_request.is_some()
+                    || conv.status == Some(TurnStatus::Running);
+                let failed = matches!(
+                    conv.status,
+                    Some(TurnStatus::Failed | TurnStatus::Interrupted)
+                );
+                let title = if conv.session.title.trim().is_empty() {
+                    panel.backend.name().to_owned()
+                } else {
+                    conv.session.title.clone()
+                };
+                let (error_code, retry_at) = if failed {
+                    latest_turn_error_meta(conv)
+                } else {
+                    (None, None)
+                };
+                out.push(SessionTabItem {
+                    bot_id: conv.bot_id.clone(),
+                    dispatch_id: conv.dispatch_id.clone(),
+                    backend: panel.backend,
+                    id: id.clone(),
+                    title,
+                    active: is_active_backend && panel.selected.as_deref() == Some(id.as_str()),
+                    running,
+                    waiting,
+                    failed,
+                    error_code,
+                    retry_at,
+                    completed_at: conv.completed_at,
+                    order: conv.order,
+                });
+            }
+        };
+        collect(self, true, &mut items);
+        for parked in self.parked_backends.values() {
+            collect(parked, false, &mut items);
+        }
+        // 乐观占位标签：使用全局单调顺序号参与统一排序，始终排在最右侧且连接完成后不跳位。
+        let max_order = items.iter().map(|i| i.order).max().unwrap_or(0);
+        let push_pending =
+            |panel: &Panel, is_active_backend: bool, out: &mut Vec<SessionTabItem>| {
+                let creating = panel.pending_new_session
+                    || panel.opening.is_some_and(|opening| opening.is_new);
+                let base_order = panel
+                    .pending_session_order
+                    .unwrap_or_else(|| max_order.saturating_add(1));
+                if !panel.dispatch_queue.is_empty() {
+                    for (idx, dispatch) in panel.dispatch_queue.iter().enumerate() {
+                        let title = if dispatch.title.trim().is_empty() {
+                            panel.backend.name().to_owned()
+                        } else {
+                            dispatch.title.clone()
+                        };
+                        out.push(SessionTabItem {
+                            backend: panel.backend,
+                            bot_id: None,
+                            dispatch_id: Some(dispatch.dispatch_id.clone()),
+                            id: format!(
+                                "__pending__:{}:dispatch:{}",
+                                panel.backend.key(),
+                                dispatch.dispatch_id
+                            ),
+                            title,
+                            active: is_active_backend
+                                && panel.selected.is_none()
+                                && idx == 0
+                                && creating,
+                            running: true,
+                            waiting: false,
+                            failed: false,
+                            error_code: None,
+                            retry_at: None,
+                            completed_at: None,
+                            order: base_order.saturating_add(idx as u64),
+                        });
+                    }
+                    return;
+                }
+                if !creating {
+                    return;
+                }
+                let title = panel.backend.name().to_owned();
+                out.push(SessionTabItem {
+                    backend: panel.backend,
+                    bot_id: panel.pending_bot_id.clone(),
+                    dispatch_id: None,
+                    id: format!("__pending__:{}", panel.backend.key()),
+                    title,
+                    active: is_active_backend && panel.selected.is_none(),
+                    running: panel.connection != Connection::Ready || panel.opening.is_some(),
+                    waiting: false,
+                    failed: false,
+                    error_code: None,
+                    retry_at: None,
+                    completed_at: None,
+                    order: base_order,
+                });
+            };
+        push_pending(self, true, &mut items);
+        for parked in self.parked_backends.values() {
+            push_pending(parked, false, &mut items);
+        }
+        items.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+        items
+    }
+
+    /// 从当前面板或对应停放后端中移除指定会话；如果移除的是当前选中会话，返回待切换的邻居会话。
+    pub(crate) fn remove_session_tab(
+        &mut self,
+        backend: Backend,
+        id: &str,
+    ) -> Option<(Backend, String)> {
+        let is_active_backend = self.backend == backend;
+        if id.starts_with("__pending__:") {
+            let target = if is_active_backend {
+                &mut *self
+            } else {
+                self.parked_backends.get_mut(&backend)?
+            };
+            let dispatch_prefix = format!("__pending__:{}:dispatch:", backend.key());
+            if let Some(dispatch_id) = id.strip_prefix(&dispatch_prefix) {
+                let was_head = target
+                    .dispatch_queue
+                    .front()
+                    .is_some_and(|d| d.dispatch_id == dispatch_id);
+                target
+                    .dispatch_queue
+                    .retain(|d| d.dispatch_id != dispatch_id);
+                if was_head && target.dispatch_opening {
+                    target.dispatch_opening = false;
+                    if target.opening.is_some_and(|opening| opening.is_new) {
+                        target.opening = None;
+                    }
+                    target.pending_new_session = false;
+                    target.pending_session_order = None;
+                }
+                return None;
+            }
+            target.pending_new_session = false;
+            target.pending_session_order = None;
+            target.pending_bot_id = None;
+            target.pending_system_prompt = None;
+            target.send_when_opened = false;
+            if target.opening.is_some_and(|opening| opening.is_new) {
+                target.opening = None;
+            }
+            return None;
+        }
+        let was_selected = {
+            let target = if is_active_backend {
+                &mut *self
+            } else {
+                self.parked_backends.get_mut(&backend)?
+            };
+            let selected = is_active_backend && target.selected.as_deref() == Some(id);
+            target.conversations.remove(id);
+            target
+                .approvals
+                .retain(|approval| approval.turn.session != id);
+            target
+                .elicitations
+                .retain(|draft| draft.request.session != id);
+            if target.selected.as_deref() == Some(id) {
+                target.selected = None;
+                target.field.set_text("");
+                target.attachments.clear();
+                target.images.clear();
+            }
+            selected
+        };
+        if !was_selected {
+            return None;
+        }
+        let neighbor = self
+            .session_tabs()
+            .into_iter()
+            .next_back()
+            .map(|item| (item.backend, item.id));
+        if neighbor.is_none() {
+            self.tab = Tab::Chat;
+        }
+        neighbor
     }
 
     /// 复制成功后，让对应的按钮短暂显示 ✓。
@@ -733,12 +1246,57 @@ impl Panel {
         self.scrollbar.hide();
     }
 
+    pub(super) fn hide_all_scrollbars(&mut self) {
+        self.scrollbar.hide();
+        for session in self.conversations.values_mut() {
+            for scroll in session.transcript.tool_box_scrolls.values_mut() {
+                scroll.hide_scrollbar();
+            }
+        }
+    }
+
+    pub(super) fn tick_scrollbars(
+        &mut self,
+        now: Instant,
+        animate: bool,
+    ) -> (Option<Instant>, bool) {
+        let (mut next_wake, mut needs_redraw) = self.scrollbar.tick(now, animate);
+        if let Some(chat) = self.transcript() {
+            for scroll in chat.tool_box_scrolls.values_mut() {
+                let (wake, redraw) = scroll.tick_scrollbar(now, animate);
+                if let Some(wake) = wake {
+                    next_wake = Some(next_wake.map_or(wake, |prev| prev.min(wake)));
+                }
+                needs_redraw |= redraw;
+            }
+        }
+        // Session Tab spinners also need frames when only a background session runs.
+        if animate
+            && self
+                .session_tabs()
+                .iter()
+                .any(|tab| tab.running && !tab.waiting && !tab.failed)
+        {
+            let wake = now + Duration::from_millis(33);
+            next_wake = Some(next_wake.map_or(wake, |prev| prev.min(wake)));
+            needs_redraw = true;
+        }
+        (next_wake, needs_redraw)
+    }
+
     pub(crate) fn scrollbar_opacity(&mut self, animate: bool) -> f32 {
         self.scrollbar.opacity_at(Instant::now(), animate)
     }
 
     pub(crate) fn scrollbar_animating(&self, now: Instant) -> bool {
         self.scrollbar.animating_at(now)
+            || self.current().is_some_and(|session| {
+                session
+                    .transcript
+                    .tool_box_scrolls
+                    .values()
+                    .any(|scroll| scroll.scrollbar_animating(now))
+            })
     }
 
     pub(crate) fn workspace_prompt_open(&self) -> bool {
@@ -822,6 +1380,106 @@ impl Panel {
         self.default_model = prefs.model;
         self.default_effort = prefs.effort;
         self.preferences_dirty = false;
+        let prefix = format!("{}:", self.backend.key());
+        for (key, prefs) in &state.agent_session_preferences {
+            if key.starts_with(&prefix) && !self.dirty_session_preferences.contains_key(key) {
+                self.saved_session_preferences
+                    .insert(key.clone(), prefs.clone());
+            }
+        }
+    }
+
+    pub(crate) fn current_permissions(&self) -> PermissionMode {
+        self.current()
+            .map_or(self.permissions, |conv| conv.permissions)
+    }
+
+    pub(crate) fn current_skip_permissions(&self) -> bool {
+        self.current()
+            .map_or(self.antigravity_skip_permissions, |conv| {
+                conv.skip_permissions
+            })
+    }
+
+    pub(crate) fn session_preferences_key(&self, session: &str) -> String {
+        format!("{}:{session}", self.backend.key())
+    }
+
+    pub(super) fn update_session_preferences(
+        &mut self,
+        session: &str,
+        update: impl FnOnce(&mut winc_config::AgentSessionPreferences),
+    ) {
+        if session.is_empty() {
+            return;
+        }
+        let key = self.session_preferences_key(session);
+        let mut next = self
+            .dirty_session_preferences
+            .get(&key)
+            .or_else(|| self.saved_session_preferences.get(&key))
+            .cloned()
+            .unwrap_or_default();
+        update(&mut next);
+        next.updated = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.saved_session_preferences
+            .insert(key.clone(), next.clone());
+        self.dirty_session_preferences.insert(key, next);
+    }
+
+    pub(super) fn record_conversation_session_preferences(&mut self, session: &str) {
+        let Some(conv) = self.conversations.get(session) else {
+            return;
+        };
+        let mode = if self.plan_only {
+            None
+        } else {
+            conv.mode.clone()
+        };
+        let model = conv.model.clone();
+        let effort = conv.effort.clone();
+        let permissions = (self.backend == Backend::Codex).then_some(conv.permissions);
+        let skip_permissions =
+            (self.backend == Backend::Antigravity).then_some(conv.skip_permissions);
+        if mode.is_none()
+            && model.is_none()
+            && effort.is_none()
+            && permissions.is_none()
+            && skip_permissions.is_none()
+        {
+            return;
+        }
+        self.update_session_preferences(session, |prefs| {
+            if mode.is_some() {
+                prefs.mode = mode;
+            }
+            if model.is_some() {
+                prefs.model = model;
+            }
+            if effort.is_some() {
+                prefs.effort = effort;
+            }
+            if permissions.is_some() {
+                prefs.permissions = permissions;
+            }
+            if skip_permissions.is_some() {
+                prefs.skip_permissions = skip_permissions;
+            }
+        });
+    }
+
+    pub(crate) fn choose_permissions(&mut self, mode: PermissionMode) {
+        self.permissions = mode;
+        if let Some(session) = self.selected.clone()
+            && let Some(conv) = self.conversations.get_mut(&session)
+        {
+            conv.permissions = mode;
+            self.update_session_preferences(&session, |prefs| {
+                prefs.permissions = Some(mode);
+            });
+        }
     }
 
     pub(super) fn update_saved_preferences(
@@ -834,51 +1492,6 @@ impl Panel {
             self.saved_preferences = next;
             self.preferences_dirty = true;
         }
-    }
-
-    pub(super) fn remember_active_preferences(&mut self) {
-        let Some(conv) = self.current() else {
-            return;
-        };
-        let mode = if self.plan_only {
-            None
-        } else {
-            conv.mode.clone()
-        };
-        let mut model = conv.model.clone();
-        let mut effort = conv.effort.clone();
-        if self.backend == Backend::Codex
-            && !self.catalog.models.is_empty()
-            && self.catalog.model_cursor.is_none()
-        {
-            model = sessions::resolve_model(
-                &self.catalog.models,
-                model.as_deref(),
-                self.default_model.as_deref(),
-            )
-            .map(|m| m.id.clone());
-            effort = sessions::resolve_effort(
-                &self.catalog.models,
-                conv.model.as_deref(),
-                effort.as_deref(),
-                self.default_model.as_deref(),
-                self.default_effort.as_deref(),
-            )
-            .map(str::to_owned);
-        }
-        if let Some(m) = &model {
-            self.default_model = Some(m.clone());
-            self.default_effort.clone_from(&effort);
-        }
-        self.update_saved_preferences(|prefs| {
-            if let Some(mode) = mode {
-                prefs.mode = Some(mode);
-            }
-            if let Some(model) = model {
-                prefs.model = Some(model);
-                prefs.effort = effort;
-            }
-        });
     }
 
     pub(crate) fn modes(&self) -> &[ModeOption] {
@@ -1170,7 +1783,6 @@ impl Panel {
             && self.elicitation().is_none()
             && self.current().is_none_or(|session| {
                 session.send_request.is_none()
-                    && session.pending_recall.is_none()
                     && session.stop_request.is_none()
                     && session.compact_request.is_none()
                     && !session.pending_restore.send_after_restore
@@ -1217,7 +1829,8 @@ impl Panel {
             || session.send_request.is_some()
             || session.compact_request.is_some();
         if active
-            && let Some(limit) = idle_timeout
+            && let Some(limit) =
+                idle_timeout.map(|base| effective_idle_timeout(base, session.has_active_tool()))
             && session
                 .last_activity
                 .is_some_and(|last| now.saturating_duration_since(last) >= limit)
@@ -1256,7 +1869,9 @@ impl Panel {
                 || session.send_request.is_some()
                 || session.compact_request.is_some())
         {
-            idle_timeout.and_then(|limit| session.last_activity.map(|last| last + limit))
+            idle_timeout
+                .map(|base| effective_idle_timeout(base, session.has_active_tool()))
+                .and_then(|limit| session.last_activity.map(|last| last + limit))
         } else {
             None
         };
@@ -1384,7 +1999,6 @@ impl Panel {
 
     pub(crate) fn new_conversation(&mut self, send: bool) {
         self.auto_resume_request = None;
-        self.remember_active_preferences();
         if self.connection == Connection::Ready
             && self.opening.is_none()
             && let Some(id) = self.submit(Command::NewSession)
@@ -1449,7 +2063,6 @@ impl Panel {
         if self.connection != Connection::Ready
             || !session.loaded
             || session.send_request.is_some()
-            || session.pending_recall.is_some()
             || session.stop_request.is_some()
             || session.compact_request.is_some()
             || self
@@ -1466,7 +2079,25 @@ impl Panel {
     }
 
     pub(crate) fn send(&mut self) {
-        if !self.can_send() || self.workspace_prompt.is_some() {
+        if self.workspace_prompt.is_some() {
+            return;
+        }
+        let has_draft = !self.field.text().trim().is_empty()
+            || !self.attachments.is_empty()
+            || !self.images.is_empty();
+        // 即时草稿 Tab：正在连接或创建新会话时允许直接按发送，就绪后自动发出。
+        if has_draft
+            && (self.pending_new_session || self.opening.is_some_and(|o| o.is_new))
+            && (self.connection != Connection::Ready || self.opening.is_some())
+        {
+            if let Some(opening) = self.opening.as_mut().filter(|o| o.is_new) {
+                opening.send = true;
+            } else {
+                self.send_when_opened = true;
+            }
+            return;
+        }
+        if !self.can_send() {
             return;
         }
         if self.needs_workspace_prompt() {
@@ -1480,7 +2111,7 @@ impl Panel {
         self.send_message(&session_id, self.draft_message(), None);
     }
 
-    fn send_message(&mut self, session_id: &str, draft: QueuedMessage, queue_index: Option<usize>) {
+    pub(super) fn send_message(&mut self, session_id: &str, draft: QueuedMessage, queue_index: Option<usize>) {
         let Some(session) = self.conversations.get(session_id) else {
             return;
         };
@@ -1494,7 +2125,6 @@ impl Panel {
         }
         let images = draft.images.iter().map(|image| image.png.clone()).collect();
         let steer = session.running.is_some();
-        let raw_user_text = draft.text.clone();
         let command = if let Some(turn) = session.running.clone() {
             Command::Steer {
                 turn,
@@ -1502,14 +2132,32 @@ impl Panel {
                 images,
             }
         } else {
+            let bot_context = if !session.system_prompt_sent
+                && session.transcript.cards.is_empty()
+                && session.finished.is_none()
+            {
+                session
+                    .system_prompt
+                    .as_deref()
+                    .and_then(format_bot_system_prompt)
+            } else {
+                None
+            };
+            let mentioned = format_mentioned_bots_context(&draft.text, &self.bot_mentions);
+            let context = match (bot_context, mentioned) {
+                (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
             Command::Send {
                 session: session_id.to_owned(),
                 text: prompt,
-                context: None,
+                context,
                 images,
                 model: self.model_for(Some(session)).map(|model| model.id.clone()),
                 effort: self.effort_for(Some(session)).map(str::to_owned),
-                permissions: self.permissions,
+                permissions: session.permissions,
                 plan_mode: self.capabilities.plan_mode && (self.plan_only || session.plan_mode),
             }
         };
@@ -1520,20 +2168,6 @@ impl Panel {
             text: draft.text,
             attachments: draft.attachments,
             images: draft.images,
-        };
-        let (command, submission) = if !steer {
-            match self.try_dispatch_recall(
-                session_id,
-                &raw_user_text,
-                command,
-                submission,
-                queue_index,
-            ) {
-                Some(pair) => pair,
-                None => return,
-            }
-        } else {
-            (command, submission)
         };
         self.finish_send_message(session_id, command, submission, queue_index);
     }
@@ -1614,7 +2248,7 @@ impl Panel {
                 images: Vec::new(),
                 model: None,
                 effort: None,
-                permissions: self.permissions,
+                permissions: session.permissions,
                 plan_mode: false,
             })
     }
@@ -1645,6 +2279,7 @@ impl Panel {
             session.turn_has_output = false;
             session.stop_failed = false;
             session.stop_requested_at = None;
+            session.system_prompt_sent = true;
         }
         let show_chat = !submission.queued && self.selected.as_deref() == Some(session_id);
         session.send_request = Some(submission);
@@ -1761,6 +2396,32 @@ impl Panel {
         }
     }
 
+    /// 切换 Antigravity `skip_permissions` 独立进程池前的清理，不动其他会话状态与 `catalog`。
+    pub(crate) fn prepare_permission_pool_switch(&mut self) {
+        self.permissions_open = false;
+        self.worktree_open = false;
+        self.auto_resume_request = None;
+        self.opening = None;
+        self.preload_requests.clear();
+        self.follow_up_opening = None;
+        self.follow_up_failed = false;
+    }
+
+    /// 绑定新的 Antigravity `skip_permissions` 进程池 `provider`，仅重置当前目标会话的 `loaded`
+    /// 以触发 `Event::Ready` 自动恢复；保留 `catalog` 及其他会话的 `loaded`/`transcript`/`draft`/`queue`。
+    pub(crate) fn finish_permission_pool_switch(&mut self, provider: Box<dyn AgentProvider>) {
+        self.provider = Some(provider);
+        self.connection = Connection::Connecting;
+        self.connecting_since = Some(Instant::now());
+        self.error = None;
+        if let Some(selected) = self.selected.clone()
+            && let Some(session) = self.conversations.get_mut(&selected)
+        {
+            session.loaded = false;
+            session.older_request = None;
+        }
+    }
+
     /// 强制断开当前后端连接并记录重试上下文，随后由调用方重新建立连接。
     pub(crate) fn prepare_force_reconnect(&mut self) {
         let mut pending_retry = None;
@@ -1797,7 +2458,7 @@ impl Panel {
             {
                 pending_retry = Some(PendingRetry {
                     message: last,
-                    auto_send: !session.turn_has_output,
+                    auto_send: !session.turn_has_output && !session.has_active_tool(),
                 });
             }
         }

@@ -74,6 +74,20 @@ pub fn set_app_user_model_id() {
     }
 }
 
+/// 为当前进程设置自定义显式 AppUserModelID；传 `None` 时沿用默认 [`APP_USER_MODEL_ID`]。
+#[allow(unsafe_code)] // SetCurrentProcessExplicitAppUserModelID
+pub fn set_app_user_model_id_with(id: Option<&str>) {
+    let Some(id) = id else {
+        set_app_user_model_id();
+        return;
+    };
+    let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` 是以 NUL 结尾的 UTF-16 字符串，在整个调用期间保持有效。
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(wide.as_ptr());
+    }
+}
+
 /// 读取 Windows 系统的字体平滑与 `ClearType` 子像素排列设置。
 #[allow(unsafe_code)] // SystemParametersInfoW
 pub(crate) fn desktop_text_settings() -> cpui_render::DesktopTextSettings {

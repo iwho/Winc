@@ -24,6 +24,7 @@ fn test_panel(size: usize) -> (App, TurnKey) {
             title: "Winc · Agent transcript".into(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -69,7 +70,7 @@ fn click_hit(app: &mut App, predicate: impl Fn(&Hit) -> bool) {
 }
 
 mod actions;
-mod harness;
+mod bot_context;
 mod models;
 mod provider;
 mod transcript;
@@ -107,6 +108,7 @@ fn diff_questions_keep_editor_focus_and_run_in_an_independent_fifo() {
         title: String::new(),
         model: None,
         effort: None,
+        updated_at: None,
     };
     let mut main = Conversation::new(session("main"));
     main.loaded = true;

@@ -40,6 +40,27 @@ impl App {
         self.request_redraw();
     }
 
+    /// 提交 Agent 客户端显示顺序并写回配置；清空表示恢复默认顺序。
+    ///
+    /// 包含无法识别的客户端名时留在输入框中并说明原因，配置不变。
+    pub(super) fn settings_commit_agent_client_order(&mut self, value: Option<String>) {
+        let order = match parse_agent_client_order(value.as_deref().unwrap_or("")) {
+            Ok(order) => order,
+            Err(bad) => {
+                let message = t!("settings-agent-client-order-invalid", name = bad);
+                self.settings.error = Some((Setting::AgentClientOrder, message));
+                self.request_redraw();
+                return;
+            }
+        };
+        self.settings_close_field();
+        if self.config.agent_client_order != order {
+            self.config.agent_client_order = order;
+            self.save_config();
+        }
+        self.request_redraw();
+    }
+
     /// 离开提交成功的输入框，回到设置列表。
     fn settings_close_field(&mut self) {
         self.settings.editing = None;
@@ -47,6 +68,30 @@ impl App {
         self.settings.error = None;
         self.set_focus(Focus::Settings);
     }
+}
+
+/// 返回设置中显示的 Agent 客户端顺序，例如「codex, antigravity, opencode, claude」；未配置时返回 `None`。
+pub(crate) fn agent_client_order_text(order: &Option<Vec<String>>) -> Option<String> {
+    let items = order.as_deref()?;
+    (!items.is_empty()).then(|| items.join(", "))
+}
+
+/// 解析设置中输入的 Agent 客户端顺序（以逗号、顿号或空白分隔，去重，接受 `"agy"` 别名）。
+///
+/// 任一项不是合法客户端标识时返回 `Err(raw_token)`；空输入返回 `Ok(None)`（恢复默认顺序）。
+fn parse_agent_client_order(text: &str) -> Result<Option<Vec<String>>, String> {
+    let separator = |c: char| matches!(c, ',' | '，' | '、') || c.is_whitespace();
+    let mut order = Vec::new();
+    for part in text.split(separator).filter(|part| !part.is_empty()) {
+        let Some(backend) = winc_agent::Backend::from_key(part) else {
+            return Err(part.to_owned());
+        };
+        let key = backend.key().to_owned();
+        if !order.contains(&key) {
+            order.push(key);
+        }
+    }
+    Ok((!order.is_empty()).then_some(order))
 }
 
 /// 返回设置中显示的长行参考线的列号，例如「80, 120」；未设置参考线时返回 `None`。

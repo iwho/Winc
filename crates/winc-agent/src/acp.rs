@@ -101,6 +101,7 @@ pub(crate) struct AcpClient<'a> {
     can_resume: bool,
     can_fork: bool,
     requests: HashMap<u64, (Instant, Request)>,
+    request_roots: HashMap<u64, PathBuf>,
     sessions: HashSet<String>,
     titles: HashMap<String, String>,
     loading: HashMap<String, LoadingSession>,
@@ -111,6 +112,7 @@ pub(crate) struct AcpClient<'a> {
     next_approval: u64,
     elicitations: HashMap<u64, PendingElicitation>,
     next_elicitation: u64,
+    skip_permissions: bool,
 }
 
 impl<'a> AcpClient<'a> {
@@ -126,6 +128,7 @@ impl<'a> AcpClient<'a> {
             can_resume: false,
             can_fork: false,
             requests: HashMap::new(),
+            request_roots: HashMap::new(),
             sessions: HashSet::new(),
             titles: HashMap::new(),
             loading: HashMap::new(),
@@ -136,7 +139,13 @@ impl<'a> AcpClient<'a> {
             next_approval: 0,
             elicitations: HashMap::new(),
             next_elicitation: 0,
+            skip_permissions: false,
         }
+    }
+
+    pub(crate) fn with_skip_permissions(mut self, skip_permissions: bool) -> Self {
+        self.skip_permissions = skip_permissions;
+        self
     }
 
     pub(crate) fn initialize(&self) -> Result<(), Failure> {
@@ -151,9 +160,10 @@ impl<'a> AcpClient<'a> {
         self.wire.try_send(value).map_err(|_| Failure::Exited)
     }
 
-    fn request(
+    fn request_in(
         &mut self,
         id: u64,
+        root_override: Option<&Path>,
         method: &str,
         params: Value,
         request: Request,
@@ -161,7 +171,20 @@ impl<'a> AcpClient<'a> {
         self.write(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
         self.requests
             .insert(id, (Instant::now() + CONTROL_TIMEOUT, request));
+        if let Some(root) = root_override {
+            self.request_roots.insert(id, root.to_path_buf());
+        }
         Ok(())
+    }
+
+    fn request(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: Value,
+        request: Request,
+    ) -> Result<(), Failure> {
+        self.request_in(id, None, method, params, request)
     }
 
     fn permission_response(&self, id: &Value, outcome: Value) -> Result<(), Failure> {
@@ -456,6 +479,25 @@ impl<'a> AcpClient<'a> {
                 }
             }
         }
+        // Orca fullAccessAnswersRequests parity: even when launched with
+        // `--dangerously-skip-permissions`, `agy acp` may still emit
+        // `session/request_permission` for sensitive/outside-workspace paths.
+        // Auto-answer with the first `allow_once` option; fall back to the
+        // normal approval prompt if no `allow_once` option is offered.
+        if self.skip_permissions
+            && let Some((_, option_id)) = choices
+                .iter()
+                .find(|(decision, _)| *decision == ApprovalDecision::Accept)
+        {
+            self.permission_response(
+                &wire_id,
+                json!({"outcome":"selected","optionId":option_id}),
+            )?;
+            if let Some(turn) = self.turns.get_mut(session) {
+                turn.last_activity = Instant::now();
+            }
+            return Ok(());
+        }
         let tool = &params["toolCall"];
         let name = tool["title"]
             .as_str()
@@ -696,12 +738,44 @@ impl WireClient for AcpClient<'_> {
         command: Command,
         events: &mut Vec<Event>,
     ) -> Result<(), Failure> {
+        self.command_with_root(id, command, None, events)
+    }
+
+    fn command_in(
+        &mut self,
+        id: u64,
+        command: Command,
+        root: &Path,
+        events: &mut Vec<Event>,
+    ) -> Result<(), Failure> {
+        self.command_with_root(id, command, Some(root), events)
+    }
+
+    fn receive(&mut self, value: Value, events: &mut Vec<Event>) -> Result<(), Failure> {
+        self.receive_impl(value, events)
+    }
+
+    fn expire(&mut self, events: &mut Vec<Event>) -> Result<(), Failure> {
+        self.expire_impl(events)
+    }
+}
+
+impl AcpClient<'_> {
+    fn command_with_root(
+        &mut self,
+        id: u64,
+        command: Command,
+        root_override: Option<&Path>,
+        events: &mut Vec<Event>,
+    ) -> Result<(), Failure> {
+        let target_root = root_override.unwrap_or(&self.root).to_path_buf();
         match command {
             Command::NewSession if self.requests.len() < 64 => {
-                self.request(
+                self.request_in(
                     id,
+                    root_override,
                     "session/new",
-                    json!(NewSessionRequest::new(self.root.clone())),
+                    json!(NewSessionRequest::new(target_root)),
                     Request::Session,
                 )?;
             }
@@ -746,10 +820,11 @@ impl WireClient for AcpClient<'_> {
                 ));
             }
             Command::ForkSession(session) if self.can_fork && self.requests.len() < 64 => {
-                self.request(
+                self.request_in(
                     id,
+                    root_override,
                     "session/fork",
-                    json!({"sessionId": session, "cwd": self.root, "mcpServers": []}),
+                    json!({"sessionId": session, "cwd": target_root, "mcpServers": []}),
                     Request::Fork,
                 )?;
             }
@@ -900,7 +975,7 @@ impl WireClient for AcpClient<'_> {
             Command::Resume(session) if self.sessions.contains(&session) => {
                 events.push(Event::SessionOpened(
                     id,
-                    self.session(session),
+                    self.session(session, &target_root),
                     vec![],
                     None,
                 ));
@@ -910,34 +985,30 @@ impl WireClient for AcpClient<'_> {
                     && !self.loading.contains_key(&session)
                     && self.requests.len() < 64 =>
             {
-                self.request(
+                self.request_in(
                     id,
+                    root_override,
                     "session/load",
-                    json!(LoadSessionRequest::new(session.clone(), self.root.clone())),
+                    json!(LoadSessionRequest::new(session.clone(), target_root)),
                     Request::Load(session.clone()),
                 )?;
                 self.loading.insert(session, LoadingSession::new(id));
             }
             Command::Resume(session) if self.can_resume && self.requests.len() < 64 => {
-                self.request(
+                self.request_in(
                     id,
+                    root_override,
                     "session/resume",
-                    json!(ResumeSessionRequest::new(
-                        session.clone(),
-                        self.root.clone()
-                    )),
+                    json!(ResumeSessionRequest::new(session.clone(), target_root)),
                     Request::Resume(session),
                 )?;
             }
             Command::History(cursor) if self.can_list && self.requests.len() < 64 => {
-                self.request(
+                self.request_in(
                     id,
+                    root_override,
                     "session/list",
-                    json!(
-                        ListSessionsRequest::new()
-                            .cwd(self.root.clone())
-                            .cursor(cursor)
-                    ),
+                    json!(ListSessionsRequest::new().cwd(target_root).cursor(cursor)),
                     Request::History,
                 )?;
             }
@@ -952,7 +1023,7 @@ impl WireClient for AcpClient<'_> {
         Ok(())
     }
 
-    fn receive(&mut self, value: Value, events: &mut Vec<Event>) -> Result<(), Failure> {
+    fn receive_impl(&mut self, value: Value, events: &mut Vec<Event>) -> Result<(), Failure> {
         if let Some(method) = value["method"].as_str() {
             if let Some(id) = value
                 .get("id")
@@ -1026,8 +1097,11 @@ impl WireClient for AcpClient<'_> {
             return Ok(());
         }
         let Some((_, request)) = self.requests.remove(&id) else {
+            self.request_roots.remove(&id);
             return Ok(());
         };
+        let req_root_owned = self.request_roots.remove(&id);
+        let req_root = req_root_owned.as_deref().unwrap_or(&self.root);
         match request {
             Request::Session | Request::Fork => {
                 if let Some(session) = result["sessionId"].as_str().filter(|id| !id.is_empty()) {
@@ -1035,7 +1109,7 @@ impl WireClient for AcpClient<'_> {
                     self.sessions.insert(session_id.clone());
                     events.push(Event::SessionOpened(
                         id,
-                        self.session(session_id.clone()),
+                        self.session(session_id.clone(), req_root),
                         vec![],
                         None,
                     ));
@@ -1051,12 +1125,13 @@ impl WireClient for AcpClient<'_> {
                 let loading = self.loading.remove(&session_id);
                 if let Some(code) = error {
                     if code != ACP_AUTH_REQUIRED && self.can_resume {
-                        self.request(
+                        self.request_in(
                             id,
+                            req_root_owned.as_deref(),
                             "session/resume",
                             json!(ResumeSessionRequest::new(
                                 session_id.clone(),
-                                self.root.clone()
+                                req_root.to_path_buf()
                             )),
                             Request::Resume(session_id),
                         )?;
@@ -1071,7 +1146,7 @@ impl WireClient for AcpClient<'_> {
                     let kept_turns = turns.len();
                     events.push(Event::SessionOpened(
                         id,
-                        self.session(session_id.clone()),
+                        self.session(session_id.clone(), req_root),
                         turns,
                         None,
                     ));
@@ -1097,7 +1172,7 @@ impl WireClient for AcpClient<'_> {
                     self.sessions.insert(session_id.clone());
                     events.push(Event::SessionOpened(
                         id,
-                        self.session(session_id.clone()),
+                        self.session(session_id.clone(), req_root),
                         vec![],
                         None,
                     ));
@@ -1120,11 +1195,11 @@ impl WireClient for AcpClient<'_> {
                         };
                         let matches_root = match entry["cwd"].as_str().filter(|s| !s.is_empty()) {
                             Some(cwd) => {
-                                same_root(&normalize_acp_path(cwd), &self.root)
+                                same_root(&normalize_acp_path(cwd), req_root)
                                     || entry["additionalDirectories"].as_array().is_some_and(
                                         |dirs| {
                                             dirs.iter().filter_map(Value::as_str).any(|dir| {
-                                                same_root(&normalize_acp_path(dir), &self.root)
+                                                same_root(&normalize_acp_path(dir), req_root)
                                             })
                                         },
                                     )
@@ -1144,18 +1219,21 @@ impl WireClient for AcpClient<'_> {
                         if !title.is_empty() {
                             self.titles.insert(session_id.to_owned(), title.clone());
                         }
-                        let updated_at = entry["updatedAt"]
+                        let updated_at_raw = entry["updatedAt"]
                             .as_str()
                             .filter(|ts| !ts.is_empty())
                             .map(str::to_owned);
+                        let updated_at = crate::parse_timestamp_secs(&entry["updatedAt"])
+                            .or_else(|| crate::parse_timestamp_secs(&entry["createdAt"]));
                         sessions.push((
-                            updated_at,
+                            updated_at_raw,
                             Session {
                                 id: session_id.to_owned(),
-                                cwd: self.root.clone(),
+                                cwd: req_root.to_path_buf(),
                                 title,
                                 model: None,
                                 effort: None,
+                                updated_at,
                             },
                         ));
                     }
@@ -1301,7 +1379,7 @@ impl WireClient for AcpClient<'_> {
         Ok(())
     }
 
-    fn expire(&mut self, events: &mut Vec<Event>) -> Result<(), Failure> {
+    fn expire_impl(&mut self, events: &mut Vec<Event>) -> Result<(), Failure> {
         let now = Instant::now();
         if (!self.ready && now >= self.initialize_by)
             || self
@@ -1342,6 +1420,7 @@ impl WireClient for AcpClient<'_> {
         self.requests.retain(|&id, (deadline, request)| {
             let expired = !matches!(request, Request::Prompt(_)) && now >= *deadline;
             if expired {
+                self.request_roots.remove(&id);
                 events.push(Event::RequestFailed(id, Failure::Timeout));
             }
             !expired

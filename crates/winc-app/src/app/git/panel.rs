@@ -293,7 +293,15 @@ impl App {
             self.focus,
             Focus::GitPanel | Focus::LogFilter | Focus::LogBranchSearch
         ) {
-            self.set_focus(Focus::Editor);
+            let fallback = if self.shell.is_some()
+                && self.shell_meta.editor_rect.is_none()
+                && self.shell_meta.agent_rect.is_some()
+            {
+                Focus::Agent
+            } else {
+                Focus::Editor
+            };
+            self.set_focus(fallback);
         }
         self.relayout();
         self.request_redraw();
@@ -415,6 +423,7 @@ impl App {
         panel.motion = None;
         panel.full = false;
         panel.at = 0;
+        let moved_any = !docs.is_empty();
         for doc in docs {
             self.editor.insert_document(doc);
         }
@@ -423,6 +432,9 @@ impl App {
         }
         if self.focus == Focus::GitPanel {
             self.set_focus(Focus::Editor);
+        }
+        if moved_any {
+            self.notify_shell_file_opened(crate::shell::ShellFileOpenSource::Tools);
         }
         self.relayout();
         self.request_redraw();
@@ -551,7 +563,12 @@ impl App {
     /// 之间；记录的高度与排出的高度一致。
     pub(in crate::app) fn drag_git_panel(&mut self, wanted: f32) {
         let panel = self.layout.git_panel;
-        let room = panel.bottom() - self.layout.editor.y - EDITOR_MIN - ISLAND_GAP;
+        let top = if self.shell.is_some() {
+            self.layout.window.y + ISLAND_MARGIN
+        } else {
+            self.layout.editor.y
+        };
+        let room = panel.bottom() - top - EDITOR_MIN - ISLAND_GAP;
         let h = wanted.clamp(MIN_HEIGHT, room.max(MIN_HEIGHT));
         self.git.panel.height = Some(h.round());
         self.relayout();
@@ -565,12 +582,38 @@ impl App {
         self.request_redraw();
     }
 
+    /// 外壳模式下，底部停靠的 Git 面板当前需要从上方卡片裁切让出的高度（含 `ISLAND_GAP`）。
+    ///
+    /// 面板关闭、无日志或最大化覆盖上方区域时返回 `0.0`。
+    pub(in crate::app) fn git_panel_shell_cut(&self) -> f32 {
+        let panel = &self.git.panel;
+        if !panel.docked || panel.docs.is_empty() || panel.full {
+            return 0.0;
+        }
+        let share = panel.share();
+        if share <= 0.0 {
+            return 0.0;
+        }
+        let bottom =
+            (self.layout.window.bottom() - winc_theme::STATUS_HEIGHT).max(self.layout.window.y);
+        let avail_h = (bottom - (self.layout.window.y + ISLAND_MARGIN)).max(0.0);
+        let room = avail_h - EDITOR_MIN - ISLAND_GAP;
+        if room < MIN_HEIGHT {
+            return 0.0;
+        }
+        let h = panel
+            .height
+            .unwrap_or(DEFAULT_HEIGHT)
+            .clamp(MIN_HEIGHT, room);
+        ((h + ISLAND_GAP) * share).round()
+    }
+
     /// 排版时放置面板：占窗口底部的整个宽度（侧栏和编辑区下方），侧栏和编辑区随之变矮；最大化
     /// 时铺满顶栏以下的部分，盖在侧栏和编辑区上面。编辑区放不下最矮的面板时不显示。显示、隐藏的
     /// 过渡中面板整个从状态栏后面滑上来、滑下去，侧栏和编辑区随露出的高度伸缩。
     ///
     /// 在排好侧栏和编辑区之后、放置终端面板之前调用：终端面板从变矮的编辑区中划出。
-    pub(in crate::app) fn place_git_panel(&mut self) {
+    pub(crate) fn place_git_panel(&mut self) {
         let share = self.git.panel.share();
         let shown = {
             let panel = &self.git.panel;
@@ -578,6 +621,7 @@ impl App {
         };
         let full = self.git.panel.full;
         let height = self.git.panel.height.unwrap_or(DEFAULT_HEIGHT);
+        let shell_mode = self.shell.is_some();
         let l = &mut self.layout;
         l.git_panel = Rect::default();
         l.git_divider = Rect::default();
@@ -586,32 +630,53 @@ impl App {
         }
         // 左右与侧栏、编辑区的卡片对齐：窗口两侧各留 `ISLAND_MARGIN`。
         let (left, right) = (ISLAND_MARGIN, l.window.right() - ISLAND_MARGIN);
-        let bottom = l.editor.bottom();
+        let bottom = if shell_mode {
+            (l.window.bottom() - winc_theme::STATUS_HEIGHT).max(l.window.y)
+        } else {
+            l.editor.bottom()
+        };
         if full {
-            let top = l.top_bar.bottom();
-            l.git_panel = Rect::new(left, top, right - left, bottom - top);
+            let top = if shell_mode {
+                l.window.y + winc_theme::TOP_BAR_END
+            } else {
+                l.top_bar.bottom()
+            };
+            l.git_panel = Rect::new(left, top, (right - left).max(0.0), (bottom - top).max(0.0));
             return;
         }
-        let room = l.editor.h - EDITOR_MIN - ISLAND_GAP;
+        let avail_h = if shell_mode {
+            (bottom - (l.window.y + ISLAND_MARGIN)).max(0.0)
+        } else {
+            l.editor.h
+        };
+        let room = avail_h - EDITOR_MIN - ISLAND_GAP;
         if room < MIN_HEIGHT {
             return;
         }
         let h = height.clamp(MIN_HEIGHT, room);
         let cut = ((h + ISLAND_GAP) * share).round();
-        for rect in [
-            &mut l.editor,
-            &mut l.gutter,
-            &mut l.text,
-            &mut l.sidebar,
-            &mut l.tree,
-            &mut l.splitter,
-        ] {
-            rect.h = (rect.h - cut).max(0.0);
+        if !shell_mode {
+            for rect in [
+                &mut l.editor,
+                &mut l.gutter,
+                &mut l.text,
+                &mut l.sidebar,
+                &mut l.tree,
+                &mut l.splitter,
+            ] {
+                rect.h = (rect.h - cut).max(0.0);
+            }
         }
-        l.git_panel = Rect::new(left, bottom - cut + ISLAND_GAP, right - left, h);
+        let panel_y = bottom - cut + ISLAND_GAP;
+        let panel_h = if shell_mode && share < 1.0 {
+            (bottom - panel_y).max(0.0)
+        } else {
+            h
+        };
+        l.git_panel = Rect::new(left, panel_y, (right - left).max(0.0), panel_h);
         // 过渡中上沿不能拖。
         if share >= 1.0 {
-            l.git_divider = Rect::new(left, bottom - cut, right - left, ISLAND_GAP);
+            l.git_divider = Rect::new(left, bottom - cut, (right - left).max(0.0), ISLAND_GAP);
         }
     }
 }

@@ -475,9 +475,9 @@ pub(super) fn draw_status(app: &mut App, frame: &mut Frame<'_>) {
     }
 
     // 只读开关位于远程/插件按钮左侧；文档因自身的状态而只读时不显示。
-    // 只看 Markdown 预览时没有文本，同一个开关也显示（包括开启「全部只读」时，便于关闭）。
+    // Markdown 可视化编辑模式下没有纯文本，同一个开关也显示（包括开启「全部只读」时，便于关闭）。
     let markdown_preview = doc.filter(|doc| {
-        doc.preview_mode() == winc_editor::PreviewMode::Preview
+        doc.preview_mode() == winc_editor::PreviewMode::Visual
             && doc.preview_kind() == Some(winc_editor::PreviewKind::Markdown)
             && doc.can_lock()
             && !combined

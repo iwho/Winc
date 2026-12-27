@@ -9,6 +9,72 @@ pub(crate) struct ProcessSummary {
     pub(crate) expanded: bool,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ToolBoxInfo {
+    /// 本轮统一工具滚动框内的全部工具卡片在 `Transcript.cards` 中的下标（保持时间顺序）。
+    pub(crate) members: Vec<usize>,
+    /// 工具列表完整内容高度（逻辑像素）。
+    pub(crate) content_height: f32,
+    /// 工具列表内已展开卡片相较单行收起高度的额外增量之和。
+    pub(crate) expanded_extra: f32,
+}
+
+impl ToolBoxInfo {
+    /// 计算工具框当前应展示的可视高度：
+    /// 默认以 5 行高度（[`TOOL_BOX_MAX_HEIGHT`]）为上限；工具卡片展开时叠加其展开高度，
+    /// 并受 [`TOOL_BOX_EXPANDED_MAX_HEIGHT`] 限制以免一次撑开过多。
+    pub(crate) fn visible_height(&self) -> f32 {
+        let cap =
+            (TOOL_BOX_MAX_HEIGHT + self.expanded_extra.max(0.0)).min(TOOL_BOX_EXPANDED_MAX_HEIGHT);
+        self.content_height.min(cap)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ToolBoxScroll {
+    pub(crate) offset: f32,
+    pub(crate) max_scroll: f32,
+    pub(crate) follow_bottom: bool,
+    pub(crate) scrollbar: scrollbar::ScrollbarReveal,
+}
+
+impl Default for ToolBoxScroll {
+    fn default() -> Self {
+        Self {
+            offset: 0.0,
+            max_scroll: 0.0,
+            follow_bottom: true,
+            scrollbar: scrollbar::ScrollbarReveal::default(),
+        }
+    }
+}
+
+impl ToolBoxScroll {
+    pub(crate) fn reveal_scrollbar(&mut self, now: Instant, animate: bool) {
+        self.scrollbar.on_scroll(now, animate);
+    }
+
+    pub(crate) fn hide_scrollbar(&mut self) {
+        self.scrollbar.hide();
+    }
+
+    pub(crate) fn scrollbar_opacity(&mut self, now: Instant, animate: bool) -> f32 {
+        self.scrollbar.opacity_at(now, animate)
+    }
+
+    pub(crate) fn tick_scrollbar(
+        &mut self,
+        now: Instant,
+        animate: bool,
+    ) -> (Option<Instant>, bool) {
+        self.scrollbar.tick(now, animate)
+    }
+
+    pub(crate) fn scrollbar_animating(&self, now: Instant) -> bool {
+        self.scrollbar.animating_at(now)
+    }
+}
+
 pub(crate) struct Card {
     pub(crate) turn: TurnKey,
     pub(crate) item: Item,
@@ -22,6 +88,9 @@ pub(crate) struct Card {
     pub(crate) process_collapse: Option<super::animation::Clock>,
     pub(crate) process_was_visible: bool,
     pub(crate) process_expanded: Option<bool>,
+    pub(crate) tool_box_head: Option<ToolBoxInfo>,
+    pub(crate) in_tool_box: bool,
+    pub(crate) short_path: Option<String>,
     pub(crate) turn_finished: bool,
     pub(crate) turn_elapsed: Option<Duration>,
     /// 长命令输出是否已切换到完整显示模式。
@@ -38,10 +107,6 @@ pub(crate) struct Card {
     pub(crate) stream_fade_until: Option<Instant>,
     pub(crate) dirty: bool,
     pub(crate) layout: Option<crate::view::agent::CardLayout>,
-    /// 本轮用户消息注入的 Personal Harness 记忆列表（用于内容区展示与展开）。
-    pub(crate) memories: Vec<winc_agent::harness::RecallMemory>,
-    /// 注入记忆卡片当前是否处于展开状态。
-    pub(crate) memories_expanded: bool,
 }
 
 impl Card {
@@ -60,6 +125,9 @@ impl Card {
             process_collapse: None,
             process_was_visible: false,
             process_expanded: None,
+            tool_box_head: None,
+            in_tool_box: false,
+            short_path: None,
             turn_finished: false,
             turn_elapsed: None,
             show_all_output: false,
@@ -70,8 +138,6 @@ impl Card {
             stream_fade_until: None,
             dirty: true,
             layout: None,
-            memories: Vec::new(),
-            memories_expanded: false,
         }
     }
 
@@ -110,12 +176,17 @@ impl Card {
         } else {
             0.0
         };
-        summary
-            + if self.process_hidden {
-                0.0
-            } else {
-                self.height * self.process_share
-            }
+        if self.process_hidden {
+            return summary;
+        }
+        if let Some(info) = &self.tool_box_head {
+            let visible = info.visible_height();
+            return summary + visible * self.process_share;
+        }
+        if self.in_tool_box {
+            return summary;
+        }
+        summary + self.height * self.process_share
     }
 }
 
@@ -265,6 +336,9 @@ pub(crate) struct Transcript {
     pub(crate) processes_dirty: bool,
     processes_expanded_default: bool,
     pub(crate) process_animating: bool,
+    pub(crate) tool_box_scrolls: HashMap<TurnKey, ToolBoxScroll>,
+    pub(crate) groups_dirty: bool,
+    groups_root: Option<PathBuf>,
     pub(crate) stream_queue: VecDeque<BufferedDelta>,
     pub(crate) stream_bytes: usize,
     pub(crate) stream_last_tick: Option<Instant>,
@@ -295,6 +369,9 @@ impl Default for Transcript {
             processes_dirty: true,
             processes_expanded_default: true,
             process_animating: false,
+            tool_box_scrolls: HashMap::new(),
+            groups_dirty: true,
+            groups_root: None,
             stream_queue: VecDeque::new(),
             stream_bytes: 0,
             stream_last_tick: None,
@@ -413,6 +490,74 @@ impl Transcript {
 
     pub(crate) fn mark_processes_dirty(&mut self) {
         self.processes_dirty = true;
+        self.groups_dirty = true;
+    }
+
+    pub(crate) fn mark_groups_dirty(&mut self) {
+        self.groups_dirty = true;
+    }
+
+    /// 按轮次汇总全部工具调用到单一滚动列表（不按分类拆分，默认最多显示最近 5 条）。
+    pub(crate) fn layout_execution_groups(&mut self, workspace_root: Option<&std::path::Path>) {
+        let root_changed = self.groups_root.as_deref() != workspace_root;
+        if !self.groups_dirty && !root_changed {
+            return;
+        }
+        self.groups_dirty = false;
+        if root_changed {
+            self.groups_root = workspace_root.map(std::path::Path::to_path_buf);
+        }
+        let default_row_h = winc_theme::TREE_ROW + winc_theme::BUTTON_GAP;
+        let len = self.cards.len();
+        let mut start = 0;
+        while start < len {
+            let turn = self.cards[start].turn.clone();
+            let mut end = start + 1;
+            while end < len && self.cards[end].turn == turn {
+                end += 1;
+            }
+            let mut members = Vec::new();
+            for idx in start..end {
+                self.cards[idx].tool_box_head = None;
+                self.cards[idx].in_tool_box = false;
+                self.cards[idx].short_path = None;
+                if execution::ToolCategory::is_groupable(self.cards[idx].item.kind) {
+                    members.push(idx);
+                }
+            }
+            if !members.is_empty() {
+                let short_paths = {
+                    let items: Vec<&Item> =
+                        members.iter().map(|&idx| &self.cards[idx].item).collect();
+                    execution::group_short_paths(&items, workspace_root)
+                };
+                let mut content_height = 0.0_f32;
+                let mut expanded_extra = 0.0_f32;
+                for (&idx, short_path) in members.iter().zip(short_paths) {
+                    self.cards[idx].short_path = short_path;
+                    let h = self.cards[idx].height;
+                    let effective_h = if h > 0.0 { h } else { default_row_h };
+                    content_height += effective_h;
+                    if self.cards[idx].expanded {
+                        expanded_extra += (effective_h - default_row_h).max(0.0);
+                    }
+                }
+                let head = members[0];
+                for &idx in &members[1..] {
+                    self.cards[idx].in_tool_box = true;
+                }
+                self.cards[head].tool_box_head = Some(ToolBoxInfo {
+                    members,
+                    content_height,
+                    expanded_extra,
+                });
+            }
+            for idx in start..end {
+                let h = self.cards[idx].display_height();
+                self.heights.set(idx, h);
+            }
+            start = end;
+        }
     }
 
     pub(crate) fn clear_layouts(&mut self) {
@@ -430,6 +575,7 @@ impl Transcript {
         self.bytes -= card.item.text.len() + card.item.output.len();
         self.heights.pop_front();
         self.processes_dirty = true;
+        self.groups_dirty = true;
         self.indices
             .remove(&(card.turn.clone(), card.item.id.clone()));
         Some(card)
@@ -441,12 +587,14 @@ impl Transcript {
         self.indices.clear();
         self.heights.clear();
         self.processes_dirty = true;
+        self.groups_dirty = true;
         self.bytes = 0;
         self.anchor = None;
         self.reset_follow_state();
         self.unread = false;
         self.laid = 0..0;
         self.process_animating = false;
+        self.tool_box_scrolls.clear();
         self.stream_queue.clear();
         self.stream_bytes = 0;
         self.stream_last_tick = None;
@@ -926,6 +1074,7 @@ impl Transcript {
         self.bytes += card.item.text.len() + card.item.output.len();
         self.heights.push_back(card.display_height());
         self.processes_dirty = true;
+        self.groups_dirty = true;
         self.indices.insert(
             (card.turn.clone(), card.item.id.clone()),
             self.first + self.cards.len(),
@@ -952,6 +1101,7 @@ impl Transcript {
                 card.turn_finished = turn.status != TurnStatus::Running;
                 self.heights.push_front(card.display_height());
                 self.processes_dirty = true;
+                self.groups_dirty = true;
                 self.cards.push_front(card);
             }
         }
@@ -992,6 +1142,10 @@ impl Transcript {
         let index = ordinal - self.first;
         let card = &mut self.cards[index];
         let old_kind = card.item.kind;
+        let old_status = card.item.status.clone();
+        let old_done = card.done;
+        let old_exit = card.item.exit_code;
+        let old_files_len = card.item.files.len();
         let was_empty_commentary = card.empty_commentary();
         let old_turn_finished = card.turn_finished;
         if card.message_time.is_none() && matches!(kind, ItemKind::User | ItemKind::Message) {
@@ -1007,6 +1161,14 @@ impl Transcript {
             || card.empty_commentary() != was_empty_commentary
         {
             self.processes_dirty = true;
+        }
+        if card.item.kind != old_kind
+            || card.item.status != old_status
+            || card.done != old_done
+            || card.item.exit_code != old_exit
+            || card.item.files.len() != old_files_len
+        {
+            self.groups_dirty = true;
         }
         let height = card.display_height();
         self.heights.set(index, height);

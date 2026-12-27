@@ -89,6 +89,7 @@ fn completion_notification_restores_its_worktree_backend_and_session() {
         title: "Finished task".into(),
         model: None,
         effort: None,
+        updated_at: None,
     });
     conversation.loaded = true;
     claude.conversations.insert("finished".into(), conversation);
@@ -104,13 +105,15 @@ fn completion_notification_restores_its_worktree_backend_and_session() {
     app.worktree_agents
         .insert(workspace.clone(), WorktreeAgentContext::new(Some(panel)));
 
-    app.focus_agent_notification(&AgentNotification {
+    let notice = AgentNotification {
         kind: AgentNotificationKind::Completed,
         body: "Finished task completed".into(),
-        workspace: workspace.clone(),
+        workspace: base.join("..").join(workspace.file_name().unwrap()),
         session: "finished".into(),
         backend: Backend::Claude,
-    });
+    };
+    assert!(app.retains_agent_session(&notice));
+    app.focus_agent_notification(&notice);
 
     assert_eq!(app.editor.root(), Some(workspace.as_path()));
     assert!(app.owns_agent_workspace(&workspace));
@@ -189,6 +192,7 @@ fn worktree_selector_hidden_without_git_and_shown_in_the_top_tabs_with_git() {
             title: "Git test".into(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -309,6 +313,7 @@ fn agent_worktree_selector_switches_the_whole_window() {
             title: String::new(),
             model: None,
             effort: None,
+            updated_at: None,
         },
         Vec::new(),
         None,
@@ -448,6 +453,7 @@ fn worktree_create_switches_to_new_git_worktree_while_local_turn_runs() {
             title: String::new(),
             model: None,
             effort: None,
+            updated_at: None,
         }),
     );
     panel.select(turn.session.clone());

@@ -5,6 +5,7 @@
 preview-mode-unsupported = Only SVG, Markdown, CSV, and TSV files can be previewed
 preview-mode-source = Source
 preview-mode-split = Split
+preview-mode-visual = Visual Edit
 preview-mode-preview = Preview
 
 ## Reasons an image can’t be opened or decoded

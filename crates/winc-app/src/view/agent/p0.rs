@@ -353,11 +353,13 @@ pub(super) fn draw_history_tab(
         area,
     );
     let has_filter_text = !panel.history_ui.filter.text().is_empty();
+    let loading = panel.history_loading();
     let clear_w = if has_filter_text { 20.0 } else { 0.0 };
+    let spinner_w = if loading { 18.0 } else { 0.0 };
     let search_inner = Rect::new(
         search_box.x + 8.0,
         search_box.y + 2.0,
-        (search_box.w - 16.0 - clear_w).max(0.0),
+        (search_box.w - 16.0 - clear_w - spinner_w).max(0.0),
         (search_box.h - 4.0).max(0.0),
     )
     .intersect(area);
@@ -371,6 +373,18 @@ pub(super) fn draw_history_tab(
     );
     if search_focused {
         app.ime.cursor = search_cursor;
+    }
+    if loading {
+        let spin_x = search_box.right() - clear_w - 12.0;
+        let spin_y = search_box.y + search_box.h * 0.5;
+        icons::spinner(
+            frame,
+            (spin_x, spin_y),
+            4.5,
+            icons::spin_turn() * RUNNING_SPIN_SCALE,
+            p.accent,
+            search_box.intersect(area),
+        );
     }
     if has_filter_text {
         let (mx, my) = app.mouse();
@@ -396,7 +410,62 @@ pub(super) fn draw_history_tab(
     }
     panel.hits.push((search_box, Hit::HistorySearchFocus));
 
-    let list_top = search_box.bottom() + SIDEBAR_LIST_GAP;
+    // 客户端筛选胶囊栏（全部 / Codex / Claude / Antigravity / OpenCode）
+    let (mx, my) = app.mouse();
+    let chip_h = 22.0;
+    let chip_gap = 4.0;
+    let mut cx = area.x;
+    let mut cy = search_box.bottom() + SIDEBAR_LIST_GAP;
+    let active_filter = panel.history_ui.backend_filter;
+    let ordered = winc_agent::Backend::ordered(app.config.agent_client_order());
+    let filter_choices: [Option<winc_agent::Backend>; 5] = [
+        None,
+        Some(ordered[0]),
+        Some(ordered[1]),
+        Some(ordered[2]),
+        Some(ordered[3]),
+    ];
+    for choice in filter_choices {
+        let label = match choice {
+            None => t!("agent-history-all"),
+            Some(backend) => backend.name(),
+        };
+        let text_w = frame.measure(Font::ui(app.fonts.ui_small), label);
+        let icon_pad = if choice.is_some() { 15.0 } else { 0.0 };
+        let chip_w = (text_w + icon_pad + 14.0).min(area.w);
+        if cx > area.x && cx + chip_w > area.right() + 0.5 {
+            cx = area.x;
+            cy += chip_h + chip_gap;
+        }
+        let chip = Rect::new(cx, cy, chip_w, chip_h).intersect(area);
+        if chip.w > 0.0 && chip.h > 0.0 {
+            let selected = active_filter == choice;
+            let hovered = app.cursor_inside() && chip.contains(mx, my);
+            draw_button(frame, &p, chip, area, hovered, selected);
+            let fg = if selected || hovered {
+                p.text
+            } else {
+                p.text_muted
+            };
+            let mut tx = chip.x + 7.0;
+            if let Some(backend) = choice {
+                crate::ui_kit::draw_client_icon(
+                    frame,
+                    backend.key(),
+                    (tx + 5.5, chip.y + chip.h * 0.5),
+                    11.0,
+                    fg,
+                    chip,
+                );
+                tx += icon_pad;
+            }
+            ui_text_small(frame, app, tx, chip, label, fg, chip);
+            panel.hits.push((chip, Hit::HistoryBackendFilter(choice)));
+        }
+        cx += chip_w + chip_gap;
+    }
+
+    let list_top = cy + chip_h + SIDEBAR_LIST_GAP;
     let list_area = Rect::new(
         area.x,
         list_top,
@@ -406,25 +475,47 @@ pub(super) fn draw_history_tab(
     panel.viewport = list_area;
 
     let selected_id = panel.selected_id().map(str::to_owned);
-    let capabilities = panel.capabilities;
-    let can_fork = panel.can_fork();
-    let sessions: Vec<(String, String, bool, bool)> = panel
-        .filtered_history()
+    struct RowSpec {
+        backend: winc_agent::Backend,
+        id: String,
+        title: String,
+        selected: bool,
+        is_pending: bool,
+        can_archive: bool,
+        can_rename: bool,
+        can_fork: bool,
+    }
+    let sessions: Vec<RowSpec> = panel
+        .filtered_history_entries()
         .into_iter()
-        .map(|session| {
+        .map(|entry| {
+            let session = entry.session;
             let title = if session.title.is_empty() {
                 t!("agent-untitled").to_owned()
             } else {
                 session.title.replace(['\n', '\r'], " ")
             };
-            let is_pending = panel.pending(&session.id);
+            let owner = panel.backend_panel(entry.backend);
+            let is_pending = owner.is_some_and(|p| p.pending(&session.id));
             let title = if is_pending {
                 t!("agent-session-active", name = title.as_str())
             } else {
                 title
             };
-            let selected = selected_id.as_deref() == Some(session.id.as_str());
-            (session.id.clone(), title, selected, is_pending)
+            let selected =
+                entry.active_backend && selected_id.as_deref() == Some(session.id.as_str());
+            let caps = owner.map(|p| p.capabilities).unwrap_or_default();
+            let can_fork = owner.is_some_and(|p| p.can_fork());
+            RowSpec {
+                backend: entry.backend,
+                id: session.id.clone(),
+                title,
+                selected,
+                is_pending,
+                can_archive: caps.archive,
+                can_rename: caps.rename,
+                can_fork,
+            }
         })
         .collect();
     let has_more = panel.more();
@@ -432,11 +523,10 @@ pub(super) fn draw_history_tab(
     if sessions.is_empty() && !has_more {
         let label: std::borrow::Cow<'static, str> = if has_filter_text {
             std::borrow::Cow::Borrowed(t!("agent-history-no-match"))
+        } else if let Some(backend) = active_filter {
+            std::borrow::Cow::Owned(t!("agent-backend-history-empty", name = backend.name()))
         } else {
-            std::borrow::Cow::Owned(t!(
-                "agent-backend-history-empty",
-                name = panel.backend.name()
-            ))
+            std::borrow::Cow::Borrowed(t!("agent-history-empty"))
         };
         let row = Rect::new(list_area.x, list_area.y, list_area.w, ROW);
         ui_text(frame, app, row.x, row, &label, p.text_muted, list_area);
@@ -449,11 +539,10 @@ pub(super) fn draw_history_tab(
     panel.max_scroll = (total_rows as f32 * stride - list_area.h).max(0.0);
     panel.scroll = panel.scroll.min(panel.max_scroll);
     let first = (panel.scroll / stride) as usize;
-    let (mx, my) = app.mouse();
     let mut hits = Vec::new();
     let mut rename_cursor = None;
 
-    for (index, (id, title, selected, is_pending)) in sessions.into_iter().enumerate().skip(first) {
+    for (index, item) in sessions.into_iter().enumerate().skip(first) {
         let y = list_area.y + index as f32 * stride - panel.scroll;
         if y >= list_area.bottom() {
             break;
@@ -466,7 +555,7 @@ pub(super) fn draw_history_tab(
             .history_ui
             .renaming
             .as_ref()
-            .is_some_and(|(renaming_id, _)| renaming_id == &id);
+            .is_some_and(|(b, renaming_id, _)| *b == item.backend && renaming_id == &item.id);
         if is_renaming {
             let focused = app.focus == Focus::Agent;
             surface(
@@ -478,7 +567,7 @@ pub(super) fn draw_history_tab(
                 list_area,
             );
             let inner = row.inset(6.0, 1.0).intersect(list_area);
-            if let Some((_, ref mut field)) = panel.history_ui.renaming
+            if let Some((_, _, ref mut field)) = panel.history_ui.renaming
                 && let Some(cursor) = draw_bar_field(
                     app,
                     frame,
@@ -504,22 +593,22 @@ pub(super) fn draw_history_tab(
             };
             for (shown, enabled, label, hit) in [
                 (
-                    capabilities.archive,
-                    !is_pending,
+                    item.can_archive,
+                    !item.is_pending,
                     t!("agent-archive"),
-                    Hit::ArchiveSession(id.clone()),
+                    Hit::ArchiveSession(item.backend, item.id.clone()),
                 ),
                 (
-                    capabilities.rename,
+                    item.can_rename,
                     true,
                     t!("agent-rename"),
-                    Hit::StartRenameSession(id.clone()),
+                    Hit::StartRenameSession(item.backend, item.id.clone()),
                 ),
                 (
-                    can_fork,
+                    item.can_fork,
                     true,
                     t!("agent-fork"),
-                    Hit::ForkSession(id.clone()),
+                    Hit::ForkSession(item.backend, item.id.clone()),
                 ),
             ] {
                 if !shown {
@@ -536,12 +625,28 @@ pub(super) fn draw_history_tab(
             }
         }
         let main_rect = Rect::new(row.x, row.y, (right - row.x).max(0.0), row.h);
-        let mut actions = Actions {
-            app,
-            frame,
-            hits: &mut hits,
-        };
-        actions.button(main_rect, &title, Hit::ChooseSession(id), selected, true);
+        if main_rect.w > 0.0 && main_rect.h > 0.0 {
+            let main_hovered = app.cursor_inside() && main_rect.contains(mx, my);
+            draw_button(frame, &p, main_rect, list_area, main_hovered, item.selected);
+            let fg = if item.selected || main_hovered {
+                p.text
+            } else {
+                p.text_muted
+            };
+            crate::ui_kit::draw_client_icon(
+                frame,
+                item.backend.key(),
+                (main_rect.x + 12.0, main_rect.y + main_rect.h * 0.5),
+                12.5,
+                fg,
+                main_rect,
+            );
+            let text_x = main_rect.x + 24.0;
+            let text_w = (main_rect.right() - text_x - 6.0).max(0.0);
+            let label = ellipsize(frame, &item.title, app.fonts.ui_small, text_w);
+            ui_text_small(frame, app, text_x, main_rect, &label, fg, main_rect);
+            hits.push((main_rect, Hit::ChooseSession(item.backend, item.id)));
+        }
     }
 
     if has_more {

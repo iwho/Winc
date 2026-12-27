@@ -42,6 +42,8 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
         .or_else(|| panel.root.clone());
     let mut command_scroll_hits = std::mem::take(&mut panel.command_scroll_hits);
     command_scroll_hits.clear();
+    let mut tool_scroll_hits = std::mem::take(&mut panel.tool_scroll_hits);
+    tool_scroll_hits.clear();
     let mut hits = std::mem::take(&mut panel.hits);
     let mut text = SelectionPaint {
         hits: std::mem::take(&mut panel.text_hits),
@@ -59,6 +61,7 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
             app.config.agent_expand_process.unwrap_or(true),
             app.animations_on(),
         );
+        chat.layout_execution_groups(workspace_root.as_deref());
         let mut laid_min = chat.cards.len();
         let mut laid_max = 0usize;
         let (first, offset) = if let Some((ordinal, offset)) = chat.anchor {
@@ -70,7 +73,7 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
             }
             let (first_height, laid_first) = {
                 let card = &mut chat.cards[first];
-                if !card.process_hidden {
+                if !card.process_hidden && !card.in_tool_box && card.tool_box_head.is_none() {
                     layout_card(frame, app, card, width);
                     (card.display_height(), true)
                 } else {
@@ -95,7 +98,7 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
             for index in (0..chat.cards.len()).rev() {
                 let (height, laid) = {
                     let card = &mut chat.cards[index];
-                    if !card.process_hidden {
+                    if !card.process_hidden && !card.in_tool_box && card.tool_box_head.is_none() {
                         layout_card(frame, app, card, width);
                         (card.display_height(), true)
                     } else {
@@ -245,6 +248,132 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
                 chat.heights.set(index, display_height);
                 continue;
             }
+            if chat.cards[index].in_tool_box {
+                continue;
+            }
+            if let Some(members) = chat.cards[index]
+                .tool_box_head
+                .as_ref()
+                .map(|info| info.members.clone())
+            {
+                let turn_key = chat.cards[index].turn.clone();
+                let share = chat.cards[index].process_share;
+                let inner_w = width;
+                let mut total_h = 0.0_f32;
+                let mut expanded_extra = 0.0_f32;
+                let mut member_heights = Vec::with_capacity(members.len());
+                for &m in &members {
+                    laid_min = laid_min.min(m);
+                    laid_max = laid_max.max(m + 1);
+                    let card = &mut chat.cards[m];
+                    layout_card(frame, app, card, inner_w);
+                    member_heights.push(card.height);
+                    total_h += card.height;
+                    if card.expanded {
+                        expanded_extra +=
+                            (card.height - crate::app::agent::TOOL_BOX_ROW_HEIGHT).max(0.0);
+                    }
+                }
+                if let Some(info) = chat.cards[index].tool_box_head.as_mut() {
+                    info.content_height = total_h;
+                    info.expanded_extra = expanded_extra;
+                }
+                let box_h = chat.cards[index]
+                    .tool_box_head
+                    .as_ref()
+                    .map_or(0.0, crate::app::agent::ToolBoxInfo::visible_height);
+                let max_scroll = (total_h - box_h).max(0.0);
+                let (offset_in_box, tool_scrollbar_opacity) = {
+                    let scroll = chat.tool_box_scrolls.entry(turn_key.clone()).or_default();
+                    scroll.max_scroll = max_scroll;
+                    if max_scroll <= 0.0 {
+                        scroll.offset = 0.0;
+                        scroll.follow_bottom = true;
+                        scroll.hide_scrollbar();
+                        (0.0, 0.0)
+                    } else {
+                        if scroll.follow_bottom {
+                            scroll.offset = max_scroll;
+                        } else {
+                            scroll.offset = scroll.offset.clamp(0.0, max_scroll);
+                        }
+                        let opacity = scroll.scrollbar_opacity(Instant::now(), app.animations_on());
+                        (scroll.offset, opacity)
+                    }
+                };
+                let visible_box_h = box_h * share;
+                let box_rect = Rect::new(area.x, y, width, visible_box_h);
+                let box_clip = area.intersect(box_rect);
+                if box_clip.w > 0.0 && box_clip.h > 0.0 {
+                    let mut ty = y - offset_in_box;
+                    for (&m, &mh) in members.iter().zip(&member_heights) {
+                        if ty + mh > box_clip.y && ty < box_clip.bottom() {
+                            let m_ordinal = chat.first + m;
+                            let m_streaming = chat.card_streaming(m);
+                            let card = &mut chat.cards[m];
+                            let mut ctx = CardDrawCtx {
+                                app,
+                                area: box_clip,
+                                y: ty,
+                                width: inner_w,
+                                backend,
+                                workspace_root: workspace_root.as_deref(),
+                                streaming: m_streaming,
+                                can_draft: false,
+                                copied: copied.as_ref(),
+                                hits: &mut hits,
+                                visible: &mut visible,
+                                text: &mut text,
+                                command_scroll_hits: &mut command_scroll_hits,
+                            };
+                            if share < 1.0 {
+                                frame.within(box_clip, |frame| {
+                                    frame.with_opacity(share, |frame| {
+                                        draw_card_content(frame, &mut ctx, card, m_ordinal, true);
+                                    });
+                                });
+                            } else {
+                                draw_card_content(frame, &mut ctx, card, m_ordinal, true);
+                                if card.is_process() && ty + mh > area.y {
+                                    card.process_was_visible = true;
+                                }
+                            }
+                        }
+                        ty += mh;
+                    }
+                    if max_scroll > 0.0 && visible_box_h > 4.0 {
+                        if tool_scrollbar_opacity > 0.005 {
+                            let (mx, my) = app.mouse();
+                            let hovered = app.cursor_inside() && box_clip.contains(mx, my);
+                            let track = Rect::new(
+                                area.x + width - 3.0,
+                                y + 2.0,
+                                3.0,
+                                (visible_box_h - 4.0).max(0.0),
+                            );
+                            let thumb_h = (track.h * (box_h / total_h)).max(18.0).min(track.h);
+                            let fraction = (offset_in_box / max_scroll).clamp(0.0, 1.0);
+                            let thumb_y = track.y + (track.h - thumb_h) * fraction;
+                            let thumb_color = if hovered {
+                                app.palette.text_muted.alpha(0.65 * tool_scrollbar_opacity)
+                            } else {
+                                app.palette.text_dim.alpha(0.35 * tool_scrollbar_opacity)
+                            };
+                            frame.rect_clipped_compat(
+                                Rect::new(track.x, thumb_y, track.w, thumb_h),
+                                thumb_color,
+                                1.5,
+                                box_clip,
+                            );
+                        }
+                        tool_scroll_hits.push((box_clip, turn_key));
+                    }
+                }
+                let display_height = chat.cards[index].display_height();
+                chat.heights.set(index, display_height);
+                y += visible_box_h;
+                continue;
+            }
             laid_min = laid_min.min(index);
             laid_max = laid_max.max(index + 1);
             // The footer (time + copy) is only painted once the message text has
@@ -254,425 +383,48 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
             let card = &mut chat.cards[index];
             layout_card(frame, app, card, width);
             let card_display_height = card.display_height();
-            let height = card.height * card.process_share;
             let compact = compact_tool_card(card);
             let gap = if compact { BUTTON_GAP } else { CARD_GAP };
+            let card_body_h = card.height * card.process_share;
             let collapsing = card.process_share < 1.0;
-            let area = if collapsing {
+            let card_area = if collapsing {
                 // Keep the card's spacing outside the shrinking paint area, so
                 // the following message owns its first row throughout the animation.
-                area.intersect(Rect::new(area.x, y, width, (height - gap).max(0.0)))
+                area.intersect(Rect::new(area.x, y, width, (card_body_h - gap).max(0.0)))
             } else {
                 area
             };
-            let mut paint = |frame: &mut Frame<'_>| {
-                let layout = card.layout.as_ref().expect("card laid out");
-                text.card = ordinal;
-                let block = Rect::new(
-                    area.x + width - layout.width,
-                    y,
-                    layout.width,
-                    card.height - gap,
-                );
-                let p = app.palette.clone();
-                let header_height = card_header_height(card.item.kind);
-                match card.item.kind {
-                    ItemKind::User => {
-                        let footer = if card.message_time.is_some() {
-                            MESSAGE_FOOTER + 2.0 * SIDEBAR_LIST_GAP
-                        } else {
-                            0.0
-                        };
-                        let bubble = Rect::new(
-                            block.x,
-                            y + header_height,
-                            block.w,
-                            (block.h - header_height - footer - layout.memory_height).max(0.0),
-                        );
-                        surface(
-                            frame,
-                            bubble,
-                            p.group_bg.mix(Color::hex(0x000000), 0.03),
-                            p.border.alpha(0.4),
-                            RADIUS_TAB,
-                            area,
-                        );
-                    }
-                    ItemKind::Message | ItemKind::Commentary => {}
-                    _ if card.is_command_card() && card.command_failed() => surface(
-                        frame,
-                        block,
-                        p.group_bg.mix(p.error, 0.04),
-                        p.error.alpha(0.55),
-                        RADIUS_TAB,
-                        area,
-                    ),
-                    _ => surface(frame, block, p.group_bg, p.border, RADIUS_TAB, area),
-                }
-                let name = match card.item.kind {
-                    ItemKind::User => t!("agent-user"),
-                    ItemKind::Message | ItemKind::Commentary => backend.name(),
-                    ItemKind::Command => t!("agent-command"),
-                    ItemKind::Read => t!("agent-read"),
-                    ItemKind::Search => t!("agent-search"),
-                    ItemKind::Test => t!("agent-test"),
-                    ItemKind::Subagent => t!("agent-subagent"),
-                    ItemKind::Plan => t!("agent-plan"),
-                    ItemKind::Compaction => t!("agent-compacted"),
-                    ItemKind::Error => t!("agent-turn-error"),
-                    ItemKind::FileChange => t!("agent-files"),
-                    ItemKind::Tool => t!("agent-tool"),
-                };
-                let mut actions = Actions {
-                    app,
-                    frame,
-                    hits: &mut hits,
-                };
-                if matches!(card.item.kind, ItemKind::Message | ItemKind::User) {
-                    if !streaming && let Some((hour, minute)) = card.message_time {
-                        let (x, mouse_y) = app.mouse();
-                        let copy_w = 18.0;
-                        let copy = Rect::new(
-                            block.right() - CARD_PAD - copy_w + 2.0,
-                            block.bottom() - layout.memory_height - MESSAGE_FOOTER - SIDEBAR_LIST_GAP,
-                            copy_w,
-                            MESSAGE_FOOTER,
-                        );
-                        let hit = copy.intersect(area);
-                        draw_button(
-                            actions.frame,
-                            &p,
-                            copy,
-                            area,
-                            app.cursor_inside() && hit.contains(x, mouse_y),
-                            false,
-                        );
-                        // 刚复制过这条消息时把复制图标换成对勾。
-                        if matches!(copied, Some(CopiedTarget::Message(copied)) if copied == ordinal)
-                        {
-                            icons::done(actions.frame, center(copy), p.git_added, hit);
-                        } else {
-                            markdown::draw_copy_icon(
-                                actions.frame,
-                                center(copy),
-                                p.text_muted,
-                                hit,
-                            );
-                        }
-                        if hit.w > 0.0 && hit.h > 0.0 {
-                            actions.hits.push((hit, Hit::CopyMessage(ordinal)));
-                        }
-                        let label = format!("{hour:02}:{minute:02}");
-                        let width =
-                            actions
-                                .frame
-                                .measure_compat(AgentFont::Ui, app.fonts.ui_small, &label);
-                        let time = Rect::new(copy.x - BUTTON_GAP - width, copy.y, width, copy.h);
-                        ui_text_small(
-                            actions.frame,
-                            app,
-                            time.x,
-                            time,
-                            &label,
-                            p.text_muted,
-                            time.intersect(area),
-                        );
-                        if can_draft {
-                            let label = t!("agent-follow-up-draft");
-                            let left = block.x + CARD_PAD;
-                            let room = (time.x - BUTTON_GAP - left).max(0.0);
-                            let width = button_width(app, actions.frame, label).min(room);
-                            actions.button(
-                                Rect::new(left, time.y, width, time.h).intersect(area),
-                                label,
-                                Hit::DraftFromFollowUp(ordinal),
-                                false,
-                                true,
-                            );
-                        }
-                    }
-                } else if card.item.kind != ItemKind::Commentary {
-                    let plan_header = match &layout.body {
-                        Body::Plan(plan) => Some((
-                            plan.completed == plan.total && plan.total > 0,
-                            plan.has_in_progress,
-                            plan.hidden_steps > 0 || card.expanded,
-                        )),
-                        _ => None,
-                    };
-                    let label = if let Body::Plan(plan) = &layout.body {
-                        format!("{name} · {}/{}", plan.completed, plan.total)
-                    } else if card.item.kind == ItemKind::Compaction {
-                        if card.done {
-                            t!("agent-compacted").to_owned()
-                        } else {
-                            t!("agent-compacting").to_owned()
-                        }
-                    } else {
-                        let status = if card.item.status.is_empty() {
-                            if card.done {
-                                t!("agent-done-tool")
-                            } else {
-                                t!("agent-running-tool")
-                            }
-                        } else {
-                            match card.item.status.as_str() {
-                                "inProgress" => t!("agent-running-tool"),
-                                "completed" => t!("agent-done-tool"),
-                                "failed" => t!("agent-tool-failed"),
-                                "declined" => t!("agent-deny"),
-                                "interrupted" | "cancelled" => t!("agent-interrupted"),
-                                status => status,
-                            }
-                        };
-                        if compact {
-                            let preview = winc_agent::prefix(&card.item.text, 180)
-                                .split_whitespace()
-                                .collect::<Vec<_>>()
-                                .join(" ");
-                            format!("{name} · {status}  {preview}")
-                        } else {
-                            format!("{name} · {status}")
-                        }
-                    };
-                    let header = Rect::new(block.x + 1.0, y, (block.w - 2.0).max(0.0), TREE_ROW);
-                    draw_tool_heading(
-                        &mut actions,
-                        card,
-                        ordinal,
-                        header,
-                        area,
-                        &label,
-                        plan_header,
-                        copied.as_ref(),
-                    );
-                }
-                let row_top = y + header_height + content_top(card.item.kind);
-                let clip = card_content_rect(
-                    Rect::new(
-                        block.x,
-                        row_top,
-                        block.w,
-                        (block.bottom() - row_top).max(0.0),
-                    ),
-                    card.item.kind,
-                )
-                .intersect(area);
-                match &layout.body {
-                    Body::Lines(lines) => {
-                        if layout.user_overflow {
-                            let label = if card.expanded {
-                                t!("agent-collapse-user-message")
-                            } else {
-                                t!("agent-expand-user-message")
-                            };
-                            let padding = card_pad_x(card.item.kind);
-                            let width = button_width(app, actions.frame, label)
-                                .min((block.w - 2.0 * padding).max(0.0));
-                            let row = Rect::new(
-                                block.right() - padding - width,
-                                row_top + lines.len() as f32 * ROW,
-                                width,
-                                ROW,
-                            );
-                            actions.button(
-                                row.intersect(area),
-                                label,
-                                Hit::Expand(ordinal),
-                                false,
-                                true,
-                            );
-                        }
-                        let x = block.x + card_pad_x(card.item.kind);
-                        let first = ((clip.y - row_top) / ROW).floor().max(0.0) as usize;
-                        let total_chars: usize =
-                            lines.iter().map(|line| line.text.chars().count()).sum();
-                        let fade = stream_fade(app, card, total_chars);
-                        let mut base: usize = lines
-                            .iter()
-                            .take(first)
-                            .map(|line| line.text.chars().count())
-                            .sum();
-                        for (section, line) in lines.iter().enumerate().skip(first) {
-                            let y = row_top + section as f32 * ROW;
-                            if y >= clip.bottom() {
-                                break;
-                            }
-                            let chars = line.text.chars().count();
-                            let rect = Rect::new(x, y, (clip.right() - x).max(0.0), ROW);
-                            let baseline = ui_baseline(app, rect, app.fonts.ui);
-                            text.run(
-                                actions.frame,
-                                app,
-                                section,
-                                0,
-                                x,
-                                rect,
-                                clip,
-                                line.advances.clone(),
-                                &line.text,
-                                line.text.trim_end_matches(['\r', '\n']).chars().count(),
-                            );
-                            draw_stream_text(
-                                actions.frame,
-                                font(line.font, app.fonts.ui, Faux::default()),
-                                x,
-                                baseline,
-                                &line.text,
-                                base,
-                                &line.advances,
-                                app.palette.text,
-                                clip,
-                                fade,
-                            );
-                            base += chars;
-                        }
-                        if card.item.kind == ItemKind::User && !card.memories.is_empty() {
-                            let mem_top = block.bottom() - layout.memory_height + SIDEBAR_LIST_GAP;
-                            let arrow = if card.memories_expanded { "▾" } else { "▸" };
-                            let label = format!(
-                                "{arrow} {}",
-                                t!("agent-memories-injected", count = card.memories.len())
-                            );
-                            let chip_w = button_width(app, actions.frame, &label).min(width);
-                            let chip = Rect::new(
-                                area.x + width - chip_w,
-                                mem_top,
-                                chip_w,
-                                ROW,
-                            );
-                            actions.button(
-                                chip.intersect(area),
-                                &label,
-                                Hit::ToggleMemory(ordinal),
-                                false,
-                                true,
-                            );
-                            if card.memories_expanded && !layout.memory_lines.is_empty() {
-                                let panel_top = mem_top + ROW;
-                                let panel_h =
-                                    layout.memory_lines.len() as f32 * ROW + 2.0 * SIDEBAR_LIST_GAP;
-                                let panel_rect = Rect::new(area.x, panel_top, width, panel_h);
-                                surface(
-                                    actions.frame,
-                                    panel_rect,
-                                    p.group_bg,
-                                    p.border.alpha(0.6),
-                                    RADIUS_TAB,
-                                    area,
-                                );
-                                let text_x = area.x + CARD_PAD;
-                                let text_clip = panel_rect.intersect(area);
-                                for (i, line) in layout.memory_lines.iter().enumerate() {
-                                    if line.is_empty() {
-                                        continue;
-                                    }
-                                    let row = Rect::new(
-                                        text_x,
-                                        panel_top + SIDEBAR_LIST_GAP + i as f32 * ROW,
-                                        (panel_rect.right() - CARD_PAD - text_x).max(0.0),
-                                        ROW,
-                                    );
-                                    if row.y >= text_clip.bottom() {
-                                        break;
-                                    }
-                                    let color = if line.starts_with('[') {
-                                        p.text
-                                    } else {
-                                        p.text_muted
-                                    };
-                                    ui_text_small(
-                                        actions.frame,
-                                        app,
-                                        text_x,
-                                        row,
-                                        line,
-                                        color,
-                                        text_clip,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    Body::Plan(plan) => {
-                        let x = block.x + card_pad_x(card.item.kind);
-                        plan::draw(&mut actions, plan, x, row_top, clip, &mut text, card);
-                    }
-                    Body::Command(command) => {
-                        let left = block.x + CARD_PAD;
-                        let body_w = (block.w - 2.0 * CARD_PAD).max(0.0);
-                        command::draw(
-                            &mut actions,
-                            command,
-                            left,
-                            row_top,
-                            body_w,
-                            clip,
-                            card,
-                            ordinal,
-                            workspace_root.as_deref(),
-                            copied.as_ref(),
-                            &mut text,
-                            &mut command_scroll_hits,
-                        );
-                    }
-                    Body::Diff(diff) => {
-                        let left = block.x + CARD_PAD;
-                        let body_w = (block.w - 2.0 * CARD_PAD).max(0.0);
-                        diff::draw_card(
-                            &mut actions,
-                            diff,
-                            left,
-                            row_top,
-                            body_w,
-                            clip,
-                            card,
-                            ordinal,
-                            workspace_root.as_deref(),
-                            &mut text,
-                        );
-                    }
-                    Body::Markdown(blocks) => {
-                        let left = block.x + CARD_PAD;
-                        let mut shown =
-                            blocks.partition_point(|block| row_top + block.bottom() < clip.y);
-                        while let Some(block) = blocks.get(shown) {
-                            let top = row_top + block.top;
-                            if top >= clip.bottom() {
-                                break;
-                            }
-                            let fade = (shown + 1 == blocks.len())
-                                .then(|| stream_fade(app, card, block.laid.chars))
-                                .flatten();
-                            markdown::draw(
-                                &mut actions,
-                                block,
-                                left,
-                                top,
-                                clip,
-                                &mut visible,
-                                &mut text,
-                                shown,
-                                fade,
-                                copied.as_ref(),
-                            );
-                            shown += 1;
-                        }
-                    }
-                }
+            let mut ctx = CardDrawCtx {
+                app,
+                area: card_area,
+                y,
+                width,
+                backend,
+                workspace_root: workspace_root.as_deref(),
+                streaming,
+                can_draft,
+                copied: copied.as_ref(),
+                hits: &mut hits,
+                visible: &mut visible,
+                text: &mut text,
+                command_scroll_hits: &mut command_scroll_hits,
             };
             if collapsing {
-                if area.h > 0.0 {
-                    frame.within(area, |frame| frame.with_opacity(card.process_share, paint));
+                if card_area.h > 0.0 {
+                    frame.within(card_area, |frame| {
+                        frame.with_opacity(card.process_share, |frame| {
+                            draw_card_content(frame, &mut ctx, card, ordinal, false);
+                        });
+                    });
                 }
             } else {
-                paint(frame);
-                if card.is_process() && y + height - gap > area.y {
+                draw_card_content(frame, &mut ctx, card, ordinal, false);
+                if card.is_process() && y + card_body_h - gap > area.y {
                     card.process_was_visible = true;
                 }
             }
             chat.heights.set(index, card_display_height);
-            y += height;
+            y += card_body_h;
         }
         const LAYOUT_OVERSCAN: usize = 3;
         let keep_start = first.saturating_sub(LAYOUT_OVERSCAN);
@@ -771,15 +523,23 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
             } else {
                 t!("agent-bottom")
             };
-            let button = Rect::new(area.right() - 128.0, area.bottom() - 27.0, 117.0, 24.0);
+            let button = Rect::new(area.right() - 128.0, area.bottom() - 29.0, 117.0, 26.0);
             // The overlay takes precedence over the content underneath it.
+            surface(
+                frame,
+                button,
+                app.palette.popup_bg,
+                app.palette.border,
+                RADIUS_ROW,
+                area,
+            );
             let mut overlay = Vec::new();
             Actions {
                 app,
                 frame,
                 hits: &mut overlay,
             }
-            .button(button, label, Hit::Follow, true, true);
+            .button(button.inset(1.0, 1.0), label, Hit::Follow, false, true);
             hits.splice(0..0, overlay);
         }
     }
@@ -790,6 +550,384 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
     panel.text_hits = text.hits;
     panel.table_hits = text.table_hits;
     panel.command_scroll_hits = command_scroll_hits;
+    panel.tool_scroll_hits = tool_scroll_hits;
+}
+
+struct CardDrawCtx<'a> {
+    app: &'a App,
+    area: Rect,
+    y: f32,
+    width: f32,
+    backend: Backend,
+    workspace_root: Option<&'a std::path::Path>,
+    streaming: bool,
+    can_draft: bool,
+    copied: Option<&'a CopiedTarget>,
+    hits: &'a mut Vec<(Rect, Hit)>,
+    visible: &'a mut Vec<u32>,
+    text: &'a mut SelectionPaint,
+    command_scroll_hits: &'a mut Vec<(Rect, usize)>,
+}
+
+fn draw_card_content(
+    frame: &mut Frame<'_>,
+    ctx: &mut CardDrawCtx<'_>,
+    card: &Card,
+    ordinal: usize,
+    in_tool_box: bool,
+) {
+    let app = ctx.app;
+    let area = ctx.area;
+    let y = ctx.y;
+    let width = ctx.width;
+    let layout = card.layout.as_ref().expect("card laid out");
+    let compact = compact_tool_card(card);
+    let gap = if compact { BUTTON_GAP } else { CARD_GAP };
+    ctx.text.card = ordinal;
+    let block = Rect::new(
+        area.x + width - layout.width,
+        y,
+        layout.width,
+        card.height - gap,
+    );
+    let p = app.palette.clone();
+    let header_height = card_header_height(card.item.kind);
+    match card.item.kind {
+        ItemKind::User => {
+            let footer = if card.message_time.is_some() {
+                MESSAGE_FOOTER + 2.0 * SIDEBAR_LIST_GAP
+            } else {
+                0.0
+            };
+            let bubble = Rect::new(
+                block.x,
+                y + header_height,
+                block.w,
+                (block.h - header_height - footer).max(0.0),
+            );
+            surface(
+                frame,
+                bubble,
+                p.group_bg.mix(Color::hex(0x000000), 0.03),
+                p.border.alpha(0.4),
+                RADIUS_TAB,
+                area,
+            );
+        }
+        ItemKind::Message | ItemKind::Commentary => {}
+        _ if compact => {}
+        _ if card.is_command_card() && card.command_failed() => surface(
+            frame,
+            block,
+            p.group_bg.mix(p.error, 0.04),
+            p.error.alpha(0.55),
+            RADIUS_TAB,
+            area,
+        ),
+        _ => surface(
+            frame,
+            block,
+            p.group_bg,
+            p.border.alpha(0.6),
+            RADIUS_TAB,
+            area,
+        ),
+    }
+    let name = match card.item.kind {
+        ItemKind::User => t!("agent-user"),
+        ItemKind::Message | ItemKind::Commentary => ctx.backend.name(),
+        ItemKind::Command => t!("agent-command"),
+        ItemKind::Read => t!("agent-read"),
+        ItemKind::Search => t!("agent-search"),
+        ItemKind::Test => t!("agent-test"),
+        ItemKind::Subagent => t!("agent-subagent"),
+        ItemKind::Plan => t!("agent-plan"),
+        ItemKind::Compaction => t!("agent-compacted"),
+        ItemKind::Error => t!("agent-turn-error"),
+        ItemKind::FileChange => t!("agent-files"),
+        ItemKind::Tool => t!("agent-tool"),
+    };
+    let mut actions = Actions {
+        app,
+        frame,
+        hits: ctx.hits,
+    };
+    if matches!(card.item.kind, ItemKind::Message | ItemKind::User) {
+        if !ctx.streaming
+            && let Some((hour, minute)) = card.message_time
+        {
+            let (x, mouse_y) = app.mouse();
+            let copy_w = 18.0;
+            let copy = Rect::new(
+                block.right() - CARD_PAD - copy_w + 2.0,
+                block.bottom() - MESSAGE_FOOTER - SIDEBAR_LIST_GAP,
+                copy_w,
+                MESSAGE_FOOTER,
+            );
+            let hit = copy.intersect(area);
+            draw_button(
+                actions.frame,
+                &p,
+                copy,
+                area,
+                app.cursor_inside() && hit.contains(x, mouse_y),
+                false,
+            );
+            if matches!(ctx.copied, Some(CopiedTarget::Message(copied)) if *copied == ordinal) {
+                icons::done(actions.frame, center(copy), p.git_added, hit);
+            } else {
+                markdown::draw_copy_icon(actions.frame, center(copy), p.text_muted, hit);
+            }
+            if hit.w > 0.0 && hit.h > 0.0 {
+                actions.hits.push((hit, Hit::CopyMessage(ordinal)));
+            }
+            let label = format!("{hour:02}:{minute:02}");
+            let label_w = actions
+                .frame
+                .measure_compat(AgentFont::Ui, app.fonts.ui_small, &label);
+            let time = Rect::new(copy.x - BUTTON_GAP - label_w, copy.y, label_w, copy.h);
+            ui_text_small(
+                actions.frame,
+                app,
+                time.x,
+                time,
+                &label,
+                p.text_muted,
+                time.intersect(area),
+            );
+            if ctx.can_draft {
+                let label = t!("agent-follow-up-draft");
+                let left = block.x + CARD_PAD;
+                let room = (time.x - BUTTON_GAP - left).max(0.0);
+                let bw = button_width(app, actions.frame, label).min(room);
+                actions.button(
+                    Rect::new(left, time.y, bw, time.h).intersect(area),
+                    label,
+                    Hit::DraftFromFollowUp(ordinal),
+                    false,
+                    true,
+                );
+            }
+        }
+    } else if card.item.kind != ItemKind::Commentary {
+        let plan_header = match &layout.body {
+            Body::Plan(plan) => Some((
+                plan.completed == plan.total && plan.total > 0,
+                plan.has_in_progress,
+                plan.hidden_steps > 0 || card.expanded,
+            )),
+            _ => None,
+        };
+        let label = if let Body::Plan(plan) = &layout.body {
+            format!("{name} · {}/{}", plan.completed, plan.total)
+        } else if card.item.kind == ItemKind::Compaction {
+            if card.done {
+                t!("agent-compacted").to_owned()
+            } else {
+                t!("agent-compacting").to_owned()
+            }
+        } else if compact {
+            let (base, status_note) = crate::app::agent::execution::compact_tool_label(
+                &card.item,
+                card.done,
+                card.short_path.as_deref(),
+                ctx.workspace_root,
+            );
+            if let Some(note) = status_note {
+                format!("{base} · {note}")
+            } else {
+                base
+            }
+        } else {
+            let status = if card.item.status.is_empty() {
+                if card.done {
+                    t!("agent-done-tool")
+                } else {
+                    t!("agent-running-tool")
+                }
+            } else {
+                match card.item.status.as_str() {
+                    "inProgress" => t!("agent-running-tool"),
+                    "completed" => t!("agent-done-tool"),
+                    "failed" => t!("agent-tool-failed"),
+                    "declined" => t!("agent-deny"),
+                    "interrupted" | "cancelled" => t!("agent-interrupted"),
+                    status => status,
+                }
+            };
+            format!("{name} · {status}")
+        };
+        // 统一左对齐并收紧左右边距：
+        // - 执行过程 chevron：area.x + 10
+        // - 统一工具滚动框内每条工具图标：area.x + 13（文字：area.x + 24）
+        // 展开/收起工具卡片时保持同一缩进，避免标题水平跳动。
+        let header_indent = if in_tool_box { 4.0 } else { 1.0 };
+        let header = Rect::new(
+            block.x + header_indent,
+            y,
+            (block.w - header_indent - 1.0).max(0.0),
+            TREE_ROW,
+        );
+        draw_tool_heading(
+            &mut actions,
+            card,
+            ordinal,
+            header,
+            area,
+            &label,
+            plan_header,
+            ctx.copied,
+        );
+    }
+    let row_top = y + header_height + content_top(card.item.kind);
+    let clip = card_content_rect(
+        Rect::new(
+            block.x,
+            row_top,
+            block.w,
+            (block.bottom() - row_top).max(0.0),
+        ),
+        card.item.kind,
+    )
+    .intersect(area);
+    match &layout.body {
+        Body::Lines(lines) => {
+            if layout.user_overflow {
+                let label = if card.expanded {
+                    t!("agent-collapse-user-message")
+                } else {
+                    t!("agent-expand-user-message")
+                };
+                let padding = card_pad_x(card.item.kind);
+                let bw =
+                    button_width(app, actions.frame, label).min((block.w - 2.0 * padding).max(0.0));
+                let row = Rect::new(
+                    block.right() - padding - bw,
+                    row_top + lines.len() as f32 * ROW,
+                    bw,
+                    ROW,
+                );
+                actions.button(
+                    row.intersect(area),
+                    label,
+                    Hit::Expand(ordinal),
+                    false,
+                    true,
+                );
+            }
+            let x = block.x + card_pad_x(card.item.kind);
+            let first = ((clip.y - row_top) / ROW).floor().max(0.0) as usize;
+            let total_chars: usize = lines.iter().map(|line| line.text.chars().count()).sum();
+            let fade = stream_fade(app, card, total_chars);
+            let mut base: usize = lines
+                .iter()
+                .take(first)
+                .map(|line| line.text.chars().count())
+                .sum();
+            for (section, line) in lines.iter().enumerate().skip(first) {
+                let ly = row_top + section as f32 * ROW;
+                if ly >= clip.bottom() {
+                    break;
+                }
+                let chars = line.text.chars().count();
+                let rect = if card.item.kind == ItemKind::User {
+                    Rect::new(block.x + 1.0, ly, (block.w - 2.0).max(0.0), ROW)
+                } else {
+                    Rect::new(x, ly, (clip.right() - x).max(0.0), ROW)
+                };
+                let baseline = ui_baseline(app, rect, app.fonts.ui);
+                ctx.text.run(
+                    actions.frame,
+                    app,
+                    section,
+                    0,
+                    x,
+                    rect,
+                    clip,
+                    line.advances.clone(),
+                    &line.text,
+                    line.text.trim_end_matches(['\r', '\n']).chars().count(),
+                );
+                draw_stream_text(
+                    actions.frame,
+                    font(line.font, app.fonts.ui, Faux::default()),
+                    x,
+                    baseline,
+                    &line.text,
+                    base,
+                    &line.advances,
+                    app.palette.text,
+                    clip,
+                    fade,
+                );
+                base += chars;
+            }
+        }
+        Body::Plan(plan) => {
+            let x = block.x + card_pad_x(card.item.kind);
+            plan::draw(&mut actions, plan, x, row_top, clip, ctx.text, card);
+        }
+        Body::Command(command) => {
+            let left = block.x + CARD_PAD;
+            let body_w = (block.w - 2.0 * CARD_PAD).max(0.0);
+            command::draw(
+                &mut actions,
+                command,
+                left,
+                row_top,
+                body_w,
+                clip,
+                card,
+                ordinal,
+                ctx.workspace_root,
+                ctx.copied,
+                ctx.text,
+                ctx.command_scroll_hits,
+            );
+        }
+        Body::Diff(diff) => {
+            let left = block.x + CARD_PAD;
+            let body_w = (block.w - 2.0 * CARD_PAD).max(0.0);
+            diff::draw_card(
+                &mut actions,
+                diff,
+                left,
+                row_top,
+                body_w,
+                clip,
+                card,
+                ordinal,
+                ctx.workspace_root,
+                ctx.text,
+            );
+        }
+        Body::Markdown(blocks) => {
+            let left = block.x + CARD_PAD;
+            let mut shown = blocks.partition_point(|b| row_top + b.bottom() < clip.y);
+            while let Some(b) = blocks.get(shown) {
+                let top = row_top + b.top;
+                if top >= clip.bottom() {
+                    break;
+                }
+                let fade = (shown + 1 == blocks.len())
+                    .then(|| stream_fade(app, card, b.laid.chars))
+                    .flatten();
+                markdown::draw(
+                    &mut actions,
+                    b,
+                    left,
+                    top,
+                    clip,
+                    ctx.visible,
+                    ctx.text,
+                    shown,
+                    fade,
+                    ctx.copied,
+                );
+                shown += 1;
+            }
+        }
+    }
 }
 
 fn draw_header_badge(
@@ -837,11 +975,11 @@ pub(super) fn draw_tool_heading(
     let (x, y) = app.mouse();
     let row_hovered = app.cursor_inside() && hit.contains(x, y);
     let cmd_copied = matches!(copied, Some(CopiedTarget::Command(id)) if *id == ordinal);
-    let right_chevron = row.right() - 10.0;
+    let right_chevron = row.right() - 8.0;
     let mut end = if !expandable {
-        row.right() - 8.0
+        row.right() - 6.0
     } else {
-        right_chevron - 10.0
+        right_chevron - 9.0
     };
     let copy_button = (card.is_command_card() && (row_hovered || cmd_copied)).then(|| {
         let size = (row.h - 6.0).max(16.0);
@@ -900,17 +1038,7 @@ pub(super) fn draw_tool_heading(
     }
 
     if card.is_command_card() {
-        if let Some(code) = card.item.exit_code.filter(|&code| code != 0) {
-            let text = t!("agent-command-exit", code = code);
-            draw_header_badge(
-                actions.frame,
-                app,
-                (row, hit),
-                &mut end,
-                &text,
-                (p.error, p.error.alpha(0.14)),
-            );
-        }
+        // 从右向左按 耗时 -> 行数 -> 退出码 排列，保证失败徽章不会把耗时/行数挤偏。
         if let Some(ms) = card.command_duration_ms() {
             let text = command::format_duration(ms);
             draw_header_badge(
@@ -934,40 +1062,42 @@ pub(super) fn draw_tool_heading(
                 (p.text_muted, p.text.alpha(0.06)),
             );
         }
+        if let Some(code) = card.item.exit_code.filter(|&code| code != 0) {
+            let text = t!("agent-command-exit", code = code);
+            draw_header_badge(
+                actions.frame,
+                app,
+                (row, hit),
+                &mut end,
+                &text,
+                (p.error, p.error.alpha(0.14)),
+            );
+        }
     } else if card.item.kind == ItemKind::FileChange
-        && !card.item.files.is_empty()
-        && card.item.files.len() == card.item.file_stats.len()
+        && let Some(totals) = crate::app::agent::execution::card_diff_totals(&card.item)
     {
-        let mut stats = card.item.file_stats.iter();
-        let totals = stats.try_fold((0usize, 0usize), |(added, removed), stat| {
-            let stat = (*stat)?;
-            Some((
-                added.saturating_add(stat.added),
-                removed.saturating_add(stat.removed),
-            ))
-        });
-        if let Some((added, removed)) = totals {
-            for (count, sign, color) in [(added, '+', p.git_added), (removed, '−', p.git_deleted)]
-            {
-                if count == 0 {
-                    continue;
-                }
-                let text = format!("{sign}{count}");
-                if !draw_header_badge(
-                    actions.frame,
-                    app,
-                    (row, hit),
-                    &mut end,
-                    &text,
-                    (color, color.alpha(0.13)),
-                ) {
-                    break;
-                }
+        for (count, sign, color) in [
+            (totals.added, '+', p.git_added),
+            (totals.removed, '−', p.git_deleted),
+        ] {
+            if count == 0 {
+                continue;
+            }
+            let text = format!("{sign}{count}");
+            if !draw_header_badge(
+                actions.frame,
+                app,
+                (row, hit),
+                &mut end,
+                &text,
+                (color, color.alpha(0.10)),
+            ) {
+                break;
             }
         }
     }
     let frame = &mut actions.frame;
-    let glyph = (row.x + 11.0, center(row).1);
+    let glyph = (row.x + 9.0, center(row).1);
     if let Some((all_done, has_in_progress, _)) = plan_header {
         if all_done {
             icons::done(frame, glyph, p.git_added, hit);
@@ -1004,13 +1134,16 @@ pub(super) fn draw_tool_heading(
         }
     } else {
         match card.item.status.as_str() {
-            "completed" => icons::done(frame, glyph, p.text_muted, hit),
+            "completed" => icons::done(frame, glyph, p.git_added, hit),
             "failed" => icons::error(frame, glyph, p.error, hit),
+            _ if card.done && card.item.status.is_empty() => {
+                icons::done(frame, glyph, p.git_added, hit)
+            }
             _ if !card.done => {
                 let seconds = icons::spin_turn() / winc_theme::SPIN_SPEED;
                 let phase = seconds * std::f32::consts::TAU / 2.4;
                 let opacity = 0.6 + 0.35 * phase.cos();
-                icons::play_solid(frame, glyph, p.text_muted.alpha(opacity), hit);
+                icons::play_solid(frame, glyph, p.accent.alpha(opacity), hit);
             }
             _ => frame.rect_clipped_compat(
                 Rect::new(glyph.0 - 2.0, glyph.1 - 2.0, 4.0, 4.0),
@@ -1020,7 +1153,7 @@ pub(super) fn draw_tool_heading(
             ),
         }
     }
-    let text = Rect::new(row.x + 23.0, row.y, (end - row.x - 23.0).max(0.0), row.h);
+    let text = Rect::new(row.x + 20.0, row.y, (end - row.x - 20.0).max(0.0), row.h);
     let label = truncate_end(frame, label, app.fonts.ui_small, text.w);
     ui_text_small(
         frame,

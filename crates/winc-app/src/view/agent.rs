@@ -21,10 +21,10 @@ pub(in crate::view) use icon::draw_agent_mark;
 use composer::draw_composer;
 use header::{draw_caption, draw_session_header};
 use interactions::{draw_approval, draw_elicitation};
-use overlays::{draw_permissions, draw_workspace_prompt, draw_worktrees};
-use status::{draw_session_usage, draw_status};
+use overlays::{draw_client_picker, draw_permissions, draw_workspace_prompt, draw_worktrees};
+use status::{draw_session_usage, draw_status, draw_usage_popover};
 use transcript::draw_chat;
-use workspaces::draw_workspace_tabs;
+use workspaces::{draw_session_tabs, draw_workspace_tabs};
 
 use std::time::Instant;
 
@@ -373,15 +373,22 @@ fn draw_panel(
     }
     let p = app.palette.clone();
     frame.rect(area, p.editor_bg);
-    let worktree_button = whole.and_then(|whole| {
-        draw_caption(
-            app,
-            frame,
-            panel,
-            whole,
-            whole.inset(SIDEBAR_GAP, SIDEBAR_GAP),
-        )
-    });
+    let in_shell = app.shell.is_some();
+    let pad_rect = |r: Rect| {
+        if in_shell {
+            // ADE 模式下外层浮动卡片已有 4px 边距，内侧收紧为上 2 / 左右 4 / 下 4，与左导航栏对齐。
+            Rect::new(
+                r.x + 4.0,
+                r.y + 2.0,
+                (r.w - 8.0).max(0.0),
+                (r.h - 6.0).max(0.0),
+            )
+        } else {
+            r.inset(SIDEBAR_GAP, SIDEBAR_GAP)
+        }
+    };
+    let worktree_button =
+        whole.and_then(|whole| draw_caption(app, frame, panel, whole, pad_rect(whole)));
     if area.h < 110.0 {
         if whole.is_some() {
             app.agent_pet.hide();
@@ -390,12 +397,28 @@ fn draw_panel(
         return;
     }
     let (x, y) = app.mouse();
-    let body = area.inset(SIDEBAR_GAP, SIDEBAR_GAP);
+    let raw_body = pad_rect(area);
+    // 超过配置的最大宽度（默认 880 逻辑像素）时，仅将正文与输入区水平居中并在两侧留白，顶部 Tab 栏仍保持全宽。
+    let body = match app.config.agent_content_max_width() {
+        Some(max_w) if raw_body.w > max_w => Rect::new(
+            raw_body.x + ((raw_body.w - max_w) * 0.5).floor(),
+            raw_body.y,
+            max_w,
+            raw_body.h,
+        ),
+        _ => raw_body,
+    };
     let (header_bottom, project_matches) = draw_session_header(app, frame, panel, body);
 
+    let prev_usage_popover_rect = panel.usage_popover_rect;
+    panel.usage_popover_rect = Rect::default();
     let top = header_bottom + SIDEBAR_LIST_GAP;
-    let mut top = draw_session_usage(app, frame, panel, body, top);
-    if panel.workspace_parallel {
+    let mut top = if in_shell {
+        top
+    } else {
+        draw_session_usage(app, frame, panel, body, top)
+    };
+    if panel.workspace_parallel && !in_shell {
         let warning = t!("agent-parallel", name = panel.backend.name());
         let lines = wrap_text(&warning, body.w, |text| {
             frame.measure_compat(AgentFont::Ui, app.fonts.ui, text)
@@ -458,11 +481,30 @@ fn draw_panel(
             app.agent_pet.hide();
         }
     }
-    if panel.workspace_prompt_open() {
+    if !in_shell && panel.workspace_prompt_open() {
         draw_workspace_prompt(app, frame, panel, body);
     } else if panel.permissions_open {
         draw_permissions(app, frame, panel, body, permission);
-    } else if panel.worktree_open
+    } else if in_shell
+        && panel.client_picker_open
+        && let Some(button) = worktree_button
+    {
+        draw_client_picker(
+            app,
+            frame,
+            panel,
+            whole.unwrap_or(pane).inset(SIDEBAR_GAP, SIDEBAR_GAP),
+            button,
+        );
+    } else if in_shell
+        && let Some(anchor) = layout.usage_ring
+        && (panel.usage_popover_open
+            || (app.cursor_inside()
+                && (anchor.contains(x, y) || prev_usage_popover_rect.contains(x, y))))
+    {
+        draw_usage_popover(app, frame, panel, body, anchor);
+    } else if !in_shell
+        && panel.worktree_open
         && let Some(button) = worktree_button
     {
         draw_worktrees(
@@ -604,9 +646,14 @@ fn draw_empty_chat(app: &App, frame: &mut Frame<'_>, area: Rect, backend: Backen
     let p = &*app.palette;
     let top = area.y + (area.h * 0.25).min(130.0);
     let center = area.x + area.w / 2.0;
-    if backend == Backend::Codex {
-        icons::codex(frame, (center, top + BUTTON / 2.0), p.text_muted, area);
-    }
+    crate::ui_kit::draw_client_icon(
+        frame,
+        backend.key(),
+        (center, top + BUTTON / 2.0),
+        26.0,
+        p.text_muted,
+        area,
+    );
     let label = t!("agent-empty-chat", name = backend.name());
     let width = frame.measure_compat(AgentFont::Ui, app.fonts.ui, &label);
     let row = Rect::new(area.x, top + BUTTON + SIDEBAR_LIST_GAP, area.w, TREE_ROW);
@@ -640,21 +687,16 @@ fn draw_catalog(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, area: Rect)
                 )
             })
             .collect(),
-        Tab::Backends => [
-            Backend::Codex,
-            Backend::Claude,
-            Backend::Antigravity,
-            Backend::OpenCode,
-        ]
-        .into_iter()
-        .map(|backend| {
-            (
-                backend.name().into(),
-                Hit::ChooseBackend(backend),
-                panel.backend == backend,
-            )
-        })
-        .collect(),
+        Tab::Backends => Backend::ordered(app.config.agent_client_order())
+            .into_iter()
+            .map(|backend| {
+                (
+                    backend.name().into(),
+                    Hit::ChooseBackend(backend),
+                    panel.backend == backend,
+                )
+            })
+            .collect(),
         _ => return,
     };
     if panel.tab == Tab::Models {
@@ -693,7 +735,10 @@ fn draw_catalog(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, area: Rect)
     panel.max_scroll = (rows.len() as f32 * stride - area.h).max(0.0);
     panel.scroll = panel.scroll.min(panel.max_scroll);
     let first = (panel.scroll / stride) as usize;
-    let switching = panel.tab == Tab::Backends && panel.backend_switch_blocked();
+    let switching =
+        app.shell.is_none() && panel.tab == Tab::Backends && panel.backend_switch_blocked();
+    let is_backends = panel.tab == Tab::Backends;
+    let (mx, my) = app.mouse();
     let mut actions = Actions {
         app,
         frame,
@@ -705,7 +750,39 @@ fn draw_catalog(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, area: Rect)
             break;
         }
         let row = Rect::new(area.x, y, area.w, TREE_ROW).intersect(area);
-        actions.button(row, &label, hit, selected, !switching || selected);
+        if is_backends && let Hit::ChooseBackend(backend) = hit {
+            let enabled = !switching || selected;
+            let hovered = enabled && app.cursor_inside() && row.contains(mx, my);
+            draw_button(actions.frame, &app.palette, row, area, hovered, selected);
+            let color = if !enabled {
+                app.palette.text_dim
+            } else if selected || hovered {
+                app.palette.text
+            } else {
+                app.palette.text_muted
+            };
+            crate::ui_kit::draw_client_icon(
+                actions.frame,
+                backend.key(),
+                (row.x + 14.0, center(row).1),
+                14.0,
+                color,
+                row,
+            );
+            let text_x = row.x + 28.0;
+            let text = ellipsize(
+                actions.frame,
+                &label,
+                app.fonts.ui,
+                (row.right() - text_x - 6.0).max(0.0),
+            );
+            ui_text(actions.frame, app, text_x, row, &text, color, row);
+            if enabled {
+                actions.hits.push((row, hit));
+            }
+        } else {
+            actions.button(row, &label, hit, selected, !switching || selected);
+        }
     }
 }
 
@@ -717,10 +794,6 @@ pub(crate) struct CardLayout {
     show_all_output: bool,
     user_overflow: bool,
     user_preview_rows: usize,
-    memories_count: usize,
-    memories_expanded: bool,
-    memory_height: f32,
-    memory_lines: Vec<String>,
     body: Body,
 }
 
@@ -854,7 +927,6 @@ fn content_top(kind: ItemKind) -> f32 {
 
 fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
     let pad_x = card_pad_x(card.item.kind);
-    let full_width = width;
     let width = if card.item.kind == ItemKind::User {
         let limit = if width < 360.0 {
             width - 12.0
@@ -867,10 +939,7 @@ fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
             .lines()
             .map(|line| frame.measure_compat(AgentFont::Ui, app.fonts.ui, line))
             .fold(0.0, f32::max);
-        (text_width + 2.0 * pad_x)
-            .ceil()
-            .max(80.0)
-            .min(limit.max(4.0))
+        (text_width + 2.0 * pad_x).ceil().min(limit.max(4.0))
     } else {
         width
     };
@@ -889,10 +958,7 @@ fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
     if same_geometry
         && !card.dirty
         && layout.is_some_and(|layout| {
-            layout.expanded == card.expanded
-                && layout.show_all_output == card.show_all_output
-                && layout.memories_count == card.memories.len()
-                && layout.memories_expanded == card.memories_expanded
+            layout.expanded == card.expanded && layout.show_all_output == card.show_all_output
         })
     {
         return;
@@ -984,45 +1050,8 @@ fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
     } else {
         0.0
     };
-    let (memory_height, memory_lines) = if card.item.kind == ItemKind::User
-        && !card.memories.is_empty()
-    {
-        let mut lines = Vec::new();
-        if card.memories_expanded {
-            let mem_inner = (full_width - 2.0 * CARD_PAD).max(4.0);
-            for (idx, mem) in card.memories.iter().enumerate() {
-                if idx > 0 {
-                    lines.push(String::new());
-                }
-                let layer = if mem.layer == "general" {
-                    t!("agent-memory-layer-general")
-                } else {
-                    t!("agent-memory-layer-personal")
-                };
-                let heading = format!("[{layer}] {} ({:.2})", mem.title, mem.score);
-                for wrapped in wrap_lines(frame, app, &heading, mem_inner, AgentFont::Ui) {
-                    lines.push(wrapped.text);
-                }
-                if !mem.body.trim().is_empty() {
-                    for wrapped in wrap_lines(frame, app, mem.body.trim(), mem_inner, AgentFont::Ui)
-                    {
-                        lines.push(wrapped.text);
-                    }
-                }
-            }
-        }
-        let expanded_h = if lines.is_empty() {
-            0.0
-        } else {
-            lines.len() as f32 * ROW + 2.0 * SIDEBAR_LIST_GAP
-        };
-        (ROW + SIDEBAR_LIST_GAP + expanded_h, lines)
-    } else {
-        (0.0, Vec::new())
-    };
     card.height = card_header_height(card.item.kind)
         + footer
-        + memory_height
         + if user_overflow { ROW } else { 0.0 }
         + if compact {
             BUTTON_GAP
@@ -1047,10 +1076,6 @@ fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
         show_all_output: card.show_all_output,
         user_overflow,
         user_preview_rows,
-        memories_count: card.memories.len(),
-        memories_expanded: card.memories_expanded,
-        memory_height,
-        memory_lines,
         body,
     });
 }
@@ -1086,12 +1111,17 @@ impl SelectionPaint {
         text: &str,
         section_len: usize,
     ) {
-        let width = advances.iter().sum();
-        let rect = Rect::new(x, rect.y, width, rect.h);
-        let hit = rect.intersect(clip);
+        let width = advances.iter().sum::<f32>();
+        let hit_source = if rect.w > 0.0 {
+            Rect::new(rect.x, rect.y, rect.w.max(x + width - rect.x), rect.h)
+        } else {
+            Rect::new(x, rect.y, width, rect.h)
+        };
+        let hit = hit_source.intersect(clip);
         if hit.w <= 0.0 || hit.h <= 0.0 {
             return;
         }
+        let rect = Rect::new(x, rect.y, width, rect.h);
         if let Some(selection) = self.selection.filter(|s| s.card == self.card) {
             let (first, last) = selection.ordered();
             if (first.section..=last.section).contains(&section) {
@@ -1266,7 +1296,7 @@ impl Actions<'_, '_, '_> {
                 | Hit::ToggleProcess(_)
                 | Hit::Open(_, false)
                 | Hit::OpenUrl(_)
-                | Hit::ChooseSession(_)
+                | Hit::ChooseSession(_, _)
                 | Hit::ChooseModel(_)
                 | Hit::ChooseEffort(_)
                 | Hit::Complete(_)
@@ -1373,14 +1403,89 @@ pub(super) fn tooltip(app: &App) -> Option<(Rect, String)> {
                 Hit::ToggleWorktrees => t!("agent-worktree-tooltip"),
                 Hit::Compact => t!("agent-compact-tooltip"),
                 Hit::RevertAll | Hit::RevertFile(_) => t!("agent-revert-tooltip"),
-                Hit::ForkSession(_) => t!("agent-fork-tooltip"),
-                Hit::StartRenameSession(_) => t!("agent-rename-tooltip"),
-                Hit::ArchiveSession(_) => t!("agent-archive-tooltip"),
+                Hit::ForkSession(_, _) => t!("agent-fork-tooltip"),
+                Hit::StartRenameSession(_, _) => t!("agent-rename-tooltip"),
+                Hit::ArchiveSession(_, _) => t!("agent-archive-tooltip"),
                 Hit::CopyCommand(_) => t!("agent-copy-command"),
                 Hit::CopyCommandOutput(_) => t!("agent-copy-output"),
                 Hit::OpenCommandOutput(_) => t!("agent-open-output"),
                 Hit::RunCommand(_) => t!("agent-run-terminal"),
                 Hit::CopyQuote(_) => t!("agent-copy"),
+                Hit::ToggleTaskDock => t!("agent-toggle-tasks-tooltip"),
+                Hit::ToggleUsagePopover => t!("agent-usage-tooltip"),
+                Hit::Show(Tab::Models) => {
+                    let name = panel
+                        .model()
+                        .map_or(t!("agent-model-tooltip"), |m| m.name.as_str());
+                    return Some((*rect, name.to_owned()));
+                }
+                Hit::TogglePermissions => {
+                    let detail = if panel.backend == Backend::Antigravity
+                        && panel.current_skip_permissions()
+                    {
+                        t!("agent-antigravity-skip-permissions-detail")
+                    } else if panel.backend == Backend::Codex {
+                        match panel.current_permissions() {
+                            PermissionMode::Ask => t!("agent-permission-ask-detail"),
+                            PermissionMode::AutoReview => t!("agent-permission-auto-detail"),
+                            PermissionMode::FullAccess => t!("agent-permission-full-detail"),
+                        }
+                    } else {
+                        t!("agent-permission-ask")
+                    };
+                    return Some((*rect, detail.to_owned()));
+                }
+                Hit::ToggleClientPicker => t!("agent-new-session-picker-tooltip"),
+                Hit::CloseSession(_, _) => t!("agent-close-session-tooltip"),
+                Hit::CloseWorkspace(_) => t!("agent-close-workspace-tooltip"),
+                Hit::Follow => t!("agent-follow-tooltip"),
+                Hit::SessionTab(backend, id) => {
+                    let title = panel
+                        .session_tabs()
+                        .into_iter()
+                        .find(|tab| tab.backend == *backend && tab.id == *id)
+                        .map(|tab| tab.title)?;
+                    return Some((*rect, title));
+                }
+                Hit::WorkspaceTab(path) => {
+                    return Some((*rect, path.to_string_lossy().into_owned()));
+                }
+                Hit::Expand(ordinal) => {
+                    let detail = panel.current().and_then(|session| {
+                        let card = session
+                            .transcript
+                            .cards
+                            .get(ordinal.checked_sub(session.transcript.first)?)?;
+                        if !matches!(
+                            card.item.kind,
+                            ItemKind::Read
+                                | ItemKind::Search
+                                | ItemKind::Command
+                                | ItemKind::Test
+                                | ItemKind::FileChange
+                                | ItemKind::Tool
+                                | ItemKind::Subagent
+                        ) {
+                            return None;
+                        }
+                        if card.item.files.len() == 1 {
+                            return Some(card.item.files[0].to_string_lossy().into_owned());
+                        }
+                        if !card.item.files.is_empty() {
+                            return Some(
+                                card.item
+                                    .files
+                                    .iter()
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                            );
+                        }
+                        let text = card.item.text.trim();
+                        (!text.is_empty()).then(|| winc_agent::prefix(text, 512).to_owned())
+                    })?;
+                    return Some((*rect, detail));
+                }
                 _ => return None,
             };
             Some((*rect, label.to_owned()))

@@ -65,7 +65,6 @@ impl App {
         if item == StatusItem::Debug {
             return self.show_debug_tab();
         }
-        // 面板开着时点在面板外先关掉它（`click_picker`），再点击一次才展开：点分支名就是开和关。
         if item == StatusItem::Branch {
             return self.open_branch_picker(crate::app::GitAnchor::Status);
         }

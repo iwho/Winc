@@ -412,6 +412,7 @@ impl Action {
             TogglePreview => t!("cmd-toggle-preview"),
             ShowPreviewSource => t!("cmd-show-preview-source"),
             ShowPreviewSplit => t!("cmd-show-preview-split"),
+            ShowPreviewVisual => t!("cmd-show-preview-visual"),
             ShowPreviewOnly => t!("cmd-show-preview-only"),
             ToggleReadOnly => t!("cmd-toggle-read-only"),
             ToggleReadOnlyAll => t!("cmd-toggle-read-only-all"),

@@ -1,7 +1,36 @@
-//! Git 更改列表的跨平台显示模式测试，不依赖外部 Git 进程。
+//! Git 界面的跨平台测试，不依赖外部 Git 进程。
 
 use super::*;
 use winc_editor::git::{Change, Entry, Status};
+
+#[test]
+fn status_branch_picker_closes_on_second_click_and_outside_press() {
+    let folder = sample_folder("git-status-picker-click");
+    let mut app = app_with(&folder, false);
+    app.git.root = Some(app.editor.root().unwrap().to_path_buf());
+    app.git.status = Some(Status {
+        head: Some(winc_editor::git::Head::Branch("main".into())),
+        ..Status::default()
+    });
+    paint(&mut app);
+    let branch = app
+        .hits
+        .status
+        .iter()
+        .find(|(_, item)| *item == StatusItem::Branch)
+        .map(|(r, _)| (r.x + r.w / 2.0, r.y + r.h / 2.0))
+        .unwrap();
+    let editor = app.layout.editor;
+    for point in [branch, (editor.x + 10.0, editor.y + 10.0)] {
+        click(&mut app, branch);
+        paint(&mut app);
+        assert!(app.branch_picker_from(GitAnchor::Status));
+        click(&mut app, point);
+        paint(&mut app);
+        assert!(!app.overlays.picker.open);
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
 
 /// 暂存区视图按暂存区和工作区分组；切换视图只改变分组，不改变仓库状态。
 #[test]

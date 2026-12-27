@@ -140,6 +140,9 @@ impl App {
 
     /// 把侧栏宽度记进状态文件：以后打开的窗口、下次启动都用这个宽度。
     pub(in crate::app) fn remember_panel_width(&mut self) {
+        if self.shell.is_some() || self.shell_skip_classic_restore {
+            return;
+        }
         let width = self.panels.sidebar.width.round();
         self.update_state(move |state| state.panel_width = Some(width));
     }
@@ -1110,6 +1113,10 @@ impl App {
                     }
                 } else if entry.kind == EntryKind::File {
                     self.open_path(&path);
+                    if self.shell.is_some() {
+                        self.notify_shell_file_opened(crate::shell::ShellFileOpenSource::Tools);
+                        self.set_focus(Focus::Editor);
+                    }
                 }
 
                 // 一次可能创建多级目录（例如 `a/b/c.rs`），文件表从新建的最上一级开始更新。

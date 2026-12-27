@@ -1,0 +1,5891 @@
+//! Winc ADE 桌面外壳实现。
+//!
+//! 阶段 II 在 `winc-ade-app` 中提供原生可交互工作台：顶部操作栏（后端切换、添加项目、
+//! 新建会话、Diff 抽屉开关、独立基础设置）、左侧固定导航（收件箱、项目与 Worktree、
+//! 会话列表）、中间主区（会话对话与内联审批/提问/输入区，或收件箱视图）以及右侧可折叠
+//! 只读 Diff 抽屉。
+
+pub mod avatars;
+pub mod draw;
+pub mod layout;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use cpui_render::{Frame, Rect};
+use winc_ade_runtime::{
+    AgentQuotaSnapshot, Backend, BotHomePaths, BotItemRecord, BotItemStatus, BotRecord,
+    BotSyncError, BotSyncOutcome, DispatchRecord, DispatchRequest, DispatchStatus,
+    ElicitationResponse, EmbeddedIpcHandle, PermissionMode, QuotaBucket, RuntimeClient,
+    RuntimeCommand, RuntimeConfig, RuntimeEvent, RuntimeSnapshot, SavedAgentTab, SessionRecord,
+    UiPreferences, WorktreeRecord, ade_state_path, backend_from_key,
+    build_bot_context_with_workspaces, default_discovery_path, discover_bots_in_root,
+    ensure_bot_home, ensure_bots_root_gitignore, format_window_label, merge_discovered_bots,
+    normalize_repo_url, probe_agy_quota, probe_codex_quota, resolve_bots_root, sync_bots_repo,
+};
+use winc_app::shell::{
+    EventFlow, FrameMeta, HostContext, ShellAgentAction, ShellAgentSession, ShellFactory,
+    ShellFileOpenSource, ShellHost, ShellOptions, ShellSavedTab, ShellWake,
+};
+use winc_app::ui_kit::{TextField, Unit};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::window::CursorIcon;
+
+use crate::draw::{
+    BotEntry, BotMenuState, BotModalState, BotPanelState, DrawState, PendingWorktreeRemoval,
+};
+use crate::layout::{
+    AdeLayout, BotPanelTab, DIFF_MAX_WIDTH, DIFF_MIN_WIDTH, DRAG_STRIP_HEIGHT, DragDivider,
+    FocusTarget, HitRegion, HitTarget, MAX_PANE_RATIO, MIN_PANE_RATIO, MainView, NAV_MAX_WIDTH,
+    NAV_MIN_WIDTH, RightPaneMode,
+};
+
+/// Bot Home 文件只读预览最大读取字节数（64 KiB）。
+pub const BOT_FILE_PREVIEW_MAX_BYTES: usize = 64 * 1024;
+
+/// Bot 任务单卡片当前展开的内联操作类型。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotItemInlineAction {
+    /// 展开「完成」操作栏（审查结论或确认完成）。
+    Complete(String),
+    /// 展开「转交」操作栏（选择目标 Bot）。
+    Reassign(String),
+}
+
+/// 按当前 Bot 过滤分组后的任务单引用集合。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct BotItemGroups<'a> {
+    /// 待处理（`status == Open` 且指向当前 Bot，或无当前 Bot 时全部 Open）。
+    pub needs_you: Vec<&'a BotItemRecord>,
+    /// 已发出（`status == Open` 且由当前 Bot 发起指向他人）。
+    pub outgoing: Vec<&'a BotItemRecord>,
+    /// 已完成/已取消（`status != Open` 且与当前 Bot 相关，或无当前 Bot 时全部非 Open）。
+    pub done: Vec<&'a BotItemRecord>,
+}
+
+/// Bot Home 文件清单分组。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BotHomeFileGroup {
+    /// 核心人设与记忆索引（`SOUL.md` / `MEMORY.md`）。
+    Core,
+    /// 专题记忆（`memory/*.md`）。
+    Memory,
+    /// 私有技能（`skills/<name>/SKILL.md`）。
+    Skill,
+}
+
+/// Bot Home 目录中的单个可预览文件条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotHomeFileEntry {
+    /// 文件绝对路径。
+    pub path: PathBuf,
+    /// 展示用文件名或相对标签。
+    pub title: String,
+    /// 所属分组。
+    pub group: BotHomeFileGroup,
+}
+
+/// Bot Home 文件只读预览状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotFilePreview {
+    /// 文件绝对路径。
+    pub path: PathBuf,
+    /// 展示标题。
+    pub title: String,
+    /// 文件文本内容（或友好错误提示）。
+    pub content: String,
+    /// 内容是否因超出字节上限而被截断。
+    pub truncated: bool,
+}
+
+/// 将任务单按 `active_bot_id` 划分为 `needs_you` / `outgoing` / `done` 三组。
+#[must_use]
+pub fn partition_bot_items<'a>(
+    items: &'a [BotItemRecord],
+    active_bot_id: Option<&str>,
+) -> BotItemGroups<'a> {
+    let mut groups = BotItemGroups::default();
+    for item in items {
+        if item.status == BotItemStatus::Open {
+            match active_bot_id {
+                Some(bot_id) => {
+                    if item.to_bot == bot_id {
+                        groups.needs_you.push(item);
+                    } else if item.from_bot == bot_id {
+                        groups.outgoing.push(item);
+                    }
+                }
+                None => groups.needs_you.push(item),
+            }
+        } else {
+            let matches_bot = match active_bot_id {
+                Some(bot_id) => item.to_bot == bot_id || item.from_bot == bot_id,
+                None => true,
+            };
+            if matches_bot {
+                groups.done.push(item);
+            }
+        }
+    }
+    groups
+}
+
+/// 统计 `status == BotItemStatus::Open` 时每个 `to_bot` 的待处理任务单数量。
+#[must_use]
+pub fn count_open_items_by_bot(items: &[BotItemRecord]) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for item in items {
+        if item.status == BotItemStatus::Open {
+            *counts.entry(item.to_bot.clone()).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+/// 按 `active_bot_id` 过滤派工记录并按 `updated_at` 降序、`id` 降序排列。
+#[must_use]
+pub fn partition_bot_dispatches<'a>(
+    dispatches: &'a [DispatchRecord],
+    active_bot_id: Option<&str>,
+) -> Vec<&'a DispatchRecord> {
+    let mut out: Vec<&'a DispatchRecord> = dispatches
+        .iter()
+        .filter(|d| match active_bot_id {
+            Some(bot_id) => d.from_bot.as_deref() == Some(bot_id),
+            None => true,
+        })
+        .collect();
+    out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| b.id.cmp(&a.id)));
+    out
+}
+
+/// 收集 Bot Home 中存在的 `SOUL.md`、`MEMORY.md`、`memory/*.md` 与 `skills/<name>/SKILL.md`。
+#[must_use]
+pub fn collect_bot_home_files(paths: &BotHomePaths) -> Vec<BotHomeFileEntry> {
+    let mut out = Vec::new();
+    if paths.soul_md.is_file() {
+        out.push(BotHomeFileEntry {
+            path: paths.soul_md.clone(),
+            title: "SOUL.md".to_owned(),
+            group: BotHomeFileGroup::Core,
+        });
+    }
+    if paths.memory_md.is_file() {
+        out.push(BotHomeFileEntry {
+            path: paths.memory_md.clone(),
+            title: "MEMORY.md".to_owned(),
+            group: BotHomeFileGroup::Core,
+        });
+    }
+
+    if let Ok(entries) = std::fs::read_dir(&paths.memory_dir) {
+        let mut memory_files: Vec<(String, PathBuf)> = entries
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let p = e.path();
+                if !p.is_file() {
+                    return None;
+                }
+                let is_md = p
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+                if !is_md {
+                    return None;
+                }
+                let name = e.file_name().to_string_lossy().into_owned();
+                Some((name, p))
+            })
+            .collect();
+        memory_files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path) in memory_files {
+            out.push(BotHomeFileEntry {
+                path,
+                title: name,
+                group: BotHomeFileGroup::Memory,
+            });
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir(&paths.skills_dir) {
+        let mut skill_files: Vec<(String, PathBuf)> = entries
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let dir = e.path();
+                if !dir.is_dir() {
+                    return None;
+                }
+                let skill_md = dir.join("SKILL.md");
+                if !skill_md.is_file() {
+                    return None;
+                }
+                let name = e.file_name().to_string_lossy().into_owned();
+                Some((name, skill_md))
+            })
+            .collect();
+        skill_files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path) in skill_files {
+            out.push(BotHomeFileEntry {
+                path,
+                title: format!("{name}/SKILL.md"),
+                group: BotHomeFileGroup::Skill,
+            });
+        }
+    }
+
+    out
+}
+
+/// 安全读取 Bot Home 文件内容（上限 `max_bytes`，按 UTF-8 字符边界截断，绝不 panic）。
+#[must_use]
+pub fn read_bot_file_preview(path: &Path, max_bytes: usize) -> BotFilePreview {
+    let title = path
+        .file_name()
+        .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(err) => {
+            return BotFilePreview {
+                path: path.to_path_buf(),
+                title,
+                content: format!("无法读取文件：{err}"),
+                truncated: false,
+            };
+        }
+    };
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    if let Err(err) = file.take(limit).read_to_end(&mut buf) {
+        return BotFilePreview {
+            path: path.to_path_buf(),
+            title,
+            content: format!("无法读取文件：{err}"),
+            truncated: false,
+        };
+    }
+    let truncated = buf.len() > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes);
+    }
+    let content = if truncated {
+        match String::from_utf8(buf) {
+            Ok(s) => s,
+            Err(err) => {
+                let valid = err.utf8_error().valid_up_to();
+                let raw = err.into_bytes();
+                String::from_utf8_lossy(&raw[..valid]).into_owned()
+            }
+        }
+    } else {
+        String::from_utf8_lossy(&buf).into_owned()
+    };
+    BotFilePreview {
+        path: path.to_path_buf(),
+        title,
+        content,
+        truncated,
+    }
+}
+
+/// ADE 默认窗口标题。
+pub const APP_TITLE: &str = "Winc ADE";
+
+/// ADE 独立的 Windows `AppUserModelID`。
+pub const APP_USER_MODEL_ID: &str = "DEEIX.Winc.ADE";
+
+/// ADE 独立的单实例锁与管道前缀。
+pub const INSTANCE_NAME: &str = "winc-ade";
+
+/// 构造 `winc-ade` 启动选项（与经典 `winc` 隔离进程身份与现场状态）。
+#[must_use]
+pub fn shell_options() -> ShellOptions {
+    ShellOptions {
+        title: APP_TITLE.to_owned(),
+        app_id: Some(APP_USER_MODEL_ID.to_owned()),
+        instance_name: Some(INSTANCE_NAME.to_owned()),
+        skip_classic_restore: true,
+    }
+}
+
+/// 构造挂载到 [`winc_app::run_with_shell`] 的外壳工厂。
+pub fn shell_factory() -> ShellFactory {
+    Box::new(|wake| Box::new(WincAdeShell::new(wake)))
+}
+
+#[derive(Clone)]
+enum AppWake {
+    Host(ShellWake),
+    #[cfg(test)]
+    Noop,
+}
+impl AppWake {
+    fn wake(&self) {
+        match self {
+            Self::Host(wake) => wake.wake(),
+            #[cfg(test)]
+            Self::Noop => {}
+        }
+    }
+}
+
+struct BotSyncResult {
+    root: PathBuf,
+    url: String,
+    result: Result<BotSyncOutcome, BotSyncError>,
+}
+
+struct BotSyncModalDraft {
+    url: TextField,
+    root: Option<PathBuf>,
+    auto_sync: bool,
+    error: Option<String>,
+}
+
+impl BotSyncModalDraft {
+    fn validated_url(&self) -> Result<Option<String>, String> {
+        if self.url.text().trim().is_empty() {
+            return Ok(None);
+        }
+        let raw = self.url.text().trim();
+        if let Some((scheme, rest)) = raw.split_once("://") {
+            let authority = rest.split('/').next().unwrap_or_default();
+            let userinfo = authority.rsplit_once('@').map(|(user, _)| user);
+            if userinfo.is_some_and(|user| scheme != "ssh" || user.contains(':'))
+                || raw.contains(['?', '#'])
+            {
+                return Err("请勿在仓库地址中包含 Token 或密码，请使用系统 Git 凭据管理器".into());
+            }
+        }
+        normalize_repo_url(self.url.text())
+            .map(Some)
+            .ok_or_else(|| "仓库地址格式无效，请使用 https://、git@ 或 file:// 地址".to_owned())
+    }
+}
+
+fn format_bot_sync_error(err: &BotSyncError) -> String {
+    match err {
+        BotSyncError::InvalidUrl(_) => "仓库地址无效，请检查 Git 仓库地址格式".to_owned(),
+        BotSyncError::DirectoryNotEmptyNotRepo => {
+            "本地目录非空且不是 Git 仓库，请选择空目录或手动初始化仓库".to_owned()
+        }
+        BotSyncError::RemoteMismatch { current, expected } => {
+            format!(
+                "仓库绑定不一致：当前 origin 为 {current}，配置为 {expected}。请检查目录或仓库地址"
+            )
+        }
+        BotSyncError::SensitiveContent { path, reason } => {
+            format!("检测到敏感内容，已停止推送：{path}（{reason}）。请移除敏感信息后重试")
+        }
+        BotSyncError::Conflict(detail) => {
+            format!("同步发生冲突，请在本地仓库手动解决后重试：{detail}")
+        }
+        BotSyncError::GitFailed { op, detail } => {
+            format!("Git 同步失败（{op}）：{detail}。请检查 Git、网络和系统凭据配置")
+        }
+    }
+}
+
+struct BotModalDraft {
+    editing_bot_id: Option<String>,
+    name: TextField,
+    avatar: Option<String>,
+    color: Option<u8>,
+    backend: Backend,
+    prompt: TextField,
+    workspace_dir: Option<PathBuf>,
+    memory_enabled: bool,
+}
+
+fn next_free_bot_color(existing: &[BotRecord]) -> u8 {
+    let len = draw::BADGE_COLOR_COUNT;
+    let mut taken = vec![false; len];
+    for rec in existing {
+        let slot = rec
+            .color
+            .map(usize::from)
+            .filter(|&s| s < len)
+            .unwrap_or_else(|| draw::badge_slot_hash(&rec.name, len));
+        taken[slot] = true;
+    }
+    let start = existing.len() % len;
+    (0..len)
+        .map(|offset| (start + offset) % len)
+        .find(|&candidate| !taken[candidate])
+        .unwrap_or(start) as u8
+}
+
+fn unread_worktrees<'a>(
+    viewed: &mut BTreeMap<PathBuf, Instant>,
+    sessions: &'a [ShellAgentSession],
+    active: Option<&Path>,
+) -> BTreeSet<&'a Path> {
+    let mut unread = BTreeSet::new();
+    for session in sessions {
+        let Some(done) = session.completed_at else {
+            continue;
+        };
+        if session.bot_id.is_some() {
+            continue;
+        }
+        let path = session.worktree.as_path();
+        if viewed.get(path).is_some_and(|seen| *seen >= done) {
+            continue;
+        }
+        if active == Some(path) {
+            viewed.insert(path.to_owned(), done);
+        } else {
+            unread.insert(path);
+        }
+    }
+    unread
+}
+
+fn unread_bots<'a>(
+    viewed: &mut BTreeMap<String, Instant>,
+    sessions: &'a [ShellAgentSession],
+    active_bot_id: Option<&str>,
+) -> BTreeSet<&'a str> {
+    let mut unread = BTreeSet::new();
+    for session in sessions {
+        let Some(bot_id) = session.bot_id.as_deref() else {
+            continue;
+        };
+        let Some(done) = session.completed_at else {
+            continue;
+        };
+        if viewed.get(bot_id).is_some_and(|seen| *seen >= done) {
+            continue;
+        }
+        if active_bot_id == Some(bot_id) {
+            viewed.insert(bot_id.to_owned(), done);
+        } else {
+            unread.insert(bot_id);
+        }
+    }
+    unread
+}
+
+fn bot_entry_from_record(rec: &BotRecord) -> BotEntry {
+    let preview = if rec.system_prompt.trim().is_empty() {
+        format!("默认客户端：{}", rec.backend.name())
+    } else {
+        rec.system_prompt.trim().to_owned()
+    };
+    BotEntry {
+        id: rec.id.clone(),
+        name: rec.name.clone(),
+        avatar: rec.avatar.clone(),
+        color: rec.color,
+        preview,
+        backend: rec.backend,
+        collapsed: true,
+    }
+}
+
+/// Shared startup/refresh path: discover before rebuilding machine-local managed files.
+fn sync_bot_records_from_root(
+    root: &Path,
+    existing: &[BotRecord],
+) -> (Vec<BotRecord>, Vec<String>) {
+    let mut errors = Vec::new();
+    if root.exists()
+        && let Err(err) = ensure_bots_root_gitignore(root)
+    {
+        errors.push(format!("Bot .gitignore: {err}"));
+    }
+    let records = merge_discovered_bots(existing, &discover_bots_in_root(root));
+    for rec in &records {
+        if let Err(err) = ensure_bot_home(root, rec) {
+            errors.push(format!("Bot {}: {err}", rec.id));
+        }
+    }
+    (records, errors)
+}
+
+#[derive(Clone, Copy)]
+enum FolderPurpose {
+    Project,
+    BotWorkspace,
+    BotsRoot,
+}
+
+fn ensure_bot_workspace(root: &Path, rec: &BotRecord) -> BotHomePaths {
+    ensure_bot_home(root, rec).unwrap_or_else(|_| {
+        let paths = BotHomePaths::from_record(root, rec);
+        let _ = std::fs::create_dir_all(&paths.home_dir);
+        paths
+    })
+}
+
+fn bot_session_context(
+    root: &Path,
+    rec: &BotRecord,
+    snapshot: Option<&RuntimeSnapshot>,
+) -> Option<String> {
+    let paths = ensure_bot_workspace(root, rec);
+    build_bot_context_with_workspaces(
+        &paths,
+        &rec.system_prompt,
+        None,
+        rec.memory_enabled,
+        snapshot,
+    )
+}
+
+fn open_dir_in_os(dir: &Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer").arg(dir).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(dir).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
+}
+
+/// ADE 主窗口外壳状态。
+pub struct WincAdeShell {
+    wake: AppWake,
+    runtime: RuntimeClient,
+    snapshot: RuntimeSnapshot,
+    view: MainView,
+    backend: Backend,
+    selected_project: Option<PathBuf>,
+    selected_worktree: Option<PathBuf>,
+    diff_open: bool,
+    ipc_enabled: bool,
+    external_daemon: bool,
+    embedded_ipc: Option<EmbeddedIpcHandle>,
+    right_mode: RightPaneMode,
+    selected_diff_file: Option<PathBuf>,
+    inbox_unread_only: bool,
+    search: TextField,
+    search_open: bool,
+    bots_collapsed: bool,
+    projects_collapsed: bool,
+    collapsed_projects: BTreeSet<PathBuf>,
+    bots: Vec<BotEntry>,
+    bot_records: Vec<BotRecord>,
+    active_bot_id: Option<String>,
+    bot_panel_tab: BotPanelTab,
+    bot_panel_scroll: f32,
+    bot_panel_max_scroll: f32,
+    bot_panel_show_done: bool,
+    bot_item_inline_action: Option<BotItemInlineAction>,
+    bot_file_preview: Option<BotFilePreview>,
+    bot_home_files_cache: Vec<BotHomeFileEntry>,
+    bot_home_files_cached_for: Option<String>,
+    bot_modal: Option<BotModalDraft>,
+    bot_menu: Option<(String, (f32, f32))>,
+    pending_folder: Option<FolderPurpose>,
+    bots_root: Option<PathBuf>,
+    bots_repo_url: Option<String>,
+    bots_auto_sync: bool,
+    bot_sync_modal: Option<BotSyncModalDraft>,
+    bot_sync_status: Option<String>,
+    bot_sync_in_flight: bool,
+    bot_sync_tx: mpsc::Sender<BotSyncResult>,
+    bot_sync_rx: mpsc::Receiver<BotSyncResult>,
+    bot_sync_last_started: Option<Instant>,
+    bot_sync_dirty: bool,
+    bot_sync_timer: mpsc::Sender<Duration>,
+    runtime_notices: Vec<String>,
+    next_bot_seq: u64,
+    wt_input_project: Option<PathBuf>,
+    visible_worktrees: BTreeMap<PathBuf, Vec<PathBuf>>,
+    expanded_worktrees: BTreeSet<PathBuf>,
+    auto_expanded_running: BTreeSet<PathBuf>,
+    wt_menu_project: Option<PathBuf>,
+    wt_client_picker: Option<(PathBuf, PathBuf)>,
+    client_picker_open: bool,
+    nav_ratio: Option<f32>,
+    right_ratio: Option<f32>,
+    review_ratio: Option<f32>,
+    saved_agent_tabs: Vec<SavedAgentTab>,
+    last_persisted_tabs: Vec<SavedAgentTab>,
+    restored_worktrees: BTreeSet<PathBuf>,
+    seen_live_worktrees: BTreeSet<PathBuf>,
+    viewed_completions: BTreeMap<PathBuf, Instant>,
+    viewed_bot_completions: BTreeMap<String, Instant>,
+    dragging_divider: Option<DragDivider>,
+    hover_divider: Option<DragDivider>,
+    focus: FocusTarget,
+    composer: TextField,
+    wt_branch: TextField,
+    ime_preedit: Option<String>,
+    pending_remove: Option<PendingWorktreeRemoval>,
+    modifiers: ModifiersState,
+    hover: (f32, f32),
+    scale_factor: f64,
+    nav_scroll: f32,
+    main_scroll: f32,
+    diff_scroll: f32,
+    nav_max_scroll: f32,
+    main_max_scroll: f32,
+    diff_max_scroll: f32,
+    last_layout: AdeLayout,
+    last_hits: Vec<HitRegion>,
+    nav_animating: bool,
+    last_caption_excludes: Vec<Rect>,
+    last_ime_cursor: Option<Rect>,
+    last_agent_rect: Option<Rect>,
+    last_editor_rect: Option<Rect>,
+    last_tools_rect: Option<Rect>,
+    last_git_branch_rect: Option<Rect>,
+    last_quota_anchor_rect: Option<Rect>,
+    last_quota_hits: Vec<HitRegion>,
+    last_quota_snapshots: Vec<AgentQuotaSnapshot>,
+    quota_popover_open: bool,
+    agy_quota_cache: Option<AgentQuotaSnapshot>,
+    agy_probe_in_flight: bool,
+    agy_last_probe_at: Option<Instant>,
+    agy_probe_tx: mpsc::Sender<Result<AgentQuotaSnapshot, String>>,
+    agy_probe_rx: mpsc::Receiver<Result<AgentQuotaSnapshot, String>>,
+    codex_quota_cache: Option<AgentQuotaSnapshot>,
+    codex_probe_in_flight: bool,
+    codex_last_probe_at: Option<Instant>,
+    codex_probe_tx: mpsc::Sender<Result<AgentQuotaSnapshot, String>>,
+    codex_probe_rx: mpsc::Receiver<Result<AgentQuotaSnapshot, String>>,
+    last_git_panel_cut: f32,
+    dispatch_source_tabs: BTreeMap<PathBuf, DispatchSourceTab>,
+    /// 待下发给宿主 `winc-app` 创建真实 thread 的派工记录队列。
+    pending_dispatches: std::collections::VecDeque<winc_ade_runtime::DispatchRecord>,
+    /// 已下发给宿主的派工跟踪状态（`dispatch_id -> DispatchTrack`）。
+    active_host_dispatches: BTreeMap<String, DispatchTrack>,
+    /// 临时（派工）工作区最近一次用户交互时间（Unix 秒）。
+    temp_wt_last_interaction: BTreeMap<PathBuf, u64>,
+    /// 上次执行临时工作区超时检查的时间（Unix 秒）。
+    temp_wt_last_check_at: u64,
+    /// 已尝试自动删除的临时工作区及其上次尝试时间（Unix 秒），避免脏工作区反复触发 Git 报错。
+    temp_wt_delete_attempted: BTreeMap<PathBuf, u64>,
+    last_frame_bg: cpui_render::Color,
+}
+
+#[derive(Debug, Clone)]
+struct DispatchTrack {
+    last_running: bool,
+    last_failed: bool,
+    reported_terminal: bool,
+    repo: PathBuf,
+    worktree: PathBuf,
+    branch: String,
+    brief: String,
+    from_bot: Option<String>,
+    backend: Backend,
+    model: Option<String>,
+    effort: Option<String>,
+    permissions: Option<String>,
+    fallback_backends: Vec<Backend>,
+}
+
+fn resolve_ipc_enabled(pref: bool) -> bool {
+    match std::env::var("WINC_ADE_IPC")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("0" | "false" | "off" | "no") => false,
+        Some("1" | "true" | "on" | "yes") => true,
+        _ => pref,
+    }
+}
+
+impl WincAdeShell {
+    /// 创建一个新的 ADE 实例。
+    ///
+    /// 默认采用单进程模式并自动在同进程内启动回环 IPC 监听（可通过 `ade-state.json` 的
+    /// `ui.ipcEnabled`、底部 `IPC` 开关或环境变量 `WINC_ADE_IPC=0/1` 控制）。
+    /// 当设置 `WINC_ADE_DAEMON=1` 且存在运行中的独立 `winc-aded` 时，改为连接外部守护进程。
+    #[must_use]
+    pub fn new(wake: ShellWake) -> Self {
+        let wake_for_runtime = wake.clone();
+        if std::env::var_os("WINC_ADE_DAEMON").is_some_and(|v| v == "1")
+            && let Some(discovery) = default_discovery_path()
+            && let Ok(runtime) = RuntimeClient::connect_daemon(&discovery, move || {
+                wake_for_runtime.wake();
+            })
+        {
+            let mut shell = Self::with_runtime(wake, runtime);
+            shell.external_daemon = true;
+            return shell;
+        }
+        let wake_for_runtime = wake.clone();
+        let config = RuntimeConfig {
+            state_path: ade_state_path(),
+            host_managed_dispatch: true,
+        };
+        let runtime = RuntimeClient::start_in_process(config, move || {
+            wake_for_runtime.wake();
+        });
+        let mut shell = Self::with_runtime(wake, runtime);
+        shell.ipc_enabled = resolve_ipc_enabled(shell.snapshot.ui.ipc_enabled);
+        if shell.ipc_enabled {
+            shell.start_embedded_ipc();
+        }
+        shell
+    }
+
+    /// 使用指定的运行时客户端构建外壳（便于注入自定义传输或测试客户端）。
+    #[must_use]
+    pub fn with_runtime(wake: ShellWake, runtime: RuntimeClient) -> Self {
+        Self::with_runtime_wake(AppWake::Host(wake), runtime)
+    }
+
+    fn with_runtime_wake(wake: AppWake, runtime: RuntimeClient) -> Self {
+        let snapshot = runtime.snapshot();
+        Self::with_runtime_snapshot(wake, runtime, snapshot)
+    }
+
+    fn with_runtime_snapshot(
+        wake: AppWake,
+        mut runtime: RuntimeClient,
+        snapshot: RuntimeSnapshot,
+    ) -> Self {
+        let selected_project = snapshot
+            .ui
+            .selected_project
+            .clone()
+            .filter(|p| snapshot.projects.iter().any(|proj| &proj.root == p))
+            .or_else(|| snapshot.projects.first().map(|p| p.root.clone()));
+        let selected_worktree = snapshot
+            .ui
+            .selected_worktree
+            .clone()
+            .or_else(|| selected_project.clone());
+        let visible_worktrees: BTreeMap<PathBuf, Vec<PathBuf>> = snapshot.visible_worktrees.clone();
+        let nav_ratio = snapshot
+            .ui
+            .nav_ratio
+            .map(|r| r.clamp(MIN_PANE_RATIO, MAX_PANE_RATIO));
+        let right_ratio = snapshot
+            .ui
+            .right_ratio
+            .map(|r| r.clamp(MIN_PANE_RATIO, MAX_PANE_RATIO));
+        let diff_open = snapshot.ui.diff_open;
+        let ipc_enabled = snapshot.ui.ipc_enabled;
+        let mut saved_agent_tabs = snapshot.agent_tabs.clone();
+        let last_persisted_tabs = saved_agent_tabs.clone();
+        let configured_bots_root = snapshot.ui.bots_root.clone();
+        let bots_root = resolve_bots_root(configured_bots_root.as_deref());
+        // Do not populate an empty clone destination before the background bind.
+        let (bot_records, mut startup_notices) = if snapshot.ui.bots_repo_url.is_some() {
+            (
+                merge_discovered_bots(&snapshot.bots, &discover_bots_in_root(&bots_root)),
+                Vec::new(),
+            )
+        } else {
+            sync_bot_records_from_root(&bots_root, &snapshot.bots)
+        };
+        if bot_records != snapshot.bots
+            && let Err(err) = runtime.send(RuntimeCommand::SaveBots(bot_records.clone()))
+        {
+            startup_notices.push(err.to_string());
+        }
+        // 旧版仅能从专属 Home 目录识别 Bot，外部工作区可能由多个 Bot 和普通线程共用。
+        for bot in &bot_records {
+            if bot.workspace_dir.is_none() {
+                let home = BotHomePaths::from_record(&bots_root, bot).home_dir;
+                for tab in &mut saved_agent_tabs {
+                    if tab.bot_id.is_none() && tab.worktree == home {
+                        tab.bot_id = Some(bot.id.clone());
+                    }
+                }
+            }
+        }
+        let bots = bot_records.iter().map(bot_entry_from_record).collect();
+        let next_bot_seq = bot_records
+            .iter()
+            .filter_map(|b| b.id.strip_prefix("bot-")?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let (agy_probe_tx, agy_probe_rx) = mpsc::channel();
+        let (codex_probe_tx, codex_probe_rx) = mpsc::channel();
+        let (bot_sync_tx, bot_sync_rx) = mpsc::channel();
+        // A single cancellable timer per shell; dropping the sender ends its worker.
+        let (bot_sync_timer, timer_rx) = mpsc::channel();
+        let timer_wake = wake.clone();
+        let timer_error = std::thread::Builder::new()
+            .name("bot-sync-timer".into())
+            .spawn(move || {
+                let mut delay = Duration::from_secs(300);
+                loop {
+                    match timer_rx.recv_timeout(delay) {
+                        Ok(next) => delay = next,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            timer_wake.wake();
+                            delay = Duration::from_secs(300);
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+            .err();
+        if let Some(error) = timer_error {
+            startup_notices.push(format!("无法启动 Bot 自动同步定时器：{error}"));
+        }
+        let bots_repo_url = snapshot
+            .ui
+            .bots_repo_url
+            .clone()
+            .filter(|url| !url.trim().is_empty());
+        let bots_auto_sync = snapshot.ui.bots_auto_sync;
+        let active_bot_id = bot_records.first().map(|b| b.id.clone());
+        Self {
+            wake,
+            runtime,
+            snapshot,
+            view: MainView::Session,
+            backend: Backend::Codex,
+            selected_project,
+            selected_worktree,
+            diff_open,
+            ipc_enabled,
+            external_daemon: false,
+            embedded_ipc: None,
+            right_mode: RightPaneMode::Tools,
+            selected_diff_file: None,
+            inbox_unread_only: false,
+            search: TextField::default(),
+            search_open: false,
+            bots_collapsed: false,
+            projects_collapsed: false,
+            collapsed_projects: BTreeSet::new(),
+            bots,
+            bot_records,
+            active_bot_id,
+            bot_panel_tab: BotPanelTab::Items,
+            bot_panel_scroll: 0.0,
+            bot_panel_max_scroll: 0.0,
+            bot_panel_show_done: false,
+            bot_item_inline_action: None,
+            bot_file_preview: None,
+            bot_home_files_cache: Vec::new(),
+            bot_home_files_cached_for: None,
+            bot_modal: None,
+            bot_menu: None,
+            pending_folder: None,
+            bots_root: configured_bots_root,
+            bots_repo_url,
+            bots_auto_sync,
+            bot_sync_modal: None,
+            bot_sync_status: None,
+            bot_sync_in_flight: false,
+            bot_sync_tx,
+            bot_sync_rx,
+            bot_sync_last_started: None,
+            bot_sync_dirty: false,
+            bot_sync_timer,
+            runtime_notices: startup_notices,
+            next_bot_seq,
+            wt_input_project: None,
+            visible_worktrees,
+            expanded_worktrees: BTreeSet::new(),
+            auto_expanded_running: BTreeSet::new(),
+            wt_menu_project: None,
+            wt_client_picker: None,
+            client_picker_open: false,
+            nav_ratio,
+            right_ratio,
+            review_ratio: None,
+            saved_agent_tabs,
+            last_persisted_tabs,
+            restored_worktrees: BTreeSet::new(),
+            seen_live_worktrees: BTreeSet::new(),
+            viewed_completions: BTreeMap::new(),
+            viewed_bot_completions: BTreeMap::new(),
+            dragging_divider: None,
+            hover_divider: None,
+            focus: FocusTarget::None,
+            composer: TextField::multiline(),
+            wt_branch: TextField::default(),
+            ime_preedit: None,
+            pending_remove: None,
+            modifiers: ModifiersState::default(),
+            hover: (-1.0, -1.0),
+            scale_factor: 1.0,
+            nav_scroll: 0.0,
+            main_scroll: 0.0,
+            diff_scroll: 0.0,
+            nav_max_scroll: 0.0,
+            main_max_scroll: 0.0,
+            diff_max_scroll: 0.0,
+            last_layout: AdeLayout::compute(Rect::new(0.0, 0.0, 1200.0, 760.0), true),
+            last_hits: Vec::new(),
+            nav_animating: false,
+            last_caption_excludes: Vec::new(),
+            last_ime_cursor: None,
+            last_agent_rect: None,
+            last_editor_rect: None,
+            last_tools_rect: None,
+            last_git_branch_rect: None,
+            last_quota_anchor_rect: None,
+            last_quota_hits: Vec::new(),
+            last_quota_snapshots: Vec::new(),
+            quota_popover_open: false,
+            agy_quota_cache: None,
+            agy_probe_in_flight: false,
+            agy_last_probe_at: None,
+            agy_probe_tx,
+            agy_probe_rx,
+            codex_quota_cache: None,
+            codex_probe_in_flight: false,
+            codex_last_probe_at: None,
+            codex_probe_tx,
+            codex_probe_rx,
+            last_git_panel_cut: 0.0,
+            dispatch_source_tabs: BTreeMap::new(),
+            pending_dispatches: std::collections::VecDeque::new(),
+            active_host_dispatches: BTreeMap::new(),
+            temp_wt_last_interaction: BTreeMap::new(),
+            temp_wt_last_check_at: 0,
+            temp_wt_delete_attempted: BTreeMap::new(),
+            last_frame_bg: cpui_render::Color::hex(0x161616),
+        }
+    }
+
+    /// 返回内部无界面运行时客户端是否已就绪。
+    #[must_use]
+    pub const fn runtime_ready(&self) -> bool {
+        self.runtime.is_initialized()
+    }
+
+    /// 返回最近一次从运行时拉取的只读快照。
+    #[must_use]
+    pub const fn snapshot(&self) -> &RuntimeSnapshot {
+        &self.snapshot
+    }
+
+    /// 触发一次异步唤醒（供后续交互层主动刷新使用）。
+    pub fn request_wake(&self) {
+        self.wake.wake();
+    }
+
+    fn send_cmd(&mut self, cmd: RuntimeCommand, ctx: &mut HostContext<'_>) {
+        if let Err(err) = self.runtime.send(cmd) {
+            ctx.actions.notices.push(err.to_string());
+        }
+    }
+
+    fn start_embedded_ipc(&mut self) {
+        if self.external_daemon || self.embedded_ipc.is_some() {
+            return;
+        }
+        match self.runtime.start_embedded_ipc(default_discovery_path()) {
+            Ok(handle) => self.embedded_ipc = Some(handle),
+            Err(err) => {
+                eprintln!("winc-ade: failed to start embedded IPC listener: {err}");
+            }
+        }
+    }
+
+    // Keep picker dispatch independent of HostContext so cancellation and late replies are testable.
+    fn accept_bots_folder(&mut self, path: Option<&Path>) -> bool {
+        if !matches!(self.pending_folder, Some(FolderPurpose::BotsRoot)) {
+            return false;
+        }
+        self.pending_folder = None;
+        if let (Some(draft), Some(path)) = (self.bot_sync_modal.as_mut(), path) {
+            draft.root = Some(path.to_owned());
+        }
+        true
+    }
+
+    fn save_bot_sync_modal(&mut self) {
+        if self.bot_sync_in_flight {
+            return;
+        }
+        let Some(draft) = self.bot_sync_modal.as_mut() else {
+            return;
+        };
+        let url = match draft.validated_url() {
+            Ok(url) => url,
+            Err(error) => {
+                draft.error = Some(error);
+                return;
+            }
+        };
+        self.bots_root = draft.root.clone();
+        self.bots_repo_url = url;
+        self.bots_auto_sync = draft.auto_sync;
+        self.save_ui_prefs();
+        self.bot_sync_modal = None;
+        self.pending_folder = None;
+        self.focus = FocusTarget::None;
+        self.ime_preedit = None;
+        if self.bots_repo_url.is_some() {
+            self.start_bot_sync();
+        } else {
+            self.bot_sync_status = Some("本地共享目录模式".to_owned());
+            self.sync_bots_from_root(true);
+        }
+    }
+
+    fn start_bot_sync(&mut self) {
+        if self.bot_sync_in_flight {
+            return;
+        }
+        let Some(url) = self.bots_repo_url.clone() else {
+            return;
+        };
+        let root = self.active_bots_root();
+        let auto_push = self.bots_auto_sync;
+        let tx = self.bot_sync_tx.clone();
+        let wake = self.wake.clone();
+        self.bot_sync_in_flight = true;
+        self.bot_sync_dirty = false;
+        self.bot_sync_last_started = Some(Instant::now());
+        self.bot_sync_status = Some("同步中...".to_owned());
+        let spawned = std::thread::Builder::new()
+            .name("bot-github-sync".into())
+            .spawn(move || {
+                let result =
+                    std::panic::catch_unwind(|| sync_bots_repo(&root, &url, auto_push, None))
+                        .unwrap_or_else(|_| {
+                            Err(BotSyncError::GitFailed {
+                                op: "sync",
+                                detail: "后台同步线程异常退出".into(),
+                            })
+                        });
+                let _ = tx.send(BotSyncResult { root, url, result });
+                wake.wake();
+            });
+        if let Err(error) = spawned {
+            self.bot_sync_in_flight = false;
+            let message = format!("无法启动 Bot 后台同步：{error}");
+            self.bot_sync_status = Some(message.clone());
+            self.runtime_notices.push(message);
+        }
+    }
+
+    fn maybe_auto_sync_bots(&mut self) {
+        if !self.bots_auto_sync || !self.runtime_ready() || self.bot_sync_in_flight {
+            return;
+        }
+        let interval = if self.bot_sync_dirty { 5 } else { 300 };
+        if self
+            .bot_sync_last_started
+            .is_none_or(|last| last.elapsed() >= Duration::from_secs(interval))
+        {
+            self.start_bot_sync();
+        }
+    }
+
+    fn drain_bot_sync(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(completed) = self.bot_sync_rx.try_recv() {
+            changed = true;
+            self.bot_sync_in_flight = false;
+            if self.bot_sync_dirty {
+                let _ = self.bot_sync_timer.send(Duration::from_secs(5));
+            }
+            let message = match completed.result {
+                Ok(outcome) => {
+                    if completed.root == self.active_bots_root()
+                        && self.bots_repo_url.as_deref() == Some(completed.url.as_str())
+                    {
+                        self.sync_bots_from_root(false);
+                    }
+                    format!(
+                        "Bot 同步完成：{}{}{}{}",
+                        if outcome.cloned {
+                            "已绑定仓库；"
+                        } else {
+                            ""
+                        },
+                        if outcome.pulled { "已拉取；" } else { "" },
+                        if outcome.committed {
+                            "已提交；"
+                        } else {
+                            ""
+                        },
+                        if outcome.pushed {
+                            "已推送"
+                        } else {
+                            "已刷新"
+                        }
+                    )
+                }
+                Err(error) => format_bot_sync_error(&error),
+            };
+            self.bot_sync_status = Some(message.clone());
+            self.runtime_notices.push(message);
+        }
+        changed
+    }
+
+    fn current_ui_prefs(&self) -> UiPreferences {
+        UiPreferences {
+            selected_project: self.selected_project.clone(),
+            selected_worktree: self.selected_worktree.clone(),
+            nav_ratio: self.nav_ratio,
+            right_ratio: self.right_ratio,
+            diff_open: self.diff_open,
+            ipc_enabled: self.ipc_enabled,
+            bots_root: self.bots_root.clone(),
+            bots_repo_url: self.bots_repo_url.clone(),
+            bots_auto_sync: self.bots_auto_sync,
+        }
+    }
+
+    fn sync_layout_rects(&mut self) {
+        let layout = AdeLayout::compute_with_bottom_cut(
+            self.last_layout.bounds,
+            self.diff_open,
+            self.right_mode,
+            self.nav_ratio,
+            self.right_ratio,
+            self.review_ratio,
+            self.last_git_panel_cut,
+        );
+        self.last_layout = layout;
+        self.last_agent_rect = (layout.main_visible
+            && self.view == MainView::Session
+            && self.selected_worktree.is_some())
+        .then(|| layout.main.inset(6.0, 6.0));
+        self.last_editor_rect = layout.review.map(|rev| {
+            let hh = 30.0_f32.min(rev.h);
+            Rect::new(
+                rev.x + 4.0,
+                rev.y + hh,
+                (rev.w - 6.0).max(0.0),
+                (rev.h - hh - 2.0).max(0.0),
+            )
+        });
+        self.last_tools_rect = (self.right_mode != RightPaneMode::BotPanel)
+            .then_some(layout.diff)
+            .flatten()
+            .map(|tr| {
+                Rect::new(
+                    tr.x + 4.0,
+                    tr.y + 2.0,
+                    (tr.w - 6.0).max(0.0),
+                    (tr.h - 4.0).max(0.0),
+                )
+            });
+    }
+
+    fn active_bots_root(&self) -> PathBuf {
+        resolve_bots_root(self.bots_root.as_deref())
+    }
+
+    fn sync_bots_from_root(&mut self, notify: bool) {
+        let root = self.active_bots_root();
+        let (records, errors) = sync_bot_records_from_root(&root, &self.bot_records);
+        if records != self.bot_records {
+            self.bot_records = records;
+            self.bots = self
+                .bot_records
+                .iter()
+                .map(|rec| {
+                    let mut entry = bot_entry_from_record(rec);
+                    if let Some(old) = self.bots.iter().find(|old| old.id == rec.id) {
+                        entry.collapsed = old.collapsed;
+                    }
+                    entry
+                })
+                .collect();
+            self.next_bot_seq = self
+                .bot_records
+                .iter()
+                .filter_map(|b| b.id.strip_prefix("bot-")?.parse::<u64>().ok())
+                .max()
+                .unwrap_or(0)
+                + 1;
+            if self.active_bot_id.is_none() {
+                self.active_bot_id = self.bot_records.first().map(|b| b.id.clone());
+            }
+            if let Err(err) = self
+                .runtime
+                .send(RuntimeCommand::SaveBots(self.bot_records.clone()))
+            {
+                self.runtime_notices.push(err.to_string());
+            }
+        }
+        self.refresh_bot_home_files_cache();
+        self.bot_file_preview = None;
+        if notify {
+            self.runtime_notices.push(format!(
+                "已扫描 Bot 共享目录 {}（{} 个 Bot）",
+                root.display(),
+                self.bot_records.len()
+            ));
+        }
+        self.runtime_notices.extend(errors);
+    }
+
+    fn save_ui_prefs(&mut self) {
+        let prefs = self.current_ui_prefs();
+        self.snapshot.ui = prefs.clone();
+        let _ = self.runtime.send(RuntimeCommand::SaveUiPreferences(prefs));
+    }
+
+    fn save_agent_tabs_if_dirty(&mut self) {
+        if self.saved_agent_tabs != self.last_persisted_tabs {
+            self.last_persisted_tabs = self.saved_agent_tabs.clone();
+            let _ = self
+                .runtime
+                .send(RuntimeCommand::SaveAgentTabs(self.saved_agent_tabs.clone()));
+        }
+    }
+
+    fn open_or_restore_worktree(&mut self, wt: PathBuf) -> ShellAgentAction {
+        let tabs = self.take_saved_tabs(&wt);
+        if !tabs.is_empty() {
+            return ShellAgentAction::RestoreTabs { path: wt, tabs };
+        }
+        ShellAgentAction::OpenWorktree {
+            path: wt,
+            backend_key: None,
+            system_prompt: None,
+        }
+    }
+    fn take_saved_tabs(&mut self, wt: &Path) -> Vec<ShellSavedTab> {
+        if self.restored_worktrees.insert(wt.to_path_buf()) {
+            let mut tabs: Vec<ShellSavedTab> = self
+                .saved_agent_tabs
+                .iter()
+                .filter(|t| t.worktree == wt)
+                .map(|t| ShellSavedTab {
+                    bot_id: t.bot_id.clone(),
+                    backend_key: t.backend.key().to_owned(),
+                    session_id: t.session_id.clone(),
+                    title: t.title.clone(),
+                    active: t.active,
+                    order: t.order,
+                })
+                .collect();
+            tabs.sort_by(|a, b| {
+                a.order
+                    .cmp(&b.order)
+                    .then_with(|| a.session_id.cmp(&b.session_id))
+            });
+            return tabs;
+        }
+        Vec::new()
+    }
+
+    /// 退出审阅预览或全屏编辑器模式，立即切回对话 + 右侧功能栏模式并恢复原栏宽比例。
+    fn exit_review_or_editor(&mut self, ctx: &mut HostContext<'_>) {
+        if matches!(
+            self.right_mode,
+            RightPaneMode::Review | RightPaneMode::FullscreenEditor
+        ) {
+            self.right_mode = RightPaneMode::Tools;
+            self.review_ratio = None;
+            self.diff_open = true;
+            self.sync_layout_rects();
+            self.save_ui_prefs();
+            ctx.actions.request_redraw = true;
+        }
+    }
+
+    fn sync_agent_tabs(&mut self, live: &[ShellAgentSession]) {
+        let next = compute_next_saved_tabs(
+            live,
+            &self.saved_agent_tabs,
+            &mut self.seen_live_worktrees,
+            &mut self.restored_worktrees,
+        );
+        if next != self.saved_agent_tabs {
+            self.saved_agent_tabs = next;
+            self.save_agent_tabs_if_dirty();
+        }
+    }
+
+    fn flush_pending_dispatches(&mut self, ctx: &mut HostContext<'_>) {
+        if ctx.actions.agent_action.is_some() {
+            return;
+        }
+        let Some(rec) = self.pending_dispatches.pop_front() else {
+            return;
+        };
+        if let Some(bot_id) = rec
+            .from_bot
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            && let Some(source) = pick_preferred_session(
+                ctx.agent_sessions
+                    .iter()
+                    .filter(|s| s.bot_id.as_deref() == Some(bot_id)),
+            )
+        {
+            self.dispatch_source_tabs.insert(
+                rec.worktree.clone(),
+                DispatchSourceTab {
+                    bot_id: bot_id.to_owned(),
+                    worktree: source.worktree.clone(),
+                    backend_key: source.backend_key.to_owned(),
+                    session_id: source.id.clone(),
+                },
+            );
+        }
+        let restore = if self.restored_worktrees.contains(&rec.worktree) {
+            Vec::new()
+        } else {
+            self.restored_worktrees.insert(rec.worktree.clone());
+            self.saved_agent_tabs
+                .iter()
+                .filter(|t| t.worktree == rec.worktree)
+                .map(|t| ShellSavedTab {
+                    bot_id: t.bot_id.clone(),
+                    backend_key: t.backend.key().to_owned(),
+                    session_id: t.session_id.clone(),
+                    title: t.title.clone(),
+                    active: t.active,
+                    order: t.order,
+                })
+                .collect()
+        };
+        let label_prefix = rec
+            .from_bot
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("派工");
+        let title = format!("[{label_prefix}] {}", rec.branch);
+        self.active_host_dispatches.insert(
+            rec.id.clone(),
+            DispatchTrack {
+                last_running: false,
+                last_failed: false,
+                reported_terminal: false,
+                repo: rec.repo,
+                worktree: rec.worktree.clone(),
+                branch: rec.branch,
+                brief: rec.brief.clone(),
+                from_bot: rec.from_bot,
+                backend: rec.backend,
+                model: rec.model.clone(),
+                effort: rec.effort.clone(),
+                permissions: rec.permissions.clone(),
+                fallback_backends: rec.fallback_backends,
+            },
+        );
+        ctx.actions.agent_action = Some(ShellAgentAction::DispatchSession {
+            dispatch_id: rec.id,
+            title,
+            restore,
+            path: rec.worktree,
+            backend_key: rec.backend.key().to_owned(),
+            brief: rec.brief,
+            model: rec.model,
+            effort: rec.effort,
+            permissions: rec.permissions,
+        });
+    }
+
+    fn poll_host_dispatches(&mut self, live: &[ShellAgentSession]) {
+        poll_host_dispatches_on(&mut self.runtime, &mut self.active_host_dispatches, live);
+    }
+
+    fn poll_temp_worktrees(
+        &mut self,
+        temp_worktrees: &BTreeMap<PathBuf, TempWorktreeMeta>,
+        live: &[ShellAgentSession],
+        now: u64,
+        ctx: &mut HostContext<'_>,
+    ) {
+        if now.saturating_sub(self.temp_wt_last_check_at) < TEMP_WT_CHECK_INTERVAL_SECS {
+            return;
+        }
+        self.temp_wt_last_check_at = now;
+        if temp_worktrees.is_empty() {
+            return;
+        }
+        let actions = evaluate_temp_worktree_actions(
+            temp_worktrees,
+            &self.snapshot.dispatches,
+            &self.snapshot.sessions,
+            live,
+            &self.visible_worktrees,
+            &self.temp_wt_last_interaction,
+            &self.temp_wt_delete_attempted,
+            self.selected_worktree.as_deref(),
+            now,
+        );
+        for action in actions {
+            match action {
+                TempWorktreeAction::Hide { repo, worktree } => {
+                    if let Some(list) = self.visible_worktrees.get_mut(&repo) {
+                        let prev_len = list.len();
+                        list.retain(|p| !draw::same_path(p, &worktree));
+                        if list.len() != prev_len {
+                            self.save_visible_worktrees(&repo);
+                            ctx.actions.request_redraw = true;
+                        }
+                    }
+                }
+                TempWorktreeAction::Delete { repo, worktree } => {
+                    self.temp_wt_delete_attempted.insert(worktree.clone(), now);
+                    if let Some(list) = self.visible_worktrees.get_mut(&repo) {
+                        let prev_len = list.len();
+                        list.retain(|p| !draw::same_path(p, &worktree));
+                        if list.len() != prev_len {
+                            self.save_visible_worktrees(&repo);
+                        }
+                    }
+                    self.send_cmd(
+                        RuntimeCommand::RemoveWorktree {
+                            repo,
+                            path: worktree,
+                            force: false,
+                        },
+                        ctx,
+                    );
+                }
+            }
+        }
+    }
+
+    fn build_display_sessions(&self, live: &[ShellAgentSession]) -> Vec<ShellAgentSession> {
+        merge_display_sessions(live, &self.saved_agent_tabs, &self.seen_live_worktrees)
+    }
+
+    fn save_visible_worktrees(&mut self, repo: &PathBuf) {
+        let paths: Vec<PathBuf> = self
+            .visible_worktrees
+            .get(repo)
+            .cloned()
+            .unwrap_or_default();
+        let _ = self.runtime.send(RuntimeCommand::SetVisibleWorktrees {
+            repo: repo.clone(),
+            paths,
+        });
+    }
+
+    fn ensure_visible_worktree(&mut self, repo: &Path, path: &Path) {
+        let list = self
+            .visible_worktrees
+            .entry(repo.to_path_buf())
+            .or_default();
+        if !list.iter().any(|p| p == path) {
+            list.push(path.to_path_buf());
+        }
+    }
+
+    fn pump_runtime(&mut self, ctx: &mut HostContext<'_>) -> (bool, Vec<String>) {
+        let events = self.runtime.drain_events();
+        if events.is_empty() {
+            return (false, std::mem::take(&mut self.runtime_notices));
+        }
+        let mut redraw = false;
+        let mut notices = std::mem::take(&mut self.runtime_notices);
+        let mut refreshed = BTreeSet::new();
+        for event in events {
+            match event {
+                RuntimeEvent::WorktreesUpdated { repo, .. } => {
+                    refreshed.insert(repo);
+                    redraw = true;
+                }
+                RuntimeEvent::StateChanged
+                | RuntimeEvent::DiffReportUpdated(_)
+                | RuntimeEvent::FileDiffUpdated(_) => {
+                    redraw = true;
+                }
+                RuntimeEvent::WorktreeChecked {
+                    repo,
+                    path,
+                    summary,
+                } => {
+                    if let Some(pending) = self.pending_remove.as_mut()
+                        && pending.repo == repo
+                        && pending.path == path
+                    {
+                        pending.check = Some(summary);
+                    }
+                    redraw = true;
+                }
+                RuntimeEvent::Pong => {}
+                RuntimeEvent::TaskDispatched(rec) => {
+                    let from = rec.from_bot.as_deref().unwrap_or("Bot");
+                    self.ensure_visible_worktree(&rec.repo, &rec.worktree);
+                    self.expanded_worktrees.insert(rec.worktree.clone());
+                    if !self.external_daemon
+                        && !self.active_host_dispatches.contains_key(&rec.id)
+                    {
+                        self.pending_dispatches.push_back(rec.clone());
+                    }
+                    notices.push(format!("已派工（{from} → {}）", rec.branch));
+                    redraw = true;
+                }
+                RuntimeEvent::DispatchUpdated(rec) => {
+                    if let Some(summary) = rec.summary {
+                        notices.push(summary);
+                    }
+                    redraw = true;
+                }
+                RuntimeEvent::BotItemUpdated(_) => {
+                    redraw = true;
+                }
+                RuntimeEvent::Error(err) => {
+                    notices.push(err.to_string());
+                    redraw = true;
+                }
+            }
+        }
+        if redraw {
+            let previous = std::mem::replace(&mut self.snapshot, self.runtime.snapshot());
+            // 同步运行时已归一化后的项目与工作区顺序（例如附属工作树归并回主仓库后），
+            // 以及运行时新增的可见工作树（如派工写入 state.visible_worktrees）。
+            sync_visible_worktrees_from_snapshot(
+                &mut self.visible_worktrees,
+                &previous.visible_worktrees,
+                &self.snapshot.visible_worktrees,
+            );
+            // 仅对尚未有持久化显隐记录的仓库进行首次初始化（主工作树 + 已有会话的工作树）。
+            let mut changed = Vec::new();
+            let mut fallback = None;
+            for repo in &refreshed {
+                let Some(wts) = self.snapshot.worktrees.get(repo) else {
+                    continue;
+                };
+                let (did_change, removed) = reconcile_refreshed_worktrees(
+                    &mut self.visible_worktrees,
+                    repo,
+                    previous.worktrees.get(repo).map(Vec::as_slice),
+                    wts,
+                    &self.snapshot.sessions,
+                );
+                if did_change {
+                    changed.push(repo.clone());
+                }
+                for path in removed {
+                    self.expanded_worktrees.remove(&path);
+                    self.auto_expanded_running.remove(&path);
+                    if self
+                        .wt_client_picker
+                        .as_ref()
+                        .is_some_and(|(_, wt)| wt == &path)
+                    {
+                        self.wt_client_picker = None;
+                    }
+                    if self
+                        .pending_remove
+                        .as_ref()
+                        .is_some_and(|item| item.path == path)
+                    {
+                        self.pending_remove = None;
+                    }
+                    if self.selected_worktree.as_ref() == Some(&path)
+                        && !ctx
+                            .agent_sessions
+                            .iter()
+                            .any(|s| s.active && s.bot_id.is_some())
+                    {
+                        fallback = Some(repo.clone());
+                    }
+                }
+            }
+            for repo in changed {
+                self.save_visible_worktrees(&repo);
+            }
+            if let Some(repo) = fallback {
+                self.selected_project = Some(repo.clone());
+                self.selected_worktree = Some(repo.clone());
+                self.selected_diff_file = None;
+                self.diff_scroll = 0.0;
+                self.save_ui_prefs();
+                if self.view == MainView::Session {
+                    ctx.actions.agent_action = Some(self.open_or_restore_worktree(repo.clone()));
+                    self.send_cmd(
+                        RuntimeCommand::LoadDiffFiles {
+                            root: repo,
+                            base_ref: None,
+                        },
+                        ctx,
+                    );
+                }
+            }
+            // 若选中项目被归一化归并，同步刷新选中项目指针。
+            if let Some(sel) = &self.selected_project
+                && !self.snapshot.projects.iter().any(|p| &p.root == sel)
+            {
+                self.selected_project = self
+                    .snapshot
+                    .ui
+                    .selected_project
+                    .clone()
+                    .or_else(|| self.snapshot.projects.first().map(|p| p.root.clone()));
+            }
+            if self.selected_project.is_none() {
+                self.selected_project = self.snapshot.projects.first().map(|p| p.root.clone());
+                if self.selected_worktree.is_none() {
+                    self.selected_worktree = self.selected_project.clone();
+                }
+            }
+        }
+        (redraw, notices)
+    }
+
+    fn handle_hit(&mut self, target: HitTarget, ctx: &mut HostContext<'_>) {
+        match target {
+            HitTarget::AddProject => {
+                self.pending_folder = Some(FolderPurpose::Project);
+                ctx.actions.pick_folder = true;
+            }
+            HitTarget::PickBotsRoot => {
+                let mut url = TextField::default();
+                url.set_text(self.bots_repo_url.as_deref().unwrap_or(""));
+                self.bot_sync_modal = Some(BotSyncModalDraft {
+                    url,
+                    root: self.bots_root.clone(),
+                    auto_sync: self.bots_auto_sync,
+                    error: None,
+                });
+                self.focus = FocusTarget::BotSyncUrl;
+                self.ime_preedit = None;
+                ctx.actions.agent_action = Some(ShellAgentAction::Blur);
+            }
+            HitTarget::BotSyncUrlInput => self.focus = FocusTarget::BotSyncUrl,
+            HitTarget::BotSyncPickFolder => {
+                self.pending_folder = Some(FolderPurpose::BotsRoot);
+                ctx.actions.pick_folder = true;
+            }
+            HitTarget::BotSyncUseDefaultFolder => {
+                if let Some(m) = self.bot_sync_modal.as_mut() {
+                    m.root = None;
+                }
+            }
+            HitTarget::BotSyncToggleAuto => {
+                if let Some(m) = self.bot_sync_modal.as_mut() {
+                    m.auto_sync = !m.auto_sync;
+                }
+            }
+            HitTarget::BotSyncSave => self.save_bot_sync_modal(),
+            HitTarget::BotSyncCancel => {
+                self.bot_sync_modal = None;
+                self.pending_folder = None;
+                self.focus = FocusTarget::None;
+                self.ime_preedit = None;
+            }
+            HitTarget::RefreshBotsFromRoot => {
+                if self.bots_repo_url.is_some() && self.bots_auto_sync {
+                    self.start_bot_sync();
+                } else if !self.bot_sync_in_flight {
+                    self.sync_bots_from_root(true);
+                }
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::NewSession => {
+                let Some(project_root) = self.selected_project.clone() else {
+                    ctx.actions
+                        .notices
+                        .push("Please add a project first (+ Project)".to_owned());
+                    return;
+                };
+                let worktree_path = self
+                    .selected_worktree
+                    .clone()
+                    .unwrap_or_else(|| project_root.clone());
+                self.view = MainView::Session;
+                self.send_cmd(
+                    RuntimeCommand::StartSession {
+                        backend: self.backend,
+                        project_root,
+                        worktree_path,
+                        title: None,
+                    },
+                    ctx,
+                );
+                self.focus = FocusTarget::Composer;
+            }
+            HitTarget::FocusSearch => {
+                self.search_open = true;
+                self.focus = FocusTarget::Search;
+                ctx.actions.agent_action = Some(ShellAgentAction::Blur);
+            }
+            HitTarget::ToggleSearch => {
+                if self.search_open && self.search.text().trim().is_empty() {
+                    self.search_open = false;
+                    if self.focus == FocusTarget::Search {
+                        self.focus = FocusTarget::None;
+                    }
+                    self.ime_preedit = None;
+                } else {
+                    self.search_open = true;
+                    self.focus = FocusTarget::Search;
+                    ctx.actions.agent_action = Some(ShellAgentAction::Blur);
+                }
+            }
+            HitTarget::ClearSearch => {
+                self.search.set_text("");
+                self.search_open = true;
+                self.focus = FocusTarget::Search;
+                ctx.actions.agent_action = Some(ShellAgentAction::Blur);
+            }
+            HitTarget::ToggleBotsSection => {
+                self.bots_collapsed = !self.bots_collapsed;
+            }
+            HitTarget::AddBot => {
+                self.bot_menu = None;
+                let default_color = next_free_bot_color(&self.bot_records);
+                self.bot_modal = Some(BotModalDraft {
+                    editing_bot_id: None,
+                    name: TextField::default(),
+                    avatar: Some("bot".to_owned()),
+                    color: Some(default_color),
+                    backend: self.backend,
+                    prompt: TextField::default(),
+                    workspace_dir: None,
+                    memory_enabled: true,
+                });
+                self.pending_folder = None;
+                self.focus = FocusTarget::BotName;
+                ctx.actions.agent_action = Some(ShellAgentAction::Blur);
+            }
+            HitTarget::EditBot(bot_id) => {
+                self.bot_menu = None;
+                if let Some(rec) = self.bot_records.iter().find(|b| b.id == bot_id) {
+                    let mut name = TextField::default();
+                    name.set_text(&rec.name);
+                    let mut prompt = TextField::default();
+                    prompt.set_text(&rec.system_prompt);
+                    let resolved_color = rec.color.or_else(|| {
+                        Some(draw::badge_slot_hash(&rec.name, draw::BADGE_COLOR_COUNT) as u8)
+                    });
+                    self.bot_modal = Some(BotModalDraft {
+                        editing_bot_id: Some(rec.id.clone()),
+                        name,
+                        avatar: rec.avatar.clone(),
+                        color: resolved_color,
+                        backend: rec.backend,
+                        prompt,
+                        workspace_dir: rec.workspace_dir.clone(),
+                        memory_enabled: rec.memory_enabled,
+                    });
+                    self.pending_folder = None;
+                    self.focus = FocusTarget::BotName;
+                    ctx.actions.agent_action = Some(ShellAgentAction::Blur);
+                }
+            }
+            HitTarget::PickBotAvatar(avatar) => {
+                if let Some(modal) = self.bot_modal.as_mut() {
+                    modal.avatar = avatar;
+                }
+            }
+            HitTarget::PickBotColor(color) => {
+                if let Some(modal) = self.bot_modal.as_mut() {
+                    modal.color = color;
+                }
+            }
+            HitTarget::ToggleBotMemory => {
+                if let Some(modal) = self.bot_modal.as_mut() {
+                    modal.memory_enabled = !modal.memory_enabled;
+                }
+            }
+            HitTarget::CloseBotMenu => {
+                self.bot_menu = None;
+            }
+            HitTarget::CloseBotModal => {
+                self.bot_modal = None;
+                self.pending_folder = None;
+                if matches!(self.focus, FocusTarget::BotName | FocusTarget::BotPrompt) {
+                    self.focus = FocusTarget::None;
+                }
+            }
+            HitTarget::FocusBotName => {
+                self.focus = FocusTarget::BotName;
+            }
+            HitTarget::FocusBotPrompt => {
+                self.focus = FocusTarget::BotPrompt;
+            }
+            HitTarget::PickBotBackend(backend) => {
+                if let Some(modal) = self.bot_modal.as_mut() {
+                    modal.backend = backend;
+                }
+            }
+            HitTarget::PickBotFolder => {
+                self.pending_folder = Some(FolderPurpose::BotWorkspace);
+                ctx.actions.pick_folder = true;
+            }
+            HitTarget::ConfirmCreateBot => {
+                self.confirm_create_bot(ctx);
+            }
+            HitTarget::DeleteBot(bot_id) => {
+                self.bot_menu = None;
+                self.bot_records.retain(|b| b.id != bot_id);
+                self.bots.retain(|b| b.id != bot_id);
+                if self.active_bot_id.as_deref() == Some(bot_id.as_str()) {
+                    let next = self.bot_records.first().map(|b| b.id.clone());
+                    self.set_active_bot_id(next);
+                }
+                let _ = self
+                    .runtime
+                    .send(RuntimeCommand::SaveBots(self.bot_records.clone()));
+            }
+            HitTarget::AddBotSession(bot_id) => {
+                self.bot_menu = None;
+                self.set_active_bot_id(Some(bot_id.clone()));
+                let Some(rec) = self.bot_records.iter().find(|b| b.id == bot_id) else {
+                    return;
+                };
+                let paths = ensure_bot_workspace(&self.active_bots_root(), rec);
+                let system_prompt = build_bot_context_with_workspaces(
+                    &paths,
+                    &rec.system_prompt,
+                    None,
+                    rec.memory_enabled,
+                    Some(&self.snapshot),
+                );
+                let backend_key = rec.backend.key().to_owned();
+                if let Some(bot) = self.bots.iter_mut().find(|b| b.id == bot_id) {
+                    bot.collapsed = false;
+                }
+                self.bots_collapsed = false;
+                self.view = MainView::Session;
+                self.focus = FocusTarget::None;
+                self.exit_review_or_editor(ctx);
+                let path = paths.working_dir;
+                self.selected_worktree = Some(path.clone());
+                ctx.actions.agent_action = Some(ShellAgentAction::NewSession {
+                    bot_id: Some(bot_id),
+                    restore: self.take_saved_tabs(&path),
+                    path: path.clone(),
+                    backend_key,
+                    system_prompt,
+                });
+                self.send_cmd(
+                    RuntimeCommand::LoadDiffFiles {
+                        root: path,
+                        base_ref: None,
+                    },
+                    ctx,
+                );
+            }
+            HitTarget::ToggleBot(bot_id) => {
+                self.bot_menu = None;
+                if let Some(bot) = self.bots.iter_mut().find(|b| b.id == bot_id) {
+                    bot.collapsed = !bot.collapsed;
+                }
+            }
+            HitTarget::OpenDispatchBot { bot_id, worktree } => {
+                self.bot_menu = None;
+                self.set_active_bot_id(Some(bot_id.clone()));
+                let sessions = self.build_display_sessions(ctx.agent_sessions);
+                let hit = resolve_dispatch_source_tab(
+                    self.dispatch_source_tabs.get(&worktree),
+                    &bot_id,
+                    &sessions,
+                )
+                .map(|s| HitTarget::SelectAgentSession {
+                    worktree: s.worktree.clone(),
+                    backend_key: s.backend_key.to_owned(),
+                    session_id: s.id.clone(),
+                })
+                .unwrap_or(HitTarget::OpenBot(bot_id));
+                self.handle_hit(hit, ctx);
+            }
+            HitTarget::OpenBot(bot_id) => {
+                self.bot_menu = None;
+                self.set_active_bot_id(Some(bot_id.clone()));
+                let sessions = self.build_display_sessions(ctx.agent_sessions);
+                if let Some(s) = pick_preferred_session(
+                    sessions
+                        .iter()
+                        .filter(|s| s.bot_id.as_ref() == Some(&bot_id)),
+                ) {
+                    self.handle_hit(
+                        HitTarget::SelectAgentSession {
+                            worktree: s.worktree.clone(),
+                            backend_key: s.backend_key.to_owned(),
+                            session_id: s.id.clone(),
+                        },
+                        ctx,
+                    );
+                    return;
+                }
+                if let Some(rec) = self.bot_records.iter().find(|b| b.id == bot_id) {
+                    let paths = ensure_bot_workspace(&self.active_bots_root(), rec);
+                    let path = paths.working_dir;
+                    let backend_key = rec.backend.key().to_owned();
+                    if let Some(bot) = self.bots.iter_mut().find(|b| b.id == bot_id) {
+                        bot.collapsed = false;
+                    }
+                    self.bots_collapsed = false;
+                    self.selected_worktree = Some(path.clone());
+                    self.view = MainView::Session;
+                    self.focus = FocusTarget::None;
+                    self.exit_review_or_editor(ctx);
+                    let tabs = self.take_saved_tabs(&path);
+                    ctx.actions.agent_action = Some(if !tabs.is_empty() {
+                        ShellAgentAction::RestoreTabs {
+                            path: path.clone(),
+                            tabs,
+                        }
+                    } else {
+                        ShellAgentAction::OpenWorktree {
+                            path: path.clone(),
+                            backend_key: Some(backend_key),
+                            system_prompt: None,
+                        }
+                    });
+                    self.send_cmd(
+                        RuntimeCommand::LoadDiffFiles {
+                            root: path,
+                            base_ref: None,
+                        },
+                        ctx,
+                    );
+                }
+            }
+            HitTarget::ToggleProjectsSection => {
+                self.projects_collapsed = !self.projects_collapsed;
+            }
+            HitTarget::NewSessionInProject(root) => {
+                self.selected_project = Some(root.clone());
+                self.selected_worktree = Some(root.clone());
+                self.view = MainView::Session;
+                self.send_cmd(
+                    RuntimeCommand::StartSession {
+                        backend: self.backend,
+                        project_root: root.clone(),
+                        worktree_path: root,
+                        title: None,
+                    },
+                    ctx,
+                );
+                self.focus = FocusTarget::Composer;
+            }
+            HitTarget::ToggleWorktreeClientPicker(repo, wt) => {
+                self.client_picker_open = false;
+                self.wt_menu_project = None;
+                self.bot_menu = None;
+                let target = (repo, wt);
+                if self.wt_client_picker.as_ref() == Some(&target) {
+                    self.wt_client_picker = None;
+                } else {
+                    self.wt_client_picker = Some(target);
+                }
+            }
+            HitTarget::NewSessionInWorktreeWithBackend {
+                repo,
+                worktree,
+                backend,
+            } => {
+                self.wt_client_picker = None;
+                self.client_picker_open = false;
+                self.wt_menu_project = None;
+                self.backend = backend;
+                if self.selected_worktree.as_ref() != Some(&worktree) {
+                    self.selected_diff_file = None;
+                    self.diff_scroll = 0.0;
+                }
+                self.selected_project = Some(repo.clone());
+                self.selected_worktree = Some(worktree.clone());
+                self.ensure_visible_worktree(&repo, &worktree);
+                self.save_visible_worktrees(&repo);
+                self.save_ui_prefs();
+                self.view = MainView::Session;
+                self.focus = FocusTarget::None;
+                self.exit_review_or_editor(ctx);
+                ctx.actions.agent_action = Some(ShellAgentAction::NewSession {
+                    bot_id: None,
+                    restore: self.take_saved_tabs(&worktree),
+                    path: worktree.clone(),
+                    backend_key: backend.key().to_owned(),
+                    system_prompt: None,
+                });
+                self.send_cmd(
+                    RuntimeCommand::LoadDiffFiles {
+                        root: worktree,
+                        base_ref: None,
+                    },
+                    ctx,
+                );
+            }
+            HitTarget::ToggleClientPicker => {
+                self.client_picker_open = !self.client_picker_open;
+                self.wt_client_picker = None;
+                self.wt_menu_project = None;
+            }
+            HitTarget::NewSessionWithBackend(backend) => {
+                self.client_picker_open = false;
+                self.wt_client_picker = None;
+                self.backend = backend;
+                let Some(project_root) = self.selected_project.clone() else {
+                    ctx.actions
+                        .notices
+                        .push("请先点击项目右侧 + 添加项目".to_owned());
+                    return;
+                };
+                let worktree_path = self
+                    .selected_worktree
+                    .clone()
+                    .unwrap_or_else(|| project_root.clone());
+                self.ensure_visible_worktree(&project_root, &worktree_path);
+                self.save_visible_worktrees(&project_root);
+                self.view = MainView::Session;
+                self.focus = FocusTarget::None;
+                self.exit_review_or_editor(ctx);
+                ctx.actions.agent_action = Some(ShellAgentAction::NewSession {
+                    bot_id: None,
+                    restore: self.take_saved_tabs(&worktree_path),
+                    path: worktree_path,
+                    backend_key: backend.key().to_owned(),
+                    system_prompt: None,
+                });
+            }
+            HitTarget::ClosePopovers => {
+                self.client_picker_open = false;
+                self.wt_client_picker = None;
+                self.wt_menu_project = None;
+            }
+            HitTarget::ToggleWorktreeMenu(repo) => {
+                self.client_picker_open = false;
+                self.wt_client_picker = None;
+                if self.wt_menu_project.as_ref() == Some(&repo) {
+                    self.wt_menu_project = None;
+                } else {
+                    self.wt_menu_project = Some(repo.clone());
+                    self.send_cmd(RuntimeCommand::ListWorktrees { repo }, ctx);
+                }
+            }
+            HitTarget::ToggleWorktreeVisibility(repo, wt) => {
+                let list = self
+                    .visible_worktrees
+                    .entry(repo.clone())
+                    .or_insert_with(|| vec![repo.clone()]);
+                if let Some(pos) = list.iter().position(|p| p == &wt) {
+                    list.remove(pos);
+                } else {
+                    list.push(wt);
+                }
+                self.save_visible_worktrees(&repo);
+            }
+            HitTarget::ToggleWorktreeSessions(wt_path) => {
+                if self
+                    .expanded_worktrees
+                    .iter()
+                    .any(|p| draw::same_path(p, &wt_path))
+                {
+                    self.expanded_worktrees
+                        .retain(|p| !draw::same_path(p, &wt_path));
+                } else {
+                    self.expanded_worktrees.insert(wt_path);
+                }
+            }
+            HitTarget::ToggleWorktreeInput(repo) => {
+                if self.wt_input_project.as_ref() == Some(&repo) {
+                    self.wt_input_project = None;
+                    self.focus = FocusTarget::None;
+                } else {
+                    self.collapsed_projects.remove(&repo);
+                    self.selected_project = Some(repo.clone());
+                    self.wt_input_project = Some(repo);
+                    self.focus = FocusTarget::WorktreeBranch;
+                    ctx.actions.agent_action = Some(ShellAgentAction::Blur);
+                }
+            }
+            HitTarget::ToggleIpc => {
+                if self.external_daemon {
+                    ctx.actions
+                        .notices
+                        .push("当前连接独立 winc-aded 守护进程".to_owned());
+                } else {
+                    self.ipc_enabled = !self.ipc_enabled;
+                    if self.ipc_enabled {
+                        self.start_embedded_ipc();
+                        if self.embedded_ipc.is_some() {
+                            ctx.actions
+                                .notices
+                                .push("已开启内嵌派工 IPC 监听".to_owned());
+                        } else {
+                            ctx.actions.notices.push("内嵌派工 IPC 启动失败".to_owned());
+                        }
+                    } else {
+                        self.embedded_ipc = None;
+                        ctx.actions
+                            .notices
+                            .push("已关闭内嵌派工 IPC 监听".to_owned());
+                    }
+                    self.save_ui_prefs();
+                }
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::ToggleDiff => {
+                if self.diff_open {
+                    self.diff_open = false;
+                    self.right_mode = RightPaneMode::Tools;
+                } else {
+                    self.diff_open = true;
+                    self.right_mode = RightPaneMode::Tools;
+                }
+                self.save_ui_prefs();
+                if self.diff_open
+                    && let Some(root) = self
+                        .selected_worktree
+                        .clone()
+                        .or_else(|| self.selected_project.clone())
+                {
+                    self.send_cmd(
+                        RuntimeCommand::LoadDiffFiles {
+                            root,
+                            base_ref: None,
+                        },
+                        ctx,
+                    );
+                }
+            }
+            HitTarget::CloseReview => {
+                self.exit_review_or_editor(ctx);
+            }
+            HitTarget::ToggleBotPanel => {
+                if self.right_mode == RightPaneMode::BotPanel && self.diff_open {
+                    self.right_mode = RightPaneMode::Tools;
+                } else {
+                    self.diff_open = true;
+                    self.right_mode = RightPaneMode::BotPanel;
+                    self.ensure_active_bot_id();
+                    if self.bot_panel_tab == BotPanelTab::Files && self.bot_file_preview.is_none() {
+                        self.refresh_bot_home_files_cache();
+                    }
+                }
+                self.sync_layout_rects();
+                self.save_ui_prefs();
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::SelectToolsView(view) => {
+                select_right_tab(
+                    &mut self.right_mode,
+                    &mut self.diff_open,
+                    Some(view),
+                    ctx.actions,
+                );
+                self.sync_layout_rects();
+                self.save_ui_prefs();
+            }
+            HitTarget::OpenBotPanel(bot_id) => {
+                self.bot_menu = None;
+                self.set_active_bot_id(Some(bot_id));
+                self.diff_open = true;
+                self.right_mode = RightPaneMode::BotPanel;
+                if self.bot_panel_tab == BotPanelTab::Files {
+                    self.refresh_bot_home_files_cache();
+                }
+                self.sync_layout_rects();
+                self.save_ui_prefs();
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::SelectBotPanelTab(tab) => {
+                if self.bot_panel_tab != tab {
+                    self.bot_panel_tab = tab;
+                    self.bot_panel_scroll = 0.0;
+                    self.bot_item_inline_action = None;
+                    if tab == BotPanelTab::Files && self.bot_file_preview.is_none() {
+                        self.refresh_bot_home_files_cache();
+                    }
+                }
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::CloseBotPanel => {
+                self.right_mode = RightPaneMode::Tools;
+                self.sync_layout_rects();
+                self.save_ui_prefs();
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::SelectBotPanelBot(bot_id) => {
+                self.set_active_bot_id(Some(bot_id));
+                if self.bot_panel_tab == BotPanelTab::Files {
+                    self.refresh_bot_home_files_cache();
+                }
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::ToggleBotItemSectionDone => {
+                self.bot_panel_show_done = !self.bot_panel_show_done;
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::ToggleBotItemActionComplete(id) => {
+                if matches!(
+                    self.bot_item_inline_action.as_ref(),
+                    Some(BotItemInlineAction::Complete(cur)) if cur == &id
+                ) {
+                    self.bot_item_inline_action = None;
+                } else {
+                    self.bot_item_inline_action = Some(BotItemInlineAction::Complete(id));
+                }
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::ToggleBotItemActionReassign(id) => {
+                if matches!(
+                    self.bot_item_inline_action.as_ref(),
+                    Some(BotItemInlineAction::Reassign(cur)) if cur == &id
+                ) {
+                    self.bot_item_inline_action = None;
+                } else {
+                    self.bot_item_inline_action = Some(BotItemInlineAction::Reassign(id));
+                }
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::CompleteBotItem {
+                id,
+                verdict,
+                expected_version,
+            } => {
+                self.bot_item_inline_action = None;
+                self.send_cmd(
+                    RuntimeCommand::CompleteBotItem {
+                        id,
+                        verdict,
+                        note: "completed in bot panel".to_owned(),
+                        expected_version,
+                    },
+                    ctx,
+                );
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::ReassignBotItem {
+                id,
+                to_bot,
+                expected_version,
+            } => {
+                self.bot_item_inline_action = None;
+                self.send_cmd(
+                    RuntimeCommand::ReassignBotItem {
+                        id,
+                        to_bot,
+                        note: Some("reassigned in bot panel".to_owned()),
+                        expected_version,
+                    },
+                    ctx,
+                );
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::JumpBotItemWorktree(wt) => {
+                let repo = self
+                    .snapshot
+                    .worktrees
+                    .iter()
+                    .find_map(|(r, list)| list.iter().any(|w| w.path == wt).then(|| r.clone()))
+                    .or_else(|| {
+                        self.snapshot
+                            .projects
+                            .iter()
+                            .find(|p| wt.starts_with(&p.root))
+                            .map(|p| p.root.clone())
+                    })
+                    .unwrap_or_else(|| wt.clone());
+                self.handle_hit(HitTarget::SelectWorktree(repo, wt), ctx);
+            }
+            HitTarget::OpenBotFile(path) => {
+                self.bot_file_preview = None;
+                ctx.actions.open_file = Some((path, ShellFileOpenSource::Tools));
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::CloseBotFilePreview => {
+                self.bot_file_preview = None;
+                self.bot_panel_scroll = 0.0;
+                if self.bot_panel_tab == BotPanelTab::Files {
+                    self.refresh_bot_home_files_cache();
+                }
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::CancelDispatch(dispatch_id) => {
+                let can_cancel = self.snapshot.dispatches.iter().any(|d| {
+                    d.id == dispatch_id
+                        && matches!(d.status, DispatchStatus::Queued | DispatchStatus::Running)
+                });
+                if can_cancel {
+                    self.send_cmd(
+                        RuntimeCommand::UpdateDispatchStatus {
+                            dispatch_id,
+                            status: DispatchStatus::Failed,
+                            summary: Some("cancelled in bot panel".to_owned()),
+                            error_code: Some("cancelled".to_owned()),
+                            retry_at: None,
+                            provider_session_id: None,
+                        },
+                        ctx,
+                    );
+                }
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::RetryDispatch(dispatch_id) => {
+                let req = self
+                    .snapshot
+                    .dispatches
+                    .iter()
+                    .find(|d| d.id == dispatch_id && d.status == DispatchStatus::Failed)
+                    .map(|d| DispatchRequest {
+                        repo: d.repo.clone(),
+                        branch: d.branch.clone(),
+                        base_ref: d.base_ref.clone(),
+                        worktree_path: Some(d.worktree.clone()),
+                        backend: d.backend,
+                        brief: d.brief.clone(),
+                        from_bot: d.from_bot.clone(),
+                        model: d.model.clone(),
+                        effort: d.effort.clone(),
+                        permissions: d.permissions.clone(),
+                        fallback_backends: d.fallback_backends.clone(),
+                    });
+                if let Some(req) = req {
+                    self.send_cmd(RuntimeCommand::DispatchTask(req), ctx);
+                }
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::OpenBotFolder(bot_id) => {
+                self.bot_menu = None;
+                if let Some(rec) = self.bot_records.iter().find(|b| b.id == bot_id) {
+                    let paths = ensure_bot_workspace(&self.active_bots_root(), rec);
+                    open_dir_in_os(&paths.home_dir);
+                }
+            }
+            HitTarget::OpenSettings => {
+                ctx.actions.open_settings = true;
+            }
+            HitTarget::ToggleEditorLock => {
+                ctx.actions.toggle_editor_lock = true;
+            }
+            HitTarget::ToggleGitBranchPicker => {
+                self.client_picker_open = false;
+                self.wt_client_picker = None;
+                self.wt_menu_project = None;
+                self.bot_menu = None;
+                ctx.actions.toggle_git_branch_picker = self.last_git_branch_rect;
+            }
+            HitTarget::ToggleGitPanel => {
+                self.client_picker_open = false;
+                self.wt_client_picker = None;
+                self.wt_menu_project = None;
+                self.bot_menu = None;
+                self.quota_popover_open = false;
+                ctx.actions.toggle_git_panel = true;
+            }
+            HitTarget::ToggleQuotaPopover => {
+                self.client_picker_open = false;
+                self.wt_client_picker = None;
+                self.wt_menu_project = None;
+                self.bot_menu = None;
+                self.quota_popover_open = !self.quota_popover_open;
+                if self.quota_popover_open {
+                    self.maybe_spawn_agy_quota_probe(ctx.agent_sessions, false);
+                    self.maybe_spawn_codex_quota_probe(ctx.agent_quotas, false);
+                }
+            }
+            HitTarget::CloseQuotaPopover => {
+                self.quota_popover_open = false;
+            }
+            HitTarget::RefreshAgentQuotas => {
+                self.maybe_spawn_agy_quota_probe(ctx.agent_sessions, true);
+                self.maybe_spawn_codex_quota_probe(ctx.agent_quotas, true);
+            }
+            HitTarget::ConsumeOverlay => {}
+            HitTarget::SelectView(view) => {
+                let next = if view == MainView::Inbox && self.view == MainView::Inbox {
+                    MainView::Session
+                } else {
+                    view
+                };
+                self.view = next;
+                self.main_scroll = 0.0;
+                if next == MainView::Inbox {
+                    ctx.actions.agent_action = Some(ShellAgentAction::Hide);
+                } else if let Some(wt) = self.selected_worktree.clone() {
+                    self.exit_review_or_editor(ctx);
+                    ctx.actions.agent_action = Some(self.open_or_restore_worktree(wt));
+                }
+            }
+            HitTarget::ToggleProject(root) => {
+                if self.collapsed_projects.contains(&root) {
+                    self.collapsed_projects.remove(&root);
+                    self.selected_project = Some(root.clone());
+                    self.selected_worktree = Some(root.clone());
+                    self.selected_diff_file = None;
+                    self.pending_remove = None;
+                    self.send_cmd(RuntimeCommand::ListWorktrees { repo: root.clone() }, ctx);
+                    self.send_cmd(
+                        RuntimeCommand::LoadDiffFiles {
+                            root,
+                            base_ref: None,
+                        },
+                        ctx,
+                    );
+                } else {
+                    self.collapsed_projects.insert(root.clone());
+                    if self.wt_input_project.as_ref() == Some(&root) {
+                        self.wt_input_project = None;
+                    }
+                }
+            }
+            HitTarget::RefreshWorktrees(repo) => {
+                self.send_cmd(RuntimeCommand::ListWorktrees { repo }, ctx);
+            }
+            HitTarget::FocusWorktreeInput => {
+                self.focus = FocusTarget::WorktreeBranch;
+            }
+            HitTarget::CreateWorktree(repo) => {
+                let branch = self.wt_branch.text().trim().to_owned();
+                if branch.is_empty() {
+                    ctx.actions
+                        .notices
+                        .push("Enter a branch name before clicking +WT".to_owned());
+                    self.focus = FocusTarget::WorktreeBranch;
+                    return;
+                }
+                self.wt_branch.set_text("");
+                self.wt_input_project = None;
+                self.focus = FocusTarget::None;
+                self.send_cmd(
+                    RuntimeCommand::CreateWorktree {
+                        repo,
+                        branch,
+                        base_ref: None,
+                        create_branch: true,
+                        root_override: None,
+                        copy_ignored: Vec::new(),
+                    },
+                    ctx,
+                );
+            }
+            HitTarget::SelectWorktree(repo, path) => {
+                self.wt_menu_project = None;
+                self.wt_client_picker = None;
+                self.client_picker_open = false;
+                self.selected_project = Some(repo.clone());
+                self.selected_worktree = Some(path.clone());
+                self.temp_wt_last_interaction.insert(path.clone(), now_secs());
+                self.selected_diff_file = None;
+                self.diff_scroll = 0.0;
+                self.ensure_visible_worktree(&repo, &path);
+                self.save_visible_worktrees(&repo);
+                self.save_ui_prefs();
+                self.view = MainView::Session;
+                self.focus = FocusTarget::None;
+                self.exit_review_or_editor(ctx);
+                let sessions = self.build_display_sessions(ctx.agent_sessions);
+                if sessions
+                    .iter()
+                    .any(|s| s.worktree == path && s.bot_id.is_some())
+                    && let Some(s) = pick_preferred_session(
+                        sessions
+                            .iter()
+                            .filter(|s| s.worktree == path && s.bot_id.is_none()),
+                    )
+                {
+                    self.handle_hit(
+                        HitTarget::SelectAgentSession {
+                            worktree: path.clone(),
+                            backend_key: s.backend_key.to_owned(),
+                            session_id: s.id.clone(),
+                        },
+                        ctx,
+                    );
+                    return;
+                }
+                ctx.actions.agent_action = Some(self.open_or_restore_worktree(path.clone()));
+                self.send_cmd(
+                    RuntimeCommand::LoadDiffFiles {
+                        root: path,
+                        base_ref: None,
+                    },
+                    ctx,
+                );
+            }
+            HitTarget::RequestRemoveWorktree(repo, path) => {
+                self.pending_remove = Some(PendingWorktreeRemoval {
+                    repo: repo.clone(),
+                    path: path.clone(),
+                    check: None,
+                });
+                self.send_cmd(RuntimeCommand::CheckWorktree { repo, path }, ctx);
+            }
+            HitTarget::ConfirmRemoveWorktree { repo, path, force } => {
+                self.pending_remove = None;
+                self.send_cmd(RuntimeCommand::RemoveWorktree { repo, path, force }, ctx);
+            }
+            HitTarget::CancelRemoveWorktree => {
+                self.pending_remove = None;
+            }
+            HitTarget::SelectSession(session_id) => {
+                self.wt_client_picker = None;
+                self.client_picker_open = false;
+                let mut open_wt = None;
+                if let Some(s) = self.snapshot.sessions.iter().find(|s| s.id == session_id) {
+                    self.selected_project = Some(s.project_root.clone());
+                    self.selected_worktree = Some(s.worktree_path.clone());
+                    open_wt = Some((s.worktree_path.clone(), s.backend.key().to_owned()));
+                }
+                self.view = MainView::Session;
+                self.main_scroll = 0.0;
+                self.focus = FocusTarget::None;
+                if let Some((path, key)) = open_wt {
+                    ctx.actions.agent_action = Some(ShellAgentAction::OpenWorktree {
+                        path,
+                        backend_key: Some(key),
+                        system_prompt: None,
+                    });
+                }
+                self.send_cmd(RuntimeCommand::ResumeSession { session_id }, ctx);
+            }
+            HitTarget::CloseSession(session_id) => {
+                // 若正在关闭当前激活会话，先切换焦点，并通知运行时移除并持久化保存。
+                self.send_cmd(RuntimeCommand::CloseSession { session_id }, ctx);
+            }
+            HitTarget::SelectAgentSession {
+                worktree,
+                backend_key,
+                session_id,
+            } => {
+                self.wt_client_picker = None;
+                self.client_picker_open = false;
+                if let Some(bot_id) = ctx
+                    .agent_sessions
+                    .iter()
+                    .find(|s| {
+                        s.worktree == worktree
+                            && s.backend_key == backend_key
+                            && s.id == session_id
+                    })
+                    .and_then(|s| s.bot_id.clone())
+                {
+                    self.set_active_bot_id(Some(bot_id));
+                }
+                self.selected_worktree = Some(worktree.clone());
+                self.temp_wt_last_interaction
+                    .insert(worktree.clone(), now_secs());
+                self.view = MainView::Session;
+                self.focus = FocusTarget::None;
+                self.exit_review_or_editor(ctx);
+                if !self.restored_worktrees.contains(&worktree) {
+                    for tab in &mut self.saved_agent_tabs {
+                        if tab.worktree == worktree {
+                            tab.active =
+                                tab.session_id == session_id && tab.backend.key() == backend_key;
+                        }
+                    }
+                    self.save_agent_tabs_if_dirty();
+                    ctx.actions.agent_action =
+                        Some(self.open_or_restore_worktree(worktree.clone()));
+                } else {
+                    ctx.actions.agent_action = Some(ShellAgentAction::OpenSession {
+                        path: worktree.clone(),
+                        backend_key,
+                        session_id,
+                    });
+                }
+                self.send_cmd(
+                    RuntimeCommand::LoadDiffFiles {
+                        root: worktree,
+                        base_ref: None,
+                    },
+                    ctx,
+                );
+            }
+            HitTarget::CloseAgentSession {
+                worktree,
+                backend_key,
+                session_id,
+            } => {
+                let prev_len = self.saved_agent_tabs.len();
+                self.saved_agent_tabs.retain(|t| {
+                    !(t.worktree == worktree
+                        && t.backend.key() == backend_key
+                        && t.session_id == session_id)
+                });
+                if self.saved_agent_tabs.len() != prev_len {
+                    self.save_agent_tabs_if_dirty();
+                }
+                ctx.actions.agent_action = Some(ShellAgentAction::CloseSession {
+                    path: worktree,
+                    backend_key,
+                    session_id,
+                });
+            }
+            HitTarget::Composer => {
+                self.focus = FocusTarget::Composer;
+            }
+            HitTarget::SendPrompt => {
+                self.submit_composer(ctx);
+            }
+            HitTarget::StopTurn => {
+                if let Some(session_id) = self.snapshot.active_session.clone() {
+                    self.send_cmd(RuntimeCommand::StopTurn { session_id }, ctx);
+                }
+            }
+            HitTarget::RespondApproval {
+                approval_id,
+                decision,
+            } => {
+                self.send_cmd(
+                    RuntimeCommand::RespondApproval {
+                        approval_id,
+                        decision,
+                    },
+                    ctx,
+                );
+            }
+            HitTarget::AcceptElicitation(elicitation_id) => {
+                self.send_cmd(
+                    RuntimeCommand::RespondElicitation {
+                        elicitation_id,
+                        response: ElicitationResponse::Accept(Vec::new()),
+                    },
+                    ctx,
+                );
+            }
+            HitTarget::DeclineElicitation(elicitation_id) => {
+                self.send_cmd(
+                    RuntimeCommand::RespondElicitation {
+                        elicitation_id,
+                        response: ElicitationResponse::Decline,
+                    },
+                    ctx,
+                );
+            }
+            HitTarget::ToggleInboxFilter => {
+                self.inbox_unread_only = !self.inbox_unread_only;
+                self.main_scroll = 0.0;
+            }
+            HitTarget::InboxJumpSession(session_id) => {
+                self.view = MainView::Session;
+                self.main_scroll = 0.0;
+                self.send_cmd(
+                    RuntimeCommand::SelectSession {
+                        session_id: Some(session_id),
+                    },
+                    ctx,
+                );
+            }
+            HitTarget::InboxMarkRead(id) => {
+                self.send_cmd(RuntimeCommand::MarkInboxRead { id }, ctx);
+            }
+            HitTarget::InboxMarkAllRead => {
+                for id in collect_unread_inbox_ids(&self.snapshot.inbox) {
+                    self.send_cmd(RuntimeCommand::MarkInboxRead { id }, ctx);
+                }
+            }
+            HitTarget::InboxArchive(id) => {
+                self.send_cmd(RuntimeCommand::ArchiveInboxItem { id }, ctx);
+            }
+            HitTarget::RefreshDiff => {
+                if let Some(root) = self
+                    .selected_worktree
+                    .clone()
+                    .or_else(|| self.selected_project.clone())
+                {
+                    self.send_cmd(
+                        RuntimeCommand::LoadDiffFiles {
+                            root,
+                            base_ref: None,
+                        },
+                        ctx,
+                    );
+                }
+            }
+            HitTarget::SelectDiffFile(path) => {
+                self.selected_diff_file = Some(path.clone());
+                self.diff_scroll = 0.0;
+                if let Some(root) = self
+                    .selected_worktree
+                    .clone()
+                    .or_else(|| self.selected_project.clone())
+                {
+                    self.send_cmd(
+                        RuntimeCommand::LoadFileDiff {
+                            root,
+                            path,
+                            base_ref: None,
+                        },
+                        ctx,
+                    );
+                }
+            }
+        }
+        ctx.actions.request_redraw = true;
+    }
+
+    fn submit_composer(&mut self, ctx: &mut HostContext<'_>) {
+        let text = self.composer.text().trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let Some(session_id) = self.snapshot.active_session.clone() else {
+            ctx.actions
+                .notices
+                .push("Start or select a session first".to_owned());
+            return;
+        };
+        self.composer.set_text("");
+        self.send_cmd(
+            RuntimeCommand::SendPrompt {
+                session_id,
+                text,
+                model: None,
+                effort: None,
+                permissions: PermissionMode::default(),
+                plan_mode: false,
+            },
+            ctx,
+        );
+    }
+
+    fn confirm_create_bot(&mut self, ctx: &mut HostContext<'_>) {
+        let Some(draft) = self.bot_modal.take() else {
+            return;
+        };
+        let raw_name = draft.name.text().trim().to_owned();
+        let name = if raw_name.is_empty() {
+            "小秘书".to_owned()
+        } else {
+            raw_name
+        };
+        self.bot_sync_dirty = true;
+        let _ = self.bot_sync_timer.send(Duration::from_secs(5));
+        let root = self.active_bots_root();
+        if let Some(edit_id) = draft.editing_bot_id {
+            if let Some(rec) = self.bot_records.iter_mut().find(|b| b.id == edit_id) {
+                rec.name = name;
+                rec.avatar = draft.avatar;
+                rec.color = draft.color;
+                rec.backend = draft.backend;
+                rec.workspace_dir = draft.workspace_dir;
+                rec.system_prompt = draft.prompt.text().trim().to_owned();
+                rec.memory_enabled = draft.memory_enabled;
+                let _ = ensure_bot_workspace(&root, rec);
+                let updated = bot_entry_from_record(rec);
+                if let Some(entry) = self.bots.iter_mut().find(|b| b.id == edit_id) {
+                    let prev_collapsed = entry.collapsed;
+                    *entry = updated;
+                    entry.collapsed = prev_collapsed;
+                }
+            }
+            self.pending_folder = None;
+            self.focus = FocusTarget::None;
+            let _ = self
+                .runtime
+                .send(RuntimeCommand::SaveBots(self.bot_records.clone()));
+            ctx.actions.request_redraw = true;
+            return;
+        }
+        let id_num = self.next_bot_seq;
+        self.next_bot_seq += 1;
+        let now = now_secs();
+        let bot_id = format!("bot-{id_num}");
+        let rec = BotRecord {
+            id: bot_id.clone(),
+            name,
+            avatar: draft.avatar,
+            color: draft.color,
+            backend: draft.backend,
+            workspace_dir: draft.workspace_dir,
+            system_prompt: draft.prompt.text().trim().to_owned(),
+            memory_enabled: draft.memory_enabled,
+            sessions: Vec::new(),
+            created_at: now,
+        };
+        self.bots.push(bot_entry_from_record(&rec));
+        self.bot_records.push(rec);
+        self.bots_collapsed = false;
+        self.pending_folder = None;
+        self.view = MainView::Session;
+        self.focus = FocusTarget::None;
+        let _ = self
+            .runtime
+            .send(RuntimeCommand::SaveBots(self.bot_records.clone()));
+        self.handle_hit(HitTarget::AddBotSession(bot_id), ctx);
+        ctx.actions.request_redraw = true;
+    }
+
+    fn active_field_mut(&mut self) -> Option<&mut TextField> {
+        match self.focus {
+            FocusTarget::Search => Some(&mut self.search),
+            FocusTarget::Composer => Some(&mut self.composer),
+            FocusTarget::WorktreeBranch => Some(&mut self.wt_branch),
+            FocusTarget::BotSyncUrl => self.bot_sync_modal.as_mut().map(|m| &mut m.url),
+            FocusTarget::BotName => self.bot_modal.as_mut().map(|m| &mut m.name),
+            FocusTarget::BotPrompt => self.bot_modal.as_mut().map(|m| &mut m.prompt),
+            FocusTarget::None => None,
+        }
+    }
+
+    fn handle_key_event(
+        &mut self,
+        event: &winit::event::KeyEvent,
+        ctx: &mut HostContext<'_>,
+    ) -> EventFlow {
+        if event.state != ElementState::Pressed {
+            return if self.bot_sync_modal.is_some() {
+                EventFlow::Handled
+            } else {
+                EventFlow::PassToHost
+            };
+        }
+        if self.bot_sync_modal.is_some() {
+            match event.logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    self.handle_hit(HitTarget::BotSyncCancel, ctx);
+                    ctx.actions.request_redraw = true;
+                    return EventFlow::Handled;
+                }
+                Key::Named(NamedKey::Enter) => {
+                    self.save_bot_sync_modal();
+                    ctx.actions.request_redraw = true;
+                    return EventFlow::Handled;
+                }
+                _ => {}
+            }
+        }
+        let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
+        let shift = self.modifiers.shift_key();
+
+        if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+            if self.focus != FocusTarget::None {
+                if self.focus == FocusTarget::WorktreeBranch {
+                    self.wt_input_project = None;
+                } else if self.focus == FocusTarget::Search
+                    && self.search.text().trim().is_empty()
+                {
+                    self.search_open = false;
+                }
+                self.focus = FocusTarget::None;
+                self.ime_preedit = None;
+                ctx.actions.request_redraw = true;
+                return EventFlow::Handled;
+            }
+            if self.client_picker_open
+                || self.wt_client_picker.is_some()
+                || self.wt_menu_project.is_some()
+            {
+                self.client_picker_open = false;
+                self.wt_client_picker = None;
+                self.wt_menu_project = None;
+                ctx.actions.request_redraw = true;
+                return EventFlow::Handled;
+            }
+            if self.bot_menu.is_some() {
+                self.bot_menu = None;
+                ctx.actions.request_redraw = true;
+                return EventFlow::Handled;
+            }
+            if self.bot_modal.is_some() {
+                self.bot_modal = None;
+                self.pending_folder = None;
+                self.focus = FocusTarget::None;
+                ctx.actions.request_redraw = true;
+                return EventFlow::Handled;
+            }
+            if self.pending_remove.is_some() {
+                self.pending_remove = None;
+                ctx.actions.request_redraw = true;
+                return EventFlow::Handled;
+            }
+            return EventFlow::PassToHost;
+        }
+
+        if self.focus == FocusTarget::None {
+            return EventFlow::PassToHost;
+        }
+
+        if ctrl && let Key::Character(c) = &event.logical_key {
+            match c.as_str().to_ascii_lowercase().as_str() {
+                "a" => {
+                    if let Some(field) = self.active_field_mut() {
+                        field.select_all();
+                        ctx.actions.request_redraw = true;
+                        return EventFlow::Handled;
+                    }
+                }
+                "c" => {
+                    if let Some(field) = self.active_field_mut() {
+                        let selected = field.selected_text().to_owned();
+                        if !selected.is_empty() {
+                            ctx.clipboard.set_text(selected);
+                        }
+                        return EventFlow::Handled;
+                    }
+                }
+                "v" => {
+                    if let Some(pasted) = ctx.clipboard.get_text()
+                        && let Some(field) = self.active_field_mut()
+                    {
+                        field.insert(&pasted);
+                        ctx.actions.request_redraw = true;
+                        return EventFlow::Handled;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        match &event.logical_key {
+            Key::Named(NamedKey::Enter) => {
+                if self.focus == FocusTarget::BotName {
+                    self.confirm_create_bot(ctx);
+                    return EventFlow::Handled;
+                }
+                if self.focus == FocusTarget::BotPrompt {
+                    if ctrl {
+                        self.confirm_create_bot(ctx);
+                    } else if let Some(modal) = self.bot_modal.as_mut() {
+                        modal.prompt.insert("\n");
+                        ctx.actions.request_redraw = true;
+                    }
+                    return EventFlow::Handled;
+                }
+                if self.focus == FocusTarget::Composer {
+                    if shift {
+                        self.composer.insert("\n");
+                    } else {
+                        self.submit_composer(ctx);
+                    }
+                    ctx.actions.request_redraw = true;
+                    return EventFlow::Handled;
+                }
+                if self.focus == FocusTarget::WorktreeBranch
+                    && let Some(repo) = self.selected_project.clone()
+                {
+                    self.handle_hit(HitTarget::CreateWorktree(repo), ctx);
+                    return EventFlow::Handled;
+                }
+            }
+            Key::Named(NamedKey::Backspace) => {
+                if let Some(field) = self.active_field_mut() {
+                    field.delete(Unit::Char, false);
+                    ctx.actions.request_redraw = true;
+                    return EventFlow::Handled;
+                }
+            }
+            Key::Named(NamedKey::Delete) => {
+                if let Some(field) = self.active_field_mut() {
+                    field.delete(Unit::Char, true);
+                    ctx.actions.request_redraw = true;
+                    return EventFlow::Handled;
+                }
+            }
+            Key::Named(NamedKey::ArrowLeft) => {
+                if let Some(field) = self.active_field_mut() {
+                    field.move_caret(Unit::Char, false, shift);
+                    ctx.actions.request_redraw = true;
+                    return EventFlow::Handled;
+                }
+            }
+            Key::Named(NamedKey::ArrowRight) => {
+                if let Some(field) = self.active_field_mut() {
+                    field.move_caret(Unit::Char, true, shift);
+                    ctx.actions.request_redraw = true;
+                    return EventFlow::Handled;
+                }
+            }
+            Key::Named(NamedKey::Home) => {
+                if let Some(field) = self.active_field_mut() {
+                    field.move_caret(Unit::Line, false, shift);
+                    ctx.actions.request_redraw = true;
+                    return EventFlow::Handled;
+                }
+            }
+            Key::Named(NamedKey::End) => {
+                if let Some(field) = self.active_field_mut() {
+                    field.move_caret(Unit::Line, true, shift);
+                    ctx.actions.request_redraw = true;
+                    return EventFlow::Handled;
+                }
+            }
+            _ => {}
+        }
+
+        if !ctrl
+            && let Some(text) = event.text.as_deref()
+            && !text.is_empty()
+            && !text.chars().all(char::is_control)
+            && let Some(field) = self.active_field_mut()
+        {
+            field.insert(text);
+            ctx.actions.request_redraw = true;
+            return EventFlow::Handled;
+        }
+
+        if self.bot_sync_modal.is_some() {
+            EventFlow::Handled
+        } else {
+            EventFlow::PassToHost
+        }
+    }
+
+    fn handle_wheel(&mut self, delta: MouseScrollDelta, ctx: &mut HostContext<'_>) {
+        let dy = match delta {
+            MouseScrollDelta::LineDelta(_, y) => y * 36.0,
+            MouseScrollDelta::PixelDelta(pos) => (pos.y / self.scale_factor.max(1.0)) as f32,
+        };
+        let (x, y) = self.hover;
+        if let Some(diff) = self.last_layout.diff
+            && diff.contains(x, y)
+        {
+            if self.right_mode == RightPaneMode::BotPanel {
+                self.bot_panel_scroll =
+                    (self.bot_panel_scroll - dy).clamp(0.0, self.bot_panel_max_scroll);
+            } else {
+                self.diff_scroll = (self.diff_scroll - dy).clamp(0.0, self.diff_max_scroll);
+            }
+        } else if self.last_layout.nav.contains(x, y) {
+            self.nav_scroll = (self.nav_scroll - dy).clamp(0.0, self.nav_max_scroll);
+        } else if self.last_layout.main.contains(x, y) {
+            self.main_scroll = (self.main_scroll - dy).clamp(0.0, self.main_max_scroll);
+        }
+        ctx.actions.request_redraw = true;
+    }
+}
+
+// Keep tab selection independent of the window/runtime so all transitions share
+// the same open/redraw contract.
+fn select_right_tab(
+    mode: &mut RightPaneMode,
+    open: &mut bool,
+    view: Option<winc_app::shell::ShellToolsView>,
+    actions: &mut winc_app::shell::HostActions,
+) {
+    *mode = if view.is_some() {
+        RightPaneMode::Tools
+    } else {
+        RightPaneMode::BotPanel
+    };
+    *open = true;
+    actions.switch_tools_view = view;
+    actions.request_redraw = true;
+}
+
+impl ShellHost for WincAdeShell {
+    fn on_bot_tab_clicked(&mut self, ctx: &mut HostContext<'_>) {
+        select_right_tab(&mut self.right_mode, &mut self.diff_open, None, ctx.actions);
+        self.ensure_active_bot_id();
+        if self.bot_panel_tab == BotPanelTab::Files && self.bot_file_preview.is_none() {
+            self.refresh_bot_home_files_cache();
+        }
+        self.sync_layout_rects();
+        self.save_ui_prefs();
+    }
+
+    fn on_resumed(&mut self, ctx: &mut HostContext<'_>) {
+        self.maybe_auto_sync_bots();
+        self.scale_factor = ctx.scale_factor;
+        self.last_frame_bg = ctx.palette.frame_bg;
+        let (_redraw, notices) = self.pump_runtime(ctx);
+        ctx.actions.notices.extend(notices);
+        let repos: Vec<PathBuf> = self
+            .snapshot
+            .projects
+            .iter()
+            .map(|p| p.root.clone())
+            .collect();
+        for repo in repos {
+            self.send_cmd(RuntimeCommand::ListWorktrees { repo }, ctx);
+        }
+        if let Some(root) = self
+            .selected_worktree
+            .clone()
+            .or_else(|| self.selected_project.clone())
+        {
+            ctx.actions.agent_action = Some(self.open_or_restore_worktree(root.clone()));
+            self.send_cmd(
+                RuntimeCommand::LoadDiffFiles {
+                    root,
+                    base_ref: None,
+                },
+                ctx,
+            );
+        }
+        ctx.actions.request_redraw = true;
+    }
+
+    fn on_wake(&mut self, ctx: &mut HostContext<'_>) {
+        let sync_changed = self.drain_bot_sync();
+        let (mut redraw, notices) = self.pump_runtime(ctx);
+        redraw |= sync_changed;
+        let previous_status = self.bot_sync_status.clone();
+        self.maybe_auto_sync_bots();
+        redraw |= previous_status != self.bot_sync_status;
+        ctx.actions
+            .notices
+            .extend(std::mem::take(&mut self.runtime_notices));
+        if self.drain_agy_quota_probe() {
+            redraw = true;
+        }
+        ctx.actions.notices.extend(notices);
+        if redraw {
+            ctx.actions.request_redraw = true;
+        }
+    }
+
+    fn on_file_opened(&mut self, ctx: &mut HostContext<'_>, source: ShellFileOpenSource) {
+        let next_mode = match source {
+            ShellFileOpenSource::Agent => RightPaneMode::Review,
+            ShellFileOpenSource::Tools => RightPaneMode::FullscreenEditor,
+        };
+        if next_mode == RightPaneMode::Review && self.right_mode != RightPaneMode::Review {
+            self.review_ratio = None;
+        }
+        self.diff_open = true;
+        self.right_mode = next_mode;
+        self.sync_layout_rects();
+        if self.right_mode == RightPaneMode::FullscreenEditor {
+            ctx.actions.agent_action = Some(ShellAgentAction::Blur);
+        }
+        self.save_ui_prefs();
+        ctx.actions.request_redraw = true;
+    }
+
+    fn on_review_empty(&mut self, ctx: &mut HostContext<'_>) {
+        self.exit_review_or_editor(ctx);
+    }
+
+    fn on_folder_picked(&mut self, ctx: &mut HostContext<'_>, path: Option<PathBuf>) {
+        if self.accept_bots_folder(path.as_deref()) {
+            ctx.actions.request_redraw = true;
+            return;
+        }
+        let purpose = self.pending_folder.take();
+        if matches!(purpose, Some(FolderPurpose::BotWorkspace)) {
+            if let (Some(picked), Some(modal)) = (path, self.bot_modal.as_mut()) {
+                modal.workspace_dir = Some(picked);
+            }
+            ctx.actions.request_redraw = true;
+            return;
+        }
+        let Some(picked) = path else {
+            return;
+        };
+        // 若用户选中的是附属工作树，自动解析并归并到其主仓库项目下，同时把该工作树置为可见。
+        let repo_root = winc_ade_runtime::worktree::resolve_repo_root(&picked);
+        self.selected_project = Some(repo_root.clone());
+        self.selected_worktree = Some(picked.clone());
+        self.selected_diff_file = None;
+        self.ensure_visible_worktree(&repo_root, &picked);
+        self.save_visible_worktrees(&repo_root);
+        self.save_ui_prefs();
+        self.send_cmd(
+            RuntimeCommand::AddProject {
+                root: picked.clone(),
+                name: None,
+            },
+            ctx,
+        );
+        self.send_cmd(RuntimeCommand::ListWorktrees { repo: repo_root }, ctx);
+        ctx.actions.agent_action = Some(ShellAgentAction::OpenWorktree {
+            path: picked.clone(),
+            backend_key: None,
+            system_prompt: None,
+        });
+        self.send_cmd(
+            RuntimeCommand::LoadDiffFiles {
+                root: picked,
+                base_ref: None,
+            },
+            ctx,
+        );
+        ctx.actions.request_redraw = true;
+    }
+
+    fn on_window_event(&mut self, ctx: &mut HostContext<'_>, event: &WindowEvent) -> EventFlow {
+        self.scale_factor = ctx.scale_factor;
+        if self.bot_sync_modal.is_some() {
+            match event {
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    if let Some(target) =
+                        layout::hit_test(&self.last_hits, self.hover.0, self.hover.1)
+                    {
+                        if matches!(
+                            target,
+                            HitTarget::BotSyncUrlInput
+                                | HitTarget::BotSyncPickFolder
+                                | HitTarget::BotSyncUseDefaultFolder
+                                | HitTarget::BotSyncToggleAuto
+                                | HitTarget::BotSyncSave
+                                | HitTarget::BotSyncCancel
+                                | HitTarget::ClosePopovers
+                        ) {
+                            self.handle_hit(target, ctx);
+                            ctx.actions.request_redraw = true;
+                        }
+                    }
+                    return EventFlow::Handled;
+                }
+                WindowEvent::MouseWheel { .. } | WindowEvent::MouseInput { .. } => {
+                    return EventFlow::Handled;
+                }
+                _ => {}
+            }
+        }
+        match event {
+            WindowEvent::ModifiersChanged(mods) => {
+                self.modifiers = mods.state();
+                EventFlow::PassToHost
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let s = ctx.scale_factor.max(1.0);
+                let (x, y) = ((position.x / s) as f32, (position.y / s) as f32);
+                self.hover = (x, y);
+                if let Some(div) = self.dragging_divider {
+                    let inner_w =
+                        (self.last_layout.bounds.w - winc_theme::ISLAND_MARGIN * 2.0).max(1.0);
+                    let half_gap = winc_theme::ISLAND_GAP * 0.5;
+                    match div {
+                        DragDivider::Nav => {
+                            let new_w = (x - half_gap - self.last_layout.nav.x)
+                                .clamp(NAV_MIN_WIDTH, NAV_MAX_WIDTH);
+                            self.nav_ratio =
+                                Some((new_w / inner_w).clamp(MIN_PANE_RATIO, MAX_PANE_RATIO));
+                        }
+                        DragDivider::Diff => {
+                            let right_edge =
+                                self.last_layout.bounds.right() - winc_theme::ISLAND_MARGIN;
+                            if self.right_mode == RightPaneMode::Review {
+                                let rest_w = (right_edge
+                                    - (self.last_layout.nav.right() + winc_theme::ISLAND_GAP))
+                                    .max(1.0);
+                                let usable = (rest_w - winc_theme::ISLAND_GAP).max(1.0);
+                                let min_pane = DIFF_MIN_WIDTH.min(usable * 0.5);
+                                let new_w = (right_edge - (x + half_gap))
+                                    .clamp(min_pane, (usable - min_pane).max(min_pane));
+                                self.review_ratio = Some((new_w / usable).clamp(0.15, 0.85));
+                            } else {
+                                let new_w = (right_edge - (x + half_gap))
+                                    .clamp(DIFF_MIN_WIDTH, DIFF_MAX_WIDTH);
+                                self.right_ratio =
+                                    Some((new_w / inner_w).clamp(MIN_PANE_RATIO, MAX_PANE_RATIO));
+                            }
+                        }
+                    }
+                    // 立即同步几何与原生面板区域，避免快速拖动时上一帧边界滞后。
+                    self.sync_layout_rects();
+                    ctx.actions.request_redraw = true;
+                    return EventFlow::Handled;
+                }
+                let prev_divider = self.hover_divider;
+                self.hover_divider = self.last_layout.divider_at(x, y);
+                if self.hover_divider != prev_divider {
+                    ctx.actions.request_redraw = true;
+                }
+                EventFlow::PassToHost
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } => {
+                let (x, y) = self.hover;
+                if let Some(target) = layout::hit_test(&self.last_hits, x, y) {
+                    let bot_id = match target {
+                        HitTarget::OpenBot(bot_id) | HitTarget::ToggleBot(bot_id) => Some(bot_id),
+                        _ => None,
+                    };
+                    if let Some(bot_id) = bot_id {
+                        self.bot_menu = Some((bot_id, (x, y)));
+                        ctx.actions.request_redraw = true;
+                        return EventFlow::Handled;
+                    }
+                }
+                if self.bot_menu.take().is_some() || self.wt_client_picker.take().is_some() {
+                    ctx.actions.request_redraw = true;
+                }
+                EventFlow::PassToHost
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let (x, y) = self.hover;
+                if self.quota_popover_open {
+                    if let Some(target) = layout::hit_test(&self.last_quota_hits, x, y) {
+                        self.handle_hit(target, ctx);
+                    } else {
+                        self.quota_popover_open = false;
+                        ctx.actions.request_redraw = true;
+                    }
+                    return EventFlow::Handled;
+                }
+                if let Some(div) = self.last_layout.divider_at(x, y) {
+                    self.dragging_divider = Some(div);
+                    self.hover_divider = Some(div);
+                    ctx.actions.request_redraw = true;
+                    return EventFlow::Handled;
+                }
+                if let Some(target) = layout::hit_test(&self.last_hits, x, y) {
+                    self.handle_hit(target, ctx);
+                    return EventFlow::Handled;
+                }
+                if self.focus != FocusTarget::None
+                    || self.client_picker_open
+                    || self.wt_client_picker.is_some()
+                    || self.wt_menu_project.is_some()
+                {
+                    self.focus = FocusTarget::None;
+                    self.client_picker_open = false;
+                    self.wt_client_picker = None;
+                    self.wt_menu_project = None;
+                    self.ime_preedit = None;
+                    ctx.actions.request_redraw = true;
+                }
+                EventFlow::PassToHost
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if let Some(div) = self.dragging_divider.take() {
+                    if div == DragDivider::Nav || self.right_mode != RightPaneMode::Review {
+                        self.save_ui_prefs();
+                    }
+                    ctx.actions.request_redraw = true;
+                    return EventFlow::Handled;
+                }
+                EventFlow::PassToHost
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                self.handle_wheel(*delta, ctx);
+                EventFlow::Handled
+            }
+            WindowEvent::KeyboardInput { event, .. } => self.handle_key_event(event, ctx),
+            WindowEvent::Ime(ime) => {
+                if self.focus == FocusTarget::None {
+                    return EventFlow::PassToHost;
+                }
+                match ime {
+                    Ime::Preedit(text, _) => {
+                        self.ime_preedit = (!text.is_empty()).then(|| text.clone());
+                        ctx.actions.request_redraw = true;
+                    }
+                    Ime::Commit(text) => {
+                        self.ime_preedit = None;
+                        if let Some(field) = self.active_field_mut() {
+                            field.insert(text);
+                        }
+                        ctx.actions.request_redraw = true;
+                    }
+                    Ime::Disabled => {
+                        self.ime_preedit = None;
+                    }
+                    Ime::Enabled => {}
+                }
+                EventFlow::Handled
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if self.dragging_divider.is_none()
+                    && (self.hover_divider.take().is_some() || self.hover != (-1.0, -1.0))
+                {
+                    self.hover = (-1.0, -1.0);
+                    ctx.actions.request_redraw = true;
+                }
+                EventFlow::PassToHost
+            }
+            _ => EventFlow::PassToHost,
+        }
+    }
+
+    fn on_pointer_leave(&mut self) {
+        if self.dragging_divider.is_none() {
+            self.hover_divider = None;
+            self.hover = (-1.0, -1.0);
+        }
+    }
+
+    fn animating(&self) -> bool {
+        self.nav_animating
+    }
+
+    fn bot_mentions(&self) -> Vec<winc_app::shell::ShellBotMention> {
+        self.bot_records
+            .iter()
+            .filter_map(|rec| {
+                let context =
+                    bot_session_context(&self.active_bots_root(), rec, Some(&self.snapshot))?;
+                let description = {
+                    let trimmed = rec.system_prompt.trim();
+                    if trimmed.is_empty() {
+                        format!("{} 角色", rec.backend.name())
+                    } else {
+                        trimmed.lines().next().unwrap_or(trimmed).to_owned()
+                    }
+                };
+                Some(winc_app::shell::ShellBotMention {
+                    id: rec.id.clone(),
+                    name: rec.name.clone(),
+                    description,
+                    context,
+                })
+            })
+            .collect()
+    }
+
+    fn frame_meta(&self, viewport: (f32, f32)) -> FrameMeta {
+        let (w, h) = viewport;
+        let cursor_icon = if self.dragging_divider.is_some() || self.hover_divider.is_some() {
+            Some(CursorIcon::ColResize)
+        } else if let Some(target) = layout::hit_test(&self.last_hits, self.hover.0, self.hover.1) {
+            Some(match target {
+                HitTarget::FocusSearch | HitTarget::Composer | HitTarget::FocusWorktreeInput => {
+                    CursorIcon::Text
+                }
+                _ => CursorIcon::Pointer,
+            })
+        } else {
+            Some(CursorIcon::Default)
+        };
+        let mut caption_exclude_rects = self.last_caption_excludes.clone();
+        // 顶栏高度内的分栏分隔条也必须排除出拖动标题栏区域，否则会被系统当成拖动窗口。
+        let slop = 3.0;
+        caption_exclude_rects.push(Rect::new(
+            self.last_layout.nav_divider.x - slop,
+            0.0,
+            self.last_layout.nav_divider.w + slop * 2.0,
+            DRAG_STRIP_HEIGHT,
+        ));
+        if let Some(d) = self.last_layout.diff_divider {
+            caption_exclude_rects.push(Rect::new(
+                d.x - slop,
+                0.0,
+                d.w + slop * 2.0,
+                DRAG_STRIP_HEIGHT,
+            ));
+        }
+        FrameMeta {
+            base_rects: vec![(Rect::new(0.0, 0.0, w, h), self.last_frame_bg)],
+            caption_drag_rect: Some(Rect::new(0.0, 0.0, w, DRAG_STRIP_HEIGHT)),
+            caption_exclude_rects,
+            ime_cursor: self.last_ime_cursor,
+            cursor_icon,
+            agent_rect: self.last_agent_rect,
+            editor_rect: self.last_editor_rect,
+            tools_rect: self.last_tools_rect,
+            git_branch_rect: self.last_git_branch_rect,
+            capturing_pointer: self.dragging_divider.is_some() || self.quota_popover_open,
+        }
+    }
+
+    fn draw(&mut self, ctx: &mut HostContext<'_>, frame: &mut Frame<'_>, bounds: Rect) {
+        self.scale_factor = ctx.scale_factor;
+        self.last_frame_bg = ctx.palette.frame_bg;
+        self.last_git_panel_cut = ctx.git.panel_cut;
+        self.drain_bot_sync();
+        self.maybe_auto_sync_bots();
+        let _ = self.drain_agy_quota_probe();
+        let _ = self.drain_codex_quota_probe();
+        self.maybe_spawn_agy_quota_probe(ctx.agent_sessions, false);
+        self.maybe_spawn_codex_quota_probe(ctx.agent_quotas, false);
+        let client_order = Backend::ordered(ctx.agent_client_order);
+        let next_quotas =
+            self.build_connected_quotas(ctx.agent_sessions, ctx.agent_quotas, client_order);
+        if next_quotas != self.last_quota_snapshots {
+            self.last_quota_snapshots = next_quotas;
+            let _ = self.runtime.send(RuntimeCommand::ReportAgentQuotas(
+                self.last_quota_snapshots.clone(),
+            ));
+        }
+
+        self.sync_agent_tabs(ctx.agent_sessions);
+        self.flush_pending_dispatches(ctx);
+        self.poll_host_dispatches(ctx.agent_sessions);
+        let now = now_secs();
+        let temp_worktrees_map = compute_temp_worktrees(&self.snapshot.dispatches);
+        self.poll_temp_worktrees(&temp_worktrees_map, ctx.agent_sessions, now, ctx);
+        let temp_worktrees: BTreeSet<PathBuf> = temp_worktrees_map.keys().cloned().collect();
+        let temp_worktree_bots = temp_worktrees_map
+            .iter()
+            .filter_map(|(wt, meta)| meta.from_bot.as_ref().map(|bot| (wt.clone(), bot.clone())))
+            .collect();
+        let display_sessions = self.build_display_sessions(ctx.agent_sessions);
+        sync_auto_expanded_worktrees(
+            &mut self.expanded_worktrees,
+            &mut self.auto_expanded_running,
+            &display_sessions,
+        );
+        if self.right_mode == RightPaneMode::BotPanel {
+            self.ensure_active_bot_id();
+            if self.bot_panel_tab == BotPanelTab::Files
+                && self.bot_file_preview.is_none()
+                && self.bot_home_files_cached_for.as_deref() != self.active_bot_id.as_deref()
+            {
+                self.refresh_bot_home_files_cache();
+            }
+        }
+        let active_worktree = self.selected_worktree.as_deref().filter(|_| {
+            self.view == MainView::Session
+                && !ctx
+                    .agent_sessions
+                    .iter()
+                    .any(|s| s.active && s.bot_id.is_some())
+        });
+        let unread = unread_worktrees(
+            &mut self.viewed_completions,
+            ctx.agent_sessions,
+            active_worktree,
+        );
+        let active_bot_id = (self.view == MainView::Session)
+            .then(|| {
+                ctx.agent_sessions
+                    .iter()
+                    .find(|s| s.active && s.bot_id.is_some())
+                    .and_then(|s| s.bot_id.as_deref())
+            })
+            .flatten();
+        let unread_bot_ids = unread_bots(
+            &mut self.viewed_bot_completions,
+            ctx.agent_sessions,
+            active_bot_id,
+        );
+        let layout = AdeLayout::compute_with_bottom_cut(
+            bounds,
+            self.diff_open,
+            self.right_mode,
+            self.nav_ratio,
+            self.right_ratio,
+            self.review_ratio,
+            self.last_git_panel_cut,
+        );
+        self.last_layout = layout;
+        let open_items_by_bot = count_open_items_by_bot(&self.snapshot.items);
+        let bot_item_groups = partition_bot_items(&self.snapshot.items, self.active_bot_id.as_deref());
+        let bot_dispatches =
+            partition_bot_dispatches(&self.snapshot.dispatches, self.active_bot_id.as_deref());
+        let bot_sessions: Vec<&ShellAgentSession> = display_sessions
+            .iter()
+            .filter(|s| match self.active_bot_id.as_deref() {
+                Some(id) => s.bot_id.as_deref() == Some(id),
+                None => s.bot_id.is_some(),
+            })
+            .collect();
+        let bot_open_count = open_items_by_bot.values().copied().sum();
+        let active_bot_rec = self
+            .active_bot_id
+            .as_deref()
+            .and_then(|id| self.bot_records.iter().find(|b| b.id == id));
+        let bot_panel_state = BotPanelState {
+            active_bot_id: self.active_bot_id.as_deref(),
+            active_bot_name: active_bot_rec.map(|b| b.name.as_str()),
+            tab: self.bot_panel_tab,
+            scroll: self.bot_panel_scroll,
+            show_done: self.bot_panel_show_done,
+            inline_action: self.bot_item_inline_action.as_ref(),
+            items: bot_item_groups,
+            sessions: bot_sessions,
+            dispatches: bot_dispatches,
+            total_open_items: bot_open_count,
+            files: &self.bot_home_files_cache,
+            file_preview: self.bot_file_preview.as_ref(),
+        };
+        let state = DrawState {
+            layout,
+            snapshot: &self.snapshot,
+            view: self.view,
+            backend: self.backend,
+            selected_project: self.selected_project.as_ref(),
+            selected_worktree: self.selected_worktree.as_ref(),
+            diff_open: self.diff_open,
+            ipc_active: self.external_daemon || self.embedded_ipc.is_some(),
+            selected_diff_file: self.selected_diff_file.as_ref(),
+            inbox_unread_only: self.inbox_unread_only,
+            hover: self.hover,
+            controls_right_inset: ctx.controls_right_inset,
+            focus: self.focus,
+            composer: &self.composer,
+            wt_branch: &self.wt_branch,
+            main_scroll: self.main_scroll,
+            nav_scroll: self.nav_scroll,
+            diff_scroll: self.diff_scroll,
+            pending_remove: self.pending_remove.as_ref(),
+            ime_preedit: self.ime_preedit.as_deref(),
+            search: &self.search,
+            search_open: self.search_open || !self.search.text().is_empty(),
+            bots_collapsed: self.bots_collapsed,
+            projects_collapsed: self.projects_collapsed,
+            collapsed_projects: &self.collapsed_projects,
+            bots: &self.bots,
+            wt_input_project: self.wt_input_project.as_ref(),
+            visible_worktrees: &self.visible_worktrees,
+            temp_worktrees: &temp_worktrees,
+            temp_worktree_bots: &temp_worktree_bots,
+            wt_menu_project: self.wt_menu_project.as_ref(),
+            wt_client_picker: self
+                .wt_client_picker
+                .as_ref()
+                .map(|(repo, wt)| (repo.as_path(), wt.as_path())),
+            client_picker_open: self.client_picker_open,
+            bot_sync_modal: self
+                .bot_sync_modal
+                .as_ref()
+                .map(|m| draw::BotSyncModalState {
+                    url: &m.url,
+                    root: m.root.as_deref(),
+                    auto_sync: m.auto_sync,
+                    status: m.error.as_deref().or(self.bot_sync_status.as_deref()),
+                    in_flight: self.bot_sync_in_flight,
+                }),
+            bot_modal: self.bot_modal.as_ref().map(|m| BotModalState {
+                editing: m.editing_bot_id.is_some(),
+                name: &m.name,
+                avatar: m.avatar.as_deref(),
+                color: m.color,
+                backend: m.backend,
+                prompt: &m.prompt,
+                workspace_dir: m.workspace_dir.as_ref(),
+                memory_enabled: m.memory_enabled,
+            }),
+            bot_menu: self.bot_menu.as_ref().map(|(id, pos)| BotMenuState {
+                bot_id: id.as_str(),
+                pos: *pos,
+            }),
+            expanded_worktrees: &self.expanded_worktrees,
+            active_divider: self.dragging_divider.or(self.hover_divider),
+            mount_real_agent: true,
+            right_mode: self.right_mode,
+            editor_lock: ctx.editor_lock,
+            git: &ctx.git,
+            agent_sessions: &display_sessions,
+            unread_worktrees: &unread,
+            unread_bots: &unread_bot_ids,
+            open_items_by_bot: &open_items_by_bot,
+            active_worktree,
+            agent_quotas: &self.last_quota_snapshots,
+            quota_popover_open: self.quota_popover_open,
+            quota_refreshing: self.agy_probe_in_flight || self.codex_probe_in_flight,
+            client_order,
+            now_secs: now,
+            bot_panel: bot_panel_state,
+        };
+        let out = draw::draw_shell(frame, ctx.palette, ctx.fonts, &state);
+        self.last_hits = out.hits;
+        self.nav_animating = out.nav_animating;
+        self.last_caption_excludes = out.caption_excludes;
+        self.last_ime_cursor = out.ime_cursor;
+        self.last_agent_rect = out.agent_rect;
+        self.last_editor_rect = out.editor_rect;
+        self.last_tools_rect = out.tools_rect;
+        self.last_git_branch_rect = out.git_branch_rect;
+        self.last_quota_anchor_rect = out.quota_anchor_rect;
+        self.nav_max_scroll = out.nav_max_scroll;
+        self.main_max_scroll = out.main_max_scroll;
+        self.diff_max_scroll = out.diff_max_scroll;
+        self.bot_panel_max_scroll = out.bot_panel_max_scroll;
+        self.nav_scroll = self.nav_scroll.clamp(0.0, self.nav_max_scroll);
+        self.main_scroll = self.main_scroll.clamp(0.0, self.main_max_scroll);
+        self.diff_scroll = self.diff_scroll.clamp(0.0, self.diff_max_scroll);
+        self.bot_panel_scroll = self.bot_panel_scroll.clamp(0.0, self.bot_panel_max_scroll);
+    }
+
+    fn draw_overlay(&mut self, ctx: &mut HostContext<'_>, frame: &mut Frame<'_>, bounds: Rect) {
+        if !self.quota_popover_open {
+            self.last_quota_hits.clear();
+            return;
+        }
+        self.last_quota_hits = draw::draw_quota_popover_overlay(
+            frame,
+            ctx.palette,
+            ctx.fonts,
+            bounds,
+            self.last_quota_anchor_rect,
+            self.hover,
+            &self.last_quota_snapshots,
+            self.agy_probe_in_flight || self.codex_probe_in_flight,
+            now_secs(),
+        );
+    }
+
+    fn on_exit(&mut self) {
+        self.save_ui_prefs();
+        self.save_agent_tabs_if_dirty();
+        self.runtime.shutdown();
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+const AGY_QUOTA_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+
+impl WincAdeShell {
+    fn set_active_bot_id(&mut self, bot_id: Option<String>) {
+        if self.active_bot_id != bot_id {
+            self.active_bot_id = bot_id;
+            self.bot_panel_scroll = 0.0;
+            self.bot_item_inline_action = None;
+            self.bot_file_preview = None;
+            self.bot_home_files_cached_for = None;
+        }
+    }
+
+    fn ensure_active_bot_id(&mut self) {
+        let valid = self
+            .active_bot_id
+            .as_deref()
+            .is_some_and(|id| self.bot_records.iter().any(|b| b.id == id));
+        if !valid {
+            let next = self.bot_records.first().map(|b| b.id.clone());
+            self.set_active_bot_id(next);
+        }
+    }
+
+    fn refresh_bot_home_files_cache(&mut self) {
+        self.ensure_active_bot_id();
+        if let Some(id) = self.active_bot_id.clone()
+            && let Some(rec) = self.bot_records.iter().find(|b| b.id == id)
+        {
+            let root = self.active_bots_root();
+            let paths = BotHomePaths::from_record(&root, rec);
+            self.bot_home_files_cache = collect_bot_home_files(&paths);
+            self.bot_home_files_cached_for = Some(id);
+        } else {
+            self.bot_home_files_cache.clear();
+            self.bot_home_files_cached_for = None;
+        }
+    }
+
+    fn has_connected_backend(sessions: &[ShellAgentSession], backend: Backend) -> bool {
+        sessions
+            .iter()
+            .any(|s| backend_from_key(s.backend_key) == backend)
+    }
+
+    fn drain_agy_quota_probe(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(res) = self.agy_probe_rx.try_recv() {
+            self.agy_probe_in_flight = false;
+            match res {
+                Ok(snap) => {
+                    self.agy_quota_cache = Some(snap);
+                }
+                Err(err) => {
+                    let existing_buckets = self
+                        .agy_quota_cache
+                        .as_ref()
+                        .map(|s| s.buckets.clone())
+                        .unwrap_or_default();
+                    self.agy_quota_cache = Some(AgentQuotaSnapshot {
+                        backend: Backend::Antigravity,
+                        tier: None,
+                        buckets: existing_buckets,
+                        updated_at: now_secs(),
+                        error: Some(err),
+                    });
+                }
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    fn maybe_spawn_agy_quota_probe(&mut self, sessions: &[ShellAgentSession], force: bool) {
+        if self.agy_probe_in_flight || !Self::has_connected_backend(sessions, Backend::Antigravity)
+        {
+            return;
+        }
+        let due = force
+            || self
+                .agy_last_probe_at
+                .is_none_or(|t| t.elapsed() >= AGY_QUOTA_REFRESH_INTERVAL);
+        if !due {
+            return;
+        }
+        self.agy_probe_in_flight = true;
+        self.agy_last_probe_at = Some(Instant::now());
+        let tx = self.agy_probe_tx.clone();
+        let wake = self.wake.clone();
+        std::thread::spawn(move || {
+            let result = probe_agy_quota(None);
+            let _ = tx.send(result);
+            wake.wake();
+        });
+    }
+
+    fn drain_codex_quota_probe(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(res) = self.codex_probe_rx.try_recv() {
+            self.codex_probe_in_flight = false;
+            match res {
+                Ok(snap) => {
+                    self.codex_quota_cache = Some(snap);
+                }
+                Err(err) => {
+                    let existing_buckets = self
+                        .codex_quota_cache
+                        .as_ref()
+                        .map(|s| s.buckets.clone())
+                        .unwrap_or_default();
+                    self.codex_quota_cache = Some(AgentQuotaSnapshot {
+                        backend: Backend::Codex,
+                        tier: None,
+                        buckets: existing_buckets,
+                        updated_at: now_secs(),
+                        error: Some(err),
+                    });
+                }
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    fn maybe_spawn_codex_quota_probe(
+        &mut self,
+        host_quotas: &[winc_app::shell::ShellAgentQuota],
+        force: bool,
+    ) {
+        if self.codex_probe_in_flight {
+            return;
+        }
+        let host_has_live = host_quotas
+            .iter()
+            .any(|q| q.backend_key == Backend::Codex.key() && !q.windows.is_empty());
+        if !force && host_has_live {
+            return;
+        }
+        let due = force
+            || self
+                .codex_last_probe_at
+                .is_none_or(|t| t.elapsed() >= AGY_QUOTA_REFRESH_INTERVAL);
+        if !due {
+            return;
+        }
+        self.codex_probe_in_flight = true;
+        self.codex_last_probe_at = Some(Instant::now());
+        let tx = self.codex_probe_tx.clone();
+        let wake = self.wake.clone();
+        std::thread::spawn(move || {
+            let result = probe_codex_quota(None);
+            let _ = tx.send(result);
+            wake.wake();
+        });
+    }
+
+    fn build_connected_quotas(
+        &self,
+        sessions: &[ShellAgentSession],
+        host_quotas: &[winc_app::shell::ShellAgentQuota],
+        order: [Backend; 4],
+    ) -> Vec<AgentQuotaSnapshot> {
+        let mut connected = BTreeSet::new();
+        for s in sessions {
+            connected.insert(s.backend_key);
+        }
+        for q in host_quotas {
+            if !q.windows.is_empty() || q.tier.is_some() {
+                connected.insert(q.backend_key);
+            }
+        }
+        if self
+            .codex_quota_cache
+            .as_ref()
+            .is_some_and(|s| !s.buckets.is_empty())
+        {
+            connected.insert(Backend::Codex.key());
+        }
+        let now = now_secs();
+        let mut out = Vec::new();
+        for backend in order {
+            if !connected.contains(backend.key()) {
+                continue;
+            }
+            if backend == Backend::Antigravity
+                && let Some(cached) = &self.agy_quota_cache
+            {
+                out.push(cached.clone());
+                continue;
+            }
+            if let Some(hq) = host_quotas.iter().find(|q| q.backend_key == backend.key()) {
+                let mut buckets: Vec<QuotaBucket> = hq
+                    .windows
+                    .iter()
+                    .map(|w| QuotaBucket {
+                        group: backend.name().to_owned(),
+                        label: format_window_label(w.minutes),
+                        window_minutes: w.minutes,
+                        remaining_pct: w.remaining.clamp(0.0, 100.0),
+                        resets_at: w.resets_at,
+                        note: None,
+                    })
+                    .collect();
+                if buckets.is_empty()
+                    && backend == Backend::Codex
+                    && let Some(cached) = &self.codex_quota_cache
+                {
+                    buckets = cached.buckets.clone();
+                }
+                buckets.sort_by_key(|b| b.window_minutes);
+                out.push(AgentQuotaSnapshot {
+                    backend,
+                    tier: hq.tier.clone(),
+                    buckets,
+                    updated_at: now,
+                    error: None,
+                });
+            } else if backend == Backend::Codex
+                && let Some(cached) = &self.codex_quota_cache
+            {
+                out.push(cached.clone());
+            } else {
+                out.push(AgentQuotaSnapshot {
+                    backend,
+                    tier: None,
+                    buckets: Vec::new(),
+                    updated_at: now,
+                    error: None,
+                });
+            }
+        }
+        out
+    }
+}
+
+const TEMP_WT_HIDE_SECS: u64 = 5 * 60;
+const TEMP_WT_DELETE_SECS: u64 = 24 * 60 * 60;
+const TEMP_WT_CHECK_INTERVAL_SECS: u64 = 15;
+const TEMP_WT_DELETE_RETRY_SECS: u64 = 10 * 60;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TempWorktreeAction {
+    Hide { repo: PathBuf, worktree: PathBuf },
+    Delete { repo: PathBuf, worktree: PathBuf },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TempWorktreeMeta {
+    repo: PathBuf,
+    from_bot: Option<String>,
+}
+
+struct DispatchSourceTab {
+    bot_id: String,
+    worktree: PathBuf,
+    backend_key: String,
+    session_id: String,
+}
+
+fn resolve_dispatch_source_tab<'a>(
+    target: Option<&DispatchSourceTab>,
+    bot_id: &str,
+    sessions: &'a [ShellAgentSession],
+) -> Option<&'a ShellAgentSession> {
+    let target = target.filter(|t| t.bot_id == bot_id)?;
+    sessions.iter().find(|s| {
+        s.bot_id.as_deref() == Some(bot_id)
+            && s.id == target.session_id
+            && s.worktree == target.worktree
+            && s.backend_key == target.backend_key
+    })
+}
+
+fn compute_temp_worktrees(
+    dispatches: &[winc_ade_runtime::DispatchRecord],
+) -> BTreeMap<PathBuf, TempWorktreeMeta> {
+    let mut map = BTreeMap::new();
+    let mut bot_updated_at = BTreeMap::new();
+    for d in dispatches {
+        if d.worktree.as_os_str().is_empty() || draw::same_path(&d.worktree, &d.repo) {
+            continue;
+        }
+        let meta = map
+            .entry(d.worktree.clone())
+            .or_insert_with(|| TempWorktreeMeta {
+                repo: d.repo.clone(),
+                from_bot: None,
+            });
+        if let Some(bot_id) = d
+            .from_bot
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            && bot_updated_at
+                .get(&d.worktree)
+                .is_none_or(|&ts| d.updated_at > ts)
+        {
+            meta.from_bot = Some(bot_id.to_owned());
+            bot_updated_at.insert(d.worktree.clone(), d.updated_at);
+        }
+    }
+    map
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_temp_worktree_actions(
+    temp_worktrees: &BTreeMap<PathBuf, TempWorktreeMeta>,
+    dispatches: &[winc_ade_runtime::DispatchRecord],
+    runtime_sessions: &[winc_ade_runtime::SessionRecord],
+    live_sessions: &[ShellAgentSession],
+    visible_worktrees: &BTreeMap<PathBuf, Vec<PathBuf>>,
+    last_interaction_at: &BTreeMap<PathBuf, u64>,
+    delete_attempted_at: &BTreeMap<PathBuf, u64>,
+    active_worktree: Option<&Path>,
+    now: u64,
+) -> Vec<TempWorktreeAction> {
+    let mut actions = Vec::new();
+    for (wt, meta) in temp_worktrees {
+        let repo = &meta.repo;
+        if active_worktree.is_some_and(|active| draw::same_path(active, wt)) {
+            continue;
+        }
+        let mut has_active_dispatch = false;
+        let mut last_activity = 0u64;
+        for d in dispatches {
+            if !draw::same_path(&d.worktree, wt) {
+                continue;
+            }
+            if !matches!(
+                d.status,
+                winc_ade_runtime::DispatchStatus::Completed
+                    | winc_ade_runtime::DispatchStatus::Failed
+            ) {
+                has_active_dispatch = true;
+                break;
+            }
+            last_activity = last_activity.max(d.updated_at);
+        }
+        if has_active_dispatch {
+            continue;
+        }
+        let has_live_activity = live_sessions
+            .iter()
+            .any(|s| draw::same_path(&s.worktree, wt) && (s.running || s.waiting));
+        if has_live_activity {
+            continue;
+        }
+        for s in runtime_sessions {
+            if draw::same_path(&s.worktree_path, wt) {
+                last_activity = last_activity.max(s.updated_at);
+            }
+        }
+        for (path, &ts) in last_interaction_at {
+            if draw::same_path(path, wt) {
+                last_activity = last_activity.max(ts);
+            }
+        }
+        if last_activity == 0 {
+            continue;
+        }
+        let idle = now.saturating_sub(last_activity);
+        if idle >= TEMP_WT_DELETE_SECS {
+            let recently_attempted = delete_attempted_at.iter().any(|(p, &ts)| {
+                draw::same_path(p, wt) && now.saturating_sub(ts) < TEMP_WT_DELETE_RETRY_SECS
+            });
+            if !recently_attempted {
+                actions.push(TempWorktreeAction::Delete {
+                    repo: repo.clone(),
+                    worktree: wt.clone(),
+                });
+            }
+        } else if idle >= TEMP_WT_HIDE_SECS {
+            let is_visible = visible_worktrees
+                .get(repo)
+                .is_some_and(|list| list.iter().any(|p| draw::same_path(p, wt)));
+            if is_visible {
+                actions.push(TempWorktreeAction::Hide {
+                    repo: repo.clone(),
+                    worktree: wt.clone(),
+                });
+            }
+        }
+    }
+    actions
+}
+
+fn pick_preferred_session<'a>(
+    sessions: impl Iterator<Item = &'a ShellAgentSession>,
+) -> Option<&'a ShellAgentSession> {
+    sessions.max_by_key(|s| (s.active, s.selected_in_worktree, s.order))
+}
+
+fn compute_next_saved_tabs(
+    live: &[ShellAgentSession],
+    prev_saved: &[SavedAgentTab],
+    seen_live_worktrees: &mut BTreeSet<PathBuf>,
+    restored_worktrees: &mut BTreeSet<PathBuf>,
+) -> Vec<SavedAgentTab> {
+    let mut live_by_wt: BTreeMap<PathBuf, Vec<SavedAgentTab>> = BTreeMap::new();
+    for s in live {
+        if s.id.is_empty() || s.id.starts_with("__pending__:") {
+            continue;
+        }
+        live_by_wt
+            .entry(s.worktree.clone())
+            .or_default()
+            .push(SavedAgentTab {
+                bot_id: s.bot_id.clone(),
+                worktree: s.worktree.clone(),
+                backend: backend_from_key(s.backend_key),
+                session_id: s.id.clone(),
+                title: s.title.clone(),
+                active: s.selected_in_worktree,
+                order: s.order,
+            });
+    }
+    for wt in live_by_wt.keys() {
+        seen_live_worktrees.insert(wt.clone());
+        restored_worktrees.insert(wt.clone());
+    }
+    // 只更新本进程已出现过真实会话的工作树，避免尚未访问的工作树持久化记录被清空。
+    let mut next: Vec<SavedAgentTab> = prev_saved
+        .iter()
+        .filter(|t| !seen_live_worktrees.contains(&t.worktree))
+        .cloned()
+        .collect();
+    for (_wt, mut items) in live_by_wt {
+        items.sort_by(|a, b| {
+            a.order
+                .cmp(&b.order)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        next.extend(items);
+    }
+    next.sort_by(|a, b| {
+        a.order
+            .cmp(&b.order)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    next
+}
+
+fn merge_display_sessions(
+    live: &[ShellAgentSession],
+    saved_agent_tabs: &[SavedAgentTab],
+    seen_live_worktrees: &BTreeSet<PathBuf>,
+) -> Vec<ShellAgentSession> {
+    let mut out = live.to_vec();
+    for saved in saved_agent_tabs {
+        if seen_live_worktrees.contains(&saved.worktree) {
+            continue;
+        }
+        out.push(ShellAgentSession {
+            bot_id: saved.bot_id.clone(),
+            dispatch_id: None,
+            worktree: saved.worktree.clone(),
+            backend_key: saved.backend.key(),
+            id: saved.session_id.clone(),
+            title: saved.title.clone(),
+            active: false,
+            selected_in_worktree: saved.active,
+            completed_at: None,
+            running: false,
+            waiting: false,
+            failed: false,
+            error_code: None,
+            retry_at: None,
+            order: saved.order,
+        });
+    }
+    out
+}
+
+fn sync_visible_worktrees_from_snapshot(
+    local: &mut BTreeMap<PathBuf, Vec<PathBuf>>,
+    previous: &BTreeMap<PathBuf, Vec<PathBuf>>,
+    current: &BTreeMap<PathBuf, Vec<PathBuf>>,
+) {
+    for (repo, saved_list) in current {
+        match local.get_mut(repo) {
+            None => {
+                local.insert(repo.clone(), saved_list.clone());
+            }
+            Some(entry) => {
+                if let Some(prev_list) = previous.get(repo) {
+                    for path in saved_list {
+                        if !prev_list.iter().any(|p| p == path) && !entry.iter().any(|p| p == path)
+                        {
+                            entry.push(path.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn reconcile_refreshed_worktrees(
+    visible_worktrees: &mut BTreeMap<PathBuf, Vec<PathBuf>>,
+    repo: &PathBuf,
+    prev_wts: Option<&[WorktreeRecord]>,
+    current_wts: &[WorktreeRecord],
+    sessions: &[SessionRecord],
+) -> (bool, BTreeSet<PathBuf>) {
+    let registered = |path: &PathBuf| path == repo || current_wts.iter().any(|wt| wt.path == *path);
+    let mut removed = BTreeSet::new();
+    if let Some(old) = prev_wts {
+        removed.extend(
+            old.iter()
+                .filter(|wt| !registered(&wt.path))
+                .map(|wt| wt.path.clone()),
+        );
+    }
+    let mut changed = false;
+    if !visible_worktrees.contains_key(repo) {
+        let mut list = vec![repo.clone()];
+        for s in sessions {
+            if &s.project_root == repo && !list.iter().any(|p| p == &s.worktree_path) {
+                list.push(s.worktree_path.clone());
+            }
+        }
+        list.retain(registered);
+        visible_worktrees.insert(repo.clone(), list);
+        changed = true;
+    } else if let Some(entry) = visible_worktrees.get_mut(repo) {
+        let before = entry.len();
+        entry.retain(|path| {
+            if registered(path) {
+                return true;
+            }
+            removed.insert(path.clone());
+            false
+        });
+        if entry.len() != before {
+            changed = true;
+        }
+        if let Some(old) = prev_wts {
+            for wt in current_wts {
+                let is_new = !old.iter().any(|prev| prev.path == wt.path);
+                if is_new && !entry.iter().any(|p| p == &wt.path) {
+                    entry.push(wt.path.clone());
+                    changed = true;
+                }
+            }
+        }
+    }
+    (changed, removed)
+}
+
+fn poll_host_dispatches_on(
+    runtime: &mut RuntimeClient,
+    active_host_dispatches: &mut BTreeMap<String, DispatchTrack>,
+    live: &[ShellAgentSession],
+) {
+    let mut updates = Vec::new();
+    let mut fallbacks = Vec::new();
+    for (dispatch_id, track) in active_host_dispatches.iter_mut() {
+        if track.reported_terminal {
+            continue;
+        }
+        let Some(session) = live
+            .iter()
+            .find(|s| s.dispatch_id.as_deref() == Some(dispatch_id.as_str()))
+        else {
+            continue;
+        };
+        if session.running {
+            track.last_running = true;
+        }
+        let provider_id = (!session.id.starts_with("__pending__:")).then(|| session.id.clone());
+        let from = track.from_bot.as_deref().unwrap_or("Bot");
+        if session.failed && !track.last_failed {
+            track.last_failed = true;
+            track.reported_terminal = true;
+            let error_code = session
+                .error_code
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let retry_at = if error_code.as_deref() == Some("quota_exceeded") {
+                session
+                    .retry_at
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            } else {
+                None
+            };
+            let mut summary = match (error_code.as_deref(), retry_at.as_deref()) {
+                (Some("quota_exceeded"), Some(hint)) => {
+                    format!(
+                        "派工 {dispatch_id}（来自 {from}）执行失败（quota_exceeded，{hint} 恢复）：{}",
+                        track.branch
+                    )
+                }
+                (Some(code), _) => {
+                    format!(
+                        "派工 {dispatch_id}（来自 {from}）执行失败（{code}）：{}",
+                        track.branch
+                    )
+                }
+                (None, _) => format!("派工 {dispatch_id}（来自 {from}）执行失败：{}", track.branch),
+            };
+            // 仅对明确可降级的错误（quota_exceeded / executable_not_found / auth_required）
+            // 且配置了尚未尝试的 --fallback 时，复用同一 worktree 切换至下一个后端。
+            let fallbackable = matches!(
+                error_code.as_deref(),
+                Some("quota_exceeded" | "executable_not_found" | "auth_required")
+            );
+            if fallbackable
+                && let Some(pos) = track
+                    .fallback_backends
+                    .iter()
+                    .position(|b| *b != track.backend)
+            {
+                let next_backend = track.fallback_backends[pos];
+                let remaining: Vec<Backend> = track
+                    .fallback_backends
+                    .iter()
+                    .skip(pos + 1)
+                    .copied()
+                    .filter(|b| *b != track.backend && *b != next_backend)
+                    .collect();
+                summary.push_str(&format!(
+                    "；已按 --fallback 切换至 {}（{} → {}，复用 worktree）",
+                    next_backend.key(),
+                    track.backend.key(),
+                    next_backend.key(),
+                ));
+                fallbacks.push(winc_ade_runtime::DispatchRequest {
+                    repo: track.repo.clone(),
+                    branch: track.branch.clone(),
+                    base_ref: None,
+                    backend: next_backend,
+                    brief: track.brief.clone(),
+                    from_bot: track.from_bot.clone(),
+                    worktree_path: Some(track.worktree.clone()),
+                    model: track.model.clone(),
+                    effort: track.effort.clone(),
+                    permissions: track.permissions.clone(),
+                    fallback_backends: remaining,
+                });
+            }
+            updates.push((
+                dispatch_id.clone(),
+                winc_ade_runtime::DispatchStatus::Failed,
+                summary,
+                provider_id,
+                error_code,
+                retry_at,
+            ));
+        } else if track.last_running && !session.running && !session.waiting {
+            track.reported_terminal = true;
+            updates.push((
+                dispatch_id.clone(),
+                winc_ade_runtime::DispatchStatus::Completed,
+                format!("派工 {dispatch_id}（来自 {from}）已完成，分支 {}", track.branch),
+                provider_id,
+                None,
+                None,
+            ));
+        }
+    }
+    for (dispatch_id, status, summary, provider_session_id, error_code, retry_at) in updates {
+        let _ = runtime.send(RuntimeCommand::UpdateDispatchStatus {
+            dispatch_id,
+            status,
+            summary: Some(summary),
+            provider_session_id,
+            error_code,
+            retry_at,
+        });
+    }
+    for req in fallbacks {
+        let _ = runtime.send(RuntimeCommand::DispatchTask(req));
+    }
+}
+
+/// 当工作树出现运行中或等待中的会话时自动展开一次，且用户手动折叠后不会在同一轮运行期间被强行弹回。
+fn sync_auto_expanded_worktrees(
+    expanded_worktrees: &mut BTreeSet<PathBuf>,
+    auto_expanded_running: &mut BTreeSet<PathBuf>,
+    sessions: &[ShellAgentSession],
+) {
+    let active_worktrees: Vec<&Path> = sessions
+        .iter()
+        .filter(|s| s.bot_id.is_none() && (s.running || s.waiting))
+        .map(|s| s.worktree.as_path())
+        .collect();
+    auto_expanded_running.retain(|wt| {
+        active_worktrees
+            .iter()
+            .any(|active| draw::same_path(wt, active))
+    });
+    for wt in active_worktrees {
+        if !auto_expanded_running
+            .iter()
+            .any(|seen| draw::same_path(seen, wt))
+        {
+            auto_expanded_running.insert(wt.to_path_buf());
+            if !expanded_worktrees
+                .iter()
+                .any(|open| draw::same_path(open, wt))
+            {
+                expanded_worktrees.insert(wt.to_path_buf());
+            }
+        }
+    }
+}
+
+fn collect_unread_inbox_ids(inbox: &[winc_ade_runtime::InboxItem]) -> Vec<String> {
+    inbox
+        .iter()
+        .filter(|item| item.state == winc_ade_runtime::InboxState::Unread)
+        .map(|item| item.id.clone())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_unread_inbox_ids_only_returns_unread_items() {
+        use winc_ade_runtime::{InboxItem, InboxKind, InboxState};
+
+        let inbox: Vec<_> = [
+            ("unread-1", InboxState::Unread),
+            ("read", InboxState::Read),
+            ("archived", InboxState::Archived),
+            ("unread-2", InboxState::Unread),
+        ]
+        .into_iter()
+        .map(|(id, state)| InboxItem {
+            id: id.into(),
+            kind: InboxKind::TurnCompleted,
+            session_id: "session".into(),
+            title: String::new(),
+            summary: String::new(),
+            request_id: None,
+            state,
+            created_at: 0,
+        })
+        .collect();
+
+        assert_eq!(collect_unread_inbox_ids(&inbox), ["unread-1", "unread-2"]);
+        assert!(collect_unread_inbox_ids(&inbox[1..3]).is_empty());
+    }
+
+    #[test]
+    fn collect_unread_inbox_ids_empty_inbox() {
+        assert!(collect_unread_inbox_ids(&[]).is_empty());
+    }
+
+    fn sync_test_shell() -> WincAdeShell {
+        let root = std::env::temp_dir().join(format!(
+            "ade-sync-ui-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut snapshot = RuntimeSnapshot::default();
+        snapshot.ui.bots_root = Some(root);
+        snapshot.ui.bots_repo_url = Some("https://example.com/bots.git".into());
+        snapshot.ui.bots_auto_sync = false;
+        WincAdeShell::with_runtime_snapshot(AppWake::Noop, RuntimeClient::new(), snapshot)
+    }
+
+    fn sync_draft(raw: &str) -> BotSyncModalDraft {
+        let mut url = TextField::default();
+        url.set_text(raw);
+        BotSyncModalDraft {
+            url,
+            root: None,
+            auto_sync: false,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn bot_sync_errors_have_actionable_chinese_messages() {
+        for (error, expected) in [
+            (BotSyncError::InvalidUrl("-bad".into()), "仓库地址无效"),
+            (BotSyncError::DirectoryNotEmptyNotRepo, "目录非空"),
+            (
+                BotSyncError::RemoteMismatch {
+                    current: "old".into(),
+                    expected: "new".into(),
+                },
+                "仓库绑定不一致",
+            ),
+            (
+                BotSyncError::SensitiveContent {
+                    path: "secret.txt".into(),
+                    reason: "token".into(),
+                },
+                "敏感内容",
+            ),
+            (BotSyncError::Conflict("rebase".into()), "手动解决"),
+            (
+                BotSyncError::GitFailed {
+                    op: "pull",
+                    detail: "offline".into(),
+                },
+                "系统凭据",
+            ),
+        ] {
+            let message = format_bot_sync_error(&error);
+            assert!(message.contains(expected), "{message}");
+            assert!(!message.contains("BotSyncError"));
+        }
+        assert!(
+            format_bot_sync_error(&BotSyncError::SensitiveContent {
+                path: "secret.txt".into(),
+                reason: "token".into()
+            })
+            .contains("secret.txt")
+        );
+    }
+
+    #[test]
+    fn bot_sync_draft_validates_and_normalizes_urls() {
+        assert_eq!(sync_draft("   ").validated_url(), Ok(None));
+        for raw in [
+            "-bad",
+            "ftp://example.com/bots",
+            "https://",
+            "https://token@example.com/bots.git",
+            "ssh://git:password@example.com/bots.git",
+            "https://example.com/bots.git?token=secret",
+        ] {
+            assert!(sync_draft(raw).validated_url().is_err(), "{raw}");
+        }
+        for raw in [
+            "https://example.com/bots.git",
+            "git@example.com:bots.git",
+            "file:///tmp/bots.git",
+        ] {
+            assert_eq!(
+                sync_draft(&format!("  {raw}  ")).validated_url(),
+                Ok(Some(raw.into()))
+            );
+        }
+        let mut shell = sync_test_shell();
+        let before = shell.current_ui_prefs();
+        shell.bot_sync_modal = Some(sync_draft("-bad"));
+        shell.save_bot_sync_modal();
+        assert!(shell.bot_sync_modal.as_ref().unwrap().error.is_some());
+        assert_eq!(shell.current_ui_prefs(), before);
+        assert!(!shell.bot_sync_in_flight);
+    }
+
+    #[test]
+    fn current_ui_prefs_carries_all_bot_sync_settings() {
+        let shell = sync_test_shell();
+        let prefs = shell.current_ui_prefs();
+        assert_eq!(prefs.bots_root, shell.bots_root);
+        assert_eq!(
+            prefs.bots_repo_url.as_deref(),
+            Some("https://example.com/bots.git")
+        );
+        assert!(!prefs.bots_auto_sync);
+        assert_eq!(prefs, shell.snapshot.ui);
+        assert!(
+            !shell.active_bots_root().exists(),
+            "startup must preserve an empty clone destination"
+        );
+    }
+
+    #[test]
+    fn saving_empty_url_uses_local_mode_and_persists_settings() {
+        let mut shell = sync_test_shell();
+        let root = shell.active_bots_root();
+        let mut draft = sync_draft("   ");
+        draft.root = Some(root.clone());
+        draft.auto_sync = true;
+        shell.bot_sync_modal = Some(draft);
+        shell.save_bot_sync_modal();
+        assert!(shell.bot_sync_modal.is_none());
+        assert_eq!(shell.bots_root, Some(root));
+        assert!(shell.bots_repo_url.is_none());
+        assert!(shell.bots_auto_sync);
+        assert!(!shell.bot_sync_in_flight);
+        assert_eq!(shell.current_ui_prefs(), shell.snapshot.ui);
+        assert_eq!(shell.bot_sync_status.as_deref(), Some("本地共享目录模式"));
+    }
+
+    #[test]
+    fn bots_folder_pick_only_changes_open_draft() {
+        let mut shell = sync_test_shell();
+        let before = shell.current_ui_prefs();
+        shell.pending_folder = Some(FolderPurpose::BotsRoot);
+        shell.bot_sync_modal = Some(sync_draft(""));
+        assert!(shell.accept_bots_folder(Some(Path::new("picked-bots"))));
+        assert_eq!(
+            shell.bot_sync_modal.as_ref().unwrap().root,
+            Some(PathBuf::from("picked-bots"))
+        );
+        assert_eq!(shell.current_ui_prefs(), before);
+        assert_eq!(shell.snapshot.ui, before);
+        shell.pending_folder = Some(FolderPurpose::BotsRoot);
+        assert!(shell.accept_bots_folder(None));
+        assert_eq!(
+            shell.bot_sync_modal.as_ref().unwrap().root,
+            Some(PathBuf::from("picked-bots"))
+        );
+        shell.bot_sync_modal = None;
+        shell.pending_folder = Some(FolderPurpose::BotsRoot);
+        assert!(shell.accept_bots_folder(Some(Path::new("late-result"))));
+        shell.pending_folder = Some(FolderPurpose::Project);
+        assert!(!shell.accept_bots_folder(Some(Path::new("project"))));
+        assert!(matches!(shell.pending_folder, Some(FolderPurpose::Project)));
+        assert_eq!(shell.current_ui_prefs(), before);
+    }
+
+    #[test]
+    fn saving_sync_settings_while_busy_preserves_draft_and_preferences() {
+        let mut shell = sync_test_shell();
+        let before = shell.current_ui_prefs();
+        shell.bot_sync_modal = Some(sync_draft("https://example.com/other.git"));
+        shell.bot_sync_in_flight = true;
+        shell.save_bot_sync_modal();
+        assert!(shell.bot_sync_modal.is_some());
+        assert_eq!(shell.current_ui_prefs(), before);
+    }
+
+    #[test]
+    fn automatic_bot_sync_respects_disabled_busy_and_throttle() {
+        let mut shell = sync_test_shell();
+        shell.maybe_auto_sync_bots();
+        assert!(!shell.bot_sync_in_flight);
+        shell.bots_auto_sync = true;
+        shell.bot_sync_last_started = Some(Instant::now());
+        shell.bot_sync_dirty = true;
+        shell.maybe_auto_sync_bots();
+        assert!(!shell.bot_sync_in_flight);
+        assert!(
+            shell.bot_sync_dirty,
+            "throttling must keep unsynced edits queued"
+        );
+        shell.bot_sync_in_flight = true;
+        shell.bot_sync_last_started = None;
+        shell.maybe_auto_sync_bots();
+        assert!(shell.bot_sync_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn bot_sync_completion_reports_failures_and_clears_busy_state() {
+        let mut shell = sync_test_shell();
+        shell.bot_sync_in_flight = true;
+        shell.start_bot_sync(); // A repeated click must not start another task.
+        assert!(shell.bot_sync_rx.try_recv().is_err());
+        shell
+            .bot_sync_tx
+            .send(BotSyncResult {
+                root: shell.active_bots_root(),
+                url: shell.bots_repo_url.clone().unwrap(),
+                result: Err(BotSyncError::Conflict("test".into())),
+            })
+            .unwrap();
+        assert!(shell.drain_bot_sync());
+        assert!(!shell.bot_sync_in_flight);
+        assert!(shell.bot_sync_status.as_ref().unwrap().contains("冲突"));
+        assert_eq!(shell.runtime_notices.last(), shell.bot_sync_status.as_ref());
+        assert!(!shell.drain_bot_sync());
+    }
+
+    #[test]
+    fn bot_tab_callback_selection_opens_from_every_right_mode_and_is_idempotent() {
+        for initial in [
+            RightPaneMode::Tools,
+            RightPaneMode::Review,
+            RightPaneMode::FullscreenEditor,
+            RightPaneMode::BotPanel,
+        ] {
+            for initially_open in [false, true] {
+                let mut mode = initial;
+                let mut open = initially_open;
+                let mut actions = winc_app::shell::HostActions::default();
+                for _ in 0..2 {
+                    select_right_tab(&mut mode, &mut open, None, &mut actions);
+                    assert_eq!(mode, RightPaneMode::BotPanel);
+                    assert!(open);
+                    assert!(actions.request_redraw);
+                    assert_eq!(actions.switch_tools_view, None);
+                    actions.request_redraw = false;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn select_tools_view_returns_to_each_classic_tab_and_keeps_pane_open() {
+        use winc_app::shell::{HostActions, ShellToolsView};
+        for view in [
+            ShellToolsView::Files,
+            ShellToolsView::Search,
+            ShellToolsView::Commit,
+        ] {
+            for initially_open in [false, true] {
+                let mut mode = RightPaneMode::BotPanel;
+                let mut open = initially_open;
+                let mut actions = HostActions::default();
+                select_right_tab(&mut mode, &mut open, Some(view), &mut actions);
+                assert_eq!(mode, RightPaneMode::Tools);
+                assert!(open);
+                assert!(actions.request_redraw);
+                assert_eq!(actions.switch_tools_view, Some(view));
+                select_right_tab(&mut mode, &mut open, None, &mut actions);
+                assert_eq!(mode, RightPaneMode::BotPanel);
+                assert_eq!(actions.switch_tools_view, None);
+            }
+        }
+    }
+
+    #[test]
+    fn sync_bots_from_root_discovers_and_rebuilds_without_overwriting_local_workspace() {
+        let root = std::env::temp_dir().join(format!(
+            "ade-bots-sync-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("bot-1")).unwrap();
+        std::fs::create_dir_all(root.join("bot-2")).unwrap();
+        let raw = r#"{"id":"bot-1","name":"Shared","agent":"codex","workingDir":"missing-shared-workspace"}"#;
+        std::fs::write(root.join("bot-1/bot.json"), raw).unwrap();
+        std::fs::write(root.join("bot-2/bot.json"), r#"{"id":"bot-2","name":"New","agent":"codex","workingDir":"missing-other-machine-workspace"}"#).unwrap();
+        let mut local = winc_ade_runtime::parse_bot_json(raw).unwrap();
+        let local_workspace = root.join("local-workspace");
+        local.workspace_dir = Some(local_workspace.clone());
+        let (records, errors) = sync_bot_records_from_root(&root, &[local]);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records
+                .iter()
+                .find(|b| b.id == "bot-1")
+                .unwrap()
+                .workspace_dir
+                .as_ref(),
+            Some(&local_workspace)
+        );
+        assert!(
+            records
+                .iter()
+                .find(|b| b.id == "bot-2")
+                .unwrap()
+                .workspace_dir
+                .is_none()
+        );
+        assert!(root.join(".gitignore").is_file());
+        for rec in &records {
+            let paths = BotHomePaths::from_record(&root, rec);
+            assert!(paths.agents_md.is_file());
+            assert!(paths.claude_md.is_file());
+            assert!(paths.home_dir.join(".agents/skills").exists());
+            assert!(paths.home_dir.join(".claude/skills").exists());
+        }
+        assert_eq!(sync_bot_records_from_root(&root, &records).0, records);
+        let absent = root.join("absent");
+        assert!(sync_bot_records_from_root(&absent, &[]).0.is_empty());
+        assert!(!absent.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn test_wt(path: &str, branch: &str) -> WorktreeRecord {
+        WorktreeRecord {
+            path: PathBuf::from(path),
+            branch: Some(branch.to_owned()),
+            oid: None,
+            locked: false,
+            prunable: false,
+        }
+    }
+
+    #[test]
+    fn background_completion_stays_until_visited_and_rearms() {
+        let path = Path::new("repo");
+        let done = Instant::now();
+        let mut seen = BTreeMap::new();
+        let mut tabs = [ShellAgentSession {
+            worktree: path.to_owned(),
+            bot_id: None,
+            dispatch_id: None,
+            backend_key: "codex",
+            id: "thread".into(),
+            title: String::new(),
+            active: false,
+            selected_in_worktree: false,
+            running: false,
+            waiting: false,
+            failed: false,
+            error_code: None,
+            retry_at: None,
+            order: 1,
+            completed_at: None,
+        }];
+        assert!(unread_worktrees(&mut seen, &tabs, None).is_empty());
+        tabs[0].completed_at = Some(done);
+        assert!(unread_worktrees(&mut seen, &tabs, None).contains(path));
+        assert!(unread_worktrees(&mut seen, &tabs, Some(Path::new("other"))).contains(path));
+        assert!(unread_worktrees(&mut seen, &tabs, Some(path)).is_empty());
+        assert!(unread_worktrees(&mut seen, &tabs, None).is_empty());
+        tabs[0].completed_at = Some(done + Duration::from_secs(1));
+        assert!(unread_worktrees(&mut seen, &tabs, None).contains(path));
+        tabs[0].bot_id = Some("bot".into());
+        assert!(unread_worktrees(&mut seen, &tabs, None).is_empty());
+    }
+
+    #[test]
+    fn bot_completion_stays_until_visited_and_rearms() {
+        let done = Instant::now();
+        let mut seen = BTreeMap::new();
+        let mut tabs = [ShellAgentSession {
+            worktree: PathBuf::from("shared"),
+            bot_id: None,
+            dispatch_id: None,
+            backend_key: "codex",
+            id: "thread".into(),
+            title: String::new(),
+            active: false,
+            selected_in_worktree: false,
+            running: false,
+            waiting: false,
+            failed: false,
+            error_code: None,
+            retry_at: None,
+            order: 1,
+            completed_at: Some(done),
+        }];
+        // 普通 worktree 会话（bot_id: None）不进入 unread_bots
+        assert!(unread_bots(&mut seen, &tabs, None).is_empty());
+
+        // 非活跃 Bot 完成进入未读
+        tabs[0].bot_id = Some("bot-1".into());
+        assert!(unread_bots(&mut seen, &tabs, None).contains("bot-1"));
+        // 切换到其他 Bot 仍保持未读
+        assert!(unread_bots(&mut seen, &tabs, Some("bot-2")).contains("bot-1"));
+        // 切到该 Bot 清除未读
+        assert!(unread_bots(&mut seen, &tabs, Some("bot-1")).is_empty());
+        assert!(unread_bots(&mut seen, &tabs, None).is_empty());
+        // 再次有更新的 completed_at 重新进入未读
+        tabs[0].completed_at = Some(done + Duration::from_secs(1));
+        assert!(unread_bots(&mut seen, &tabs, None).contains("bot-1"));
+    }
+
+    #[test]
+    fn shell_options_isolate_from_classic_winc() {
+        let opts = shell_options();
+        assert_eq!(opts.title, APP_TITLE);
+        assert_eq!(opts.app_id.as_deref(), Some(APP_USER_MODEL_ID));
+        assert_eq!(opts.instance_name.as_deref(), Some(INSTANCE_NAME));
+        assert!(opts.skip_classic_restore);
+    }
+
+    #[test]
+    fn layout_collapses_diff_drawer_on_narrow_windows() {
+        let wide = AdeLayout::compute(Rect::new(0.0, 0.0, 1280.0, 800.0), true);
+        let diff = wide.diff.expect("wide window should show diff island");
+        assert_eq!(wide.status_bar.h, winc_theme::STATUS_HEIGHT);
+        assert_eq!(wide.nav.y, winc_theme::ISLAND_MARGIN);
+        assert_eq!(wide.main.y, wide.nav.y);
+        assert_eq!(diff.y, wide.nav.y);
+        assert!(wide.main.x > wide.nav.right());
+        assert!(diff.x > wide.main.right());
+        assert!((wide.status_bar.y - wide.nav.bottom()).abs() < 0.01);
+
+        let narrow = AdeLayout::compute(Rect::new(0.0, 0.0, 740.0, 600.0), true);
+        assert!(narrow.diff.is_none());
+        assert!((narrow.main.right() + winc_theme::ISLAND_MARGIN - 740.0).abs() < 0.01);
+
+        let closed = AdeLayout::compute(Rect::new(0.0, 0.0, 1280.0, 800.0), false);
+        assert!(closed.diff.is_none());
+    }
+
+    #[test]
+    fn right_pane_modes_and_default_ratios() {
+        let bounds = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        let tools = AdeLayout::compute_with_mode(bounds, true, RightPaneMode::Tools, None, None);
+        assert!(tools.main_visible);
+        assert!(tools.review.is_none());
+        let tools_r = tools.diff.expect("tools mode shows right tools pane");
+        // 默认比例 15% : 70% : 15%（允许 ISLAND_GAP 微差）。
+        let total = tools.nav.w + tools.main.w + tools_r.w;
+        assert!((tools.nav.w / total - 0.15).abs() < 0.01);
+        assert!((tools.main.w / total - 0.70).abs() < 0.01);
+        assert!((tools_r.w / total - 0.15).abs() < 0.01);
+
+        // 自定义比例在窗口缩放后保持一致。
+        let custom = AdeLayout::compute_with_mode(
+            Rect::new(0.0, 0.0, 2200.0, 1080.0),
+            true,
+            RightPaneMode::Tools,
+            Some(0.18),
+            Some(0.22),
+        );
+        let custom_r = custom.diff.expect("custom tools pane");
+        let custom_total = custom.nav.w + custom.main.w + custom_r.w;
+        assert!((custom.nav.w / custom_total - 0.18).abs() < 0.01);
+        assert!((custom_r.w / custom_total - 0.22).abs() < 0.01);
+
+        let review =
+            AdeLayout::compute_with_mode(bounds, true, RightPaneMode::Review, None, Some(0.22));
+        assert!(review.main_visible);
+        let rev_r = review.review.expect("review mode shows review pane");
+        assert!(review.diff.is_none());
+        // 审阅区默认与主工作区平分导航栏右侧空间（忽略常驻 right_ratio）。
+        assert!((review.main.w - rev_r.w).abs() < 0.5);
+
+        let restored =
+            AdeLayout::compute_with_mode(bounds, true, RightPaneMode::Tools, None, Some(0.22));
+        let restored_r = restored.diff.expect("closing review restores tools pane");
+        let restored_total = restored.nav.w + restored.main.w + restored_r.w;
+        assert!((restored_r.w / restored_total - 0.22).abs() < 0.01);
+
+        let dragged_review = AdeLayout::compute_with_review_ratio(
+            bounds,
+            true,
+            RightPaneMode::Review,
+            None,
+            Some(0.22),
+            Some(0.35),
+        );
+        let dragged_r = dragged_review.review.expect("custom review split");
+        let usable = dragged_review.main.w + dragged_r.w;
+        assert!((dragged_r.w / usable - 0.35).abs() < 0.01);
+
+        let full =
+            AdeLayout::compute_with_mode(bounds, true, RightPaneMode::FullscreenEditor, None, None);
+        assert!(!full.main_visible);
+        assert!(full.review.is_some());
+        assert!(full.diff.is_some());
+    }
+
+    #[test]
+    fn bottom_cut_shrinks_all_top_cards_above_status_bar() {
+        let bounds = Rect::new(0.0, 0.0, 1440.0, 900.0);
+        let base = AdeLayout::compute_with_bottom_cut(
+            bounds,
+            true,
+            RightPaneMode::Tools,
+            None,
+            None,
+            None,
+            0.0,
+        );
+        let cut = 346.0;
+        let docked = AdeLayout::compute_with_bottom_cut(
+            bounds,
+            true,
+            RightPaneMode::Tools,
+            None,
+            None,
+            None,
+            cut,
+        );
+        assert_eq!(docked.status_bar, base.status_bar);
+        assert!((base.nav.h - docked.nav.h - cut).abs() < 0.01);
+        assert!((base.main.h - docked.main.h - cut).abs() < 0.01);
+        let base_tools = base.diff.expect("base tools");
+        let docked_tools = docked.diff.expect("docked tools");
+        assert!((base_tools.h - docked_tools.h - cut).abs() < 0.01);
+        assert!((docked.status_bar.y - docked.main.bottom() - cut).abs() < 0.01);
+    }
+
+    #[test]
+    fn hit_test_prefers_last_registered_overlay_region() {
+        let regions = vec![
+            HitRegion {
+                rect: Rect::new(0.0, 0.0, 200.0, 30.0),
+                target: HitTarget::ToggleProject(PathBuf::from("/repo")),
+            },
+            HitRegion {
+                rect: Rect::new(170.0, 5.0, 20.0, 20.0),
+                target: HitTarget::RefreshWorktrees(PathBuf::from("/repo")),
+            },
+        ];
+        assert_eq!(
+            layout::hit_test(&regions, 20.0, 15.0),
+            Some(HitTarget::ToggleProject(PathBuf::from("/repo")))
+        );
+        assert_eq!(
+            layout::hit_test(&regions, 180.0, 15.0),
+            Some(HitTarget::RefreshWorktrees(PathBuf::from("/repo")))
+        );
+        assert_eq!(layout::hit_test(&regions, 250.0, 15.0), None);
+    }
+
+    fn sample_session(
+        worktree: &Path,
+        bot_id: Option<&str>,
+        id: &str,
+        active: bool,
+        selected_in_worktree: bool,
+        order: u64,
+    ) -> ShellAgentSession {
+        ShellAgentSession {
+            bot_id: bot_id.map(str::to_owned),
+            dispatch_id: None,
+            worktree: worktree.to_path_buf(),
+            backend_key: "codex",
+            id: id.to_owned(),
+            title: id.to_owned(),
+            active,
+            selected_in_worktree,
+            running: false,
+            waiting: false,
+            failed: false,
+            error_code: None,
+            retry_at: None,
+            completed_at: None,
+            order,
+        }
+    }
+
+    #[test]
+    fn sync_agent_tabs_persists_selected_in_worktree_when_parked() {
+        let wt_active = PathBuf::from("/wt-active");
+        let wt_parked = PathBuf::from("/wt-parked");
+        let live = vec![
+            sample_session(&wt_active, None, "a-1", true, true, 1),
+            sample_session(&wt_active, None, "a-2", false, false, 2),
+            sample_session(&wt_parked, None, "p-1", false, true, 10),
+            sample_session(&wt_parked, None, "p-2", false, false, 20),
+        ];
+        let mut seen = BTreeSet::new();
+        let mut restored = BTreeSet::new();
+
+        let next = compute_next_saved_tabs(&live, &[], &mut seen, &mut restored);
+
+        let saved = |id: &str| next.iter().find(|t| t.session_id == id).unwrap();
+        assert!(saved("a-1").active);
+        assert!(!saved("a-2").active);
+        assert!(saved("p-1").active);
+        assert!(!saved("p-2").active);
+    }
+
+    #[test]
+    fn build_display_sessions_preserves_saved_active_as_selected_in_worktree() {
+        let wt_saved = PathBuf::from("/wt-saved");
+        let saved_agent_tabs = vec![
+            SavedAgentTab {
+                bot_id: Some("bot-1".into()),
+                worktree: wt_saved.clone(),
+                backend: Backend::Codex,
+                session_id: "s-1".into(),
+                title: "s-1".into(),
+                active: true,
+                order: 10,
+            },
+            SavedAgentTab {
+                bot_id: Some("bot-1".into()),
+                worktree: wt_saved.clone(),
+                backend: Backend::Codex,
+                session_id: "s-2".into(),
+                title: "s-2".into(),
+                active: false,
+                order: 20,
+            },
+        ];
+
+        let display = merge_display_sessions(&[], &saved_agent_tabs, &BTreeSet::new());
+        let find = |id: &str| display.iter().find(|s| s.id == id).unwrap();
+        assert!(!find("s-1").active);
+        assert!(find("s-1").selected_in_worktree);
+        assert!(!find("s-2").active);
+        assert!(!find("s-2").selected_in_worktree);
+    }
+
+    #[test]
+    fn pick_preferred_session_prefers_selected_in_worktree_over_order() {
+        let bot_wt = PathBuf::from("/bot-wt");
+        let repo_wt = PathBuf::from("/repo-wt");
+        let live = vec![
+            // Older tab is selected_in_worktree; newer tab is not. Neither is foreground active.
+            sample_session(&bot_wt, Some("bot-1"), "bot-old-selected", false, true, 10),
+            sample_session(&bot_wt, Some("bot-1"), "bot-new", false, false, 20),
+            // Mixed worktree with a bot session.
+            sample_session(&repo_wt, Some("bot-x"), "wt-bot", false, false, 30),
+            sample_session(&repo_wt, None, "wt-old-selected", false, true, 15),
+            sample_session(&repo_wt, None, "wt-new", false, false, 25),
+        ];
+
+        let bot_target = pick_preferred_session(
+            live.iter()
+                .filter(|s| s.bot_id.as_deref() == Some("bot-1")),
+        )
+        .unwrap();
+        assert_eq!(bot_target.id, "bot-old-selected");
+
+        let wt_target = pick_preferred_session(
+            live.iter()
+                .filter(|s| s.worktree == repo_wt && s.bot_id.is_none()),
+        )
+        .unwrap();
+        assert_eq!(wt_target.id, "wt-old-selected");
+
+        // Foreground active still wins over parked selected_in_worktree.
+        let with_fg = vec![
+            sample_session(&bot_wt, Some("bot-1"), "parked-sel", false, true, 100),
+            sample_session(&bot_wt, Some("bot-1"), "fg-active", true, true, 1),
+        ];
+        assert_eq!(
+            pick_preferred_session(with_fg.iter()).unwrap().id,
+            "fg-active"
+        );
+    }
+
+    #[test]
+    fn refreshed_worktrees_show_newly_added_and_persist() {
+        let repo = PathBuf::from("/repo");
+        let hidden_old = PathBuf::from("/repo-old-hidden");
+        let new_wt = PathBuf::from("/repo-new");
+        let mut visible = BTreeMap::from([(repo.clone(), vec![repo.clone()])]);
+        let prev = vec![test_wt("/repo", "main"), test_wt("/repo-old-hidden", "old")];
+        let curr = vec![
+            test_wt("/repo", "main"),
+            test_wt("/repo-old-hidden", "old"),
+            test_wt("/repo-new", "feat/new"),
+        ];
+
+        let (changed, removed) =
+            reconcile_refreshed_worktrees(&mut visible, &repo, Some(&prev), &curr, &[]);
+        assert!(changed);
+        assert!(removed.is_empty());
+        assert_eq!(visible[&repo], vec![repo.clone(), new_wt]);
+        assert!(!visible[&repo].contains(&hidden_old));
+    }
+
+    #[test]
+    fn first_worktree_load_preserves_hidden_worktrees() {
+        let repo = PathBuf::from("/repo");
+        let mut visible = BTreeMap::from([(repo.clone(), vec![repo.clone()])]);
+        let curr = vec![
+            test_wt("/repo", "main"),
+            test_wt("/repo-old-hidden", "old"),
+        ];
+
+        let (changed, removed) =
+            reconcile_refreshed_worktrees(&mut visible, &repo, None, &curr, &[]);
+        assert!(!changed);
+        assert!(removed.is_empty());
+        assert_eq!(visible[&repo], vec![repo]);
+    }
+
+    #[test]
+    fn refreshed_worktrees_remove_deleted_entries() {
+        let repo = PathBuf::from("/repo");
+        let gone = PathBuf::from("/repo-gone");
+        let keep = PathBuf::from("/repo-keep");
+        let mut visible = BTreeMap::from([(repo.clone(), vec![repo.clone(), keep.clone(), gone.clone()])]);
+        let prev = vec![
+            test_wt("/repo", "main"),
+            test_wt("/repo-keep", "keep"),
+            test_wt("/repo-gone", "gone"),
+        ];
+        let curr = vec![test_wt("/repo", "main"), test_wt("/repo-keep", "keep")];
+
+        let (changed, removed) =
+            reconcile_refreshed_worktrees(&mut visible, &repo, Some(&prev), &curr, &[]);
+        assert!(changed);
+        assert_eq!(removed, BTreeSet::from([gone]));
+        assert_eq!(visible[&repo], vec![repo, keep]);
+    }
+
+    #[test]
+    fn snapshot_sync_appends_runtime_added_worktrees_without_unhiding_old() {
+        let repo = PathBuf::from("/repo");
+        let hidden_locally = PathBuf::from("/repo-hidden");
+        let dispatched = PathBuf::from("/repo-dispatched");
+        let other_repo = PathBuf::from("/other");
+        let mut local = BTreeMap::from([(repo.clone(), vec![repo.clone()])]);
+        let previous =
+            BTreeMap::from([(repo.clone(), vec![repo.clone(), hidden_locally.clone()])]);
+        let current = BTreeMap::from([
+            (
+                repo.clone(),
+                vec![repo.clone(), hidden_locally.clone(), dispatched.clone()],
+            ),
+            (other_repo.clone(), vec![other_repo.clone()]),
+        ]);
+
+        sync_visible_worktrees_from_snapshot(&mut local, &previous, &current);
+        assert_eq!(local[&repo], vec![repo, dispatched]);
+        assert!(!local[&PathBuf::from("/repo")].contains(&hidden_locally));
+        assert_eq!(local[&other_repo], vec![other_repo]);
+    }
+
+    #[test]
+    fn poll_host_dispatches_reports_error_code_and_handles_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "winc-ade-poll-fb-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let wt = dir.join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+
+        let mut runtime = RuntimeClient::start_in_process(
+            RuntimeConfig {
+                state_path: None,
+                host_managed_dispatch: true,
+            },
+            || {},
+        );
+        // 1) quota_exceeded with fallback -> updates summary with code/retry_at and dispatches next backend on same worktree.
+        runtime
+            .send(RuntimeCommand::DispatchTask(winc_ade_runtime::DispatchRequest {
+                repo: dir.clone(),
+                branch: "feat/fb".to_owned(),
+                base_ref: None,
+                backend: Backend::Codex,
+                brief: "fix bug".to_owned(),
+                from_bot: Some("bot-2".to_owned()),
+                worktree_path: Some(wt.clone()),
+                model: None,
+                effort: None,
+                permissions: None,
+                fallback_backends: vec![Backend::Claude],
+            }))
+            .unwrap();
+        // Wait for dispatch-1
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && runtime.snapshot().dispatches.is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let d1 = runtime.snapshot().dispatches[0].clone();
+
+        let mut active_host_dispatches = BTreeMap::new();
+        active_host_dispatches.insert(
+            d1.id.clone(),
+            DispatchTrack {
+                last_running: true,
+                last_failed: false,
+                reported_terminal: false,
+                repo: d1.repo.clone(),
+                worktree: d1.worktree.clone(),
+                branch: d1.branch.clone(),
+                brief: d1.brief.clone(),
+                from_bot: d1.from_bot.clone(),
+                backend: d1.backend,
+                model: None,
+                effort: None,
+                permissions: None,
+                fallback_backends: d1.fallback_backends.clone(),
+            },
+        );
+        let failed_quota_session = ShellAgentSession {
+            bot_id: None,
+            dispatch_id: Some(d1.id.clone()),
+            worktree: wt.clone(),
+            backend_key: "codex",
+            id: "thread-1".to_owned(),
+            title: "d1".to_owned(),
+            active: false,
+            selected_in_worktree: false,
+            running: false,
+            waiting: false,
+            failed: true,
+            error_code: Some("quota_exceeded".to_owned()),
+            retry_at: Some("4:09 AM".to_owned()),
+            completed_at: None,
+            order: 1,
+        };
+        poll_host_dispatches_on(
+            &mut runtime,
+            &mut active_host_dispatches,
+            &[failed_quota_session],
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && runtime.snapshot().dispatches.len() < 2 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let snap = runtime.snapshot();
+        assert_eq!(snap.dispatches.len(), 2, "expected fallback dispatch");
+        let updated_d1 = snap.dispatches.iter().find(|d| d.id == d1.id).unwrap();
+        assert_eq!(updated_d1.error_code.as_deref(), Some("quota_exceeded"));
+        assert_eq!(updated_d1.retry_at.as_deref(), Some("4:09 AM"));
+        let sum = updated_d1.summary.as_deref().unwrap_or("");
+        assert!(sum.contains("quota_exceeded"), "summary: {sum}");
+        assert!(sum.contains("4:09 AM"), "summary: {sum}");
+        assert!(sum.contains("claude"), "summary: {sum}");
+        let d2 = snap.dispatches.iter().find(|d| d.id != d1.id).unwrap();
+        assert_eq!(d2.backend, Backend::Claude);
+        assert_eq!(d2.worktree, d1.worktree);
+
+        // 2) Plain "failed" must NOT trigger fallback even when fallback_backends is configured.
+        active_host_dispatches.insert(
+            d2.id.clone(),
+            DispatchTrack {
+                last_running: true,
+                last_failed: false,
+                reported_terminal: false,
+                repo: d2.repo.clone(),
+                worktree: d2.worktree.clone(),
+                branch: d2.branch.clone(),
+                brief: d2.brief.clone(),
+                from_bot: d2.from_bot.clone(),
+                backend: d2.backend,
+                model: None,
+                effort: None,
+                permissions: None,
+                fallback_backends: vec![Backend::Antigravity],
+            },
+        );
+        let plain_failed_session = ShellAgentSession {
+            bot_id: None,
+            dispatch_id: Some(d2.id.clone()),
+            worktree: wt.clone(),
+            backend_key: "claude",
+            id: "thread-2".to_owned(),
+            title: "d2".to_owned(),
+            active: false,
+            selected_in_worktree: false,
+            running: false,
+            waiting: false,
+            failed: true,
+            error_code: Some("failed".to_owned()),
+            retry_at: None,
+            completed_at: None,
+            order: 2,
+        };
+        poll_host_dispatches_on(
+            &mut runtime,
+            &mut active_host_dispatches,
+            &[plain_failed_session],
+        );
+        runtime.send(RuntimeCommand::Ping).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if runtime.drain_events().contains(&RuntimeEvent::Pong) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            runtime.snapshot().dispatches.len(),
+            2,
+            "plain failed must not trigger fallback"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_expand_running_worktree_once_and_respects_manual_collapse() {
+        let mut expanded = BTreeSet::new();
+        let mut auto_expanded = BTreeSet::new();
+        let wt = PathBuf::from("G:/code/Winc.worktrees/ade-task");
+        let running_session = ShellAgentSession {
+            bot_id: None,
+            dispatch_id: Some("d-1".to_owned()),
+            worktree: wt.clone(),
+            backend_key: "codex",
+            id: "t-1".to_owned(),
+            title: "task".to_owned(),
+            active: false,
+            selected_in_worktree: false,
+            running: true,
+            waiting: false,
+            failed: false,
+            error_code: None,
+            retry_at: None,
+            completed_at: None,
+            order: 1,
+        };
+
+        // 首次出现 running 会话时自动展开。
+        sync_auto_expanded_worktrees(
+            &mut expanded,
+            &mut auto_expanded,
+            std::slice::from_ref(&running_session),
+        );
+        assert!(expanded.contains(&wt));
+        assert!(auto_expanded.contains(&wt));
+
+        // 用户手动收起后，只要该轮任务仍在运行，就不会被强行弹回。
+        expanded.remove(&wt);
+        sync_auto_expanded_worktrees(
+            &mut expanded,
+            &mut auto_expanded,
+            std::slice::from_ref(&running_session),
+        );
+        assert!(!expanded.contains(&wt));
+        assert!(auto_expanded.contains(&wt));
+
+        // 任务全部完成后清理 auto_expanded 记录，下一轮新任务可再次自动展开。
+        let mut idle_session = running_session.clone();
+        idle_session.running = false;
+        sync_auto_expanded_worktrees(&mut expanded, &mut auto_expanded, &[idle_session]);
+        assert!(!auto_expanded.contains(&wt));
+        assert!(!expanded.contains(&wt));
+
+        sync_auto_expanded_worktrees(&mut expanded, &mut auto_expanded, &[running_session]);
+        assert!(expanded.contains(&wt));
+    }
+
+    fn make_test_item(
+        id: &str,
+        from: &str,
+        to: &str,
+        status: BotItemStatus,
+    ) -> BotItemRecord {
+        BotItemRecord {
+            id: id.to_owned(),
+            from_bot: from.to_owned(),
+            to_bot: to.to_owned(),
+            worktree: None,
+            branch: None,
+            kind: winc_ade_runtime::BotItemKind::Review,
+            status,
+            title: format!("Item {id}"),
+            verdict: None,
+            note: String::new(),
+            version: 1,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn partition_bot_items_groups_by_active_bot() {
+        let items = vec![
+            make_test_item("1", "bot-a", "bot-b", BotItemStatus::Open),
+            make_test_item("2", "bot-b", "bot-a", BotItemStatus::Open),
+            make_test_item("3", "bot-c", "bot-d", BotItemStatus::Open),
+            make_test_item("4", "bot-a", "bot-b", BotItemStatus::Done),
+            make_test_item("5", "bot-b", "bot-a", BotItemStatus::Cancelled),
+            make_test_item("6", "bot-c", "bot-d", BotItemStatus::Done),
+        ];
+
+        let g = partition_bot_items(&items, Some("bot-b"));
+        fn ids<'a>(v: &[&'a BotItemRecord]) -> Vec<&'a str> {
+            v.iter().map(|i| i.id.as_str()).collect()
+        }
+        assert_eq!(ids(&g.needs_you), vec!["1"]);
+        assert_eq!(ids(&g.outgoing), vec!["2"]);
+        assert_eq!(ids(&g.done), vec!["4", "5"]);
+
+        let all = partition_bot_items(&items, None);
+        assert_eq!(ids(&all.needs_you), vec!["1", "2", "3"]);
+        assert!(all.outgoing.is_empty());
+        assert_eq!(ids(&all.done), vec!["4", "5", "6"]);
+    }
+
+    #[test]
+    fn count_open_items_by_bot_counts_only_open_by_to_bot() {
+        let items = vec![
+            make_test_item("1", "bot-a", "bot-b", BotItemStatus::Open),
+            make_test_item("2", "bot-c", "bot-b", BotItemStatus::Open),
+            make_test_item("3", "bot-b", "bot-a", BotItemStatus::Open),
+            make_test_item("4", "bot-a", "bot-b", BotItemStatus::Done),
+            make_test_item("5", "bot-a", "bot-c", BotItemStatus::Cancelled),
+        ];
+
+        let counts = count_open_items_by_bot(&items);
+        assert_eq!(counts.get("bot-b"), Some(&2));
+        assert_eq!(counts.get("bot-a"), Some(&1));
+        assert_eq!(counts.get("bot-c"), None);
+    }
+
+    #[test]
+    fn partition_bot_dispatches_filters_and_sorts_desc() {
+        fn make_dispatch(
+            id: &str,
+            from_bot: Option<&str>,
+            updated_at: u64,
+        ) -> DispatchRecord {
+            DispatchRecord {
+                id: id.to_owned(),
+                repo: PathBuf::from("/repo"),
+                branch: format!("branch-{id}"),
+                base_ref: None,
+                worktree: PathBuf::from(format!("/repo.worktrees/{id}")),
+                backend: Backend::Codex,
+                brief: "brief".to_owned(),
+                from_bot: from_bot.map(str::to_owned),
+                model: None,
+                effort: None,
+                permissions: None,
+                fallback_backends: Vec::new(),
+                session_id: format!("s-{id}"),
+                status: DispatchStatus::Running,
+                summary: None,
+                error_code: None,
+                retry_at: None,
+                requested_backend: None,
+                fallback_reason: None,
+                created_at: updated_at,
+                updated_at,
+            }
+        }
+
+        let dispatches = vec![
+            make_dispatch("d-1", Some("bot-a"), 100),
+            make_dispatch("d-2", Some("bot-b"), 300),
+            make_dispatch("d-3", Some("bot-a"), 200),
+            make_dispatch("d-4", Some("bot-a"), 200),
+            make_dispatch("d-5", None, 250),
+        ];
+
+        let a_ids: Vec<&str> = partition_bot_dispatches(&dispatches, Some("bot-a"))
+            .into_iter()
+            .map(|d| d.id.as_str())
+            .collect();
+        assert_eq!(a_ids, vec!["d-4", "d-3", "d-1"]);
+
+        let all_ids: Vec<&str> = partition_bot_dispatches(&dispatches, None)
+            .into_iter()
+            .map(|d| d.id.as_str())
+            .collect();
+        assert_eq!(all_ids, vec!["d-2", "d-5", "d-4", "d-3", "d-1"]);
+    }
+
+    #[test]
+    fn collect_bot_home_files_orders_and_skips_missing() {
+        let base = std::env::temp_dir().join(format!(
+            "winc-ade-bot-home-files-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let rec = BotRecord {
+            id: "bot-test".to_owned(),
+            name: "测试 Bot".to_owned(),
+            avatar: None,
+            color: None,
+            backend: Backend::Codex,
+            system_prompt: String::new(),
+            workspace_dir: None,
+            memory_enabled: true,
+            sessions: Vec::new(),
+            created_at: 0,
+        };
+        let paths = BotHomePaths::from_record(&base, &rec);
+        std::fs::create_dir_all(&paths.memory_dir).expect("create memory dir");
+        std::fs::create_dir_all(paths.skills_dir.join("zeta")).expect("create skill zeta");
+        std::fs::create_dir_all(paths.skills_dir.join("alpha")).expect("create skill alpha");
+        std::fs::create_dir_all(paths.skills_dir.join("empty")).expect("create empty skill");
+
+        // Only create SOUL.md (leave MEMORY.md missing to ensure missing items are skipped).
+        std::fs::write(&paths.soul_md, "# Soul").expect("write SOUL.md");
+        std::fs::write(paths.memory_dir.join("b.md"), "b").expect("write b.md");
+        std::fs::write(paths.memory_dir.join("a.md"), "a").expect("write a.md");
+        std::fs::write(paths.memory_dir.join("ignore.txt"), "txt").expect("write ignore.txt");
+        std::fs::write(paths.skills_dir.join("zeta").join("SKILL.md"), "z").expect("write z");
+        std::fs::write(paths.skills_dir.join("alpha").join("SKILL.md"), "a").expect("write a");
+
+        let files = collect_bot_home_files(&paths);
+        let summary: Vec<(&str, BotHomeFileGroup)> = files
+            .iter()
+            .map(|f| (f.title.as_str(), f.group))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("SOUL.md", BotHomeFileGroup::Core),
+                ("a.md", BotHomeFileGroup::Memory),
+                ("b.md", BotHomeFileGroup::Memory),
+                ("alpha/SKILL.md", BotHomeFileGroup::Skill),
+                ("zeta/SKILL.md", BotHomeFileGroup::Skill),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn read_bot_file_preview_truncates_utf8_safely_and_handles_missing() {
+        let base = std::env::temp_dir().join(format!(
+            "winc-ade-bot-preview-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("create temp dir");
+
+        let file = base.join("MEMORY.md");
+        let text = "你好世界".repeat(10); // 120 bytes (3 bytes per char)
+        std::fs::write(&file, &text).expect("write MEMORY.md");
+
+        // 10 bytes cuts right inside the 4th CJK character (bytes 9..12).
+        let preview = read_bot_file_preview(&file, 10);
+        assert!(preview.truncated);
+        assert_eq!(preview.title, "MEMORY.md");
+        assert_eq!(preview.content, "你好世");
+
+        let missing = read_bot_file_preview(&base.join("does-not-exist.md"), 64);
+        assert!(!missing.truncated);
+        assert!(missing.content.contains("无法读取文件"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_dispatch_source_tab_prefers_exact_source_or_falls_back() {
+        let wt = PathBuf::from("/bot");
+        let sessions = vec![
+            sample_session(&wt, Some("bot-1"), "source", false, false, 1),
+            sample_session(&wt, Some("bot-1"), "preferred", true, true, 2),
+        ];
+        let target = DispatchSourceTab {
+            bot_id: "bot-1".into(),
+            worktree: wt,
+            backend_key: sessions[0].backend_key.to_owned(),
+            session_id: "source".into(),
+        };
+        assert_eq!(
+            resolve_dispatch_source_tab(Some(&target), "bot-1", &sessions)
+                .unwrap()
+                .id,
+            "source"
+        );
+        assert!(resolve_dispatch_source_tab(None, "bot-1", &sessions).is_none());
+        assert!(resolve_dispatch_source_tab(Some(&target), "bot-2", &sessions).is_none());
+        assert!(resolve_dispatch_source_tab(Some(&target), "bot-1", &sessions[1..]).is_none());
+        let other_bot = vec![sample_session(
+            &target.worktree,
+            Some("bot-2"),
+            "source",
+            true,
+            true,
+            1,
+        )];
+        assert!(resolve_dispatch_source_tab(Some(&target), "bot-1", &other_bot).is_none());
+    }
+
+    #[test]
+    fn compute_temp_worktrees_marks_linked_dispatch_and_skips_main_repo() {
+        let repo = PathBuf::from("/repo");
+        let wt = PathBuf::from("/repo.worktrees/task-1");
+        let dispatches = vec![
+            winc_ade_runtime::DispatchRecord {
+                id: "d-main".into(),
+                repo: repo.clone(),
+                branch: "main".into(),
+                base_ref: None,
+                worktree: repo.clone(),
+                backend: Backend::Codex,
+                brief: "main".into(),
+                from_bot: None,
+                model: None,
+                effort: None,
+                permissions: None,
+                fallback_backends: Vec::new(),
+                session_id: "s-1".into(),
+                status: winc_ade_runtime::DispatchStatus::Completed,
+                summary: None,
+                error_code: None,
+                retry_at: None,
+                requested_backend: None,
+                fallback_reason: None,
+                created_at: 100,
+                updated_at: 200,
+            },
+            winc_ade_runtime::DispatchRecord {
+                id: "d-wt".into(),
+                repo: repo.clone(),
+                branch: "task-1".into(),
+                base_ref: None,
+                worktree: wt.clone(),
+                backend: Backend::Codex,
+                brief: "wt".into(),
+                from_bot: Some("bot-1".into()),
+                model: None,
+                effort: None,
+                permissions: None,
+                fallback_backends: Vec::new(),
+                session_id: "s-2".into(),
+                status: winc_ade_runtime::DispatchStatus::Completed,
+                summary: None,
+                error_code: None,
+                retry_at: None,
+                requested_backend: None,
+                fallback_reason: None,
+                created_at: 100,
+                updated_at: 200,
+            },
+        ];
+        let map = compute_temp_worktrees(&dispatches);
+        assert_eq!(map.len(), 1);
+        assert_eq!(map[&wt].repo, repo);
+        assert_eq!(map[&wt].from_bot.as_deref(), Some("bot-1"));
+        let mut records = dispatches.clone();
+        for (updated_at, from_bot) in [
+            (500, Some("  ")),
+            (400, None),
+            (300, Some(" bot-new ")),
+            (250, Some("bot-old")),
+        ] {
+            let mut record = dispatches[1].clone();
+            record.updated_at = updated_at;
+            record.from_bot = from_bot.map(str::to_owned);
+            records.push(record);
+        }
+        assert_eq!(
+            compute_temp_worktrees(&records)[&wt].from_bot.as_deref(),
+            Some("bot-new")
+        );
+        records.reverse();
+        assert_eq!(
+            compute_temp_worktrees(&records)[&wt].from_bot.as_deref(),
+            Some("bot-new")
+        );
+        records.iter_mut().for_each(|d| d.from_bot = None);
+        assert_eq!(compute_temp_worktrees(&records)[&wt].from_bot, None);
+        records
+            .iter_mut()
+            .for_each(|d| d.from_bot = Some(" ".into()));
+        assert_eq!(compute_temp_worktrees(&records)[&wt].from_bot, None);
+        records[0].worktree = PathBuf::new();
+        assert!(!compute_temp_worktrees(&records).contains_key(&PathBuf::new()));
+    }
+
+    #[test]
+    fn evaluate_temp_worktree_actions_hides_at_5m_and_deletes_at_24h() {
+        let repo = PathBuf::from("/repo");
+        let wt = PathBuf::from("/repo.worktrees/temp-task");
+        let mut dispatches = vec![winc_ade_runtime::DispatchRecord {
+            id: "d-1".into(),
+            repo: repo.clone(),
+            branch: "temp-task".into(),
+            base_ref: None,
+            worktree: wt.clone(),
+            backend: Backend::Codex,
+            brief: "do task".into(),
+            from_bot: Some("bot-1".into()),
+            model: None,
+            effort: None,
+            permissions: None,
+            fallback_backends: Vec::new(),
+            session_id: "s-1".into(),
+            status: winc_ade_runtime::DispatchStatus::Completed,
+            summary: None,
+            error_code: None,
+            retry_at: None,
+            requested_backend: None,
+            fallback_reason: None,
+            created_at: 1_000,
+            updated_at: 1_000,
+        }];
+        let temp_map = compute_temp_worktrees(&dispatches);
+        let visible = BTreeMap::from([(repo.clone(), vec![repo.clone(), wt.clone()])]);
+        let empty_sessions = Vec::new();
+        let empty_live = Vec::new();
+        let empty_ts = BTreeMap::new();
+
+        // Under 5 minutes -> no action.
+        assert!(evaluate_temp_worktree_actions(
+            &temp_map,
+            &dispatches,
+            &empty_sessions,
+            &empty_live,
+            &visible,
+            &empty_ts,
+            &empty_ts,
+            None,
+            1_000 + TEMP_WT_HIDE_SECS - 1,
+        )
+        .is_empty());
+
+        // At 5 minutes -> Hide.
+        assert_eq!(
+            evaluate_temp_worktree_actions(
+                &temp_map,
+                &dispatches,
+                &empty_sessions,
+                &empty_live,
+                &visible,
+                &empty_ts,
+                &empty_ts,
+                None,
+                1_000 + TEMP_WT_HIDE_SECS,
+            ),
+            vec![TempWorktreeAction::Hide {
+                repo: repo.clone(),
+                worktree: wt.clone(),
+            }]
+        );
+
+        // If user is currently viewing it -> no action.
+        assert!(evaluate_temp_worktree_actions(
+            &temp_map,
+            &dispatches,
+            &empty_sessions,
+            &empty_live,
+            &visible,
+            &empty_ts,
+            &empty_ts,
+            Some(wt.as_path()),
+            1_000 + TEMP_WT_DELETE_SECS,
+        )
+        .is_empty());
+
+        // User interacted recently -> resets the 5m timer.
+        let recent_interaction = BTreeMap::from([(wt.clone(), 1_000 + TEMP_WT_HIDE_SECS)]);
+        assert!(evaluate_temp_worktree_actions(
+            &temp_map,
+            &dispatches,
+            &empty_sessions,
+            &empty_live,
+            &visible,
+            &recent_interaction,
+            &empty_ts,
+            None,
+            1_000 + TEMP_WT_HIDE_SECS + 60,
+        )
+        .is_empty());
+
+        // Already hidden at 5m -> no redundant Hide.
+        let hidden_visible = BTreeMap::from([(repo.clone(), vec![repo.clone()])]);
+        assert!(evaluate_temp_worktree_actions(
+            &temp_map,
+            &dispatches,
+            &empty_sessions,
+            &empty_live,
+            &hidden_visible,
+            &empty_ts,
+            &empty_ts,
+            None,
+            1_000 + TEMP_WT_HIDE_SECS + 10,
+        )
+        .is_empty());
+
+        // At 24 hours -> Delete even when already hidden.
+        assert_eq!(
+            evaluate_temp_worktree_actions(
+                &temp_map,
+                &dispatches,
+                &empty_sessions,
+                &empty_live,
+                &hidden_visible,
+                &empty_ts,
+                &empty_ts,
+                None,
+                1_000 + TEMP_WT_DELETE_SECS,
+            ),
+            vec![TempWorktreeAction::Delete {
+                repo: repo.clone(),
+                worktree: wt.clone(),
+            }]
+        );
+
+        // Retry cooldown skips duplicate Delete.
+        let attempted = BTreeMap::from([(wt.clone(), 1_000 + TEMP_WT_DELETE_SECS)]);
+        assert!(evaluate_temp_worktree_actions(
+            &temp_map,
+            &dispatches,
+            &empty_sessions,
+            &empty_live,
+            &hidden_visible,
+            &empty_ts,
+            &attempted,
+            None,
+            1_000 + TEMP_WT_DELETE_SECS + 60,
+        )
+        .is_empty());
+
+        // Active dispatch never hides or deletes.
+        dispatches[0].status = winc_ade_runtime::DispatchStatus::Running;
+        assert!(evaluate_temp_worktree_actions(
+            &temp_map,
+            &dispatches,
+            &empty_sessions,
+            &empty_live,
+            &visible,
+            &empty_ts,
+            &empty_ts,
+            None,
+            1_000 + TEMP_WT_DELETE_SECS * 2,
+        )
+        .is_empty());
+    }
+}

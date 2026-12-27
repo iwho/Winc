@@ -1,0 +1,19 @@
+[package]
+name = "winc-ade-app"
+description = "Winc ADE 桌面外壳：主布局状态机、导航栏、统一审阅区、右边栏与 Agent 视图。"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+cpui-render.workspace = true
+winc-ade-runtime.workspace = true
+winc-app.workspace = true
+winc-theme.workspace = true
+winit.workspace = true
+
+[lints]
+workspace = true

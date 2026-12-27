@@ -38,7 +38,7 @@ impl App {
             d.preview_kind() == Some(kind)
                 && d.edits_text()
                 && d.readonly_reason().is_none()
-                && d.preview_mode() != PreviewMode::Preview
+                && !matches!(d.preview_mode(), PreviewMode::Preview | PreviewMode::Visual)
         })
     }
 

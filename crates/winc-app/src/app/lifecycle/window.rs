@@ -539,6 +539,15 @@ impl App {
             .sync_fonts(renderer.font_system().revision());
         self.sync_wallpaper(renderer);
         let (window, scale) = (self.layout.window, renderer.scale());
+        if self.shell.is_some() {
+            self.refresh_shell_meta((window.w, window.h));
+            #[cfg(windows)]
+            self.sync_window_input();
+            if !self.shell_meta.base_rects.is_empty() {
+                renderer.base_next_frame(&self.shell_meta.base_rects);
+            }
+            return;
+        }
         if self.settings_reuses_base(window, scale) {
             // 滚动设置页时由保存的快照覆盖整个窗口，无需先填充背景。
             renderer.cover_next_frame(window);
@@ -678,6 +687,55 @@ impl App {
             (self.frame.frame_log).record(elapsed, refresh, size, reclaimed);
         }
         self.refresh_hover();
+        if self.shell.is_some() {
+            if self.focus == Focus::Agent && self.shell_meta.agent_rect.is_some() {
+                self.update_ime_area();
+                return;
+            }
+            self.ime.cursor = self.shell_meta.ime_cursor;
+            let allowed = self.ime.cursor.is_some();
+            if self.ime.allowed != Some(allowed)
+                && let Some(window) = &self.window.handle
+            {
+                window.set_ime_allowed(allowed);
+                self.ime.allowed = Some(allowed);
+                self.ime.last_area = None;
+            }
+            if allowed
+                && let (Some(area), Some(window)) = (self.ime.cursor, &self.window.handle)
+                && self.ime.last_area != Some(area)
+            {
+                self.ime.last_area = Some(area);
+                let zoom = f64::from(self.zoom());
+                let position = winit::dpi::LogicalPosition::new(
+                    f64::from(area.x) * zoom,
+                    f64::from(area.y) * zoom,
+                );
+                window.set_ime_cursor_area(
+                    position,
+                    winit::dpi::LogicalSize::new(
+                        f64::from(area.w) * zoom,
+                        f64::from(area.h) * zoom,
+                    ),
+                );
+                #[cfg(windows)]
+                crate::windows::set_ime_composition_position(window, position);
+            }
+            let icon = if self
+                .window_control_at(self.pointer.mouse.0, self.pointer.mouse.1)
+                .is_some()
+            {
+                CursorIcon::Default
+            } else {
+                self.shell_meta.cursor_icon.unwrap_or(CursorIcon::Default)
+            };
+            if self.pointer.cursor_icon != icon {
+                self.pointer.cursor_icon = icon;
+                if let Some(window) = &self.window.handle {
+                    window.set_cursor(icon);
+                }
+            }
+        }
         if let Some(then) = self.frame.after_paint.take() {
             then(self);
         }
