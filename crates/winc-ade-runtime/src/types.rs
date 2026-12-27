@@ -385,6 +385,10 @@ pub fn backend_from_key(key: &str) -> Backend {
 pub struct UiPreferences {
     /// 可选的共享 Bot 根目录；未设置时使用默认状态目录。
     pub bots_root: Option<PathBuf>,
+    /// Optional shared Bot Git repository URL.
+    pub bots_repo_url: Option<String>,
+    /// Enables automatic synchronization when a repository is configured.
+    pub bots_auto_sync: bool,
     /// 上次选中的项目根目录。
     pub selected_project: Option<PathBuf>,
     /// 上次选中的工作树路径。
@@ -403,6 +407,8 @@ impl Default for UiPreferences {
     fn default() -> Self {
         Self {
             bots_root: None,
+            bots_repo_url: None,
+            bots_auto_sync: true,
             selected_project: None,
             selected_worktree: None,
             nav_ratio: None,

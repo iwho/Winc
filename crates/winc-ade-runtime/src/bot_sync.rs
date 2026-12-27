@@ -1,0 +1,523 @@
+//! Non-interactive Git synchronization for shared Bot homes.
+use crate::bot_home::{check_text_sensitive, ensure_bots_root_gitignore};
+use std::{
+    fmt, fs,
+    path::Path,
+    process::{Command, Output},
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+/// Synchronization failures; credentials are handled by system Git.
+pub enum BotSyncError {
+    /// Unsupported or unsafe repository URL.
+    InvalidUrl(String),
+    /// Existing files require manual repository setup.
+    DirectoryNotEmptyNotRepo,
+    /// Origin differs from the configured URL.
+    RemoteMismatch {
+        /// Existing origin URL (empty when missing).
+        current: String,
+        /// Configured repository URL.
+        expected: String,
+    },
+    /// A pending text file matches a secret rule.
+    SensitiveContent {
+        /// Relative file path.
+        path: String,
+        /// Matched secret rule.
+        reason: String,
+    },
+    /// Pull cannot reconcile local and remote history.
+    Conflict(String),
+    /// Git or filesystem operation failed.
+    GitFailed {
+        /// Failed operation.
+        op: &'static str,
+        /// Diagnostic output.
+        detail: String,
+    },
+}
+impl fmt::Display for BotSyncError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DirectoryNotEmptyNotRepo => {
+                write!(f, "目录非空且不是 Git 仓库，请选择空目录或手动处理")
+            }
+            other => write!(f, "{other:?}"),
+        }
+    }
+}
+impl std::error::Error for BotSyncError {}
+#[derive(Debug, Clone, PartialEq, Eq)]
+/// Actions completed by a successful synchronization.
+pub struct BotSyncOutcome {
+    /// Repository was cloned.
+    pub cloned: bool,
+    /// Remote history was pulled.
+    pub pulled: bool,
+    /// Local changes were committed.
+    pub committed: bool,
+    /// Local commits were pushed.
+    pub pushed: bool,
+    /// Short user-facing synchronization status.
+    pub message: String,
+}
+/// Trims and validates an allowed Git repository URL.
+pub fn normalize_repo_url(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let url = raw.trim();
+    if url.is_empty()
+        || url.starts_with('-')
+        || !["https://", "http://", "ssh://", "git@", "file://"]
+            .iter()
+            .any(|p| url.starts_with(p) && url.len() > p.len())
+    {
+        return None;
+    }
+    Some(url.to_owned())
+}
+/// Whether a Git repository URL is supported.
+pub fn is_valid_git_repo_url(url: &str) -> bool {
+    normalize_repo_url(url).is_some()
+}
+fn comparable(url: &str) -> String {
+    url.trim()
+        .trim_end_matches('/')
+        .trim_end_matches(".git")
+        .to_owned()
+}
+fn failure(op: &'static str, e: impl fmt::Display) -> BotSyncError {
+    BotSyncError::GitFailed {
+        op,
+        detail: e.to_string(),
+    }
+}
+fn command(root: &Path) -> Command {
+    let mut c = Command::new("git");
+    c.arg("-C")
+        .arg(root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C");
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000);
+    c
+}
+fn run(root: &Path, args: &[&str]) -> Result<Output, BotSyncError> {
+    command(root)
+        .args(args)
+        .output()
+        .map_err(|e| failure("git", e))
+}
+fn detail(o: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+fn checked(root: &Path, op: &'static str, args: &[&str]) -> Result<Output, BotSyncError> {
+    let o = run(root, args)?;
+    if o.status.success() {
+        Ok(o)
+    } else {
+        Err(failure(op, detail(&o)))
+    }
+}
+fn ignore(root: &Path) -> Result<(), BotSyncError> {
+    ensure_bots_root_gitignore(root).map_err(|e| failure("gitignore", e))
+}
+/// Clones an empty directory or verifies its existing origin without rewriting it.
+pub fn ensure_bots_repo_bound(root: &Path, repo_url: &str) -> Result<bool, BotSyncError> {
+    let url =
+        normalize_repo_url(repo_url).ok_or_else(|| BotSyncError::InvalidUrl(repo_url.into()))?;
+    if root.join(".git").exists() {
+        let o = run(root, &["remote", "get-url", "origin"])?;
+        let current = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+        if !o.status.success() || comparable(&current) != comparable(&url) {
+            return Err(BotSyncError::RemoteMismatch {
+                current,
+                expected: url,
+            });
+        }
+        ignore(root)?;
+        return Ok(false);
+    }
+    if root.exists()
+        && fs::read_dir(root)
+            .map_err(|e| failure("read directory", e))?
+            .next()
+            .is_some()
+    {
+        return Err(BotSyncError::DirectoryNotEmptyNotRepo);
+    }
+    let absolute = std::path::absolute(root).map_err(|e| failure("path", e))?;
+    let parent = absolute
+        .parent()
+        .ok_or_else(|| failure("path", "missing parent"))?;
+    fs::create_dir_all(parent).map_err(|e| failure("mkdir", e))?;
+    let mut c = command(parent);
+    let o = c
+        .arg("clone")
+        .arg(&url)
+        .arg(&absolute)
+        .output()
+        .map_err(|e| failure("clone", e))?;
+    if !o.status.success() {
+        return Err(failure("clone", detail(&o)));
+    }
+    ignore(root)?;
+    Ok(true)
+}
+// Porcelain -z emits destination first for renames, followed by the source.
+fn scan_changes(root: &Path) -> Result<bool, BotSyncError> {
+    let o = checked(root, "status", &["status", "--porcelain", "-z", "-uall"])?;
+    let mut entries = o.stdout.split(|b| *b == 0).filter(|p| !p.is_empty());
+    while let Some(entry) = entries.next() {
+        if entry.len() < 4 {
+            return Err(failure("status", "invalid porcelain entry"));
+        }
+        if entry[..2].iter().any(|b| *b == b'R' || *b == b'C') {
+            entries.next();
+        }
+        let path = std::str::from_utf8(&entry[3..]).map_err(|e| failure("status path", e))?;
+        let full = root.join(path);
+        if !full.exists() {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&full).map_err(|e| failure("scan", e))?;
+        if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
+            continue;
+        }
+        let bytes = fs::read(&full).map_err(|e| failure("scan", e))?;
+        if bytes.contains(&0) {
+            continue;
+        }
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            if let Err(reason) = check_text_sensitive(text) {
+                return Err(BotSyncError::SensitiveContent {
+                    path: path.into(),
+                    reason: reason.into(),
+                });
+            }
+        }
+    }
+    Ok(!o.stdout.is_empty())
+}
+/// Synchronizes Bot files with origin, scanning pending text before committing.
+pub fn sync_bots_repo(
+    root: &Path,
+    repo_url: &str,
+    auto_push: bool,
+    commit_message: Option<&str>,
+) -> Result<BotSyncOutcome, BotSyncError> {
+    let cloned = ensure_bots_repo_bound(root, repo_url)?;
+    let mut result = BotSyncOutcome {
+        cloned,
+        pulled: false,
+        committed: false,
+        pushed: false,
+        message: "同步完成".into(),
+    };
+    if cloned {
+        result.message = "已克隆 Bot 仓库".into();
+        return Ok(result);
+    }
+    if auto_push && scan_changes(root)? {
+        checked(root, "add", &["add", "-A"])?;
+        let diff = run(root, &["diff", "--cached", "--quiet"])?;
+        if diff.status.code() == Some(1) {
+            checked(
+                root,
+                "commit",
+                &[
+                    "commit",
+                    "-m",
+                    commit_message.unwrap_or("chore(bots): auto sync"),
+                ],
+            )?;
+            result.committed = true;
+        } else if !diff.status.success() {
+            return Err(failure("diff", detail(&diff)));
+        }
+    }
+    checked(root, "fetch", &["fetch", "origin"])?;
+    let upstream = run(
+        root,
+        &[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ],
+    )?;
+    let has_upstream = upstream.status.success();
+    let branch = checked(root, "branch", &["symbolic-ref", "--short", "HEAD"])?;
+    let branch = String::from_utf8_lossy(&branch.stdout).trim().to_owned();
+    let remote = format!("refs/remotes/origin/{branch}");
+    let target = if has_upstream {
+        Some("@{upstream}".to_owned())
+    } else if run(root, &["rev-parse", "--verify", &remote])?
+        .status
+        .success()
+    {
+        Some(remote)
+    } else {
+        None
+    };
+    if target.is_some() {
+        let args = if has_upstream {
+            vec!["pull", if auto_push { "--rebase" } else { "--ff-only" }]
+        } else {
+            vec![
+                "pull",
+                if auto_push { "--rebase" } else { "--ff-only" },
+                "origin",
+                &branch,
+            ]
+        };
+        let o = run(root, &args)?;
+        if !o.status.success() {
+            let mut rebasing = false;
+            for state in ["rebase-merge", "rebase-apply"] {
+                let path = checked(root, "rebase state", &["rev-parse", "--git-path", state])?;
+                let path = String::from_utf8_lossy(&path.stdout);
+                rebasing |= root.join(path.trim()).exists();
+            }
+            if auto_push && rebasing {
+                checked(root, "rebase abort", &["rebase", "--abort"])?;
+            }
+            let diagnostic = detail(&o);
+            let lower = diagnostic.to_ascii_lowercase();
+            if rebasing
+                || [
+                    "conflict",
+                    "divergent",
+                    "fast-forward",
+                    "cannot rebase",
+                    "overwritten",
+                    "unmerged",
+                ]
+                .iter()
+                .any(|s| lower.contains(s))
+            {
+                return Err(BotSyncError::Conflict(diagnostic));
+            }
+            return Err(failure("pull", diagnostic));
+        }
+        result.pulled = true;
+    }
+    if auto_push
+        && run(root, &["rev-parse", "--verify", "HEAD"])?
+            .status
+            .success()
+    {
+        let ahead = if let Some(target) = target {
+            let range = format!("{target}..HEAD");
+            let o = checked(root, "ahead", &["rev-list", "--count", &range])?;
+            String::from_utf8_lossy(&o.stdout).trim() != "0"
+        } else {
+            true
+        };
+        if ahead {
+            checked(
+                root,
+                "push",
+                if has_upstream {
+                    &["push"]
+                } else {
+                    &["push", "-u", "origin", "HEAD"]
+                },
+            )?;
+            result.pushed = true;
+        }
+    }
+    Ok(result)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    struct Fixture {
+        base: PathBuf,
+        url: String,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let base = std::env::temp_dir().join(format!(
+                "bot-sync-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&base).unwrap();
+            checked(
+                &base,
+                "init",
+                &["init", "--bare", "--initial-branch=main", "remote.git"],
+            )
+            .unwrap();
+            let url = format!(
+                "file:///{}",
+                base.join("remote.git")
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .trim_start_matches('/')
+            );
+            Self { base, url }
+        }
+        fn clone_to(&self, name: &str) -> PathBuf {
+            let root = self.base.join(name);
+            assert!(ensure_bots_repo_bound(&root, &self.url).unwrap());
+            checked(&root, "config", &["config", "user.name", "Bot Test"]).unwrap();
+            checked(
+                &root,
+                "config",
+                &["config", "user.email", "bot@example.invalid"],
+            )
+            .unwrap();
+            root
+        }
+        fn sync(&self, root: &Path) -> BotSyncOutcome {
+            sync_bots_repo(root, &self.url, true, None).unwrap()
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+    #[test]
+    fn urls() {
+        for raw in ["", "  ", "-upload-pack=x", "https://x\n", "https://"] {
+            assert!(!is_valid_git_repo_url(raw));
+        }
+        for raw in [
+            "https://host/repo",
+            "http://host/repo",
+            "ssh://host/repo",
+            "git@host:repo",
+            "file:///tmp/repo",
+        ] {
+            assert!(is_valid_git_repo_url(raw));
+        }
+        assert_eq!(
+            normalize_repo_url(" https://host/a.git/ ").unwrap(),
+            "https://host/a.git/"
+        );
+        assert_eq!(
+            comparable("https://host/a.git/"),
+            comparable("https://host/a")
+        );
+    }
+    #[test]
+    fn binding_protects_existing_files_and_origin() {
+        let f = Fixture::new();
+        let root = f.base.join("nonempty");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("keep"), "keep").unwrap();
+        assert_eq!(
+            ensure_bots_repo_bound(&root, &f.url),
+            Err(BotSyncError::DirectoryNotEmptyNotRepo)
+        );
+        assert_eq!(fs::read_to_string(root.join("keep")).unwrap(), "keep");
+        assert!(!root.join(".git").exists());
+        let a = f.clone_to("a");
+        assert!(a.join(".gitignore").exists());
+        assert!(!ensure_bots_repo_bound(&a, &format!("{}/", f.url)).unwrap());
+        assert!(matches!(
+            ensure_bots_repo_bound(&a, "https://example.invalid/other"),
+            Err(BotSyncError::RemoteMismatch { .. })
+        ));
+        assert_eq!(
+            String::from_utf8_lossy(&run(&a, &["remote", "get-url", "origin"]).unwrap().stdout)
+                .trim(),
+            f.url
+        );
+        let empty = f.base.join("empty");
+        fs::create_dir(&empty).unwrap();
+        assert!(ensure_bots_repo_bound(&empty, &f.url).unwrap());
+    }
+    #[test]
+    fn round_trip_rebase_sensitive_and_conflict() {
+        let f = Fixture::new();
+        let a = f.clone_to("a");
+        fs::write(a.join("SOUL.md"), "initial\n").unwrap();
+        let outcome = f.sync(&a);
+        assert!(outcome.committed && outcome.pushed);
+        let b = f.clone_to("b");
+        fs::write(a.join("SOUL.md"), "from a\n").unwrap();
+        f.sync(&a);
+        assert!(f.sync(&b).pulled);
+        assert_eq!(
+            fs::read_to_string(b.join("SOUL.md"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "from a\n"
+        );
+        fs::write(a.join("a.md"), "a").unwrap();
+        f.sync(&a);
+        fs::write(b.join("b.md"), "b").unwrap();
+        assert!(f.sync(&b).pushed);
+        f.sync(&a);
+        assert!(a.join("b.md").exists());
+        let before = run(&a, &["rev-parse", "HEAD"]).unwrap().stdout;
+        let remote_before = run(&a, &["ls-remote", "origin", "refs/heads/main"])
+            .unwrap()
+            .stdout;
+        fs::write(
+            a.join("MEMORY.md"),
+            "sk-abcdefghijklmnopqrstuvwxyz0123456789",
+        )
+        .unwrap();
+        assert!(matches!(
+            sync_bots_repo(&a, &f.url, true, None),
+            Err(BotSyncError::SensitiveContent { .. })
+        ));
+        assert_eq!(run(&a, &["rev-parse", "HEAD"]).unwrap().stdout, before);
+        assert!(
+            run(&a, &["diff", "--cached", "--quiet"])
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(
+            run(&a, &["ls-remote", "origin", "refs/heads/main"])
+                .unwrap()
+                .stdout,
+            remote_before
+        );
+        fs::remove_file(a.join("MEMORY.md")).unwrap();
+        fs::write(a.join("SOUL.md"), "conflict a\n").unwrap();
+        f.sync(&a);
+        fs::write(b.join("SOUL.md"), "conflict b\n").unwrap();
+        assert!(matches!(
+            sync_bots_repo(&b, &f.url, true, None),
+            Err(BotSyncError::Conflict(_))
+        ));
+        assert!(!b.join(".git/rebase-merge").exists());
+        assert!(!b.join(".git/rebase-apply").exists());
+    }
+    #[test]
+    fn pull_only_leaves_local_changes_uncommitted() {
+        let f = Fixture::new();
+        let a = f.clone_to("a");
+        fs::write(a.join("SOUL.md"), "initial").unwrap();
+        f.sync(&a);
+        let b = f.clone_to("b");
+        fs::write(a.join("remote.md"), "remote").unwrap();
+        f.sync(&a);
+        fs::write(b.join("local.md"), "local").unwrap();
+        let result = sync_bots_repo(&b, &f.url, false, None).unwrap();
+        assert!(result.pulled && !result.committed && !result.pushed);
+        assert!(b.join("remote.md").exists());
+        assert!(
+            String::from_utf8_lossy(&run(&b, &["status", "--porcelain"]).unwrap().stdout)
+                .contains("local.md")
+        );
+    }
+}

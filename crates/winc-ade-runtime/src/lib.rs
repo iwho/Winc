@@ -6,6 +6,11 @@
 //! 独立守护进程（`winc-aded`）的接缝。
 
 pub mod bot_home;
+pub mod bot_sync;
+pub use bot_sync::{
+    BotSyncError, BotSyncOutcome, ensure_bots_repo_bound, is_valid_git_repo_url,
+    normalize_repo_url, sync_bots_repo,
+};
 pub mod codec;
 pub mod ipc;
 pub mod quota;
