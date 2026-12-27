@@ -113,6 +113,8 @@ pub enum Hover {
     TreeMore,
     /// 侧栏顶部的「文件」「搜索」切换按钮。
     ViewTab(SidebarView),
+    /// 宿主右栏顶部的 Bot 标签。
+    ShellBotTab,
     /// 搜索面板中的按钮。
     Panel(PanelButton),
     /// 搜索结果的行序号。
@@ -210,6 +212,7 @@ impl Hover {
                 | Hover::Problem(_)
                 | Hover::BarButton(_)
                 | Hover::ViewTab(_)
+                | Hover::ShellBotTab
                 | Hover::Outline(OutlineTarget::FoldAll)
                 | Hover::Debug(
                     debug::DebugHit::Start

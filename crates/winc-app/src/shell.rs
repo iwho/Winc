@@ -315,9 +315,22 @@ pub struct ShellGitStatus {
     pub panel_cut: f32,
 }
 
+/// 外壳请求宿主切换右栏经典工具视图的目标标签。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellToolsView {
+    /// 文件树视图。
+    Files,
+    /// 项目搜索视图。
+    Search,
+    /// Git 提交视图。
+    Commit,
+}
+
 /// 外壳在事件或绘制期间请求宿主代办的轻量动作（在回调结束后由 `App` 统一执行）。
 #[derive(Debug, Default)]
 pub struct HostActions {
+    /// 请求切换右栏经典工具视图。
+    pub switch_tools_view: Option<ShellToolsView>,
     /// 是否请求下一帧重绘。
     pub request_redraw: bool,
     /// 是否请求打开独立基础设置窗口（字体、主题、快捷键）。
@@ -366,6 +379,9 @@ pub struct HostContext<'a> {
 
 /// 反转控制外壳协议。
 pub trait ShellHost {
+    /// 用户点击右栏顶栏 `Bot` 子标签时通知外壳切入 Bot 子面板。
+    fn on_bot_tab_clicked(&mut self, _ctx: &mut HostContext<'_>) {}
+
     /// 窗口首次就绪后的回调。
     fn on_resumed(&mut self, _ctx: &mut HostContext<'_>) {}
     /// 消费 `UserEvent::ShellWake` 对应的异步事件批次。

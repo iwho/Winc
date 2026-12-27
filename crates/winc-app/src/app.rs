@@ -1588,6 +1588,15 @@ impl App {
                 self.open_branch_picker(GitAnchor::Status);
             }
         }
+        if let Some(view) = actions.switch_tools_view {
+            use crate::shell::ShellToolsView;
+            match view {
+                ShellToolsView::Files => self.show_files(),
+                ShellToolsView::Search => self.show_global_search(false, None),
+                ShellToolsView::Commit if self.git.root.is_some() => self.show_commit(),
+                ShellToolsView::Commit => self.show_files(),
+            }
+        }
         if actions.toggle_git_panel {
             self.click_git_panel_button();
         }

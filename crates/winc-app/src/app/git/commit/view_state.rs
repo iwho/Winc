@@ -39,6 +39,15 @@ impl App {
         tabs
     }
 
+    /// 宿主专用 Bot 标签，位于经典标签轨道右侧并避开关闭按钮。
+    pub(crate) fn shell_bot_tab_rect(&self) -> Option<Rect> {
+        self.shell.as_ref()?;
+        let (last, _) = self.sidebar_tabs().last().copied()?;
+        let x = last.right() + 2.0 + 6.0;
+        let right = self.layout.sidebar.right() - 28.0;
+        (x + 38.0 <= right).then(|| Rect::new(x, last.y, 38.0, last.h))
+    }
+
     /// 视图 `view` 那一段的显示比例：「提交」一段出现、消失途中小于 1。
     pub(crate) fn view_tab_share(&self, view: winc_layout::SidebarView) -> f32 {
         match view {
