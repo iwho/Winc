@@ -683,6 +683,11 @@ fn acp_path(name: &str, search_path: Option<&OsStr>) -> Result<PathBuf, Failure>
         .ok_or(Failure::ExecutableNotFound)
 }
 
+pub(crate) fn resolve_codex_executable(configured: Option<PathBuf>) -> Option<PathBuf> {
+    let search_path = std::env::var_os("PATH");
+    codex_path(configured, search_path.as_deref()).ok()
+}
+
 fn codex_path(
     configured: Option<PathBuf>,
     search_path: Option<&OsStr>,

@@ -1344,6 +1344,7 @@ impl App {
 
     /// 收集当前已挂载与停放后端上报的账号额度窗口，按后端去重供底部状态栏与浮窗展示。
     pub(in crate::app) fn collect_shell_agent_quotas(&self) -> Vec<crate::shell::ShellAgentQuota> {
+        let now = unix_now();
         let mut by_backend: std::collections::BTreeMap<
             &'static str,
             crate::shell::ShellAgentQuota,
@@ -1364,23 +1365,10 @@ impl App {
             by_backend
                 .entry(key)
                 .and_modify(|existing| {
-                    if has_limits {
-                        let existing_min = existing
-                            .windows
-                            .iter()
-                            .map(|w| w.remaining)
-                            .reduce(f64::min);
-                        let new_min = windows.iter().map(|w| w.remaining).reduce(f64::min);
-                        let should_replace = match (existing_min, new_min) {
-                            (None, Some(_)) => true,
-                            (Some(old), Some(new)) => {
-                                new < old || (new == old && windows.len() > existing.windows.len())
-                            }
-                            _ => false,
-                        };
-                        if should_replace {
-                            existing.windows = windows.clone();
-                        }
+                    if has_limits
+                        && should_replace_quota_windows(&existing.windows, &windows, now)
+                    {
+                        existing.windows = windows.clone();
                     }
                     if existing.tier.is_none() && tier.is_some() {
                         existing.tier = tier.clone();
@@ -3644,6 +3632,60 @@ fn agent_text_hit_at(panel: &Panel, x: f32, y: f32) -> Option<&TextHit> {
                 .total_cmp(&v_dist(b.rect))
                 .then_with(|| h_dist(a.rect).total_cmp(&h_dist(b.rect)))
         })
+}
+
+/// 判断新上报的面板额度窗口是否应该替换已收集的同一后端额度窗口：
+/// - 优先保留包含未过期窗口的集合（避免停放面板的过期 `0%` 覆盖新窗口）；
+/// - 按 5h 窗口（否则全局最大 `resets_at`）比较重置周期，更新的周期优先；
+/// - 同一周期内取最低剩余百分比（更接近最新消耗），并列时取窗口数量更多者。
+fn should_replace_quota_windows(
+    existing: &[crate::shell::ShellAgentQuotaWindow],
+    candidate: &[crate::shell::ShellAgentQuotaWindow],
+    now: u64,
+) -> bool {
+    if candidate.is_empty() {
+        return false;
+    }
+    if existing.is_empty() {
+        return true;
+    }
+    let is_expired =
+        |w: &crate::shell::ShellAgentQuotaWindow| w.remaining <= 0.0 && w.resets_at.is_some_and(|ts| ts <= now);
+    let existing_active = existing.iter().any(|w| !is_expired(w));
+    let candidate_active = candidate.iter().any(|w| !is_expired(w));
+    if candidate_active != existing_active {
+        return candidate_active;
+    }
+
+    let period_reset = |windows: &[crate::shell::ShellAgentQuotaWindow]| {
+        windows
+            .iter()
+            .filter(|w| w.minutes == 300)
+            .filter_map(|w| w.resets_at)
+            .max()
+            .or_else(|| windows.iter().filter_map(|w| w.resets_at).max())
+    };
+    if let (Some(old_reset), Some(new_reset)) = (period_reset(existing), period_reset(candidate))
+        && old_reset != new_reset
+    {
+        return new_reset > old_reset;
+    }
+
+    let min_remaining = |windows: &[crate::shell::ShellAgentQuotaWindow]| {
+        windows
+            .iter()
+            .filter(|w| !is_expired(w))
+            .map(|w| w.remaining)
+            .reduce(f64::min)
+            .or_else(|| windows.iter().map(|w| w.remaining).reduce(f64::min))
+    };
+    match (min_remaining(existing), min_remaining(candidate)) {
+        (None, Some(_)) => true,
+        (Some(old), Some(new)) => {
+            new < old || (new == old && candidate.len() > existing.len())
+        }
+        _ => false,
+    }
 }
 
 /// 当前时间的 Unix 秒数，用于判断 token 用量条目的新旧。
