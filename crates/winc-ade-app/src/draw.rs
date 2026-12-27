@@ -197,6 +197,8 @@ pub struct DrawState<'a> {
     pub wt_input_project: Option<&'a PathBuf>,
     /// 每个项目在侧栏中设为可见的工作树路径列表（严格保持打开顺序，未出现的默认隐藏）。
     pub visible_worktrees: &'a BTreeMap<PathBuf, Vec<PathBuf>>,
+    /// 通过派工创建的临时工作区路径集合（UI 标注 `临时` 徽章）。
+    pub temp_worktrees: &'a BTreeSet<PathBuf>,
     /// 当前打开了 `···` 工作区显隐菜单的项目路径。
     pub wt_menu_project: Option<&'a PathBuf>,
     /// 当前打开了工作区卡片 `+` 客户端选择浮层的 `(repo, worktree)`。
@@ -1703,11 +1705,28 @@ fn draw_nav_card(
                             tw + 14.0
                         };
 
+                        let is_temp = !is_main
+                            && state
+                                .temp_worktrees
+                                .iter()
+                                .any(|p| same_path(p, &wt_path));
+                        let temp_badge_label = "临时";
+                        let temp_badge_w = if is_temp {
+                            frame.measure(Font::ui(fonts.ui_small), temp_badge_label) + 8.0
+                        } else {
+                            0.0
+                        };
+                        let temp_space = if is_temp { temp_badge_w + 6.0 } else { 0.0 };
                         let title_x = card.x + 12.0;
                         let home_space = if is_main { 18.0 } else { 0.0 };
                         let chev_space = if session_count > 0 { 22.0 } else { 0.0 };
-                        let max_tw =
-                            (card.w - right_reserve - home_space - chev_space - 20.0).max(20.0);
+                        let max_tw = (card.w
+                            - right_reserve
+                            - home_space
+                            - temp_space
+                            - chev_space
+                            - 20.0)
+                            .max(20.0);
                         let text = ellipsize(frame, &wt_title, fonts.ui, max_tw);
                         let mut after_title_x = frame.text(
                             Font::ui(fonts.ui),
@@ -1724,6 +1743,19 @@ fn draw_nav_card(
                                 list,
                             );
                             after_title_x += 18.0;
+                        }
+                        if is_temp {
+                            let badge =
+                                Rect::new(after_title_x + 6.0, card.y + 5.0, temp_badge_w, 16.0);
+                            frame.rect_clipped(badge, 4.0, p.warning.alpha(0.14), list);
+                            frame.text(
+                                Font::ui(fonts.ui_small),
+                                (badge.x + 4.0, badge.y + 11.5),
+                                temp_badge_label,
+                                p.warning,
+                                list,
+                            );
+                            after_title_x = badge.right();
                         }
 
                         // 展开/收起箭头位于工作区名称栏：收起时显示下方 icon 列表，展开时隐藏 icon 并显示 threads 列表。
