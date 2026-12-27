@@ -1,7 +1,7 @@
 //! 跨工作树共享后端常驻进程池。
 //!
-//! 按 `(Backend, skip_permissions, executable)` 复用同一个常驻子进程，
-//! 各个工作树通过 `PooledHandle` 挂载到同一条连接上；
+//! 按 `(Backend, root, skip_permissions, executable)` 复用同一个常驻子进程，
+//! 不同工作区（如 Bot Home 与普通 worktree）拥有彼此隔离的常驻进程；
 //! 请求级 `cwd` 通过 `WireClient::command_in` 按工作树隔离，
 //! 事件按 `wire_id` / `session_id` / `approval_id` / `elicitation_id` 精确路由回所属句柄。
 //! 当所有客户端都断开连接且空闲超过 30 分钟时，自动回收子进程；
@@ -32,6 +32,7 @@ pub(crate) const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct PoolKey {
     backend: Backend,
+    root: PathBuf,
     skip_permissions: bool,
     executable: Option<PathBuf>,
 }
@@ -118,6 +119,7 @@ pub(crate) fn connect_pooled(
 ) -> io::Result<Box<dyn AgentProvider>> {
     let key = PoolKey {
         backend,
+        root: std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone()),
         skip_permissions,
         executable: executable.clone(),
     };
@@ -1039,27 +1041,38 @@ mod tests {
     }
 
     #[test]
-    fn pool_key_separates_backend_skip_permissions_and_executable() {
+    fn pool_key_separates_backend_root_skip_permissions_and_executable() {
         let base = PoolKey {
             backend: Backend::Antigravity,
+            root: PathBuf::from("/tmp/repo-a"),
+            skip_permissions: false,
+            executable: None,
+        };
+        let other_root = PoolKey {
+            backend: Backend::Antigravity,
+            root: PathBuf::from("/tmp/bot-2"),
             skip_permissions: false,
             executable: None,
         };
         let skip = PoolKey {
             backend: Backend::Antigravity,
+            root: PathBuf::from("/tmp/repo-a"),
             skip_permissions: true,
             executable: None,
         };
         let custom_exe = PoolKey {
             backend: Backend::Antigravity,
+            root: PathBuf::from("/tmp/repo-a"),
             skip_permissions: false,
             executable: Some(PathBuf::from("/opt/agy")),
         };
         let codex = PoolKey {
             backend: Backend::Codex,
+            root: PathBuf::from("/tmp/repo-a"),
             skip_permissions: false,
             executable: None,
         };
+        assert_ne!(base, other_root);
         assert_ne!(base, skip);
         assert_ne!(base, custom_exe);
         assert_ne!(base, codex);
