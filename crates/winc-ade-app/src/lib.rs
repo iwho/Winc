@@ -2648,6 +2648,11 @@ impl WincAdeShell {
             HitTarget::InboxMarkRead(id) => {
                 self.send_cmd(RuntimeCommand::MarkInboxRead { id }, ctx);
             }
+            HitTarget::InboxMarkAllRead => {
+                for id in collect_unread_inbox_ids(&self.snapshot.inbox) {
+                    self.send_cmd(RuntimeCommand::MarkInboxRead { id }, ctx);
+                }
+            }
             HitTarget::InboxArchive(id) => {
                 self.send_cmd(RuntimeCommand::ArchiveInboxItem { id }, ctx);
             }
@@ -4375,9 +4380,49 @@ fn sync_auto_expanded_worktrees(
     }
 }
 
+fn collect_unread_inbox_ids(inbox: &[winc_ade_runtime::InboxItem]) -> Vec<String> {
+    inbox
+        .iter()
+        .filter(|item| item.state == winc_ade_runtime::InboxState::Unread)
+        .map(|item| item.id.clone())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collect_unread_inbox_ids_only_returns_unread_items() {
+        use winc_ade_runtime::{InboxItem, InboxKind, InboxState};
+
+        let inbox: Vec<_> = [
+            ("unread-1", InboxState::Unread),
+            ("read", InboxState::Read),
+            ("archived", InboxState::Archived),
+            ("unread-2", InboxState::Unread),
+        ]
+        .into_iter()
+        .map(|(id, state)| InboxItem {
+            id: id.into(),
+            kind: InboxKind::TurnCompleted,
+            session_id: "session".into(),
+            title: String::new(),
+            summary: String::new(),
+            request_id: None,
+            state,
+            created_at: 0,
+        })
+        .collect();
+
+        assert_eq!(collect_unread_inbox_ids(&inbox), ["unread-1", "unread-2"]);
+        assert!(collect_unread_inbox_ids(&inbox[1..3]).is_empty());
+    }
+
+    #[test]
+    fn collect_unread_inbox_ids_empty_inbox() {
+        assert!(collect_unread_inbox_ids(&[]).is_empty());
+    }
 
     fn sync_test_shell() -> WincAdeShell {
         let root = std::env::temp_dir().join(format!(

@@ -310,6 +310,8 @@ pub enum HitTarget {
     InboxJumpSession(String),
     /// 标记收件箱条目已读。
     InboxMarkRead(String),
+    /// 标记所有未读收件箱条目已读。
+    InboxMarkAllRead,
     /// 归档收件箱条目。
     InboxArchive(String),
 
