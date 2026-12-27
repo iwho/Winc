@@ -795,6 +795,9 @@ impl App {
                 }
             }
             MenuTarget::WorkspaceTab(path) => match command {
+                MenuCommand::ReturnWorkspace(_) => self.plan_experiment(path, None, false),
+                MenuCommand::ReturnToWorkspace(i) => self.plan_experiment(path, Some(i), false),
+                MenuCommand::DiscardWorkspace => self.plan_experiment(path, None, true),
                 MenuCommand::RenameWorkspace => self.ask_rename_workspace(path),
                 MenuCommand::CloseWorkspace => self.close_workspace(&path),
                 MenuCommand::CloseOtherWorkspaces => self.close_other_workspaces(&path),

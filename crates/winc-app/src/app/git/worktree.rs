@@ -489,7 +489,8 @@ impl App {
     /// 换目录会重新读）。
     pub(super) fn worktree_done(&mut self, then: Then) {
         match then {
-            Then::Nothing
+            Then::Experiment(_)
+            | Then::Nothing
             | Then::ConfirmRemove(_)
             | Then::ConfirmForcePush(_)
             | Then::ConfirmForceDelete(..)
@@ -647,6 +648,18 @@ impl App {
     /// 外接磁盘没插上的别的工作树也一起清掉），`branch` 不为空时随后删除这个分支
     /// （`git branch -d`）。
     pub(in crate::app) fn remove_worktree_now(&mut self, path: &Path, branch: Option<String>) {
+        if self
+            .git
+            .worktrees
+            .iter()
+            .any(|w| w.origin.as_ref().is_some_and(|origin| origin.path == path))
+        {
+            self.notify(
+                NoticeKind::Warning,
+                t!("git-experiment-children").to_owned(),
+            );
+            return;
+        }
         // 确认框弹着的时候列表可能变了：还得是一个能移除的附属工作树。
         let i = self.git.worktrees.iter().position(|w| w.path == path);
         let Some(i) = i.filter(|&i| i > 0 && self.git.current_worktree() != Some(i)) else {

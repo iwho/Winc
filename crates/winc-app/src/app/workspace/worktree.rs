@@ -260,8 +260,20 @@ impl App {
         self.request_redraw();
     }
 
+    /// 当前和暂存的工作区都可能有未落盘的修改。
+    pub(in crate::app) fn workspace_unsaved(&self, path: &Path) -> bool {
+        let editor = if self.editor.root() == Some(path) {
+            Some(&self.editor)
+        } else {
+            self.worktree_contexts
+                .get(path)
+                .map(|context| &context.editor)
+        };
+        editor.is_some_and(|e| e.documents.iter().any(|d| d.is_dirty()))
+    }
+
     /// 丢掉一个工作区为再次进入保留的编辑现场和 Agent 现场。
-    fn forget_workspace(&mut self, target: &Path) {
+    pub(in crate::app) fn forget_workspace(&mut self, target: &Path) {
         self.worktree_contexts
             .retain(|root, _| !winc_editor::same_folder(root, target));
         self.worktree_agents

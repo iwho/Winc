@@ -13,6 +13,7 @@ pub(crate) mod combined;
 pub(super) mod commit;
 mod diffs;
 mod discovery;
+pub(crate) mod experiment;
 pub(super) mod fetch;
 pub(crate) mod form;
 mod image;
@@ -329,6 +330,8 @@ pub(crate) struct GitState {
     pub recent_branches: Vec<String>,
     /// 仓库的工作树，主工作树在最前，与状态一起刷新；只有一个工作树时为空。
     pub worktrees: Vec<Worktree>,
+    pub(super) experiment: Option<experiment::Plan>,
+    experiment_selection: Option<experiment::Plan>,
     /// 仓库所在系统中用户的主目录，与分支一起刷新；`git.worktreeRoot` 开头的 `~/` 展开为该目录。
     pub home: Option<PathBuf>,
     /// 最近一次刷新失败的原因（找不到 `git`、`git` 报错）；刷新成功后清除。
@@ -475,6 +478,8 @@ impl Default for GitState {
             stashes: Vec::new(),
             recent_branches: Vec::new(),
             worktrees: Vec::new(),
+            experiment: None,
+            experiment_selection: None,
             home: None,
             problem: None,
             missing: false,
@@ -548,6 +553,10 @@ impl GitState {
         let worktrees = std::mem::take(&mut self.worktrees);
         let remotes = std::mem::take(&mut self.remotes);
         self.clear();
+        self.experiment_selection = None;
+        if !same_repository {
+            self.experiment = None;
+        }
         if same_repository {
             self.worktrees = worktrees;
             self.remotes = remotes;
@@ -871,7 +880,8 @@ impl App {
             }
             let had_refs = outcome.refs.is_some();
             match outcome.status {
-                Ok(status) => {
+                Ok(mut status) => {
+                    self.experiment_status(&outcome.root, &mut status);
                     // `HEAD`、分支或标签变化（提交、切换、新建、删除）时，重新读取已打开的日志。
                     let head_moved = self
                         .git

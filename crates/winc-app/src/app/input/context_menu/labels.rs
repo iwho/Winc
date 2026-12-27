@@ -8,6 +8,25 @@ impl App {
     /// 返回命令 `command` 的菜单项文字。
     pub(crate) fn menu_label(&self, command: MenuCommand) -> MenuLabel {
         match command {
+            MenuCommand::ReturnWorkspace(i) => {
+                let name = self
+                    .git
+                    .worktrees
+                    .get(i)
+                    .and_then(|w| w.origin.as_ref())
+                    .map(|o| o.branch.as_str());
+                match name {
+                    Some(name) => MenuLabel::plain(&t!("git-experiment-target", name = name)),
+                    None => MenuLabel::plain(t!("git-experiment-return")),
+                }
+            }
+            MenuCommand::ReturnToWorkspace(i) => MenuLabel::plain(
+                self.git
+                    .worktrees
+                    .get(i)
+                    .and_then(|w| w.branch())
+                    .unwrap_or_default(),
+            ),
             MenuCommand::PluginContribution(index) => {
                 MenuLabel::plain(self.plugin_menu_title(index))
             }

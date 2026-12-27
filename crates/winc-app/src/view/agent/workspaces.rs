@@ -48,7 +48,13 @@ pub(super) fn draw_workspace_tabs(
     let hover_enabled = app.cursor_inside();
 
     for item in items {
-        let label = item.label.as_str();
+        let marked;
+        let label = if app.experiment_index(&item.path).is_some() {
+            marked = format!("⑂ {}", item.label);
+            &marked
+        } else {
+            item.label.as_str()
+        };
         let desired = (frame.measure_compat(AgentFont::Ui, app.fonts.ui_small, label)
             + STATUS_W
             + CLOSE_W

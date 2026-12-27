@@ -29,6 +29,7 @@ winc
 | 项目搜索 | `crates/winc-editor/src/workspace/project_search.rs` | `crates/winc-search/src` |
 | 文件选择器与项目索引 | `crates/winc-editor/src/workspace/picker.rs` | `crates/winc-app/src/app/workspace` |
 | Agent 顶部的工作区 / Git worktree 切换 | `crates/winc-app/src/app/workspace/worktree.rs`、`crates/winc-app/src/view/agent/workspaces.rs` | `crates/winc-app/src/app/snapshot/workspace/worktrees.rs` |
+| 实验工作区的来源、合回、丢弃 | `crates/winc-editor/src/git/worktree/experiment.rs`、`crates/winc-app/src/app/git/experiment.rs` | `crates/winc-editor/src/git/worktree/tests.rs`、`crates/winc-app/src/app/snapshot/workspace/worktrees.rs` |
 | 文件树下方的已打开项目与跨窗口切换 | `crates/winc-app/src/app/workspace/project_windows.rs`、`crates/winc-app/src/winc.rs` | `crates/winc-app/src/app/snapshot/windows.rs` |
 | 复制文件为提示词 | `crates/winc-editor/src/workspace/prompt.rs` | `crates/winc-app/src/app/workspace/copy_prompt.rs` |
 | Agent 会话与草稿 | `crates/winc-app/src/app/agent/panel.rs` | `crates/winc-app/src/app/agent/tests` |

@@ -12,6 +12,7 @@ fn worktree(path: &str, head: Option<Head>) -> Worktree {
         head,
         oid: None,
         locked: false,
+        origin: None,
         prunable: false,
     }
 }

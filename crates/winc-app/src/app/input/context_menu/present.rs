@@ -770,7 +770,39 @@ impl App {
                 }
                 vec![MenuEntry::Item(MenuCommand::ToggleBlame, true)]
             }
-            MenuTarget::WorkspaceTab(_) => workspace_tab_menu(self.workspace_tabs().len()),
+            MenuTarget::WorkspaceTab(path) => {
+                let mut menu = workspace_tab_menu(self.workspace_tabs().len());
+                if let Some(i) = self.experiment_index(path) {
+                    let choices = self
+                        .git
+                        .worktrees
+                        .iter()
+                        .enumerate()
+                        .filter(|(j, w)| *j != i && !w.prunable && w.branch().is_some())
+                        .map(|(j, _)| MenuEntry::Item(MenuCommand::ReturnToWorkspace(j), true))
+                        .collect::<Vec<_>>();
+                    let known = self.git.worktrees[i].origin.is_some();
+                    let mut actions = Vec::new();
+                    if known || choices.is_empty() {
+                        actions.push(MenuEntry::Item(MenuCommand::ReturnWorkspace(i), true));
+                    }
+                    if !choices.is_empty() {
+                        actions.push(MenuEntry::Submenu(
+                            if known {
+                                t!("git-experiment-choose")
+                            } else {
+                                t!("git-experiment-return")
+                            }
+                            .into(),
+                            choices,
+                        ));
+                    }
+                    actions.push(MenuEntry::Item(MenuCommand::DiscardWorkspace, true));
+                    actions.push(MenuEntry::Separator);
+                    menu.splice(0..0, actions);
+                }
+                menu
+            }
             MenuTarget::Tab(id) => {
                 let Some(index) = self.tab_index(*id) else {
                     return;

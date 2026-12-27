@@ -230,6 +230,7 @@ fn agent_worktree_selector_switches_the_whole_window() {
             head: Some(winc_editor::git::Head::Branch("main".into())),
             oid: Some("1111111".into()),
             locked: false,
+            origin: None,
             prunable: false,
         },
         winc_editor::git::Worktree {
@@ -237,6 +238,7 @@ fn agent_worktree_selector_switches_the_whole_window() {
             head: Some(winc_editor::git::Head::Branch("feat-ui".into())),
             oid: Some("2222222".into()),
             locked: false,
+            origin: None,
             prunable: false,
         },
     ];
@@ -320,6 +322,7 @@ fn agent_worktree_selector_switches_the_whole_window() {
             head: Some(winc_editor::git::Head::Branch("main".into())),
             oid: Some("1111111".into()),
             locked: false,
+            origin: None,
             prunable: false,
         },
         winc_editor::git::Worktree {
@@ -327,6 +330,7 @@ fn agent_worktree_selector_switches_the_whole_window() {
             head: Some(winc_editor::git::Head::Branch("feat-ui".into())),
             oid: Some("2222222".into()),
             locked: false,
+            origin: None,
             prunable: false,
         },
     ];
@@ -367,6 +371,7 @@ fn agent_worktree_selector_switches_the_whole_window() {
             head: Some(winc_editor::git::Head::Branch("main".into())),
             oid: Some("1111111".into()),
             locked: false,
+            origin: None,
             prunable: false,
         },
         winc_editor::git::Worktree {
@@ -374,6 +379,7 @@ fn agent_worktree_selector_switches_the_whole_window() {
             head: Some(winc_editor::git::Head::Branch("feat-ui".into())),
             oid: Some("2222222".into()),
             locked: false,
+            origin: None,
             prunable: false,
         },
     ];

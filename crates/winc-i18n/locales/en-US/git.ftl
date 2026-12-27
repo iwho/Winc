@@ -1077,3 +1077,27 @@ git-generate-prompt-failed = Cannot access the commit message prompt: { $error }
 
 git-log-repositories-all = All repositories
 git-log-repositories-count = { $count } repositories
+
+git-experiment-return = Merge back to source…
+git-experiment-target = Merge back to { $name }…
+git-experiment-choose = Choose merge target
+git-experiment-discard = Discard workspace…
+git-experiment-dirty = Commit or stash changes in the target workspace and verify the target branch.
+git-experiment-missing = Source unknown or not checked out. Choose a target in the workspace menu or check out the source in another worktree.
+git-experiment-busy = Save documents, close these workspaces in other windows and finish pending Git operations.
+git-experiment-children = Finish child workspaces first.
+git-experiment-changed = Workspace changed. Refresh and retry.
+git-experiment-stop = An agent is running. Switch to it and stop it? Retry once it stops.
+git-experiment-stop-button = Stop agent
+git-experiment-review = Review merge
+git-experiment-details = { $count } unique commits, { $files } uncommitted changes. Only commits are included. Review the diff, edit the message or abort in the next step.
+git-experiment-squash = Squash
+git-experiment-merge = Keep history
+git-experiment-select = Select and commit files…
+git-experiment-cleanup = Remove experiment workspace and branch after commit
+git-experiment-keep = Changes or child workspaces exist. The experiment will be kept.
+git-experiment-discard-detail = Move this workspace to the trash with { $files } uncommitted changes. Its { $count } unique commits may be lost if you delete the branch.
+git-experiment-none = No commits to merge back.
+git-experiment-prepared = Review changes and finish the merge in the Commit panel, or abort it.
+git-experiment-done = Merged back to { $name }
+git-experiment-tip = From { $name } · { $count } unique commits · { $files } changes

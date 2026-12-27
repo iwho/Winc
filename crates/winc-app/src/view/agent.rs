@@ -984,7 +984,9 @@ fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
     } else {
         0.0
     };
-    let (memory_height, memory_lines) = if card.item.kind == ItemKind::User && !card.memories.is_empty() {
+    let (memory_height, memory_lines) = if card.item.kind == ItemKind::User
+        && !card.memories.is_empty()
+    {
         let mut lines = Vec::new();
         if card.memories_expanded {
             let mem_inner = (full_width - 2.0 * CARD_PAD).max(4.0);
@@ -1002,7 +1004,8 @@ fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
                     lines.push(wrapped.text);
                 }
                 if !mem.body.trim().is_empty() {
-                    for wrapped in wrap_lines(frame, app, mem.body.trim(), mem_inner, AgentFont::Ui) {
+                    for wrapped in wrap_lines(frame, app, mem.body.trim(), mem_inner, AgentFont::Ui)
+                    {
                         lines.push(wrapped.text);
                     }
                 }
@@ -1338,6 +1341,35 @@ pub(super) fn tooltip(app: &App) -> Option<(Rect, String)> {
                 }
                 Hit::ForceReconnect => t!("agent-force-retry-tooltip"),
                 Hit::SwitchProject => t!("agent-switch-project"),
+                Hit::WorkspaceTab(path) | Hit::CloseWorkspace(path) => {
+                    let tree = app.git.worktrees.get(app.experiment_index(path)?)?;
+                    let source = &tree.origin.as_ref()?.branch;
+                    let origin = app
+                        .git
+                        .worktrees
+                        .iter()
+                        .find(|w| w.branch() == Some(source));
+                    let count = match (app.git.root.as_ref(), origin) {
+                        (Some(root), Some(base)) if root == path => {
+                            app.worktree_divergence(&base.path).map(|(n, _)| n)
+                        }
+                        (Some(root), Some(base)) if root == &base.path => {
+                            app.worktree_divergence(path).map(|(_, n)| n)
+                        }
+                        _ => None,
+                    }
+                    .map_or_else(|| "—".to_owned(), |n| n.to_string());
+                    let changes = app.place_state(path).changes;
+                    return Some((
+                        *rect,
+                        t!(
+                            "git-experiment-tip",
+                            name = source.as_str(),
+                            count = count.as_str(),
+                            files = changes
+                        ),
+                    ));
+                }
                 Hit::ToggleWorktrees => t!("agent-worktree-tooltip"),
                 Hit::Compact => t!("agent-compact-tooltip"),
                 Hit::RevertAll | Hit::RevertFile(_) => t!("agent-revert-tooltip"),

@@ -990,11 +990,7 @@ impl App {
         }
         let harness_wake = panel.harness_wake.clone();
         for snapshot in learn_snapshots {
-            harness::HarnessRuntime::submit_learn(
-                &harness_runtime,
-                snapshot,
-                harness_wake.clone(),
-            );
+            harness::HarnessRuntime::submit_learn(&harness_runtime, snapshot, harness_wake.clone());
         }
         panel.poll_follow_up();
         let queued_sessions: Vec<_> = panel
@@ -1822,7 +1818,16 @@ impl App {
                         self.switch_worktree(&path);
                     }
                 }
-                Hit::CloseWorkspace(path) => self.close_workspace(&path),
+                Hit::CloseWorkspace(path) => {
+                    if self.experiment_index(&path).is_some() {
+                        self.open_context_menu(
+                            crate::app::input::context_menu::MenuTarget::WorkspaceTab(path),
+                            (x, y),
+                        );
+                    } else {
+                        self.close_workspace(&path);
+                    }
+                }
                 Hit::CreateWorktree => self.create_agent_worktree(),
                 Hit::ElicitSelect(field, value) => {
                     if let Some(elicit) = panel.elicitation_mut() {
@@ -2156,18 +2161,7 @@ impl App {
                     home.as_deref(),
                     &branch,
                 );
-                let target = winc_editor::host::arg(&repo, &dir);
-                git.operate(
-                    &repo,
-                    &[
-                        "worktree",
-                        "add",
-                        "-b",
-                        &branch,
-                        "--end-of-options",
-                        &target,
-                    ],
-                )?;
+                git.create_experiment(&repo, &dir, &branch, None)?;
                 let _ = git.copy_ignored(&repo, &dir, &copy_globs, &cancel);
                 let refreshed = git.worktrees(&repo, &cancel).unwrap_or_default();
                 let dir = winc_config::files::canonicalize(&dir).unwrap_or(dir);

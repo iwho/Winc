@@ -1102,18 +1102,12 @@ impl App {
                 let Some(dir) = dir(self, &name) else {
                     return;
                 };
-                let target = self.git_path_arg(&dir);
                 self.add_worktree(
                     t!("git-op-new-worktree", name = name.as_str()),
-                    dir,
+                    dir.clone(),
                     globs,
                     new_window,
-                    move |git, root| {
-                        let mut args =
-                            vec!["worktree", "add", "-b", &name, "--end-of-options", &target];
-                        args.extend(base.as_deref());
-                        git.operate(root, &args)
-                    },
+                    move |git, root| git.create_experiment(root, &dir, &name, base.as_deref()),
                 );
             }
             NameTarget::Stale | NameTarget::Current => {}

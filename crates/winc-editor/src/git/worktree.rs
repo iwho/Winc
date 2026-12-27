@@ -7,9 +7,14 @@ use ignore::overrides::OverrideBuilder;
 
 use super::*;
 
+mod experiment;
+pub use experiment::*;
+
 /// 仓库的一个工作树及其签出状态。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Worktree {
+    /// 创建实验分支时记录的直接来源。
+    pub origin: Option<WorktreeOrigin>,
     /// 工作树的目录；能解析时是解析过符号链接的真实路径，与打开目录时记下的路径相同。
     pub path: PathBuf,
     /// 签出的分支或游离的提交；裸仓库的主工作树没有签出，为 `None`。
@@ -174,6 +179,9 @@ impl Git {
                     worktree.path = path;
                 }
             }
+        }
+        for tree in worktrees.iter_mut().skip(1) {
+            tree.origin = WorktreeOrigin::read(&tree.path);
         }
         Ok(worktrees)
     }
@@ -365,6 +373,7 @@ pub(super) fn parse_worktrees(output: &[u8], terminator: u8) -> Vec<Worktree> {
             "worktree" => {
                 worktrees.extend(current.take().map(finish));
                 let worktree = Worktree {
+                    origin: None,
                     path: PathBuf::from(value),
                     head: None,
                     oid: None,

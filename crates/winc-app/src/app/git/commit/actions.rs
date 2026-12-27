@@ -1029,6 +1029,7 @@ impl App {
                             } else {
                                 self.flash(t!("git-commit-done", oid = &oid, subject = subject));
                             }
+                            self.experiment_committed(&root, &oid);
                             let short: String = oid.chars().take(7).collect();
                             self.git.commit.committed =
                                 Some((short, Instant::now() + COMMITTED_SHOWN));

@@ -52,6 +52,10 @@ pub(super) fn command_label(command: MenuCommand) -> &'static str {
         MenuCommand::Close => t!("common-close"),
         MenuCommand::CloseOthers => t!("cmd-close-other-tabs"),
         MenuCommand::RenameWorkspace => t!("cmd-rename-workspace"),
+        MenuCommand::ReturnWorkspace(_) | MenuCommand::ReturnToWorkspace(_) => {
+            t!("git-experiment-return")
+        }
+        MenuCommand::DiscardWorkspace => t!("git-experiment-discard"),
         MenuCommand::CloseWorkspace => t!("cmd-close-workspace"),
         MenuCommand::CloseOtherWorkspaces => t!("cmd-close-other-workspaces"),
         MenuCommand::PinTab(true) => t!("menu-pin-tab"),

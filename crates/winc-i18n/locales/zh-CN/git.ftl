@@ -872,3 +872,27 @@ git-generate-prompt-failed = 无法访问提交信息提示词：{ $error }
 
 git-log-repositories-all = 全部仓库
 git-log-repositories-count = { $count } 个仓库
+
+git-experiment-return = 合回来源分支…
+git-experiment-target = 合回 { $name }…
+git-experiment-choose = 选择合回目标
+git-experiment-discard = 丢弃工作区…
+git-experiment-dirty = 请先提交或储藏目标工作区的更改，并确认目标分支没有变化。
+git-experiment-missing = 来源未知或未签出。请在工作区菜单选择合回目标，或先在另一工作树签出来源分支。
+git-experiment-busy = 请先保存文档，关闭其他窗口中的相关工作区并完成 Git 操作。
+git-experiment-children = 请先处理从该分支创建的子工作区。
+git-experiment-changed = 工作区已变化，操作停止。请刷新后重试。
+git-experiment-stop = Agent 正在工作。切换过去并停止它？停止后请重新发起操作。
+git-experiment-stop-button = 停止 Agent
+git-experiment-review = 审查合回
+git-experiment-details = { $count } 个独有提交，{ $files } 个未提交更改。仅合回已提交内容。下一步可查看差异、编辑提交信息或中止合并。
+git-experiment-squash = 压缩为单个提交
+git-experiment-merge = 保留提交
+git-experiment-select = 选择文件并提交…
+git-experiment-cleanup = 提交成功后移除实验工作区和分支
+git-experiment-keep = 存在未提交更改或子工作区，合回后将保留实验工作区。
+git-experiment-discard-detail = 将工作区移到回收站，包含 { $files } 个未提交更改。相对目标有 { $count } 个独有提交，删除分支后可能无法恢复。
+git-experiment-none = 没有需要合回的提交。
+git-experiment-prepared = 请在提交面板审查更改并完成合回，或中止合并。
+git-experiment-done = 已合回 { $name }
+git-experiment-tip = 来源 { $name } · { $count } 个独有提交 · { $files } 个更改

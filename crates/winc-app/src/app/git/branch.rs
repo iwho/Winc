@@ -189,6 +189,7 @@ impl StashOp {
 
 /// 一次操作成功之后要做的事。
 pub(super) enum Then {
+    Experiment(Box<super::experiment::Step>),
     /// 没有了：说一声做完了。
     Nothing,
     /// 工作树变了：重新取工作树列表。
@@ -601,6 +602,9 @@ impl App {
                 let Some(operation) = self.git.status.as_ref().and_then(|s| s.operation) else {
                     return;
                 };
+                if command == GitAbort && operation == Operation::Merge && self.experiment_abort() {
+                    return;
+                }
                 match command {
                     GitSkip => self.git_operate(t!("git-op-skip").into(), move |git, root| {
                         git.skip_operation(root, operation)
@@ -1347,6 +1351,7 @@ impl App {
                 continue;
             }
             match done.result {
+                Ok((_, Then::Experiment(step))) => self.experiment_step(*step),
                 Ok((_, Then::ConfirmRemove(check))) => self.confirm_remove_worktree(check),
                 Ok((_, Then::ConfirmForcePush(count))) => self.confirm_force_push(count),
                 Ok((_, Then::Warn(warning))) => self.notify(NoticeKind::Warning, warning),

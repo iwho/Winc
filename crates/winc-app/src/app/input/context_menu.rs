@@ -240,6 +240,9 @@ pub enum MenuCommand {
     CloseAll,
     /// Agent 顶部的工作区标签：关闭这个工作区。
     RenameWorkspace,
+    ReturnWorkspace(usize),
+    ReturnToWorkspace(usize),
+    DiscardWorkspace,
     CloseWorkspace,
     /// Agent 顶部的工作区标签：关闭除它以外的其他工作区。
     CloseOtherWorkspaces,

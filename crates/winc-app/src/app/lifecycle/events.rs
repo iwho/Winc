@@ -832,6 +832,7 @@ impl App {
                     self.run_log_confirmed(op);
                 }
             }
+            UserEvent::Experiment(step) => self.experiment_step(*step),
             UserEvent::GitRemoveWorktree(path, branch) => self.remove_worktree_now(&path, branch),
             UserEvent::GitOpenWorktree(path, new, remember) => {
                 self.open_worktree_chosen(&path, new, remember);

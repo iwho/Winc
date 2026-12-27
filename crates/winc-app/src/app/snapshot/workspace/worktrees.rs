@@ -12,6 +12,7 @@ fn worktree(path: &Path, branch: &str) -> Worktree {
         head: Some(Head::Branch(branch.to_owned())),
         oid: Some("0123456789abcdef".to_owned()),
         locked: false,
+        origin: None,
         prunable: false,
     }
 }
@@ -496,4 +497,180 @@ fn agent_side_chat_follows_workspace_tabs_and_preserves_independent_drafts() {
     click(&mut app, split);
     assert!(app.agent_split_rects().is_none());
     assert_eq!(app.agent.as_ref().unwrap().field.text(), "main draft");
+}
+
+#[test]
+fn experiment_close_offers_return_discard_and_close_without_switching() {
+    use crate::app::MenuCommand;
+    let (mut app, main, linked) = worktree_app("experiment-actions");
+    app.toggle_agent();
+    app.switch_worktree(&linked);
+    restore_git(&mut app, &main, &linked);
+    app.git.root = Some(linked.clone());
+    app.git.worktrees[1].origin = Some(winc_editor::git::WorktreeOrigin {
+        branch: "main".into(),
+        oid: "a".repeat(40),
+        experiment: "feature/workspaces".into(),
+        path: main.clone(),
+    });
+    paint(&mut app);
+    let close = app
+        .agent
+        .as_ref()
+        .unwrap()
+        .hits
+        .iter()
+        .find_map(|(rect, hit)| {
+            matches!(hit,Hit::CloseWorkspace(path) if path==&linked).then_some(*rect)
+        })
+        .unwrap();
+    click(&mut app, center(close));
+    let actions = menu_commands(&app);
+    assert!(actions.contains(&(MenuCommand::ReturnWorkspace(1), true)));
+    assert!(actions.contains(&(MenuCommand::DiscardWorkspace, true)));
+    assert!(actions.contains(&(MenuCommand::CloseWorkspace, true)));
+    assert_eq!(app.editor.root(), Some(linked.as_path()));
+    assert!(app.experiment_index(&main).is_none());
+    let _ = std::fs::remove_dir_all(root_of(&main));
+}
+
+#[test]
+fn experiment_reviews_commits_then_cleans_only_the_approved_branch() {
+    use std::process::Command;
+    fn git_in(path: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    fn git_wait(app: &mut App, done: impl Fn(&App) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        while !done(app) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "waiting for Git: {:?}",
+                app.git.problem
+            );
+            app.poll_git();
+            app.poll_commit();
+            app.poll_branch_ops();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let root = sample_folder("experiment-roundtrip");
+    git_in(&root, &["init", "-b", "main"]);
+    git_in(&root, &["config", "user.name", "trial"]);
+    git_in(&root, &["config", "user.email", "test@example.org"]);
+    git_in(&root, &["config", "commit.gpgsign", "false"]);
+    git_in(&root, &["add", "."]);
+    git_in(&root, &["commit", "-m", "baseline"]);
+    let child = root.with_extension("experiment");
+    git_in(
+        &root,
+        &["worktree", "add", "-b", "trial", child.to_str().unwrap()],
+    );
+    std::fs::write(child.join("feature.txt"), "result").unwrap();
+    git_in(&child, &["add", "feature.txt"]);
+    // 先通过合回入口提交实验文件，再回到合回确认框。
+    let mut app = app_with(&root, false);
+    app.config.git_enabled = Some(true);
+    app.git_folder_changed();
+    app.trash = |path| std::fs::rename(path, path.with_extension("trashed"));
+    app.git_refresh();
+    git_wait(&mut app, |a| a.git.worktrees.len() == 2);
+    let child = app.git.worktrees[1].path.clone();
+    app.switch_worktree(&child);
+    git_wait(&mut app, |a| {
+        a.git.status.is_some() && a.git.worktrees.len() == 2
+    });
+    app.plan_experiment(child.clone(), Some(0), false);
+    git_wait(&mut app, |a| a.git.branch.running.is_none());
+    paint(&mut app);
+    let select = app.overlays.alert.as_ref().unwrap().parts.buttons[0];
+    click(&mut app, center(select));
+    assert_eq!(app.editor.root(), Some(child.as_path()));
+    app.git.commit.message.set_text("my feature");
+    app.git_commit();
+    git_wait(&mut app, |a| {
+        a.overlays.alert.is_some() && a.git.branch.running.is_none()
+    });
+    assert!(
+        app.overlays
+            .alert
+            .as_ref()
+            .is_some_and(|alert| alert.checked)
+    );
+    paint(&mut app);
+    let rect = app.overlays.alert.as_ref().unwrap().parts.buttons[0];
+    click(&mut app, center(rect));
+    git_wait(&mut app, |a| {
+        a.git.branch.running.is_none()
+            && a.git.status.as_ref().is_some_and(|s| s.operation.is_some())
+    });
+    assert_eq!(app.editor.root(), Some(root.as_path()));
+    assert!(child.exists());
+    assert_eq!(app.git.commit.message.text(), "my feature");
+    app.git_commit();
+    git_wait(&mut app, |a| {
+        !a.git.commit.busy && a.git.branch.running.is_none() && !child.exists()
+    });
+    assert_eq!(
+        std::fs::read_to_string(root.join("feature.txt")).unwrap(),
+        "result"
+    );
+    assert!(child.with_extension("trashed").exists());
+    let result = Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["branch", "--list", "trial"])
+        .output()
+        .unwrap();
+    assert!(result.status.success() && result.stdout.is_empty());
+    let _ = std::fs::remove_dir_all(child.with_extension("trashed"));
+
+    // 确认丢弃未提交的实验时可以保留分支，取消不会动目录。
+    let rejected = root.with_extension("rejected");
+    git_in(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "rejected",
+            rejected.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(rejected.join("discard.txt"), "unused").unwrap();
+    app.git_refresh();
+    git_wait(&mut app, |a| {
+        a.git
+            .worktrees
+            .iter()
+            .any(|w| w.branch() == Some("rejected"))
+    });
+    for button in [0, 1] {
+        app.plan_experiment(rejected.clone(), None, true);
+        git_wait(&mut app, |a| a.git.branch.running.is_none());
+        paint(&mut app);
+        let alert = app.overlays.alert.as_mut().unwrap();
+        alert.checked = false;
+        let rect = alert.parts.buttons[button];
+        click(&mut app, center(rect));
+        git_wait(&mut app, |a| a.git.branch.running.is_none());
+        assert_eq!(rejected.exists(), button == 0);
+    }
+    git_in(&root, &["show-ref", "--verify", "refs/heads/rejected"]);
+    assert!(!root.join("discard.txt").exists());
+    let _ = std::fs::remove_dir_all(rejected.with_extension("trashed"));
+    let _ = std::fs::remove_dir_all(root);
 }

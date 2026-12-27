@@ -172,3 +172,93 @@ fn copies_ignored_files_and_checks_before_removing() {
     assert!(!git.check_worktree(&main, &list[i], &cancel).unwrap().merged);
     let _ = remove_repo(&dir);
 }
+
+#[test]
+fn experiment_nested_source_squash_abort_and_merge() {
+    use super::super::tests::fixtures::set_identity;
+    let Some(git) = super::super::tests::real_git() else {
+        return;
+    };
+    let dir = crate::test_util::scratch("worktree-experiment");
+    let main = dir.join("main");
+    let parent = dir.join("parent");
+    let child = dir.join("child");
+    std::fs::create_dir_all(&main).unwrap();
+    init_repo(&main);
+    set_identity(&main, "test", "test@example.org");
+    let commit = |root: &Path, text: &str| {
+        std::fs::write(root.join("test.txt"), text).unwrap();
+        git.operate(root, &["add", "test.txt"]).unwrap();
+        git.commit(root, text, false).unwrap();
+    };
+    commit(&main, "base");
+    git.create_experiment(&main, &parent, "parent", None)
+        .unwrap();
+    git.create_experiment(&parent, &child, "child", None)
+        .unwrap();
+    commit(&child, "change");
+    let trees = git.worktrees(&main, &Cancel::default()).unwrap();
+    let find = |name: &str| trees.iter().find(|w| w.branch() == Some(name)).unwrap();
+    let origin = find("child").origin.as_ref().unwrap();
+    assert_eq!(origin.branch, "parent");
+    assert!(crate::same_folder(&origin.path, &parent));
+    let tip = find("child").oid.as_deref().unwrap();
+    let base = find("parent").oid.as_deref().unwrap();
+    assert_eq!(origin.oid, base);
+    assert_eq!(
+        git.experiment_summary(&parent, base, tip).unwrap(),
+        ("1".into(), "change".into())
+    );
+    let prepare = |mode| git.prepare_experiment(&parent, "parent", base, tip, mode);
+    std::fs::write(parent.join("local"), "keep").unwrap();
+    assert!(prepare(true).is_err());
+    std::fs::remove_file(parent.join("local")).unwrap();
+    assert!(
+        git.prepare_experiment(&parent, "wrong", base, tip, true)
+            .is_err()
+    );
+    prepare(true).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(parent.join("test.txt")).unwrap(),
+        "change"
+    );
+    git.abort_experiment(&parent, "parent", base).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(parent.join("test.txt")).unwrap(),
+        "base"
+    );
+    prepare(false).unwrap();
+    assert_eq!(
+        git.status(&parent, &Cancel::default()).unwrap().operation,
+        Some(Operation::Merge)
+    );
+    git.abort_operation(&parent, Operation::Merge).unwrap();
+    prepare(true).unwrap();
+    let tree = git.experiment_tree(&parent).unwrap();
+    let oid = git.commit(&parent, "squashed", false).unwrap();
+    assert!(git.experiment_committed(&parent, &oid, base, &tree));
+    assert!(!git.experiment_committed(&parent, &oid, base, "wrong"));
+    assert_eq!(
+        std::fs::read_to_string(main.join("test.txt")).unwrap(),
+        "base"
+    );
+    commit(&parent, "parent change");
+    commit(&child, "other change");
+    let status = |root: &Path| git.status(root, &Cancel::default()).unwrap();
+    let new_base = status(&parent).oid.unwrap();
+    git.prepare_experiment(
+        &parent,
+        "parent",
+        &new_base,
+        &status(&child).oid.unwrap(),
+        true,
+    )
+    .unwrap();
+    assert!(status(&parent).entries.iter().any(|e| e.conflicted()));
+    git.abort_experiment(&parent, "parent", &new_base).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(parent.join("test.txt")).unwrap(),
+        "parent change"
+    );
+    let _ = remove_repo(&dir);
+}
