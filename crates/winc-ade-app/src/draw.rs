@@ -15,8 +15,9 @@ use cpui_render::{Color, Font, Frame, Rect, Stroke};
 use winc_ade_runtime::{
     ApprovalDecision, Backend, BotItemKind, BotItemRecord, BotItemStatus, BotItemVerdict,
     DiffChange, DispatchRecord, DispatchStatus, InboxItem, InboxKind, InboxState, ProjectRecord,
-    RuntimeSnapshot, SessionRecord, SessionStatus, TranscriptEntry, TranscriptKind,
-    WorktreeCheckSummary,
+    RuntimeSnapshot, ScheduleRecord, ScheduleRunState, SessionRecord, SessionStatus,
+    TranscriptEntry, TranscriptKind, WorktreeCheckSummary, format_schedule_cadence,
+    format_schedule_next_hint, schedule_run_key,
 };
 use winc_app::shell::{ShellAgentSession, ShellEditorLock, ShellFonts, ShellGitStatus};
 use winc_app::ui_kit::{
@@ -34,11 +35,15 @@ use crate::layout::{
 
 /// Bot 右边栏绘制所需的只读视图状态。
 pub struct BotPanelState<'a> {
+    /// Definitions for the selected Bot.
+    pub schedules: &'a [ScheduleRecord],
+    /// Machine-local execution states, indexed by Bot and schedule ID.
+    pub schedule_runs: &'a BTreeMap<String, ScheduleRunState>,
     /// 当前面板查看的 Bot ID。
     pub active_bot_id: Option<&'a str>,
     /// 当前面板查看的 Bot 显示名。
     pub active_bot_name: Option<&'a str>,
-    /// 当前激活页签（`Items` / `Chats` / `Files`）。
+    /// 当前激活页签（`Items` / `Chats` / `Files` / `Schedules`）。
     pub tab: BotPanelTab,
     /// 当前纵向滚动偏移。
     pub scroll: f32,
@@ -5208,7 +5213,7 @@ fn draw_bot_panel_card(
         }
     }
 
-    // 二级导航独占一行，后续可在此扩展 Schedules。
+    // 二级导航独占一行，按紧凑文本宽度排列四个页签。
     let secondary = Rect::new(inner.x, hdr.bottom(), inner.w, 32.0);
     let max_tab_right = secondary.right() - 10.0;
     let needs_count = state.bot_panel.items.needs_you.len();
@@ -5219,14 +5224,18 @@ fn draw_bot_panel_card(
     };
     let chats_label = "Chats";
     let files_label = "Files";
+    let schedules_label = "计划";
     let font_small = Font::ui(fonts.ui_small);
     let mut pad_h = 12.0;
     let tab_gap = 4.0;
     let items_text_w = frame.measure(font_small, &items_label);
     let chats_text_w = frame.measure(font_small, chats_label);
     let files_text_w = frame.measure(font_small, files_label);
+    let schedules_text_w = frame.measure(font_small, schedules_label);
     let avail_tabs_w = (max_tab_right - (hdr.x + 10.0)).max(0.0);
-    if items_text_w + chats_text_w + files_text_w + pad_h * 3.0 + tab_gap * 2.0 > avail_tabs_w {
+    if items_text_w + chats_text_w + files_text_w + schedules_text_w + pad_h * 4.0 + tab_gap * 3.0
+        > avail_tabs_w
+    {
         pad_h = 8.0;
     }
     let items_w = items_text_w + pad_h;
@@ -5243,6 +5252,12 @@ fn draw_bot_panel_card(
         ),
         (BotPanelTab::Chats, chats_label, chats_w, false),
         (BotPanelTab::Files, files_label, files_w, false),
+        (
+            BotPanelTab::Schedules,
+            schedules_label,
+            schedules_text_w + pad_h,
+            false,
+        ),
     ] {
         if tx + w > max_tab_right + 1.0 {
             break;
@@ -5357,8 +5372,171 @@ fn draw_bot_panel_card(
         BotPanelTab::Items => draw_bot_panel_items_tab(frame, p, fonts, state, body, out),
         BotPanelTab::Chats => draw_bot_panel_chats_tab(frame, p, fonts, state, body, out),
         BotPanelTab::Files => draw_bot_panel_files_tab(frame, p, fonts, state, body, out),
+        BotPanelTab::Schedules => draw_bot_panel_schedules_tab(frame, p, fonts, state, body, out),
     };
     out.bot_panel_max_scroll = (content_h - body.h).max(0.0);
+}
+
+fn draw_bot_panel_schedules_tab(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    state: &DrawState<'_>,
+    body: Rect,
+    out: &mut DrawOutput,
+) -> f32 {
+    let font = Font::ui(fonts.ui_small);
+    let mut y = body.y - state.bot_panel.scroll;
+    let start = y;
+    let header = Rect::new(body.x, y, body.w, 28.0);
+    frame.text(
+        font,
+        (header.x + 6.0, fonts.ui_baseline(header, fonts.ui_small)),
+        &format!("共 {} 条计划", state.bot_panel.schedules.len()),
+        p.text_dim,
+        body,
+    );
+    let refresh = Rect::new(header.right() - 46.0, y, 44.0, BUTTON_SMALL);
+    draw_bot_panel_pill(
+        frame,
+        p,
+        fonts,
+        refresh,
+        body,
+        "刷新",
+        false,
+        false,
+        state.hover,
+    );
+    let hit = refresh.intersect(body);
+    if hit.h > 0.0 {
+        push_top_hit(out, hit, HitTarget::RefreshSchedules);
+    }
+    y += 34.0;
+    if state.bot_panel.schedules.is_empty() {
+        let row = Rect::new(body.x, y, body.w, 32.0);
+        frame.text(
+            font,
+            (row.x + 6.0, fonts.ui_baseline(row, fonts.ui_small)),
+            "暂无定时计划（可写入 schedules.json）",
+            p.text_dim,
+            body,
+        );
+        return y + 32.0 - start;
+    }
+    let bot_id = state.bot_panel.active_bot_id.unwrap_or_default();
+    let now = crate::now_secs();
+    for sched in state.bot_panel.schedules {
+        let card = Rect::new(body.x, y, body.w, 146.0);
+        frame.rect_clipped(card, RADIUS_ROW, p.group_bg, body);
+        let toggle = Rect::new(card.right() - 54.0, y + 6.0, 48.0, BUTTON_SMALL);
+        let title = Rect::new(card.x + 8.0, y + 6.0, (card.w - 70.0).max(0.0), 24.0);
+        frame.text(
+            font.bold(),
+            (title.x, fonts.ui_baseline(title, fonts.ui_small)),
+            &sched.title,
+            p.text,
+            title.intersect(body),
+        );
+        draw_bot_panel_pill(
+            frame,
+            p,
+            fonts,
+            toggle,
+            body,
+            if sched.enabled { "启用" } else { "暂停" },
+            sched.enabled,
+            false,
+            state.hover,
+        );
+        let hit = toggle.intersect(body);
+        if hit.h > 0.0 {
+            push_top_hit(
+                out,
+                hit,
+                HitTarget::ToggleScheduleEnabled {
+                    bot_id: bot_id.into(),
+                    schedule_id: sched.id.clone(),
+                },
+            );
+        }
+        let run = state
+            .bot_panel
+            .schedule_runs
+            .get(&schedule_run_key(bot_id, &sched.id));
+        let next = if sched.enabled {
+            format!(
+                "下次 {}",
+                format_schedule_next_hint(run.and_then(|r| r.next_run_at), now)
+            )
+        } else {
+            "已暂停".into()
+        };
+        let last = run
+            .filter(|r| r.last_status.is_some() || r.last_run_at.is_some())
+            .map(|r| {
+                format!(
+                    "上次 {} · {}",
+                    r.last_run_at.map_or_else(|| "—".into(), |t| t.to_string()),
+                    r.last_status.as_deref().unwrap_or("—")
+                )
+            })
+            .unwrap_or_else(|| "尚未执行".into());
+        for (index, text) in [format_schedule_cadence(&sched.expr), next, last]
+            .iter()
+            .enumerate()
+        {
+            let row = Rect::new(
+                card.x + 8.0,
+                y + 34.0 + index as f32 * 24.0,
+                (card.w - 16.0).max(0.0),
+                24.0,
+            );
+            frame.text(
+                font,
+                (row.x, fonts.ui_baseline(row, fonts.ui_small)),
+                text,
+                p.text_dim,
+                row.intersect(body),
+            );
+        }
+        for (index, label) in ["运行", "删除"].iter().enumerate() {
+            let rect = Rect::new(
+                card.x + 8.0 + index as f32 * 54.0,
+                y + 114.0,
+                48.0,
+                BUTTON_SMALL,
+            );
+            draw_bot_panel_pill(
+                frame,
+                p,
+                fonts,
+                rect,
+                body,
+                label,
+                false,
+                false,
+                state.hover,
+            );
+            let target = if index == 0 {
+                HitTarget::RunScheduleNow {
+                    bot_id: bot_id.into(),
+                    schedule_id: sched.id.clone(),
+                }
+            } else {
+                HitTarget::DeleteSchedule {
+                    bot_id: bot_id.into(),
+                    schedule_id: sched.id.clone(),
+                }
+            };
+            let hit = rect.intersect(body);
+            if hit.h > 0.0 {
+                push_top_hit(out, hit, target);
+            }
+        }
+        y += 154.0;
+    }
+    y - start
 }
 
 fn draw_bot_panel_section_header(
