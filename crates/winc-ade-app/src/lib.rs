@@ -1303,12 +1303,46 @@ impl WincAdeShell {
             system_prompt: None,
         }
     }
+
+    /// Bot Home is never an ordinary project worktree, even if stale UI state selects it.
+    fn is_bot_home(&self, path: &Path) -> bool {
+        let root = self.active_bots_root();
+        let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let root = canonical(&root);
+        canonical(path)
+            .ancestors()
+            .any(|ancestor| draw::same_path(ancestor, &root))
+    }
+
+    fn ordinary_worktree(&self, project: &Path) -> Option<PathBuf> {
+        if self.is_bot_home(project) {
+            return None;
+        }
+        self.selected_worktree
+            .as_ref()
+            .filter(|path| {
+                !self.is_bot_home(path)
+                    && (path.as_path() == project
+                        || self
+                            .visible_worktrees
+                            .get(project)
+                            .is_some_and(|trees| trees.contains(path))
+                        || self
+                            .snapshot
+                            .worktrees
+                            .get(project)
+                            .is_some_and(|trees| trees.iter().any(|tree| tree.path == **path)))
+            })
+            .cloned()
+            .or_else(|| Some(project.to_path_buf()))
+    }
     fn take_saved_tabs(&mut self, wt: &Path) -> Vec<ShellSavedTab> {
         if self.restored_worktrees.insert(wt.to_path_buf()) {
+            let bot_home = self.is_bot_home(wt);
             let mut tabs: Vec<ShellSavedTab> = self
                 .saved_agent_tabs
                 .iter()
-                .filter(|t| t.worktree == wt)
+                .filter(|t| t.worktree == wt && (!bot_home || t.bot_id.is_some()))
                 .map(|t| ShellSavedTab {
                     bot_id: t.bot_id.clone(),
                     backend_key: t.backend.key().to_owned(),
@@ -1680,6 +1714,18 @@ impl WincAdeShell {
     }
 
     fn handle_hit(&mut self, target: HitTarget, ctx: &mut HostContext<'_>) {
+        let ordinary_path = match &target {
+            HitTarget::SelectWorktree(_, path)
+            | HitTarget::NewSessionInProject(path)
+            | HitTarget::NewSessionInWorktreeWithBackend { worktree: path, .. } => Some(path),
+            _ => None,
+        };
+        if ordinary_path.is_some_and(|path| self.is_bot_home(path)) {
+            ctx.actions
+                .notices
+                .push("Bot Home 只能通过 Bot 会话打开".to_owned());
+            return;
+        }
         match target {
             HitTarget::AddProject => {
                 self.pending_folder = Some(FolderPurpose::Project);
@@ -1955,39 +2001,9 @@ impl WincAdeShell {
                     );
                     return;
                 }
-                if let Some(rec) = self.bot_records.iter().find(|b| b.id == bot_id) {
-                    let paths = ensure_bot_workspace(&self.active_bots_root(), rec);
-                    let path = paths.working_dir;
-                    let backend_key = rec.backend.key().to_owned();
-                    if let Some(bot) = self.bots.iter_mut().find(|b| b.id == bot_id) {
-                        bot.collapsed = false;
-                    }
-                    self.bots_collapsed = false;
-                    self.selected_worktree = Some(path.clone());
-                    self.view = MainView::Session;
-                    self.focus = FocusTarget::None;
-                    self.exit_review_or_editor(ctx);
-                    let tabs = self.take_saved_tabs(&path);
-                    ctx.actions.agent_action = Some(if !tabs.is_empty() {
-                        ShellAgentAction::RestoreTabs {
-                            path: path.clone(),
-                            tabs,
-                        }
-                    } else {
-                        ShellAgentAction::OpenWorktree {
-                            path: path.clone(),
-                            backend_key: Some(backend_key),
-                            system_prompt: None,
-                        }
-                    });
-                    self.send_cmd(
-                        RuntimeCommand::LoadDiffFiles {
-                            root: path,
-                            base_ref: None,
-                        },
-                        ctx,
-                    );
-                }
+                // No live or saved Bot tab: use the explicit Bot creation path so
+                // both pending identity and the first-turn context are retained.
+                self.handle_hit(HitTarget::AddBotSession(bot_id), ctx);
             }
             HitTarget::ToggleProjectsSection => {
                 self.projects_collapsed = !self.projects_collapsed;
@@ -2023,6 +2039,7 @@ impl WincAdeShell {
                 worktree,
                 backend,
             } => {
+                self.set_active_bot_id(None);
                 self.wt_client_picker = None;
                 self.client_picker_open = false;
                 self.wt_menu_project = None;
@@ -2069,10 +2086,14 @@ impl WincAdeShell {
                         .push("请先点击项目右侧 + 添加项目".to_owned());
                     return;
                 };
-                let worktree_path = self
-                    .selected_worktree
-                    .clone()
-                    .unwrap_or_else(|| project_root.clone());
+                let Some(worktree_path) = self.ordinary_worktree(&project_root) else {
+                    ctx.actions
+                        .notices
+                        .push("请先选择普通项目工作树".to_owned());
+                    return;
+                };
+                self.set_active_bot_id(None);
+                self.selected_worktree = Some(worktree_path.clone());
                 self.ensure_visible_worktree(&project_root, &worktree_path);
                 self.save_visible_worktrees(&project_root);
                 self.view = MainView::Session;
@@ -2601,6 +2622,12 @@ impl WincAdeShell {
                 self.client_picker_open = false;
                 let mut open_wt = None;
                 if let Some(s) = self.snapshot.sessions.iter().find(|s| s.id == session_id) {
+                    if self.is_bot_home(&s.worktree_path) {
+                        ctx.actions
+                            .notices
+                            .push("Bot Home 只能通过 Bot 会话打开".to_owned());
+                        return;
+                    }
                     self.selected_project = Some(s.project_root.clone());
                     self.selected_worktree = Some(s.worktree_path.clone());
                     open_wt = Some((s.worktree_path.clone(), s.backend.key().to_owned()));
@@ -2628,16 +2655,31 @@ impl WincAdeShell {
             } => {
                 self.wt_client_picker = None;
                 self.client_picker_open = false;
-                if let Some(bot_id) = ctx
+                let bot_id = ctx
                     .agent_sessions
                     .iter()
                     .find(|s| {
                         s.worktree == worktree && s.backend_key == backend_key && s.id == session_id
                     })
-                    .and_then(|s| s.bot_id.clone())
-                {
-                    self.set_active_bot_id(Some(bot_id));
+                    .map(|s| s.bot_id.clone())
+                    .or_else(|| {
+                        self.saved_agent_tabs
+                            .iter()
+                            .find(|s| {
+                                s.worktree == worktree
+                                    && s.backend.key() == backend_key
+                                    && s.session_id == session_id
+                            })
+                            .map(|s| s.bot_id.clone())
+                    })
+                    .flatten();
+                if bot_id.is_none() && self.is_bot_home(&worktree) {
+                    ctx.actions
+                        .notices
+                        .push("Bot Home 的旧会话缺少 Bot 身份，请从 Bot 入口新建会话".to_owned());
+                    return;
                 }
+                self.set_active_bot_id(bot_id);
                 self.selected_worktree = Some(worktree.clone());
                 self.temp_wt_last_interaction
                     .insert(worktree.clone(), now_secs());
@@ -3174,6 +3216,19 @@ impl ShellHost for WincAdeShell {
             .clone()
             .or_else(|| self.selected_project.clone())
         {
+            if self.is_bot_home(&root) {
+                if let Some(bot_id) = self
+                    .bot_records
+                    .iter()
+                    .find(|rec| {
+                        BotHomePaths::from_record(&self.active_bots_root(), rec).working_dir == root
+                    })
+                    .map(|rec| rec.id.clone())
+                {
+                    self.handle_hit(HitTarget::OpenBot(bot_id), ctx);
+                }
+                return;
+            }
             ctx.actions.agent_action = Some(self.open_or_restore_worktree(root.clone()));
             self.send_cmd(
                 RuntimeCommand::LoadDiffFiles {
@@ -3244,6 +3299,13 @@ impl ShellHost for WincAdeShell {
         let Some(picked) = path else {
             return;
         };
+        if self.is_bot_home(&picked) {
+            ctx.actions
+                .notices
+                .push("Bot Home 只能通过 Bot 会话打开".to_owned());
+            return;
+        }
+        self.set_active_bot_id(None);
         // 若用户选中的是附属工作树，自动解析并归并到其主仓库项目下，同时把该工作树置为可见。
         let repo_root = winc_ade_runtime::worktree::resolve_repo_root(&picked);
         self.selected_project = Some(repo_root.clone());
@@ -4595,6 +4657,147 @@ mod tests {
         snapshot.ui.bots_repo_url = Some("https://example.com/bots.git".into());
         snapshot.ui.bots_auto_sync = false;
         WincAdeShell::with_runtime_snapshot(AppWake::Noop, RuntimeClient::new(), snapshot)
+    }
+
+    fn hit_action(shell: &mut WincAdeShell, hit: HitTarget) -> Option<ShellAgentAction> {
+        shell_action(shell, |shell, ctx| shell.handle_hit(hit, ctx))
+    }
+
+    fn shell_action(
+        shell: &mut WincAdeShell,
+        callback: impl FnOnce(&mut WincAdeShell, &mut HostContext<'_>),
+    ) -> Option<ShellAgentAction> {
+        struct Clipboard;
+        impl winc_app::shell::ShellClipboard for Clipboard {
+            fn get_text(&mut self) -> Option<String> {
+                None
+            }
+            fn set_text(&mut self, _: String) {}
+        }
+        let mut clipboard = Clipboard;
+        let mut actions = winc_app::shell::HostActions::default();
+        callback(
+            shell,
+            &mut HostContext {
+                viewport: (1200.0, 800.0),
+                scale_factor: 1.0,
+                controls_right_inset: 0.0,
+                palette: &winc_theme::DARK,
+                fonts: Default::default(),
+                clipboard: &mut clipboard,
+                agent_sessions: &[],
+                agent_client_order: &[],
+                agent_quotas: &[],
+                editor_lock: None,
+                git: Default::default(),
+                actions: &mut actions,
+            },
+        );
+        actions.agent_action
+    }
+
+    #[test]
+    fn bot_and_ordinary_session_actions_keep_identity_and_directory_separate() {
+        let mut shell = sync_test_shell();
+        let project = PathBuf::from("G:/code/Winc");
+        shell.selected_project = Some(project.clone());
+        shell.bot_records = vec![BotRecord {
+            id: "bot-2".into(),
+            name: "Bot 2".into(),
+            avatar: None,
+            color: None,
+            backend: Backend::Antigravity,
+            workspace_dir: None,
+            system_prompt: "private persona".into(),
+            memory_enabled: true,
+            sessions: vec![],
+            created_at: 0,
+        }];
+        let home =
+            BotHomePaths::from_record(&shell.active_bots_root(), &shell.bot_records[0]).working_dir;
+        for hit in [
+            HitTarget::OpenBot("bot-2".into()),
+            HitTarget::AddBotSession("bot-2".into()),
+        ] {
+            let action = hit_action(&mut shell, hit).unwrap();
+            assert!(matches!(action, ShellAgentAction::NewSession {
+                path, bot_id: Some(id), system_prompt: Some(prompt), ..
+            } if path == home && id == "bot-2" && prompt.contains("private persona")));
+
+            let action = hit_action(
+                &mut shell,
+                HitTarget::NewSessionWithBackend(Backend::Antigravity),
+            )
+            .unwrap();
+            assert!(matches!(action, ShellAgentAction::NewSession {
+                path, bot_id: None, system_prompt: None, restore, ..
+            } if path == project && restore.is_empty()));
+            assert_eq!(shell.active_bot_id, None);
+            assert_eq!(shell.selected_worktree.as_ref(), Some(&project));
+        }
+        shell.selected_worktree = Some(home.clone());
+        let action = shell_action(&mut shell, |shell, ctx| shell.on_resumed(ctx)).unwrap();
+        assert!(matches!(action, ShellAgentAction::NewSession {
+            path, bot_id: Some(id), ..
+        } if path == home && id == "bot-2"));
+
+        shell.saved_agent_tabs.push(SavedAgentTab {
+            bot_id: Some("bot-2".into()),
+            worktree: home.clone(),
+            backend: Backend::Antigravity,
+            session_id: "saved-bot".into(),
+            title: "Bot".into(),
+            active: true,
+            order: 1,
+        });
+        shell.restored_worktrees.remove(&home);
+        let action = hit_action(&mut shell, HitTarget::OpenBot("bot-2".into())).unwrap();
+        assert!(
+            matches!(action, ShellAgentAction::RestoreTabs { path, tabs }
+            if path == home && tabs.len() == 1 && tabs[0].bot_id.as_deref() == Some("bot-2"))
+        );
+        let mut legacy = shell.saved_agent_tabs[0].clone();
+        legacy.bot_id = None;
+        legacy.session_id = "legacy-untagged".into();
+        shell.saved_agent_tabs.push(legacy);
+        shell.restored_worktrees.remove(&home);
+        assert_eq!(shell.take_saved_tabs(&home).len(), 1);
+        assert_eq!(shell.saved_agent_tabs.len(), 2, "leave saved data intact");
+        assert!(
+            hit_action(
+                &mut shell,
+                HitTarget::SelectAgentSession {
+                    worktree: home.clone(),
+                    backend_key: "antigravity".into(),
+                    session_id: "legacy-untagged".into(),
+                }
+            )
+            .is_none()
+        );
+
+        let linked = PathBuf::from("G:/code/Winc.worktrees/ordinary");
+        shell
+            .visible_worktrees
+            .insert(project.clone(), vec![linked.clone()]);
+        shell.selected_worktree = Some(linked.clone());
+        assert!(
+            matches!(hit_action(&mut shell, HitTarget::NewSessionWithBackend(Backend::Codex)),
+            Some(ShellAgentAction::NewSession { path, bot_id: None, .. }) if path == linked)
+        );
+        assert!(matches!(shell.open_or_restore_worktree(project.clone()),
+            ShellAgentAction::OpenWorktree { path, system_prompt: None, .. } if path == project));
+        assert!(
+            hit_action(
+                &mut shell,
+                HitTarget::NewSessionInWorktreeWithBackend {
+                    repo: project.clone(),
+                    worktree: home.clone(),
+                    backend: Backend::Codex,
+                }
+            )
+            .is_none()
+        );
+        assert!(hit_action(&mut shell, HitTarget::SelectWorktree(project, home)).is_none());
     }
 
     fn sync_draft(raw: &str) -> BotSyncModalDraft {

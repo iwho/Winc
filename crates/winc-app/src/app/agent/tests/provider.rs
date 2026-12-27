@@ -1900,6 +1900,103 @@ fn prewarm_loads_inactive_tabs_silently_and_promotes_on_click() {
 }
 
 #[test]
+fn shell_bot_and_worktree_contexts_restore_independently_for_every_backend() {
+    struct TestShell;
+    impl crate::shell::ShellHost for TestShell {}
+
+    for backend in [
+        Backend::Codex,
+        Backend::Claude,
+        Backend::Antigravity,
+        Backend::OpenCode,
+    ] {
+        let (mut app, _) = test_panel(0);
+        app.shell = Some(Box::new(TestShell));
+        app.config.agent_enabled = Some(true);
+        app.agent = None;
+        let ordinary = PathBuf::from("G:/code/Winc");
+        let bot = PathBuf::from("C:/Users/test/AppData/Local/winc/ade-bots/bot-2");
+        for (root, bot_id, sid) in [
+            (&bot, Some("bot-2"), "bot-saved"),
+            (&ordinary, None, "ordinary-saved"),
+        ] {
+            app.restore_shell_tabs(
+                root.clone(),
+                vec![crate::shell::ShellSavedTab {
+                    bot_id: bot_id.map(str::to_owned),
+                    backend_key: backend.key().into(),
+                    session_id: sid.into(),
+                    title: sid.into(),
+                    active: true,
+                    order: 1,
+                }],
+            );
+            let panel = app.agent.as_mut().unwrap();
+            assert_eq!(panel.root.as_ref(), Some(root));
+            assert_eq!(panel.workspace_root.as_ref(), Some(root));
+            assert_eq!(panel.conversations[sid].session.cwd, *root);
+            assert_eq!(panel.conversations[sid].bot_id.as_deref(), bot_id);
+            let (provider, commands, _) = RecordingProvider::new();
+            panel.provider = Some(Box::new(provider));
+            panel.connection = Connection::Ready;
+            panel.opening = None;
+            app.new_shell_session(
+                root.clone(),
+                backend.key(),
+                bot_id.map(|_| "private context".into()),
+                bot_id.map(str::to_owned),
+            );
+            let panel = app.agent.as_mut().unwrap();
+            assert_eq!(panel.pending_bot_id.as_deref(), bot_id);
+            assert_eq!(
+                panel.pending_system_prompt.as_deref(),
+                bot_id.map(|_| "private context")
+            );
+            let req = commands
+                .borrow()
+                .iter()
+                .find_map(|(req, cmd)| matches!(cmd, Command::NewSession).then_some(*req))
+                .unwrap();
+            panel.event(Event::SessionOpened(
+                req,
+                Session {
+                    id: format!("{sid}-new"),
+                    cwd: root.clone(),
+                    title: "new".into(),
+                    model: None,
+                    effort: None,
+                    updated_at: None,
+                },
+                vec![],
+                None,
+            ));
+            assert_eq!(
+                panel.conversations[&format!("{sid}-new")].bot_id.as_deref(),
+                bot_id
+            );
+        }
+        for (root, bot_id, sid) in [
+            (&bot, Some("bot-2"), "bot-saved"),
+            (&ordinary, None, "ordinary-saved"),
+            (&bot, Some("bot-2"), "bot-saved"),
+        ] {
+            app.mount_shell_agent(root.clone(), Some(backend.key()), None);
+            let panel = app.agent.as_ref().unwrap();
+            assert_eq!(panel.root.as_ref(), Some(root));
+            assert_eq!(panel.workspace_root.as_ref(), Some(root));
+            assert_eq!(panel.selected_worktree.as_ref(), Some(root));
+            assert!(panel.conversations.contains_key(sid));
+            for conv in panel.conversations.values() {
+                assert_eq!(conv.session.cwd, *root);
+                assert_eq!(conv.bot_id.as_deref(), bot_id);
+            }
+            let other = if root == &bot { &ordinary } else { &bot };
+            assert!(app.worktree_agents.contains_key(other));
+        }
+    }
+}
+
+#[test]
 fn mount_shell_agent_does_not_auto_create_session_until_explicit_new() {
     struct TestShell;
     impl crate::shell::ShellHost for TestShell {}
