@@ -518,6 +518,25 @@ fn bot_nav_status(
     }
 }
 
+/// Worktree header status uses the same priority as Bot navigation status.
+fn worktree_header_status(
+    sessions: &[&ShellAgentSession],
+    fallback_running: bool,
+    completed: bool,
+) -> Option<BotNavStatus> {
+    if sessions.iter().any(|session| session.waiting) {
+        Some(BotNavStatus::Waiting)
+    } else if sessions.iter().any(|session| session.failed) {
+        Some(BotNavStatus::Failed)
+    } else if fallback_running || sessions.iter().any(|session| session.running) {
+        Some(BotNavStatus::Running)
+    } else if completed {
+        Some(BotNavStatus::Completed)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_thread_row(
     frame: &mut Frame<'_>,
@@ -1646,12 +1665,14 @@ fn draw_nav_card(
                             repo == proj.root.as_path() && wt == wt_path.as_path()
                         });
                         let show_actions = hovered || picker_for_this;
-                        let running = real_sessions.iter().any(|session| session.running)
-                            || wt_sessions
+                        let status = worktree_header_status(
+                            &real_sessions,
+                            wt_sessions
                                 .iter()
-                                .any(|session| session.status == SessionStatus::Running);
+                                .any(|session| session.status == SessionStatus::Running),
+                            state.unread_worktrees.contains(wt_path.as_path()),
+                        );
                         let actions_on_top = expanded && show_actions;
-                        let completed = state.unread_worktrees.contains(wt_path.as_path());
                         let actions_w = if !actions_on_top {
                             0.0
                         } else if is_main {
@@ -1660,28 +1681,41 @@ fn draw_nav_card(
                             48.0
                         };
                         let status_right = card.right() - actions_w;
-                        let right_reserve = if completed || running || actions_on_top {
+                        let right_reserve = if status.is_some() || actions_on_top {
                             let mut width = actions_w;
-                            if completed {
-                                icons::check(
-                                    frame,
-                                    (status_right - 13.0, card.y + 14.0),
-                                    12.0,
-                                    p.git_added,
-                                    list,
-                                );
-                                width += 20.0;
-                            }
-                            if running && card.y + 20.0 >= list.y && card.y + 8.0 <= list.bottom() {
-                                icons::spinner(
-                                    frame,
-                                    (card.right() - width - 13.0, card.y + 14.0),
-                                    4.5,
-                                    icons::spin_turn() * 0.5,
-                                    p.accent,
-                                    list,
-                                );
-                                out.nav_animating = true;
+                            if let Some(status) = status {
+                                let center = (status_right - 13.0, card.y + 14.0);
+                                match status {
+                                    BotNavStatus::Waiting | BotNavStatus::Failed => {
+                                        frame.rect_clipped(
+                                            Rect::new(center.0 - 3.0, center.1 - 3.0, 6.0, 6.0),
+                                            3.0,
+                                            if status == BotNavStatus::Waiting {
+                                                p.warning
+                                            } else {
+                                                p.error
+                                            },
+                                            list,
+                                        );
+                                    }
+                                    BotNavStatus::Running => {
+                                        if card.y + 20.0 >= list.y && card.y + 8.0 <= list.bottom()
+                                        {
+                                            icons::spinner(
+                                                frame,
+                                                center,
+                                                4.5,
+                                                icons::spin_turn() * 0.5,
+                                                p.accent,
+                                                list,
+                                            );
+                                            out.nav_animating = true;
+                                        }
+                                    }
+                                    BotNavStatus::Completed => {
+                                        icons::check(frame, center, 12.0, p.git_added, list);
+                                    }
+                                }
                                 width += 20.0;
                             }
                             width
@@ -6413,5 +6447,60 @@ mod tests {
             ),
             Some(BotNavStatus::Waiting)
         );
+    }
+
+    #[test]
+    fn worktree_header_status_respects_priority() {
+        let make = |waiting: bool, failed: bool, running: bool| ShellAgentSession {
+            worktree: PathBuf::from("shared"),
+            bot_id: None,
+            dispatch_id: None,
+            backend_key: "codex",
+            id: "s".into(),
+            title: String::new(),
+            active: false,
+            selected_in_worktree: false,
+            running,
+            waiting,
+            failed,
+            error_code: None,
+            retry_at: None,
+            order: 0,
+            completed_at: None,
+        };
+        let idle = make(false, false, false);
+        let running = make(false, false, true);
+        let failed = make(false, true, false);
+        let waiting = make(true, false, false);
+        assert_eq!(worktree_header_status(&[], false, false), None);
+        assert_eq!(
+            worktree_header_status(&[], false, true),
+            Some(BotNavStatus::Completed)
+        );
+        assert_eq!(worktree_header_status(&[&idle], false, false), None);
+        for completed in [false, true] {
+            assert_eq!(
+                worktree_header_status(&[], true, completed),
+                Some(BotNavStatus::Running)
+            );
+            assert_eq!(
+                worktree_header_status(&[&running], false, completed),
+                Some(BotNavStatus::Running)
+            );
+            for fallback_running in [false, true] {
+                assert_eq!(
+                    worktree_header_status(&[&running, &failed], fallback_running, completed),
+                    Some(BotNavStatus::Failed)
+                );
+                assert_eq!(
+                    worktree_header_status(
+                        &[&running, &failed, &waiting],
+                        fallback_running,
+                        completed,
+                    ),
+                    Some(BotNavStatus::Waiting)
+                );
+            }
+        }
     }
 }
