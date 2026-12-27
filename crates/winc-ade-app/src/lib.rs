@@ -546,6 +546,12 @@ pub struct WincAdeShell {
     pending_dispatches: std::collections::VecDeque<winc_ade_runtime::DispatchRecord>,
     /// 已下发给宿主的派工跟踪状态（`dispatch_id -> DispatchTrack`）。
     active_host_dispatches: BTreeMap<String, DispatchTrack>,
+    /// 临时（派工）工作区最近一次用户交互时间（Unix 秒）。
+    temp_wt_last_interaction: BTreeMap<PathBuf, u64>,
+    /// 上次执行临时工作区超时检查的时间（Unix 秒）。
+    temp_wt_last_check_at: u64,
+    /// 已尝试自动删除的临时工作区及其上次尝试时间（Unix 秒），避免脏工作区反复触发 Git 报错。
+    temp_wt_delete_attempted: BTreeMap<PathBuf, u64>,
     last_frame_bg: cpui_render::Color,
 }
 
@@ -766,6 +772,9 @@ impl WincAdeShell {
             last_git_panel_cut: 0.0,
             pending_dispatches: std::collections::VecDeque::new(),
             active_host_dispatches: BTreeMap::new(),
+            temp_wt_last_interaction: BTreeMap::new(),
+            temp_wt_last_check_at: 0,
+            temp_wt_delete_attempted: BTreeMap::new(),
             last_frame_bg: cpui_render::Color::hex(0x161616),
         }
     }
@@ -1044,6 +1053,65 @@ impl WincAdeShell {
 
     fn poll_host_dispatches(&mut self, live: &[ShellAgentSession]) {
         poll_host_dispatches_on(&mut self.runtime, &mut self.active_host_dispatches, live);
+    }
+
+    fn poll_temp_worktrees(
+        &mut self,
+        temp_worktrees: &BTreeMap<PathBuf, PathBuf>,
+        live: &[ShellAgentSession],
+        now: u64,
+        ctx: &mut HostContext<'_>,
+    ) {
+        if now.saturating_sub(self.temp_wt_last_check_at) < TEMP_WT_CHECK_INTERVAL_SECS {
+            return;
+        }
+        self.temp_wt_last_check_at = now;
+        if temp_worktrees.is_empty() {
+            return;
+        }
+        let actions = evaluate_temp_worktree_actions(
+            temp_worktrees,
+            &self.snapshot.dispatches,
+            &self.snapshot.sessions,
+            live,
+            &self.visible_worktrees,
+            &self.temp_wt_last_interaction,
+            &self.temp_wt_delete_attempted,
+            self.selected_worktree.as_deref(),
+            now,
+        );
+        for action in actions {
+            match action {
+                TempWorktreeAction::Hide { repo, worktree } => {
+                    if let Some(list) = self.visible_worktrees.get_mut(&repo) {
+                        let prev_len = list.len();
+                        list.retain(|p| !draw::same_path(p, &worktree));
+                        if list.len() != prev_len {
+                            self.save_visible_worktrees(&repo);
+                            ctx.actions.request_redraw = true;
+                        }
+                    }
+                }
+                TempWorktreeAction::Delete { repo, worktree } => {
+                    self.temp_wt_delete_attempted.insert(worktree.clone(), now);
+                    if let Some(list) = self.visible_worktrees.get_mut(&repo) {
+                        let prev_len = list.len();
+                        list.retain(|p| !draw::same_path(p, &worktree));
+                        if list.len() != prev_len {
+                            self.save_visible_worktrees(&repo);
+                        }
+                    }
+                    self.send_cmd(
+                        RuntimeCommand::RemoveWorktree {
+                            repo,
+                            path: worktree,
+                            force: false,
+                        },
+                        ctx,
+                    );
+                }
+            }
+        }
     }
 
     fn build_display_sessions(&self, live: &[ShellAgentSession]) -> Vec<ShellAgentSession> {
@@ -1946,6 +2014,7 @@ impl WincAdeShell {
                 self.client_picker_open = false;
                 self.selected_project = Some(repo.clone());
                 self.selected_worktree = Some(path.clone());
+                self.temp_wt_last_interaction.insert(path.clone(), now_secs());
                 self.selected_diff_file = None;
                 self.diff_scroll = 0.0;
                 self.ensure_visible_worktree(&repo, &path);
@@ -2043,6 +2112,8 @@ impl WincAdeShell {
                     self.set_active_bot_id(Some(bot_id));
                 }
                 self.selected_worktree = Some(worktree.clone());
+                self.temp_wt_last_interaction
+                    .insert(worktree.clone(), now_secs());
                 self.view = MainView::Session;
                 self.focus = FocusTarget::None;
                 self.exit_review_or_editor(ctx);
@@ -2881,6 +2952,10 @@ impl ShellHost for WincAdeShell {
         self.sync_agent_tabs(ctx.agent_sessions);
         self.flush_pending_dispatches(ctx);
         self.poll_host_dispatches(ctx.agent_sessions);
+        let now = now_secs();
+        let temp_worktrees_map = compute_temp_worktrees(&self.snapshot.dispatches);
+        self.poll_temp_worktrees(&temp_worktrees_map, ctx.agent_sessions, now, ctx);
+        let temp_worktrees: BTreeSet<PathBuf> = temp_worktrees_map.keys().cloned().collect();
         let display_sessions = self.build_display_sessions(ctx.agent_sessions);
         sync_auto_expanded_worktrees(
             &mut self.expanded_worktrees,
@@ -2983,6 +3058,7 @@ impl ShellHost for WincAdeShell {
             bots: &self.bots,
             wt_input_project: self.wt_input_project.as_ref(),
             visible_worktrees: &self.visible_worktrees,
+            temp_worktrees: &temp_worktrees,
             wt_menu_project: self.wt_menu_project.as_ref(),
             wt_client_picker: self
                 .wt_client_picker
@@ -3017,7 +3093,7 @@ impl ShellHost for WincAdeShell {
             quota_popover_open: self.quota_popover_open,
             quota_refreshing: self.agy_probe_in_flight || self.codex_probe_in_flight,
             client_order,
-            now_secs: now_secs(),
+            now_secs: now,
             bot_panel: bot_panel_state,
         };
         let out = draw::draw_shell(frame, ctx.palette, ctx.fonts, &state);
@@ -3304,6 +3380,113 @@ impl WincAdeShell {
         }
         out
     }
+}
+
+const TEMP_WT_HIDE_SECS: u64 = 5 * 60;
+const TEMP_WT_DELETE_SECS: u64 = 24 * 60 * 60;
+const TEMP_WT_CHECK_INTERVAL_SECS: u64 = 15;
+const TEMP_WT_DELETE_RETRY_SECS: u64 = 10 * 60;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TempWorktreeAction {
+    Hide { repo: PathBuf, worktree: PathBuf },
+    Delete { repo: PathBuf, worktree: PathBuf },
+}
+
+/// 从持久化派工记录推导临时工作区映射（`worktree -> repo`），排除仓库主目录本身。
+fn compute_temp_worktrees(
+    dispatches: &[winc_ade_runtime::DispatchRecord],
+) -> BTreeMap<PathBuf, PathBuf> {
+    let mut map = BTreeMap::new();
+    for d in dispatches {
+        if d.worktree.as_os_str().is_empty() || draw::same_path(&d.worktree, &d.repo) {
+            continue;
+        }
+        map.entry(d.worktree.clone())
+            .or_insert_with(|| d.repo.clone());
+    }
+    map
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_temp_worktree_actions(
+    temp_worktrees: &BTreeMap<PathBuf, PathBuf>,
+    dispatches: &[winc_ade_runtime::DispatchRecord],
+    runtime_sessions: &[winc_ade_runtime::SessionRecord],
+    live_sessions: &[ShellAgentSession],
+    visible_worktrees: &BTreeMap<PathBuf, Vec<PathBuf>>,
+    last_interaction_at: &BTreeMap<PathBuf, u64>,
+    delete_attempted_at: &BTreeMap<PathBuf, u64>,
+    active_worktree: Option<&Path>,
+    now: u64,
+) -> Vec<TempWorktreeAction> {
+    let mut actions = Vec::new();
+    for (wt, repo) in temp_worktrees {
+        if active_worktree.is_some_and(|active| draw::same_path(active, wt)) {
+            continue;
+        }
+        let mut has_active_dispatch = false;
+        let mut last_activity = 0u64;
+        for d in dispatches {
+            if !draw::same_path(&d.worktree, wt) {
+                continue;
+            }
+            if !matches!(
+                d.status,
+                winc_ade_runtime::DispatchStatus::Completed
+                    | winc_ade_runtime::DispatchStatus::Failed
+            ) {
+                has_active_dispatch = true;
+                break;
+            }
+            last_activity = last_activity.max(d.updated_at);
+        }
+        if has_active_dispatch {
+            continue;
+        }
+        let has_live_activity = live_sessions
+            .iter()
+            .any(|s| draw::same_path(&s.worktree, wt) && (s.running || s.waiting));
+        if has_live_activity {
+            continue;
+        }
+        for s in runtime_sessions {
+            if draw::same_path(&s.worktree_path, wt) {
+                last_activity = last_activity.max(s.updated_at);
+            }
+        }
+        for (path, &ts) in last_interaction_at {
+            if draw::same_path(path, wt) {
+                last_activity = last_activity.max(ts);
+            }
+        }
+        if last_activity == 0 {
+            continue;
+        }
+        let idle = now.saturating_sub(last_activity);
+        if idle >= TEMP_WT_DELETE_SECS {
+            let recently_attempted = delete_attempted_at.iter().any(|(p, &ts)| {
+                draw::same_path(p, wt) && now.saturating_sub(ts) < TEMP_WT_DELETE_RETRY_SECS
+            });
+            if !recently_attempted {
+                actions.push(TempWorktreeAction::Delete {
+                    repo: repo.clone(),
+                    worktree: wt.clone(),
+                });
+            }
+        } else if idle >= TEMP_WT_HIDE_SECS {
+            let is_visible = visible_worktrees
+                .get(repo)
+                .is_some_and(|list| list.iter().any(|p| draw::same_path(p, wt)));
+            if is_visible {
+                actions.push(TempWorktreeAction::Hide {
+                    repo: repo.clone(),
+                    worktree: wt.clone(),
+                });
+            }
+        }
+    }
+    actions
 }
 
 fn pick_preferred_session<'a>(
@@ -4446,5 +4629,222 @@ mod tests {
         assert!(missing.content.contains("无法读取文件"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn compute_temp_worktrees_marks_linked_dispatch_and_skips_main_repo() {
+        let repo = PathBuf::from("/repo");
+        let wt = PathBuf::from("/repo.worktrees/task-1");
+        let dispatches = vec![
+            winc_ade_runtime::DispatchRecord {
+                id: "d-main".into(),
+                repo: repo.clone(),
+                branch: "main".into(),
+                base_ref: None,
+                worktree: repo.clone(),
+                backend: Backend::Codex,
+                brief: "main".into(),
+                from_bot: None,
+                model: None,
+                effort: None,
+                permissions: None,
+                fallback_backends: Vec::new(),
+                session_id: "s-1".into(),
+                status: winc_ade_runtime::DispatchStatus::Completed,
+                summary: None,
+                error_code: None,
+                retry_at: None,
+                requested_backend: None,
+                fallback_reason: None,
+                created_at: 100,
+                updated_at: 200,
+            },
+            winc_ade_runtime::DispatchRecord {
+                id: "d-wt".into(),
+                repo: repo.clone(),
+                branch: "task-1".into(),
+                base_ref: None,
+                worktree: wt.clone(),
+                backend: Backend::Codex,
+                brief: "wt".into(),
+                from_bot: Some("bot-1".into()),
+                model: None,
+                effort: None,
+                permissions: None,
+                fallback_backends: Vec::new(),
+                session_id: "s-2".into(),
+                status: winc_ade_runtime::DispatchStatus::Completed,
+                summary: None,
+                error_code: None,
+                retry_at: None,
+                requested_backend: None,
+                fallback_reason: None,
+                created_at: 100,
+                updated_at: 200,
+            },
+        ];
+        let map = compute_temp_worktrees(&dispatches);
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get(&wt), Some(&repo));
+    }
+
+    #[test]
+    fn evaluate_temp_worktree_actions_hides_at_5m_and_deletes_at_24h() {
+        let repo = PathBuf::from("/repo");
+        let wt = PathBuf::from("/repo.worktrees/temp-task");
+        let mut dispatches = vec![winc_ade_runtime::DispatchRecord {
+            id: "d-1".into(),
+            repo: repo.clone(),
+            branch: "temp-task".into(),
+            base_ref: None,
+            worktree: wt.clone(),
+            backend: Backend::Codex,
+            brief: "do task".into(),
+            from_bot: Some("bot-1".into()),
+            model: None,
+            effort: None,
+            permissions: None,
+            fallback_backends: Vec::new(),
+            session_id: "s-1".into(),
+            status: winc_ade_runtime::DispatchStatus::Completed,
+            summary: None,
+            error_code: None,
+            retry_at: None,
+            requested_backend: None,
+            fallback_reason: None,
+            created_at: 1_000,
+            updated_at: 1_000,
+        }];
+        let temp_map = compute_temp_worktrees(&dispatches);
+        let visible = BTreeMap::from([(repo.clone(), vec![repo.clone(), wt.clone()])]);
+        let empty_sessions = Vec::new();
+        let empty_live = Vec::new();
+        let empty_ts = BTreeMap::new();
+
+        // Under 5 minutes -> no action.
+        assert!(evaluate_temp_worktree_actions(
+            &temp_map,
+            &dispatches,
+            &empty_sessions,
+            &empty_live,
+            &visible,
+            &empty_ts,
+            &empty_ts,
+            None,
+            1_000 + TEMP_WT_HIDE_SECS - 1,
+        )
+        .is_empty());
+
+        // At 5 minutes -> Hide.
+        assert_eq!(
+            evaluate_temp_worktree_actions(
+                &temp_map,
+                &dispatches,
+                &empty_sessions,
+                &empty_live,
+                &visible,
+                &empty_ts,
+                &empty_ts,
+                None,
+                1_000 + TEMP_WT_HIDE_SECS,
+            ),
+            vec![TempWorktreeAction::Hide {
+                repo: repo.clone(),
+                worktree: wt.clone(),
+            }]
+        );
+
+        // If user is currently viewing it -> no action.
+        assert!(evaluate_temp_worktree_actions(
+            &temp_map,
+            &dispatches,
+            &empty_sessions,
+            &empty_live,
+            &visible,
+            &empty_ts,
+            &empty_ts,
+            Some(wt.as_path()),
+            1_000 + TEMP_WT_DELETE_SECS,
+        )
+        .is_empty());
+
+        // User interacted recently -> resets the 5m timer.
+        let recent_interaction = BTreeMap::from([(wt.clone(), 1_000 + TEMP_WT_HIDE_SECS)]);
+        assert!(evaluate_temp_worktree_actions(
+            &temp_map,
+            &dispatches,
+            &empty_sessions,
+            &empty_live,
+            &visible,
+            &recent_interaction,
+            &empty_ts,
+            None,
+            1_000 + TEMP_WT_HIDE_SECS + 60,
+        )
+        .is_empty());
+
+        // Already hidden at 5m -> no redundant Hide.
+        let hidden_visible = BTreeMap::from([(repo.clone(), vec![repo.clone()])]);
+        assert!(evaluate_temp_worktree_actions(
+            &temp_map,
+            &dispatches,
+            &empty_sessions,
+            &empty_live,
+            &hidden_visible,
+            &empty_ts,
+            &empty_ts,
+            None,
+            1_000 + TEMP_WT_HIDE_SECS + 10,
+        )
+        .is_empty());
+
+        // At 24 hours -> Delete even when already hidden.
+        assert_eq!(
+            evaluate_temp_worktree_actions(
+                &temp_map,
+                &dispatches,
+                &empty_sessions,
+                &empty_live,
+                &hidden_visible,
+                &empty_ts,
+                &empty_ts,
+                None,
+                1_000 + TEMP_WT_DELETE_SECS,
+            ),
+            vec![TempWorktreeAction::Delete {
+                repo: repo.clone(),
+                worktree: wt.clone(),
+            }]
+        );
+
+        // Retry cooldown skips duplicate Delete.
+        let attempted = BTreeMap::from([(wt.clone(), 1_000 + TEMP_WT_DELETE_SECS)]);
+        assert!(evaluate_temp_worktree_actions(
+            &temp_map,
+            &dispatches,
+            &empty_sessions,
+            &empty_live,
+            &hidden_visible,
+            &empty_ts,
+            &attempted,
+            None,
+            1_000 + TEMP_WT_DELETE_SECS + 60,
+        )
+        .is_empty());
+
+        // Active dispatch never hides or deletes.
+        dispatches[0].status = winc_ade_runtime::DispatchStatus::Running;
+        assert!(evaluate_temp_worktree_actions(
+            &temp_map,
+            &dispatches,
+            &empty_sessions,
+            &empty_live,
+            &visible,
+            &empty_ts,
+            &empty_ts,
+            None,
+            1_000 + TEMP_WT_DELETE_SECS * 2,
+        )
+        .is_empty());
     }
 }
