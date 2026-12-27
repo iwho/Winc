@@ -5283,81 +5283,98 @@ fn draw_bot_panel_card(
         tx = rect.right() + tab_gap;
     }
 
-    // Bot 切换条（展示当前 Bot 名称；超过 1 个 Bot 时可横排切换；带待处理计数）
+    // 当前 Bot 身份栏（绑定单个 Bot 实例，不展示多 Bot 切换条）
     let mut content_top = secondary.bottom() + 6.0;
-    if !state.bots.is_empty() {
-        let bar = Rect::new(inner.x + 10.0, content_top, (inner.w - 20.0).max(0.0), 22.0);
-        if state.bots.len() == 1 {
-            let bot = &state.bots[0];
-            let name = state.bot_panel.active_bot_name.unwrap_or(bot.name.as_str());
-            let open_count = state.open_items_by_bot.get(&bot.id).copied().unwrap_or(0);
-            let raw = if open_count > 0 {
-                format!("{name} {open_count}")
-            } else {
-                name.to_owned()
-            };
-            let label = ellipsize(frame, &raw, fonts.ui_small, bar.w);
-            frame.text(
-                Font::ui(fonts.ui_small).bold(),
-                (bar.x + 2.0, fonts.ui_baseline(bar, fonts.ui_small)),
-                &label,
-                if open_count > 0 {
-                    p.accent
-                } else {
-                    p.text_muted
-                },
-                bar,
-            );
+    let bar = Rect::new(inner.x + 10.0, content_top, (inner.w - 20.0).max(0.0), 24.0);
+    if let Some(active_id) = state.bot_panel.active_bot_id {
+        let active_bot = state.bots.iter().find(|b| b.id == active_id);
+        let name = state
+            .bot_panel
+            .active_bot_name
+            .or_else(|| active_bot.map(|b| b.name.as_str()))
+            .unwrap_or(active_id);
+        let avatar_size = 18.0;
+        let avatar_rect = Rect::new(
+            bar.x,
+            bar.y + (bar.h - avatar_size) * 0.5,
+            avatar_size,
+            avatar_size,
+        );
+        draw_bot_avatar(
+            frame,
+            p,
+            fonts,
+            name,
+            active_bot.and_then(|b| b.avatar.as_deref()),
+            active_bot.and_then(|b| b.color),
+            avatar_rect,
+            avatar_size * 0.5,
+            (fonts.ui_small - 1.0).max(9.0),
+            bar,
+        );
+
+        let open_count = state.bot_panel.items.needs_you.len();
+        let badge_text = if open_count > 0 {
+            format!("{open_count} 待处理")
         } else {
-            let mut bx = bar.x;
-            for bot in state.bots {
-                let active = state.bot_panel.active_bot_id == Some(bot.id.as_str());
-                let open_count = state.open_items_by_bot.get(&bot.id).copied().unwrap_or(0);
-                let max_chip = (bar.w * 0.48).max(48.0);
-                let suffix = if open_count > 0 {
-                    format!(" {open_count}")
-                } else {
-                    String::new()
-                };
-                let suffix_w = if suffix.is_empty() {
-                    0.0
-                } else {
-                    frame.measure(font_small, &suffix)
-                };
-                let name_budget = (max_chip - 12.0 - suffix_w).max(20.0);
-                let short_name = ellipsize(frame, &bot.name, fonts.ui_small, name_budget);
-                let label = format!("{short_name}{suffix}");
-                let cw = (frame.measure(font_small, &label) + 12.0).min(max_chip);
-                if bx + cw > bar.right() {
-                    break;
-                }
-                let chip = Rect::new(bx, bar.y, cw, 20.0);
-                draw_bot_panel_pill(
-                    frame,
-                    p,
-                    fonts,
-                    chip,
-                    bar,
-                    &label,
-                    active,
-                    open_count > 0,
-                    state.hover,
-                );
-                push_hit(out, chip, bar, HitTarget::SelectBotPanelBot(bot.id.clone()));
-                bx = chip.right() + 4.0;
-            }
+            String::new()
+        };
+        let badge_w = if badge_text.is_empty() {
+            0.0
+        } else {
+            frame.measure(font_small, &badge_text) + 12.0
+        };
+        let name_x = avatar_rect.right() + 6.0;
+        let name_budget = (bar.right() - name_x - if badge_w > 0.0 { badge_w + 6.0 } else { 0.0 })
+            .max(24.0);
+        let label = ellipsize(frame, name, fonts.ui_small, name_budget);
+        frame.text(
+            Font::ui(fonts.ui_small).bold(),
+            (name_x, fonts.ui_baseline(bar, fonts.ui_small)),
+            &label,
+            p.text,
+            bar,
+        );
+        if badge_w > 0.0 {
+            let badge_h = 18.0;
+            let badge_rect = Rect::new(
+                bar.right() - badge_w,
+                bar.y + (bar.h - badge_h) * 0.5,
+                badge_w,
+                badge_h,
+            );
+            frame.rect_clipped(badge_rect, badge_h * 0.5, p.accent.alpha(0.14), bar);
+            let tw = frame.measure(font_small, &badge_text);
+            frame.text(
+                font_small,
+                (
+                    badge_rect.x + (badge_rect.w - tw) * 0.5,
+                    fonts.ui_baseline(badge_rect, fonts.ui_small),
+                ),
+                &badge_text,
+                p.accent,
+                badge_rect.intersect(bar),
+            );
         }
-        content_top = bar.bottom() + 6.0;
-        frame.rect(
-            Rect::new(
-                inner.x + 10.0,
-                content_top - 3.0,
-                (inner.w - 20.0).max(0.0),
-                1.0,
-            ),
-            p.border.alpha(0.18),
+    } else {
+        frame.text(
+            font_small,
+            (bar.x + 2.0, fonts.ui_baseline(bar, fonts.ui_small)),
+            "未选中 Bot",
+            p.text_dim,
+            bar,
         );
     }
+    content_top = bar.bottom() + 6.0;
+    frame.rect(
+        Rect::new(
+            inner.x + 10.0,
+            content_top - 3.0,
+            (inner.w - 20.0).max(0.0),
+            1.0,
+        ),
+        p.border.alpha(0.18),
+    );
 
     let body = Rect::new(
         inner.x + 8.0,
@@ -5366,6 +5383,24 @@ fn draw_bot_panel_card(
         (inner.bottom() - content_top - 8.0).max(0.0),
     );
     if body.w <= 8.0 || body.h <= 8.0 {
+        out.bot_panel_max_scroll = 0.0;
+        return;
+    }
+
+    if state.bot_panel.active_bot_id.is_none() {
+        let msg = "请先在左侧选择一个 Bot";
+        let mw = frame.measure(font_small, msg);
+        let text_rect = Rect::new(body.x, body.y + (body.h - 24.0) * 0.5, body.w, 24.0);
+        frame.text(
+            font_small,
+            (
+                text_rect.x + ((text_rect.w - mw) * 0.5).max(0.0),
+                fonts.ui_baseline(text_rect, fonts.ui_small),
+            ),
+            msg,
+            p.text_dim,
+            body,
+        );
         out.bot_panel_max_scroll = 0.0;
         return;
     }

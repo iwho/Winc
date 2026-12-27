@@ -148,6 +148,39 @@ pub fn count_open_items_by_bot(items: &[BotItemRecord]) -> BTreeMap<String, usiz
     counts
 }
 
+/// 将右侧 `BotPanel` 的数据严格限制在当前选中的 `active_bot_id` 作用域内。
+///
+/// 当 `active_bot_id` 为 `None` 时返回全空集合，绝不跨 Bot 混排。
+fn scope_bot_panel_data<'a>(
+    items: &'a [BotItemRecord],
+    dispatches: &'a [DispatchRecord],
+    sessions: &'a [ShellAgentSession],
+    active_bot_id: Option<&str>,
+) -> (
+    BotItemGroups<'a>,
+    Vec<&'a DispatchRecord>,
+    Vec<&'a ShellAgentSession>,
+) {
+    let Some(id) = active_bot_id else {
+        return (BotItemGroups::default(), Vec::new(), Vec::new());
+    };
+    let item_groups = partition_bot_items(items, Some(id));
+    let bot_dispatches = partition_bot_dispatches(dispatches, Some(id));
+    let bot_sessions = sessions
+        .iter()
+        .filter(|s| s.bot_id.as_deref() == Some(id))
+        .collect();
+    (item_groups, bot_dispatches, bot_sessions)
+}
+
+/// 校验当前 `active_bot_id` 是否仍存在于 `bot_records`；已删除时返回 `None`。
+fn validate_active_bot_id<'a>(
+    active_bot_id: Option<&'a str>,
+    bot_records: &[BotRecord],
+) -> Option<&'a str> {
+    active_bot_id.filter(|id| bot_records.iter().any(|b| b.id == *id))
+}
+
 /// 按 `active_bot_id` 过滤派工记录并按 `updated_at` 降序、`id` 降序排列。
 #[must_use]
 pub fn partition_bot_dispatches<'a>(
@@ -842,7 +875,7 @@ impl WincAdeShell {
             .clone()
             .filter(|url| !url.trim().is_empty());
         let bots_auto_sync = snapshot.ui.bots_auto_sync;
-        let active_bot_id = bot_records.first().map(|b| b.id.clone());
+        let active_bot_id = None;
         let (schedule_timer, schedule_rx) = mpsc::channel();
         let schedule_wake = wake.clone();
         if let Err(err) = std::thread::Builder::new()
@@ -1225,9 +1258,6 @@ impl WincAdeShell {
                 .max()
                 .unwrap_or(0)
                 + 1;
-            if self.active_bot_id.is_none() {
-                self.active_bot_id = self.bot_records.first().map(|b| b.id.clone());
-            }
             if let Err(err) = self
                 .runtime
                 .send(RuntimeCommand::SaveBots(self.bot_records.clone()))
@@ -1838,8 +1868,7 @@ impl WincAdeShell {
                 self.bot_records.retain(|b| b.id != bot_id);
                 self.bots.retain(|b| b.id != bot_id);
                 if self.active_bot_id.as_deref() == Some(bot_id.as_str()) {
-                    let next = self.bot_records.first().map(|b| b.id.clone());
-                    self.set_active_bot_id(next);
+                    self.set_active_bot_id(None);
                 }
                 let _ = self
                     .runtime
@@ -2510,6 +2539,7 @@ impl WincAdeShell {
                 self.wt_menu_project = None;
                 self.wt_client_picker = None;
                 self.client_picker_open = false;
+                self.set_active_bot_id(None);
                 self.selected_project = Some(repo.clone());
                 self.selected_worktree = Some(path.clone());
                 self.temp_wt_last_interaction
@@ -3563,13 +3593,31 @@ impl ShellHost for WincAdeShell {
             &mut self.auto_expanded_running,
             &display_sessions,
         );
+        let session_bot_id = (self.view == MainView::Session)
+            .then(|| {
+                ctx.agent_sessions
+                    .iter()
+                    .find(|s| s.active && s.bot_id.is_some())
+                    .and_then(|s| s.bot_id.as_deref())
+            })
+            .flatten()
+            .map(str::to_owned);
+        if let Some(id) = session_bot_id.as_deref() {
+            self.set_active_bot_id(Some(id.to_owned()));
+        }
         if self.right_mode == RightPaneMode::BotPanel {
             self.ensure_active_bot_id();
-            if self.bot_panel_tab == BotPanelTab::Files
-                && self.bot_file_preview.is_none()
-                && self.bot_home_files_cached_for.as_deref() != self.active_bot_id.as_deref()
-            {
-                self.refresh_bot_home_files_cache();
+            if self.bot_panel_tab == BotPanelTab::Files && self.bot_file_preview.is_none() {
+                if self.active_bot_id.is_some() {
+                    if self.bot_home_files_cached_for.as_deref() != self.active_bot_id.as_deref() {
+                        self.refresh_bot_home_files_cache();
+                    }
+                } else if !self.bot_home_files_cache.is_empty()
+                    || self.bot_home_files_cached_for.is_some()
+                {
+                    self.bot_home_files_cache.clear();
+                    self.bot_home_files_cached_for = None;
+                }
             }
         }
         let active_worktree = self.selected_worktree.as_deref().filter(|_| {
@@ -3584,18 +3632,10 @@ impl ShellHost for WincAdeShell {
             ctx.agent_sessions,
             active_worktree,
         );
-        let active_bot_id = (self.view == MainView::Session)
-            .then(|| {
-                ctx.agent_sessions
-                    .iter()
-                    .find(|s| s.active && s.bot_id.is_some())
-                    .and_then(|s| s.bot_id.as_deref())
-            })
-            .flatten();
         let unread_bot_ids = unread_bots(
             &mut self.viewed_bot_completions,
             ctx.agent_sessions,
-            active_bot_id,
+            session_bot_id.as_deref(),
         );
         let layout = AdeLayout::compute_with_bottom_cut(
             bounds,
@@ -3608,22 +3648,26 @@ impl ShellHost for WincAdeShell {
         );
         self.last_layout = layout;
         let open_items_by_bot = count_open_items_by_bot(&self.snapshot.items);
-        let bot_item_groups =
-            partition_bot_items(&self.snapshot.items, self.active_bot_id.as_deref());
-        let bot_dispatches =
-            partition_bot_dispatches(&self.snapshot.dispatches, self.active_bot_id.as_deref());
-        let bot_sessions: Vec<&ShellAgentSession> = display_sessions
-            .iter()
-            .filter(|s| match self.active_bot_id.as_deref() {
-                Some(id) => s.bot_id.as_deref() == Some(id),
-                None => s.bot_id.is_some(),
-            })
-            .collect();
-        let bot_open_count = open_items_by_bot.values().copied().sum();
+        let (bot_item_groups, bot_dispatches, bot_sessions) = scope_bot_panel_data(
+            &self.snapshot.items,
+            &self.snapshot.dispatches,
+            &display_sessions,
+            self.active_bot_id.as_deref(),
+        );
+        let bot_open_count = if self.active_bot_id.is_some() {
+            bot_item_groups.needs_you.len()
+        } else {
+            0
+        };
         let active_bot_rec = self
             .active_bot_id
             .as_deref()
             .and_then(|id| self.bot_records.iter().find(|b| b.id == id));
+        let bot_panel_files = if self.active_bot_id.is_some() {
+            self.bot_home_files_cache.as_slice()
+        } else {
+            &[]
+        };
         let bot_panel_state = BotPanelState {
             schedules: self
                 .active_bot_id
@@ -3641,7 +3685,7 @@ impl ShellHost for WincAdeShell {
             sessions: bot_sessions,
             dispatches: bot_dispatches,
             total_open_items: bot_open_count,
-            files: &self.bot_home_files_cache,
+            files: bot_panel_files,
             file_preview: self.bot_file_preview.as_ref(),
         };
         let state = DrawState {
@@ -3792,13 +3836,10 @@ impl WincAdeShell {
     }
 
     fn ensure_active_bot_id(&mut self) {
-        let valid = self
-            .active_bot_id
-            .as_deref()
-            .is_some_and(|id| self.bot_records.iter().any(|b| b.id == id));
-        if !valid {
-            let next = self.bot_records.first().map(|b| b.id.clone());
-            self.set_active_bot_id(next);
+        if self.active_bot_id.is_some()
+            && validate_active_bot_id(self.active_bot_id.as_deref(), &self.bot_records).is_none()
+        {
+            self.set_active_bot_id(None);
         }
     }
 
@@ -5593,6 +5634,118 @@ mod tests {
             .map(|d| d.id.as_str())
             .collect();
         assert_eq!(all_ids, vec!["d-2", "d-5", "d-4", "d-3", "d-1"]);
+    }
+
+    #[test]
+    fn scope_bot_panel_data_returns_empty_when_no_active_bot() {
+        fn make_dispatch(id: &str, from_bot: Option<&str>, updated_at: u64) -> DispatchRecord {
+            DispatchRecord {
+                id: id.to_owned(),
+                repo: PathBuf::from("/repo"),
+                branch: format!("branch-{id}"),
+                base_ref: None,
+                worktree: PathBuf::from(format!("/repo.worktrees/{id}")),
+                backend: Backend::Codex,
+                brief: "brief".to_owned(),
+                from_bot: from_bot.map(str::to_owned),
+                model: None,
+                effort: None,
+                permissions: None,
+                fallback_backends: Vec::new(),
+                session_id: format!("s-{id}"),
+                status: DispatchStatus::Running,
+                summary: None,
+                error_code: None,
+                retry_at: None,
+                requested_backend: None,
+                fallback_reason: None,
+                created_at: updated_at,
+                updated_at,
+            }
+        }
+
+        let items = vec![
+            make_test_item("1", "bot-a", "bot-b", BotItemStatus::Open),
+            make_test_item("2", "bot-b", "bot-a", BotItemStatus::Open),
+        ];
+        let dispatches = vec![
+            make_dispatch("d-1", Some("bot-a"), 100),
+            make_dispatch("d-2", Some("bot-b"), 200),
+        ];
+        let sessions = vec![
+            ShellAgentSession {
+                worktree: PathBuf::from("/wt-a"),
+                bot_id: Some("bot-a".to_owned()),
+                dispatch_id: None,
+                backend_key: "codex",
+                id: "s-a".to_owned(),
+                title: "A".to_owned(),
+                active: false,
+                selected_in_worktree: false,
+                running: false,
+                waiting: false,
+                failed: false,
+                error_code: None,
+                retry_at: None,
+                order: 1,
+                completed_at: None,
+            },
+            ShellAgentSession {
+                worktree: PathBuf::from("/wt-b"),
+                bot_id: Some("bot-b".to_owned()),
+                dispatch_id: None,
+                backend_key: "codex",
+                id: "s-b".to_owned(),
+                title: "B".to_owned(),
+                active: false,
+                selected_in_worktree: false,
+                running: false,
+                waiting: false,
+                failed: false,
+                error_code: None,
+                retry_at: None,
+                order: 2,
+                completed_at: None,
+            },
+        ];
+
+        let (empty_items, empty_dispatches, empty_sessions) =
+            scope_bot_panel_data(&items, &dispatches, &sessions, None);
+        assert!(empty_items.needs_you.is_empty());
+        assert!(empty_items.outgoing.is_empty());
+        assert!(empty_items.done.is_empty());
+        assert!(empty_dispatches.is_empty());
+        assert!(empty_sessions.is_empty());
+
+        let (a_items, a_dispatches, a_sessions) =
+            scope_bot_panel_data(&items, &dispatches, &sessions, Some("bot-a"));
+        assert_eq!(a_items.needs_you.len(), 1);
+        assert_eq!(a_items.needs_you[0].id, "2");
+        assert_eq!(a_items.outgoing.len(), 1);
+        assert_eq!(a_items.outgoing[0].id, "1");
+        assert_eq!(a_dispatches.len(), 1);
+        assert_eq!(a_dispatches[0].id, "d-1");
+        assert_eq!(a_sessions.len(), 1);
+        assert_eq!(a_sessions[0].id, "s-a");
+    }
+
+    #[test]
+    fn validate_active_bot_id_clears_deleted_bot() {
+        let bots = vec![BotRecord {
+            id: "bot-a".to_owned(),
+            name: "Bot A".to_owned(),
+            backend: Backend::Codex,
+            avatar: None,
+            color: None,
+            workspace_dir: None,
+            system_prompt: String::new(),
+            memory_enabled: false,
+            sessions: Vec::new(),
+            created_at: 0,
+        }];
+        assert_eq!(validate_active_bot_id(Some("bot-a"), &bots), Some("bot-a"));
+        assert_eq!(validate_active_bot_id(Some("bot-deleted"), &bots), None);
+        assert_eq!(validate_active_bot_id(None, &bots), None);
     }
 
     #[test]
