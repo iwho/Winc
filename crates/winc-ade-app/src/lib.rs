@@ -2699,6 +2699,9 @@ impl WincAdeShell {
                 self.wt_client_picker = None;
                 self.client_picker_open = false;
                 self.set_active_bot_id(None);
+                if self.right_mode == RightPaneMode::BotPanel {
+                    self.right_mode = RightPaneMode::Tools;
+                }
                 self.selected_project = Some(repo.clone());
                 self.selected_worktree = Some(path.clone());
                 self.temp_wt_last_interaction
@@ -3778,6 +3781,7 @@ impl ShellHost for WincAdeShell {
             editor_rect: self.last_editor_rect,
             tools_rect: self.last_tools_rect,
             tools_shell_content: self.right_mode == RightPaneMode::BotPanel,
+            tools_bot_context: self.active_bot_id.is_some(),
             git_branch_rect: self.last_git_branch_rect,
             capturing_pointer: self.dragging_divider.is_some() || self.quota_popover_open,
         }

@@ -131,7 +131,11 @@ impl App {
     /// 面板是否显示着日志：面板模式、面板打开且有日志。
     pub(crate) fn git_panel_shown(&self) -> bool {
         let panel = &self.git.panel;
-        panel.docked && panel.open && !panel.docs.is_empty() && self.layout.git_panel.h > 0.0
+        !self.shell_meta.tools_bot_context
+            && panel.docked
+            && panel.open
+            && !panel.docs.is_empty()
+            && self.layout.git_panel.h > 0.0
     }
 
     /// (`x`, `y`) 是否在显示着的 Git 面板中（不含上沿的间距）。

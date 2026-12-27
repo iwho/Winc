@@ -6,7 +6,7 @@ impl App {
     /// 当前能用的侧栏视图：文件、搜索，Git 模块开着且目录在仓库里时再加提交。
     pub(crate) fn sidebar_views(&self) -> Vec<winc_layout::SidebarView> {
         let mut views = winc_layout::BASE_VIEWS.to_vec();
-        if self.git.root.is_some() {
+        if self.git.root.is_some() && !self.shell_meta.tools_bot_context {
             views.push(winc_layout::SidebarView::Commit);
         }
         views
@@ -18,7 +18,10 @@ impl App {
     pub(crate) fn sidebar_tabs(&self) -> Vec<(Rect, winc_layout::SidebarView)> {
         use winc_layout::SidebarView;
         let mut views = self.sidebar_views();
-        if !views.contains(&SidebarView::Commit) && self.view_tab_share(SidebarView::Commit) > 0.0 {
+        if !views.contains(&SidebarView::Commit)
+            && !self.shell_meta.tools_bot_context
+            && self.view_tab_share(SidebarView::Commit) > 0.0
+        {
             views.push(SidebarView::Commit);
         }
         let views: Vec<_> = views
@@ -32,8 +35,17 @@ impl App {
             let right = self
                 .shell_tools_collapse_rect()
                 .map_or(self.layout.sidebar.right(), |r| r.x - 4.0);
-            let full = tabs.iter().map(|(r, _)| r.w).sum::<f32>() + winc_layout::SEGMENT_W;
-            let gaps = tabs.len() as f32 * winc_layout::SEGMENT_SPACING;
+            let extra = if self.shell_meta.tools_bot_context {
+                winc_layout::SEGMENT_W
+            } else {
+                0.0
+            };
+            let full = tabs.iter().map(|(r, _)| r.w).sum::<f32>() + extra;
+            let gaps = if self.shell_meta.tools_bot_context {
+                tabs.len() as f32
+            } else {
+                tabs.len().saturating_sub(1) as f32
+            } * winc_layout::SEGMENT_SPACING;
             let scale = ((right - left - gaps).max(0.0) / full.max(1.0)).min(1.0);
             let mut x = left;
             for (rect, _) in &mut tabs {
@@ -48,6 +60,9 @@ impl App {
     /// 宿主专用 Bot 标签，位于经典标签轨道右侧并避开关闭按钮。
     pub(crate) fn shell_bot_tab_rect(&self) -> Option<Rect> {
         self.shell.as_ref()?;
+        if !self.shell_meta.tools_bot_context {
+            return None;
+        }
         let (last, _) = self.sidebar_tabs().last().copied()?;
         let x = last.right() + winc_layout::SEGMENT_SPACING;
         let right = self.shell_tools_collapse_rect()?.x - 4.0;
@@ -115,6 +130,7 @@ impl App {
     /// 提交视图是否正在显示。
     pub(crate) fn commit_shown(&self) -> bool {
         !self.shell_meta.tools_shell_content
+            && !self.shell_meta.tools_bot_context
             && self.panels.sidebar.view == winc_layout::SidebarView::Commit
             && self.layout.sidebar.right() > 0.0
     }

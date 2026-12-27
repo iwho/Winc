@@ -999,6 +999,7 @@ mod shell_bot_tab_tests {
         assert!(app.shell_bot_tab_rect().is_none());
         assert_eq!(classic, app.sidebar_tabs());
         app.shell = Some(Box::new(BotShell));
+        app.shell_meta.tools_bot_context = true;
         app.layout.sidebar = Rect::new(600.0, 0.0, 300.0, 700.0);
         let rect = app.shell_bot_tab_rect().unwrap();
         let last = app.sidebar_tabs().last().unwrap().0;
@@ -1048,6 +1049,7 @@ mod shell_bot_tab_tests {
             app.window.fullscreen = false;
             app.shell_meta.tools_rect = Some(Rect::new(600.0, 8.0, width, 600.0));
             app.shell_meta.tools_shell_content = true;
+            app.shell_meta.tools_bot_context = true;
             app.focus = Focus::GlobalQuery;
             app.apply_shell_layout();
             assert_eq!(
@@ -1056,9 +1058,13 @@ mod shell_bot_tab_tests {
                 "hidden search input must lose focus"
             );
             let tabs = app.sidebar_tabs();
+            assert!(
+                tabs.iter().all(|(_, v)| *v != SidebarView::Commit),
+                "Git Commit tab must be hidden in Bot context"
+            );
             let bot = app
                 .shell_bot_tab_rect()
-                .expect("Bot must fit with Git and window controls");
+                .expect("Bot must fit in Bot context with window controls");
             assert_eq!(bot.w, tabs[0].0.w);
             assert_eq!(bot.h, tabs[0].0.h);
             assert!(bot.right() < app.shell_tools_collapse_rect().unwrap().x);
@@ -1073,7 +1079,10 @@ mod shell_bot_tab_tests {
             app.panels.sidebar.view = SidebarView::Commit;
             assert!(!app.commit_shown());
             app.shell_meta.tools_shell_content = false;
+            app.shell_meta.tools_bot_context = false;
             app.apply_shell_layout();
+            assert!(app.shell_bot_tab_rect().is_none());
+            assert!(app.sidebar_tabs().iter().any(|(_, v)| *v == SidebarView::Commit));
             assert!(app.commit_shown());
             assert!(app.shell_native_tools_at(body.0, body.1));
             assert!(app.layout.tree.h > 0.0);
@@ -1091,6 +1100,7 @@ mod shell_bot_tab_tests {
                 crate::shell::FrameMeta {
                     tools_rect: self.open.then(|| Rect::new(600.0, 8.0, 300.0, 600.0)),
                     tools_shell_content: self.bot,
+                    tools_bot_context: true,
                     ..Default::default()
                 }
             }

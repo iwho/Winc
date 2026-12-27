@@ -281,6 +281,8 @@ pub struct FrameMeta {
     pub tools_rect: Option<Rect>,
     /// Shell owns the tools body; host still draws and handles the shared header.
     pub tools_shell_content: bool,
+    /// Active context is a Bot (shows Bot tab and hides Git Commit tab in the right sidebar).
+    pub tools_bot_context: bool,
     /// 外壳底部状态栏中 Git 分支按钮的矩形（供原生分支选择器向上贴齐锚点）。
     pub git_branch_rect: Option<Rect>,
     /// 外壳当前是否正在独占捕获指针拖动（如拖动分栏分隔条）；为 `true` 时跨过 `agent_rect` 也不移交事件。
