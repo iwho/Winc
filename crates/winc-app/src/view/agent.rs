@@ -1371,7 +1371,7 @@ pub(super) fn tooltip(app: &App) -> Option<(Rect, String)> {
                 }
                 Hit::ForceReconnect => t!("agent-force-retry-tooltip"),
                 Hit::SwitchProject => t!("agent-switch-project"),
-                Hit::WorkspaceTab(path) | Hit::CloseWorkspace(path) => {
+                Hit::WorkspaceTab(path) | Hit::CloseWorkspace(path) if app.experiment_index(path).and_then(|i|app.git.worktrees.get(i)).is_some_and(|w|w.origin.is_some()) => {
                     let tree = app.git.worktrees.get(app.experiment_index(path)?)?;
                     let source = &tree.origin.as_ref()?.branch;
                     let origin = app
