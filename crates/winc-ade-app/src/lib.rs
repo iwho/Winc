@@ -1452,7 +1452,7 @@ impl WincAdeShell {
                     return;
                 }
                 if let Some(rec) = self.bot_records.iter().find(|b| b.id == bot_id) {
-                    let paths = ensure_bot_workspace(rec);
+                    let paths = ensure_bot_workspace(&self.active_bots_root(), rec);
                     let path = paths.working_dir;
                     let backend_key = rec.backend.key().to_owned();
                     if let Some(bot) = self.bots.iter_mut().find(|b| b.id == bot_id) {
