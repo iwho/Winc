@@ -1336,20 +1336,54 @@ impl WincAdeShell {
                 self.bot_menu = None;
                 self.set_active_bot_id(Some(bot_id.clone()));
                 let sessions = self.build_display_sessions(ctx.agent_sessions);
-                let target = pick_preferred_session(
+                if let Some(s) = pick_preferred_session(
                     sessions
                         .iter()
                         .filter(|s| s.bot_id.as_ref() == Some(&bot_id)),
-                )
-                    .map_or_else(
-                        || HitTarget::AddBotSession(bot_id.clone()),
-                        |s| HitTarget::SelectAgentSession {
+                ) {
+                    self.handle_hit(
+                        HitTarget::SelectAgentSession {
                             worktree: s.worktree.clone(),
                             backend_key: s.backend_key.to_owned(),
                             session_id: s.id.clone(),
                         },
+                        ctx,
                     );
-                self.handle_hit(target, ctx);
+                    return;
+                }
+                if let Some(rec) = self.bot_records.iter().find(|b| b.id == bot_id) {
+                    let paths = ensure_bot_workspace(rec);
+                    let path = paths.working_dir;
+                    let backend_key = rec.backend.key().to_owned();
+                    if let Some(bot) = self.bots.iter_mut().find(|b| b.id == bot_id) {
+                        bot.collapsed = false;
+                    }
+                    self.bots_collapsed = false;
+                    self.selected_worktree = Some(path.clone());
+                    self.view = MainView::Session;
+                    self.focus = FocusTarget::None;
+                    self.exit_review_or_editor(ctx);
+                    let tabs = self.take_saved_tabs(&path);
+                    ctx.actions.agent_action = Some(if !tabs.is_empty() {
+                        ShellAgentAction::RestoreTabs {
+                            path: path.clone(),
+                            tabs,
+                        }
+                    } else {
+                        ShellAgentAction::OpenWorktree {
+                            path: path.clone(),
+                            backend_key: Some(backend_key),
+                            system_prompt: None,
+                        }
+                    });
+                    self.send_cmd(
+                        RuntimeCommand::LoadDiffFiles {
+                            root: path,
+                            base_ref: None,
+                        },
+                        ctx,
+                    );
+                }
             }
             HitTarget::ToggleProjectsSection => {
                 self.projects_collapsed = !self.projects_collapsed;
@@ -1824,25 +1858,20 @@ impl WincAdeShell {
                 if sessions
                     .iter()
                     .any(|s| s.worktree == path && s.bot_id.is_some())
-                {
-                    let target = pick_preferred_session(
+                    && let Some(s) = pick_preferred_session(
                         sessions
                             .iter()
                             .filter(|s| s.worktree == path && s.bot_id.is_none()),
                     )
-                        .map_or_else(
-                            || HitTarget::NewSessionInWorktreeWithBackend {
-                                repo,
-                                worktree: path.clone(),
-                                backend: self.backend,
-                            },
-                            |s| HitTarget::SelectAgentSession {
-                                worktree: path.clone(),
-                                backend_key: s.backend_key.to_owned(),
-                                session_id: s.id.clone(),
-                            },
-                        );
-                    self.handle_hit(target, ctx);
+                {
+                    self.handle_hit(
+                        HitTarget::SelectAgentSession {
+                            worktree: path.clone(),
+                            backend_key: s.backend_key.to_owned(),
+                            session_id: s.id.clone(),
+                        },
+                        ctx,
+                    );
                     return;
                 }
                 ctx.actions.agent_action = Some(self.open_or_restore_worktree(path.clone()));
