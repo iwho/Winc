@@ -62,7 +62,7 @@ pub enum BotItemInlineAction {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct BotItemGroups<'a> {
     /// 待处理（`status == Open` 且指向当前 Bot，或无当前 Bot 时全部 Open）。
-    pub needs_you: Vec<&'a BotItemRecord>,
+    pub received: Vec<&'a BotItemRecord>,
     /// 已发出（`status == Open` 且由当前 Bot 发起指向他人）。
     pub outgoing: Vec<&'a BotItemRecord>,
     /// 已完成/已取消（`status != Open` 且与当前 Bot 相关，或无当前 Bot 时全部非 Open）。
@@ -104,7 +104,7 @@ pub struct BotFilePreview {
     pub truncated: bool,
 }
 
-/// 将任务单按 `active_bot_id` 划分为 `needs_you` / `outgoing` / `done` 三组。
+/// 将任务单按 `active_bot_id` 划分为 `received` / `outgoing` / `done` 三组。
 #[must_use]
 pub fn partition_bot_items<'a>(
     items: &'a [BotItemRecord],
@@ -116,12 +116,12 @@ pub fn partition_bot_items<'a>(
             match active_bot_id {
                 Some(bot_id) => {
                     if item.to_bot == bot_id {
-                        groups.needs_you.push(item);
+                        groups.received.push(item);
                     } else if item.from_bot == bot_id {
                         groups.outgoing.push(item);
                     }
                 }
-                None => groups.needs_you.push(item),
+                None => groups.received.push(item),
             }
         } else {
             let matches_bot = match active_bot_id {
@@ -166,9 +166,16 @@ fn scope_bot_panel_data<'a>(
     };
     let item_groups = partition_bot_items(items, Some(id));
     let bot_dispatches = partition_bot_dispatches(dispatches, Some(id));
+    let dispatch_ids: BTreeSet<_> = bot_dispatches.iter().map(|d| d.id.as_str()).collect();
     let bot_sessions = sessions
         .iter()
-        .filter(|s| s.bot_id.as_deref() == Some(id))
+        .filter(|s| {
+            s.bot_id.as_deref() == Some(id)
+                || (s.bot_id.is_none()
+                    && s.dispatch_id
+                        .as_deref()
+                        .is_some_and(|d| dispatch_ids.contains(d)))
+        })
         .collect();
     (item_groups, bot_dispatches, bot_sessions)
 }
@@ -634,6 +641,8 @@ pub struct WincAdeShell {
     last_schedule_tick_at: Option<Instant>,
     _schedule_timer: mpsc::Sender<()>,
     bot_panel_scroll: f32,
+    bot_panel_focus: Option<String>,
+    followed_bot_session: Option<(PathBuf, String, String)>,
     bot_panel_max_scroll: f32,
     bot_panel_show_done: bool,
     bot_item_inline_action: Option<BotItemInlineAction>,
@@ -938,13 +947,15 @@ impl WincAdeShell {
             bots,
             bot_records,
             active_bot_id,
-            bot_panel_tab: BotPanelTab::Items,
+            bot_panel_tab: BotPanelTab::Overview,
             bot_schedules_cache: BTreeMap::new(),
             schedule_runs: BTreeMap::new(),
             schedule_state_path: None,
             last_schedule_tick_at: None,
             _schedule_timer: schedule_timer,
             bot_panel_scroll: 0.0,
+            bot_panel_focus: None,
+            followed_bot_session: None,
             bot_panel_max_scroll: 0.0,
             bot_panel_show_done: false,
             bot_item_inline_action: None,
@@ -1297,17 +1308,14 @@ impl WincAdeShell {
                 (rev.h - hh - 2.0).max(0.0),
             )
         });
-        self.last_tools_rect = (self.right_mode != RightPaneMode::BotPanel)
-            .then_some(layout.diff)
-            .flatten()
-            .map(|tr| {
-                Rect::new(
-                    tr.x + 4.0,
-                    tr.y + 2.0,
-                    (tr.w - 6.0).max(0.0),
-                    (tr.h - 4.0).max(0.0),
-                )
-            });
+        self.last_tools_rect = layout.diff.map(|tr| {
+            Rect::new(
+                tr.x + 4.0,
+                tr.y + 2.0,
+                (tr.w - 6.0).max(0.0),
+                (tr.h - 4.0).max(0.0),
+            )
+        });
     }
 
     fn active_bots_root(&self) -> PathBuf {
@@ -2297,6 +2305,8 @@ impl WincAdeShell {
                 } else {
                     self.diff_open = true;
                     self.right_mode = RightPaneMode::BotPanel;
+                    self.bot_panel_tab = BotPanelTab::Overview;
+                    self.bot_panel_scroll = 0.0;
                     self.ensure_active_bot_id();
                     if self.bot_panel_tab == BotPanelTab::Files && self.bot_file_preview.is_none() {
                         self.refresh_bot_home_files_cache();
@@ -2321,6 +2331,8 @@ impl WincAdeShell {
                 self.set_active_bot_id(Some(bot_id));
                 self.diff_open = true;
                 self.right_mode = RightPaneMode::BotPanel;
+                self.bot_panel_tab = BotPanelTab::Overview;
+                self.bot_panel_scroll = 0.0;
                 if self.bot_panel_tab == BotPanelTab::Files {
                     self.refresh_bot_home_files_cache();
                 }
@@ -2365,7 +2377,22 @@ impl WincAdeShell {
                     .extend(std::mem::take(&mut self.runtime_notices));
                 ctx.actions.request_redraw = true;
             }
+            HitTarget::ShowBotItem(id) => {
+                self.bot_panel_tab = BotPanelTab::Items;
+                self.bot_panel_show_done = true;
+                self.bot_panel_focus = Some(id);
+                self.bot_panel_scroll = 0.0;
+                self.bot_item_inline_action = None;
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::ShowBotSchedule(id) => {
+                self.bot_panel_tab = BotPanelTab::Schedules;
+                self.bot_panel_focus = Some(id);
+                self.bot_panel_scroll = 0.0;
+                ctx.actions.request_redraw = true;
+            }
             HitTarget::SelectBotPanelTab(tab) => {
+                self.bot_panel_focus = None;
                 if self.bot_panel_tab != tab {
                     self.bot_panel_tab = tab;
                     self.bot_panel_scroll = 0.0;
@@ -3265,7 +3292,32 @@ fn select_right_tab(
 }
 
 impl ShellHost for WincAdeShell {
+    fn on_tools_tab_clicked(
+        &mut self,
+        ctx: &mut HostContext<'_>,
+        view: winc_app::shell::ShellToolsView,
+    ) {
+        select_right_tab(
+            &mut self.right_mode,
+            &mut self.diff_open,
+            Some(view),
+            ctx.actions,
+        );
+        self.sync_layout_rects();
+        self.save_ui_prefs();
+    }
+
+    fn on_tools_collapsed(&mut self, ctx: &mut HostContext<'_>) {
+        self.diff_open = false;
+        self.sync_layout_rects();
+        self.save_ui_prefs();
+        ctx.actions.request_redraw = true;
+    }
+
     fn on_bot_tab_clicked(&mut self, ctx: &mut HostContext<'_>) {
+        self.bot_panel_tab = BotPanelTab::Overview;
+        self.bot_panel_focus = None;
+        self.bot_panel_scroll = 0.0;
         select_right_tab(&mut self.right_mode, &mut self.diff_open, None, ctx.actions);
         self.ensure_active_bot_id();
         if self.bot_panel_tab == BotPanelTab::Files && self.bot_file_preview.is_none() {
@@ -3694,6 +3746,7 @@ impl ShellHost for WincAdeShell {
             agent_rect: self.last_agent_rect,
             editor_rect: self.last_editor_rect,
             tools_rect: self.last_tools_rect,
+            tools_shell_content: self.right_mode == RightPaneMode::BotPanel,
             git_branch_rect: self.last_git_branch_rect,
             capturing_pointer: self.dragging_divider.is_some() || self.quota_popover_open,
         }
@@ -3745,9 +3798,7 @@ impl ShellHost for WincAdeShell {
             })
             .flatten()
             .map(str::to_owned);
-        if let Some(id) = session_bot_id.as_deref() {
-            self.set_active_bot_id(Some(id.to_owned()));
-        }
+        self.follow_bot_session(ctx.agent_sessions);
         if self.right_mode == RightPaneMode::BotPanel {
             self.ensure_active_bot_id();
             if self.bot_panel_tab == BotPanelTab::Files && self.bot_file_preview.is_none() {
@@ -3798,7 +3849,7 @@ impl ShellHost for WincAdeShell {
             self.active_bot_id.as_deref(),
         );
         let bot_open_count = if self.active_bot_id.is_some() {
-            bot_item_groups.needs_you.len()
+            bot_item_groups.received.len()
         } else {
             0
         };
@@ -3822,6 +3873,7 @@ impl ShellHost for WincAdeShell {
             active_bot_name: active_bot_rec.map(|b| b.name.as_str()),
             tab: self.bot_panel_tab,
             scroll: self.bot_panel_scroll,
+            focus: self.bot_panel_focus.as_deref(),
             show_done: self.bot_panel_show_done,
             inline_action: self.bot_item_inline_action.as_ref(),
             items: bot_item_groups,
@@ -3928,6 +3980,11 @@ impl ShellHost for WincAdeShell {
         self.main_max_scroll = out.main_max_scroll;
         self.diff_max_scroll = out.diff_max_scroll;
         self.bot_panel_max_scroll = out.bot_panel_max_scroll;
+        if let Some(scroll) = out.bot_panel_scroll_to {
+            self.bot_panel_scroll = scroll;
+            self.bot_panel_focus = None;
+            ctx.actions.request_redraw = true;
+        }
         self.nav_scroll = self.nav_scroll.clamp(0.0, self.nav_max_scroll);
         self.main_scroll = self.main_scroll.clamp(0.0, self.main_max_scroll);
         self.diff_scroll = self.diff_scroll.clamp(0.0, self.diff_max_scroll);
@@ -3975,10 +4032,23 @@ impl WincAdeShell {
     fn set_active_bot_id(&mut self, bot_id: Option<String>) {
         if self.active_bot_id != bot_id {
             self.active_bot_id = bot_id;
+            self.bot_panel_tab = BotPanelTab::Overview;
+            self.bot_panel_focus = None;
             self.bot_panel_scroll = 0.0;
             self.bot_item_inline_action = None;
             self.bot_file_preview = None;
             self.bot_home_files_cached_for = None;
+        }
+    }
+
+    fn follow_bot_session(&mut self, sessions: &[ShellAgentSession]) {
+        let active = sessions.iter().find(|s| s.active);
+        let key = active.map(|s| (s.worktree.clone(), s.backend_key.to_owned(), s.id.clone()));
+        if self.followed_bot_session != key {
+            self.followed_bot_session = key;
+            if let Some(id) = active.and_then(|s| s.bot_id.as_ref()) {
+                self.set_active_bot_id(Some(id.clone()));
+            }
         }
     }
 
@@ -4695,6 +4765,104 @@ fn collect_unread_inbox_ids(inbox: &[winc_ade_runtime::InboxItem]) -> Vec<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_test_context(f: impl FnOnce(&mut HostContext<'_>)) {
+        struct Clipboard;
+        impl winc_app::shell::ShellClipboard for Clipboard {
+            fn get_text(&mut self) -> Option<String> {
+                None
+            }
+            fn set_text(&mut self, _: String) {}
+        }
+        let mut clipboard = Clipboard;
+        let mut actions = winc_app::shell::HostActions::default();
+        f(&mut HostContext {
+            viewport: (1440.0, 900.0),
+            scale_factor: 1.0,
+            controls_right_inset: 132.0,
+            palette: &winc_theme::DARK,
+            fonts: Default::default(),
+            clipboard: &mut clipboard,
+            agent_sessions: &[],
+            agent_client_order: &[],
+            agent_quotas: &[],
+            editor_lock: None,
+            git: Default::default(),
+            actions: &mut actions,
+        });
+    }
+
+    #[test]
+    fn shared_tools_real_callbacks_and_bot_details_survive_same_owner_refresh() {
+        use winc_app::shell::ShellToolsView;
+        let mut shell = sync_test_shell();
+        shell.last_layout.bounds = Rect::new(0.0, 0.0, 1440.0, 900.0);
+        with_test_context(|ctx| {
+            for mode in [
+                RightPaneMode::Tools,
+                RightPaneMode::Review,
+                RightPaneMode::FullscreenEditor,
+                RightPaneMode::BotPanel,
+            ] {
+                shell.right_mode = mode;
+                shell.diff_open = false;
+                shell.bot_panel_tab = BotPanelTab::Items;
+                shell.on_bot_tab_clicked(ctx);
+                assert_eq!(shell.bot_panel_tab, BotPanelTab::Overview);
+                assert!(shell.diff_open);
+                let meta = shell.frame_meta(ctx.viewport);
+                assert!(meta.tools_shell_content);
+                assert!(meta.tools_rect.is_some());
+                for view in [
+                    ShellToolsView::Files,
+                    ShellToolsView::Search,
+                    ShellToolsView::Commit,
+                ] {
+                    shell.on_tools_tab_clicked(ctx, view);
+                    assert_eq!(shell.right_mode, RightPaneMode::Tools);
+                    assert_eq!(ctx.actions.switch_tools_view, Some(view));
+                    assert!(!shell.frame_meta(ctx.viewport).tools_shell_content);
+                    shell.on_bot_tab_clicked(ctx);
+                    assert_eq!(shell.bot_panel_tab, BotPanelTab::Overview);
+                }
+                shell.on_tools_collapsed(ctx);
+                assert!(!shell.diff_open);
+                assert!(shell.frame_meta(ctx.viewport).tools_rect.is_none());
+            }
+        });
+        let sessions = [sample_session(
+            Path::new("/home/a"),
+            Some("a"),
+            "s1",
+            true,
+            true,
+            1,
+        )];
+        shell.follow_bot_session(&sessions);
+        shell.bot_panel_tab = BotPanelTab::Files;
+        shell.bot_panel_scroll = 25.0;
+        shell.follow_bot_session(&sessions);
+        assert_eq!(shell.bot_panel_tab, BotPanelTab::Files);
+        assert_eq!(shell.bot_panel_scroll, 25.0);
+        shell.set_active_bot_id(Some("b".into()));
+        shell.follow_bot_session(&sessions);
+        assert_eq!(
+            shell.active_bot_id.as_deref(),
+            Some("b"),
+            "manual Bot selection must survive refresh"
+        );
+        let next = [sample_session(
+            Path::new("/home/a"),
+            Some("a"),
+            "s2",
+            true,
+            true,
+            2,
+        )];
+        shell.follow_bot_session(&next);
+        assert_eq!(shell.active_bot_id.as_deref(), Some("a"));
+        assert_eq!(shell.bot_panel_tab, BotPanelTab::Overview);
+    }
 
     #[test]
     fn collect_unread_inbox_ids_only_returns_unread_items() {
@@ -5971,12 +6139,12 @@ mod tests {
         fn ids<'a>(v: &[&'a BotItemRecord]) -> Vec<&'a str> {
             v.iter().map(|i| i.id.as_str()).collect()
         }
-        assert_eq!(ids(&g.needs_you), vec!["1"]);
+        assert_eq!(ids(&g.received), vec!["1"]);
         assert_eq!(ids(&g.outgoing), vec!["2"]);
         assert_eq!(ids(&g.done), vec!["4", "5"]);
 
         let all = partition_bot_items(&items, None);
-        assert_eq!(ids(&all.needs_you), vec!["1", "2", "3"]);
+        assert_eq!(ids(&all.received), vec!["1", "2", "3"]);
         assert!(all.outgoing.is_empty());
         assert_eq!(ids(&all.done), vec!["4", "5", "6"]);
     }
@@ -6082,7 +6250,7 @@ mod tests {
             make_dispatch("d-1", Some("bot-a"), 100),
             make_dispatch("d-2", Some("bot-b"), 200),
         ];
-        let sessions = vec![
+        let mut sessions = vec![
             ShellAgentSession {
                 worktree: PathBuf::from("/wt-a"),
                 bot_id: Some("bot-a".to_owned()),
@@ -6121,7 +6289,7 @@ mod tests {
 
         let (empty_items, empty_dispatches, empty_sessions) =
             scope_bot_panel_data(&items, &dispatches, &sessions, None);
-        assert!(empty_items.needs_you.is_empty());
+        assert!(empty_items.received.is_empty());
         assert!(empty_items.outgoing.is_empty());
         assert!(empty_items.done.is_empty());
         assert!(empty_dispatches.is_empty());
@@ -6129,14 +6297,35 @@ mod tests {
 
         let (a_items, a_dispatches, a_sessions) =
             scope_bot_panel_data(&items, &dispatches, &sessions, Some("bot-a"));
-        assert_eq!(a_items.needs_you.len(), 1);
-        assert_eq!(a_items.needs_you[0].id, "2");
+        assert_eq!(a_items.received.len(), 1);
+        assert_eq!(a_items.received[0].id, "2");
         assert_eq!(a_items.outgoing.len(), 1);
         assert_eq!(a_items.outgoing[0].id, "1");
         assert_eq!(a_dispatches.len(), 1);
         assert_eq!(a_dispatches[0].id, "d-1");
         assert_eq!(a_sessions.len(), 1);
         assert_eq!(a_sessions[0].id, "s-a");
+        let mut worker = sample_session(
+            Path::new("/repo.worktrees/d-1"),
+            None,
+            "worker-a",
+            false,
+            true,
+            3,
+        );
+        worker.dispatch_id = Some("d-1".into());
+        worker.waiting = true;
+        let mut other_worker = worker.clone();
+        other_worker.id = "worker-b".into();
+        other_worker.dispatch_id = Some("d-2".into());
+        sessions.extend([worker, other_worker]);
+        let (_, _, a_sessions) =
+            scope_bot_panel_data(&items, &dispatches, &sessions, Some("bot-a"));
+        assert_eq!(
+            a_sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["s-a", "worker-a"]
+        );
+        assert_eq!(a_sessions.iter().filter(|s| s.waiting).count(), 1);
     }
 
     #[test]

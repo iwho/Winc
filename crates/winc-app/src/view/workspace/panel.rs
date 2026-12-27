@@ -45,7 +45,10 @@ pub(super) fn draw_view_tabs(app: &App, frame: &mut Frame<'_>) {
     let track = Rect::new(
         first.0.x - 2.0,
         first.0.y - 2.0,
-        last.0.right() - first.0.x + 4.0,
+        app.shell_bot_tab_rect()
+            .map_or(last.0.right(), |r| r.right())
+            - first.0.x
+            + 4.0,
         first.0.h + 4.0,
     );
     frame.rect_clipped(track, RADIUS_TAB, p.hover, clip);
@@ -55,7 +58,11 @@ pub(super) fn draw_view_tabs(app: &App, frame: &mut Frame<'_>) {
     // 凸起的那一段：切换视图时从上一个视图的位置滑过来（`Sidebar::view_slide`），先绘制，
     // 图标压在上面。
     let at = |view: SidebarView| tabs.iter().find(|t| t.1 == view).map(|t| t.0);
-    if let Some(to) = at(app.panels.sidebar.view) {
+    if let Some(to) = app
+        .shell_bot_tab_rect()
+        .filter(|_| app.shell_meta.tools_shell_content)
+        .or_else(|| at(app.panels.sidebar.view))
+    {
         let slot = match app
             .panels
             .sidebar
@@ -70,7 +77,7 @@ pub(super) fn draw_view_tabs(app: &App, frame: &mut Frame<'_>) {
     }
 
     for &(rect, view) in &tabs {
-        let on = app.panels.sidebar.view == view;
+        let on = !app.shell_meta.tools_shell_content && app.panels.sidebar.view == view;
         let hovered = app.pointer.hover == Hover::ViewTab(view);
         // 图标外圈（改动小圆点的隔圈）用这一段的底色。
         let base = if on {
@@ -105,17 +112,25 @@ pub(super) fn draw_view_tabs(app: &App, frame: &mut Frame<'_>) {
     }
     if let Some(rect) = app.shell_bot_tab_rect() {
         let hovered = app.pointer.hover == Hover::ShellBotTab;
-        if hovered {
+        if hovered && !app.shell_meta.tools_shell_content {
             frame.rect_clipped(rect, RADIUS_ROW, p.hover, clip);
         }
-        label(
+        icons::bot(
             frame,
-            app,
-            app.fonts.ui_small,
-            (rect.x + 8.0, rect),
-            "Bot",
+            center(rect),
             if hovered { p.text } else { p.text_muted },
-            rect.intersect(clip),
+            clip,
+        );
+    }
+    if let Some(rect) = app.shell_tools_collapse_rect() {
+        let hovered = app.pointer.hover == Hover::ShellToolsCollapse;
+        draw_button(frame, p, rect, clip, hovered, false);
+        icons::close(
+            frame,
+            center(rect),
+            9.0,
+            if hovered { p.text } else { p.text_muted },
+            clip,
         );
     }
 }
@@ -1349,6 +1364,11 @@ pub(in crate::view) fn tooltip(app: &App) -> Option<(Rect, String)> {
             Some((hit.tab, label))
         }
         Hover::TabList => Some((app.tabs.list?, t!("workspace-tip-all-tabs").to_owned())),
+        Hover::ShellBotTab => Some((app.shell_bot_tab_rect()?, "Bot".to_owned())),
+        Hover::ShellToolsCollapse => Some((
+            app.shell_tools_collapse_rect()?,
+            "\u{6536}\u{8d77}\u{5de5}\u{5177}\u{6846}".to_owned(),
+        )),
         Hover::ViewTab(view) => {
             let rect = app.sidebar_tabs().into_iter().find(|(_, v)| *v == view)?.0;
             let label = match (view, app.commit_count_text()) {

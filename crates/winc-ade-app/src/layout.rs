@@ -64,15 +64,17 @@ pub enum RightPaneMode {
     Review,
     /// 从功能区点击文件进入：主工作区隐藏，审阅区 + 功能区全屏展现（完整文件编辑器模式）。
     FullscreenEditor,
-    /// 右侧展示 Bot 面板（任务单 Items / 人设与记忆文件 Files 速览），宿主工具栏隐藏。
+    /// Bot content inside the host tools island, below its shared header.
     BotPanel,
 }
 
 /// Bot 右边栏当前激活的页签。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BotPanelTab {
-    /// 任务单 / Needs-you 面板。
+    /// Bot overview, always first when entering a Bot.
     #[default]
+    Overview,
+    /// Received and outgoing Bot tasks.
     Items,
     /// 当前 Bot 的会话与派工记录。
     Chats,
@@ -332,6 +334,10 @@ pub enum HitTarget {
     OpenBotPanel(String),
     /// 切换 Bot 面板当前页签（`Items` / `Chats` / `Files` / `Schedules`）。
     SelectBotPanelTab(BotPanelTab),
+    /// Open the exact existing task or schedule in its detail tab.
+    ShowBotItem(String),
+    /// Bring the selected schedule into view.
+    ShowBotSchedule(String),
     /// Toggle a shared schedule definition.
     ToggleScheduleEnabled {
         /// Owning Bot ID.

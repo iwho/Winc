@@ -1,6 +1,20 @@
 use super::{FRAC_PI_2, GLYPH_STROKE, PI, RING, RING_STROKE, STROKE};
 use cpui_render::{Color, Frame, Rect, Stroke};
 
+/// Bot mark, using the same stroke and size as the tools segments.
+pub fn bot(frame: &mut Frame<'_>, (cx, cy): (f32, f32), color: Color, clip: Rect) {
+    let outline = [
+        Stroke::Line(cx - 6.0, cy - 4.0, cx + 6.0, cy - 4.0),
+        Stroke::Line(cx + 6.0, cy - 4.0, cx + 6.0, cy + 5.0),
+        Stroke::Line(cx + 6.0, cy + 5.0, cx - 6.0, cy + 5.0),
+        Stroke::Line(cx - 6.0, cy + 5.0, cx - 6.0, cy - 4.0),
+        Stroke::Line(cx, cy - 4.0, cx, cy - 7.0),
+        Stroke::Line(cx - 3.0, cy, cx - 3.0, cy + 1.0),
+        Stroke::Line(cx + 3.0, cy, cx + 3.0, cy + 1.0),
+    ];
+    frame.stroke(&outline, STROKE, color, clip);
+}
+
 /// Draws the Agent mark: a rounded speech outline with a four-point star.
 pub fn codex(frame: &mut Frame<'_>, (cx, cy): (f32, f32), color: Color, clip: Rect) {
     let (left, right) = (cx - 6.5, cx + 6.5);
