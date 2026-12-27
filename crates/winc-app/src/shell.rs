@@ -330,6 +330,8 @@ pub struct HostActions {
     pub toggle_git_branch_picker: Option<Rect>,
     /// 是否请求切换底部 Git 日志面板的显示与隐藏。
     pub toggle_git_panel: bool,
+    /// 请求宿主在编辑器或审阅区打开指定本地文件，并按来源设置初始读写状态与右栏模式。
+    pub open_file: Option<(PathBuf, ShellFileOpenSource)>,
     /// 请求宿主控制原生 `winc-agent` 面板。
     pub agent_action: Option<ShellAgentAction>,
     /// 请求宿主展示的轻量通知消息。
@@ -420,5 +422,15 @@ impl ShellWake {
     /// 发送 `UserEvent::ShellWake`，唤醒界面线程调用 [`ShellHost::on_wake`]。
     pub fn wake(&self) {
         let _ = self.proxy.send_event(crate::app::UserEvent::ShellWake);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HostActions;
+
+    #[test]
+    fn host_actions_default_open_file_is_none() {
+        assert!(HostActions::default().open_file.is_none());
     }
 }

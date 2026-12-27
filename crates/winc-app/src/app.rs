@@ -1660,6 +1660,17 @@ impl App {
                 }
             }
         }
+        if let Some((path, source)) = actions.open_file {
+            if winc_backend::fs::is_file(&path) {
+                self.open_path(&path);
+                self.notify_shell_file_opened(source);
+            } else {
+                self.notify(
+                    NoticeKind::Warning,
+                    format!("文件不存在或无法打开：{}", path.display()),
+                );
+            }
+        }
         for notice in actions.notices {
             self.notify(NoticeKind::Info, notice);
         }
