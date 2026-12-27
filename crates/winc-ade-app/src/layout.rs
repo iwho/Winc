@@ -104,6 +104,8 @@ pub enum FocusTarget {
     WorktreeBranch,
     /// 新建 Bot 弹窗中的名称输入框。
     BotName,
+    /// Bot 同步仓库地址输入框。
+    BotSyncUrl,
     /// 新建 Bot 弹窗中的系统提示词输入框。
     BotPrompt,
 }
@@ -169,9 +171,21 @@ pub enum HitTarget {
     ToggleBotsSection,
     /// 打开新建 Bot 弹窗（如「小秘书」）。
     AddBot,
-    /// 选择 Bot 共享目录。
+    /// 打开 Bot 同步配置。
     PickBotsRoot,
-    /// 重新扫描共享目录中的 bot.json。
+    /// 聚焦同步仓库地址。
+    BotSyncUrlInput,
+    /// 选择同步目录。
+    BotSyncPickFolder,
+    /// 恢复默认同步目录。
+    BotSyncUseDefaultFolder,
+    /// 切换自动同步。
+    BotSyncToggleAuto,
+    /// 保存同步设置并同步。
+    BotSyncSave,
+    /// 关闭同步配置弹窗。
+    BotSyncCancel,
+    /// 同步仓库并重新扫描共享目录中的 bot.json。
     RefreshBotsFromRoot,
     /// 关闭新建 Bot 弹窗。
     CloseBotModal,

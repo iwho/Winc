@@ -144,6 +144,20 @@ pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Bot 同步配置弹窗的只读视图状态。
+pub struct BotSyncModalState<'a> {
+    /// 仓库地址输入框。
+    pub url: &'a TextField,
+    /// 草稿目录，None 表示默认目录。
+    pub root: Option<&'a Path>,
+    /// 是否自动拉取并推送。
+    pub auto_sync: bool,
+    /// 当前状态或校验错误。
+    pub status: Option<&'a str>,
+    /// 是否正在后台同步。
+    pub in_flight: bool,
+}
+
 /// 绘制一帧所需的只读视图状态。
 pub struct DrawState<'a> {
     /// 当前计算好的布局。
@@ -214,6 +228,8 @@ pub struct DrawState<'a> {
     pub client_picker_open: bool,
     /// 「新建 / 编辑 Bot」弹窗状态（为 `Some` 时在顶层渲染并遮蔽原生面板）。
     pub bot_modal: Option<BotModalState<'a>>,
+    /// Bot 同步配置弹窗。
+    pub bot_sync_modal: Option<BotSyncModalState<'a>>,
     /// Bot 卡片右键上下文菜单状态。
     pub bot_menu: Option<BotMenuState<'a>>,
     /// 已向下展开会话列表的工作树路径集合。
@@ -486,6 +502,13 @@ pub fn draw_shell(
         out.editor_rect = None;
         out.tools_rect = None;
         draw_bot_modal(frame, p, fonts, state, modal, &mut out);
+    }
+    if let Some(modal) = &state.bot_sync_modal {
+        out.agent_rect = None;
+        out.editor_rect = None;
+        out.tools_rect = None;
+        out.hits.clear();
+        draw_bot_sync_modal(frame, p, fonts, state, modal, &mut out);
     }
     out
 }
@@ -970,7 +993,7 @@ fn draw_nav_card(
             }
             push_hit(out, search_btn, list, HitTarget::ToggleSearch);
             for (offset, label, target) in [
-                (0.0, "共享目录", HitTarget::PickBotsRoot),
+                (0.0, "同步设置", HitTarget::PickBotsRoot),
                 (60.0, "刷新", HitTarget::RefreshBotsFromRoot),
             ] {
                 let button = Rect::new(
@@ -4456,6 +4479,177 @@ fn draw_text_field_boxed_multiline(
     caret_rect
 }
 
+fn draw_bot_sync_modal(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    state: &DrawState<'_>,
+    modal: &BotSyncModalState<'_>,
+    out: &mut DrawOutput,
+) {
+    let bounds = state.layout.bounds;
+    frame.rect_clipped(bounds, 0.0, Color::hex(0x000000).alpha(0.45), bounds);
+    out.hits.push(HitRegion {
+        rect: bounds,
+        target: HitTarget::BotSyncCancel,
+    });
+    let w = 540.0_f32.min((bounds.w - 24.0).max(260.0));
+    let h = 340.0_f32.min((bounds.h - 24.0).max(280.0));
+    let card = Rect::new(
+        bounds.x + (bounds.w - w) * 0.5,
+        bounds.y + (bounds.h - h) * 0.5,
+        w,
+        h,
+    );
+    draw_surface(frame, card, p.editor_bg, p.border, RADIUS_ISLAND, bounds);
+    out.hits.push(HitRegion {
+        rect: card,
+        target: HitTarget::ClosePopovers,
+    });
+    let x = card.x + 18.0;
+    let y = card.y + 18.0;
+    frame.text(
+        Font::ui(fonts.ui + 1.0).bold(),
+        (x, y + 16.0),
+        "Bot 同步设置",
+        p.text,
+        card,
+    );
+    frame.text(
+        Font::ui(fonts.ui_small),
+        (x, y + 48.0),
+        "GitHub 仓库地址（留空则使用本地共享目录）",
+        p.text_muted,
+        card,
+    );
+    let input = Rect::new(x, y + 58.0, w - 36.0, 32.0);
+    let focused = state.focus == FocusTarget::BotSyncUrl;
+    let caret = draw_text_field_single(
+        frame,
+        p,
+        fonts,
+        input,
+        modal.url,
+        "https://? / git@? / file://?",
+        focused,
+        if focused { state.ime_preedit } else { None },
+        card,
+    );
+    if focused {
+        out.ime_cursor = caret;
+    }
+    out.hits.push(HitRegion {
+        rect: input,
+        target: HitTarget::BotSyncUrlInput,
+    });
+    frame.text(
+        Font::ui(fonts.ui_small),
+        (x, y + 116.0),
+        "本地目录",
+        p.text_muted,
+        card,
+    );
+    let root = modal
+        .root
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| {
+            format!(
+                "默认：{}",
+                winc_ade_runtime::resolve_bots_root(None).display()
+            )
+        });
+    frame.text(
+        Font::ui(fonts.ui_small),
+        (x, y + 141.0),
+        &root,
+        p.text,
+        Rect::new(x, y + 122.0, (w - 200.0).max(60.0), 27.0),
+    );
+    let auto = if modal.auto_sync {
+        "☑ 自动同步（启动/刷新时自动拉取并自动提交推送）"
+    } else {
+        "☐ 自动同步（启动/刷新时自动拉取并自动提交推送）"
+    };
+    let toggle = Rect::new(x, y + 169.0, w - 36.0, 28.0);
+    frame.text(
+        Font::ui(fonts.ui_small),
+        (x, y + 188.0),
+        auto,
+        p.text,
+        toggle,
+    );
+    out.hits.push(HitRegion {
+        rect: toggle,
+        target: HitTarget::BotSyncToggleAuto,
+    });
+    let status = if modal.in_flight {
+        "同步中..."
+    } else {
+        modal
+            .status
+            .unwrap_or(if modal.url.text().trim().is_empty() {
+                "本地共享目录模式"
+            } else {
+                "已配置仓库，保存后绑定并同步"
+            })
+    };
+    // Wrap diagnostics so long Git messages remain readable inside the card.
+    for (i, line) in status
+        .chars()
+        .collect::<Vec<_>>()
+        .chunks(((w - 36.0) / fonts.ui_small).max(12.0) as usize)
+        .take(3)
+        .enumerate()
+    {
+        let text: String = line.iter().collect();
+        frame.text(
+            Font::ui(fonts.ui_small),
+            (x, y + 218.0 + i as f32 * 16.0),
+            &text,
+            p.text_muted,
+            card,
+        );
+    }
+    for (rect, label, target, enabled) in [
+        (
+            Rect::new(card.right() - 170.0, y + 123.0, 90.0, 28.0),
+            "选择目录",
+            HitTarget::BotSyncPickFolder,
+            !modal.in_flight,
+        ),
+        (
+            Rect::new(card.right() - 72.0, y + 123.0, 54.0, 28.0),
+            "默认",
+            HitTarget::BotSyncUseDefaultFolder,
+            !modal.in_flight,
+        ),
+        (
+            Rect::new(card.right() - 202.0, card.bottom() - 48.0, 70.0, 30.0),
+            "取消",
+            HitTarget::BotSyncCancel,
+            true,
+        ),
+        (
+            Rect::new(card.right() - 124.0, card.bottom() - 48.0, 106.0, 30.0),
+            "保存并同步",
+            HitTarget::BotSyncSave,
+            !modal.in_flight,
+        ),
+    ] {
+        draw_surface(frame, rect, p.editor_bg, p.border, 5.0, card);
+        frame.text(
+            Font::ui(fonts.ui_small),
+            (rect.x + 8.0, fonts.ui_baseline(rect, fonts.ui_small)),
+            label,
+            if enabled { p.text } else { p.text_muted },
+            card,
+        );
+        if enabled {
+            out.hits.push(HitRegion { rect, target });
+        }
+    }
+}
+
 fn draw_bot_modal(
     frame: &mut Frame<'_>,
     p: &Palette,
@@ -6903,8 +7097,8 @@ mod tests {
 
     #[test]
     fn bot_nav_status_respects_priority() {
-        let make = |bot_id: Option<&str>, waiting: bool, failed: bool, running: bool| {
-            ShellAgentSession {
+        let make =
+            |bot_id: Option<&str>, waiting: bool, failed: bool, running: bool| ShellAgentSession {
                 worktree: PathBuf::from("shared"),
                 bot_id: bot_id.map(str::to_owned),
                 dispatch_id: None,
@@ -6920,8 +7114,7 @@ mod tests {
                 retry_at: None,
                 order: 0,
                 completed_at: None,
-            }
-        };
+            };
         let empty = BTreeSet::new();
         let mut unread = BTreeSet::new();
         unread.insert("bot-1");
