@@ -30,7 +30,7 @@ use winc_ade_runtime::{
 };
 use winc_app::shell::{
     EventFlow, FrameMeta, HostContext, ShellAgentAction, ShellAgentSession, ShellFactory,
-    ShellFileOpenSource, ShellHost, ShellOptions, ShellSavedTab, ShellWake,
+    ShellFileOpenSource, ShellHost, ShellOptions, ShellSavedTab, ShellToolsView, ShellWake,
 };
 use winc_app::ui_kit::{TextField, Unit};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
@@ -635,6 +635,9 @@ pub struct WincAdeShell {
     bot_records: Vec<BotRecord>,
     active_bot_id: Option<String>,
     bot_panel_tab: BotPanelTab,
+    bot_right_tab: Option<ShellToolsView>,
+    worktree_right_tab: ShellToolsView,
+    pending_right_tab_sync: Option<ShellToolsView>,
     bot_schedules_cache: BTreeMap<String, Vec<ScheduleRecord>>,
     schedule_runs: BTreeMap<String, ScheduleRunState>,
     schedule_state_path: Option<PathBuf>,
@@ -948,6 +951,9 @@ impl WincAdeShell {
             bot_records,
             active_bot_id,
             bot_panel_tab: BotPanelTab::Overview,
+            bot_right_tab: None,
+            worktree_right_tab: ShellToolsView::Files,
+            pending_right_tab_sync: None,
             bot_schedules_cache: BTreeMap::new(),
             schedule_runs: BTreeMap::new(),
             schedule_state_path: None,
@@ -2333,9 +2339,13 @@ impl WincAdeShell {
             HitTarget::ToggleBotPanel => {
                 if self.right_mode == RightPaneMode::BotPanel && self.diff_open {
                     self.right_mode = RightPaneMode::Tools;
+                    if self.active_bot_id.is_some() {
+                        self.bot_right_tab = Some(ShellToolsView::Files);
+                    }
                 } else {
                     self.diff_open = true;
                     self.right_mode = RightPaneMode::BotPanel;
+                    self.bot_right_tab = None;
                     self.bot_panel_tab = BotPanelTab::Overview;
                     self.bot_panel_scroll = 0.0;
                     self.ensure_active_bot_id();
@@ -2348,6 +2358,11 @@ impl WincAdeShell {
                 ctx.actions.request_redraw = true;
             }
             HitTarget::SelectToolsView(view) => {
+                if self.active_bot_id.is_some() {
+                    self.bot_right_tab = Some(view);
+                } else {
+                    self.worktree_right_tab = view;
+                }
                 select_right_tab(
                     &mut self.right_mode,
                     &mut self.diff_open,
@@ -2362,6 +2377,7 @@ impl WincAdeShell {
                 self.set_active_bot_id(Some(bot_id));
                 self.diff_open = true;
                 self.right_mode = RightPaneMode::BotPanel;
+                self.bot_right_tab = None;
                 self.bot_panel_tab = BotPanelTab::Overview;
                 self.bot_panel_scroll = 0.0;
                 if self.bot_panel_tab == BotPanelTab::Files {
@@ -3331,6 +3347,11 @@ impl ShellHost for WincAdeShell {
         ctx: &mut HostContext<'_>,
         view: winc_app::shell::ShellToolsView,
     ) {
+        if self.active_bot_id.is_some() {
+            self.bot_right_tab = Some(view);
+        } else {
+            self.worktree_right_tab = view;
+        }
         select_right_tab(
             &mut self.right_mode,
             &mut self.diff_open,
@@ -3349,6 +3370,7 @@ impl ShellHost for WincAdeShell {
     }
 
     fn on_bot_tab_clicked(&mut self, ctx: &mut HostContext<'_>) {
+        self.bot_right_tab = None;
         self.bot_panel_tab = BotPanelTab::Overview;
         self.bot_panel_focus = None;
         self.bot_panel_scroll = 0.0;
@@ -3788,6 +3810,9 @@ impl ShellHost for WincAdeShell {
     }
 
     fn draw(&mut self, ctx: &mut HostContext<'_>, frame: &mut Frame<'_>, bounds: Rect) {
+        if let Some(view) = self.pending_right_tab_sync.take() {
+            ctx.actions.switch_tools_view = Some(view);
+        }
         self.scale_factor = ctx.scale_factor;
         self.last_frame_bg = ctx.palette.frame_bg;
         self.last_git_panel_cut = ctx.git.panel_cut;
@@ -4066,6 +4091,8 @@ const AGY_QUOTA_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 impl WincAdeShell {
     fn set_active_bot_id(&mut self, bot_id: Option<String>) {
         if self.active_bot_id != bot_id {
+            let was_bot = self.active_bot_id.is_some();
+            let is_bot = bot_id.is_some();
             self.active_bot_id = bot_id;
             self.bot_panel_tab = BotPanelTab::Overview;
             self.bot_panel_focus = None;
@@ -4073,6 +4100,32 @@ impl WincAdeShell {
             self.bot_item_inline_action = None;
             self.bot_file_preview = None;
             self.bot_home_files_cached_for = None;
+            if was_bot != is_bot {
+                if is_bot {
+                    match self.bot_right_tab {
+                        None => {
+                            if matches!(
+                                self.right_mode,
+                                RightPaneMode::Tools | RightPaneMode::BotPanel
+                            ) {
+                                self.right_mode = RightPaneMode::BotPanel;
+                            }
+                            self.pending_right_tab_sync = None;
+                        }
+                        Some(view) => {
+                            if self.right_mode == RightPaneMode::BotPanel {
+                                self.right_mode = RightPaneMode::Tools;
+                            }
+                            self.pending_right_tab_sync = Some(view);
+                        }
+                    }
+                } else {
+                    if self.right_mode == RightPaneMode::BotPanel {
+                        self.right_mode = RightPaneMode::Tools;
+                    }
+                    self.pending_right_tab_sync = Some(self.worktree_right_tab);
+                }
+            }
         }
     }
 

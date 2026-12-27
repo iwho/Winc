@@ -205,7 +205,7 @@ mod tests {
 pub mod icons {
     pub use crate::icons::{
         Direction, add_folder, bell, branch_small, check, chevron, close, code, codex, collapse,
-        done, folder_small, gear, history, magnifier, panel, play, plus, refresh, shield_plus,
+        done, folder_small, gear, history, magnifier, panel, play, plus, refresh, shield_plus, sync,
         sparkle, spin_turn, spinner, status_lock, stop, worktree_small,
     };
 }
