@@ -44,7 +44,7 @@ pub use quota::{
 pub use schedule::{
     MissedRunPolicy, ScheduleRecord, ScheduleRunState, collect_due_schedules,
     format_schedule_cadence, format_schedule_next_hint, load_bot_schedules, next_run_after,
-    save_bot_schedules, schedule_run_key,
+    run_schedule_cli, save_bot_schedules, schedule_run_key,
 };
 pub use store::{PersistedState, STATE_SCHEMA_VERSION, ade_state_path, load_state, save_state};
 pub use transport::{

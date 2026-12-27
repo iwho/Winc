@@ -181,6 +181,11 @@ pub fn ensure_bot_home(bots_root: &Path, rec: &BotRecord) -> io::Result<BotHomeP
     let item_skill = paths.skills_dir.join("item").join("SKILL.md");
     write_if_changed(&item_skill, &render_item_skill_md(rec))?;
 
+    write_if_changed(
+        &paths.skills_dir.join("schedule").join("SKILL.md"),
+        &render_schedule_skill_md(rec),
+    )?;
+
     // User/Bot-owned files (create-once).
     write_if_missing(&paths.soul_md, &render_default_soul_md(rec))?;
     write_if_missing(&paths.memory_md, &render_default_memory_md())?;
@@ -960,6 +965,33 @@ fn render_dispatch_skill_md(rec: &BotRecord) -> String {
     )
 }
 
+fn render_schedule_skill_md(rec: &BotRecord) -> String {
+    format!(
+        r#"---
+name: schedule
+description: 创建和管理 Bot 的定时计划。
+---
+
+# 定时计划
+
+使用本地共享目录中的 schedules.json，无需 GUI 或 daemon 在线。
+
+```text
+winc-ade schedule list --bot {bot_id}
+winc-ade schedule add --bot {bot_id} --title "<标题>" --expr "@every 30m" --prompt "<执行指令>" [--id <id>] [--missed <skip|run_once>] [--disabled]
+winc-ade schedule toggle --bot {bot_id} --id <sched-id>
+winc-ade schedule remove --bot {bot_id} --id <sched-id>
+```
+
+所有命令可追加 `--bots-root <path>`；省略时读取 ADE 配置的共享根目录。
+表达式支持 UTC 五字段 cron 和 `@every` 间隔。多行或中文指令可用
+`--prompt-file <utf8-path>` 替代 `--prompt`，二者互斥，文件支持 UTF-8 BOM。
+`toggle` 翻转启用状态；`remove` 删除计划。运行态由本机调度器单独维护。
+"#,
+        bot_id = rec.id
+    )
+}
+
 fn render_item_skill_md(rec: &BotRecord) -> String {
     format!(
         "---\n\
@@ -1017,7 +1049,7 @@ fn render_default_memory_md() -> String {
         .to_owned()
 }
 
-fn sanitize_bot_id(raw: &str) -> String {
+pub(crate) fn sanitize_bot_id(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| {
@@ -1566,6 +1598,12 @@ mod tests {
         assert!(paths.skills_dir.is_dir());
         assert!(paths.skills_dir.join("dispatch").join("SKILL.md").is_file());
         assert!(paths.skills_dir.join("item").join("SKILL.md").is_file());
+
+        let schedule_skill =
+            fs::read_to_string(paths.skills_dir.join("schedule").join("SKILL.md")).unwrap();
+        for command in ["list", "add", "toggle", "remove"] {
+            assert!(schedule_skill.contains(&format!("schedule {command} --bot {}", rec.id)));
+        }
 
         // Customize SOUL.md & MEMORY.md and tamper with managed AGENTS.md.
         fs::write(&paths.soul_md, "# 自定义人格\n").unwrap();
