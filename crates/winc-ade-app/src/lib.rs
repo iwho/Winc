@@ -378,6 +378,25 @@ struct BotSyncResult {
     result: Result<BotSyncOutcome, BotSyncError>,
 }
 
+/// Outcome of the latest sync or scan that belongs to the current saved configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BotSyncPhase {
+    Idle,
+    Succeeded,
+    Failed,
+}
+
+fn format_sync_age(at: SystemTime, now: SystemTime) -> String {
+    let secs = now.duration_since(at).map_or(0, |d| d.as_secs());
+    if secs < 60 {
+        "刚刚".to_owned()
+    } else if secs < 3600 {
+        format!("{} 分钟前", secs / 60)
+    } else {
+        format!("{} 小时前", secs / 3600)
+    }
+}
+
 struct BotSyncModalDraft {
     url: TextField,
     root: Option<PathBuf>,
@@ -392,7 +411,10 @@ impl BotSyncModalDraft {
         }
         normalize_repo_url(self.url.text())
             .map(Some)
-            .ok_or_else(|| "仓库地址无效，请使用不含凭据、查询参数或片段的 https://、git@ 或 file:// 地址".to_owned())
+            .ok_or_else(|| {
+                "仓库地址无效，请使用不含凭据、查询参数或片段的 https://、git@ 或 file:// 地址"
+                    .to_owned()
+            })
     }
 }
 
@@ -627,6 +649,9 @@ pub struct WincAdeShell {
     bot_sync_modal: Option<BotSyncModalDraft>,
     bot_sync_status: Option<String>,
     bot_sync_in_flight: bool,
+    bot_sync_phase: BotSyncPhase,
+    /// Session-only time of the last successful sync/scan for the current configuration.
+    bot_sync_last_success: Option<SystemTime>,
     bot_sync_tx: mpsc::Sender<BotSyncResult>,
     bot_sync_rx: mpsc::Receiver<BotSyncResult>,
     bot_sync_last_started: Option<Instant>,
@@ -935,6 +960,8 @@ impl WincAdeShell {
             bot_sync_modal: None,
             bot_sync_status: None,
             bot_sync_in_flight: false,
+            bot_sync_phase: BotSyncPhase::Idle,
+            bot_sync_last_success: None,
             bot_sync_tx,
             bot_sync_rx,
             bot_sync_last_started: None,
@@ -1071,9 +1098,17 @@ impl WincAdeShell {
                 return;
             }
         };
-        self.bots_root = draft.root.clone();
+        let new_root = draft.root.clone();
+        let new_auto = draft.auto_sync;
+        if self.bots_root != new_root || self.bots_repo_url != url {
+            // A different repository or directory must not inherit the previous success time.
+            self.bot_sync_phase = BotSyncPhase::Idle;
+            self.bot_sync_last_success = None;
+            self.bot_sync_status = None;
+        }
+        self.bots_root = new_root;
         self.bots_repo_url = url;
-        self.bots_auto_sync = draft.auto_sync;
+        self.bots_auto_sync = new_auto;
         self.save_ui_prefs();
         self.bot_sync_modal = None;
         self.pending_folder = None;
@@ -1082,9 +1117,41 @@ impl WincAdeShell {
         if self.bots_repo_url.is_some() {
             self.start_bot_sync();
         } else {
+            self.scan_local_bots_root();
             self.bot_sync_status = Some("本地共享目录模式".to_owned());
-            self.sync_bots_from_root(true);
         }
+    }
+
+    /// Rescan the local shared directory and record it as the latest successful scan.
+    fn scan_local_bots_root(&mut self) {
+        self.sync_bots_from_root(true);
+        self.bot_sync_phase = BotSyncPhase::Succeeded;
+        self.bot_sync_last_success = Some(SystemTime::now());
+        self.bot_sync_status = Some("已扫描本地共享目录".to_owned());
+    }
+
+    fn bot_sync_view_text(&self) -> (String, String, String, &'static str) {
+        let repo = self.bots_repo_url.is_some();
+        let policy = match (repo, self.bots_auto_sync) {
+            (false, _) => "本地共享目录模式（不同步仓库）",
+            (true, true) => "自动同步已开启：启动及每 5 分钟拉取，本地修改后自动提交推送",
+            (true, false) => "自动同步已关闭：仅手动同步，不自动提交推送",
+        };
+        let phase = match (self.bot_sync_in_flight, self.bot_sync_phase, repo) {
+            (true, _, _) => "同步中...",
+            (false, BotSyncPhase::Succeeded, true) => "同步完成",
+            (false, BotSyncPhase::Succeeded, false) => "扫描完成",
+            (false, BotSyncPhase::Failed, _) => "同步失败",
+            (false, BotSyncPhase::Idle, true) => "尚未同步",
+            (false, BotSyncPhase::Idle, false) => "尚未扫描",
+        };
+        let last = match self.bot_sync_last_success {
+            Some(at) => format_sync_age(at, SystemTime::now()),
+            None if repo => "尚未同步".to_owned(),
+            None => "尚未扫描".to_owned(),
+        };
+        let label = if repo { "立即同步" } else { "立即扫描" };
+        (policy.to_owned(), phase.to_owned(), last, label)
     }
 
     fn start_bot_sync(&mut self) {
@@ -1118,6 +1185,7 @@ impl WincAdeShell {
             });
         if let Err(error) = spawned {
             self.bot_sync_in_flight = false;
+            self.bot_sync_phase = BotSyncPhase::Failed;
             let message = format!("无法启动 Bot 后台同步：{error}");
             self.bot_sync_status = Some(message.clone());
             self.runtime_notices.push(message);
@@ -1145,13 +1213,24 @@ impl WincAdeShell {
             if self.bot_sync_dirty {
                 let _ = self.bot_sync_timer.send(Duration::from_secs(5));
             }
+            let current = completed.root == self.active_bots_root()
+                && self.bots_repo_url.as_deref() == Some(completed.url.as_str());
+            if !current {
+                // Results for a previous repository/directory must not look like the new one succeeded.
+                let message = "已忽略旧配置的 Bot 同步结果".to_owned();
+                self.bot_sync_status = Some(message.clone());
+                self.runtime_notices.push(message);
+                continue;
+            }
+            self.bot_sync_phase = if completed.result.is_ok() {
+                self.bot_sync_last_success = Some(SystemTime::now());
+                BotSyncPhase::Succeeded
+            } else {
+                BotSyncPhase::Failed
+            };
             let message = match completed.result {
                 Ok(outcome) => {
-                    if completed.root == self.active_bots_root()
-                        && self.bots_repo_url.as_deref() == Some(completed.url.as_str())
-                    {
-                        self.sync_bots_from_root(false);
-                    }
+                    self.sync_bots_from_root(false);
                     format!(
                         "Bot 同步完成：{}{}{}{}",
                         if outcome.cloned {
@@ -1767,10 +1846,11 @@ impl WincAdeShell {
                 self.ime_preedit = None;
             }
             HitTarget::RefreshBotsFromRoot => {
-                if self.bots_repo_url.is_some() && self.bots_auto_sync {
+                // Manual sync works even with auto sync off; auto_push still follows bots_auto_sync.
+                if self.bots_repo_url.is_some() {
                     self.start_bot_sync();
                 } else if !self.bot_sync_in_flight {
-                    self.sync_bots_from_root(true);
+                    self.scan_local_bots_root();
                 }
                 ctx.actions.request_redraw = true;
             }
@@ -3356,6 +3436,7 @@ impl ShellHost for WincAdeShell {
                                 | HitTarget::BotSyncToggleAuto
                                 | HitTarget::BotSyncSave
                                 | HitTarget::BotSyncCancel
+                                | HitTarget::RefreshBotsFromRoot
                                 | HitTarget::ClosePopovers
                         )
                     {
@@ -3787,16 +3868,20 @@ impl ShellHost for WincAdeShell {
                 .as_ref()
                 .map(|(repo, wt)| (repo.as_path(), wt.as_path())),
             client_picker_open: self.client_picker_open,
-            bot_sync_modal: self
-                .bot_sync_modal
-                .as_ref()
-                .map(|m| draw::BotSyncModalState {
+            bot_sync_modal: self.bot_sync_modal.as_ref().map(|m| {
+                let (policy, phase, last_success, refresh_label) = self.bot_sync_view_text();
+                draw::BotSyncModalState {
                     url: &m.url,
                     root: m.root.as_deref(),
                     auto_sync: m.auto_sync,
                     status: m.error.as_deref().or(self.bot_sync_status.as_deref()),
                     in_flight: self.bot_sync_in_flight,
-                }),
+                    policy,
+                    phase,
+                    last_success,
+                    refresh_label,
+                }
+            }),
             bot_modal: self.bot_modal.as_ref().map(|m| BotModalState {
                 editing: m.editing_bot_id.is_some(),
                 name: &m.name,
@@ -4997,6 +5082,128 @@ mod tests {
         assert!(shell.bot_sync_status.as_ref().unwrap().contains("冲突"));
         assert_eq!(shell.runtime_notices.last(), shell.bot_sync_status.as_ref());
         assert!(!shell.drain_bot_sync());
+    }
+
+    fn wait_for_real_sync_result(shell: &mut WincAdeShell) {
+        let result = shell
+            .bot_sync_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("background sync must report completion");
+        shell.bot_sync_tx.send(result).unwrap();
+        assert!(shell.drain_bot_sync());
+    }
+
+    #[test]
+    fn modal_refresh_syncs_repo_with_auto_sync_off_and_reports_real_failure() {
+        let mut shell = sync_test_shell();
+        let missing = shell.active_bots_root().with_extension("missing-remote");
+        shell.bots_repo_url = Some(format!(
+            "file:///{}",
+            missing.display().to_string().replace('\\', "/")
+        ));
+        assert_eq!(shell.bot_sync_view_text().1, "尚未同步");
+        assert_eq!(shell.bot_sync_view_text().2, "尚未同步");
+        // Open the window from the header icon, then click refresh inside the modal.
+        hit_action(&mut shell, HitTarget::PickBotsRoot);
+        assert!(shell.bot_sync_modal.is_some());
+        shell.last_hits = vec![HitRegion {
+            rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+            target: HitTarget::RefreshBotsFromRoot,
+        }];
+        shell.hover = (5.0, 5.0);
+        let press = WindowEvent::MouseInput {
+            device_id: winit::event::DeviceId::dummy(),
+            state: ElementState::Pressed,
+            button: MouseButton::Left,
+        };
+        shell_action(&mut shell, |shell, ctx| {
+            shell.on_window_event(ctx, &press);
+        });
+        assert!(shell.bot_sync_in_flight, "modal refresh must start a sync");
+        assert!(!shell.bots_auto_sync);
+        assert_eq!(shell.bot_sync_view_text().1, "同步中...");
+        hit_action(&mut shell, HitTarget::RefreshBotsFromRoot);
+        wait_for_real_sync_result(&mut shell);
+        assert!(
+            shell.bot_sync_rx.try_recv().is_err(),
+            "a second click while busy must not start another sync"
+        );
+        assert!(!shell.bot_sync_in_flight);
+        assert!(shell.bot_sync_modal.is_some(), "window stays open");
+        assert_eq!(shell.bot_sync_phase, BotSyncPhase::Failed);
+        assert!(shell.bot_sync_last_success.is_none());
+        assert_eq!(shell.bot_sync_view_text().1, "同步失败");
+        assert_eq!(shell.bot_sync_view_text().2, "尚未同步");
+    }
+
+    #[test]
+    fn stale_sync_result_from_previous_config_is_not_reported_as_success() {
+        let mut shell = sync_test_shell();
+        let old_url = shell.bots_repo_url.clone().unwrap();
+        let old_root = shell.active_bots_root();
+        shell.bot_sync_phase = BotSyncPhase::Succeeded;
+        shell.bot_sync_last_success = Some(SystemTime::now());
+        shell.bots_repo_url = Some("https://example.com/new.git".into());
+        shell.bot_sync_phase = BotSyncPhase::Idle;
+        shell.bot_sync_last_success = None;
+        shell
+            .bot_sync_tx
+            .send(BotSyncResult {
+                root: old_root,
+                url: old_url,
+                result: Ok(BotSyncOutcome {
+                    cloned: false,
+                    pulled: true,
+                    committed: false,
+                    pushed: false,
+                    message: String::new(),
+                }),
+            })
+            .unwrap();
+        assert!(shell.drain_bot_sync());
+        assert_eq!(shell.bot_sync_phase, BotSyncPhase::Idle);
+        assert!(shell.bot_sync_last_success.is_none());
+        assert!(shell.bot_sync_status.as_ref().unwrap().contains("旧配置"));
+    }
+
+    #[test]
+    fn changing_sync_config_clears_previous_success_and_local_scan_records_time() {
+        let mut shell = sync_test_shell();
+        shell.bot_sync_phase = BotSyncPhase::Succeeded;
+        shell.bot_sync_last_success = Some(SystemTime::now() - Duration::from_secs(600));
+        let missing = shell.active_bots_root().with_extension("other-remote");
+        let mut draft = sync_draft(&format!(
+            "file:///{}",
+            missing.display().to_string().replace('\\', "/")
+        ));
+        draft.root = shell.bots_root.clone();
+        shell.bot_sync_modal = Some(draft);
+        shell.save_bot_sync_modal();
+        assert!(shell.bot_sync_in_flight);
+        assert!(
+            shell.bot_sync_last_success.is_none(),
+            "new repo starts unsynced"
+        );
+        assert_eq!(shell.bot_sync_view_text().2, "尚未同步");
+        wait_for_real_sync_result(&mut shell);
+        assert_eq!(shell.bot_sync_phase, BotSyncPhase::Failed);
+
+        let mut draft = sync_draft("");
+        draft.root = shell.bots_root.clone();
+        shell.bot_sync_modal = Some(draft);
+        shell.save_bot_sync_modal();
+        assert!(shell.bots_repo_url.is_none());
+        assert_eq!(shell.bot_sync_phase, BotSyncPhase::Succeeded);
+        let (policy, phase, last, label) = shell.bot_sync_view_text();
+        assert!(policy.contains("本地共享目录"));
+        assert_eq!(phase, "扫描完成");
+        assert_eq!(last, "刚刚", "old 10-minute success must be replaced");
+        assert_eq!(label, "立即扫描");
+        // Manual scan via the shared refresh target also records completion.
+        shell.bot_sync_last_success = None;
+        hit_action(&mut shell, HitTarget::RefreshBotsFromRoot);
+        assert!(shell.bot_sync_last_success.is_some());
+        assert!(!shell.bot_sync_in_flight);
     }
 
     #[test]

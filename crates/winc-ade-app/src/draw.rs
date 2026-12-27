@@ -1,4 +1,4 @@
-//! Winc ADE 界面绘制逻辑（原生 Winc 圆角卡片岛 + Orca 式侧栏操作 + 底部状态栏）。
+﻿//! Winc ADE 界面绘制逻辑（原生 Winc 圆角卡片岛 + Orca 式侧栏操作 + 底部状态栏）。
 //!
 //! 视觉原则：
 //! - 窗口底色使用 `p.frame_bg`，左/中/右三块内容以 `RADIUS_ISLAND`（10px）浮动圆角卡片呈现，
@@ -161,6 +161,14 @@ pub struct BotSyncModalState<'a> {
     pub status: Option<&'a str>,
     /// 是否正在后台同步。
     pub in_flight: bool,
+    /// 已保存配置的同步策略说明（与草稿无关）。
+    pub policy: String,
+    /// 进行状态：同步中 / 完成 / 失败 / 尚未同步。
+    pub phase: String,
+    /// 上次成功同步或扫描时间的说明。
+    pub last_success: String,
+    /// 手动刷新按钮文字。
+    pub refresh_label: &'static str,
 }
 
 /// 绘制一帧所需的只读视图状态。
@@ -1003,31 +1011,34 @@ fn draw_nav_card(
                 });
             }
             push_hit(out, search_btn, list, HitTarget::ToggleSearch);
-            for (offset, label, target) in [
-                (0.0, "同步设置", HitTarget::PickBotsRoot),
-                (60.0, "刷新", HitTarget::RefreshBotsFromRoot),
-            ] {
-                let button = Rect::new(
-                    bots_hdr.x + offset,
-                    bots_hdr.bottom() + 2.0,
-                    if offset == 0.0 { 54.0 } else { 34.0 },
-                    20.0,
-                );
-                if button.contains(state.hover.0, state.hover.1) {
-                    frame.rect_clipped(button, RADIUS_ROW - 1.0, p.hover, list);
+
+            let sync_btn = Rect::new(search_btn.x - 24.0, bots_hdr.y + 3.0, 20.0, 20.0);
+            draw_tiny_icon(frame, p, sync_btn, state.hover, list, |f, c, col, cl| {
+                icons::refresh(f, c, col, cl);
+            });
+            push_hit(out, sync_btn, list, HitTarget::PickBotsRoot);
+            // Inline hover hint: the shell has no tooltip layer, so label the icon in the header.
+            if sync_btn.contains(state.hover.0, state.hover.1) {
+                let hint = "Bot 同步设置";
+                let hint_w = frame.measure(Font::ui(fonts.ui_small), hint) + 10.0;
+                let hint_rect = Rect::new(sync_btn.x - 4.0 - hint_w, sync_btn.y, hint_w, 20.0);
+                if hint_rect.x >= title_rect.right() {
+                    draw_surface(frame, hint_rect, p.editor_bg, p.border, 4.0, list);
+                    frame.text(
+                        Font::ui(fonts.ui_small),
+                        (
+                            hint_rect.x + 5.0,
+                            fonts.ui_baseline(hint_rect, fonts.ui_small),
+                        ),
+                        hint,
+                        p.text_muted,
+                        list,
+                    );
                 }
-                frame.text(
-                    Font::ui(fonts.ui_small),
-                    (button.x + 3.0, fonts.ui_baseline(button, fonts.ui_small)),
-                    label,
-                    p.text_muted,
-                    list,
-                );
-                push_hit(out, button, list, target);
             }
         }
     }
-    y += if state.bots_collapsed { 30.0 } else { 54.0 };
+    y += 30.0;
 
     if !state.bots_collapsed {
         if state.bots.is_empty() {
@@ -4497,7 +4508,7 @@ fn draw_bot_sync_modal(
         target: HitTarget::BotSyncCancel,
     });
     let w = 540.0_f32.min((bounds.w - 24.0).max(260.0));
-    let h = 340.0_f32.min((bounds.h - 24.0).max(280.0));
+    let h = 420.0_f32.min((bounds.h - 24.0).max(280.0));
     let card = Rect::new(
         bounds.x + (bounds.w - w) * 0.5,
         bounds.y + (bounds.h - h) * 0.5,
@@ -4585,17 +4596,25 @@ fn draw_bot_sync_modal(
         rect: toggle,
         target: HitTarget::BotSyncToggleAuto,
     });
-    let status = if modal.in_flight {
-        "同步中..."
-    } else {
-        modal
-            .status
-            .unwrap_or(if modal.url.text().trim().is_empty() {
-                "本地共享目录模式"
-            } else {
-                "已配置仓库，保存后绑定并同步"
-            })
-    };
+    // Saved-configuration status block; the draft fields above only apply after saving.
+    for (i, (label, value)) in [
+        ("当前策略：", modal.policy.as_str()),
+        ("同步状态：", modal.phase.as_str()),
+        ("上次成功：", modal.last_success.as_str()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let line = format!("{label}{value}");
+        frame.text(
+            Font::ui(fonts.ui_small),
+            (x, y + 218.0 + i as f32 * 18.0),
+            &line,
+            p.text,
+            card,
+        );
+    }
+    let status = modal.status.unwrap_or("");
     // Wrap diagnostics so long Git messages remain readable inside the card.
     for (i, text) in wrap_lines(frame, status, fonts.ui_small, (w - 36.0).max(1.0))
         .iter()
@@ -4604,7 +4623,7 @@ fn draw_bot_sync_modal(
     {
         frame.text(
             Font::ui(fonts.ui_small),
-            (x, y + 218.0 + i as f32 * 16.0),
+            (x, y + 278.0 + i as f32 * 16.0),
             text,
             p.text_muted,
             card,
@@ -4624,8 +4643,14 @@ fn draw_bot_sync_modal(
             !modal.in_flight,
         ),
         (
+            Rect::new(x, card.bottom() - 48.0, 112.0, 30.0),
+            modal.refresh_label,
+            HitTarget::RefreshBotsFromRoot,
+            !modal.in_flight,
+        ),
+        (
             Rect::new(card.right() - 202.0, card.bottom() - 48.0, 70.0, 30.0),
-            "取消",
+            "关闭",
             HitTarget::BotSyncCancel,
             true,
         ),
@@ -5325,8 +5350,8 @@ fn draw_bot_panel_card(
             frame.measure(font_small, &badge_text) + 12.0
         };
         let name_x = avatar_rect.right() + 6.0;
-        let name_budget = (bar.right() - name_x - if badge_w > 0.0 { badge_w + 6.0 } else { 0.0 })
-            .max(24.0);
+        let name_budget =
+            (bar.right() - name_x - if badge_w > 0.0 { badge_w + 6.0 } else { 0.0 }).max(24.0);
         let label = ellipsize(frame, name, fonts.ui_small, name_budget);
         frame.text(
             Font::ui(fonts.ui_small).bold(),
