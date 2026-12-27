@@ -21,8 +21,9 @@ use winc_ade_runtime::{
     ElicitationResponse, EmbeddedIpcHandle, PermissionMode, QuotaBucket, RuntimeClient,
     RuntimeCommand, RuntimeConfig, RuntimeEvent, RuntimeSnapshot, SavedAgentTab, SessionRecord,
     UiPreferences, WorktreeRecord, ade_state_path, backend_from_key,
-    build_bot_context_with_workspaces, default_bots_root, default_discovery_path, ensure_bot_home,
-    format_window_label, probe_agy_quota, probe_codex_quota,
+    build_bot_context_with_workspaces, default_discovery_path, discover_bots_in_root,
+    ensure_bot_home, ensure_bots_root_gitignore, format_window_label, merge_discovered_bots,
+    probe_agy_quota, probe_codex_quota, resolve_bots_root,
 };
 use winc_app::shell::{
     EventFlow, FrameMeta, HostContext, ShellAgentAction, ShellAgentSession, ShellFactory,
@@ -382,21 +383,54 @@ fn bot_entry_from_record(rec: &BotRecord) -> BotEntry {
     }
 }
 
-fn ensure_bot_workspace(rec: &BotRecord) -> BotHomePaths {
-    let root = default_bots_root();
-    ensure_bot_home(&root, rec).unwrap_or_else(|_| {
-        let paths = BotHomePaths::from_record(&root, rec);
+/// Shared startup/refresh path: discover before rebuilding machine-local managed files.
+fn sync_bot_records_from_root(
+    root: &Path,
+    existing: &[BotRecord],
+) -> (Vec<BotRecord>, Vec<String>) {
+    let mut errors = Vec::new();
+    if root.exists()
+        && let Err(err) = ensure_bots_root_gitignore(root)
+    {
+        errors.push(format!("Bot .gitignore: {err}"));
+    }
+    let records = merge_discovered_bots(existing, &discover_bots_in_root(root));
+    for rec in &records {
+        if let Err(err) = ensure_bot_home(root, rec) {
+            errors.push(format!("Bot {}: {err}", rec.id));
+        }
+    }
+    (records, errors)
+}
+
+#[derive(Clone, Copy)]
+enum FolderPurpose {
+    Project,
+    BotWorkspace,
+    BotsRoot,
+}
+
+fn ensure_bot_workspace(root: &Path, rec: &BotRecord) -> BotHomePaths {
+    ensure_bot_home(root, rec).unwrap_or_else(|_| {
+        let paths = BotHomePaths::from_record(root, rec);
         let _ = std::fs::create_dir_all(&paths.home_dir);
         paths
     })
 }
 
 fn bot_session_context(
+    root: &Path,
     rec: &BotRecord,
     snapshot: Option<&RuntimeSnapshot>,
 ) -> Option<String> {
-    let paths = ensure_bot_workspace(rec);
-    build_bot_context_with_workspaces(&paths, &rec.system_prompt, None, rec.memory_enabled, snapshot)
+    let paths = ensure_bot_workspace(root, rec);
+    build_bot_context_with_workspaces(
+        &paths,
+        &rec.system_prompt,
+        None,
+        rec.memory_enabled,
+        snapshot,
+    )
 }
 
 fn open_dir_in_os(dir: &Path) {
@@ -448,7 +482,9 @@ pub struct WincAdeShell {
     bot_home_files_cached_for: Option<String>,
     bot_modal: Option<BotModalDraft>,
     bot_menu: Option<(String, (f32, f32))>,
-    picking_bot_folder: bool,
+    pending_folder: Option<FolderPurpose>,
+    bots_root: Option<PathBuf>,
+    runtime_notices: Vec<String>,
     next_bot_seq: u64,
     wt_input_project: Option<PathBuf>,
     visible_worktrees: BTreeMap<PathBuf, Vec<PathBuf>>,
@@ -579,7 +615,7 @@ impl WincAdeShell {
 
     /// 使用指定的运行时客户端构建外壳（便于注入自定义传输或测试客户端）。
     #[must_use]
-    pub fn with_runtime(wake: ShellWake, runtime: RuntimeClient) -> Self {
+    pub fn with_runtime(wake: ShellWake, mut runtime: RuntimeClient) -> Self {
         let snapshot = runtime.snapshot();
         let selected_project = snapshot
             .ui
@@ -605,9 +641,16 @@ impl WincAdeShell {
         let ipc_enabled = snapshot.ui.ipc_enabled;
         let mut saved_agent_tabs = snapshot.agent_tabs.clone();
         let last_persisted_tabs = saved_agent_tabs.clone();
-        let bot_records = snapshot.bots.clone();
+        let configured_bots_root = snapshot.ui.bots_root.clone();
+        let bots_root = resolve_bots_root(configured_bots_root.as_deref());
+        let (bot_records, mut startup_notices) =
+            sync_bot_records_from_root(&bots_root, &snapshot.bots);
+        if bot_records != snapshot.bots
+            && let Err(err) = runtime.send(RuntimeCommand::SaveBots(bot_records.clone()))
+        {
+            startup_notices.push(err.to_string());
+        }
         // 旧版仅能从专属 Home 目录识别 Bot，外部工作区可能由多个 Bot 和普通线程共用。
-        let bots_root = default_bots_root();
         for bot in &bot_records {
             if bot.workspace_dir.is_none() {
                 let home = BotHomePaths::from_record(&bots_root, bot).home_dir;
@@ -617,9 +660,6 @@ impl WincAdeShell {
                     }
                 }
             }
-        }
-        for rec in &bot_records {
-            let _ = ensure_bot_workspace(rec);
         }
         let bots = bot_records.iter().map(bot_entry_from_record).collect();
         let next_bot_seq = bot_records
@@ -664,7 +704,9 @@ impl WincAdeShell {
             bot_home_files_cached_for: None,
             bot_modal: None,
             bot_menu: None,
-            picking_bot_folder: false,
+            pending_folder: None,
+            bots_root: configured_bots_root,
+            runtime_notices: startup_notices,
             next_bot_seq,
             wt_input_project: None,
             visible_worktrees,
@@ -771,6 +813,7 @@ impl WincAdeShell {
             right_ratio: self.right_ratio,
             diff_open: self.diff_open,
             ipc_enabled: self.ipc_enabled,
+            bots_root: self.bots_root.clone(),
         }
     }
 
@@ -809,6 +852,55 @@ impl WincAdeShell {
                     (tr.h - 4.0).max(0.0),
                 )
             });
+    }
+
+    fn active_bots_root(&self) -> PathBuf {
+        resolve_bots_root(self.bots_root.as_deref())
+    }
+
+    fn sync_bots_from_root(&mut self, notify: bool) {
+        let root = self.active_bots_root();
+        let (records, errors) = sync_bot_records_from_root(&root, &self.bot_records);
+        if records != self.bot_records {
+            self.bot_records = records;
+            self.bots = self
+                .bot_records
+                .iter()
+                .map(|rec| {
+                    let mut entry = bot_entry_from_record(rec);
+                    if let Some(old) = self.bots.iter().find(|old| old.id == rec.id) {
+                        entry.collapsed = old.collapsed;
+                    }
+                    entry
+                })
+                .collect();
+            self.next_bot_seq = self
+                .bot_records
+                .iter()
+                .filter_map(|b| b.id.strip_prefix("bot-")?.parse::<u64>().ok())
+                .max()
+                .unwrap_or(0)
+                + 1;
+            if self.active_bot_id.is_none() {
+                self.active_bot_id = self.bot_records.first().map(|b| b.id.clone());
+            }
+            if let Err(err) = self
+                .runtime
+                .send(RuntimeCommand::SaveBots(self.bot_records.clone()))
+            {
+                self.runtime_notices.push(err.to_string());
+            }
+        }
+        self.refresh_bot_home_files_cache();
+        self.bot_file_preview = None;
+        if notify {
+            self.runtime_notices.push(format!(
+                "已扫描 Bot 共享目录 {}（{} 个 Bot）",
+                root.display(),
+                self.bot_records.len()
+            ));
+        }
+        self.runtime_notices.extend(errors);
     }
 
     fn save_ui_prefs(&mut self) {
@@ -983,10 +1075,10 @@ impl WincAdeShell {
     fn pump_runtime(&mut self, ctx: &mut HostContext<'_>) -> (bool, Vec<String>) {
         let events = self.runtime.drain_events();
         if events.is_empty() {
-            return (false, Vec::new());
+            return (false, std::mem::take(&mut self.runtime_notices));
         }
         let mut redraw = false;
-        let mut notices = Vec::new();
+        let mut notices = std::mem::take(&mut self.runtime_notices);
         let mut refreshed = BTreeSet::new();
         for event in events {
             match event {
@@ -1137,7 +1229,16 @@ impl WincAdeShell {
     fn handle_hit(&mut self, target: HitTarget, ctx: &mut HostContext<'_>) {
         match target {
             HitTarget::AddProject => {
+                self.pending_folder = Some(FolderPurpose::Project);
                 ctx.actions.pick_folder = true;
+            }
+            HitTarget::PickBotsRoot => {
+                self.pending_folder = Some(FolderPurpose::BotsRoot);
+                ctx.actions.pick_folder = true;
+            }
+            HitTarget::RefreshBotsFromRoot => {
+                self.sync_bots_from_root(true);
+                ctx.actions.request_redraw = true;
             }
             HitTarget::NewSession => {
                 let Some(project_root) = self.selected_project.clone() else {
@@ -1202,7 +1303,7 @@ impl WincAdeShell {
                     workspace_dir: None,
                     memory_enabled: true,
                 });
-                self.picking_bot_folder = false;
+                self.pending_folder = None;
                 self.focus = FocusTarget::BotName;
                 ctx.actions.agent_action = Some(ShellAgentAction::Blur);
             }
@@ -1226,7 +1327,7 @@ impl WincAdeShell {
                         workspace_dir: rec.workspace_dir.clone(),
                         memory_enabled: rec.memory_enabled,
                     });
-                    self.picking_bot_folder = false;
+                    self.pending_folder = None;
                     self.focus = FocusTarget::BotName;
                     ctx.actions.agent_action = Some(ShellAgentAction::Blur);
                 }
@@ -1251,7 +1352,7 @@ impl WincAdeShell {
             }
             HitTarget::CloseBotModal => {
                 self.bot_modal = None;
-                self.picking_bot_folder = false;
+                self.pending_folder = None;
                 if matches!(self.focus, FocusTarget::BotName | FocusTarget::BotPrompt) {
                     self.focus = FocusTarget::None;
                 }
@@ -1268,7 +1369,7 @@ impl WincAdeShell {
                 }
             }
             HitTarget::PickBotFolder => {
-                self.picking_bot_folder = true;
+                self.pending_folder = Some(FolderPurpose::BotWorkspace);
                 ctx.actions.pick_folder = true;
             }
             HitTarget::ConfirmCreateBot => {
@@ -1292,15 +1393,14 @@ impl WincAdeShell {
                 let Some(rec) = self.bot_records.iter().find(|b| b.id == bot_id) else {
                     return;
                 };
-                let paths = ensure_bot_workspace(rec);
-                let system_prompt =
-                    build_bot_context_with_workspaces(
-                        &paths,
-                        &rec.system_prompt,
-                        None,
-                        rec.memory_enabled,
-                        Some(&self.snapshot),
-                    );
+                let paths = ensure_bot_workspace(&self.active_bots_root(), rec);
+                let system_prompt = build_bot_context_with_workspaces(
+                    &paths,
+                    &rec.system_prompt,
+                    None,
+                    rec.memory_enabled,
+                    Some(&self.snapshot),
+                );
                 let backend_key = rec.backend.key().to_owned();
                 if let Some(bot) = self.bots.iter_mut().find(|b| b.id == bot_id) {
                     bot.collapsed = false;
@@ -1729,7 +1829,7 @@ impl WincAdeShell {
             HitTarget::OpenBotFolder(bot_id) => {
                 self.bot_menu = None;
                 if let Some(rec) = self.bot_records.iter().find(|b| b.id == bot_id) {
-                    let paths = ensure_bot_workspace(rec);
+                    let paths = ensure_bot_workspace(&self.active_bots_root(), rec);
                     open_dir_in_os(&paths.home_dir);
                 }
             }
@@ -2124,6 +2224,7 @@ impl WincAdeShell {
         } else {
             raw_name
         };
+        let root = self.active_bots_root();
         if let Some(edit_id) = draft.editing_bot_id {
             if let Some(rec) = self.bot_records.iter_mut().find(|b| b.id == edit_id) {
                 rec.name = name;
@@ -2133,7 +2234,7 @@ impl WincAdeShell {
                 rec.workspace_dir = draft.workspace_dir;
                 rec.system_prompt = draft.prompt.text().trim().to_owned();
                 rec.memory_enabled = draft.memory_enabled;
-                let _ = ensure_bot_workspace(rec);
+                let _ = ensure_bot_workspace(&root, rec);
                 let updated = bot_entry_from_record(rec);
                 if let Some(entry) = self.bots.iter_mut().find(|b| b.id == edit_id) {
                     let prev_collapsed = entry.collapsed;
@@ -2141,7 +2242,7 @@ impl WincAdeShell {
                     entry.collapsed = prev_collapsed;
                 }
             }
-            self.picking_bot_folder = false;
+            self.pending_folder = None;
             self.focus = FocusTarget::None;
             let _ = self
                 .runtime
@@ -2168,7 +2269,7 @@ impl WincAdeShell {
         self.bots.push(bot_entry_from_record(&rec));
         self.bot_records.push(rec);
         self.bots_collapsed = false;
-        self.picking_bot_folder = false;
+        self.pending_folder = None;
         self.view = MainView::Session;
         self.focus = FocusTarget::None;
         let _ = self
@@ -2231,7 +2332,7 @@ impl WincAdeShell {
             }
             if self.bot_modal.is_some() {
                 self.bot_modal = None;
-                self.picking_bot_folder = false;
+                self.pending_folder = None;
                 self.focus = FocusTarget::None;
                 ctx.actions.request_redraw = true;
                 return EventFlow::Handled;
@@ -2459,8 +2560,17 @@ impl ShellHost for WincAdeShell {
     }
 
     fn on_folder_picked(&mut self, ctx: &mut HostContext<'_>, path: Option<PathBuf>) {
-        if self.picking_bot_folder {
-            self.picking_bot_folder = false;
+        let purpose = self.pending_folder.take();
+        if matches!(purpose, Some(FolderPurpose::BotsRoot)) {
+            if let Some(path) = path {
+                self.bots_root = Some(path);
+                self.save_ui_prefs();
+                self.sync_bots_from_root(true);
+            }
+            ctx.actions.request_redraw = true;
+            return;
+        }
+        if matches!(purpose, Some(FolderPurpose::BotWorkspace)) {
             if let (Some(picked), Some(modal)) = (path, self.bot_modal.as_mut()) {
                 modal.workspace_dir = Some(picked);
             }
@@ -2686,7 +2796,8 @@ impl ShellHost for WincAdeShell {
         self.bot_records
             .iter()
             .filter_map(|rec| {
-                let context = bot_session_context(rec, Some(&self.snapshot))?;
+                let context =
+                    bot_session_context(&self.active_bots_root(), rec, Some(&self.snapshot))?;
                 let description = {
                     let trimmed = rec.system_prompt.trim();
                     if trimmed.is_empty() {
@@ -2989,7 +3100,7 @@ impl WincAdeShell {
         if let Some(id) = self.active_bot_id.clone()
             && let Some(rec) = self.bot_records.iter().find(|b| b.id == id)
         {
-            let root = default_bots_root();
+            let root = self.active_bots_root();
             let paths = BotHomePaths::from_record(&root, rec);
             self.bot_home_files_cache = collect_bot_home_files(&paths);
             self.bot_home_files_cached_for = Some(id);
@@ -3521,6 +3632,59 @@ fn sync_auto_expanded_worktrees(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_bots_from_root_discovers_and_rebuilds_without_overwriting_local_workspace() {
+        let root = std::env::temp_dir().join(format!(
+            "ade-bots-sync-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("bot-1")).unwrap();
+        std::fs::create_dir_all(root.join("bot-2")).unwrap();
+        let raw = r#"{"id":"bot-1","name":"Shared","agent":"codex","workingDir":"missing-shared-workspace"}"#;
+        std::fs::write(root.join("bot-1/bot.json"), raw).unwrap();
+        std::fs::write(root.join("bot-2/bot.json"), r#"{"id":"bot-2","name":"New","agent":"codex","workingDir":"missing-other-machine-workspace"}"#).unwrap();
+        let mut local = winc_ade_runtime::parse_bot_json(raw).unwrap();
+        let local_workspace = root.join("local-workspace");
+        local.workspace_dir = Some(local_workspace.clone());
+        let (records, errors) = sync_bot_records_from_root(&root, &[local]);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records
+                .iter()
+                .find(|b| b.id == "bot-1")
+                .unwrap()
+                .workspace_dir
+                .as_ref(),
+            Some(&local_workspace)
+        );
+        assert!(
+            records
+                .iter()
+                .find(|b| b.id == "bot-2")
+                .unwrap()
+                .workspace_dir
+                .is_none()
+        );
+        assert!(root.join(".gitignore").is_file());
+        for rec in &records {
+            let paths = BotHomePaths::from_record(&root, rec);
+            assert!(paths.agents_md.is_file());
+            assert!(paths.claude_md.is_file());
+            assert!(paths.home_dir.join(".agents/skills").exists());
+            assert!(paths.home_dir.join(".claude/skills").exists());
+        }
+        assert_eq!(sync_bot_records_from_root(&root, &records).0, records);
+        let absent = root.join("absent");
+        assert!(sync_bot_records_from_root(&absent, &[]).0.is_empty());
+        assert!(!absent.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn test_wt(path: &str, branch: &str) -> WorktreeRecord {
         WorktreeRecord {

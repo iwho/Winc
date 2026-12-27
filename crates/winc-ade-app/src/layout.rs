@@ -167,6 +167,10 @@ pub enum HitTarget {
     ToggleBotsSection,
     /// 打开新建 Bot 弹窗（如「小秘书」）。
     AddBot,
+    /// 选择 Bot 共享目录。
+    PickBotsRoot,
+    /// 重新扫描共享目录中的 bot.json。
+    RefreshBotsFromRoot,
     /// 关闭新建 Bot 弹窗。
     CloseBotModal,
     /// 聚焦新建 Bot 弹窗中的名称输入框。

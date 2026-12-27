@@ -828,7 +828,7 @@ fn draw_nav_card(
 
     // 2. Bots 分区（收起时隐藏列表与操作按钮，同行显示 `>` 胶囊与 Bot 圆形缩略头像，点头像直达主会话）
     let bots_hdr = Rect::new(list.x + pad, y, inner_w, 26.0);
-    if bots_hdr.bottom() >= list.y && bots_hdr.y <= list.bottom() {
+    if bots_hdr.bottom() + 24.0 >= list.y && bots_hdr.y <= list.bottom() {
         let title_w = frame.measure(Font::ui(fonts.ui_small).bold(), "Bots") + 6.0;
         let hdr_hovered = bots_hdr.contains(state.hover.0, state.hover.1);
         frame.text(
@@ -958,9 +958,31 @@ fn draw_nav_card(
                 });
             }
             push_hit(out, search_btn, list, HitTarget::ToggleSearch);
+            for (offset, label, target) in [
+                (0.0, "共享目录", HitTarget::PickBotsRoot),
+                (60.0, "刷新", HitTarget::RefreshBotsFromRoot),
+            ] {
+                let button = Rect::new(
+                    bots_hdr.x + offset,
+                    bots_hdr.bottom() + 2.0,
+                    if offset == 0.0 { 54.0 } else { 34.0 },
+                    20.0,
+                );
+                if button.contains(state.hover.0, state.hover.1) {
+                    frame.rect_clipped(button, RADIUS_ROW - 1.0, p.hover, list);
+                }
+                frame.text(
+                    Font::ui(fonts.ui_small),
+                    (button.x + 3.0, fonts.ui_baseline(button, fonts.ui_small)),
+                    label,
+                    p.text_muted,
+                    list,
+                );
+                push_hit(out, button, list, target);
+            }
         }
     }
-    y += 30.0;
+    y += if state.bots_collapsed { 30.0 } else { 54.0 };
 
     if !state.bots_collapsed {
         if state.bots.is_empty() {
