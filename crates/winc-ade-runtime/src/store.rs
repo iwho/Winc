@@ -534,6 +534,8 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
             bots_repo_url: u
                 .get("botsRepoUrl")
                 .and_then(Json::as_str)
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
                 .map(str::to_owned),
             bots_auto_sync: u
                 .get("botsAutoSync")
@@ -1000,7 +1002,12 @@ mod tests {
         state.ui.bots_repo_url = Some("https://example.com/bots.git".into());
         state.ui.bots_auto_sync = false;
         assert_eq!(decode_state(&encode_state(&state)).unwrap().ui, state.ui);
-        for raw in [r#"{"version":1}"#, r#"{"version":1,"ui":{}}"#] {
+        for raw in [
+            r#"{"version":1}"#,
+            r#"{"version":1,"ui":{}}"#,
+            r#"{"version":1,"ui":{"botsRepoUrl":""}}"#,
+            r#"{"version":1,"ui":{"botsRepoUrl":"   "}}"#,
+        ] {
             let ui = decode_state(&Json::parse(raw).unwrap()).unwrap().ui;
             assert!(ui.bots_auto_sync);
             assert_eq!(ui.bots_repo_url, None);

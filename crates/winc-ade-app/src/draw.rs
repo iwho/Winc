@@ -4525,7 +4525,7 @@ fn draw_bot_sync_modal(
         fonts,
         input,
         modal.url,
-        "https://? / git@? / file://?",
+        "https://... / git@... / file://...",
         focused,
         if focused { state.ime_preedit } else { None },
         card,
@@ -4589,18 +4589,15 @@ fn draw_bot_sync_modal(
             })
     };
     // Wrap diagnostics so long Git messages remain readable inside the card.
-    for (i, line) in status
-        .chars()
-        .collect::<Vec<_>>()
-        .chunks(((w - 36.0) / fonts.ui_small).max(12.0) as usize)
+    for (i, text) in wrap_lines(frame, status, fonts.ui_small, (w - 36.0).max(1.0))
+        .iter()
         .take(3)
         .enumerate()
     {
-        let text: String = line.iter().collect();
         frame.text(
             Font::ui(fonts.ui_small),
             (x, y + 218.0 + i as f32 * 16.0),
-            &text,
+            text,
             p.text_muted,
             card,
         );

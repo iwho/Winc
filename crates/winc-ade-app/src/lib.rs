@@ -350,19 +350,9 @@ impl BotSyncModalDraft {
         if self.url.text().trim().is_empty() {
             return Ok(None);
         }
-        let raw = self.url.text().trim();
-        if let Some((scheme, rest)) = raw.split_once("://") {
-            let authority = rest.split('/').next().unwrap_or_default();
-            let userinfo = authority.rsplit_once('@').map(|(user, _)| user);
-            if userinfo.is_some_and(|user| scheme != "ssh" || user.contains(':'))
-                || raw.contains(['?', '#'])
-            {
-                return Err("请勿在仓库地址中包含 Token 或密码，请使用系统 Git 凭据管理器".into());
-            }
-        }
         normalize_repo_url(self.url.text())
             .map(Some)
-            .ok_or_else(|| "仓库地址格式无效，请使用 https://、git@ 或 file:// 地址".to_owned())
+            .ok_or_else(|| "仓库地址无效，请使用不含凭据、查询参数或片段的 https://、git@ 或 file:// 地址".to_owned())
     }
 }
 
@@ -2738,8 +2728,10 @@ impl WincAdeShell {
         } else {
             raw_name
         };
-        self.bot_sync_dirty = true;
-        let _ = self.bot_sync_timer.send(Duration::from_secs(5));
+        if self.bots_repo_url.is_some() && self.bots_auto_sync {
+            self.bot_sync_dirty = true;
+            let _ = self.bot_sync_timer.send(Duration::from_secs(5));
+        }
         let root = self.active_bots_root();
         if let Some(edit_id) = draft.editing_bot_id {
             if let Some(rec) = self.bot_records.iter_mut().find(|b| b.id == edit_id) {
