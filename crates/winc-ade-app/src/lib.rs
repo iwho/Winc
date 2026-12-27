@@ -18,12 +18,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use cpui_render::{Frame, Rect};
 use winc_ade_runtime::{
     AgentQuotaSnapshot, Backend, BotHomePaths, BotItemRecord, BotItemStatus, BotRecord,
-    ElicitationResponse, EmbeddedIpcHandle, PermissionMode, QuotaBucket, RuntimeClient,
-    RuntimeCommand, RuntimeConfig, RuntimeEvent, RuntimeSnapshot, SavedAgentTab, SessionRecord,
-    UiPreferences, WorktreeRecord, ade_state_path, backend_from_key,
+    BotSyncError, BotSyncOutcome, ElicitationResponse, EmbeddedIpcHandle, PermissionMode,
+    QuotaBucket, RuntimeClient, RuntimeCommand, RuntimeConfig, RuntimeEvent, RuntimeSnapshot,
+    SavedAgentTab, SessionRecord, UiPreferences, WorktreeRecord, ade_state_path, backend_from_key,
     build_bot_context_with_workspaces, default_discovery_path, discover_bots_in_root,
     ensure_bot_home, ensure_bots_root_gitignore, format_window_label, merge_discovered_bots,
-    probe_agy_quota, probe_codex_quota, resolve_bots_root,
+    normalize_repo_url, probe_agy_quota, probe_codex_quota, resolve_bots_root, sync_bots_repo,
 };
 use winc_app::shell::{
     EventFlow, FrameMeta, HostContext, ShellAgentAction, ShellAgentSession, ShellFactory,
@@ -286,6 +286,79 @@ pub fn shell_factory() -> ShellFactory {
     Box::new(|wake| Box::new(WincAdeShell::new(wake)))
 }
 
+#[derive(Clone)]
+enum AppWake {
+    Host(ShellWake),
+    #[cfg(test)]
+    Noop,
+}
+impl AppWake {
+    fn wake(&self) {
+        match self {
+            Self::Host(wake) => wake.wake(),
+            #[cfg(test)]
+            Self::Noop => {}
+        }
+    }
+}
+
+struct BotSyncResult {
+    root: PathBuf,
+    url: String,
+    result: Result<BotSyncOutcome, BotSyncError>,
+}
+
+struct BotSyncModalDraft {
+    url: TextField,
+    root: Option<PathBuf>,
+    auto_sync: bool,
+    error: Option<String>,
+}
+
+impl BotSyncModalDraft {
+    fn validated_url(&self) -> Result<Option<String>, String> {
+        if self.url.text().trim().is_empty() {
+            return Ok(None);
+        }
+        let raw = self.url.text().trim();
+        if let Some((scheme, rest)) = raw.split_once("://") {
+            let authority = rest.split('/').next().unwrap_or_default();
+            let userinfo = authority.rsplit_once('@').map(|(user, _)| user);
+            if userinfo.is_some_and(|user| scheme != "ssh" || user.contains(':'))
+                || raw.contains(['?', '#'])
+            {
+                return Err("请勿在仓库地址中包含 Token 或密码，请使用系统 Git 凭据管理器".into());
+            }
+        }
+        normalize_repo_url(self.url.text())
+            .map(Some)
+            .ok_or_else(|| "仓库地址格式无效，请使用 https://、git@ 或 file:// 地址".to_owned())
+    }
+}
+
+fn format_bot_sync_error(err: &BotSyncError) -> String {
+    match err {
+        BotSyncError::InvalidUrl(_) => "仓库地址无效，请检查 Git 仓库地址格式".to_owned(),
+        BotSyncError::DirectoryNotEmptyNotRepo => {
+            "本地目录非空且不是 Git 仓库，请选择空目录或手动初始化仓库".to_owned()
+        }
+        BotSyncError::RemoteMismatch { current, expected } => {
+            format!(
+                "仓库绑定不一致：当前 origin 为 {current}，配置为 {expected}。请检查目录或仓库地址"
+            )
+        }
+        BotSyncError::SensitiveContent { path, reason } => {
+            format!("检测到敏感内容，已停止推送：{path}（{reason}）。请移除敏感信息后重试")
+        }
+        BotSyncError::Conflict(detail) => {
+            format!("同步发生冲突，请在本地仓库手动解决后重试：{detail}")
+        }
+        BotSyncError::GitFailed { op, detail } => {
+            format!("Git 同步失败（{op}）：{detail}。请检查 Git、网络和系统凭据配置")
+        }
+    }
+}
+
 struct BotModalDraft {
     editing_bot_id: Option<String>,
     name: TextField,
@@ -450,7 +523,7 @@ fn open_dir_in_os(dir: &Path) {
 
 /// ADE 主窗口外壳状态。
 pub struct WincAdeShell {
-    wake: ShellWake,
+    wake: AppWake,
     runtime: RuntimeClient,
     snapshot: RuntimeSnapshot,
     view: MainView,
@@ -484,6 +557,16 @@ pub struct WincAdeShell {
     bot_menu: Option<(String, (f32, f32))>,
     pending_folder: Option<FolderPurpose>,
     bots_root: Option<PathBuf>,
+    bots_repo_url: Option<String>,
+    bots_auto_sync: bool,
+    bot_sync_modal: Option<BotSyncModalDraft>,
+    bot_sync_status: Option<String>,
+    bot_sync_in_flight: bool,
+    bot_sync_tx: mpsc::Sender<BotSyncResult>,
+    bot_sync_rx: mpsc::Receiver<BotSyncResult>,
+    bot_sync_last_started: Option<Instant>,
+    bot_sync_dirty: bool,
+    bot_sync_timer: mpsc::Sender<Duration>,
     runtime_notices: Vec<String>,
     next_bot_seq: u64,
     wt_input_project: Option<PathBuf>,
@@ -621,8 +704,20 @@ impl WincAdeShell {
 
     /// 使用指定的运行时客户端构建外壳（便于注入自定义传输或测试客户端）。
     #[must_use]
-    pub fn with_runtime(wake: ShellWake, mut runtime: RuntimeClient) -> Self {
+    pub fn with_runtime(wake: ShellWake, runtime: RuntimeClient) -> Self {
+        Self::with_runtime_wake(AppWake::Host(wake), runtime)
+    }
+
+    fn with_runtime_wake(wake: AppWake, runtime: RuntimeClient) -> Self {
         let snapshot = runtime.snapshot();
+        Self::with_runtime_snapshot(wake, runtime, snapshot)
+    }
+
+    fn with_runtime_snapshot(
+        wake: AppWake,
+        mut runtime: RuntimeClient,
+        snapshot: RuntimeSnapshot,
+    ) -> Self {
         let selected_project = snapshot
             .ui
             .selected_project
@@ -649,8 +744,15 @@ impl WincAdeShell {
         let last_persisted_tabs = saved_agent_tabs.clone();
         let configured_bots_root = snapshot.ui.bots_root.clone();
         let bots_root = resolve_bots_root(configured_bots_root.as_deref());
-        let (bot_records, mut startup_notices) =
-            sync_bot_records_from_root(&bots_root, &snapshot.bots);
+        // Do not populate an empty clone destination before the background bind.
+        let (bot_records, mut startup_notices) = if snapshot.ui.bots_repo_url.is_some() {
+            (
+                merge_discovered_bots(&snapshot.bots, &discover_bots_in_root(&bots_root)),
+                Vec::new(),
+            )
+        } else {
+            sync_bot_records_from_root(&bots_root, &snapshot.bots)
+        };
         if bot_records != snapshot.bots
             && let Err(err) = runtime.send(RuntimeCommand::SaveBots(bot_records.clone()))
         {
@@ -676,6 +778,35 @@ impl WincAdeShell {
             + 1;
         let (agy_probe_tx, agy_probe_rx) = mpsc::channel();
         let (codex_probe_tx, codex_probe_rx) = mpsc::channel();
+        let (bot_sync_tx, bot_sync_rx) = mpsc::channel();
+        // A single cancellable timer per shell; dropping the sender ends its worker.
+        let (bot_sync_timer, timer_rx) = mpsc::channel();
+        let timer_wake = wake.clone();
+        let timer_error = std::thread::Builder::new()
+            .name("bot-sync-timer".into())
+            .spawn(move || {
+                let mut delay = Duration::from_secs(300);
+                loop {
+                    match timer_rx.recv_timeout(delay) {
+                        Ok(next) => delay = next,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            timer_wake.wake();
+                            delay = Duration::from_secs(300);
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+            .err();
+        if let Some(error) = timer_error {
+            startup_notices.push(format!("无法启动 Bot 自动同步定时器：{error}"));
+        }
+        let bots_repo_url = snapshot
+            .ui
+            .bots_repo_url
+            .clone()
+            .filter(|url| !url.trim().is_empty());
+        let bots_auto_sync = snapshot.ui.bots_auto_sync;
         let active_bot_id = bot_records.first().map(|b| b.id.clone());
         Self {
             wake,
@@ -712,6 +843,16 @@ impl WincAdeShell {
             bot_menu: None,
             pending_folder: None,
             bots_root: configured_bots_root,
+            bots_repo_url,
+            bots_auto_sync,
+            bot_sync_modal: None,
+            bot_sync_status: None,
+            bot_sync_in_flight: false,
+            bot_sync_tx,
+            bot_sync_rx,
+            bot_sync_last_started: None,
+            bot_sync_dirty: false,
+            bot_sync_timer,
             runtime_notices: startup_notices,
             next_bot_seq,
             wt_input_project: None,
@@ -814,6 +955,141 @@ impl WincAdeShell {
         }
     }
 
+    // Keep picker dispatch independent of HostContext so cancellation and late replies are testable.
+    fn accept_bots_folder(&mut self, path: Option<&Path>) -> bool {
+        if !matches!(self.pending_folder, Some(FolderPurpose::BotsRoot)) {
+            return false;
+        }
+        self.pending_folder = None;
+        if let (Some(draft), Some(path)) = (self.bot_sync_modal.as_mut(), path) {
+            draft.root = Some(path.to_owned());
+        }
+        true
+    }
+
+    fn save_bot_sync_modal(&mut self) {
+        if self.bot_sync_in_flight {
+            return;
+        }
+        let Some(draft) = self.bot_sync_modal.as_mut() else {
+            return;
+        };
+        let url = match draft.validated_url() {
+            Ok(url) => url,
+            Err(error) => {
+                draft.error = Some(error);
+                return;
+            }
+        };
+        self.bots_root = draft.root.clone();
+        self.bots_repo_url = url;
+        self.bots_auto_sync = draft.auto_sync;
+        self.save_ui_prefs();
+        self.bot_sync_modal = None;
+        self.pending_folder = None;
+        self.focus = FocusTarget::None;
+        self.ime_preedit = None;
+        if self.bots_repo_url.is_some() {
+            self.start_bot_sync();
+        } else {
+            self.bot_sync_status = Some("本地共享目录模式".to_owned());
+            self.sync_bots_from_root(true);
+        }
+    }
+
+    fn start_bot_sync(&mut self) {
+        if self.bot_sync_in_flight {
+            return;
+        }
+        let Some(url) = self.bots_repo_url.clone() else {
+            return;
+        };
+        let root = self.active_bots_root();
+        let auto_push = self.bots_auto_sync;
+        let tx = self.bot_sync_tx.clone();
+        let wake = self.wake.clone();
+        self.bot_sync_in_flight = true;
+        self.bot_sync_dirty = false;
+        self.bot_sync_last_started = Some(Instant::now());
+        self.bot_sync_status = Some("同步中...".to_owned());
+        let spawned = std::thread::Builder::new()
+            .name("bot-github-sync".into())
+            .spawn(move || {
+                let result =
+                    std::panic::catch_unwind(|| sync_bots_repo(&root, &url, auto_push, None))
+                        .unwrap_or_else(|_| {
+                            Err(BotSyncError::GitFailed {
+                                op: "sync",
+                                detail: "后台同步线程异常退出".into(),
+                            })
+                        });
+                let _ = tx.send(BotSyncResult { root, url, result });
+                wake.wake();
+            });
+        if let Err(error) = spawned {
+            self.bot_sync_in_flight = false;
+            let message = format!("无法启动 Bot 后台同步：{error}");
+            self.bot_sync_status = Some(message.clone());
+            self.runtime_notices.push(message);
+        }
+    }
+
+    fn maybe_auto_sync_bots(&mut self) {
+        if !self.bots_auto_sync || !self.runtime_ready() || self.bot_sync_in_flight {
+            return;
+        }
+        let interval = if self.bot_sync_dirty { 5 } else { 300 };
+        if self
+            .bot_sync_last_started
+            .is_none_or(|last| last.elapsed() >= Duration::from_secs(interval))
+        {
+            self.start_bot_sync();
+        }
+    }
+
+    fn drain_bot_sync(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(completed) = self.bot_sync_rx.try_recv() {
+            changed = true;
+            self.bot_sync_in_flight = false;
+            if self.bot_sync_dirty {
+                let _ = self.bot_sync_timer.send(Duration::from_secs(5));
+            }
+            let message = match completed.result {
+                Ok(outcome) => {
+                    if completed.root == self.active_bots_root()
+                        && self.bots_repo_url.as_deref() == Some(completed.url.as_str())
+                    {
+                        self.sync_bots_from_root(false);
+                    }
+                    format!(
+                        "Bot 同步完成：{}{}{}{}",
+                        if outcome.cloned {
+                            "已绑定仓库；"
+                        } else {
+                            ""
+                        },
+                        if outcome.pulled { "已拉取；" } else { "" },
+                        if outcome.committed {
+                            "已提交；"
+                        } else {
+                            ""
+                        },
+                        if outcome.pushed {
+                            "已推送"
+                        } else {
+                            "已刷新"
+                        }
+                    )
+                }
+                Err(error) => format_bot_sync_error(&error),
+            };
+            self.bot_sync_status = Some(message.clone());
+            self.runtime_notices.push(message);
+        }
+        changed
+    }
+
     fn current_ui_prefs(&self) -> UiPreferences {
         UiPreferences {
             selected_project: self.selected_project.clone(),
@@ -823,6 +1099,8 @@ impl WincAdeShell {
             diff_open: self.diff_open,
             ipc_enabled: self.ipc_enabled,
             bots_root: self.bots_root.clone(),
+            bots_repo_url: self.bots_repo_url.clone(),
+            bots_auto_sync: self.bots_auto_sync,
         }
     }
 
@@ -914,6 +1192,7 @@ impl WincAdeShell {
 
     fn save_ui_prefs(&mut self) {
         let prefs = self.current_ui_prefs();
+        self.snapshot.ui = prefs.clone();
         let _ = self.runtime.send(RuntimeCommand::SaveUiPreferences(prefs));
     }
 
@@ -1301,11 +1580,46 @@ impl WincAdeShell {
                 ctx.actions.pick_folder = true;
             }
             HitTarget::PickBotsRoot => {
+                let mut url = TextField::default();
+                url.set_text(self.bots_repo_url.as_deref().unwrap_or(""));
+                self.bot_sync_modal = Some(BotSyncModalDraft {
+                    url,
+                    root: self.bots_root.clone(),
+                    auto_sync: self.bots_auto_sync,
+                    error: None,
+                });
+                self.focus = FocusTarget::BotSyncUrl;
+                self.ime_preedit = None;
+                ctx.actions.agent_action = Some(ShellAgentAction::Blur);
+            }
+            HitTarget::BotSyncUrlInput => self.focus = FocusTarget::BotSyncUrl,
+            HitTarget::BotSyncPickFolder => {
                 self.pending_folder = Some(FolderPurpose::BotsRoot);
                 ctx.actions.pick_folder = true;
             }
+            HitTarget::BotSyncUseDefaultFolder => {
+                if let Some(m) = self.bot_sync_modal.as_mut() {
+                    m.root = None;
+                }
+            }
+            HitTarget::BotSyncToggleAuto => {
+                if let Some(m) = self.bot_sync_modal.as_mut() {
+                    m.auto_sync = !m.auto_sync;
+                }
+            }
+            HitTarget::BotSyncSave => self.save_bot_sync_modal(),
+            HitTarget::BotSyncCancel => {
+                self.bot_sync_modal = None;
+                self.pending_folder = None;
+                self.focus = FocusTarget::None;
+                self.ime_preedit = None;
+            }
             HitTarget::RefreshBotsFromRoot => {
-                self.sync_bots_from_root(true);
+                if self.bots_repo_url.is_some() && self.bots_auto_sync {
+                    self.start_bot_sync();
+                } else if !self.bot_sync_in_flight {
+                    self.sync_bots_from_root(true);
+                }
                 ctx.actions.request_redraw = true;
             }
             HitTarget::NewSession => {
@@ -2295,6 +2609,8 @@ impl WincAdeShell {
         } else {
             raw_name
         };
+        self.bot_sync_dirty = true;
+        let _ = self.bot_sync_timer.send(Duration::from_secs(5));
         let root = self.active_bots_root();
         if let Some(edit_id) = draft.editing_bot_id {
             if let Some(rec) = self.bot_records.iter_mut().find(|b| b.id == edit_id) {
@@ -2355,6 +2671,7 @@ impl WincAdeShell {
             FocusTarget::Search => Some(&mut self.search),
             FocusTarget::Composer => Some(&mut self.composer),
             FocusTarget::WorktreeBranch => Some(&mut self.wt_branch),
+            FocusTarget::BotSyncUrl => self.bot_sync_modal.as_mut().map(|m| &mut m.url),
             FocusTarget::BotName => self.bot_modal.as_mut().map(|m| &mut m.name),
             FocusTarget::BotPrompt => self.bot_modal.as_mut().map(|m| &mut m.prompt),
             FocusTarget::None => None,
@@ -2367,7 +2684,26 @@ impl WincAdeShell {
         ctx: &mut HostContext<'_>,
     ) -> EventFlow {
         if event.state != ElementState::Pressed {
-            return EventFlow::PassToHost;
+            return if self.bot_sync_modal.is_some() {
+                EventFlow::Handled
+            } else {
+                EventFlow::PassToHost
+            };
+        }
+        if self.bot_sync_modal.is_some() {
+            match event.logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    self.handle_hit(HitTarget::BotSyncCancel, ctx);
+                    ctx.actions.request_redraw = true;
+                    return EventFlow::Handled;
+                }
+                Key::Named(NamedKey::Enter) => {
+                    self.save_bot_sync_modal();
+                    ctx.actions.request_redraw = true;
+                    return EventFlow::Handled;
+                }
+                _ => {}
+            }
         }
         let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
         let shift = self.modifiers.shift_key();
@@ -2538,7 +2874,11 @@ impl WincAdeShell {
             return EventFlow::Handled;
         }
 
-        EventFlow::PassToHost
+        if self.bot_sync_modal.is_some() {
+            EventFlow::Handled
+        } else {
+            EventFlow::PassToHost
+        }
     }
 
     fn handle_wheel(&mut self, delta: MouseScrollDelta, ctx: &mut HostContext<'_>) {
@@ -2567,6 +2907,7 @@ impl WincAdeShell {
 
 impl ShellHost for WincAdeShell {
     fn on_resumed(&mut self, ctx: &mut HostContext<'_>) {
+        self.maybe_auto_sync_bots();
         self.scale_factor = ctx.scale_factor;
         self.last_frame_bg = ctx.palette.frame_bg;
         let (_redraw, notices) = self.pump_runtime(ctx);
@@ -2598,7 +2939,15 @@ impl ShellHost for WincAdeShell {
     }
 
     fn on_wake(&mut self, ctx: &mut HostContext<'_>) {
+        let sync_changed = self.drain_bot_sync();
         let (mut redraw, notices) = self.pump_runtime(ctx);
+        redraw |= sync_changed;
+        let previous_status = self.bot_sync_status.clone();
+        self.maybe_auto_sync_bots();
+        redraw |= previous_status != self.bot_sync_status;
+        ctx.actions
+            .notices
+            .extend(std::mem::take(&mut self.runtime_notices));
         if self.drain_agy_quota_probe() {
             redraw = true;
         }
@@ -2631,16 +2980,11 @@ impl ShellHost for WincAdeShell {
     }
 
     fn on_folder_picked(&mut self, ctx: &mut HostContext<'_>, path: Option<PathBuf>) {
-        let purpose = self.pending_folder.take();
-        if matches!(purpose, Some(FolderPurpose::BotsRoot)) {
-            if let Some(path) = path {
-                self.bots_root = Some(path);
-                self.save_ui_prefs();
-                self.sync_bots_from_root(true);
-            }
+        if self.accept_bots_folder(path.as_deref()) {
             ctx.actions.request_redraw = true;
             return;
         }
+        let purpose = self.pending_folder.take();
         if matches!(purpose, Some(FolderPurpose::BotWorkspace)) {
             if let (Some(picked), Some(modal)) = (path, self.bot_modal.as_mut()) {
                 modal.workspace_dir = Some(picked);
@@ -2684,6 +3028,38 @@ impl ShellHost for WincAdeShell {
 
     fn on_window_event(&mut self, ctx: &mut HostContext<'_>, event: &WindowEvent) -> EventFlow {
         self.scale_factor = ctx.scale_factor;
+        if self.bot_sync_modal.is_some() {
+            match event {
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    if let Some(target) =
+                        layout::hit_test(&self.last_hits, self.hover.0, self.hover.1)
+                    {
+                        if matches!(
+                            target,
+                            HitTarget::BotSyncUrlInput
+                                | HitTarget::BotSyncPickFolder
+                                | HitTarget::BotSyncUseDefaultFolder
+                                | HitTarget::BotSyncToggleAuto
+                                | HitTarget::BotSyncSave
+                                | HitTarget::BotSyncCancel
+                                | HitTarget::ClosePopovers
+                        ) {
+                            self.handle_hit(target, ctx);
+                            ctx.actions.request_redraw = true;
+                        }
+                    }
+                    return EventFlow::Handled;
+                }
+                WindowEvent::MouseWheel { .. } | WindowEvent::MouseInput { .. } => {
+                    return EventFlow::Handled;
+                }
+                _ => {}
+            }
+        }
         match event {
             WindowEvent::ModifiersChanged(mods) => {
                 self.modifiers = mods.state();
@@ -2936,17 +3312,20 @@ impl ShellHost for WincAdeShell {
         self.scale_factor = ctx.scale_factor;
         self.last_frame_bg = ctx.palette.frame_bg;
         self.last_git_panel_cut = ctx.git.panel_cut;
+        self.drain_bot_sync();
+        self.maybe_auto_sync_bots();
         let _ = self.drain_agy_quota_probe();
         let _ = self.drain_codex_quota_probe();
         self.maybe_spawn_agy_quota_probe(ctx.agent_sessions, false);
         self.maybe_spawn_codex_quota_probe(ctx.agent_quotas, false);
         let client_order = Backend::ordered(ctx.agent_client_order);
-        let next_quotas = self.build_connected_quotas(ctx.agent_sessions, ctx.agent_quotas, client_order);
+        let next_quotas =
+            self.build_connected_quotas(ctx.agent_sessions, ctx.agent_quotas, client_order);
         if next_quotas != self.last_quota_snapshots {
             self.last_quota_snapshots = next_quotas;
-            let _ = self
-                .runtime
-                .send(RuntimeCommand::ReportAgentQuotas(self.last_quota_snapshots.clone()));
+            let _ = self.runtime.send(RuntimeCommand::ReportAgentQuotas(
+                self.last_quota_snapshots.clone(),
+            ));
         }
 
         self.sync_agent_tabs(ctx.agent_sessions);
@@ -3065,6 +3444,16 @@ impl ShellHost for WincAdeShell {
                 .as_ref()
                 .map(|(repo, wt)| (repo.as_path(), wt.as_path())),
             client_picker_open: self.client_picker_open,
+            bot_sync_modal: self
+                .bot_sync_modal
+                .as_ref()
+                .map(|m| draw::BotSyncModalState {
+                    url: &m.url,
+                    root: m.root.as_deref(),
+                    auto_sync: m.auto_sync,
+                    status: m.error.as_deref().or(self.bot_sync_status.as_deref()),
+                    in_flight: self.bot_sync_in_flight,
+                }),
             bot_modal: self.bot_modal.as_ref().map(|m| BotModalState {
                 editing: m.editing_bot_id.is_some(),
                 name: &m.name,
@@ -3794,8 +4183,11 @@ fn sync_auto_expanded_worktrees(
         .filter(|s| s.bot_id.is_none() && (s.running || s.waiting))
         .map(|s| s.worktree.as_path())
         .collect();
-    auto_expanded_running
-        .retain(|wt| active_worktrees.iter().any(|active| draw::same_path(wt, active)));
+    auto_expanded_running.retain(|wt| {
+        active_worktrees
+            .iter()
+            .any(|active| draw::same_path(wt, active))
+    });
     for wt in active_worktrees {
         if !auto_expanded_running
             .iter()
@@ -3815,6 +4207,221 @@ fn sync_auto_expanded_worktrees(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sync_test_shell() -> WincAdeShell {
+        let root = std::env::temp_dir().join(format!(
+            "ade-sync-ui-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut snapshot = RuntimeSnapshot::default();
+        snapshot.ui.bots_root = Some(root);
+        snapshot.ui.bots_repo_url = Some("https://example.com/bots.git".into());
+        snapshot.ui.bots_auto_sync = false;
+        WincAdeShell::with_runtime_snapshot(AppWake::Noop, RuntimeClient::new(), snapshot)
+    }
+
+    fn sync_draft(raw: &str) -> BotSyncModalDraft {
+        let mut url = TextField::default();
+        url.set_text(raw);
+        BotSyncModalDraft {
+            url,
+            root: None,
+            auto_sync: false,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn bot_sync_errors_have_actionable_chinese_messages() {
+        for (error, expected) in [
+            (BotSyncError::InvalidUrl("-bad".into()), "仓库地址无效"),
+            (BotSyncError::DirectoryNotEmptyNotRepo, "目录非空"),
+            (
+                BotSyncError::RemoteMismatch {
+                    current: "old".into(),
+                    expected: "new".into(),
+                },
+                "仓库绑定不一致",
+            ),
+            (
+                BotSyncError::SensitiveContent {
+                    path: "secret.txt".into(),
+                    reason: "token".into(),
+                },
+                "敏感内容",
+            ),
+            (BotSyncError::Conflict("rebase".into()), "手动解决"),
+            (
+                BotSyncError::GitFailed {
+                    op: "pull",
+                    detail: "offline".into(),
+                },
+                "系统凭据",
+            ),
+        ] {
+            let message = format_bot_sync_error(&error);
+            assert!(message.contains(expected), "{message}");
+            assert!(!message.contains("BotSyncError"));
+        }
+        assert!(
+            format_bot_sync_error(&BotSyncError::SensitiveContent {
+                path: "secret.txt".into(),
+                reason: "token".into()
+            })
+            .contains("secret.txt")
+        );
+    }
+
+    #[test]
+    fn bot_sync_draft_validates_and_normalizes_urls() {
+        assert_eq!(sync_draft("   ").validated_url(), Ok(None));
+        for raw in [
+            "-bad",
+            "ftp://example.com/bots",
+            "https://",
+            "https://token@example.com/bots.git",
+            "ssh://git:password@example.com/bots.git",
+            "https://example.com/bots.git?token=secret",
+        ] {
+            assert!(sync_draft(raw).validated_url().is_err(), "{raw}");
+        }
+        for raw in [
+            "https://example.com/bots.git",
+            "git@example.com:bots.git",
+            "file:///tmp/bots.git",
+        ] {
+            assert_eq!(
+                sync_draft(&format!("  {raw}  ")).validated_url(),
+                Ok(Some(raw.into()))
+            );
+        }
+        let mut shell = sync_test_shell();
+        let before = shell.current_ui_prefs();
+        shell.bot_sync_modal = Some(sync_draft("-bad"));
+        shell.save_bot_sync_modal();
+        assert!(shell.bot_sync_modal.as_ref().unwrap().error.is_some());
+        assert_eq!(shell.current_ui_prefs(), before);
+        assert!(!shell.bot_sync_in_flight);
+    }
+
+    #[test]
+    fn current_ui_prefs_carries_all_bot_sync_settings() {
+        let shell = sync_test_shell();
+        let prefs = shell.current_ui_prefs();
+        assert_eq!(prefs.bots_root, shell.bots_root);
+        assert_eq!(
+            prefs.bots_repo_url.as_deref(),
+            Some("https://example.com/bots.git")
+        );
+        assert!(!prefs.bots_auto_sync);
+        assert_eq!(prefs, shell.snapshot.ui);
+        assert!(
+            !shell.active_bots_root().exists(),
+            "startup must preserve an empty clone destination"
+        );
+    }
+
+    #[test]
+    fn saving_empty_url_uses_local_mode_and_persists_settings() {
+        let mut shell = sync_test_shell();
+        let root = shell.active_bots_root();
+        let mut draft = sync_draft("   ");
+        draft.root = Some(root.clone());
+        draft.auto_sync = true;
+        shell.bot_sync_modal = Some(draft);
+        shell.save_bot_sync_modal();
+        assert!(shell.bot_sync_modal.is_none());
+        assert_eq!(shell.bots_root, Some(root));
+        assert!(shell.bots_repo_url.is_none());
+        assert!(shell.bots_auto_sync);
+        assert!(!shell.bot_sync_in_flight);
+        assert_eq!(shell.current_ui_prefs(), shell.snapshot.ui);
+        assert_eq!(shell.bot_sync_status.as_deref(), Some("本地共享目录模式"));
+    }
+
+    #[test]
+    fn bots_folder_pick_only_changes_open_draft() {
+        let mut shell = sync_test_shell();
+        let before = shell.current_ui_prefs();
+        shell.pending_folder = Some(FolderPurpose::BotsRoot);
+        shell.bot_sync_modal = Some(sync_draft(""));
+        assert!(shell.accept_bots_folder(Some(Path::new("picked-bots"))));
+        assert_eq!(
+            shell.bot_sync_modal.as_ref().unwrap().root,
+            Some(PathBuf::from("picked-bots"))
+        );
+        assert_eq!(shell.current_ui_prefs(), before);
+        assert_eq!(shell.snapshot.ui, before);
+        shell.pending_folder = Some(FolderPurpose::BotsRoot);
+        assert!(shell.accept_bots_folder(None));
+        assert_eq!(
+            shell.bot_sync_modal.as_ref().unwrap().root,
+            Some(PathBuf::from("picked-bots"))
+        );
+        shell.bot_sync_modal = None;
+        shell.pending_folder = Some(FolderPurpose::BotsRoot);
+        assert!(shell.accept_bots_folder(Some(Path::new("late-result"))));
+        shell.pending_folder = Some(FolderPurpose::Project);
+        assert!(!shell.accept_bots_folder(Some(Path::new("project"))));
+        assert!(matches!(shell.pending_folder, Some(FolderPurpose::Project)));
+        assert_eq!(shell.current_ui_prefs(), before);
+    }
+
+    #[test]
+    fn saving_sync_settings_while_busy_preserves_draft_and_preferences() {
+        let mut shell = sync_test_shell();
+        let before = shell.current_ui_prefs();
+        shell.bot_sync_modal = Some(sync_draft("https://example.com/other.git"));
+        shell.bot_sync_in_flight = true;
+        shell.save_bot_sync_modal();
+        assert!(shell.bot_sync_modal.is_some());
+        assert_eq!(shell.current_ui_prefs(), before);
+    }
+
+    #[test]
+    fn automatic_bot_sync_respects_disabled_busy_and_throttle() {
+        let mut shell = sync_test_shell();
+        shell.maybe_auto_sync_bots();
+        assert!(!shell.bot_sync_in_flight);
+        shell.bots_auto_sync = true;
+        shell.bot_sync_last_started = Some(Instant::now());
+        shell.bot_sync_dirty = true;
+        shell.maybe_auto_sync_bots();
+        assert!(!shell.bot_sync_in_flight);
+        assert!(
+            shell.bot_sync_dirty,
+            "throttling must keep unsynced edits queued"
+        );
+        shell.bot_sync_in_flight = true;
+        shell.bot_sync_last_started = None;
+        shell.maybe_auto_sync_bots();
+        assert!(shell.bot_sync_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn bot_sync_completion_reports_failures_and_clears_busy_state() {
+        let mut shell = sync_test_shell();
+        shell.bot_sync_in_flight = true;
+        shell.start_bot_sync(); // A repeated click must not start another task.
+        assert!(shell.bot_sync_rx.try_recv().is_err());
+        shell
+            .bot_sync_tx
+            .send(BotSyncResult {
+                root: shell.active_bots_root(),
+                url: shell.bots_repo_url.clone().unwrap(),
+                result: Err(BotSyncError::Conflict("test".into())),
+            })
+            .unwrap();
+        assert!(shell.drain_bot_sync());
+        assert!(!shell.bot_sync_in_flight);
+        assert!(shell.bot_sync_status.as_ref().unwrap().contains("冲突"));
+        assert_eq!(shell.runtime_notices.last(), shell.bot_sync_status.as_ref());
+        assert!(!shell.drain_bot_sync());
+    }
 
     #[test]
     fn sync_bots_from_root_discovers_and_rebuilds_without_overwriting_local_workspace() {
