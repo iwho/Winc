@@ -1951,8 +1951,8 @@ impl WincAdeShell {
                 self.handle_hit(HitTarget::SelectWorktree(repo, wt), ctx);
             }
             HitTarget::OpenBotFile(path) => {
-                self.bot_file_preview = Some(read_bot_file_preview(&path, BOT_FILE_PREVIEW_MAX_BYTES));
-                self.bot_panel_scroll = 0.0;
+                self.bot_file_preview = None;
+                ctx.actions.open_file = Some((path, ShellFileOpenSource::Tools));
                 ctx.actions.request_redraw = true;
             }
             HitTarget::CloseBotFilePreview => {
