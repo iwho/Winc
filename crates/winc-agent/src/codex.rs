@@ -719,7 +719,7 @@ fn codex_path(
 }
 
 /// Store installations keep the current CLI inside the registered application package.
-/// The legacy LocalAppData cache can survive upgrades and contain an obsolete CLI.
+/// The legacy `LocalAppData` cache can survive upgrades and contain an obsolete CLI.
 #[cfg(windows)]
 fn packaged_codex_path() -> Option<PathBuf> {
     use std::os::windows::process::CommandExt;
@@ -741,10 +741,14 @@ fn packaged_codex_path() -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn packaged_codex_from_locations(locations: &str) -> Option<PathBuf> {
-    locations.lines().filter_map(|line| {
-        let root = PathBuf::from(line.trim().trim_start_matches('\u{feff}'));
-        root.is_absolute().then(|| root.join("app/resources/codex.exe"))
-    }).find(|path| path.is_file())
+    locations
+        .lines()
+        .filter_map(|line| {
+            let root = PathBuf::from(line.trim().trim_start_matches('\u{feff}'));
+            root.is_absolute()
+                .then(|| root.join("app/resources/codex.exe"))
+        })
+        .find(|path| path.is_file())
 }
 
 /// The desktop app caches its CLI in versioned directories outside the user's PATH.
@@ -1046,7 +1050,11 @@ mod tests {
         std::fs::create_dir_all(&resources)?;
         let executable = resources.join("codex.exe");
         std::fs::write(&executable, [])?;
-        let locations = format!("relative\r\n{}\r\n{}\r\n", root.join("missing").display(), root.display());
+        let locations = format!(
+            "relative\r\n{}\r\n{}\r\n",
+            root.join("missing").display(),
+            root.display()
+        );
         assert_eq!(packaged_codex_from_locations(&locations), Some(executable));
         assert_eq!(packaged_codex_from_locations("relative\r\n"), None);
         std::fs::remove_dir_all(root)?;

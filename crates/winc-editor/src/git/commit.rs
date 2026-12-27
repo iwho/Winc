@@ -541,6 +541,7 @@ mod tests {
         run(&["config", "user.name", "Test"]);
         run(&["config", "user.email", "test@example.com"]);
         run(&["config", "commit.gpgsign", "false"]);
+        run(&["config", "core.autocrlf", "false"]);
         std::fs::write(root.join("a.txt"), "v1\n").unwrap();
         std::fs::write(root.join("b.txt"), "keep\n").unwrap();
         run(&["add", "."]);

@@ -259,6 +259,7 @@ fn the_tab_menu_saves_the_clicked_tab_or_the_selection() {
     let edit_both = |app: &mut App| {
         for id in [target, active] {
             app.activate_tab(app.editor.index_of(id).unwrap());
+            app.set_preview_mode(winc_editor::PreviewMode::Source);
             app.run(Command::Insert("// edit\n".into()));
         }
     };
@@ -291,6 +292,14 @@ fn the_tab_menu_renames_a_file_even_outside_the_open_folder() {
     std::fs::write(&file, "text").unwrap();
     let mut app = app_with(&dir, false);
     app.open_path(&file);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while app.editor.active().is_some_and(|doc| doc.is_pending()) {
+        assert!(std::time::Instant::now() < deadline);
+        app.poll_loads();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    app.set_preview_mode(winc_editor::PreviewMode::Source);
     app.run(Command::Insert("// edit\n".into()));
     let id = app.editor.active().unwrap().id;
 

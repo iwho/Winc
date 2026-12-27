@@ -449,6 +449,7 @@ pub fn forget_bot_memory(home_dir: &Path, needle: &str) -> Result<usize, BotMemo
 /// 2. Budgeted recall from `MEMORY.md` + `memory/*.md` when `memory_enabled` is `true`.
 /// 3. Concise list of Bot-private `skills/` if any exist.
 /// 4. Explicit Bot Home path note when working inside an external repository.
+///
 /// 最多注入到 Bot 首轮上下文的项目数。
 const MAX_CONTEXT_PROJECTS: usize = 16;
 /// 每个项目最多注入的 worktree 数。
@@ -465,7 +466,9 @@ pub fn format_workspace_context(snapshot: &crate::types::RuntimeSnapshot) -> Opt
     let selected_project = snapshot.ui.selected_project.as_deref();
     let selected_worktree = snapshot.ui.selected_worktree.as_deref();
     let mut lines = Vec::new();
-    lines.push("以下是当前 Winc ADE 已登记的项目与工作树（供 `dispatch` 查询与派工参考）：".to_owned());
+    lines.push(
+        "以下是当前 Winc ADE 已登记的项目与工作树（供 `dispatch` 查询与派工参考）：".to_owned(),
+    );
 
     let shown_projects = snapshot.projects.len().min(MAX_CONTEXT_PROJECTS);
     for proj in snapshot.projects.iter().take(shown_projects) {
@@ -474,7 +477,11 @@ pub fn format_workspace_context(snapshot: &crate::types::RuntimeSnapshot) -> Opt
         } else {
             ""
         };
-        lines.push(format!("- **{}** (`{}`){proj_mark}", proj.name, proj.root.display()));
+        lines.push(format!(
+            "- **{}** (`{}`){proj_mark}",
+            proj.name,
+            proj.root.display()
+        ));
 
         if let Some(wts) = snapshot.worktrees.get(&proj.root).filter(|v| !v.is_empty()) {
             for wt in wts.iter().take(MAX_CONTEXT_WORKTREES_PER_PROJECT) {
@@ -491,10 +498,7 @@ pub fn format_workspace_context(snapshot: &crate::types::RuntimeSnapshot) -> Opt
                 } else {
                     format!(" [{}]", tags.join(", "))
                 };
-                lines.push(format!(
-                    "  - `{}` ({branch}){tag_str}",
-                    wt.path.display()
-                ));
+                lines.push(format!("  - `{}` ({branch}){tag_str}", wt.path.display()));
             }
             if wts.len() > MAX_CONTEXT_WORKTREES_PER_PROJECT {
                 lines.push(format!(
@@ -556,7 +560,9 @@ pub fn format_open_items_context(
         return None;
     }
     let mut lines = Vec::with_capacity(open.len() + 1);
-    lines.push(format!("以下是当前指派给 `{bot_id}` 的待处理任务单（open items）："));
+    lines.push(format!(
+        "以下是当前指派给 `{bot_id}` 的待处理任务单（open items）："
+    ));
     for it in open {
         let mut meta = Vec::new();
         if let Some(br) = &it.branch {
@@ -649,10 +655,9 @@ pub fn build_bot_context_with_workspaces(
     if let (Some(snap), Some(bot_id)) = (
         snapshot,
         paths.home_dir.file_name().and_then(|n| n.to_str()),
-    ) {
-        if let Some(items) = format_open_items_context(snap, bot_id) {
-            sections.push(format!("## Open Items\n\n{items}"));
-        }
+    ) && let Some(items) = format_open_items_context(snap, bot_id)
+    {
+        sections.push(format!("## Open Items\n\n{items}"));
     }
 
     if sections.is_empty() {

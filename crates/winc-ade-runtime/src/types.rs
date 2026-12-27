@@ -926,7 +926,7 @@ pub enum RuntimeCommand {
         status: DispatchStatus,
         /// 可选摘要。
         summary: Option<String>,
-        /// 宿主真实客户端会话 ID（宿主托管模式下回填到派工记录的 session_id）。
+        /// 宿主真实客户端会话 ID（宿主托管模式下回填到派工记录的 `session_id`）。
         provider_session_id: Option<String>,
         /// 失败时的结构化稳定错误码（可选）。
         error_code: Option<String>,

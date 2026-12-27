@@ -739,28 +739,29 @@ impl IpcTransport {
         let hb_closed = Arc::clone(&closed);
         let hb_missed = Arc::clone(&missed_pongs);
         let hb_wake = Arc::clone(&wake);
-        let heartbeat_join = match thread::Builder::new()
-            .name("winc-aded-hb".into())
-            .spawn(move || {
-                run_heartbeat_loop(
-                    hb_writer,
-                    hb_events,
-                    hb_closed,
-                    hb_missed,
-                    hb_wake,
-                    HeartbeatConfig::default(),
-                );
-            }) {
-            Ok(handle) => handle,
-            Err(err) => {
-                closed.store(true, Ordering::Release);
-                if let Ok(stream) = writer.lock() {
-                    let _ = stream.shutdown(Shutdown::Write);
+        let heartbeat_join =
+            match thread::Builder::new()
+                .name("winc-aded-hb".into())
+                .spawn(move || {
+                    run_heartbeat_loop(
+                        hb_writer,
+                        hb_events,
+                        hb_closed,
+                        hb_missed,
+                        hb_wake,
+                        HeartbeatConfig::default(),
+                    );
+                }) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    closed.store(true, Ordering::Release);
+                    if let Ok(stream) = writer.lock() {
+                        let _ = stream.shutdown(Shutdown::Write);
+                    }
+                    let _ = reader_join.join();
+                    return Err(err);
                 }
-                let _ = reader_join.join();
-                return Err(err);
-            }
-        };
+            };
 
         Ok(Self {
             writer: Some(writer),
@@ -777,7 +778,10 @@ impl IpcTransport {
         if let Some(writer) = self.writer.as_ref()
             && let Ok(mut stream) = writer.lock()
         {
-            let _ = write_line(&mut stream, &encode_client_message(&ClientMessage::Shutdown));
+            let _ = write_line(
+                &mut stream,
+                &encode_client_message(&ClientMessage::Shutdown),
+            );
         }
         self.shutdown();
     }
@@ -921,7 +925,10 @@ fn read_utf8_text_file(path: &Path, flag: &str) -> Result<String, String> {
     Ok(content.to_owned())
 }
 
-fn parse_dispatch_fallback_flag(raw: &str, primary: winc_agent::Backend) -> Vec<winc_agent::Backend> {
+fn parse_dispatch_fallback_flag(
+    raw: &str,
+    primary: winc_agent::Backend,
+) -> Vec<winc_agent::Backend> {
     let mut out = Vec::new();
     for part in raw.split(',') {
         let key = part.trim();
@@ -1003,7 +1010,9 @@ fn run_dispatch_request(
                     transport.shutdown();
                     if let crate::types::RuntimeError::Provider(msg) = &err
                         && msg.trim_start().starts_with('{')
-                        && Json::parse(msg).and_then(|j| j.get("error").cloned()).is_some()
+                        && Json::parse(msg)
+                            .and_then(|j| j.get("error").cloned())
+                            .is_some()
                     {
                         return Err(msg.clone());
                     }
@@ -1056,13 +1065,13 @@ fn parse_dispatch_cancel_cli_args(args: &[String]) -> Result<(String, Option<Pat
 fn validate_dispatch_cancelable(rec: &crate::types::DispatchRecord) -> Result<(), String> {
     match rec.status {
         crate::types::DispatchStatus::Queued | crate::types::DispatchStatus::Running => Ok(()),
-        crate::types::DispatchStatus::Completed | crate::types::DispatchStatus::Failed => Err(
-            format!(
+        crate::types::DispatchStatus::Completed | crate::types::DispatchStatus::Failed => {
+            Err(format!(
                 "cannot cancel dispatch {} in terminal status '{}'",
                 rec.id,
                 rec.status.as_str()
-            ),
-        ),
+            ))
+        }
     }
 }
 
@@ -1242,7 +1251,9 @@ pub fn run_dispatch_retry_cli(args: &[String]) -> Result<String, String> {
 }
 
 /// Parses CLI arguments for `dispatch status [id] [--discovery <path>]`.
-fn parse_dispatch_status_cli_args(args: &[String]) -> Result<(Option<String>, Option<PathBuf>), String> {
+fn parse_dispatch_status_cli_args(
+    args: &[String],
+) -> Result<(Option<String>, Option<PathBuf>), String> {
     let mut id: Option<String> = None;
     let mut discovery_path = default_discovery_path();
 
@@ -1262,7 +1273,9 @@ fn parse_dispatch_status_cli_args(args: &[String]) -> Result<(Option<String>, Op
             }
             positional => {
                 if id.is_some() {
-                    return Err(format!("unexpected extra dispatch status argument: {positional}"));
+                    return Err(format!(
+                        "unexpected extra dispatch status argument: {positional}"
+                    ));
                 }
                 id = Some(positional.to_owned());
             }
@@ -1377,16 +1390,15 @@ fn parse_item_cli_args(args: &[String]) -> Result<ItemCliAction, String> {
             .cloned()
             .ok_or_else(|| format!("missing value for {flag}"))
     };
-    let resolve_note = |note: Option<String>,
-                        note_file: Option<PathBuf>|
-     -> Result<Option<String>, String> {
-        match (note, note_file) {
-            (Some(_), Some(_)) => Err("cannot specify both --note and --note-file".to_owned()),
-            (Some(text), None) => Ok(Some(text)),
-            (None, Some(path)) => Ok(Some(read_utf8_text_file(&path, "--note-file")?)),
-            (None, None) => Ok(None),
-        }
-    };
+    let resolve_note =
+        |note: Option<String>, note_file: Option<PathBuf>| -> Result<Option<String>, String> {
+            match (note, note_file) {
+                (Some(_), Some(_)) => Err("cannot specify both --note and --note-file".to_owned()),
+                (Some(text), None) => Ok(Some(text)),
+                (None, Some(path)) => Ok(Some(read_utf8_text_file(&path, "--note-file")?)),
+                (None, None) => Ok(None),
+            }
+        };
     let mut discovery = default_discovery_path();
 
     match sub {
@@ -1406,9 +1418,10 @@ fn parse_item_cli_args(args: &[String]) -> Result<ItemCliAction, String> {
                     "--to" => to_bot = Some(next_val(&mut i, "--to")?),
                     "--kind" => {
                         let raw = next_val(&mut i, "--kind")?;
-                        kind = Some(crate::types::BotItemKind::from_key(&raw).ok_or_else(|| {
-                            format!("invalid --kind value '{raw}': expected task or review")
-                        })?);
+                        kind =
+                            Some(crate::types::BotItemKind::from_key(&raw).ok_or_else(|| {
+                                format!("invalid --kind value '{raw}': expected task or review")
+                            })?);
                     }
                     "--title" => title = Some(next_val(&mut i, "--title")?),
                     "--worktree" => worktree = Some(PathBuf::from(next_val(&mut i, "--worktree")?)),
@@ -1515,8 +1528,8 @@ fn parse_item_cli_args(args: &[String]) -> Result<ItemCliAction, String> {
             }
             let id = id.ok_or_else(|| "missing required item <id>".to_owned())?;
             let to_bot = to_bot.ok_or_else(|| "missing required --to".to_owned())?;
-            let expected_version = expected_version
-                .ok_or_else(|| "missing required --expected-version".to_owned())?;
+            let expected_version =
+                expected_version.ok_or_else(|| "missing required --expected-version".to_owned())?;
             let note = resolve_note(note, note_file)?;
             Ok(ItemCliAction::Reassign {
                 id,
@@ -1574,8 +1587,8 @@ fn parse_item_cli_args(args: &[String]) -> Result<ItemCliAction, String> {
                 i += 1;
             }
             let id = id.ok_or_else(|| "missing required item <id>".to_owned())?;
-            let expected_version = expected_version
-                .ok_or_else(|| "missing required --expected-version".to_owned())?;
+            let expected_version =
+                expected_version.ok_or_else(|| "missing required --expected-version".to_owned())?;
             let note = resolve_note(note, note_file)?.unwrap_or_default();
             Ok(ItemCliAction::Done {
                 id,
@@ -1624,9 +1637,12 @@ fn encode_bot_item_cli_json(rec: &crate::types::BotItemRecord) -> Json {
 pub fn run_item_cli(args: &[String]) -> Result<String, String> {
     let action = parse_item_cli_args(args)?;
     let (cmd_opt, expected_id, discovery_path, filter) = match action {
-        ItemCliAction::Add { req, discovery } => {
-            (Some(RuntimeCommand::CreateBotItem(req)), None, discovery, None)
-        }
+        ItemCliAction::Add { req, discovery } => (
+            Some(RuntimeCommand::CreateBotItem(req)),
+            None,
+            discovery,
+            None,
+        ),
         ItemCliAction::List {
             to_bot,
             from_bot,
@@ -1692,7 +1708,7 @@ pub fn run_item_cli(args: &[String]) -> Result<String, String> {
         return Ok(Json::Array(items).write(0));
     }
 
-    let cmd = cmd_opt.expect("non-list action must carry command");
+    let cmd = cmd_opt.ok_or_else(|| "non-list action must carry command".to_owned())?;
     transport
         .send(cmd)
         .map_err(|e| format!("failed to send item command: {e}"))?;
@@ -2297,10 +2313,7 @@ mod tests {
         let err = parse_dispatch_cli_args(&bad).expect_err("should reject invalid permissions");
         assert!(err.contains("--permissions"), "error was: {err}");
         assert!(err.contains("yolo"), "error was: {err}");
-        assert!(
-            err.contains("ask, auto, full, or skip"),
-            "error was: {err}"
-        );
+        assert!(err.contains("ask, auto, full, or skip"), "error was: {err}");
     }
 
     #[test]
@@ -2472,10 +2485,7 @@ mod tests {
             arr[0].get("baseRef").and_then(Json::as_str),
             Some("winc-ade")
         );
-        assert_eq!(
-            arr[1].get("summary").and_then(Json::as_str),
-            Some("已完成")
-        );
+        assert_eq!(arr[1].get("summary").and_then(Json::as_str), Some("已完成"));
 
         // 单条查询
         let one_raw =
@@ -2496,7 +2506,9 @@ mod tests {
         assert!(err.contains("dispatch-999"), "err: {err}");
     }
 
-    fn sample_dispatch_record(status: crate::types::DispatchStatus) -> crate::types::DispatchRecord {
+    fn sample_dispatch_record(
+        status: crate::types::DispatchStatus,
+    ) -> crate::types::DispatchRecord {
         crate::types::DispatchRecord {
             id: "dispatch-42".to_owned(),
             repo: PathBuf::from("/repo/demo"),
@@ -2891,7 +2903,10 @@ mod tests {
                 ..
             } => {
                 assert_eq!(id, "item-1");
-                assert_eq!(verdict, Some(crate::types::BotItemVerdict::ChangesRequested));
+                assert_eq!(
+                    verdict,
+                    Some(crate::types::BotItemVerdict::ChangesRequested)
+                );
                 assert_eq!(note, "补测试");
                 assert_eq!(expected_version, 2);
             }

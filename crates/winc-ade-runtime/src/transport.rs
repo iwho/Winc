@@ -125,6 +125,8 @@ pub struct RuntimeConfig {
 }
 
 /// 协调线程内部消息。
+// Command payloads cross this boundary by value; keep the existing message API.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum InternalMsg {
     Command(RuntimeCommand),
     ProviderWake(String),
@@ -721,7 +723,10 @@ impl Engine {
                 fallback_reason = Some("quota_exceeded".to_owned());
             } else {
                 let fields = vec![
-                    ("error", winc_config::Json::String("quota_exceeded".to_owned())),
+                    (
+                        "error",
+                        winc_config::Json::String("quota_exceeded".to_owned()),
+                    ),
                     (
                         "backend",
                         winc_config::Json::String(req.backend.key().to_owned()),
@@ -1757,7 +1762,10 @@ impl Engine {
             from_bot: from_bot.clone(),
             to_bot: to_bot.clone(),
             worktree: req.worktree,
-            branch: req.branch.map(|b| b.trim().to_owned()).filter(|b| !b.is_empty()),
+            branch: req
+                .branch
+                .map(|b| b.trim().to_owned())
+                .filter(|b| !b.is_empty()),
             kind: req.kind,
             status: BotItemStatus::Open,
             title: title.clone(),
@@ -2077,6 +2085,67 @@ fn append_capped(dst: &mut String, chunk: &str) {
         end -= 1;
     }
     dst.push_str(&chunk[..end]);
+}
+
+/// 按 `backend` 合并上报额度，仅当新快照时间戳不早于现有快照时才覆盖。
+fn merge_agent_quotas(
+    existing: &mut Vec<crate::quota::AgentQuotaSnapshot>,
+    incoming: Vec<crate::quota::AgentQuotaSnapshot>,
+) {
+    for snap in incoming {
+        if let Some(cur) = existing.iter_mut().find(|q| q.backend == snap.backend) {
+            if snap.updated_at >= cur.updated_at {
+                *cur = snap;
+            }
+        } else {
+            existing.push(snap);
+        }
+    }
+}
+
+fn parse_prefixed_id(id: &str, prefix: &str) -> Option<u64> {
+    id.strip_prefix(prefix)?.parse::<u64>().ok()
+}
+
+fn next_id_from_state(state: &PersistedState) -> u64 {
+    let mut max_id = 0u64;
+    for d in &state.dispatches {
+        if let Some(n) = parse_prefixed_id(&d.id, "dispatch-") {
+            max_id = max_id.max(n);
+        }
+        if let Some(n) = parse_prefixed_id(&d.session_id, "session-") {
+            max_id = max_id.max(n);
+        }
+    }
+    for it in &state.items {
+        if let Some(n) = parse_prefixed_id(&it.id, "item-") {
+            max_id = max_id.max(n);
+        }
+    }
+    for s in &state.sessions {
+        if let Some(n) = parse_prefixed_id(&s.id, "session-") {
+            max_id = max_id.max(n);
+        }
+    }
+    for item in &state.inbox {
+        if let Some(n) = parse_prefixed_id(&item.id, "inbox-") {
+            max_id = max_id.max(n);
+        }
+        if let Some(n) = parse_prefixed_id(&item.session_id, "session-") {
+            max_id = max_id.max(n);
+        }
+    }
+    for bot in &state.bots {
+        if let Some(n) = parse_prefixed_id(&bot.id, "bot-") {
+            max_id = max_id.max(n);
+        }
+        for s in &bot.sessions {
+            if let Some(n) = parse_prefixed_id(&s.id, "session-") {
+                max_id = max_id.max(n);
+            }
+        }
+    }
+    max_id.saturating_add(1)
 }
 
 #[cfg(test)]
@@ -3456,65 +3525,4 @@ mod tests {
         assert_eq!(codex.updated_at, 150);
         assert_eq!(codex.buckets[0].remaining_pct, 80.0);
     }
-}
-
-/// 按 `backend` 合并上报额度，仅当新快照时间戳不早于现有快照时才覆盖。
-fn merge_agent_quotas(
-    existing: &mut Vec<crate::quota::AgentQuotaSnapshot>,
-    incoming: Vec<crate::quota::AgentQuotaSnapshot>,
-) {
-    for snap in incoming {
-        if let Some(cur) = existing.iter_mut().find(|q| q.backend == snap.backend) {
-            if snap.updated_at >= cur.updated_at {
-                *cur = snap;
-            }
-        } else {
-            existing.push(snap);
-        }
-    }
-}
-
-fn parse_prefixed_id(id: &str, prefix: &str) -> Option<u64> {
-    id.strip_prefix(prefix)?.parse::<u64>().ok()
-}
-
-fn next_id_from_state(state: &PersistedState) -> u64 {
-    let mut max_id = 0u64;
-    for d in &state.dispatches {
-        if let Some(n) = parse_prefixed_id(&d.id, "dispatch-") {
-            max_id = max_id.max(n);
-        }
-        if let Some(n) = parse_prefixed_id(&d.session_id, "session-") {
-            max_id = max_id.max(n);
-        }
-    }
-    for it in &state.items {
-        if let Some(n) = parse_prefixed_id(&it.id, "item-") {
-            max_id = max_id.max(n);
-        }
-    }
-    for s in &state.sessions {
-        if let Some(n) = parse_prefixed_id(&s.id, "session-") {
-            max_id = max_id.max(n);
-        }
-    }
-    for item in &state.inbox {
-        if let Some(n) = parse_prefixed_id(&item.id, "inbox-") {
-            max_id = max_id.max(n);
-        }
-        if let Some(n) = parse_prefixed_id(&item.session_id, "session-") {
-            max_id = max_id.max(n);
-        }
-    }
-    for bot in &state.bots {
-        if let Some(n) = parse_prefixed_id(&bot.id, "bot-") {
-            max_id = max_id.max(n);
-        }
-        for s in &bot.sessions {
-            if let Some(n) = parse_prefixed_id(&s.id, "session-") {
-                max_id = max_id.max(n);
-            }
-        }
-    }
-    max_id.saturating_add(1)
 }

@@ -36,8 +36,21 @@ fn missing_files_handed_over_open_as_new_files() {
     assert_eq!(app.status.message.as_deref(), Some(t!("editor-new-file")));
     assert!(app.session_tab(doc).is_none() && !path.exists());
 
+    app.set_preview_mode(winc_editor::PreviewMode::Source);
     app.run(Command::Insert("- 买牛奶".into()));
     app.save_active();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.editor.active().is_some_and(|doc| doc.is_new_file()) {
+        assert!(
+            Instant::now() < deadline,
+            "status {:?}, alert {:?}, dirty {}",
+            app.status.message,
+            app.overlays.alert,
+            app.editor.active().unwrap().is_dirty()
+        );
+        app.poll_saves();
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "- 买牛奶");
     assert!(!app.editor.active().unwrap().is_new_file());
 

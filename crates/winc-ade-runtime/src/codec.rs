@@ -21,6 +21,8 @@ pub const MAX_IPC_FRAME: usize = 4 * 1024 * 1024;
 
 /// 客户端发往 `winc-aded` 的协议消息。
 #[derive(Debug, Clone)]
+// Command payloads cross this boundary by value; keep the existing message API.
+#[allow(clippy::large_enum_variant)]
 pub enum ClientMessage {
     /// 握手鉴权消息。
     Hello {
@@ -354,11 +356,12 @@ fn encode_bot_item(rec: &BotItemRecord) -> Json {
 
 fn decode_bot_item(json: &Json) -> Result<BotItemRecord, String> {
     let kind_raw = req_str(json, "kind")?;
-    let kind =
-        BotItemKind::from_key(kind_raw).ok_or_else(|| format!("unknown bot item kind: {kind_raw}"))?;
+    let kind = BotItemKind::from_key(kind_raw)
+        .ok_or_else(|| format!("unknown bot item kind: {kind_raw}"))?;
     let status = match opt_str(json, "status") {
-        Some(raw) => BotItemStatus::from_key(raw)
-            .ok_or_else(|| format!("unknown bot item status: {raw}"))?,
+        Some(raw) => {
+            BotItemStatus::from_key(raw).ok_or_else(|| format!("unknown bot item status: {raw}"))?
+        }
         None => BotItemStatus::Open,
     };
     let verdict = match opt_str(json, "verdict") {
@@ -1052,12 +1055,8 @@ fn decode_command(json: &Json) -> Result<RuntimeCommand, String> {
                                                 _ => None,
                                             };
                                             Some(crate::quota::QuotaBucket {
-                                                group: opt_str(b, "group")
-                                                    .unwrap_or("")
-                                                    .to_owned(),
-                                                label: opt_str(b, "label")
-                                                    .unwrap_or("")
-                                                    .to_owned(),
+                                                group: opt_str(b, "group").unwrap_or("").to_owned(),
+                                                label: opt_str(b, "label").unwrap_or("").to_owned(),
                                                 window_minutes,
                                                 remaining_pct,
                                                 resets_at,
@@ -1775,7 +1774,10 @@ mod tests {
                 assert_eq!(req.model.as_deref(), Some("gpt-5.4"));
                 assert_eq!(req.effort.as_deref(), Some("high"));
                 assert_eq!(req.permissions.as_deref(), Some("auto"));
-                assert_eq!(req.fallback_backends, vec![Backend::Claude, Backend::OpenCode]);
+                assert_eq!(
+                    req.fallback_backends,
+                    vec![Backend::Claude, Backend::OpenCode]
+                );
             }
             other => panic!("unexpected command: {other:?}"),
         }

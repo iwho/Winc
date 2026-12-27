@@ -676,8 +676,8 @@ fn nav_top_geometry(clip: Rect, pad: f32, show_search: bool, has_query: bool) ->
     let inbox = Rect::new(clip.x + pad, clip.y + 5.0, inner_w, 30.0);
     let (search, clear, list_top) = if show_search {
         let search_rect = Rect::new(clip.x + pad, inbox.bottom() + 6.0, inner_w, 30.0);
-        let clear_rect =
-            has_query.then(|| Rect::new(search_rect.right() - 24.0, search_rect.y + 6.0, 18.0, 18.0));
+        let clear_rect = has_query
+            .then(|| Rect::new(search_rect.right() - 24.0, search_rect.y + 6.0, 18.0, 18.0));
         (Some(search_rect), clear_rect, search_rect.bottom() + 8.0)
     } else {
         (None, None, inbox.bottom() + 8.0)
@@ -848,9 +848,16 @@ fn draw_nav_card(
         }
         push_top_hit(out, search_rect, HitTarget::FocusSearch);
         if let Some(clear_rect) = top_geo.clear {
-            draw_tiny_icon(frame, p, clear_rect, state.hover, search_rect, |f, c, col, cl| {
-                icons::close(f, c, 7.5, col, cl);
-            });
+            draw_tiny_icon(
+                frame,
+                p,
+                clear_rect,
+                state.hover,
+                search_rect,
+                |f, c, col, cl| {
+                    icons::close(f, c, 7.5, col, cl);
+                },
+            );
             push_top_hit(out, clear_rect, HitTarget::ClearSearch);
         }
     }
@@ -946,8 +953,7 @@ fn draw_nav_card(
                         BotNavStatus::Completed => p.git_added,
                     };
                     let badge_outer = Rect::new(tr.right() - 6.0, tr.y - 2.0, 8.0, 8.0);
-                    let badge_inner =
-                        Rect::new(badge_outer.x + 1.0, badge_outer.y + 1.0, 6.0, 6.0);
+                    let badge_inner = Rect::new(badge_outer.x + 1.0, badge_outer.y + 1.0, 6.0, 6.0);
                     frame.rect_clipped(badge_outer, 4.0, p.group_bg, list);
                     frame.rect_clipped(badge_inner, 3.0, dot_color, list);
                 }
@@ -1839,13 +1845,9 @@ fn draw_nav_card(
                         let title_x = card.x + 12.0;
                         let home_space = if is_main { 18.0 } else { 0.0 };
                         let chev_space = if session_count > 0 { 22.0 } else { 0.0 };
-                        let max_tw = (card.w
-                            - right_reserve
-                            - home_space
-                            - temp_space
-                            - chev_space
-                            - 20.0)
-                            .max(20.0);
+                        let max_tw =
+                            (card.w - right_reserve - home_space - temp_space - chev_space - 20.0)
+                                .max(20.0);
                         let text = ellipsize(frame, &wt_title, fonts.ui, max_tw);
                         let mut after_title_x = frame.text(
                             Font::ui(fonts.ui),
@@ -2079,7 +2081,8 @@ fn draw_nav_card(
                             } else if wt_sessions.is_empty() {
                                 let max_empty_w = (max_icons_right - ix).max(0.0);
                                 if max_empty_w > 12.0 {
-                                    let label = ellipsize(frame, "暂无会话", fonts.ui_small, max_empty_w);
+                                    let label =
+                                        ellipsize(frame, "暂无会话", fonts.ui_small, max_empty_w);
                                     frame.text(
                                         Font::ui(fonts.ui_small),
                                         (ix, iy + fonts.ui_small * 0.35),
@@ -5083,6 +5086,8 @@ fn draw_bot_modal(
     });
 }
 
+// Drawing helpers receive explicit geometry and interaction state.
+#[allow(clippy::too_many_arguments)]
 fn draw_bot_panel_pill(
     frame: &mut Frame<'_>,
     p: &Palette,
@@ -5272,10 +5277,7 @@ fn draw_bot_panel_card(
         let bar = Rect::new(inner.x + 10.0, content_top, (inner.w - 20.0).max(0.0), 22.0);
         if state.bots.len() == 1 {
             let bot = &state.bots[0];
-            let name = state
-                .bot_panel
-                .active_bot_name
-                .unwrap_or_else(|| bot.name.as_str());
+            let name = state.bot_panel.active_bot_name.unwrap_or(bot.name.as_str());
             let open_count = state.open_items_by_bot.get(&bot.id).copied().unwrap_or(0);
             let raw = if open_count > 0 {
                 format!("{name} {open_count}")
@@ -5491,6 +5493,8 @@ fn draw_bot_panel_items_tab(
     (y - start_y).max(0.0)
 }
 
+// Drawing helpers receive explicit geometry and interaction state.
+#[allow(clippy::too_many_arguments)]
 fn draw_bot_item_card(
     frame: &mut Frame<'_>,
     p: &Palette,
@@ -5546,7 +5550,14 @@ fn draw_bot_item_card(
         return next_y;
     }
 
-    draw_surface(frame, card, p.group_bg, p.border.alpha(0.28), RADIUS_ROW, body);
+    draw_surface(
+        frame,
+        card,
+        p.group_bg,
+        p.border.alpha(0.28),
+        RADIUS_ROW,
+        body,
+    );
 
     let mut cy = card.y + pad;
 
@@ -5572,8 +5583,9 @@ fn draw_bot_item_card(
     let title_max_w = (card.right() - pad - title_x).max(20.0);
     let title_txt = ellipsize(frame, &item.title, fonts.ui, title_max_w);
     let title_rect = Rect::new(title_x, cy - 1.0, title_max_w, 18.0);
-    let title_hovered =
-        item.worktree.is_some() && title_rect.contains(state.hover.0, state.hover.1) && body.contains(state.hover.0, state.hover.1);
+    let title_hovered = item.worktree.is_some()
+        && title_rect.contains(state.hover.0, state.hover.1)
+        && body.contains(state.hover.0, state.hover.1);
     frame.text(
         font_ui.bold(),
         (title_rect.x, fonts.ui_baseline(title_rect, fonts.ui)),
@@ -5904,7 +5916,8 @@ fn draw_bot_session_card(
         return next_y;
     }
 
-    let hovered = card.contains(state.hover.0, state.hover.1) && body.contains(state.hover.0, state.hover.1);
+    let hovered =
+        card.contains(state.hover.0, state.hover.1) && body.contains(state.hover.0, state.hover.1);
     let bg = if s.active {
         p.selected_inactive
     } else if hovered {
@@ -5959,7 +5972,11 @@ fn draw_bot_session_card(
         s.backend_key,
         (card.x + pad + 18.0, status_cy),
         12.0,
-        if s.active || hovered { p.text } else { p.text_muted },
+        if s.active || hovered {
+            p.text
+        } else {
+            p.text_muted
+        },
         body,
     );
 
@@ -6090,7 +6107,14 @@ fn draw_bot_dispatch_card(
         return next_y;
     }
 
-    draw_surface(frame, card, p.group_bg, p.border.alpha(0.28), RADIUS_ROW, body);
+    draw_surface(
+        frame,
+        card,
+        p.group_bg,
+        p.border.alpha(0.28),
+        RADIUS_ROW,
+        body,
+    );
 
     let mut cy = card.y + pad;
 
@@ -6127,8 +6151,8 @@ fn draw_bot_dispatch_card(
     let title_max_w = (st_rect.x - 6.0 - (card.x + pad)).max(20.0);
     let title_txt = ellipsize(frame, &title_raw, fonts.ui, title_max_w);
     let title_rect = Rect::new(card.x + pad, cy - 1.0, title_max_w, 18.0);
-    let title_hovered =
-        title_rect.contains(state.hover.0, state.hover.1) && body.contains(state.hover.0, state.hover.1);
+    let title_hovered = title_rect.contains(state.hover.0, state.hover.1)
+        && body.contains(state.hover.0, state.hover.1);
     frame.text(
         font_ui.bold(),
         (title_rect.x, fonts.ui_baseline(title_rect, fonts.ui)),
@@ -6148,8 +6172,8 @@ fn draw_bot_dispatch_card(
     let meta = format!("{} · {}", d.backend.name(), wt_name);
     let meta_txt = ellipsize(frame, &meta, fonts.ui_small, inner_w);
     let meta_rect = Rect::new(card.x + pad, cy, inner_w, 15.0);
-    let meta_hovered =
-        meta_rect.contains(state.hover.0, state.hover.1) && body.contains(state.hover.0, state.hover.1);
+    let meta_hovered = meta_rect.contains(state.hover.0, state.hover.1)
+        && body.contains(state.hover.0, state.hover.1);
     frame.text(
         font_small,
         (meta_rect.x, fonts.ui_baseline(meta_rect, fonts.ui_small)),
@@ -6374,7 +6398,8 @@ fn draw_bot_panel_files_tab(
         y = draw_bot_panel_section_header(frame, p, fonts, body, y, title, entries.len());
         for entry in entries {
             let row = Rect::new(body.x, y, body.w, 26.0);
-            let hovered = row.contains(state.hover.0, state.hover.1) && body.contains(state.hover.0, state.hover.1);
+            let hovered = row.contains(state.hover.0, state.hover.1)
+                && body.contains(state.hover.0, state.hover.1);
             frame.rect_clipped(
                 row,
                 RADIUS_ROW,
@@ -6554,9 +6579,8 @@ fn compact_quota_label(
             .filter_map(|b| b.resets_at.filter(|&ts| ts > now))
             .max();
         if let Some(group_reset) = exhausted_reset {
-            earliest_exhausted_reset = Some(
-                earliest_exhausted_reset.map_or(group_reset, |cur| cur.min(group_reset)),
-            );
+            earliest_exhausted_reset =
+                Some(earliest_exhausted_reset.map_or(group_reset, |cur| cur.min(group_reset)));
             continue;
         }
 
@@ -6573,13 +6597,11 @@ fn compact_quota_label(
             .find(|b| b.window_minutes == 300)
             .or_else(|| {
                 active_buckets.into_iter().min_by(|a, b| {
-                    a.window_minutes
-                        .cmp(&b.window_minutes)
-                        .then_with(|| {
-                            a.remaining_pct
-                                .partial_cmp(&b.remaining_pct)
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                        })
+                    a.window_minutes.cmp(&b.window_minutes).then_with(|| {
+                        a.remaining_pct
+                            .partial_cmp(&b.remaining_pct)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
                 })
             });
         if let Some(bucket) = active_best {
@@ -6609,6 +6631,7 @@ fn compact_quota_label(
 }
 
 /// 在所有原生挂载面板之上绘制底部 CLI Agent 额度详情浮窗（含进度条与重置倒计时）。
+#[allow(clippy::too_many_arguments)] // Explicit geometry and live quota state.
 pub fn draw_quota_popover_overlay(
     frame: &mut Frame<'_>,
     p: &Palette,
@@ -7001,7 +7024,9 @@ mod tests {
         assert!(expanded_empty.list.y > collapsed.list.y);
 
         let expanded_query = nav_top_geometry(clip, 10.0, true, true);
-        let clear_rect = expanded_query.clear.expect("clear button should be visible");
+        let clear_rect = expanded_query
+            .clear
+            .expect("clear button should be visible");
         assert!(clear_rect.x >= search_rect.x);
         assert!(clear_rect.right() <= search_rect.right());
         assert!(clear_rect.y >= search_rect.y);

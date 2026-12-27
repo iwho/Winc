@@ -29,6 +29,14 @@ fn dragging_a_file_onto_a_folder_moves_it_and_its_tab_follows() {
     let mut app = app_with(&dir, false);
     let root = app.editor.workspace.as_ref().unwrap().root.clone();
     app.open_path(&root.join("notes.md"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while app.editor.active().is_some_and(|doc| doc.is_pending()) {
+        assert!(std::time::Instant::now() < deadline);
+        app.poll_loads();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    app.set_preview_mode(winc_editor::PreviewMode::Source);
     app.run(Command::Insert("edited ".into()));
     paint(&mut app);
 

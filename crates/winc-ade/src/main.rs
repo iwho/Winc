@@ -12,6 +12,7 @@ fn attach_parent_console() {
         fn AttachConsole(dw_process_id: u32) -> i32;
     }
     // 仅在 CLI 子命令下按需附加父控制台，避免 GUI 启动弹出黑框。
+    // SAFETY: AttachConsole takes a process identifier, retains no pointers, and its failure is harmless.
     unsafe {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
     }

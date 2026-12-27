@@ -7,7 +7,9 @@ use winc_agent::{Backend, Command, Event, Item, ItemKind, Session, TurnKey, Turn
 use super::RecordingProvider;
 use crate::app::agent::panel::{Connection, Opening, Panel};
 
-fn setup_panel(backend: Backend) -> (Panel, std::rc::Rc<std::cell::RefCell<Vec<(u64, Command)>>>) {
+type RecordedCommands = std::rc::Rc<std::cell::RefCell<Vec<(u64, Command)>>>;
+
+fn setup_panel(backend: Backend) -> (Panel, RecordedCommands) {
     let (provider, commands, _events) = RecordingProvider::new();
     let mut panel = Panel::new();
     panel.backend = backend;

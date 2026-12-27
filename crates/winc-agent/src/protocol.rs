@@ -1252,10 +1252,10 @@ pub fn parse_turn_error(error: &Value) -> FailureReason {
         .find_map(|field| error[field].as_str().and_then(sanitize_retry_at))
         .or_else(|| extract_retry_at_from_message(message));
 
-    if let Some(code) = extract_error_code_str(error) {
-        if let Some(reason) = classify_code_str(code, retry_at.clone()) {
-            return reason;
-        }
+    if let Some(code) = extract_error_code_str(error)
+        && let Some(reason) = classify_code_str(code, retry_at.clone())
+    {
+        return reason;
     }
 
     if let Some(info) = error

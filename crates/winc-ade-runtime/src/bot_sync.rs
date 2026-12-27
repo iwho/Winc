@@ -129,6 +129,9 @@ fn ignore(root: &Path) -> Result<(), BotSyncError> {
     ensure_bots_root_gitignore(root).map_err(|e| failure("gitignore", e))
 }
 /// Clones an empty directory or verifies its existing origin without rewriting it.
+///
+/// # Errors
+/// Returns URL, Git command, or repository binding errors.
 pub fn ensure_bots_repo_bound(root: &Path, repo_url: &str) -> Result<bool, BotSyncError> {
     let url =
         normalize_repo_url(repo_url).ok_or_else(|| BotSyncError::InvalidUrl(repo_url.into()))?;
@@ -194,18 +197,21 @@ fn scan_changes(root: &Path) -> Result<bool, BotSyncError> {
         if bytes.contains(&0) {
             continue;
         }
-        if let Ok(text) = std::str::from_utf8(&bytes) {
-            if let Err(reason) = check_text_sensitive(text) {
-                return Err(BotSyncError::SensitiveContent {
-                    path: path.into(),
-                    reason: reason.into(),
-                });
-            }
+        if let Ok(text) = std::str::from_utf8(&bytes)
+            && let Err(reason) = check_text_sensitive(text)
+        {
+            return Err(BotSyncError::SensitiveContent {
+                path: path.into(),
+                reason: reason.into(),
+            });
         }
     }
     Ok(!o.stdout.is_empty())
 }
 /// Synchronizes Bot files with origin, scanning pending text before committing.
+///
+/// # Errors
+/// Returns Git, file access, or content validation errors.
 pub fn sync_bots_repo(
     root: &Path,
     repo_url: &str,

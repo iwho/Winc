@@ -159,7 +159,11 @@ pub fn partition_bot_dispatches<'a>(
             None => true,
         })
         .collect();
-    out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| b.id.cmp(&a.id)));
+    out.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
     out
 }
 
@@ -243,9 +247,10 @@ pub fn collect_bot_home_files(paths: &BotHomePaths) -> Vec<BotHomeFileEntry> {
 /// 安全读取 Bot Home 文件内容（上限 `max_bytes`，按 UTF-8 字符边界截断，绝不 panic）。
 #[must_use]
 pub fn read_bot_file_preview(path: &Path, max_bytes: usize) -> BotFilePreview {
-    let title = path
-        .file_name()
-        .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let title = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(err) => {
@@ -1509,9 +1514,7 @@ impl WincAdeShell {
                     let from = rec.from_bot.as_deref().unwrap_or("Bot");
                     self.ensure_visible_worktree(&rec.repo, &rec.worktree);
                     self.expanded_worktrees.insert(rec.worktree.clone());
-                    if !self.external_daemon
-                        && !self.active_host_dispatches.contains_key(&rec.id)
-                    {
+                    if !self.external_daemon && !self.active_host_dispatches.contains_key(&rec.id) {
                         self.pending_dispatches.push_back(rec.clone());
                     }
                     notices.push(format!("已派工（{from} → {}）", rec.branch));
@@ -2452,7 +2455,8 @@ impl WincAdeShell {
                 self.client_picker_open = false;
                 self.selected_project = Some(repo.clone());
                 self.selected_worktree = Some(path.clone());
-                self.temp_wt_last_interaction.insert(path.clone(), now_secs());
+                self.temp_wt_last_interaction
+                    .insert(path.clone(), now_secs());
                 self.selected_diff_file = None;
                 self.diff_scroll = 0.0;
                 self.ensure_visible_worktree(&repo, &path);
@@ -2541,9 +2545,7 @@ impl WincAdeShell {
                     .agent_sessions
                     .iter()
                     .find(|s| {
-                        s.worktree == worktree
-                            && s.backend_key == backend_key
-                            && s.id == session_id
+                        s.worktree == worktree && s.backend_key == backend_key && s.id == session_id
                     })
                     .and_then(|s| s.bot_id.clone())
                 {
@@ -2841,8 +2843,7 @@ impl WincAdeShell {
             if self.focus != FocusTarget::None {
                 if self.focus == FocusTarget::WorktreeBranch {
                     self.wt_input_project = None;
-                } else if self.focus == FocusTarget::Search
-                    && self.search.text().trim().is_empty()
+                } else if self.focus == FocusTarget::Search && self.search.text().trim().is_empty()
                 {
                     self.search_open = false;
                 }
@@ -3194,8 +3195,7 @@ impl ShellHost for WincAdeShell {
                 } => {
                     if let Some(target) =
                         layout::hit_test(&self.last_hits, self.hover.0, self.hover.1)
-                    {
-                        if matches!(
+                        && matches!(
                             target,
                             HitTarget::BotSyncUrlInput
                                 | HitTarget::BotSyncPickFolder
@@ -3204,10 +3204,10 @@ impl ShellHost for WincAdeShell {
                                 | HitTarget::BotSyncSave
                                 | HitTarget::BotSyncCancel
                                 | HitTarget::ClosePopovers
-                        ) {
-                            self.handle_hit(target, ctx);
-                            ctx.actions.request_redraw = true;
-                        }
+                        )
+                    {
+                        self.handle_hit(target, ctx);
+                        ctx.actions.request_redraw = true;
                     }
                     return EventFlow::Handled;
                 }
@@ -3547,7 +3547,8 @@ impl ShellHost for WincAdeShell {
         );
         self.last_layout = layout;
         let open_items_by_bot = count_open_items_by_bot(&self.snapshot.items);
-        let bot_item_groups = partition_bot_items(&self.snapshot.items, self.active_bot_id.as_deref());
+        let bot_item_groups =
+            partition_bot_items(&self.snapshot.items, self.active_bot_id.as_deref());
         let bot_dispatches =
             partition_bot_dispatches(&self.snapshot.dispatches, self.active_bot_id.as_deref());
         let bot_sessions: Vec<&ShellAgentSession> = display_sessions
@@ -4309,7 +4310,10 @@ fn poll_host_dispatches_on(
                         track.branch
                     )
                 }
-                (None, _) => format!("派工 {dispatch_id}（来自 {from}）执行失败：{}", track.branch),
+                (None, _) => format!(
+                    "派工 {dispatch_id}（来自 {from}）执行失败：{}",
+                    track.branch
+                ),
             };
             // 仅对明确可降级的错误（quota_exceeded / executable_not_found / auth_required）
             // 且配置了尚未尝试的 --fallback 时，复用同一 worktree 切换至下一个后端。
@@ -4364,7 +4368,10 @@ fn poll_host_dispatches_on(
             updates.push((
                 dispatch_id.clone(),
                 winc_ade_runtime::DispatchStatus::Completed,
-                format!("派工 {dispatch_id}（来自 {from}）已完成，分支 {}", track.branch),
+                format!(
+                    "派工 {dispatch_id}（来自 {from}）已完成，分支 {}",
+                    track.branch
+                ),
                 provider_id,
                 None,
                 None,
@@ -5086,7 +5093,7 @@ mod tests {
     fn pick_preferred_session_prefers_selected_in_worktree_over_order() {
         let bot_wt = PathBuf::from("/bot-wt");
         let repo_wt = PathBuf::from("/repo-wt");
-        let live = vec![
+        let live = [
             // Older tab is selected_in_worktree; newer tab is not. Neither is foreground active.
             sample_session(&bot_wt, Some("bot-1"), "bot-old-selected", false, true, 10),
             sample_session(&bot_wt, Some("bot-1"), "bot-new", false, false, 20),
@@ -5096,11 +5103,9 @@ mod tests {
             sample_session(&repo_wt, None, "wt-new", false, false, 25),
         ];
 
-        let bot_target = pick_preferred_session(
-            live.iter()
-                .filter(|s| s.bot_id.as_deref() == Some("bot-1")),
-        )
-        .unwrap();
+        let bot_target =
+            pick_preferred_session(live.iter().filter(|s| s.bot_id.as_deref() == Some("bot-1")))
+                .unwrap();
         assert_eq!(bot_target.id, "bot-old-selected");
 
         let wt_target = pick_preferred_session(
@@ -5111,7 +5116,7 @@ mod tests {
         assert_eq!(wt_target.id, "wt-old-selected");
 
         // Foreground active still wins over parked selected_in_worktree.
-        let with_fg = vec![
+        let with_fg = [
             sample_session(&bot_wt, Some("bot-1"), "parked-sel", false, true, 100),
             sample_session(&bot_wt, Some("bot-1"), "fg-active", true, true, 1),
         ];
@@ -5146,10 +5151,7 @@ mod tests {
     fn first_worktree_load_preserves_hidden_worktrees() {
         let repo = PathBuf::from("/repo");
         let mut visible = BTreeMap::from([(repo.clone(), vec![repo.clone()])]);
-        let curr = vec![
-            test_wt("/repo", "main"),
-            test_wt("/repo-old-hidden", "old"),
-        ];
+        let curr = vec![test_wt("/repo", "main"), test_wt("/repo-old-hidden", "old")];
 
         let (changed, removed) =
             reconcile_refreshed_worktrees(&mut visible, &repo, None, &curr, &[]);
@@ -5163,7 +5165,8 @@ mod tests {
         let repo = PathBuf::from("/repo");
         let gone = PathBuf::from("/repo-gone");
         let keep = PathBuf::from("/repo-keep");
-        let mut visible = BTreeMap::from([(repo.clone(), vec![repo.clone(), keep.clone(), gone.clone()])]);
+        let mut visible =
+            BTreeMap::from([(repo.clone(), vec![repo.clone(), keep.clone(), gone.clone()])]);
         let prev = vec![
             test_wt("/repo", "main"),
             test_wt("/repo-keep", "keep"),
@@ -5185,8 +5188,7 @@ mod tests {
         let dispatched = PathBuf::from("/repo-dispatched");
         let other_repo = PathBuf::from("/other");
         let mut local = BTreeMap::from([(repo.clone(), vec![repo.clone()])]);
-        let previous =
-            BTreeMap::from([(repo.clone(), vec![repo.clone(), hidden_locally.clone()])]);
+        let previous = BTreeMap::from([(repo.clone(), vec![repo.clone(), hidden_locally.clone()])]);
         let current = BTreeMap::from([
             (
                 repo.clone(),
@@ -5222,19 +5224,21 @@ mod tests {
         );
         // 1) quota_exceeded with fallback -> updates summary with code/retry_at and dispatches next backend on same worktree.
         runtime
-            .send(RuntimeCommand::DispatchTask(winc_ade_runtime::DispatchRequest {
-                repo: dir.clone(),
-                branch: "feat/fb".to_owned(),
-                base_ref: None,
-                backend: Backend::Codex,
-                brief: "fix bug".to_owned(),
-                from_bot: Some("bot-2".to_owned()),
-                worktree_path: Some(wt.clone()),
-                model: None,
-                effort: None,
-                permissions: None,
-                fallback_backends: vec![Backend::Claude],
-            }))
+            .send(RuntimeCommand::DispatchTask(
+                winc_ade_runtime::DispatchRequest {
+                    repo: dir.clone(),
+                    branch: "feat/fb".to_owned(),
+                    base_ref: None,
+                    backend: Backend::Codex,
+                    brief: "fix bug".to_owned(),
+                    from_bot: Some("bot-2".to_owned()),
+                    worktree_path: Some(wt.clone()),
+                    model: None,
+                    effort: None,
+                    permissions: None,
+                    fallback_backends: vec![Backend::Claude],
+                },
+            ))
             .unwrap();
         // Wait for dispatch-1
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -5412,12 +5416,7 @@ mod tests {
         assert!(expanded.contains(&wt));
     }
 
-    fn make_test_item(
-        id: &str,
-        from: &str,
-        to: &str,
-        status: BotItemStatus,
-    ) -> BotItemRecord {
+    fn make_test_item(id: &str, from: &str, to: &str, status: BotItemStatus) -> BotItemRecord {
         BotItemRecord {
             id: id.to_owned(),
             from_bot: from.to_owned(),
@@ -5478,11 +5477,7 @@ mod tests {
 
     #[test]
     fn partition_bot_dispatches_filters_and_sorts_desc() {
-        fn make_dispatch(
-            id: &str,
-            from_bot: Option<&str>,
-            updated_at: u64,
-        ) -> DispatchRecord {
+        fn make_dispatch(id: &str, from_bot: Option<&str>, updated_at: u64) -> DispatchRecord {
             DispatchRecord {
                 id: id.to_owned(),
                 repo: PathBuf::from("/repo"),
@@ -5564,10 +5559,8 @@ mod tests {
         std::fs::write(paths.skills_dir.join("alpha").join("SKILL.md"), "a").expect("write a");
 
         let files = collect_bot_home_files(&paths);
-        let summary: Vec<(&str, BotHomeFileGroup)> = files
-            .iter()
-            .map(|f| (f.title.as_str(), f.group))
-            .collect();
+        let summary: Vec<(&str, BotHomeFileGroup)> =
+            files.iter().map(|f| (f.title.as_str(), f.group)).collect();
         assert_eq!(
             summary,
             vec![
@@ -5763,18 +5756,20 @@ mod tests {
         let empty_ts = BTreeMap::new();
 
         // Under 5 minutes -> no action.
-        assert!(evaluate_temp_worktree_actions(
-            &temp_map,
-            &dispatches,
-            &empty_sessions,
-            &empty_live,
-            &visible,
-            &empty_ts,
-            &empty_ts,
-            None,
-            1_000 + TEMP_WT_HIDE_SECS - 1,
-        )
-        .is_empty());
+        assert!(
+            evaluate_temp_worktree_actions(
+                &temp_map,
+                &dispatches,
+                &empty_sessions,
+                &empty_live,
+                &visible,
+                &empty_ts,
+                &empty_ts,
+                None,
+                1_000 + TEMP_WT_HIDE_SECS - 1,
+            )
+            .is_empty()
+        );
 
         // At 5 minutes -> Hide.
         assert_eq!(
@@ -5796,48 +5791,54 @@ mod tests {
         );
 
         // If user is currently viewing it -> no action.
-        assert!(evaluate_temp_worktree_actions(
-            &temp_map,
-            &dispatches,
-            &empty_sessions,
-            &empty_live,
-            &visible,
-            &empty_ts,
-            &empty_ts,
-            Some(wt.as_path()),
-            1_000 + TEMP_WT_DELETE_SECS,
-        )
-        .is_empty());
+        assert!(
+            evaluate_temp_worktree_actions(
+                &temp_map,
+                &dispatches,
+                &empty_sessions,
+                &empty_live,
+                &visible,
+                &empty_ts,
+                &empty_ts,
+                Some(wt.as_path()),
+                1_000 + TEMP_WT_DELETE_SECS,
+            )
+            .is_empty()
+        );
 
         // User interacted recently -> resets the 5m timer.
         let recent_interaction = BTreeMap::from([(wt.clone(), 1_000 + TEMP_WT_HIDE_SECS)]);
-        assert!(evaluate_temp_worktree_actions(
-            &temp_map,
-            &dispatches,
-            &empty_sessions,
-            &empty_live,
-            &visible,
-            &recent_interaction,
-            &empty_ts,
-            None,
-            1_000 + TEMP_WT_HIDE_SECS + 60,
-        )
-        .is_empty());
+        assert!(
+            evaluate_temp_worktree_actions(
+                &temp_map,
+                &dispatches,
+                &empty_sessions,
+                &empty_live,
+                &visible,
+                &recent_interaction,
+                &empty_ts,
+                None,
+                1_000 + TEMP_WT_HIDE_SECS + 60,
+            )
+            .is_empty()
+        );
 
         // Already hidden at 5m -> no redundant Hide.
         let hidden_visible = BTreeMap::from([(repo.clone(), vec![repo.clone()])]);
-        assert!(evaluate_temp_worktree_actions(
-            &temp_map,
-            &dispatches,
-            &empty_sessions,
-            &empty_live,
-            &hidden_visible,
-            &empty_ts,
-            &empty_ts,
-            None,
-            1_000 + TEMP_WT_HIDE_SECS + 10,
-        )
-        .is_empty());
+        assert!(
+            evaluate_temp_worktree_actions(
+                &temp_map,
+                &dispatches,
+                &empty_sessions,
+                &empty_live,
+                &hidden_visible,
+                &empty_ts,
+                &empty_ts,
+                None,
+                1_000 + TEMP_WT_HIDE_SECS + 10,
+            )
+            .is_empty()
+        );
 
         // At 24 hours -> Delete even when already hidden.
         assert_eq!(
@@ -5860,32 +5861,36 @@ mod tests {
 
         // Retry cooldown skips duplicate Delete.
         let attempted = BTreeMap::from([(wt.clone(), 1_000 + TEMP_WT_DELETE_SECS)]);
-        assert!(evaluate_temp_worktree_actions(
-            &temp_map,
-            &dispatches,
-            &empty_sessions,
-            &empty_live,
-            &hidden_visible,
-            &empty_ts,
-            &attempted,
-            None,
-            1_000 + TEMP_WT_DELETE_SECS + 60,
-        )
-        .is_empty());
+        assert!(
+            evaluate_temp_worktree_actions(
+                &temp_map,
+                &dispatches,
+                &empty_sessions,
+                &empty_live,
+                &hidden_visible,
+                &empty_ts,
+                &attempted,
+                None,
+                1_000 + TEMP_WT_DELETE_SECS + 60,
+            )
+            .is_empty()
+        );
 
         // Active dispatch never hides or deletes.
         dispatches[0].status = winc_ade_runtime::DispatchStatus::Running;
-        assert!(evaluate_temp_worktree_actions(
-            &temp_map,
-            &dispatches,
-            &empty_sessions,
-            &empty_live,
-            &visible,
-            &empty_ts,
-            &empty_ts,
-            None,
-            1_000 + TEMP_WT_DELETE_SECS * 2,
-        )
-        .is_empty());
+        assert!(
+            evaluate_temp_worktree_actions(
+                &temp_map,
+                &dispatches,
+                &empty_sessions,
+                &empty_live,
+                &visible,
+                &empty_ts,
+                &empty_ts,
+                None,
+                1_000 + TEMP_WT_DELETE_SECS * 2,
+            )
+            .is_empty()
+        );
     }
 }
