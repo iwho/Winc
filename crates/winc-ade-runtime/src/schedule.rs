@@ -137,6 +137,192 @@ pub fn save_bot_schedules(home_dir: &Path, schedules: &[ScheduleRecord]) -> io::
     result
 }
 
+/// Manage shared schedules using local files, without a GUI or daemon.
+///
+/// # Errors
+/// Returns invalid arguments, missing schedules, or file access failures.
+pub fn run_schedule_cli(args: &[String]) -> Result<String, String> {
+    let command = args
+        .first()
+        .map(String::as_str)
+        .ok_or("missing schedule command")?;
+    let allowed: &[&str] = match command {
+        "list" => &["--bot", "--bots-root"],
+        "add" => &[
+            "--bot",
+            "--bots-root",
+            "--title",
+            "--expr",
+            "--prompt",
+            "--prompt-file",
+            "--id",
+            "--missed",
+            "--disabled",
+        ],
+        "toggle" | "remove" => &["--bot", "--bots-root", "--id"],
+        _ => return Err(format!("unknown schedule command: {command}")),
+    };
+    let mut options = BTreeMap::new();
+    let mut i = 1;
+    while i < args.len() {
+        let key = args[i].as_str();
+        if !allowed.contains(&key) {
+            return Err(format!("unexpected argument: {key}"));
+        }
+        if options.contains_key(key) {
+            return Err(format!("duplicate argument: {key}"));
+        }
+        let value = if key == "--disabled" {
+            ""
+        } else {
+            i += 1;
+            args.get(i)
+                .filter(|v| !v.starts_with("--"))
+                .ok_or_else(|| format!("missing value for {key}"))?
+                .as_str()
+        };
+        options.insert(key, value);
+        i += 1;
+    }
+    let required = |key: &str| -> Result<&str, String> {
+        options
+            .get(key)
+            .copied()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| format!("missing {key}"))
+    };
+    let bot_id = required("--bot")?;
+    let configured = if let Some(root) = options.get("--bots-root") {
+        if root.trim().is_empty() {
+            return Err("empty --bots-root".into());
+        }
+        Some(std::path::PathBuf::from(root))
+    } else {
+        crate::store::ade_state_path()
+            .filter(|path| path.exists())
+            .map(|path| crate::store::load_state(&path))
+            .transpose()?
+            .and_then(|state| state.ui.bots_root)
+    };
+    let root = crate::bot_home::resolve_bots_root(configured.as_deref());
+    let home = root.join(crate::bot_home::sanitize_bot_id(bot_id));
+    let mut schedules = load_bot_schedules(&home);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs();
+    let output = match command {
+        "list" => Json::object(vec![
+            ("botId", Json::String(bot_id.into())),
+            (
+                "schedules",
+                Json::Array(
+                    schedules
+                        .iter()
+                        .map(|s| schedule_cli_json(s, now))
+                        .collect(),
+                ),
+            ),
+        ]),
+        "add" => {
+            let title = required("--title")?;
+            let expr = required("--expr")?;
+            if next_run_after(expr, now).is_none() {
+                return Err("invalid schedule expression".into());
+            }
+            let prompt = match (options.get("--prompt"), options.get("--prompt-file")) {
+                (Some(_), Some(_)) => {
+                    return Err("--prompt and --prompt-file are mutually exclusive".into());
+                }
+                (Some(prompt), None) => (*prompt).to_owned(),
+                (None, Some(path)) => fs::read_to_string(path)
+                    .map_err(|e| format!("read prompt file: {e}"))?
+                    .trim_start_matches('\u{feff}')
+                    .to_owned(),
+                (None, None) => return Err("missing --prompt or --prompt-file".into()),
+            };
+            if prompt.trim().is_empty() {
+                return Err("prompt must not be empty".into());
+            }
+            let missed_policy = match options.get("--missed").copied().unwrap_or("skip") {
+                "skip" => MissedRunPolicy::Skip,
+                "run_once" => MissedRunPolicy::RunOnce,
+                _ => return Err("--missed must be skip or run_once".into()),
+            };
+            let id = if options.contains_key("--id") {
+                required("--id")?.to_owned()
+            } else {
+                let mut n = 1u64;
+                while schedules.iter().any(|s| s.id == format!("sched-{n}")) {
+                    n += 1;
+                }
+                format!("sched-{n}")
+            };
+            if schedules.iter().any(|s| s.id == id) {
+                return Err(format!("schedule already exists: {id}"));
+            }
+            let record = ScheduleRecord {
+                id,
+                title: title.into(),
+                prompt,
+                expr: expr.into(),
+                enabled: !options.contains_key("--disabled"),
+                missed_policy,
+            };
+            let output = schedule_cli_json(&record, now);
+            schedules.push(record);
+            save_bot_schedules(&home, &schedules).map_err(|e| format!("save schedules: {e}"))?;
+            output
+        }
+        "toggle" | "remove" => {
+            let id = required("--id")?;
+            let index = schedules
+                .iter()
+                .position(|s| s.id == id)
+                .ok_or_else(|| format!("schedule not found: {id}"))?;
+            let output = if command == "toggle" {
+                schedules[index].enabled = !schedules[index].enabled;
+                schedule_cli_json(&schedules[index], now)
+            } else {
+                schedules.remove(index);
+                Json::object(vec![
+                    ("removed", Json::String(id.into())),
+                    ("botId", Json::String(bot_id.into())),
+                ])
+            };
+            save_bot_schedules(&home, &schedules).map_err(|e| format!("save schedules: {e}"))?;
+            output
+        }
+        _ => unreachable!(),
+    };
+    Ok(output.write(2))
+}
+
+fn schedule_cli_json(s: &ScheduleRecord, now: u64) -> Json {
+    Json::object(vec![
+        ("id", Json::String(s.id.clone())),
+        ("title", Json::String(s.title.clone())),
+        ("expr", Json::String(s.expr.clone())),
+        ("cadence", Json::String(format_schedule_cadence(&s.expr))),
+        ("enabled", Json::Bool(s.enabled)),
+        (
+            "missedPolicy",
+            Json::String(
+                match s.missed_policy {
+                    MissedRunPolicy::Skip => "skip",
+                    MissedRunPolicy::RunOnce => "runOnce",
+                }
+                .into(),
+            ),
+        ),
+        ("prompt", Json::String(s.prompt.clone())),
+        (
+            "nextRunAt",
+            next_run_after(&s.expr, now).map_or(Json::Null, |n| Json::Number(n as f64)),
+        ),
+    ])
+}
+
 fn number(s: &str) -> Option<u64> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -335,6 +521,140 @@ pub fn collect_due_schedules(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schedule_cli_lifecycle_and_validation() {
+        let root = std::env::temp_dir().join(format!(
+            "winc-schedule-cli-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let call = |args: &[&str]| {
+            let mut args: Vec<String> = args.iter().map(|s| (*s).into()).collect();
+            args.extend(["--bots-root".into(), root.to_string_lossy().into_owned()]);
+            run_schedule_cli(&args)
+        };
+        let add = [
+            "add",
+            "--bot",
+            "../bot",
+            "--title",
+            "test",
+            "--expr",
+            "@every 30m",
+            "--prompt",
+            "hello",
+        ];
+        let created = Json::parse(&call(&add).unwrap()).unwrap();
+        assert_eq!(created.get("id").and_then(Json::as_str), Some("sched-1"));
+        assert!(created.get("nextRunAt").is_some());
+        let second = Json::parse(&call(&add).unwrap()).unwrap();
+        assert_eq!(second.get("id").and_then(Json::as_str), Some("sched-2"));
+        let home = root.join(crate::bot_home::sanitize_bot_id("../bot"));
+        assert_eq!(home.parent(), Some(root.as_path()));
+        let before = fs::read(home.join("schedules.json")).unwrap();
+        let listed = Json::parse(&call(&["list", "--bot", "../bot"]).unwrap()).unwrap();
+        assert_eq!(
+            listed
+                .get("schedules")
+                .and_then(Json::as_array)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(before, fs::read(home.join("schedules.json")).unwrap());
+        let toggled =
+            Json::parse(&call(&["toggle", "--bot", "../bot", "--id", "sched-1"]).unwrap()).unwrap();
+        assert_eq!(toggled.get("enabled").and_then(Json::as_bool), Some(false));
+        for key in ["lastRunAt", "lastStatus", "nextRunAt"] {
+            assert!(
+                !fs::read_to_string(home.join("schedules.json"))
+                    .unwrap()
+                    .contains(key)
+            );
+        }
+        let mut duplicate = add.to_vec();
+        duplicate.extend(["--id", "sched-1"]);
+        assert!(call(&duplicate).unwrap_err().contains("already exists"));
+        for expr in ["bad cron", "@every 0m", "61 * * * *"] {
+            let mut invalid = add;
+            invalid[6] = expr;
+            assert!(call(&invalid).unwrap_err().contains("expression"));
+        }
+        for args in [
+            vec!["list"],
+            vec!["toggle", "--bot", "../bot"],
+            vec!["remove", "--bot", "../bot"],
+            vec!["toggle", "--bot", "../bot", "--id", "missing"],
+            vec!["remove", "--bot", "../bot", "--id", "missing"],
+        ] {
+            assert!(call(&args).is_err());
+        }
+        let removed =
+            Json::parse(&call(&["remove", "--bot", "../bot", "--id", "sched-1"]).unwrap()).unwrap();
+        assert_eq!(
+            removed.get("removed").and_then(Json::as_str),
+            Some("sched-1")
+        );
+        assert_eq!(load_bot_schedules(&home).len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn schedule_cli_prompt_files() {
+        let root = std::env::temp_dir().join(format!(
+            "winc-schedule-prompt-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("prompt.txt");
+        let base: Vec<String> = [
+            "add",
+            "--bot",
+            "bot",
+            "--title",
+            "test",
+            "--expr",
+            "@every 1h",
+            "--prompt-file",
+        ]
+        .iter()
+        .map(|s| (*s).into())
+        .chain([
+            file.to_string_lossy().into_owned(),
+            "--bots-root".into(),
+            root.to_string_lossy().into_owned(),
+        ])
+        .collect();
+        for prompt in [
+            "\u{4e2d}\u{6587}\n\u{6307}\u{4ee4}",
+            "\u{feff}\u{4e2d}\u{6587}\n\u{6307}\u{4ee4}",
+        ] {
+            fs::write(&file, prompt).unwrap();
+            let output = Json::parse(&run_schedule_cli(&base).unwrap()).unwrap();
+            assert_eq!(
+                output.get("prompt").and_then(Json::as_str),
+                Some("\u{4e2d}\u{6587}\n\u{6307}\u{4ee4}")
+            );
+        }
+        let mut both = base.clone();
+        both.extend(["--prompt".into(), "inline".into()]);
+        assert!(
+            run_schedule_cli(&both)
+                .unwrap_err()
+                .contains("mutually exclusive")
+        );
+        for body in [vec![0xff], b"   ".to_vec()] {
+            fs::write(&file, body).unwrap();
+            assert!(run_schedule_cli(&base).is_err());
+        }
+        let mut empty_title = base.clone();
+        empty_title[4] = " ".into();
+        assert!(run_schedule_cli(&empty_title).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     fn record(policy: MissedRunPolicy) -> ScheduleRecord {
         ScheduleRecord {
