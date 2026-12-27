@@ -85,6 +85,11 @@ impl Backend {
         }
     }
 
+    /// Resolves the Codex executable path, checking configured path, `PATH`, and platform installs.
+    pub fn resolve_codex_executable(configured: Option<PathBuf>) -> Option<PathBuf> {
+        codex::resolve_codex_executable(configured)
+    }
+
     /// Starts the selected backend on a supervised connection.
     ///
     /// # Errors

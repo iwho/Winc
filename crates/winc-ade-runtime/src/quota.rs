@@ -296,7 +296,8 @@ pub fn probe_codex_quota(executable: Option<&Path>) -> Result<AgentQuotaSnapshot
     use std::io::{BufRead, BufReader, Write};
 
     let program = executable
-        .map(|p| p.to_path_buf())
+        .map(Path::to_path_buf)
+        .or_else(|| winc_agent::Backend::resolve_codex_executable(None))
         .unwrap_or_else(|| std::path::PathBuf::from("codex"));
     let mut cmd = Command::new(program);
     cmd.arg("app-server")

@@ -5679,11 +5679,27 @@ fn compact_quota_label(
         }
 
         // 排除“已过期且为 0%”的窗口；若全部被排除则视为可用但无活跃限制。
-        let active_best = buckets
+        // 底部徽章优先展示 5h 额度（window_minutes == 300），不存在时回落到最短窗口。
+        let active_buckets: Vec<&winc_ade_runtime::QuotaBucket> = buckets
             .iter()
             .copied()
             .filter(|b| !(b.remaining_pct <= 0.0 && b.resets_at.is_some_and(|ts| ts <= now)))
-            .min_by(cmp_bucket);
+            .collect();
+        let active_best = active_buckets
+            .iter()
+            .copied()
+            .find(|b| b.window_minutes == 300)
+            .or_else(|| {
+                active_buckets.into_iter().min_by(|a, b| {
+                    a.window_minutes
+                        .cmp(&b.window_minutes)
+                        .then_with(|| {
+                            a.remaining_pct
+                                .partial_cmp(&b.remaining_pct)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                })
+            });
         if let Some(bucket) = active_best {
             available_bottlenecks.push(bucket);
         }
@@ -6094,8 +6110,9 @@ mod tests {
         use winc_ade_runtime::{AgentQuotaSnapshot, QuotaBucket, format_countdown};
         let now = 1_700_000_000;
 
-        // 1) Antigravity 双组：Gemini 可用（周 27%、5h 39%），Claude/GPT 的 5h 已耗尽 → 取 Gemini 瓶颈 27%。
+        // 1) Antigravity 双组：Gemini 可用（周 27%、5h 39%），Claude/GPT 的 5h 已耗尽 → 底部优先显示 Gemini 的 5h 额度 39%。
         let gemini_week_reset = now + 86_400;
+        let gemini_5h_reset = now + 3_600;
         let snap_multi = AgentQuotaSnapshot {
             backend: Backend::Antigravity,
             tier: None,
@@ -6113,7 +6130,7 @@ mod tests {
                     label: "5h".to_owned(),
                     window_minutes: 300,
                     remaining_pct: 39.0,
-                    resets_at: Some(now + 3_600),
+                    resets_at: Some(gemini_5h_reset),
                     note: None,
                 },
                 QuotaBucket {
@@ -6137,10 +6154,10 @@ mod tests {
             error: None,
         };
         let (label, pct) = compact_quota_label(&snap_multi, now);
-        assert_eq!(pct, Some(27.0));
+        assert_eq!(pct, Some(39.0));
         assert_eq!(
             label,
-            format!("27% {}", format_countdown(gemini_week_reset, now))
+            format!("39% {}", format_countdown(gemini_5h_reset, now))
         );
 
         // 2) 双组全部耗尽：组内取最晚重置时间，跨组取最早恢复时间。
