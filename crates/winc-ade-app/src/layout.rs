@@ -324,6 +324,8 @@ pub enum HitTarget {
     // 右侧 Bot 面板
     /// 在 `RightPaneMode::Tools` 与 `RightPaneMode::BotPanel` 之间切换（切入 `BotPanel` 时置 `diff_open = true`）。
     ToggleBotPanel,
+    /// Select a classic right-pane tools view.
+    SelectToolsView(winc_app::shell::ShellToolsView),
     /// 指定 `bot_id` 并打开右栏 `BotPanel`。
     OpenBotPanel(String),
     /// 切换 Bot 面板当前页签（`Items` / `Chats` / `Files`）。
