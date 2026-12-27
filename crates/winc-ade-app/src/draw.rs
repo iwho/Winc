@@ -3257,6 +3257,32 @@ fn draw_inbox_card(
     );
     push_top_hit(out, filter_rect, HitTarget::ToggleInboxFilter);
 
+    let has_unread = state
+        .snapshot
+        .inbox
+        .iter()
+        .any(|i| i.state == InboxState::Unread);
+    if has_unread {
+        let width = frame.measure(Font::ui(fonts.ui_small), "Read all") + 18.0;
+        let read_all_rect = Rect::new(
+            filter_rect.x - 6.0 - width,
+            filter_rect.y,
+            width,
+            BUTTON_SMALL,
+        );
+        draw_pill_button(
+            frame,
+            p,
+            fonts,
+            read_all_rect,
+            "Read all",
+            false,
+            state.hover,
+            hdr,
+        );
+        push_top_hit(out, read_all_rect, HitTarget::InboxMarkAllRead);
+    }
+
     let scroll_area = Rect::new(
         main.x,
         hdr.bottom(),
