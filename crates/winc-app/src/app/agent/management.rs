@@ -207,8 +207,11 @@ impl Panel {
             return true;
         }
         if let Some(target) = self.backend_panel_mut(backend) {
-            target.title_received(&session, Some(title.clone()));
-            target.submit(Command::RenameSession { session, title });
+            let display = target.apply_user_title(&session, &title).unwrap_or(title);
+            target.submit(Command::RenameSession {
+                session,
+                title: display,
+            });
         }
         true
     }

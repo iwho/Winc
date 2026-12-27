@@ -58,6 +58,10 @@ pub(super) const AI: &[Field] = &[
             (!headers.is_empty()).then(|| Json::object(pairs))
         },
     },
+    string_field!("titleLanguage", thread_title_language),
+    string_field!("titleMode", thread_title_mode),
+    string_field!("titleModel", thread_title_model),
+    bool_field!("titleSyncToProvider", thread_title_sync_to_provider),
 ];
 
 impl Config {

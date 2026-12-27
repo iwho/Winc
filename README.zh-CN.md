@@ -52,6 +52,7 @@
 
 - **Winc ADE 浮动卡片工作台（`winc-ade`）**：原生 Rust + `cpui-render` 打造的 Orca 式浮动岛外壳（左导航 / 主对话 / 右侧审阅与工具分栏 + 底部 Git 状态栏 + 可选 `winc-aded` 本地守护进程），零 Electron / WebView 负担，直接挂载原生 `winc-agent` 面板、Diff 审阅与文件/搜索/Git 侧栏。
 - **Bot 一等公民（Bot Home 与纯 Rust 内置记忆）**：每个 Bot 拥有独立控制目录 `<ade_state_dir>/ade-bots/<id>/`，包含托管文件（`bot.json`、`AGENTS.md`、`CLAUDE.md`、`skills/` 及 `.agents/skills` / `.claude/skills` Junction/符号链接）与用户/Bot 资产（`SOUL.md`、`MEMORY.md`、`memory/<topic>.md`）。外部项目目录（`working_dir`）严格隔离，绝不污染 Git 仓库；纯 Rust 内置记忆引擎提供敏感信息预过滤、去重、关键词/中文 bigram 召回与严格 Token 预算裁剪（已取代历史外置 `personal-harness` CLI）。
+- **Bot 与工作树右栏职责隔离**：在 Winc ADE 中，右侧工具栏严格按当前上下文呈现——**Bot 上下文**只保留 **Bot 面板**（隐藏 Git 提交标签与底部 Git 面板），**工作树上下文**只保留 **Git 提交与底部 Git 面板**（隐藏 Bot 标签），避免跨概念混排。
 - **原生零重壳 Agent 集成**：完全采用 Winc 原生 Rust + `cpui-render` CPU 渲染，关闭时不驻留后台子进程，守住原版约 0.1 秒冷启动与低内存占用优势。
 - **协议中立的多后端协同**：
   - 原生支持 **Codex**（`codex app-server`）；

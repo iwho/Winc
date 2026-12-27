@@ -575,6 +575,14 @@ pub struct Config {
     pub ai_verify_certificate: Option<bool>,
     /// 请求模型服务时附加的请求头（名称 → 值），名称相同（不分大小写）时代替内置的请求头。
     pub ai_headers: BTreeMap<String, String>,
+    /// 自动生成会话标题的目标语言（`zh-CN`、`zh-TW`、`en-US`、`auto`、`provider`），默认 `zh-CN`。
+    pub thread_title_language: Option<String>,
+    /// 自动生成会话标题的策略（`provider_native`、`smart_normalize`、`winc_managed`），默认 `smart_normalize`。
+    pub thread_title_mode: Option<String>,
+    /// 自动生成会话标题使用的模型（`auto` 或已配置模型名），默认 `auto`。
+    pub thread_title_model: Option<String>,
+    /// 是否将 Winc 管理的标题同步回支持重命名的 Provider，默认 `false`。
+    pub thread_title_sync_to_provider: Option<bool>,
     /// 文件树、快速打开、全局搜索和目录监视排除的条目（`files.exclude`），按 `.gitignore`
     /// 的写法；为 `None` 时使用默认的名单（`winc_search::DEFAULT_EXCLUDE`）。项目配置中的规则
     /// 追加在用户配置之后。

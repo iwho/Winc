@@ -97,6 +97,10 @@ confirming the integration is necessary.
 
 ## Validation
 
+Worktree build isolation:
+- Do not set or rely on a shared global `CARGO_TARGET_DIR` across worktrees.
+- By default, let each worktree build into its own `target/` directory. If you must override the target directory, always isolate it per worktree (for example, `CARGO_TARGET_DIR=G:\cargo-target\<worktree-name>` or `--target-dir`).
+
 Prefer these forms:
 
 ```text

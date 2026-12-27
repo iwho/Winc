@@ -511,6 +511,10 @@ impl SettingsPage {
                             S::AiProtocol,
                             S::AiModel,
                             S::AiReasoningEffort,
+                            S::AiTitleLanguage,
+                            S::AiTitleMode,
+                            S::AiTitleModel,
+                            S::AiTitleSyncToProvider,
                             S::AiTimeout,
                             S::AiVerifyCertificate,
                         ],
@@ -830,6 +834,10 @@ impl Setting {
             | S::AiProtocol
             | S::AiModel
             | S::AiReasoningEffort
+            | S::AiTitleLanguage
+            | S::AiTitleMode
+            | S::AiTitleModel
+            | S::AiTitleSyncToProvider
             | S::AiCommitPrompt
             | S::AiTimeout
             | S::AiVerifyCertificate

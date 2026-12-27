@@ -87,7 +87,13 @@ impl Setting {
     pub fn is_ai_text(self) -> bool {
         matches!(
             self,
-            Setting::AiBaseUrl | Setting::AiModel | Setting::AiReasoningEffort | Setting::AiApiKey
+            Setting::AiBaseUrl
+            | Setting::AiModel
+            | Setting::AiReasoningEffort
+            | Setting::AiTitleLanguage
+            | Setting::AiTitleMode
+            | Setting::AiTitleModel
+            | Setting::AiApiKey
         )
     }
 }
@@ -200,6 +206,7 @@ impl Setting {
             | Setting::MarkdownSelectionToolbar
             | Setting::CheckUpdates
             | Setting::AiVerifyCertificate
+            | Setting::AiTitleSyncToProvider
             | Setting::TrimTrailingWhitespace
             | Setting::InsertFinalNewline
             | Setting::FormatOnSave
@@ -265,6 +272,9 @@ impl Setting {
             | Setting::AiBaseUrl
             | Setting::AiModel
             | Setting::AiReasoningEffort
+            | Setting::AiTitleLanguage
+            | Setting::AiTitleMode
+            | Setting::AiTitleModel
             | Setting::AiApiKey
             | Setting::GithubToken
             | Setting::AiHeader(_)

@@ -449,6 +449,14 @@ pub enum Setting {
     AiModel,
     /// 推理强度（`ai.reasoningEffort`）；未设置时使用模型的默认值。
     AiReasoningEffort,
+    /// 自动生成会话标题的目标语言（`ai.titleLanguage`）。
+    AiTitleLanguage,
+    /// 自动生成会话标题的模式（`ai.titleMode`）。
+    AiTitleMode,
+    /// 自动生成会话标题的模型（`ai.titleModel`）。
+    AiTitleModel,
+    /// 是否将 Winc 管理的标题同步回支持重命名的 Provider（`ai.titleSyncToProvider`）。
+    AiTitleSyncToProvider,
     /// 生成提交信息的提示词：内置的，或配置目录中的自定义文件。
     AiCommitPrompt,
     /// 等待模型响应的最长时间（`ai.timeout`，秒）。
