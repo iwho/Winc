@@ -11,6 +11,29 @@ const CLOSE_W: f32 = 18.0;
 /// 关闭按钮的边长。
 const CLOSE_BUTTON: f32 = 16.0;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabStatus {
+    Waiting,
+    Failed,
+    Running,
+    Completed,
+    None,
+}
+
+fn tab_status(waiting: bool, failed: bool, running: bool, completed: bool) -> TabStatus {
+    if waiting {
+        TabStatus::Waiting
+    } else if failed {
+        TabStatus::Failed
+    } else if running {
+        TabStatus::Running
+    } else if completed {
+        TabStatus::Completed
+    } else {
+        TabStatus::None
+    }
+}
+
 /// Draws one closable session tab per open conversation in the active worktree
 /// across all backends (active + parked). Tab labels show the session title
 /// (ellipsized to a maximum width), followed immediately by a `+` button that
@@ -46,22 +69,36 @@ pub(super) fn draw_session_tabs(
     let tab_h = BUTTON_SMALL.min(area.h);
 
     for item in items {
+        let unread =
+            panel.unread_session_tab(item.backend, &item.id, item.completed_at, item.active);
+        let status = tab_status(item.waiting, item.failed, item.running, unread);
+        let status_w = if status == TabStatus::None { 0.0 } else { 16.0 };
         let label = item.title.as_str();
         let desired = (frame.measure_compat(AgentFont::Ui, app.fonts.ui_small, label)
             + ICON_W
             + CLOSE_W
+            + status_w
             + 2.0 * TAB_PAD
             + 4.0)
             .clamp(MIN_SESSION_TAB_W, MAX_SESSION_TAB_W);
         let max_here = (area.right() - plus_reserve - x).max(0.0);
         let width = desired.min(equal.max(MIN_SESSION_TAB_W)).min(max_here);
-        if width < 48.0 {
+        if width < ICON_W + CLOSE_W + status_w + 2.0 * TAB_PAD {
             break;
         }
         let tab = Rect::new(x, tab_y, width, tab_h);
         let hovered = hover_enabled && tab.contains(mx, my);
         workspace::top_bar::draw_tab_fill(frame, p, tab, item.active, hovered, area);
-        if item.active {
+        let underline = if item.active {
+            Some(p.accent)
+        } else {
+            match status {
+                TabStatus::Waiting => Some(p.warning),
+                TabStatus::Failed => Some(p.error),
+                _ => None,
+            }
+        };
+        if let Some(color) = underline {
             frame.rect_clipped(
                 Rect::new(
                     tab.x + TAB_PAD,
@@ -70,7 +107,7 @@ pub(super) fn draw_session_tabs(
                     2.0,
                 ),
                 1.0,
-                p.accent,
+                color,
                 area,
             );
         }
@@ -89,26 +126,37 @@ pub(super) fn draw_session_tabs(
             icon_color,
             tab,
         );
-        if item.waiting || item.running || item.failed {
-            let dot_color = if item.waiting {
-                p.warning
-            } else if item.failed {
-                p.error
-            } else {
-                p.accent
-            };
-            frame.rect_clipped(
-                Rect::new(icx + 3.5, icy + 3.0, 4.5, 4.5),
-                2.25,
-                dot_color,
+        let status_center = (tab.right() - TAB_PAD - CLOSE_W - status_w / 2.0, icy);
+        match status {
+            TabStatus::Waiting | TabStatus::Failed => {
+                let color = if status == TabStatus::Waiting {
+                    p.warning
+                } else {
+                    p.error
+                };
+                frame.rect_clipped(
+                    Rect::new(status_center.0 - 3.0, icy - 3.0, 6.0, 6.0),
+                    3.0,
+                    color,
+                    tab,
+                );
+            }
+            TabStatus::Running => icons::spinner(
+                frame,
+                status_center,
+                4.5,
+                icons::spin_turn() * 0.5,
+                p.accent,
                 tab,
-            );
+            ),
+            TabStatus::Completed => icons::check(frame, status_center, 11.0, p.git_added, tab),
+            TabStatus::None => {}
         }
 
         let text = Rect::new(
             tab.x + ICON_W + TAB_PAD,
             tab.y,
-            (tab.right() - CLOSE_W - TAB_PAD - tab.x - ICON_W - TAB_PAD).max(0.0),
+            (tab.right() - CLOSE_W - status_w - TAB_PAD - tab.x - ICON_W - TAB_PAD).max(0.0),
             tab.h,
         );
         let label = ellipsize(frame, label, app.fonts.ui_small, text.w);
@@ -343,5 +391,32 @@ fn draw_state(
         WorktreeAgentState::Waiting => icons::warning(frame, center, p.warning, clip),
         WorktreeAgentState::Completed => icons::done(frame, center, p.accent, clip),
         WorktreeAgentState::Failed => icons::error(frame, center, p.error, clip),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_tab_status_priority() {
+        for bits in 0..16 {
+            let waiting = bits & 8 != 0;
+            let failed = bits & 4 != 0;
+            let running = bits & 2 != 0;
+            let completed = bits & 1 != 0;
+            let expected = [
+                (waiting, TabStatus::Waiting),
+                (failed, TabStatus::Failed),
+                (running, TabStatus::Running),
+                (completed, TabStatus::Completed),
+                (true, TabStatus::None),
+            ]
+            .into_iter()
+            .find(|(enabled, _)| *enabled)
+            .unwrap()
+            .1;
+            assert_eq!(tab_status(waiting, failed, running, completed), expected);
+        }
     }
 }

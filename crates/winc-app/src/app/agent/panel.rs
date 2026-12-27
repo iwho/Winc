@@ -788,6 +788,8 @@ pub(crate) struct Panel {
     pub(crate) provider: Option<Box<dyn AgentProvider>>,
     pub(crate) accepts_images: bool,
     pub(crate) conversations: HashMap<String, Conversation>,
+    // Backend has no Ord implementation; its stable key keeps this map Agent-local.
+    pub(crate) viewed_tab_completions: BTreeMap<(&'static str, String), Instant>,
     pub(crate) access_seq: u64,
     pub(crate) next_session_order: u64,
     pub(crate) selected: Option<String>,
@@ -884,6 +886,7 @@ impl Panel {
             dirty_session_preferences: BTreeMap::new(),
             backend: Backend::default(),
             parked_backends: HashMap::new(),
+            viewed_tab_completions: BTreeMap::new(),
             history_probe_failed: false,
             provider: None,
             accepts_images: true,
@@ -982,6 +985,39 @@ fn latest_turn_error_meta(conv: &Conversation) -> (Option<String>, Option<String
 }
 
 impl Panel {
+    /// Records only Tab-local read state; completion timestamps remain available to the shell.
+    pub(crate) fn unread_session_tab(
+        &mut self,
+        backend: Backend,
+        id: &str,
+        completed_at: Option<Instant>,
+        active: bool,
+    ) -> bool {
+        let Some(done) = completed_at else {
+            return false;
+        };
+        // Keep read state with its backend panel when backends are parked/swapped.
+        let owner = if backend != self.backend && self.parked_backends.contains_key(&backend) {
+            self.parked_backends.get_mut(&backend).unwrap()
+        } else {
+            self
+        };
+        let key = (backend.key(), id.to_owned());
+        if active {
+            owner
+                .viewed_tab_completions
+                .entry(key)
+                .and_modify(|seen| *seen = (*seen).max(done))
+                .or_insert(done);
+            false
+        } else {
+            owner
+                .viewed_tab_completions
+                .get(&key)
+                .is_none_or(|seen| done > *seen)
+        }
+    }
+
     /// 收集当前工作树下所有后端（当前活跃 + 已停放）的会话标签，按创建顺序稳定排列。
     pub(crate) fn session_tabs(&self) -> Vec<SessionTabItem> {
         let mut items = Vec::new();
@@ -1233,6 +1269,17 @@ impl Panel {
                 }
                 needs_redraw |= redraw;
             }
+        }
+        // Session Tab spinners also need frames when only a background session runs.
+        if animate
+            && self
+                .session_tabs()
+                .iter()
+                .any(|tab| tab.running && !tab.waiting && !tab.failed)
+        {
+            let wake = now + Duration::from_millis(33);
+            next_wake = Some(next_wake.map_or(wake, |prev| prev.min(wake)));
+            needs_redraw = true;
         }
         (next_wake, needs_redraw)
     }

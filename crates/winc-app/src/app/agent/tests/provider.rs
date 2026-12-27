@@ -2749,3 +2749,53 @@ fn antigravity_permission_pool_switch_preserves_other_sessions_and_resumes_targe
             .any(|(_, cmd)| matches!(cmd, Command::Resume(id) if id == "s2"))
     );
 }
+
+#[test]
+fn session_tab_completion_read_lifecycle_preserves_completion() {
+    let (mut app, key) = test_panel(0);
+    let panel = app.agent.as_mut().unwrap();
+    panel.event(Event::TurnStarted(None, key.clone()));
+    panel.event(Event::TurnEnded(key.clone(), TurnStatus::Completed));
+    let backend = panel.backend;
+    let done = panel.conversations[&key.session].completed_at.unwrap();
+    assert!(!panel.unread_session_tab(backend, &key.session, None, false));
+    assert!(panel.unread_session_tab(backend, &key.session, Some(done), false));
+    assert!(panel.viewed_tab_completions.is_empty());
+    assert!(!panel.unread_session_tab(backend, &key.session, Some(done), true));
+    assert!(!panel.unread_session_tab(backend, &key.session, Some(done), false));
+    assert_eq!(panel.conversations[&key.session].completed_at, Some(done));
+
+    let newer = done + Duration::from_secs(1);
+    panel
+        .conversations
+        .get_mut(&key.session)
+        .unwrap()
+        .completed_at = Some(newer);
+    assert!(panel.unread_session_tab(backend, &key.session, Some(newer), false));
+    assert!(!panel.unread_session_tab(backend, &key.session, Some(newer), true));
+    assert!(!panel.unread_session_tab(backend, &key.session, Some(newer), false));
+    assert_eq!(panel.conversations[&key.session].completed_at, Some(newer));
+    // The same session id from another backend has independent read state.
+    assert!(panel.unread_session_tab(Backend::Claude, &key.session, Some(done), false));
+    let mut parked = Box::new(Panel::new());
+    parked.backend = Backend::Claude;
+    panel.parked_backends.insert(Backend::Claude, parked);
+    assert!(!panel.unread_session_tab(Backend::Claude, &key.session, Some(done), true));
+    // Read state follows its owner when the backend becomes active.
+    let mut promoted = panel.parked_backends.remove(&Backend::Claude).unwrap();
+    assert!(!promoted.unread_session_tab(Backend::Claude, &key.session, Some(done), false));
+}
+
+#[test]
+fn background_session_tab_spinner_schedules_redraw() {
+    let (mut app, key) = test_panel(0);
+    let panel = app.agent.as_mut().unwrap();
+    panel.event(Event::TurnStarted(None, key));
+    panel.selected = None;
+    let now = Instant::now();
+    assert!(!panel.busy());
+    let (wake, redraw) = panel.tick_scrollbars(now, true);
+    assert!(redraw);
+    assert!(wake.is_some_and(|wake| wake <= now + Duration::from_millis(33)));
+    assert_eq!(panel.tick_scrollbars(now, false), (None, false));
+}
