@@ -1697,7 +1697,7 @@ impl WincAdeShell {
                     }
                     redraw = true;
                 }
-                RuntimeEvent::BotItemUpdated(_) => {
+                RuntimeEvent::BotItemUpdated(_) | RuntimeEvent::BotUpdated(_) => {
                     redraw = true;
                 }
                 RuntimeEvent::Error(err) => {
@@ -1715,6 +1715,37 @@ impl WincAdeShell {
                 &previous.visible_worktrees,
                 &self.snapshot.visible_worktrees,
             );
+            if self.snapshot.bots != previous.bots && self.snapshot.bots != self.bot_records {
+                let prev_collapsed: std::collections::BTreeMap<String, bool> = self
+                    .bots
+                    .iter()
+                    .map(|b| (b.id.clone(), b.collapsed))
+                    .collect();
+                self.bot_records = self.snapshot.bots.clone();
+                self.bots = self
+                    .bot_records
+                    .iter()
+                    .map(|rec| {
+                        let mut entry = bot_entry_from_record(rec);
+                        if let Some(&collapsed) = prev_collapsed.get(&rec.id) {
+                            entry.collapsed = collapsed;
+                        }
+                        entry
+                    })
+                    .collect();
+                let max_seq = self
+                    .bot_records
+                    .iter()
+                    .filter_map(|b| b.id.strip_prefix("bot-")?.parse::<u64>().ok())
+                    .max()
+                    .unwrap_or(0);
+                self.next_bot_seq = self.next_bot_seq.max(max_seq.saturating_add(1));
+                self.active_bot_id = validate_active_bot_id(
+                    self.active_bot_id.as_deref(),
+                    &self.bot_records,
+                )
+                .map(str::to_owned);
+            }
             // 仅对尚未有持久化显隐记录的仓库进行首次初始化（主工作树 + 已有会话的工作树）。
             let mut changed = Vec::new();
             let mut fallback = None;

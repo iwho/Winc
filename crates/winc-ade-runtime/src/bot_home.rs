@@ -180,6 +180,8 @@ pub fn ensure_bot_home(bots_root: &Path, rec: &BotRecord) -> io::Result<BotHomeP
     write_if_changed(&dispatch_skill, &render_dispatch_skill_md(rec))?;
     let item_skill = paths.skills_dir.join("item").join("SKILL.md");
     write_if_changed(&item_skill, &render_item_skill_md(rec))?;
+    let bot_skill = paths.skills_dir.join("bot").join("SKILL.md");
+    write_if_changed(&bot_skill, &render_bot_skill_md(rec))?;
 
     write_if_changed(
         &paths.skills_dir.join("schedule").join("SKILL.md"),
@@ -891,6 +893,39 @@ fn render_bot_json(rec: &BotRecord) -> String {
     let mut text = Json::Object(fields).write(0);
     text.push('\n');
     text
+}
+
+fn render_bot_skill_md(rec: &BotRecord) -> String {
+    let exe = std::env::current_exe()
+        .ok()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "winc-ade".to_owned());
+    let bot_id = &rec.id;
+    format!(
+        "---\n\
+         name: bot\n\
+         description: List, inspect, create, and update Winc ADE Bots via authenticated local IPC.\n\
+         ---\n\n\
+         # Bot Management\n\n\
+         Use this skill to list, inspect, create, or update Bots in Winc ADE through the local authenticated IPC.\n\n\
+         Current Bot ID: `{bot_id}`\n\n\
+         ## Commands\n\n\
+         - List all bots:\n\
+           `\"{exe}\" bot list`\n\
+         - Inspect one bot:\n\
+           `\"{exe}\" bot get <id>`\n\
+         - Create a bot:\n\
+           `\"{exe}\" bot create --name <name> [--backend <codex|claude|agy>] [--workspace <dir>] [--prompt <text> | --prompt-file <path>] [--avatar <key>] [--color <0-255>] [--memory <true|false>]`\n\
+         - Update a bot (preserves untouched fields, sessions, and createdAt):\n\
+           `\"{exe}\" bot update <id> [--name <name>] [--backend <codex|claude|agy>] [--workspace <dir> | --clear-workspace] [--prompt <text> | --prompt-file <path> | --clear-prompt] [--avatar <key> | --clear-avatar] [--color <0-255> | --clear-color] [--memory <true|false>]`\n\
+         - Show CLI help JSON:\n\
+           `\"{exe}\" bot --help`\n\n\
+         ## Rules\n\n\
+         - stdout is JSON; non-zero exit indicates failure with details on stderr.\n\
+         - Never pass `..` path traversal in `--workspace` or bot IDs.\n\
+         - `--prompt-file` must be UTF-8 (leading BOM is stripped automatically).\n\
+         - Deletion is not supported via CLI.\n"
+    )
 }
 
 fn render_agents_md(rec: &BotRecord, paths: &BotHomePaths) -> String {

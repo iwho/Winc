@@ -474,6 +474,46 @@ pub struct BotRecord {
     pub created_at: u64,
 }
 
+/// 创建 Bot 的原子请求（由运行时单线程分配 ID、校验并持久化）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotCreateRequest {
+    /// Bot 显示名称（去空白后不可为空）。
+    pub name: String,
+    /// 默认使用的客户端后端。
+    pub backend: Backend,
+    /// 可选外部工作目录（`None` 时使用独立 `ade-bots/<id>` 目录）。
+    pub workspace_dir: Option<PathBuf>,
+    /// 可选系统提示词 / 角色说明。
+    pub system_prompt: String,
+    /// 可选预设头像标识。
+    pub avatar: Option<String>,
+    /// 可选头像背景色槽位下标。
+    pub color: Option<u8>,
+    /// 是否启用该 Bot 的内置记忆（默认 `true`）。
+    pub memory_enabled: bool,
+}
+
+/// 增量修改 Bot 的原子请求（未指定的字段保持不变，`Some(None)` 清空可选字段）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BotUpdateRequest {
+    /// 目标 Bot ID。
+    pub id: String,
+    /// 可选新名称（`Some(name)` 时去空白后不可为空）。
+    pub name: Option<String>,
+    /// 可选新后端。
+    pub backend: Option<Backend>,
+    /// 可选工作目录更新（`None` 不变，`Some(None)` 清空，`Some(Some(p))` 设置）。
+    pub workspace_dir: Option<Option<PathBuf>>,
+    /// 可选系统提示词更新（`Some("")` 清空）。
+    pub system_prompt: Option<String>,
+    /// 可选头像更新（`None` 不变，`Some(None)` 清空，`Some(Some(a))` 设置）。
+    pub avatar: Option<Option<String>>,
+    /// 可选头像颜色更新（`None` 不变，`Some(None)` 清空，`Some(Some(c))` 设置）。
+    pub color: Option<Option<u8>>,
+    /// 可选记忆开关更新。
+    pub memory_enabled: Option<bool>,
+}
+
 /// 派工任务状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DispatchStatus {
@@ -916,6 +956,10 @@ pub enum RuntimeCommand {
     SaveAgentTabs(Vec<SavedAgentTab>),
     /// 保存本地 Bot 列表（增删 Bot 及子会话）。
     SaveBots(Vec<BotRecord>),
+    /// 原子创建单个 Bot（由运行时分配 ID、校验、写 Bot Home 并落盘）。
+    CreateBot(BotCreateRequest),
+    /// 原子增量修改单个 Bot（保留未指定字段及 `sessions` / `created_at`）。
+    UpdateBot(BotUpdateRequest),
     /// 由 Bot 或 CLI 派发隔离 Worktree Worker 任务（完成后先落盘 Inbox 再推送事件）。
     DispatchTask(DispatchRequest),
     /// GUI 宿主在真实线程完成或失败时回写派工状态（同步落盘与 Inbox）。
@@ -996,6 +1040,8 @@ pub enum RuntimeEvent {
     DispatchUpdated(DispatchRecord),
     /// Bot Item 任务单已创建、转派或完成。
     BotItemUpdated(BotItemRecord),
+    /// Bot 记录已通过原子命令创建或更新。
+    BotUpdated(BotRecord),
     /// 运行时遇到可报告错误。
     Error(RuntimeError),
 }

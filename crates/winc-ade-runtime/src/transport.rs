@@ -580,6 +580,12 @@ impl Engine {
                 self.dirty = true;
                 self.publish_snapshot();
             }
+            RuntimeCommand::CreateBot(req) => {
+                self.create_bot(req);
+            }
+            RuntimeCommand::UpdateBot(req) => {
+                self.update_bot(req);
+            }
             RuntimeCommand::DispatchTask(req) => {
                 self.dispatch_task(req);
             }
@@ -1789,6 +1795,164 @@ impl Engine {
         self.emit(RuntimeEvent::BotItemUpdated(rec));
     }
 
+    fn create_bot(&mut self, req: crate::types::BotCreateRequest) {
+        let name = req.name.trim().to_owned();
+        if name.is_empty() {
+            self.emit(RuntimeEvent::Error(RuntimeError::InvalidArgument(
+                "bot name cannot be empty".to_owned(),
+            )));
+            return;
+        }
+        if let Some(dir) = &req.workspace_dir
+            && let Err(msg) = validate_bot_workspace_dir(dir)
+        {
+            self.emit(RuntimeEvent::Error(RuntimeError::InvalidArgument(msg)));
+            return;
+        }
+        let next_num = self
+            .state
+            .bots
+            .iter()
+            .filter_map(|b| b.id.strip_prefix("bot-")?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let id = format!("bot-{next_num}");
+        let rec = crate::types::BotRecord {
+            id,
+            name,
+            avatar: req
+                .avatar
+                .map(|a| a.trim().to_owned())
+                .filter(|a| !a.is_empty()),
+            color: req.color,
+            backend: req.backend,
+            workspace_dir: req.workspace_dir,
+            system_prompt: req.system_prompt,
+            memory_enabled: req.memory_enabled,
+            sessions: Vec::new(),
+            created_at: now_secs(),
+        };
+        let bots_root = crate::bot_home::resolve_bots_root(
+            self.state.ui.bots_root.as_deref(),
+        );
+        if let Err(err) = crate::bot_home::ensure_bot_home(&bots_root, &rec) {
+            self.emit(RuntimeEvent::Error(RuntimeError::Persistence(format!(
+                "failed to create bot home: {err}"
+            ))));
+            return;
+        }
+        self.state.bots.push(rec.clone());
+        self.persist();
+        self.publish_snapshot();
+        self.emit(RuntimeEvent::StateChanged);
+        self.emit(RuntimeEvent::BotUpdated(rec));
+    }
+
+    fn update_bot(&mut self, req: crate::types::BotUpdateRequest) {
+        if let Err(msg) = validate_bot_id(&req.id) {
+            self.emit(RuntimeEvent::Error(RuntimeError::InvalidArgument(msg)));
+            return;
+        }
+        let Some(idx) = self.state.bots.iter().position(|b| b.id == req.id) else {
+            self.emit(RuntimeEvent::Error(RuntimeError::InvalidArgument(format!(
+                "bot not found: {}",
+                req.id
+            ))));
+            return;
+        };
+        let mut updated = self.state.bots[idx].clone();
+        if let Some(raw_name) = req.name {
+            let trimmed = raw_name.trim().to_owned();
+            if trimmed.is_empty() {
+                self.emit(RuntimeEvent::Error(RuntimeError::InvalidArgument(
+                    "bot name cannot be empty".to_owned(),
+                )));
+                return;
+            }
+            updated.name = trimmed;
+        }
+        if let Some(backend) = req.backend {
+            updated.backend = backend;
+        }
+        if let Some(ws_opt) = req.workspace_dir {
+            if let Some(dir) = &ws_opt
+                && let Err(msg) = validate_bot_workspace_dir(dir)
+            {
+                self.emit(RuntimeEvent::Error(RuntimeError::InvalidArgument(msg)));
+                return;
+            }
+            updated.workspace_dir = ws_opt;
+        }
+        if let Some(prompt) = req.system_prompt {
+            updated.system_prompt = prompt;
+        }
+        if let Some(avatar_opt) = req.avatar {
+            updated.avatar = avatar_opt
+                .map(|a| a.trim().to_owned())
+                .filter(|a| !a.is_empty());
+        }
+        if let Some(color_opt) = req.color {
+            updated.color = color_opt;
+        }
+        if let Some(mem) = req.memory_enabled {
+            updated.memory_enabled = mem;
+        }
+        let bots_root = crate::bot_home::resolve_bots_root(
+            self.state.ui.bots_root.as_deref(),
+        );
+        if let Err(err) = crate::bot_home::ensure_bot_home(&bots_root, &updated) {
+            self.emit(RuntimeEvent::Error(RuntimeError::Persistence(format!(
+                "failed to sync bot home: {err}"
+            ))));
+            return;
+        }
+        self.state.bots[idx] = updated.clone();
+        self.persist();
+        self.publish_snapshot();
+        self.emit(RuntimeEvent::StateChanged);
+        self.emit(RuntimeEvent::BotUpdated(updated));
+    }
+}
+
+pub(crate) fn validate_bot_id(id: &str) -> Result<(), String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Err("bot id cannot be empty".to_owned());
+    }
+    if trimmed != id {
+        return Err(format!("invalid bot id '{id}': leading/trailing whitespace"));
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.contains("..") {
+        return Err(format!("invalid bot id '{id}': path traversal not allowed"));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!(
+            "invalid bot id '{id}': only ASCII alphanumeric, '-', and '_' are allowed"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_bot_workspace_dir(dir: &std::path::Path) -> Result<(), String> {
+    if dir.as_os_str().is_empty() {
+        return Err("workspace directory cannot be empty".to_owned());
+    }
+    for comp in dir.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err(format!(
+                "invalid workspace directory '{}': '..' path traversal not allowed",
+                dir.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl Engine {
     fn reassign_bot_item(
         &mut self,
         id: &str,

@@ -137,3 +137,25 @@ items are intentionally deferred until a concrete daily-use need arises:
   `build_bot_context`).
 - Full design rationale, lifecycle rules, and Orca pitfalls avoided are
   documented in [docs/architecture/bot-home.md](bot-home.md).
+
+## Bot management CLI & atomic commands
+
+- Both `winc-ade bot` and `winc-aded bot` expose `list`, `get <id>`, `create`,
+  and `update <id>` over the existing Bearer-token loopback IPC (`run_bot_cli`).
+  Output is JSON on stdout; errors exit non-zero on stderr.
+- Mutations use atomic `RuntimeCommand::CreateBot` / `UpdateBot` instead of
+  read-modify-write `SaveBots`. The runtime single thread validates IDs and
+  `workspace_dir` (no `..` traversal), allocates unique `bot-<n>` IDs, syncs Bot
+  Home via `ensure_bot_home`, persists state, publishes the snapshot, and emits
+  `RuntimeEvent::BotUpdated(BotRecord)`.
+- `UpdateBot` uses tri-state optional fields (`None` unchanged, `Some(None)`
+  cleared via `--clear-workspace` / `--clear-avatar` / `--clear-color`, and
+  `--clear-prompt` clears `system_prompt`) while preserving `sessions`,
+  `created_at`, and untouched fields.
+- Managed skill `skills/bot/SKILL.md` is synced automatically so Bots can
+  discover and invoke the CLI.
+- `winc-ade-app` handles `RuntimeEvent::BotUpdated` and reconciles
+  `bot_records` / `bots` / `next_bot_seq` from `snapshot.bots` so CLI changes
+  appear immediately in the GUI without stale `SaveBots` overwrites.
+- Deletion is intentionally not exposed via CLI. Legacy `SaveBots` remains for
+  compatibility.

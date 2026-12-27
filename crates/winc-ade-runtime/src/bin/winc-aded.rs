@@ -39,6 +39,18 @@ fn main() {
             }
         }
     }
+    if raw_args.first().map(String::as_str) == Some("bot") {
+        match winc_ade_runtime::run_bot_cli(&raw_args[1..]) {
+            Ok(json) => {
+                println!("{json}");
+                return;
+            }
+            Err(err) => {
+                eprintln!("winc-aded bot: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
 
     let mut args = raw_args.into_iter();
     while let Some(arg) = args.next() {

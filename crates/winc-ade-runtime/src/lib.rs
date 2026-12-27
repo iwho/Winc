@@ -33,7 +33,7 @@ pub use bot_home::{
 
 pub use ipc::{
     DISCOVERY_VERSION, DaemonHandle, DaemonServer, DiscoveryRecord, EmbeddedIpcHandle,
-    IpcTransport, default_discovery_path, read_discovery, run_dispatch_cancel_cli,
+    IpcTransport, default_discovery_path, read_discovery, run_bot_cli, run_dispatch_cancel_cli,
     run_dispatch_cli, run_dispatch_retry_cli, run_dispatch_status_cli, run_item_cli,
     run_workspaces_cli,
 };
@@ -51,8 +51,8 @@ pub use transport::{
     DefaultProviderFactory, InProcessTransport, ProviderFactory, RuntimeConfig, RuntimeTransport,
 };
 pub use types::{
-    BotItemKind, BotItemRecord, BotItemRequest, BotItemStatus, BotItemVerdict, BotRecord,
-    BotSessionRecord, DiffChange, DiffFileSummary, DiffReport, DispatchRecord, DispatchRequest,
+    BotCreateRequest, BotItemKind, BotItemRecord, BotItemRequest, BotItemStatus, BotItemVerdict,
+    BotRecord, BotSessionRecord, BotUpdateRequest, DiffChange, DiffFileSummary, DiffReport, DispatchRecord, DispatchRequest,
     DispatchStatus, FileDiff, InboxItem, InboxKind, InboxState, MAX_DIFF_BYTES,
     MAX_TRANSCRIPT_ITEMS, MAX_TRANSCRIPT_TEXT_BYTES, ProjectRecord, RuntimeCommand, RuntimeError,
     RuntimeEvent, RuntimeSnapshot, SavedAgentTab, SessionRecord, SessionStatus, TranscriptEntry,

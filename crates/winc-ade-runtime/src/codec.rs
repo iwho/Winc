@@ -706,6 +706,59 @@ fn encode_command(cmd: &RuntimeCommand) -> Json {
             };
             Json::object([("kind", jstr("saveBots")), ("state", encode_state(&state))])
         }
+        RuntimeCommand::CreateBot(req) => {
+            let mut items = vec![
+                ("kind", jstr("createBot")),
+                ("name", jstr(&req.name)),
+                ("backend", jstr(req.backend.key())),
+                ("systemPrompt", jstr(&req.system_prompt)),
+                ("memoryEnabled", Json::Bool(req.memory_enabled)),
+            ];
+            if let Some(dir) = &req.workspace_dir {
+                items.push(("workspaceDir", jpath(dir)));
+            }
+            if let Some(avatar) = &req.avatar {
+                items.push(("avatar", jstr(avatar)));
+            }
+            if let Some(color) = req.color {
+                items.push(("color", Json::Number(f64::from(color))));
+            }
+            Json::object(items)
+        }
+        RuntimeCommand::UpdateBot(req) => {
+            let mut items = vec![("kind", jstr("updateBot")), ("id", jstr(&req.id))];
+            if let Some(name) = &req.name {
+                items.push(("name", jstr(name)));
+            }
+            if let Some(backend) = req.backend {
+                items.push(("backend", jstr(backend.key())));
+            }
+            if let Some(dir_opt) = &req.workspace_dir {
+                items.push((
+                    "workspaceDir",
+                    dir_opt.as_ref().map_or(Json::Null, |p| jpath(p)),
+                ));
+            }
+            if let Some(prompt) = &req.system_prompt {
+                items.push(("systemPrompt", jstr(prompt)));
+            }
+            if let Some(avatar_opt) = &req.avatar {
+                items.push((
+                    "avatar",
+                    avatar_opt.as_ref().map_or(Json::Null, |a| jstr(a)),
+                ));
+            }
+            if let Some(color_opt) = req.color {
+                items.push((
+                    "color",
+                    color_opt.map_or(Json::Null, |c| Json::Number(f64::from(c))),
+                ));
+            }
+            if let Some(mem) = req.memory_enabled {
+                items.push(("memoryEnabled", Json::Bool(mem)));
+            }
+            Json::object(items)
+        }
         RuntimeCommand::DispatchTask(req) => {
             let mut items = vec![
                 ("kind", jstr("dispatchTask")),
@@ -997,6 +1050,67 @@ fn decode_command(json: &Json) -> Result<RuntimeCommand, String> {
             )?;
             Ok(RuntimeCommand::SaveBots(state.bots))
         }
+        "createBot" => Ok(RuntimeCommand::CreateBot(crate::types::BotCreateRequest {
+            name: req_str(json, "name")?.to_owned(),
+            backend: backend_from_key(req_str(json, "backend")?),
+            workspace_dir: opt_str(json, "workspaceDir").map(PathBuf::from),
+            system_prompt: opt_str(json, "systemPrompt").unwrap_or("").to_owned(),
+            avatar: opt_str(json, "avatar").map(str::to_owned),
+            color: json
+                .get("color")
+                .and_then(|v| match v {
+                    Json::Number(n) => Some(*n),
+                    _ => None,
+                })
+                .and_then(|v| (0.0..=255.0).contains(&v).then_some(v as u8)),
+            memory_enabled: json
+                .get("memoryEnabled")
+                .and_then(Json::as_bool)
+                .unwrap_or(true),
+        })),
+        "updateBot" => {
+            let workspace_dir = match json.get("workspaceDir") {
+                None => None,
+                Some(Json::Null) => Some(None),
+                Some(v) => Some(Some(PathBuf::from(
+                    v.as_str()
+                        .ok_or_else(|| "workspaceDir must be string or null".to_owned())?,
+                ))),
+            };
+            let avatar = match json.get("avatar") {
+                None => None,
+                Some(Json::Null) => Some(None),
+                Some(v) => Some(Some(
+                    v.as_str()
+                        .ok_or_else(|| "avatar must be string or null".to_owned())?
+                        .to_owned(),
+                )),
+            };
+            let color = match json.get("color") {
+                None => None,
+                Some(Json::Null) => Some(None),
+                Some(v) => {
+                    let n = match v {
+                        Json::Number(n) => *n,
+                        _ => return Err("color must be integer or null".to_owned()),
+                    };
+                    if !(0.0..=255.0).contains(&n) || n.fract() != 0.0 {
+                        return Err(format!("invalid color value: {n}"));
+                    }
+                    Some(Some(n as u8))
+                }
+            };
+            Ok(RuntimeCommand::UpdateBot(crate::types::BotUpdateRequest {
+                id: req_str(json, "id")?.to_owned(),
+                name: opt_str(json, "name").map(str::to_owned),
+                backend: opt_str(json, "backend").map(backend_from_key),
+                workspace_dir,
+                system_prompt: opt_str(json, "systemPrompt").map(str::to_owned),
+                avatar,
+                color,
+                memory_enabled: json.get("memoryEnabled").and_then(Json::as_bool),
+            }))
+        }
         "dispatchTask" => Ok(RuntimeCommand::DispatchTask(DispatchRequest {
             repo: PathBuf::from(req_str(json, "repo")?),
             branch: req_str(json, "branch")?.to_owned(),
@@ -1165,6 +1279,13 @@ fn encode_event(ev: &RuntimeEvent) -> Json {
             ("kind", jstr("botItemUpdated")),
             ("item", encode_bot_item(rec)),
         ]),
+        RuntimeEvent::BotUpdated(rec) => {
+            let state = PersistedState {
+                bots: vec![rec.clone()],
+                ..PersistedState::default()
+            };
+            Json::object([("kind", jstr("botUpdated")), ("state", encode_state(&state))])
+        }
         RuntimeEvent::Error(err) => {
             Json::object([("kind", jstr("error")), ("error", encode_error(err))])
         }
@@ -1213,6 +1334,17 @@ fn decode_event(json: &Json) -> Result<RuntimeEvent, String> {
         "botItemUpdated" => Ok(RuntimeEvent::BotItemUpdated(decode_bot_item(
             json.get("item").ok_or_else(|| "missing item".to_owned())?,
         )?)),
+        "botUpdated" => {
+            let mut state = decode_state(
+                json.get("state")
+                    .ok_or_else(|| "missing state".to_owned())?,
+            )?;
+            let bot = state
+                .bots
+                .pop()
+                .ok_or_else(|| "missing bot in botUpdated".to_owned())?;
+            Ok(RuntimeEvent::BotUpdated(bot))
+        }
         "error" => Ok(RuntimeEvent::Error(decode_error(
             json.get("error")
                 .ok_or_else(|| "missing error".to_owned())?,

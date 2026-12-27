@@ -1737,6 +1737,483 @@ pub fn run_item_cli(args: &[String]) -> Result<String, String> {
     Err("timed out waiting for winc-aded item acknowledgement".to_owned())
 }
 
+fn parse_strict_backend(raw: &str) -> Result<winc_agent::Backend, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "codex" => Ok(winc_agent::Backend::Codex),
+        "claude" | "claude-code" => Ok(winc_agent::Backend::Claude),
+        "agy" | "antigravity" => Ok(winc_agent::Backend::Antigravity),
+        other => Err(format!(
+            "invalid --backend value '{other}': expected codex, claude, or agy"
+        )),
+    }
+}
+
+fn parse_bool_flag(flag: &str, raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        other => Err(format!(
+            "invalid {flag} value '{other}': expected true or false"
+        )),
+    }
+}
+
+fn parse_u8_flag(flag: &str, raw: &str) -> Result<u8, String> {
+    raw.trim()
+        .parse::<u8>()
+        .map_err(|_| format!("invalid {flag} value '{raw}': expected integer 0..=255"))
+}
+
+fn read_utf8_prompt_file(path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("failed to read --prompt-file '{}': {e}", path.display()))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|e| format!("--prompt-file '{}' is not valid UTF-8: {e}", path.display()))?;
+    Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned())
+}
+
+fn encode_bot_cli_json(rec: &crate::types::BotRecord) -> Json {
+    let mut fields = vec![
+        ("id", Json::String(rec.id.clone())),
+        ("name", Json::String(rec.name.clone())),
+        ("backend", Json::String(rec.backend.key().to_owned())),
+        ("systemPrompt", Json::String(rec.system_prompt.clone())),
+        ("memoryEnabled", Json::Bool(rec.memory_enabled)),
+        (
+            "sessions",
+            Json::Array(
+                rec.sessions
+                    .iter()
+                    .map(|s| {
+                        Json::object([
+                            ("id", Json::String(s.id.clone())),
+                            ("title", Json::String(s.title.clone())),
+                            ("updatedAt", Json::Number(s.updated_at as f64)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("createdAt", Json::Number(rec.created_at as f64)),
+    ];
+    if let Some(dir) = &rec.workspace_dir {
+        fields.push((
+            "workspaceDir",
+            Json::String(dir.to_string_lossy().into_owned()),
+        ));
+    }
+    if let Some(avatar) = &rec.avatar {
+        fields.push(("avatar", Json::String(avatar.clone())));
+    }
+    if let Some(color) = rec.color {
+        fields.push(("color", Json::Number(f64::from(color))));
+    }
+    Json::object(fields)
+}
+
+enum BotCliAction {
+    Help,
+    List {
+        discovery: Option<PathBuf>,
+    },
+    Get {
+        id: String,
+        discovery: Option<PathBuf>,
+    },
+    Create {
+        req: crate::types::BotCreateRequest,
+        discovery: Option<PathBuf>,
+    },
+    Update {
+        req: crate::types::BotUpdateRequest,
+        discovery: Option<PathBuf>,
+    },
+}
+
+fn bot_cli_help_json() -> String {
+    Json::object([
+        (
+            "usage",
+            Json::String("winc-ade bot <list|get|create|update> [options]".to_owned()),
+        ),
+        (
+            "commands",
+            Json::Array(vec![
+                Json::String("list [--discovery <path>]".to_owned()),
+                Json::String("get <id> [--discovery <path>]".to_owned()),
+                Json::String(
+                    "create --name <name> [--backend <codex|claude|agy>] [--workspace <dir>] [--prompt <text> | --prompt-file <path>] [--avatar <key>] [--color <0-255>] [--memory <true|false>] [--discovery <path>]"
+                        .to_owned(),
+                ),
+                Json::String(
+                    "update <id> [--name <name>] [--backend <codex|claude|agy>] [--workspace <dir> | --clear-workspace] [--prompt <text> | --prompt-file <path> | --clear-prompt] [--avatar <key> | --clear-avatar] [--color <0-255> | --clear-color] [--memory <true|false>] [--discovery <path>]"
+                        .to_owned(),
+                ),
+            ]),
+        ),
+    ])
+    .write(0)
+}
+
+fn parse_bot_cli_args(args: &[String]) -> Result<BotCliAction, String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(
+            "missing bot subcommand: expected list, get, create, or update (try --help)".to_owned(),
+        );
+    };
+    let rest = &args[1..];
+    let next_val = |i: &mut usize, flag: &str| -> Result<String, String> {
+        *i += 1;
+        rest.get(*i)
+            .cloned()
+            .ok_or_else(|| format!("missing value for {flag}"))
+    };
+    let set_once = |slot: &mut Option<String>, flag: &str, val: String| -> Result<(), String> {
+        if slot.is_some() {
+            return Err(format!("duplicate argument: {flag}"));
+        }
+        *slot = Some(val);
+        Ok(())
+    };
+
+    match sub {
+        "--help" | "-h" | "help" => Ok(BotCliAction::Help),
+        "list" => {
+            let mut discovery: Option<String> = None;
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--discovery" => set_once(&mut discovery, "--discovery", next_val(&mut i, "--discovery")?)?,
+                    "--help" | "-h" => return Ok(BotCliAction::Help),
+                    other => return Err(format!("unknown bot list argument: {other}")),
+                }
+                i += 1;
+            }
+            Ok(BotCliAction::List {
+                discovery: discovery.map(PathBuf::from).or_else(default_discovery_path),
+            })
+        }
+        "get" => {
+            let mut id: Option<String> = None;
+            let mut discovery: Option<String> = None;
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--discovery" => set_once(&mut discovery, "--discovery", next_val(&mut i, "--discovery")?)?,
+                    "--help" | "-h" => return Ok(BotCliAction::Help),
+                    flag if flag.starts_with('-') => {
+                        return Err(format!("unknown bot get argument: {flag}"));
+                    }
+                    positional => {
+                        if id.is_some() {
+                            return Err(format!("unexpected extra bot get argument: {positional}"));
+                        }
+                        id = Some(positional.to_owned());
+                    }
+                }
+                i += 1;
+            }
+            let id = id.ok_or_else(|| "missing required bot <id>".to_owned())?;
+            crate::transport::validate_bot_id(&id)?;
+            Ok(BotCliAction::Get {
+                id,
+                discovery: discovery.map(PathBuf::from).or_else(default_discovery_path),
+            })
+        }
+        "create" => {
+            let mut name: Option<String> = None;
+            let mut backend: Option<String> = None;
+            let mut workspace: Option<String> = None;
+            let mut prompt: Option<String> = None;
+            let mut prompt_file: Option<String> = None;
+            let mut avatar: Option<String> = None;
+            let mut color: Option<String> = None;
+            let mut memory: Option<String> = None;
+            let mut discovery: Option<String> = None;
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--name" => set_once(&mut name, "--name", next_val(&mut i, "--name")?)?,
+                    "--backend" => set_once(&mut backend, "--backend", next_val(&mut i, "--backend")?)?,
+                    "--workspace" => set_once(&mut workspace, "--workspace", next_val(&mut i, "--workspace")?)?,
+                    "--prompt" => set_once(&mut prompt, "--prompt", next_val(&mut i, "--prompt")?)?,
+                    "--prompt-file" => set_once(&mut prompt_file, "--prompt-file", next_val(&mut i, "--prompt-file")?)?,
+                    "--avatar" => set_once(&mut avatar, "--avatar", next_val(&mut i, "--avatar")?)?,
+                    "--color" => set_once(&mut color, "--color", next_val(&mut i, "--color")?)?,
+                    "--memory" => set_once(&mut memory, "--memory", next_val(&mut i, "--memory")?)?,
+                    "--discovery" => set_once(&mut discovery, "--discovery", next_val(&mut i, "--discovery")?)?,
+                    "--help" | "-h" => return Ok(BotCliAction::Help),
+                    other => return Err(format!("unknown bot create argument: {other}")),
+                }
+                i += 1;
+            }
+            if prompt.is_some() && prompt_file.is_some() {
+                return Err("cannot specify both --prompt and --prompt-file".to_owned());
+            }
+            let name = name
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "missing or empty required --name".to_owned())?;
+            let backend = match backend {
+                Some(raw) => parse_strict_backend(&raw)?,
+                None => winc_agent::Backend::Codex,
+            };
+            let workspace_dir = match workspace {
+                Some(raw) => {
+                    let p = PathBuf::from(raw);
+                    crate::transport::validate_bot_workspace_dir(&p)?;
+                    Some(p)
+                }
+                None => None,
+            };
+            let system_prompt = match (prompt, prompt_file) {
+                (Some(p), None) => p,
+                (None, Some(path)) => read_utf8_prompt_file(Path::new(&path))?,
+                _ => String::new(),
+            };
+            let color = match color {
+                Some(raw) => Some(parse_u8_flag("--color", &raw)?),
+                None => None,
+            };
+            let memory_enabled = match memory {
+                Some(raw) => parse_bool_flag("--memory", &raw)?,
+                None => true,
+            };
+            Ok(BotCliAction::Create {
+                req: crate::types::BotCreateRequest {
+                    name,
+                    backend,
+                    workspace_dir,
+                    system_prompt,
+                    avatar: avatar.map(|a| a.trim().to_owned()).filter(|a| !a.is_empty()),
+                    color,
+                    memory_enabled,
+                },
+                discovery: discovery.map(PathBuf::from).or_else(default_discovery_path),
+            })
+        }
+        "update" => {
+            let mut id: Option<String> = None;
+            let mut name: Option<String> = None;
+            let mut backend: Option<String> = None;
+            let mut workspace: Option<String> = None;
+            let mut clear_workspace = false;
+            let mut prompt: Option<String> = None;
+            let mut prompt_file: Option<String> = None;
+            let mut clear_prompt = false;
+            let mut avatar: Option<String> = None;
+            let mut clear_avatar = false;
+            let mut color: Option<String> = None;
+            let mut clear_color = false;
+            let mut memory: Option<String> = None;
+            let mut discovery: Option<String> = None;
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--name" => set_once(&mut name, "--name", next_val(&mut i, "--name")?)?,
+                    "--backend" => set_once(&mut backend, "--backend", next_val(&mut i, "--backend")?)?,
+                    "--workspace" => set_once(&mut workspace, "--workspace", next_val(&mut i, "--workspace")?)?,
+                    "--clear-workspace" => clear_workspace = true,
+                    "--prompt" => set_once(&mut prompt, "--prompt", next_val(&mut i, "--prompt")?)?,
+                    "--prompt-file" => set_once(&mut prompt_file, "--prompt-file", next_val(&mut i, "--prompt-file")?)?,
+                    "--clear-prompt" => clear_prompt = true,
+                    "--avatar" => set_once(&mut avatar, "--avatar", next_val(&mut i, "--avatar")?)?,
+                    "--clear-avatar" => clear_avatar = true,
+                    "--color" => set_once(&mut color, "--color", next_val(&mut i, "--color")?)?,
+                    "--clear-color" => clear_color = true,
+                    "--memory" => set_once(&mut memory, "--memory", next_val(&mut i, "--memory")?)?,
+                    "--discovery" => set_once(&mut discovery, "--discovery", next_val(&mut i, "--discovery")?)?,
+                    "--help" | "-h" => return Ok(BotCliAction::Help),
+                    flag if flag.starts_with('-') => {
+                        return Err(format!("unknown bot update argument: {flag}"));
+                    }
+                    positional => {
+                        if id.is_some() {
+                            return Err(format!(
+                                "unexpected extra bot update argument: {positional}"
+                            ));
+                        }
+                        id = Some(positional.to_owned());
+                    }
+                }
+                i += 1;
+            }
+            let id = id.ok_or_else(|| "missing required bot <id>".to_owned())?;
+            crate::transport::validate_bot_id(&id)?;
+            if workspace.is_some() && clear_workspace {
+                return Err("cannot specify both --workspace and --clear-workspace".to_owned());
+            }
+            if (prompt.is_some() as u8) + (prompt_file.is_some() as u8) + (clear_prompt as u8) > 1 {
+                return Err("cannot combine --prompt, --prompt-file, and --clear-prompt".to_owned());
+            }
+            if avatar.is_some() && clear_avatar {
+                return Err("cannot specify both --avatar and --clear-avatar".to_owned());
+            }
+            if color.is_some() && clear_color {
+                return Err("cannot specify both --color and --clear-color".to_owned());
+            }
+            let workspace_dir = if clear_workspace {
+                Some(None)
+            } else if let Some(raw) = workspace {
+                let p = PathBuf::from(raw);
+                crate::transport::validate_bot_workspace_dir(&p)?;
+                Some(Some(p))
+            } else {
+                None
+            };
+            let system_prompt = if clear_prompt {
+                Some(String::new())
+            } else if let Some(p) = prompt {
+                Some(p)
+            } else if let Some(path) = prompt_file {
+                Some(read_utf8_prompt_file(Path::new(&path))?)
+            } else {
+                None
+            };
+            let avatar = if clear_avatar {
+                Some(None)
+            } else {
+                avatar.map(|a| {
+                    let trimmed = a.trim().to_owned();
+                    (!trimmed.is_empty()).then_some(trimmed)
+                })
+            };
+            let color = if clear_color {
+                Some(None)
+            } else if let Some(raw) = color {
+                Some(Some(parse_u8_flag("--color", &raw)?))
+            } else {
+                None
+            };
+            let name = match name {
+                Some(raw) => {
+                    let trimmed = raw.trim().to_owned();
+                    if trimmed.is_empty() {
+                        return Err("--name cannot be empty".to_owned());
+                    }
+                    Some(trimmed)
+                }
+                None => None,
+            };
+            let backend = match backend {
+                Some(raw) => Some(parse_strict_backend(&raw)?),
+                None => None,
+            };
+            let memory_enabled = match memory {
+                Some(raw) => Some(parse_bool_flag("--memory", &raw)?),
+                None => None,
+            };
+            Ok(BotCliAction::Update {
+                req: crate::types::BotUpdateRequest {
+                    id,
+                    name,
+                    backend,
+                    workspace_dir,
+                    system_prompt,
+                    avatar,
+                    color,
+                    memory_enabled,
+                },
+                discovery: discovery.map(PathBuf::from).or_else(default_discovery_path),
+            })
+        }
+        other => Err(format!(
+            "unknown bot subcommand '{other}': expected list, get, create, or update"
+        )),
+    }
+}
+
+/// 通过 `winc-aded` / 内嵌已鉴权本地 IPC 管理 Bot（`list` / `get` / `create` / `update`）。
+///
+/// # Errors
+///
+/// 参数无效、未找到运行中的 `winc-ade` / `winc-aded`、连接失败或运行时拒收命令时返回错误。
+pub fn run_bot_cli(args: &[String]) -> Result<String, String> {
+    let action = parse_bot_cli_args(args)?;
+    let (cmd_opt, expected_id, expected_create, discovery_path, get_id) = match action {
+        BotCliAction::Help => return Ok(bot_cli_help_json()),
+        BotCliAction::List { discovery } => (None, None, None, discovery, None),
+        BotCliAction::Get { id, discovery } => (None, None, None, discovery, Some(id)),
+        BotCliAction::Create { req, discovery } => {
+            let match_key = (req.name.clone(), req.backend);
+            (
+                Some(RuntimeCommand::CreateBot(req)),
+                None,
+                Some(match_key),
+                discovery,
+                None,
+            )
+        }
+        BotCliAction::Update { req, discovery } => {
+            let id = req.id.clone();
+            (
+                Some(RuntimeCommand::UpdateBot(req)),
+                Some(id),
+                None,
+                discovery,
+                None,
+            )
+        }
+    };
+
+    let discovery =
+        discovery_path.ok_or_else(|| "cannot resolve winc-aded.json path".to_owned())?;
+    let mut transport = IpcTransport::connect_from_discovery(&discovery, || {}).map_err(|e| {
+        format!(
+            "failed to connect to winc-aded ({}): {e}",
+            discovery.display()
+        )
+    })?;
+
+    if cmd_opt.is_none() {
+        let snap = transport.snapshot();
+        transport.shutdown();
+        if let Some(id) = get_id {
+            let rec = snap
+                .bots
+                .iter()
+                .find(|b| b.id == id)
+                .ok_or_else(|| format!("bot not found: {id}"))?;
+            return Ok(encode_bot_cli_json(rec).write(0));
+        }
+        let items: Vec<Json> = snap.bots.iter().map(encode_bot_cli_json).collect();
+        return Ok(Json::Array(items).write(0));
+    }
+
+    let cmd = cmd_opt.ok_or_else(|| "missing bot command".to_owned())?;
+    transport
+        .send(cmd)
+        .map_err(|e| format!("failed to send bot command: {e}"))?;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
+        for ev in transport.drain_events() {
+            match ev {
+                RuntimeEvent::BotUpdated(rec) => {
+                    if expected_id.as_deref().is_some_and(|id| rec.id != id) {
+                        continue;
+                    }
+                    if let Some((ref name, backend)) = expected_create
+                        && (rec.name != *name || rec.backend != backend)
+                    {
+                        continue;
+                    }
+                    transport.shutdown();
+                    return Ok(encode_bot_cli_json(&rec).write(0));
+                }
+                RuntimeEvent::Error(err) => {
+                    transport.shutdown();
+                    return Err(format!("bot command rejected: {err}"));
+                }
+                _ => {}
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    transport.shutdown();
+    Err("timed out waiting for winc-aded bot acknowledgement".to_owned())
+}
+
 /// 只读查询当前 Winc ADE 已登记项目与工作树列表，返回 JSON 字符串。
 ///
 /// 支持参数：
@@ -2935,6 +3412,193 @@ mod tests {
         .expect_err("must reject --expected-version 0 for done");
         assert!(err.contains("positive integer"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bot_cli_parses_and_rejects_invalid_args() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+
+        // Help returns valid JSON.
+        let help = run_bot_cli(&s(&["--help"])).expect("bot --help");
+        let parsed = Json::parse(&help).expect("help json");
+        assert!(parsed.get("usage").is_some());
+
+        // Unknown / duplicate / missing value / invalid backend / path traversal.
+        assert!(parse_bot_cli_args(&s(&["delete", "bot-1"])).is_err());
+        assert!(parse_bot_cli_args(&s(&["create", "--unknown", "x"])).is_err());
+        assert!(parse_bot_cli_args(&s(&["create", "--name", "a", "--name", "b"])).is_err());
+        assert!(parse_bot_cli_args(&s(&["create", "--name"])).is_err());
+        assert!(parse_bot_cli_args(&s(&["create", "--name", "a", "--backend", "nope"])).is_err());
+        assert!(parse_bot_cli_args(&s(&["get", "../evil"])).is_err());
+        assert!(parse_bot_cli_args(&s(&["get", "a/b"])).is_err());
+        assert!(
+            parse_bot_cli_args(&s(&["create", "--name", "a", "--workspace", "../outside"]))
+                .is_err()
+        );
+        assert!(
+            parse_bot_cli_args(&s(&[
+                "create",
+                "--name",
+                "a",
+                "--prompt",
+                "hi",
+                "--prompt-file",
+                "f.md"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_bot_cli_args(&s(&[
+                "update",
+                "bot-1",
+                "--avatar",
+                "cat",
+                "--clear-avatar"
+            ]))
+            .is_err()
+        );
+
+        // UTF-8 prompt file with BOM stripped.
+        let dir = std::env::temp_dir().join(format!(
+            "winc-ade-bot-cli-parse-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let prompt_path = dir.join("prompt.md");
+        fs::write(&prompt_path, "\u{feff}You are helpful.").expect("write bom prompt");
+        match parse_bot_cli_args(&s(&[
+            "create",
+            "--name",
+            "Helper",
+            "--prompt-file",
+            prompt_path.to_str().expect("utf8 path"),
+        ]))
+        .expect("parse create with bom file")
+        {
+            BotCliAction::Create { req, .. } => {
+                assert_eq!(req.system_prompt, "You are helpful.");
+            }
+            _ => panic!("expected Create"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bot_cli_ipc_roundtrip_and_concurrent_creates() {
+        let dir = std::env::temp_dir().join(format!(
+            "winc-ade-bot-cli-ipc-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let state_path = dir.join("ade-state.json");
+        let discovery_path = dir.join("winc-aded.json");
+
+        let server = DaemonServer::bind(
+            RuntimeConfig {
+                state_path: Some(state_path),
+                ..RuntimeConfig::default()
+            },
+            Some(discovery_path.clone()),
+            Arc::new(crate::transport::DefaultProviderFactory),
+        )
+        .expect("bind daemon");
+        let handle = server.spawn().expect("spawn daemon");
+
+        let disc = discovery_path.to_str().expect("utf8 path").to_owned();
+        let d1 = disc.clone();
+        let t1 = thread::spawn(move || {
+            run_bot_cli(&[
+                "create".to_owned(),
+                "--name".to_owned(),
+                "Alpha".to_owned(),
+                "--backend".to_owned(),
+                "codex".to_owned(),
+                "--avatar".to_owned(),
+                "a".to_owned(),
+                "--color".to_owned(),
+                "3".to_owned(),
+                "--prompt".to_owned(),
+                "hi alpha".to_owned(),
+                "--discovery".to_owned(),
+                d1,
+            ])
+        });
+        let d2 = disc.clone();
+        let t2 = thread::spawn(move || {
+            run_bot_cli(&[
+                "create".to_owned(),
+                "--name".to_owned(),
+                "Beta".to_owned(),
+                "--backend".to_owned(),
+                "claude".to_owned(),
+                "--memory".to_owned(),
+                "false".to_owned(),
+                "--discovery".to_owned(),
+                d2,
+            ])
+        });
+        let r1 = Json::parse(&t1.join().expect("t1 join").expect("create alpha")).expect("json");
+        let r2 = Json::parse(&t2.join().expect("t2 join").expect("create beta")).expect("json");
+        let id1 = r1.get("id").and_then(Json::as_str).expect("id1").to_owned();
+        let id2 = r2.get("id").and_then(Json::as_str).expect("id2").to_owned();
+        assert_ne!(id1, id2);
+
+        let list_json = Json::parse(
+            &run_bot_cli(&["list".to_owned(), "--discovery".to_owned(), disc.clone()])
+                .expect("list"),
+        )
+        .expect("list json");
+        assert_eq!(list_json.as_array().map(<[Json]>::len), Some(2));
+
+        let got = Json::parse(
+            &run_bot_cli(&[
+                "get".to_owned(),
+                id1.clone(),
+                "--discovery".to_owned(),
+                disc.clone(),
+            ])
+            .expect("get"),
+        )
+        .expect("get json");
+        assert_eq!(got.get("name").and_then(Json::as_str), Some("Alpha"));
+        assert!(
+            run_bot_cli(&[
+                "get".to_owned(),
+                "bot-999".to_owned(),
+                "--discovery".to_owned(),
+                disc.clone(),
+            ])
+            .is_err()
+        );
+
+        let updated = Json::parse(
+            &run_bot_cli(&[
+                "update".to_owned(),
+                id1.clone(),
+                "--name".to_owned(),
+                "Alpha2".to_owned(),
+                "--clear-avatar".to_owned(),
+                "--clear-color".to_owned(),
+                "--clear-prompt".to_owned(),
+                "--discovery".to_owned(),
+                disc.clone(),
+            ])
+            .expect("update"),
+        )
+        .expect("update json");
+        assert_eq!(updated.get("name").and_then(Json::as_str), Some("Alpha2"));
+        assert!(updated.get("avatar").is_none());
+        assert!(updated.get("color").is_none());
+        assert_eq!(updated.get("systemPrompt").and_then(Json::as_str), Some(""));
+        assert_eq!(
+            updated.get("createdAt"),
+            got.get("createdAt")
+        );
+
+        drop(handle);
         let _ = fs::remove_dir_all(&dir);
     }
 }

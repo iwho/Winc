@@ -68,6 +68,20 @@ fn main() {
             }
         }
     }
+    if args.first().map(String::as_str) == Some("bot") {
+        #[cfg(windows)]
+        attach_parent_console();
+        match winc_ade_runtime::run_bot_cli(&args[1..]) {
+            Ok(json) => {
+                println!("{json}");
+                return;
+            }
+            Err(err) => {
+                eprintln!("winc-ade bot: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
     if args.first().map(String::as_str) == Some("schedule") {
         #[cfg(windows)]
         attach_parent_console();
