@@ -251,9 +251,9 @@ fn agent_panel_and_actions_have_rounded_corners() {
 
     let settings = app
         .hits
-        .status
+        .status_buttons
         .iter()
-        .find_map(|(rect, item)| (*item == StatusItem::Settings).then_some(*rect))
+        .find_map(|(rect, action)| (*action == winc_keymap::Action::Settings).then_some(*rect))
         .unwrap();
     app.on_mouse_move(settings.x + settings.w / 2.0, settings.y + settings.h / 2.0);
     paint(&mut app);

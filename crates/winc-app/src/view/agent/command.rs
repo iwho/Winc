@@ -65,7 +65,7 @@ struct AnsiStyle {
 }
 
 impl AnsiStyle {
-    fn resolved_color(self, p: &crate::theme::Palette) -> Color {
+    fn resolved_color(self, p: &winc_theme::Palette) -> Color {
         let base = self.fg.unwrap_or(p.text);
         if self.dim {
             base.alpha(base.a * 0.68)
@@ -117,7 +117,7 @@ fn push_char(line: &mut Vec<RawSegment>, style: AnsiStyle, ch: char) {
     line.push(RawSegment { text, style });
 }
 
-fn ansi_basic_color(index: u8, bright: bool, p: &crate::theme::Palette) -> Color {
+fn ansi_basic_color(index: u8, bright: bool, p: &winc_theme::Palette) -> Color {
     let dark = p.dark;
     let color = match index {
         0 => {
@@ -148,7 +148,7 @@ fn rgb_color(r: u8, g: u8, b: u8) -> Color {
     Color::hex((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b))
 }
 
-fn ansi_256_color(code: u8, p: &crate::theme::Palette) -> Color {
+fn ansi_256_color(code: u8, p: &winc_theme::Palette) -> Color {
     if code < 8 {
         return ansi_basic_color(code, false, p);
     }
@@ -167,7 +167,7 @@ fn ansi_256_color(code: u8, p: &crate::theme::Palette) -> Color {
     rgb_color(gray, gray, gray)
 }
 
-fn apply_sgr(params: &str, style: &mut AnsiStyle, p: &crate::theme::Palette) {
+fn apply_sgr(params: &str, style: &mut AnsiStyle, p: &winc_theme::Palette) {
     if params.is_empty() {
         *style = AnsiStyle::default();
         return;
@@ -214,7 +214,7 @@ fn apply_sgr(params: &str, style: &mut AnsiStyle, p: &crate::theme::Palette) {
 }
 
 /// Shared ANSI/carriage-return lexer for both plain stripping and SGR styling.
-fn parse_ansi_segments(raw: &str, palette: Option<&crate::theme::Palette>) -> Vec<Vec<RawSegment>> {
+fn parse_ansi_segments(raw: &str, palette: Option<&winc_theme::Palette>) -> Vec<Vec<RawSegment>> {
     let bytes = raw.as_bytes();
     let mut lines: Vec<Vec<RawSegment>> = Vec::new();
     let mut current: Vec<RawSegment> = Vec::new();
@@ -1072,7 +1072,7 @@ mod tests {
 
     #[test]
     fn ansi_segments_map_sgr_colors_to_palette() {
-        let p = &crate::theme::DARK;
+        let p = &winc_theme::DARK;
         let lines = parse_ansi_segments("\x1b[1;31merror\x1b[0m normal \x1b[32mok\x1b[0m", Some(p));
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0][0].text, "error");

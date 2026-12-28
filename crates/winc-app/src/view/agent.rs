@@ -38,7 +38,7 @@ use crate::app::agent::{
     Card, Connection, CopiedTarget, Hit, Link, Panel, StallReason, Tab, TextHit, TextPoint,
     TextSelection,
 };
-use crate::layout::wrap_text;
+use winc_layout::wrap_text;
 
 use super::*;
 
@@ -105,7 +105,7 @@ pub(in crate::view) fn entry_tooltip(app: &App) -> Option<(Rect, String)> {
     };
     Some((
         rect,
-        crate::layout::with_key(&label, Some(crate::keymap::Action::ToggleAgent)),
+        winc_layout::with_key(&label, Some(winc_keymap::Action::ToggleAgent)),
     ))
 }
 
@@ -137,7 +137,7 @@ fn font(kind: AgentFont, size: f32, faux: Faux) -> cpui_render::Font {
     let font = match kind {
         AgentFont::Ui => cpui_render::Font::ui(size),
         AgentFont::Mono => cpui_render::Font::mono(size),
-        AgentFont::Prose => cpui_render::Font::new(crate::theme::PROSE_FONT, size),
+        AgentFont::Prose => cpui_render::Font::new(winc_theme::PROSE_FONT, size),
     };
     let font = if faux.bold { font.bold() } else { font };
     if faux.italic { font.italic() } else { font }
@@ -574,7 +574,7 @@ fn draw_thinking(app: &App, frame: &mut Frame<'_>, row: Rect) {
 
     // Clip the highlight to the glyphs by painting the same text in narrow strips.
     let width = ((end - x) * 0.65).max(1.0);
-    let seconds = icons::spin_turn() / crate::theme::SPIN_SPEED;
+    let seconds = icons::spin_turn() / winc_theme::SPIN_SPEED;
     let phase = (seconds / PERIOD).fract();
     let left = x - width + (end - x + width) * phase;
     let strip_width = width / STRIPS as f32;
@@ -712,7 +712,7 @@ fn draw_catalog(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, area: Rect)
 pub(crate) struct CardLayout {
     width: f32,
     size: f32,
-    palette: std::sync::Arc<crate::theme::Palette>,
+    palette: std::sync::Arc<winc_theme::Palette>,
     expanded: bool,
     show_all_output: bool,
     user_overflow: bool,

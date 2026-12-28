@@ -23,7 +23,7 @@ use super::global::SEARCH_DELAY;
 use super::picker::PICKER_ROW;
 use super::*;
 use crate::app::editor::definition::{Place, Places, PlacesKind};
-use crate::layout::{PanelButton, PickerParts};
+use winc_layout::{PanelButton, PickerParts};
 
 /// 对话框中输入框和预览标题行的高度（逻辑像素）。
 const FIELD_H: f32 = 28.0;
@@ -32,7 +32,7 @@ const PREVIEW_HEAD: f32 = 30.0;
 const INSET: f32 = 12.0;
 /// 卡片左右两边到内容的距离（逻辑像素），同其他对话框：输入框的边框、列表和预览中选中一行的
 /// 底色、标题的左边、关闭按钮里叉的右边都在这条线上。
-pub(crate) const SIDE: f32 = crate::theme::SETTINGS_PAD;
+pub(crate) const SIDE: f32 = winc_theme::SETTINGS_PAD;
 /// 快速打开面板的一行里，底色比行缩进的距离（逻辑像素，见 `draw_rows`）。
 const ROW_INSET: f32 = 6.0;
 /// 输入的文字、列表和预览的文件图标共用的左边（离卡片左边，逻辑像素）：输入框的边框往里
@@ -40,15 +40,25 @@ const ROW_INSET: f32 = 6.0;
 const TEXT_X: f32 = SIDE - ROW_INSET + crate::app::PICKER_ICON_X;
 /// 关闭按钮里叉的边长（逻辑像素）。
 pub(crate) const CLOSE_MARK: f32 = 7.0;
-/// 范围分段控件中一段的宽度（逻辑像素）。
-const SEGMENT_W: f32 = 72.0;
+/// 范围分段控件中一段的最小宽度与左右内边距（逻辑像素）。
+const SEGMENT_MIN_W: f32 = 52.0;
+const SEGMENT_PAD: f32 = 10.0;
+
+/// 范围分段控件三段的文案（整个项目、目录、当前文件）。
+pub(crate) fn search_scope_labels() -> [&'static str; 3] {
+    [
+        winc_i18n::t!("workspace-search-scope-project"),
+        winc_i18n::t!("workspace-search-scope-directory"),
+        winc_i18n::t!("workspace-search-scope-file"),
+    ]
+}
 /// 预览区上下的留白（逻辑像素）。
 pub(crate) const PREVIEW_PAD: f32 = 4.0;
 /// 边缘上可以拖动改变大小的宽度（逻辑像素）。
 const EDGE: f32 = 6.0;
 /// 对话框的默认大小和最小大小（逻辑像素）。
 const DEFAULT_SIZE: (f32, f32) = (760.0, 600.0);
-const MIN_SIZE: (f32, f32) = (480.0, 360.0);
+const MIN_SIZE: (f32, f32) = (520.0, 360.0);
 
 /// 对话框中可以点击的部位。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +121,8 @@ pub(crate) struct DialogParts {
     pub bar: Rect,
     pub close: Rect,
     pub dock: Rect,
+    pub open_in_editor: Rect,
+    pub copy_all: Rect,
     /// 范围分段控件的底槽和其中的三段（整个项目、目录、当前文件）。
     pub track: Rect,
     pub scopes: [Rect; 3],
@@ -290,8 +302,8 @@ impl App {
     /// 「在文件中查找」打开在哪里：设置中没写时按键位方案，`idea`、`eclipse` 为对话框（Eclipse 的
     /// 「搜索」同样是对话框）。
     pub(crate) fn search_style(&self) -> winc_config::SearchStyle {
-        use crate::keymap::Preset;
         use winc_config::SearchStyle;
+        use winc_keymap::Preset;
         self.config.find_in_files.unwrap_or_else(|| {
             let keymap = self.config.keymap.as_deref().and_then(Preset::from_key);
             match keymap.unwrap_or_default() {
@@ -614,7 +626,7 @@ impl App {
             _ => self
                 .search_dialog
                 .open
-                .then(|| self.search_dialog_parts().list.list),
+                .then(|| self.search_dialog_body_parts().list.list),
         };
         if let Some(list) = list {
             self.advance_row_states(list.h);
@@ -769,11 +781,11 @@ impl App {
         };
         let track = preview.area;
         let Some(thumb) =
-            crate::layout::hscrollbar_thumb(track, preview.scroll, track.w + preview.max)
+            winc_layout::hscrollbar_thumb(track, preview.scroll, track.w + preview.max)
         else {
             return;
         };
-        let to = crate::layout::scroll_for_thumb(track.x, track.w, thumb.w, x, grab, preview.max);
+        let to = winc_layout::scroll_for_thumb(track.x, track.w, thumb.w, x, grab, preview.max);
         self.search_dialog.preview_x = Some(to.clamp(0.0, preview.max));
         self.request_redraw();
     }
@@ -809,8 +821,23 @@ impl App {
     /// 里叉的右边；输入的文字、列表和预览的图标在它往里的同一列（[`TEXT_X`]）。顶边到标题行、
     /// 标题行到输入框、输入框到列表都隔 [`INSET`]。
     pub(crate) fn search_dialog_parts(&self) -> DialogParts {
+        let fonts = self.fonts();
+        let font = cpui_render::Font::ui(self.fonts.ui_small);
+        self.search_dialog_parts_with(|label| fonts.measure(font, label))
+    }
+
+    /// 仅读取不依赖范围分段宽度的区域（列表、预览等），避免重复测量文字或在绘制帧内借用字体系统。
+    pub(super) fn search_dialog_body_parts(&self) -> DialogParts {
+        self.search_dialog_parts_with(|_| 0.0)
+    }
+
+    /// 用调用方提供的文字测量函数计算对话框各部件的位置（绘制帧内须经 `frame.measure` 测量）。
+    pub(crate) fn search_dialog_parts_with(
+        &self,
+        mut measure: impl FnMut(&str) -> f32,
+    ) -> DialogParts {
         use crate::app::PICKER_PAD;
-        use crate::theme::{BUTTON, BUTTON_GAP, DIALOG_GAP};
+        use winc_theme::{BUTTON, BUTTON_GAP, DIALOG_GAP};
         let card = self.search_dialog_rect();
         let row = |y: f32, h: f32| Rect::new(card.x, y, card.w, h);
         // 列表、预览按快速打开面板的行排：行的底色从行内缩进 6，这里让行本身缩进 `SIDE - 6`。
@@ -825,21 +852,36 @@ impl App {
         let header = row(card.y, INSET + BUTTON);
         let bar = row(card.y + INSET, BUTTON);
         let button = |right: f32| Rect::new(right - BUTTON, bar.y, BUTTON, BUTTON);
-        // 叉的右边对齐在 `SIDE`，按钮的悬停底色伸进边距。
+        // 叉的右边对齐在 `SIDE`，按钮的悬停底色伸进边距；右端从右往左：关闭、「在底部显示」、
+        // 「在编辑器中打开结果」、「复制全部匹配行」、范围。
         let close = button(card.right() - SIDE + (BUTTON - CLOSE_MARK) / 2.0);
         let dock = button(close.x - BUTTON_GAP);
-        let track_w = SEGMENT_W * 3.0 + 4.0;
+        let open_in_editor = button(dock.x - BUTTON_GAP);
+        let copy_all = button(open_in_editor.x - BUTTON_GAP);
+        let mut widths = search_scope_labels().map(|label| {
+            (measure(label) + SEGMENT_PAD * 2.0)
+                .ceil()
+                .max(SEGMENT_MIN_W)
+        });
+        let max_inner = (copy_all.x - 8.0 - (card.x + SIDE) - 4.0).max(0.0);
+        let sum: f32 = widths.iter().sum();
+        if sum > max_inner && sum > 0.0 {
+            let scale = max_inner / sum;
+            widths = widths.map(|sw| (sw * scale).floor());
+        }
+        let track_w = widths.iter().sum::<f32>() + 4.0;
         let track = Rect::new(
-            dock.x - 8.0 - track_w,
+            copy_all.x - 8.0 - track_w,
             bar.y + (bar.h - FIELD_H) / 2.0,
             track_w,
             FIELD_H,
         );
-        let segment = |i: f32| {
-            let x = track.x + 2.0 + i * SEGMENT_W;
-            Rect::new(x, track.y + 2.0, SEGMENT_W, track.h - 4.0)
-        };
-        let scopes = [segment(0.0), segment(1.0), segment(2.0)];
+        let mut sx = track.x + 2.0;
+        let scopes = widths.map(|sw| {
+            let rect = Rect::new(sx, track.y + 2.0, sw, track.h - 4.0);
+            sx += sw;
+            rect
+        });
 
         // 查询框内靠右依次是三个开关和「过滤」，都是正方形。
         let query_row = Rect::new(x, bar.bottom() + DIALOG_GAP, w, FIELD_H);
@@ -890,6 +932,8 @@ impl App {
             bar,
             close,
             dock,
+            open_in_editor,
+            copy_all,
             track,
             scopes,
             query_row,
@@ -908,7 +952,7 @@ impl App {
         let dialog = self
             .search_dialog
             .open
-            .then(|| self.search_dialog_parts().preview.h);
+            .then(|| self.search_dialog_body_parts().preview.h);
         let dock = self.docked_parts().map(|dock| dock.preview.h);
         let h = dialog.into_iter().chain(dock).fold(0.0, f32::max) - 2.0 * PREVIEW_PAD;
         // 最后一行可能只露出一部分，也要取来（见 `draw_context`）。
@@ -959,6 +1003,12 @@ impl App {
         if parts.dock.contains(x, y) {
             return Some(DialogPart::Dock);
         }
+        if parts.open_in_editor.contains(x, y) {
+            return Some(DialogPart::OpenInEditor);
+        }
+        if parts.copy_all.contains(x, y) {
+            return Some(DialogPart::CopyAll);
+        }
         if parts.query_row.contains(x, y) {
             return Some(DialogPart::Query);
         }
@@ -1001,6 +1051,14 @@ impl App {
         let rect = self.search_dialog_rect();
         match part {
             DialogPart::Dock => return self.dock_search_results(),
+            DialogPart::CopyAll => return self.copy_all_docked_results(),
+            DialogPart::OpenInEditor => {
+                if self.docked_has_results() {
+                    self.close_search_dialog();
+                    self.open_docked_results_in_editor();
+                }
+                return;
+            }
             DialogPart::Close => return self.close_search_dialog(),
             DialogPart::Title => {
                 self.pointer.drag = Drag::SearchDialog {
@@ -1051,7 +1109,7 @@ impl App {
                     self.search_dialog_changed(true);
                 }
             }
-            DialogPart::CopyAll | DialogPart::OpenInEditor | DialogPart::Body => {}
+            DialogPart::Body => {}
         }
         // 焦点已在查询或文件掩码中时留在原处。
         if !matches!(self.focus, Focus::SearchDialog | Focus::SearchMask) {

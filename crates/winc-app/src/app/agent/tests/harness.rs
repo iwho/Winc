@@ -333,7 +333,7 @@ fn auto_learn_deduplicates_retries_and_blocks_sensitive_data() {
 #[test]
 fn settings_controls_update_config_and_sync_harness_runtime() {
     let mut app = blank_app(false);
-    let all = Setting::all(&crate::layout::Listed::default(), app.settings_modules());
+    let all = Setting::all(&winc_layout::Listed::default(), app.settings_modules());
     for s in [
         Setting::HarnessEnabled,
         Setting::HarnessGeneralEnabled,

@@ -149,6 +149,7 @@ impl App {
             || modifiers.alt_key()
             || modifiers.control_key()
             || self
+                .input
                 .pending_chord
                 .is_some_and(|chord| chord.holds(self.focus))
         {
