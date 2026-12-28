@@ -1,0 +1,27 @@
+crates/winc-config/src/config.rs
+  s_7ee9f47293d4db::t_069640b9bf2570 1105
+crates/winc-ade-app/src/draw.rs
+  s_7ee9f47293d4db::t_4f1316d83f8d26 1029
+crates/winc-app/src/ui_kit.rs
+  s_7ee9f47293d4db::t_7cbf9f8bc66617 209
+docs/architecture/ui-opt.md
+  s_7ee9f47293d4db::t_069640b9bf2570 485
+crates/winc-app/src/view/agent.rs
+  s_7ee9f47293d4db::t_069640b9bf2570 401
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "9ec99725d2d8249ab2060cf6f2ac689cc08698c6",
+  "prompts": {},
+  "sessions": {
+    "s_7ee9f47293d4db": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2ba70-7fae-7322-b67d-357ab969e134",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
