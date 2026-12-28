@@ -696,9 +696,27 @@ struct NavTopGeometry {
     list: Rect,
 }
 
-fn nav_top_geometry(clip: Rect, pad: f32, show_search: bool, has_query: bool) -> NavTopGeometry {
+// Keep the host's native title-bar area clear across macOS window modes.
+const NAV_TITLE_BAR_INSET: f32 = if cfg!(target_os = "macos") {
+    winc_theme::TOP_BAR
+} else {
+    0.0
+};
+
+fn nav_top_geometry(
+    clip: Rect,
+    pad: f32,
+    title_bar_inset: f32,
+    show_search: bool,
+    has_query: bool,
+) -> NavTopGeometry {
     let inner_w = (clip.w - pad * 2.0).max(0.0);
-    let inbox = Rect::new(clip.x + pad, clip.y + 5.0, inner_w, 30.0);
+    let inbox = Rect::new(
+        clip.x + pad,
+        clip.y + 5.0 + title_bar_inset,
+        inner_w,
+        30.0,
+    );
     let (search, clear, list_top) = if show_search {
         let search_rect = Rect::new(clip.x + pad, inbox.bottom() + 6.0, inner_w, 30.0);
         let clear_rect = has_query
@@ -737,7 +755,7 @@ fn draw_nav_card(
     let search_text = state.search.text();
     let has_query = !search_text.is_empty();
     let show_search = state.search_open || has_query;
-    let top_geo = nav_top_geometry(clip, pad, show_search, has_query);
+    let top_geo = nav_top_geometry(clip, pad, NAV_TITLE_BAR_INSET, show_search, has_query);
 
     // 1. 顶部常驻 Inbox 入口（无未读时也可点击进入，有未读时右侧显示计数角标）
     let inbox_rect = top_geo.inbox;
@@ -7144,28 +7162,39 @@ mod tests {
 
     #[test]
     fn nav_top_geometry_keeps_inbox_pinned_and_collapses_search() {
-        let clip = Rect::new(7.0, 7.0, 238.0, 700.0);
-        let collapsed = nav_top_geometry(clip, 10.0, false, false);
-        assert!(collapsed.search.is_none());
-        assert!(collapsed.clear.is_none());
-        assert_eq!(collapsed.list.y, collapsed.inbox.bottom() + 8.0);
+        for width in [1280.0, 740.0] {
+            let layout = AdeLayout::compute(Rect::new(0.0, 0.0, width, 700.0), true);
+            let clip = layout.nav.inset(1.0, 1.0);
+            let native_inset = winc_theme::TOP_BAR;
+            for title_bar_inset in [0.0, native_inset] {
+                let collapsed = nav_top_geometry(clip, 10.0, title_bar_inset, false, false);
+                if title_bar_inset == 0.0 {
+                    assert_eq!(collapsed.inbox.y, clip.y + 5.0);
+                } else {
+                    assert!(collapsed.inbox.y >= 2.0 * ISLAND_MARGIN + winc_theme::TOP_BAR);
+                }
+                assert!(collapsed.search.is_none());
+                assert!(collapsed.clear.is_none());
+                assert_eq!(collapsed.list.y, collapsed.inbox.bottom() + 8.0);
 
-        let expanded_empty = nav_top_geometry(clip, 10.0, true, false);
-        let search_rect = expanded_empty.search.expect("search should be visible");
-        assert_eq!(expanded_empty.inbox, collapsed.inbox);
-        assert!(expanded_empty.clear.is_none());
-        assert!(search_rect.y >= expanded_empty.inbox.bottom());
-        assert_eq!(expanded_empty.list.y, search_rect.bottom() + 8.0);
-        assert!(expanded_empty.list.y > collapsed.list.y);
+                let expanded_empty = nav_top_geometry(clip, 10.0, title_bar_inset, true, false);
+                let search_rect = expanded_empty.search.expect("search should be visible");
+                assert_eq!(expanded_empty.inbox, collapsed.inbox);
+                assert!(expanded_empty.clear.is_none());
+                assert!(search_rect.y >= expanded_empty.inbox.bottom());
+                assert_eq!(expanded_empty.list.y, search_rect.bottom() + 8.0);
+                assert!(expanded_empty.list.y > collapsed.list.y);
 
-        let expanded_query = nav_top_geometry(clip, 10.0, true, true);
-        let clear_rect = expanded_query
-            .clear
-            .expect("clear button should be visible");
-        assert!(clear_rect.x >= search_rect.x);
-        assert!(clear_rect.right() <= search_rect.right());
-        assert!(clear_rect.y >= search_rect.y);
-        assert!(clear_rect.bottom() <= search_rect.bottom());
+                let expanded_query = nav_top_geometry(clip, 10.0, title_bar_inset, true, true);
+                let clear_rect = expanded_query
+                    .clear
+                    .expect("clear button should be visible");
+                assert!(clear_rect.x >= search_rect.x);
+                assert!(clear_rect.right() <= search_rect.right());
+                assert!(clear_rect.y >= search_rect.y);
+                assert!(clear_rect.bottom() <= search_rect.bottom());
+            }
+        }
     }
 
     #[test]
