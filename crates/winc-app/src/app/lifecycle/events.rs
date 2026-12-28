@@ -460,7 +460,10 @@ impl App {
                                 !shell_text_focused
                                     && matches!(
                                         self.focus,
-                                        Focus::Agent
+                                        Focus::Terminal
+                                            | Focus::TerminalFind
+                                            | Focus::TerminalRename
+                                            | Focus::Agent
                                             | Focus::Editor
                                             | Focus::Tree
                                             | Focus::TreeFilter

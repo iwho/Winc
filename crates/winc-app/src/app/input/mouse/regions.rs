@@ -36,7 +36,7 @@ impl App {
         {
             return Some(Hover::ShellToolsCollapse);
         }
-        if self.shell_meta.tools_shell_content {
+        if self.shell_meta.tools_shell_content || self.shell_meta.tools_terminal_content {
             return None;
         }
         if self.hits.project.contains(x, y) {
@@ -563,7 +563,7 @@ impl App {
             self.apply_shell_layout();
             return true;
         }
-        if self.shell_meta.tools_shell_content {
+        if self.shell_meta.tools_shell_content || self.shell_meta.tools_terminal_content {
             return false;
         }
         if self.hits.project.contains(x, y) {

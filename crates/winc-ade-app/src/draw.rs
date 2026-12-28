@@ -3733,7 +3733,7 @@ fn draw_status_bar(
     let bar = state.layout.status_bar;
     let mut lx = bar.x + 10.0;
 
-    // 左侧：设置齿轮、当前工作区
+    // 左侧：设置齿轮与额度条。
     let gear_rect = Rect::new(lx, bar.y + 2.0, 22.0, 22.0);
     draw_tiny_icon(frame, p, gear_rect, state.hover, bar, |f, c, col, cl| {
         icons::gear(f, c, col, cl);
@@ -3744,20 +3744,6 @@ fn draw_status_bar(
     });
     lx = gear_rect.right() + 8.0;
 
-    if let Some(wt) = state.selected_worktree {
-        let name = wt.file_name().and_then(|s| s.to_str()).unwrap_or("repo");
-        icons::worktree_small(frame, (lx + 6.0, bar.y + bar.h * 0.5), p.text_dim, bar);
-        frame.text(
-            Font::ui(fonts.ui_small),
-            (lx + 16.0, fonts.ui_baseline(bar, fonts.ui_small)),
-            name,
-            p.text_muted,
-            bar,
-        );
-        lx += 16.0 + frame.measure(Font::ui(fonts.ui_small), name);
-    }
-
-    // 左侧紧接已连接 CLI Agent 额度条（对齐 Orca 底栏体验，点击弹出详情浮窗）
     if !state.agent_quotas.is_empty() {
         lx += 10.0;
         let sep_x = lx;
@@ -3832,6 +3818,24 @@ fn draw_status_bar(
         bar.h,
     );
     let mut rx = bar.right() - 10.0;
+
+    // 右栏原生终端入口。
+    let terminal_rect = Rect::new(rx - 22.0, bar.y + 3.0, 22.0, 20.0);
+    let terminal_on = state.diff_open && state.right_mode == RightPaneMode::Terminal;
+    let hovered = terminal_rect.contains(state.hover.0, state.hover.1);
+    draw_winc_button(frame, p, terminal_rect, right_clip, hovered, terminal_on);
+    icons::terminal(
+        frame,
+        (terminal_rect.x + 11.0, terminal_rect.y + 10.0),
+        if terminal_on || hovered {
+            p.text
+        } else {
+            p.text_muted
+        },
+        right_clip,
+    );
+    push_hit(out, terminal_rect, right_clip, HitTarget::ToggleTerminal);
+    rx = terminal_rect.x - 6.0;
 
     // 右边栏（文件 / 搜索 / Git 功能区）开关图标
     let panel_rect = Rect::new(rx - 22.0, bar.y + 3.0, 22.0, 20.0);

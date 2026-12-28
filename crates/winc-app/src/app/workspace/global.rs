@@ -457,6 +457,7 @@ impl App {
     /// 搜索控件是否正在显示：侧栏正在显示搜索视图。
     pub(crate) fn panel_shown(&self) -> bool {
         !self.shell_meta.tools_shell_content
+            && !self.shell_meta.tools_terminal_content
             && self.panels.sidebar.view == SidebarView::Search
             && self.layout.sidebar.right() > 0.0
     }

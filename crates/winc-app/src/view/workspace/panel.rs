@@ -61,7 +61,11 @@ pub(super) fn draw_view_tabs(app: &App, frame: &mut Frame<'_>) {
     if let Some(to) = app
         .shell_bot_tab_rect()
         .filter(|_| app.shell_meta.tools_shell_content)
-        .or_else(|| at(app.panels.sidebar.view))
+        .or_else(|| {
+            (!app.shell_meta.tools_terminal_content)
+                .then(|| at(app.panels.sidebar.view))
+                .flatten()
+        })
     {
         let slot = match app
             .panels
@@ -77,7 +81,9 @@ pub(super) fn draw_view_tabs(app: &App, frame: &mut Frame<'_>) {
     }
 
     for &(rect, view) in &tabs {
-        let on = !app.shell_meta.tools_shell_content && app.panels.sidebar.view == view;
+        let on = !app.shell_meta.tools_shell_content
+            && !app.shell_meta.tools_terminal_content
+            && app.panels.sidebar.view == view;
         let hovered = app.pointer.hover == Hover::ViewTab(view);
         // 图标外圈（改动小圆点的隔圈）用这一段的底色。
         let base = if on {

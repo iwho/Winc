@@ -85,6 +85,8 @@ Agent 自有代码；`adapter` 是 `winc-app`、配置和 i18n 的必要接入�
 
 ## 常用变更路径
 
+ADE 右栏原生终端的跨 crate 接入见 `docs/architecture/ade-right-terminal.md`。
+
 ### Agent 输入到模型
 
 1. `crates/winc-app/src/app/agent/panel.rs` 汇总正文、附件和图片。

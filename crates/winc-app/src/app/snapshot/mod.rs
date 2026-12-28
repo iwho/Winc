@@ -31,6 +31,7 @@ mod preview;
 mod remote;
 mod selected;
 mod settings;
+mod shell_terminal;
 mod table;
 #[cfg(unix)]
 mod terminal;

@@ -263,6 +263,9 @@ fn draw_contents(app: &mut App, frame: &mut Frame<'_>) {
         if !git_full {
             if app.shell_meta.tools_rect.is_some() {
                 draw_sidebar(app, frame);
+                if app.shell_meta.tools_terminal_content {
+                    terminal::draw_terminal(app, frame);
+                }
             }
             let editor_top_bar = app.layout.top_bar;
             if app.shell_meta.editor_rect.is_some() {

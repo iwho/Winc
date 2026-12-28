@@ -142,6 +142,10 @@ impl App {
             self.layout.tree = Rect::new(tree.x, tree.y, 0.0, 0.0);
         }
         self.sync_wrap();
+        if self.shell.is_some() {
+            self.refresh_shell_meta((w, h));
+            self.apply_shell_layout();
+        }
         self.sync_terminal();
         // 新建、重开的终端标签此时才有名字。
         self.sync_terminal_editor_titles();

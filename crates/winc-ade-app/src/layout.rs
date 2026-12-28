@@ -66,6 +66,8 @@ pub enum RightPaneMode {
     FullscreenEditor,
     /// Bot content inside the host tools island, below its shared header.
     BotPanel,
+    /// Native terminal in the shared right sidebar.
+    Terminal,
 }
 
 /// Bot 右边栏当前激活的页签。
@@ -143,6 +145,8 @@ pub enum HitTarget {
     ClosePopovers,
     /// 展开或折叠右侧只读 Diff 面板。
     ToggleDiff,
+    /// Open or collapse the native right sidebar terminal.
+    ToggleTerminal,
     /// 开启或关闭单进程内嵌回环 IPC 监听（供 `winc-ade dispatch` 连接）。
     ToggleIpc,
     /// 关闭审阅区 / 退出全屏编辑器，恢复功能区与主工作区。
@@ -578,7 +582,7 @@ impl AdeLayout {
                     )
                 }
             }
-            RightPaneMode::Tools | RightPaneMode::BotPanel => {
+            RightPaneMode::Tools | RightPaneMode::BotPanel | RightPaneMode::Terminal => {
                 if right_open && can_split {
                     let main_w = (rest_w - ISLAND_GAP - side_w).max(0.0);
                     let main_r = Rect::new(rest_x, top, main_w, card_h);
@@ -669,6 +673,16 @@ mod tests {
                 None,
                 0.0,
             );
+            let terminal = AdeLayout::compute_with_bottom_cut(
+                bounds,
+                right_open,
+                RightPaneMode::Terminal,
+                Some(0.18),
+                Some(0.24),
+                None,
+                0.0,
+            );
+            assert_eq!(terminal, tools);
             assert_eq!(bot, tools);
             assert_eq!(bot.diff.is_some(), right_open);
             assert_eq!(bot.diff_divider.is_some(), right_open);

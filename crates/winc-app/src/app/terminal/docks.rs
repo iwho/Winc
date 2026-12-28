@@ -310,12 +310,24 @@ impl App {
                     moved: false,
                     clock,
                 });
+        if !open && dock == Dock::Primary && self.shell_meta.tools_terminal_content {
+            self.with_shell(|shell, ctx| shell.on_tools_collapsed(ctx));
+            self.refresh_shell_meta((self.layout.window.w, self.layout.window.h));
+            self.apply_shell_layout();
+            if self.focus == Focus::Editor && self.shell_meta.editor_rect.is_none() {
+                self.set_focus(Focus::Agent);
+            }
+        }
     }
 
     /// 状态栏上的终端按钮和 ⌘J：默认面板开着就收起，收起时就打开（没有标签时开一个）。
     ///
     /// 与焦点位置无关，收起时焦点在面板外的留在原处。
     pub(in crate::app) fn click_terminal_button(&mut self) {
+        if self.shell.is_some() {
+            self.toggle_terminal();
+            return;
+        }
         if self.terminal.primary.open {
             self.set_terminal_open(false);
         } else {
