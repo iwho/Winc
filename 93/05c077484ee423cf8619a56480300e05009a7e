@@ -1,0 +1,1436 @@
+.github/CONTRIBUTING.md
+  h_3731d806487ea6 104
+.github/pull_request_template.md
+  h_3731d806487ea6 35
+Cargo.lock
+  h_3731d806487ea6 29,31,49,536-554,621,623,627,629,1185,1187,1320-1325,1818,1820,2021,2023,3397-3405,3931,3955-3956,3962,3971,3973,4042-4068,4149-4161,4611-4628,4751,4774,4776,4817-4830
+Cargo.toml
+  h_3731d806487ea6 29-31,37,39
+crates/winc-app/Cargo.toml
+  h_3731d806487ea6 23,28-29,62,65-69
+crates/winc-app/src/app.rs
+  h_3731d806487ea6 5,9-10,42,78,109,149-150,155,169-170,243-245,336-345,460-461,520,542-545,649-650,665,865-866,984-985,992-993,1006-1007,1020-1021,1143,1256,1258-1264
+crates/winc-app/src/app/agent/tests/harness.rs
+  h_3731d806487ea6 336
+crates/winc-app/src/app/agent/tests/transcript.rs
+  h_3731d806487ea6 409
+crates/winc-app/src/app/animation.rs
+  h_3731d806487ea6 169-171,728,730
+crates/winc-app/src/app/animation/presence.rs
+  h_3731d806487ea6 93-94,97,121,142,153,173
+crates/winc-app/src/app/bar_buttons.rs
+  h_3731d806487ea6 1-428
+crates/winc-app/src/app/debug.rs
+  h_3731d806487ea6 1-558
+crates/winc-app/src/app/debug/draft.rs
+  h_3731d806487ea6 1-128
+crates/winc-app/src/app/debug/launch.rs
+  h_3731d806487ea6 1-373
+crates/winc-app/src/app/debug/panel.rs
+  h_3731d806487ea6 1-538
+crates/winc-app/src/app/debug/session.rs
+  h_3731d806487ea6 1-1111
+crates/winc-app/src/app/diff.rs
+  h_3731d806487ea6 14-15,50-53,430,438,911-912,924-925
+crates/winc-app/src/app/diff/geometry.rs
+  h_3731d806487ea6 1-240
+crates/winc-app/src/app/diff/pointer.rs
+  h_3731d806487ea6 203,490-492
+crates/winc-app/src/app/diff/sticky.rs
+  h_3731d806487ea6 36
+crates/winc-app/src/app/diff/transfer.rs
+  h_3731d806487ea6 43-44,409,421,469,472-496,498-499
+crates/winc-app/src/app/editor.rs
+  h_3731d806487ea6 80,114
+crates/winc-app/src/app/editor/clipboard.rs
+  h_3731d806487ea6 266-267,269-272,404-414
+crates/winc-app/src/app/editor/conflict.rs
+  h_3731d806487ea6 155
+crates/winc-app/src/app/editor/definition.rs
+  h_3731d806487ea6 23,126-127,141,209-210,326-334,337-346,362,424-434,440,450,462,479,569,744,747,792-796,879-889,904,911,923,973-974
+crates/winc-app/src/app/editor/editing.rs
+  h_3731d806487ea6 12-16,150-151,160,162,299-300,346
+crates/winc-app/src/app/editor/find.rs
+  h_3731d806487ea6 101,813
+crates/winc-app/src/app/editor/find_field.rs
+  h_3731d806487ea6 8
+crates/winc-app/src/app/editor/folding.rs
+  h_3731d806487ea6 12
+crates/winc-app/src/app/editor/http.rs
+  h_3731d806487ea6 108-122,387-413
+crates/winc-app/src/app/editor/links.rs
+  h_3731d806487ea6 77-78,89-95,109-124,197,264
+crates/winc-app/src/app/editor/navigation.rs
+  h_3731d806487ea6 128-129
+crates/winc-app/src/app/editor/paste.rs
+  h_3731d806487ea6 345,354-355
+crates/winc-app/src/app/editor/scrollbar.rs
+  h_3731d806487ea6 16-17,57-64,103,118-121,168-171,249,256-264
+crates/winc-app/src/app/editor/sticky.rs
+  h_3731d806487ea6 226-229
+crates/winc-app/src/app/editor/symbols.rs
+  h_3731d806487ea6 48,55
+crates/winc-app/src/app/fields.rs
+  h_3731d806487ea6 4,72-73,77,94-95,136-138
+crates/winc-app/src/app/git.rs
+  h_3731d806487ea6 37,58,62-63,129-130,143,160,162-163,165-173,295,297-300,305-306,321,352,428-429,461-462,465,557-558,561,563-567,569-577,581,616-617,627,631-633,636-638,642-644,648,650-652,660-689,718-719,728-729,734-735,739-742,750,752-754,758-779,781-782,865-868,874,920,929-939,946-948,951-952,969,974,1017,1019-1023
+crates/winc-app/src/app/git/blame.rs
+  h_3731d806487ea6 642-647,654
+crates/winc-app/src/app/git/blame/preview.rs
+  h_3731d806487ea6 8
+crates/winc-app/src/app/git/branch.rs
+  h_3731d806487ea6 804-806,813,826-828,845,865-868,877-879,897-900,920-922,928,1059-1065,1067,1074-1084
+crates/winc-app/src/app/git/branch/picker.rs
+  h_3731d806487ea6 9,22,24-25,29,34,45-46,49,68-70,115,120-121,190,398-405,422-427,450,458-460,464,471-475,485-491,495,499-503,521-523,529-534,550-555,635,644-653,658-667,673,675,755-762,770,787-789,815-818,829-832,860,862-869,922-957,1004-1007,1009,1039-1050,1071-1075,1096,1100,1102
+crates/winc-app/src/app/git/changes.rs
+  h_3731d806487ea6 28-29
+crates/winc-app/src/app/git/clone.rs
+  h_3731d806487ea6 17
+crates/winc-app/src/app/git/combined.rs
+  h_3731d806487ea6 430,526,1468-1469
+crates/winc-app/src/app/git/combined/selection.rs
+  h_3731d806487ea6 45
+crates/winc-app/src/app/git/commit.rs
+  h_3731d806487ea6 43,49-50,79,912-913,1017,1085
+crates/winc-app/src/app/git/commit/actions.rs
+  h_3731d806487ea6 1142,1144-1145,1150
+crates/winc-app/src/app/git/commit/changelists.rs
+  h_3731d806487ea6 521
+crates/winc-app/src/app/git/commit/generate.rs
+  h_3731d806487ea6 17,190-196,212,214
+crates/winc-app/src/app/git/commit/history.rs
+  h_3731d806487ea6 443
+crates/winc-app/src/app/git/commit/ignore.rs
+  h_3731d806487ea6 6,34,39,42-53,56,68,73,77,94,100-101,106,108-119,124-127,131-139,141,143
+crates/winc-app/src/app/git/commit/list.rs
+  h_3731d806487ea6 6,122,152,266-282,284,286-297,318,334,370-382,409,412-422,424,428-433,453,488,501,689-690,707,733,764
+crates/winc-app/src/app/git/commit/menu.rs
+  h_3731d806487ea6 5,291,354,447,450-452,454-462,466,468-471,473,475-477,479,481-482,484,486-488,492
+crates/winc-app/src/app/git/commit/others.rs
+  h_3731d806487ea6 609-611,624-626,891,899-900,902-913,916-932,934,936-940,1138-1142
+crates/winc-app/src/app/git/commit/selection.rs
+  h_3731d806487ea6 1-216
+crates/winc-app/src/app/git/commit/staging.rs
+  h_3731d806487ea6 297,361-364,452
+crates/winc-app/src/app/git/commit/stash.rs
+  h_3731d806487ea6 58-61
+crates/winc-app/src/app/git/commit/view_state.rs
+  h_3731d806487ea6 1-390
+crates/winc-app/src/app/git/diffs.rs
+  h_3731d806487ea6 148-156,160-161,163-164,168,170,179,216,250
+crates/winc-app/src/app/git/discovery.rs
+  h_3731d806487ea6 14-16,25,53-57,61-62,77-86,89-105,108,128-132,142,150-155,164-189,191-196,199-215,219-284,287,292,321,323-325,331-336,338,346-370,372,376-382,386-417,419-421,528
+crates/winc-app/src/app/git/form.rs
+  h_3731d806487ea6 27,48-49,72-88,137,196,238-270,495,536-540,546-548,550,588,942-946,960,1031-1033,1196-1213,1215-1217,1233,1261-1263,1265,1337-1339,1341
+crates/winc-app/src/app/git/line_counts.rs
+  h_3731d806487ea6 21
+crates/winc-app/src/app/git/location_picker.rs
+  h_3731d806487ea6 7,10,19,21,144-148,154,160,166,178-193,195-196,207-211,368,371-377,379,417,422-446,452-453,462,465,468,471-473,478-488,519-528,531-532,541-546,681-712
+crates/winc-app/src/app/git/log.rs
+  h_3731d806487ea6 22-23,59-62,148-149,268,297-300,303-305,315,317,326-327,346-347,353,370,383-389,462,501,551-552,590,592,606,608,617,623-624,638,661,730,792-798,857-864,866,893-897,958-962,989,1092,1106-1115,1161,1215,1223,1231,1233,1236,1239,1241-1243,1246-1250,1255,1320-1321
+crates/winc-app/src/app/git/log/arrive.rs
+  h_3731d806487ea6 15-16,25,34,86-88,90-114,138-139,144-148,152,171-172,175-176,180,193,202-204,230-270,275,282-284,319,398,432-442,446,467-468,470-471,473-474,476
+crates/winc-app/src/app/git/log/branches.rs
+  h_3731d806487ea6 53,56,59-74,81,86-87,96-100,163,221-251,258,262,266,327-336
+crates/winc-app/src/app/git/log/compare.rs
+  h_3731d806487ea6 15-17,41,79,98,116-119,121-124,127,132,136,146,163-165,197,235,238-240,271
+crates/winc-app/src/app/git/log/details.rs
+  h_3731d806487ea6 29,407,426,452,475-476,554,666,671-672,677,683,693,695,704-707,714
+crates/winc-app/src/app/git/log/filter.rs
+  h_3731d806487ea6 35-36,38-43,45-54,72-75,77-78,80-81,84-88,91-93,98-100,217-218
+crates/winc-app/src/app/git/log/follow.rs
+  h_3731d806487ea6 34
+crates/winc-app/src/app/git/log/frame.rs
+  h_3731d806487ea6 23
+crates/winc-app/src/app/git/log/keys.rs
+  h_3731d806487ea6 84-85,147,149-151,163-174,190,197,199,228,233-234
+crates/winc-app/src/app/git/log/load.rs
+  h_3731d806487ea6 17-19,23,37-45,51-53,61,68-72,76,78-79,86-95,108-116,133,143-148,157-163,187,190-192,206,230-231,270-271,273,275-282,300,303,327,359-368,370,376,380-381,384-387,389-390,394,413,420,424-425,427-428,435,438-446,449-451,454,476-477
+crates/winc-app/src/app/git/log/menus.rs
+  h_3731d806487ea6 20-28,35,55-76,137-138,144,178,202,208,226-228,241,250-255,264,279,309,319-322,390,453,478,553-555,557,616-619
+crates/winc-app/src/app/git/log/parts.rs
+  h_3731d806487ea6 41,103-109,111
+crates/winc-app/src/app/git/log/picked.rs
+  h_3731d806487ea6 59-62,65,67,69,74-75,77,89-90,106-115
+crates/winc-app/src/app/git/log/repository.rs
+  h_3731d806487ea6 6-80,85,91,94,100-102,110-111,130-131,138,140,143,146-148,152,155,165,174-183,188-189,191-213,219-240,242,247-249
+crates/winc-app/src/app/git/log/select.rs
+  h_3731d806487ea6 1-432
+crates/winc-app/src/app/git/log/tree.rs
+  h_3731d806487ea6 92,135
+crates/winc-app/src/app/git/panel.rs
+  h_3731d806487ea6 15,435,529
+crates/winc-app/src/app/git/question.rs
+  h_3731d806487ea6 18,82-107
+crates/winc-app/src/app/git/rebase.rs
+  h_3731d806487ea6 16
+crates/winc-app/src/app/git/refresh.rs
+  h_3731d806487ea6 1,5-7,11,13-14,22-26,28-34,38-45,49,105-169
+crates/winc-app/src/app/git/repo_list.rs
+  h_3731d806487ea6 130,220-221
+crates/winc-app/src/app/git/repository.rs
+  h_3731d806487ea6 14,62-63,65,67-70,72,77
+crates/winc-app/src/app/git/tree_marks.rs
+  h_3731d806487ea6 110-115
+crates/winc-app/src/app/hits.rs
+  h_3731d806487ea6 124-125,127-128,149-152,236,238,241,274,276,286-287,358,360,370-371
+crates/winc-app/src/app/hover.rs
+  h_3731d806487ea6 37-38,83-88,185,210-211,214-224,251-252
+crates/winc-app/src/app/input.rs
+  h_3731d806487ea6 15-25
+crates/winc-app/src/app/input/actions.rs
+  h_3731d806487ea6 14-15,36,99,190,282,328-329,332,403-404,576,590-591,599-600,607,659,751-752,756,762-770,824,847,894,930,934-935,1037-1054,1066-1067,1116,1118-1123
+crates/winc-app/src/app/input/context_menu.rs
+  h_3731d806487ea6 21-22,100-101,114-115,193-196,265,292-293,322-323,346-347,388-389,394,400-401,408-409,462-464,587-588,706-707,934,973,977,982,1021-1023,1068-1069
+crates/winc-app/src/app/input/context_menu/checks.rs
+  h_3731d806487ea6 69-71,94-98,214-217,241,280-283
+crates/winc-app/src/app/input/context_menu/command_label.rs
+  h_3731d806487ea6 32-33,64,98-100,114,135,151,153-154,163,166,169,237,323,331,334,337-338,341,344,347,353,356-359,362,365,368,371,374,377-378,403,406,421,430,434,437,479
+crates/winc-app/src/app/input/context_menu/labels.rs
+  h_3731d806487ea6 14-19,95-101,111-127,277-278,281-290,321-323,385-389
+crates/winc-app/src/app/input/context_menu/menu_icon.rs
+  h_3731d806487ea6 71
+crates/winc-app/src/app/input/context_menu/menus.rs
+  h_3731d806487ea6 196,209-211,216,223-225,227-230,450,481,685,694,881-884,887,889-892,1117,1130-1132
+crates/winc-app/src/app/input/context_menu/popup.rs
+  h_3731d806487ea6 510
+crates/winc-app/src/app/input/context_menu/present.rs
+  h_3731d806487ea6 150-151,161-169,218,250-251,280-282,319,508-515,565-570,612-623,804,892,896-901,903-909,955-970,972-991,1044-1058,1149,1154-1160,1166,1219-1224,1227,1249-1250,1282-1284,1309,1347,1397-1404,1406,1416-1417,1420,1470
+crates/winc-app/src/app/input/context_menu/run.rs
+  h_3731d806487ea6 36-41,59-61,70-72,78-83,88-92,140-145,151-153,161,279-280,324,331,360-368,740-753,1010,1014-1016,1022,1113
+crates/winc-app/src/app/input/context_menu/run/plugins.rs
+  h_3731d806487ea6 4
+crates/winc-app/src/app/input/context_menu/target.rs
+  h_3731d806487ea6 76-77,143,188-191,194-195,215-216,237-262
+crates/winc-app/src/app/input/context_menu/targets.rs
+  h_3731d806487ea6 16,150-154,239,248,257
+crates/winc-app/src/app/input/keyboard.rs
+  h_3731d806487ea6 22-23,173,212,266,292,331,334,376,383,396,409,422,426,433,440,466,494,959-961,984,1020-1021,1025,1029-1030,1077-1084,1121,1133-1138,1256
+crates/winc-app/src/app/input/keyboard/ime.rs
+  h_3731d806487ea6 151,173-201,227-249,258-260
+crates/winc-app/src/app/input/keyboard/settings.rs
+  h_3731d806487ea6 4,64,71,145
+crates/winc-app/src/app/input/mouse.rs
+  h_3731d806487ea6 27,31,203,238,282,330,384,427
+crates/winc-app/src/app/input/mouse/click.rs
+  h_3731d806487ea6 5,37-40,42,536-538,555-558,585,716-722,772,1022
+crates/winc-app/src/app/input/mouse/cursor.rs
+  h_3731d806487ea6 6,242-252
+crates/winc-app/src/app/input/mouse/drag.rs
+  h_3731d806487ea6 292,523-545
+crates/winc-app/src/app/input/mouse/regions.rs
+  h_3731d806487ea6 4,7-8,14-19,260,265,267,272,284,322,328,331,361,374,406,499-500,507-514,795,798,818-819,821,823-827
+crates/winc-app/src/app/input/mouse/shortcut.rs
+  h_3731d806487ea6 3,54,56,58,72
+crates/winc-app/src/app/input/mouse/target.rs
+  h_3731d806487ea6 4,15,26,38-41,51,62,65,132,156,173,332,379,390,408,597-598,650-652,663,775-777,832-834,984-1000,1224,1271-1272,1275,1286-1287,1353-1354
+crates/winc-app/src/app/input/palette.rs
+  h_3731d806487ea6 10,18,144,151,376,378,395
+crates/winc-app/src/app/input/tap.rs
+  h_3731d806487ea6 9,33,43,46-47,59,67,81
+crates/winc-app/src/app/input/touch.rs
+  h_3731d806487ea6 320,331-334,344,349,351-354,358,373,376,411,414,421-422,425-426,440,443
+crates/winc-app/src/app/lifecycle.rs
+  h_3731d806487ea6 19,61-62
+crates/winc-app/src/app/lifecycle/alert.rs
+  h_3731d806487ea6 198-234
+crates/winc-app/src/app/lifecycle/appearance.rs
+  h_3731d806487ea6 5-16,87,131-132,153,158,205,263-270,273,361-362,364-372,410-417
+crates/winc-app/src/app/lifecycle/backup.rs
+  h_3731d806487ea6 321,328-331,725-731,750-752,759-762
+crates/winc-app/src/app/lifecycle/closing.rs
+  h_3731d806487ea6 90-92,277-282,591,665-667,751
+crates/winc-app/src/app/lifecycle/command_menus.rs
+  h_3731d806487ea6 7,11,67,80,104-105,122-131,147,165,169,253-254
+crates/winc-app/src/app/lifecycle/damage.rs
+  h_3731d806487ea6 1-137
+crates/winc-app/src/app/lifecycle/events.rs
+  h_3731d806487ea6 34-35,53,82,173-179,182-183,185-189,269-270,314,425,427-428,430,439-444,469-472,534-541,672,703,720,753-754,797-801,830-834,867-875,1047,1120,1208,1221-1222,1227,1307
+crates/winc-app/src/app/lifecycle/notice.rs
+  h_3731d806487ea6 62-65,161-162,411-415,504-507
+crates/winc-app/src/app/lifecycle/notice/history.rs
+  h_3731d806487ea6 19,27
+crates/winc-app/src/app/lifecycle/placement.rs
+  h_3731d806487ea6 10,347-367,419-420,425,427,430,433-437
+crates/winc-app/src/app/lifecycle/startup.rs
+  h_3731d806487ea6 66,78,85-90,114,236,282,311
+crates/winc-app/src/app/lifecycle/title_bar.rs
+  h_3731d806487ea6 89,94,106,153,159,169,171,269
+crates/winc-app/src/app/lifecycle/wallpaper.rs
+  h_3731d806487ea6 153,194,200,204,229-230,236,250,252-253,266,269,281,289
+crates/winc-app/src/app/lifecycle/window.rs
+  h_3731d806487ea6 51,123-124,180-186,345-352,579-583,585,884-885,904-906,939,950-951
+crates/winc-app/src/app/lifecycle/window/layout.rs
+  h_3731d806487ea6 6,25,107-110,157,195,209-226
+crates/winc-app/src/app/lsp.rs
+  h_3731d806487ea6 23,215-216,305-306,336-340,395,422-423,429-435,446-487,494,498,842,971-983,1072-1076,1091
+crates/winc-app/src/app/lsp/association.rs
+  h_3731d806487ea6 564-571
+crates/winc-app/src/app/lsp/commands.rs
+  h_3731d806487ea6 17-21,26,28,36,38,253-260,267,300-323,419-420,422-461,493,514,535,553,565-570,657,659-675
+crates/winc-app/src/app/lsp/completion.rs
+  h_3731d806487ea6 507,518-519,583-617,1104-1107,1110,1123-1130,1323-1393,1477-1489
+crates/winc-app/src/app/lsp/configured.rs
+  h_3731d806487ea6 644-707,709-726,749,751,754-776,778,875-912,966,1034-1142
+crates/winc-app/src/app/lsp/features.rs
+  h_3731d806487ea6 3-4,169-170,186-187,234,266,307-309,434-437,475,479,836-838
+crates/winc-app/src/app/lsp/hover.rs
+  h_3731d806487ea6 1,4,9,25,29-34,38-39,46-47,52-53,58-99,290,297-304,308,334,342,346-362,368-433,471-480,489-496,504-528,539-546,549-550,553-562,568-569,584,588,590,626-627,1002-1075
+crates/winc-app/src/app/lsp/hub.rs
+  h_3731d806487ea6 16-18,96-97,394-400,797-799,850-854
+crates/winc-app/src/app/lsp/inlays.rs
+  h_3731d806487ea6 179
+crates/winc-app/src/app/lsp/install.rs
+  h_3731d806487ea6 17,293
+crates/winc-app/src/app/lsp/manifest.rs
+  h_3731d806487ea6 196
+crates/winc-app/src/app/lsp/navigation.rs
+  h_3731d806487ea6 57-58,77-78,91-95,122-123,131-137,145,226-228,230-234,251,254,281,286,294,299,311,329,331,334,344-350,369,371
+crates/winc-app/src/app/lsp/problems.rs
+  h_3731d806487ea6 1-191
+crates/winc-app/src/app/lsp/prompt.rs
+  h_3731d806487ea6 202
+crates/winc-app/src/app/lsp/semantic.rs
+  h_3731d806487ea6 522,541-547,597,599,603-612,615-616,618-621
+crates/winc-app/src/app/lsp/settings.rs
+  h_3731d806487ea6 21
+crates/winc-app/src/app/lsp/tests.rs
+  h_3731d806487ea6 49
+crates/winc-app/src/app/lsp/tip.rs
+  h_3731d806487ea6 575-577
+crates/winc-app/src/app/lsp/workspace.rs
+  h_3731d806487ea6 178-183
+crates/winc-app/src/app/plugins.rs
+  h_3731d806487ea6 22,42-50,65,112-113,865,871,984,1169,1177
+crates/winc-app/src/app/plugins/authoring.rs
+  h_3731d806487ea6 15-25
+crates/winc-app/src/app/plugins/authoring/check.rs
+  h_3731d806487ea6 3-4,18,25,219,356-364,390
+crates/winc-app/src/app/plugins/authoring/vscode.rs
+  h_3731d806487ea6 19
+crates/winc-app/src/app/plugins/background.rs
+  h_3731d806487ea6 50,54-60,177,183-190,194,200-204,240,375,377-385,392
+crates/winc-app/src/app/plugins/choose.rs
+  h_3731d806487ea6 12
+crates/winc-app/src/app/plugins/community.rs
+  h_3731d806487ea6 11,152,207-208,218,392,394,396
+crates/winc-app/src/app/plugins/community/github.rs
+  h_3731d806487ea6 32-46,61-70,78-81,88-142
+crates/winc-app/src/app/plugins/community/readme.rs
+  h_3731d806487ea6 10,56-62,72,75,77,81-87,92-93,97
+crates/winc-app/src/app/plugins/community/token.rs
+  h_3731d806487ea6 167,198,231,245
+crates/winc-app/src/app/plugins/confirm.rs
+  h_3731d806487ea6 19,42,53,60
+crates/winc-app/src/app/plugins/contributions.rs
+  h_3731d806487ea6 16-17,26-41,46,52-53,191-194,214-258,286,517-522,686-696,754,767,798,802,810-829,840,917-924,1156-1159,1169,1172-1174,1204-1205,1247-1319
+crates/winc-app/src/app/plugins/contributions/tests.rs
+  h_3731d806487ea6 111
+crates/winc-app/src/app/plugins/dialogs.rs
+  h_3731d806487ea6 24-25,29
+crates/winc-app/src/app/plugins/discover.rs
+  h_3731d806487ea6 24
+crates/winc-app/src/app/plugins/docs.rs
+  h_3731d806487ea6 11
+crates/winc-app/src/app/plugins/editor_defaults.rs
+  h_3731d806487ea6 10
+crates/winc-app/src/app/plugins/git.rs
+  h_3731d806487ea6 14,218,245,286-289
+crates/winc-app/src/app/plugins/grants.rs
+  h_3731d806487ea6 5,152,170-180,184
+crates/winc-app/src/app/plugins/hidden.rs
+  h_3731d806487ea6 8,125-126,331
+crates/winc-app/src/app/plugins/inputs.rs
+  h_3731d806487ea6 18,972
+crates/winc-app/src/app/plugins/inputs/keys.rs
+  h_3731d806487ea6 7
+crates/winc-app/src/app/plugins/install.rs
+  h_3731d806487ea6 10,70,78-79,98,102,104-105,380,385,699,701-702,769-774,781-790,803-805,807-821,872-876,879,881-882,1042,1044-1045,1069-1071,1074-1077,1081,1083,1086,1089-1111
+crates/winc-app/src/app/plugins/interface.rs
+  h_3731d806487ea6 15,78,454
+crates/winc-app/src/app/plugins/interface/bars.rs
+  h_3731d806487ea6 10-11,17-18,90,153-171,175-178,180-181,185,187,200-202,239,303-307,317-318,351-357,373,376,414,445-446,450,452,454-458
+crates/winc-app/src/app/plugins/interface/overflow.rs
+  h_3731d806487ea6 9
+crates/winc-app/src/app/plugins/interface/shown.rs
+  h_3731d806487ea6 32-33,42,52-54
+crates/winc-app/src/app/plugins/key_rows.rs
+  h_3731d806487ea6 11,46,95,122,137-151,225,284-290,313,315,319,332,353,367,385-388,411-414
+crates/winc-app/src/app/plugins/logs.rs
+  h_3731d806487ea6 324,334-338,358,369,385,395-396,411,419,442
+crates/winc-app/src/app/plugins/nearest.rs
+  h_3731d806487ea6 81,119,141,161,174
+crates/winc-app/src/app/plugins/provides.rs
+  h_3731d806487ea6 6-7,59-60,66-68,70,76-78,80,150,165-171,237-238,289-293,299,379,462
+crates/winc-app/src/app/plugins/registry.rs
+  h_3731d806487ea6 13,19-20,383-385,387
+crates/winc-app/src/app/plugins/requires.rs
+  h_3731d806487ea6 285,328,354-355,384,408-414,437,440,512-518
+crates/winc-app/src/app/plugins/requires/install.rs
+  h_3731d806487ea6 4
+crates/winc-app/src/app/plugins/requires/page.rs
+  h_3731d806487ea6 8,30,35,144
+crates/winc-app/src/app/plugins/running.rs
+  h_3731d806487ea6 9,148,178-182,191-195,203-207,219,235-236,250,252,258
+crates/winc-app/src/app/plugins/save_commands.rs
+  h_3731d806487ea6 162,168-171,176-179,183,185,223,268,300,302
+crates/winc-app/src/app/plugins/scaffold.rs
+  h_3731d806487ea6 16
+crates/winc-app/src/app/plugins/secrets.rs
+  h_3731d806487ea6 355,395,404,430,451,470,487,499,539,555,576,587
+crates/winc-app/src/app/plugins/settings.rs
+  h_3731d806487ea6 14,122
+crates/winc-app/src/app/plugins/settings/page.rs
+  h_3731d806487ea6 4,201
+crates/winc-app/src/app/plugins/settings/shown.rs
+  h_3731d806487ea6 10,18
+crates/winc-app/src/app/plugins/shortcuts.rs
+  h_3731d806487ea6 15,21,68,109,111-112,121-123,145,151,172-173,177,181,185-220,226,251-253,262-265,360,383-403,474-477,532,538-545,549-588
+crates/winc-app/src/app/plugins/snippets.rs
+  h_3731d806487ea6 101-102,164-166,168-182
+crates/winc-app/src/app/plugins/updates.rs
+  h_3731d806487ea6 18
+crates/winc-app/src/app/plugins/user_snippets.rs
+  h_3731d806487ea6 464,468
+crates/winc-app/src/app/preview/images.rs
+  h_3731d806487ea6 356
+crates/winc-app/src/app/preview/latex.rs
+  h_3731d806487ea6 591,618,697
+crates/winc-app/src/app/preview/markdown.rs
+  h_3731d806487ea6 48,1032-1043,1057-1060
+crates/winc-app/src/app/preview/markdown/drag.rs
+  h_3731d806487ea6 551,772,1181,1242
+crates/winc-app/src/app/preview/markdown/drag/drop.rs
+  h_3731d806487ea6 61
+crates/winc-app/src/app/preview/markdown/images.rs
+  h_3731d806487ea6 40
+crates/winc-app/src/app/preview/markdown/laid/block.rs
+  h_3731d806487ea6 15,38-39,63,166,174-176
+crates/winc-app/src/app/preview/markdown/links.rs
+  h_3731d806487ea6 175,283-286,291-292,318
+crates/winc-app/src/app/preview/markdown/live.rs
+  h_3731d806487ea6 42-50,125,540,543
+crates/winc-app/src/app/preview/markdown/live_caret.rs
+  h_3731d806487ea6 448-449,452,455,458,499,503,506,524
+crates/winc-app/src/app/preview/markdown/paste.rs
+  h_3731d806487ea6 67,70,79
+crates/winc-app/src/app/preview/markdown/scroll.rs
+  h_3731d806487ea6 5,169,171,218,222
+crates/winc-app/src/app/preview/markdown/selection.rs
+  h_3731d806487ea6 1-335
+crates/winc-app/src/app/preview/markdown/toolbar.rs
+  h_3731d806487ea6 8
+crates/winc-app/src/app/preview/markdown/writing.rs
+  h_3731d806487ea6 398-402
+crates/winc-app/src/app/preview/pdf.rs
+  h_3731d806487ea6 427-449,956-987
+crates/winc-app/src/app/preview/tables.rs
+  h_3731d806487ea6 21
+crates/winc-app/src/app/remote.rs
+  h_3731d806487ea6 22,41,52,58,132-139,177-180,461-473,515,523-524,528,533-542,559-561,567,571-574,676-728,748,757-758,776-785,791-800,849-851,865-873,878-884,887-890,892,897,921-923,1094-1099,1103,1111,1147-1149,1155-1161,1164-1172,1178-1186,1200-1210,1217-1262,1275-1284,1305-1307,1401-1404,1407-1414
+crates/winc-app/src/app/remote/forwards.rs
+  h_3731d806487ea6 17-18,92,122,239-240,250
+crates/winc-app/src/app/remote/picker.rs
+  h_3731d806487ea6 41-42,87-88,98-104,167-168,190-196,198-201,441,448,462,469,490-494,536,547-557,609,662-731,831-847,869,874-879,903,916-918,979,983-987,1048,1051-1070,1082-1092,1095-1101,1104-1138,1140-1154,1167,1195,1198-1212,1234-1243,1334-1392
+crates/winc-app/src/app/remote/programs.rs
+  h_3731d806487ea6 11,17-28,137-138,142-145,151-159,198-202,212-225,227,232-287,290-293,304-319,331,346,351,355-364,366,380,382,384,386-390
+crates/winc-app/src/app/remote/programs/tests.rs
+  h_3731d806487ea6 20-46
+crates/winc-app/src/app/remote/tests.rs
+  h_3731d806487ea6 3-26,196-197,207-208
+crates/winc-app/src/app/scroll/editor.rs
+  h_3731d806487ea6 77,79
+crates/winc-app/src/app/scroll/target.rs
+  h_3731d806487ea6 7,44-47,94,216-219,365-366,409-410,443-444,485-486
+crates/winc-app/src/app/scroll/wheel.rs
+  h_3731d806487ea6 159-162,164-182,186-192,194,196,198-214,263-267,271,293-294,296-305,312,315-316,357,365-371,373-374,507-558
+crates/winc-app/src/app/settings.rs
+  h_3731d806487ea6 41-42,50,52,96,98,155,157,159,225,227,229-230,275,385-391,584,612,655-656,658-660,701,713,715,724,735-736,741,779,919-920,923,1154-1158,1174
+crates/winc-app/src/app/settings/about.rs
+  h_3731d806487ea6 76,113
+crates/winc-app/src/app/settings/adopt.rs
+  h_3731d806487ea6 17,30-32,69,91-92,110-114,118,215-216,262-264,268,311-312
+crates/winc-app/src/app/settings/card.rs
+  h_3731d806487ea6 15,17
+crates/winc-app/src/app/settings/choices.rs
+  h_3731d806487ea6 77,80,88-197,205,207,209
+crates/winc-app/src/app/settings/diagnostics.rs
+  h_3731d806487ea6 40-41,46
+crates/winc-app/src/app/settings/fields.rs
+  h_3731d806487ea6 28-30,166-173
+crates/winc-app/src/app/settings/formatters.rs
+  h_3731d806487ea6 365,402-403,412-417,714,754,805-811,871,894
+crates/winc-app/src/app/settings/headers.rs
+  h_3731d806487ea6 4
+crates/winc-app/src/app/settings/host.rs
+  h_3731d806487ea6 10
+crates/winc-app/src/app/settings/import_theme.rs
+  h_3731d806487ea6 6,81,122,133
+crates/winc-app/src/app/settings/plugin_keys.rs
+  h_3731d806487ea6 4-5,71,78
+crates/winc-app/src/app/settings/shortcuts.rs
+  h_3731d806487ea6 4,7-8,108,124,143,234,293,301,312,321,333,349,363-364,371,380,403-406,449-453,473-475,482
+crates/winc-app/src/app/settings/switches.rs
+  h_3731d806487ea6 18,46,74,95-96,125,185-188,230,259,292-299,318-324,350-356,503-505
+crates/winc-app/src/app/settings/user_themes.rs
+  h_3731d806487ea6 9,25,34,39,61,66,87,93,155,159,185-186
+crates/winc-app/src/app/settings/values.rs
+  h_3731d806487ea6 31-32,35,38,43,48,51,57,60-63,66,69,72,75,78,84,87,90,102,104,107,117,122,127,130,163,166,250,255
+crates/winc-app/src/app/setup.rs
+  h_3731d806487ea6 10,59,110
+crates/winc-app/src/app/snapshot/agent.rs
+  h_3731d806487ea6 254,256
+crates/winc-app/src/app/snapshot/editor/compare.rs
+  h_3731d806487ea6 5
+crates/winc-app/src/app/snapshot/editor/cursors.rs
+  h_3731d806487ea6 133-192
+crates/winc-app/src/app/snapshot/editor/editing.rs
+  h_3731d806487ea6 75,88-127
+crates/winc-app/src/app/snapshot/editor/format.rs
+  h_3731d806487ea6 169
+crates/winc-app/src/app/snapshot/editor/navigation.rs
+  h_3731d806487ea6 105-186
+crates/winc-app/src/app/snapshot/editor/text_drag.rs
+  h_3731d806487ea6 5
+crates/winc-app/src/app/snapshot/git.rs
+  h_3731d806487ea6 18
+crates/winc-app/src/app/snapshot/git/blame.rs
+  h_3731d806487ea6 77
+crates/winc-app/src/app/snapshot/git/branch.rs
+  h_3731d806487ea6 108
+crates/winc-app/src/app/snapshot/git/commit.rs
+  h_3731d806487ea6 17,94
+crates/winc-app/src/app/snapshot/git/commit/compose.rs
+  h_3731d806487ea6 6-27
+crates/winc-app/src/app/snapshot/git/commit/others.rs
+  h_3731d806487ea6 1,120-170
+crates/winc-app/src/app/snapshot/git/diff.rs
+  h_3731d806487ea6 13,95
+crates/winc-app/src/app/snapshot/git/log.rs
+  h_3731d806487ea6 145,172,184-219,267,600-615,629,655-659,662,778-781,783-787,789-792
+crates/winc-app/src/app/snapshot/git/module.rs
+  h_3731d806487ea6 165
+crates/winc-app/src/app/snapshot/git/panel.rs
+  h_3731d806487ea6 55-56,60,66
+crates/winc-app/src/app/snapshot/git/repo_list.rs
+  h_3731d806487ea6 38-56,156-163,165-166,221-276
+crates/winc-app/src/app/snapshot/git/trust.rs
+  h_3731d806487ea6 21
+crates/winc-app/src/app/snapshot/input/menus.rs
+  h_3731d806487ea6 5,466-467,469-473,476-482
+crates/winc-app/src/app/snapshot/lsp.rs
+  h_3731d806487ea6 26-27,57
+crates/winc-app/src/app/snapshot/lsp/windows.rs
+  h_3731d806487ea6 212,568
+crates/winc-app/src/app/snapshot/mod.rs
+  h_3731d806487ea6 16,141,470,472,476,505,517,523,533,560-561,579
+crates/winc-app/src/app/snapshot/preview/live.rs
+  h_3731d806487ea6 116
+crates/winc-app/src/app/snapshot/preview/markdown.rs
+  h_3731d806487ea6 322-344
+crates/winc-app/src/app/snapshot/preview/options.rs
+  h_3731d806487ea6 7-8,11-12,30,33-46,52-61,63-68,71,73
+crates/winc-app/src/app/snapshot/remote.rs
+  h_3731d806487ea6 13,62-86,132-136,473
+crates/winc-app/src/app/snapshot/settings.rs
+  h_3731d806487ea6 14,87,134,164
+crates/winc-app/src/app/snapshot/settings/appearance.rs
+  h_3731d806487ea6 45-46,107-113,116,171,201,210-215,229
+crates/winc-app/src/app/snapshot/settings/plugins/commands.rs
+  h_3731d806487ea6 33-38,74,160,162-165,169-172,177,179-182,187,206,208,227-230,255,260,314,342-345
+crates/winc-app/src/app/snapshot/settings/plugins/community.rs
+  h_3731d806487ea6 11
+crates/winc-app/src/app/snapshot/settings/plugins/confirm.rs
+  h_3731d806487ea6 72,74-77,85
+crates/winc-app/src/app/snapshot/settings/plugins/docs.rs
+  h_3731d806487ea6 10
+crates/winc-app/src/app/snapshot/settings/plugins/git.rs
+  h_3731d806487ea6 96,121-125,129,134,136,138-147,149
+crates/winc-app/src/app/snapshot/settings/plugins/github.rs
+  h_3731d806487ea6 114
+crates/winc-app/src/app/snapshot/settings/plugins/inputs.rs
+  h_3731d806487ea6 11
+crates/winc-app/src/app/snapshot/settings/plugins/interface.rs
+  h_3731d806487ea6 70
+crates/winc-app/src/app/snapshot/settings/plugins/key_when.rs
+  h_3731d806487ea6 4
+crates/winc-app/src/app/snapshot/settings/plugins/overflow.rs
+  h_3731d806487ea6 8
+crates/winc-app/src/app/snapshot/settings/plugins/page.rs
+  h_3731d806487ea6 77,82
+crates/winc-app/src/app/snapshot/settings/plugins/requires.rs
+  h_3731d806487ea6 42,47-52,56,65,69
+crates/winc-app/src/app/snapshot/settings/plugins/runs.rs
+  h_3731d806487ea6 53-54,59,62-67,85,112,168-173,186-189,195-198,202-205,212-217,263,274,285,311-315
+crates/winc-app/src/app/snapshot/settings/plugins/secrets.rs
+  h_3731d806487ea6 9,59,66-71,207
+crates/winc-app/src/app/snapshot/settings/plugins/snippets.rs
+  h_3731d806487ea6 6
+crates/winc-app/src/app/snapshot/settings/plugins/sources.rs
+  h_3731d806487ea6 85,87,101,115,246,251
+crates/winc-app/src/app/snapshot/settings/plugins/when.rs
+  h_3731d806487ea6 7,60-65
+crates/winc-app/src/app/snapshot/settings/transfer.rs
+  h_3731d806487ea6 5,21,35
+crates/winc-app/src/app/snapshot/table.rs
+  h_3731d806487ea6 345
+crates/winc-app/src/app/snapshot/terminal/run.rs
+  h_3731d806487ea6 201-268
+crates/winc-app/src/app/snapshot/tiny.rs
+  h_3731d806487ea6 4
+crates/winc-app/src/app/snapshot/windows.rs
+  h_3731d806487ea6 541-644
+crates/winc-app/src/app/snapshot/workspace/loading.rs
+  h_3731d806487ea6 69-70
+crates/winc-app/src/app/snapshot/workspace/panes.rs
+  h_3731d806487ea6 5
+crates/winc-app/src/app/snapshot/workspace/project.rs
+  h_3731d806487ea6 73-111
+crates/winc-app/src/app/snapshot/workspace/search_dialog.rs
+  h_3731d806487ea6 158,177-251
+crates/winc-app/src/app/snapshot/workspace/selection.rs
+  h_3731d806487ea6 86,108,123,134-135
+crates/winc-app/src/app/snapshot/workspace/session.rs
+  h_3731d806487ea6 385-387
+crates/winc-app/src/app/snapshot/workspace/tabs.rs
+  h_3731d806487ea6 155
+crates/winc-app/src/app/snapshot/workspace/watch.rs
+  h_3731d806487ea6 23
+crates/winc-app/src/app/status/breadcrumb.rs
+  h_3731d806487ea6 77,419
+crates/winc-app/src/app/status/language_picker.rs
+  h_3731d806487ea6 76-77,83-90,109,118,208-243
+crates/winc-app/src/app/status/status_bar.rs
+  h_3731d806487ea6 1-2,32-33,38-39,57,65-66,72-74,106,109,130-143,185
+crates/winc-app/src/app/status/words.rs
+  h_3731d806487ea6 4,10-24,57-68,70,85-89,92,100-109
+crates/winc-app/src/app/terminal.rs
+  h_3731d806487ea6 58,85,540
+crates/winc-app/src/app/terminal/docks.rs
+  h_3731d806487ea6 333,461-463,468-470,481-482
+crates/winc-app/src/app/terminal/find.rs
+  h_3731d806487ea6 22
+crates/winc-app/src/app/terminal/helper.rs
+  h_3731d806487ea6 4-14,38
+crates/winc-app/src/app/terminal/helper/launch.rs
+  h_3731d806487ea6 1-477
+crates/winc-app/src/app/terminal/helper/tests.rs
+  h_3731d806487ea6 253-285
+crates/winc-app/src/app/terminal/images.rs
+  h_3731d806487ea6 35-36,38-39,337
+crates/winc-app/src/app/terminal/keys.rs
+  h_3731d806487ea6 6,167,171
+crates/winc-app/src/app/terminal/pointer.rs
+  h_3731d806487ea6 177-192
+crates/winc-app/src/app/terminal/python.rs
+  h_3731d806487ea6 1-2,4-6,67
+crates/winc-app/src/app/terminal/python/picker.rs
+  h_3731d806487ea6 152,161
+crates/winc-app/src/app/terminal/run.rs
+  h_3731d806487ea6 24,63-64,77,81-88,129,156-158,160,163,175-181,186,341-344,507-510,526,536,541,549,568,603,650,734,743,844-851,916,937-943,1005,1074
+crates/winc-app/src/app/terminal/run/debug.rs
+  h_3731d806487ea6 1-151
+crates/winc-app/src/app/terminal/run/plugin.rs
+  h_3731d806487ea6 10,323,389,407,563,1196
+crates/winc-app/src/app/terminal/run/remote.rs
+  h_3731d806487ea6 15,41,53-57,59
+crates/winc-app/src/app/terminal/run/script.rs
+  h_3731d806487ea6 4,25-33,39-40,52,69,79-82,87-88,96,105,139,146,151
+crates/winc-app/src/app/terminal/shortcuts.rs
+  h_3731d806487ea6 4,70-71,127
+crates/winc-app/src/app/vim.rs
+  h_3731d806487ea6 205,215,286,1145,1147
+crates/winc-app/src/app/vim/command.rs
+  h_3731d806487ea6 19,525,701-702,785,792,906,958,960-966
+crates/winc-app/src/app/vim/keys.rs
+  h_3731d806487ea6 9,29,107
+crates/winc-app/src/app/vim/side.rs
+  h_3731d806487ea6 67
+crates/winc-app/src/app/vim/workspace.rs
+  h_3731d806487ea6 1,16,283,285,296-300,303-321,323
+crates/winc-app/src/app/workspace.rs
+  h_3731d806487ea6 32,101-102,131
+crates/winc-app/src/app/workspace/aux_tabs.rs
+  h_3731d806487ea6 1-2,38-41,65-66,80,84-92,117-120,142-143,182-183,185-186,192-228,232-233,284-285,321
+crates/winc-app/src/app/workspace/aux_tabs/session.rs
+  h_3731d806487ea6 51,112,120-121
+crates/winc-app/src/app/workspace/background_save.rs
+  h_3731d806487ea6 132,136
+crates/winc-app/src/app/workspace/files.rs
+  h_3731d806487ea6 28-32,34-35,154-161,197,312,319,329,349-353,412,992,995-998,1001-1002,1004,1007-1016,1018-1035,1037-1060,1121,1320,1337,1342-1347,1428
+crates/winc-app/src/app/workspace/files/pick.rs
+  h_3731d806487ea6 5,16,40-41,46-47,93-100,102-131,135-193,218,220,242-244,252-254,257,259,264,267,271,273,277,283-288,290-311,314-318,320-321,330,342-343,359-362,383,401-404,421,424,447,450
+crates/winc-app/src/app/workspace/folders.rs
+  h_3731d806487ea6 111-124,146,225,411-414
+crates/winc-app/src/app/workspace/global.rs
+  h_3731d806487ea6 19,27,61-63,124-125,231,650
+crates/winc-app/src/app/workspace/global/export.rs
+  h_3731d806487ea6 268-273,283-284
+crates/winc-app/src/app/workspace/global/open.rs
+  h_3731d806487ea6 56
+crates/winc-app/src/app/workspace/global/replace.rs
+  h_3731d806487ea6 50,121-124,187,269-272,315-324,330-333,389-399
+crates/winc-app/src/app/workspace/loading.rs
+  h_3731d806487ea6 275-284,291,295
+crates/winc-app/src/app/workspace/outline.rs
+  h_3731d806487ea6 24
+crates/winc-app/src/app/workspace/panes.rs
+  h_3731d806487ea6 932-937,939,949
+crates/winc-app/src/app/workspace/picker.rs
+  h_3731d806487ea6 10-11,13,95-109,131-143,153,157-180,182-184,186,191,250,257,296,303,368,377-380,450-452,481-483,507,512,534-540,566,568-573,623,627-631,780,784,871-874,899-911,988,1029,1040,1069-1075,1111-1112,1130-1131,1183,1191,1210-1238
+crates/winc-app/src/app/workspace/project_icon.rs
+  h_3731d806487ea6 1-403
+crates/winc-app/src/app/workspace/project_windows.rs
+  h_3731d806487ea6 152
+crates/winc-app/src/app/workspace/recent.rs
+  h_3731d806487ea6 243-244,247-251,355,361,496-521
+crates/winc-app/src/app/workspace/search_dialog.rs
+  h_3731d806487ea6 26,35,43-54,61,124-125,306,629,784,788,824-838,840,855-856,859-872,874,879-884,935-936,955,1006-1011,1054-1061,1112
+crates/winc-app/src/app/workspace/search_dialog/dock.rs
+  h_3731d806487ea6 21,35,222,447-448,454-455,461-485
+crates/winc-app/src/app/workspace/session.rs
+  h_3731d806487ea6 41,51,482,493,526,736-744,768,1044,1051
+crates/winc-app/src/app/workspace/tab_switch.rs
+  h_3731d806487ea6 10,89-92,195-197
+crates/winc-app/src/app/workspace/tab_windows.rs
+  h_3731d806487ea6 1,6,8-9,11-12,33-142,147,150,153,166-177,179,189-192
+crates/winc-app/src/app/workspace/tool_fold.rs
+  h_3731d806487ea6 4
+crates/winc-app/src/app/workspace/tree.rs
+  h_3731d806487ea6 10,137,288-293,549,1031
+crates/winc-app/src/app/workspace/tree_drag.rs
+  h_3731d806487ea6 57-60,81-84,95-96,135-145,215-223,237-238,409-432,674-737
+crates/winc-app/src/app/workspace/tree_filter.rs
+  h_3731d806487ea6 1-2,11,39,55,92-93,163
+crates/winc-app/src/app/workspace/watch.rs
+  h_3731d806487ea6 373-382
+crates/winc-app/src/app/workspace/worktree.rs
+  h_3731d806487ea6 15,177
+crates/winc-app/src/icons.rs
+  h_3731d806487ea6 11,19,61,170,172,454
+crates/winc-app/src/icons/debug.rs
+  h_3731d806487ea6 1-62
+crates/winc-app/src/icons/files.rs
+  h_3731d806487ea6 5
+crates/winc-app/src/icons/settings.rs
+  h_3731d806487ea6 240-244
+crates/winc-app/src/lib.rs
+  h_3731d806487ea6 98-101,145,158-162,165,170,260,266-272,401,419-426,480,482-485,507-509,512-515,525-543,555-556,570,620-624,651,734-737,741-755,758-759,761-764
+crates/winc-app/src/macos/dialogs.rs
+  h_3731d806487ea6 485-487,491-516,520-521,523-525,668-669
+crates/winc-app/src/macos/text_input.rs
+  h_3731d806487ea6 27,36,44,79,82,86,121,123,140-141,143,245-267
+crates/winc-app/src/macos/text_input/tests.rs
+  h_3731d806487ea6 58,77-79,86-89
+crates/winc-app/src/macos/window.rs
+  h_3731d806487ea6 180,225,497,531-539
+crates/winc-app/src/portal.rs
+  h_3731d806487ea6 16-17,47-82,85,92,95,152,161,170,182,257-261
+crates/winc-app/src/relaunch.rs
+  h_3731d806487ea6 79
+crates/winc-app/src/release_notes.rs
+  h_3731d806487ea6 38,48,56
+crates/winc-app/src/shell_integration.rs
+  h_3731d806487ea6 1,54-65
+crates/winc-app/src/shell_integration/registry.rs
+  h_3731d806487ea6 366,434-478
+crates/winc-app/src/shell_integration/tests.rs
+  h_3731d806487ea6 133-151
+crates/winc-app/src/shell_integration/windows.rs
+  h_3731d806487ea6 15-18,234-244
+crates/winc-app/src/system/info.rs
+  h_3731d806487ea6 21
+crates/winc-app/src/updates.rs
+  h_3731d806487ea6 25-26,167-171,269-270,320
+crates/winc-app/src/updates/appimage.rs
+  h_3731d806487ea6 71-75,80,82,94-99
+crates/winc-app/src/updates/installer.rs
+  h_3731d806487ea6 137-171,173,178,189,206-214
+crates/winc-app/src/updates/installer/tests.rs
+  h_3731d806487ea6 46-65
+crates/winc-app/src/updates/installer/update.ps1
+  h_3731d806487ea6 16-45,54-60,84-86,88-94,97-99,103-104,108-112
+crates/winc-app/src/view.rs
+  h_3731d806487ea6 6,24-26,30,105-108,110-121,168-211,238-243,246-260,262,265,269,284-286,296-298,300-306,327-332,344,362-364,533-537,1180-1181,1183-1184,1186-1193,1416-1420,1424,1427,1429
+crates/winc-app/src/view/agent.rs
+  h_3731d806487ea6 41,108,140,577,715
+crates/winc-app/src/view/agent/command.rs
+  h_3731d806487ea6 68,120,151,170,217,1075
+crates/winc-app/src/view/agent/markdown/flow.rs
+  h_3731d806487ea6 21,775
+crates/winc-app/src/view/agent/plan.rs
+  h_3731d806487ea6 207
+crates/winc-app/src/view/agent/transcript.rs
+  h_3731d806487ea6 975,993,1010
+crates/winc-app/src/view/alert.rs
+  h_3731d806487ea6 49-50
+crates/winc-app/src/view/bar_buttons.rs
+  h_3731d806487ea6 1,6-7,16-20,35,55-132,138,143,153-154,168-170
+crates/winc-app/src/view/dialog.rs
+  h_3731d806487ea6 6,15-17,24-27,67,81-100,117,159,194,201,205-210,297-298,335,364,398,410-412,414-415,439-460,542,840,894-898,920,931-939,1042-1057,1059-1060,1062-1081,1083-1095,1107,1125,1130
+crates/winc-app/src/view/diff.rs
+  h_3731d806487ea6 44,785-788,790-793
+crates/winc-app/src/view/diff/combined.rs
+  h_3731d806487ea6 313-314
+crates/winc-app/src/view/diff/sticky.rs
+  h_3731d806487ea6 9
+crates/winc-app/src/view/editor.rs
+  h_3731d806487ea6 47
+crates/winc-app/src/view/editor/area.rs
+  h_3731d806487ea6 277,291,340-347,361-362,367-372,374-376,466-467,527,853-868
+crates/winc-app/src/view/editor/area/gutter.rs
+  h_3731d806487ea6 112-129,131-142,147-156,219
+crates/winc-app/src/view/editor/area/line.rs
+  h_3731d806487ea6 74-84,310-313,1303,1358,1360,1362-1377,1388-1389,1391,1393
+crates/winc-app/src/view/editor/caret.rs
+  h_3731d806487ea6 560,562-565,567-581,625-631
+crates/winc-app/src/view/editor/glyphs.rs
+  h_3731d806487ea6 147,375-393,398-435,573-589,618-623
+crates/winc-app/src/view/editor/hex.rs
+  h_3731d806487ea6 13
+crates/winc-app/src/view/editor/hint.rs
+  h_3731d806487ea6 40
+crates/winc-app/src/view/editor/hint/card.rs
+  h_3731d806487ea6 19-20,90
+crates/winc-app/src/view/editor/picture.rs
+  h_3731d806487ea6 145
+crates/winc-app/src/view/editor/placeholder.rs
+  h_3731d806487ea6 243
+crates/winc-app/src/view/editor/places.rs
+  h_3731d806487ea6 18
+crates/winc-app/src/view/editor/ruler.rs
+  h_3731d806487ea6 4,181,184-187,315,321-324
+crates/winc-app/src/view/fields.rs
+  h_3731d806487ea6 274-275,336-337,349,351-355,498-499,558-559
+crates/winc-app/src/view/find_bar.rs
+  h_3731d806487ea6 8
+crates/winc-app/src/view/git/commit.rs
+  h_3731d806487ea6 400,404,877,1144-1149,1151,1219-1223,1230
+crates/winc-app/src/view/git/commit/history.rs
+  h_3731d806487ea6 411
+crates/winc-app/src/view/git/commit/others.rs
+  h_3731d806487ea6 583,586,659-660,675
+crates/winc-app/src/view/git/commit/row.rs
+  h_3731d806487ea6 439-441,503
+crates/winc-app/src/view/git/commit/stash.rs
+  h_3731d806487ea6 233
+crates/winc-app/src/view/git/log.rs
+  h_3731d806487ea6 46-47,129,132,243,263-281,283-285,287-322,347,349-350,361,364-365,421,489-493,617-621,629,632-634,636-637,639,643,658,661-674,682-687,734,773-781,804-805,915-920,925-927,949-959,1169,1232,1239
+crates/winc-app/src/view/git/log/badges.rs
+  h_3731d806487ea6 245-249
+crates/winc-app/src/view/git/log/branches.rs
+  h_3731d806487ea6 1,21-22,53-55,60-67,70,80,85-87,90,109,120,136,170,202,336,381-383
+crates/winc-app/src/view/git/log/details.rs
+  h_3731d806487ea6 123-128,186,329-330,824,880,885
+crates/winc-app/src/view/git/log/files.rs
+  h_3731d806487ea6 19,451,456-457,466-467,469,525-533,602
+crates/winc-app/src/view/git/log/graph.rs
+  h_3731d806487ea6 160
+crates/winc-app/src/view/git/log/refs_popover.rs
+  h_3731d806487ea6 50
+crates/winc-app/src/view/git/merge.rs
+  h_3731d806487ea6 15,333
+crates/winc-app/src/view/git/picker.rs
+  h_3731d806487ea6 6,22,25,27,30,32,34,65-67,88-96,98-106,265-273,276,293-298,313,622,630-631,636-639,641,873-876,915-1049
+crates/winc-app/src/view/git/track.rs
+  h_3731d806487ea6 8
+crates/winc-app/src/view/overlays.rs
+  h_3731d806487ea6 3,15,52,182-184,246-247,253-261,306-307,558-559,562-569,587,593,595-596,689
+crates/winc-app/src/view/plugin_input.rs
+  h_3731d806487ea6 11-12,214,374,455,551
+crates/winc-app/src/view/popup_menu.rs
+  h_3731d806487ea6 439
+crates/winc-app/src/view/preview/latex.rs
+  h_3731d806487ea6 6
+crates/winc-app/src/view/preview/markdown.rs
+  h_3731d806487ea6 18,44,213-216,218-219,295,446,1051,1107
+crates/winc-app/src/view/preview/markdown/code_buttons.rs
+  h_3731d806487ea6 6,56
+crates/winc-app/src/view/preview/markdown/layout.rs
+  h_3731d806487ea6 10
+crates/winc-app/src/view/preview/markdown/outline.rs
+  h_3731d806487ea6 150-151,277,288,319
+crates/winc-app/src/view/preview/markdown/resize.rs
+  h_3731d806487ea6 7
+crates/winc-app/src/view/preview/markdown/table.rs
+  h_3731d806487ea6 68
+crates/winc-app/src/view/preview/markdown/toolbar.rs
+  h_3731d806487ea6 9
+crates/winc-app/src/view/preview/markdown/viewer.rs
+  h_3731d806487ea6 15
+crates/winc-app/src/view/preview/pdf.rs
+  h_3731d806487ea6 12
+crates/winc-app/src/view/preview/table.rs
+  h_3731d806487ea6 24-25,461
+crates/winc-app/src/view/preview/table/filter_popover.rs
+  h_3731d806487ea6 10-11,380
+crates/winc-app/src/view/settings.rs
+  h_3731d806487ea6 21-23,204,215,257,367,461,536,626,636,645,731,832,835,837-838,884,889,898,1097-1102,1145,1164,1189,1302,1320
+crates/winc-app/src/view/settings/keys.rs
+  h_3731d806487ea6 16-17,92,96,456
+crates/winc-app/src/view/settings/plugins.rs
+  h_3731d806487ea6 16-17,22,241
+crates/winc-app/src/view/settings/plugins/markdown.rs
+  h_3731d806487ea6 15,201,234,473
+crates/winc-app/src/view/settings/plugins/marketplace.rs
+  h_3731d806487ea6 13-17,149,409,705,714,728
+crates/winc-app/src/view/settings/plugins/provides.rs
+  h_3731d806487ea6 4
+crates/winc-app/src/view/settings/plugins/required.rs
+  h_3731d806487ea6 8-9
+crates/winc-app/src/view/settings/plugins/shown.rs
+  h_3731d806487ea6 4
+crates/winc-app/src/view/settings/themes.rs
+  h_3731d806487ea6 3,58,107
+crates/winc-app/src/view/status.rs
+  h_3731d806487ea6 18,20-25,151-154,168,180-181,183,297-308,453-457,459-461,474,477-488,500,503-506,695-698,722,726-730,739-740,853,884-886,926-933,936-937,944,946,948-952,955-976
+crates/winc-app/src/view/suggest.rs
+  h_3731d806487ea6 212
+crates/winc-app/src/view/terminal.rs
+  h_3731d806487ea6 9-11,15,18-22,38,41,237-248,751,802,804,830-832,852-868
+crates/winc-app/src/view/terminal/debug.rs
+  h_3731d806487ea6 1,3,5,7-13,15-32,34,36-77,80-183,185-225,227-231,233-292,294-358,360-394,396-407,409-427,429-433,435-449,451-565,567-593,595-617,619-698,700-741
+crates/winc-app/src/view/terminal/grid.rs
+  h_3731d806487ea6 29-84,88,267,283-298,300-306,308-335,339-366,927-1017
+crates/winc-app/src/view/terminal/list.rs
+  h_3731d806487ea6 7
+crates/winc-app/src/view/terminal/problems.rs
+  h_3731d806487ea6 1-81
+crates/winc-app/src/view/terminal/tabs.rs
+  h_3731d806487ea6 37-39,72-75,88-89
+crates/winc-app/src/view/tooltip.rs
+  h_3731d806487ea6 51-60,100,157,159,170,227,235-236,239,249,271,283,290,299,384-410,444,534,542-549,580,588,634,678,1004-1037,1264,1309
+crates/winc-app/src/view/workspace/diagnostics.rs
+  h_3731d806487ea6 9
+crates/winc-app/src/view/workspace/outline.rs
+  h_3731d806487ea6 18-19
+crates/winc-app/src/view/workspace/panel.rs
+  h_3731d806487ea6 10,289,582,910-911,937,942,944-948,964-973,975,1038,1150-1157
+crates/winc-app/src/view/workspace/panel/terminal_tips.rs
+  h_3731d806487ea6 8-9,129
+crates/winc-app/src/view/workspace/search_dialog.rs
+  h_3731d806487ea6 12,28-48,55,65-67,73-79,224,237,253-254,256,271,283,288-290,316,333-340,427-428,474-490,493,498,503,507,512,532,775
+crates/winc-app/src/view/workspace/sidebar.rs
+  h_3731d806487ea6 6-18,32,36,48-50,205,228-231,234,236,248-256,388,404-418,530,535,701-708
+crates/winc-app/src/view/workspace/sidebar/chain.rs
+  h_3731d806487ea6 1-249
+crates/winc-app/src/view/workspace/sidebar/overflow.rs
+  h_3731d806487ea6 1-221
+crates/winc-app/src/view/workspace/start.rs
+  h_3731d806487ea6 157,173,299,363,395,434,472,481,490-491,558,652,735,737-739,753
+crates/winc-app/src/view/workspace/top_bar.rs
+  h_3731d806487ea6 512,568
+crates/winc-app/src/wayland.rs
+  h_3731d806487ea6 1-2,7-8,23-24,30,33,35-36,40-43,47-74,100-126,132-133,135,140-150,153-154,156,159-170,176-182,184-185,190-191,195,197-204,207,209,213-228
+crates/winc-app/src/web.rs
+  h_3731d806487ea6 33-41,48,217-237,249,258,284,292-293,297,304-307,323-334,336,338-346,348,351,354-382
+crates/winc-app/src/winc.rs
+  h_3731d806487ea6 13-14,37,100,102,106,129-132,1042,1044-1045,1535-1542,1544-1552,1602-1607
+crates/winc-app/src/winc/settings.rs
+  h_3731d806487ea6 35
+crates/winc-app/src/winc/tab_windows.rs
+  h_3731d806487ea6 1-95
+crates/winc-app/src/winc/theme_watch.rs
+  h_3731d806487ea6 200-205,215,218
+crates/winc-app/src/windows.rs
+  h_3731d806487ea6 52,60-75,346-362
+crates/winc-app/src/windows/corners.rs
+  h_3731d806487ea6 35-38,40
+crates/winc-app/src/windows/shortcut_icon.rs
+  h_3731d806487ea6 1-2,21,23,28,42-47,114,119,121,158,247,250-252,278,284-306,308-309,312
+crates/winc-app/src/windows/touch.rs
+  h_3731d806487ea6 49-50,62,87-92,95-96,98-101,164-165,170,183-184,191,200,265-278
+crates/winc-app/src/windows/touch/native_tests.rs
+  h_3731d806487ea6 72,79
+crates/winc-app/src/x11.rs
+  h_3731d806487ea6 7-8,57-65
+crates/winc-app/src/x11/xim.rs
+  h_3731d806487ea6 1-224,226-232,234-1286
+crates/winc-backend/Cargo.toml
+  h_3731d806487ea6 19,23,25
+crates/winc-backend/src/local.rs
+  h_3731d806487ea6 10-18,298-387
+crates/winc-backend/src/local/job.rs
+  h_3731d806487ea6 1-146
+crates/winc-backend/src/local/pipe.rs
+  h_3731d806487ea6 1-101
+crates/winc-backend/src/local/tests.rs
+  h_3731d806487ea6 63-80
+crates/winc-backend/src/remote.rs
+  h_3731d806487ea6 11,33,35
+crates/winc-backend/src/remote/deploy.rs
+  h_3731d806487ea6 50,205-212
+crates/winc-backend/src/remote/docker.rs
+  h_3731d806487ea6 1-214
+crates/winc-backend/src/remote/forward.rs
+  h_3731d806487ea6 197-224
+crates/winc-backend/src/remote/running.rs
+  h_3731d806487ea6 16
+crates/winc-backend/src/remote/server.rs
+  h_3731d806487ea6 1098-1101,1105-1106,1116,1118,1132-1136,1385-1466
+crates/winc-backend/src/remote/server/tree.rs
+  h_3731d806487ea6 15,46,53,68
+crates/winc-backend/src/remote/wire.rs
+  h_3731d806487ea6 20,22-24
+crates/winc-backend/src/target.rs
+  h_3731d806487ea6 1,12-15,17-21,28-47,49-50,52-75,116-146
+crates/winc-backend/src/target/tests.rs
+  h_3731d806487ea6 64-101
+crates/winc-config/plugin.schema.json
+  h_3731d806487ea6 264-268,295-299,343-362,549-585,685-689,700-705,728-743,797,1043,1063,1265-1266
+crates/winc-config/src/config.rs
+  h_3731d806487ea6 68-70,170,210,212-213,322,436-438,530-533,624-627,641-642,1011
+crates/winc-config/src/config/completion.rs
+  h_3731d806487ea6 135,140-144
+crates/winc-config/src/config/fields.rs
+  h_3731d806487ea6 167,230,754,1028
+crates/winc-config/src/config/fields/commands.rs
+  h_3731d806487ea6 1-2,6-27
+crates/winc-config/src/config/fields/editor.rs
+  h_3731d806487ea6 30,258
+crates/winc-config/src/config/fields/network.rs
+  h_3731d806487ea6 23-24
+crates/winc-config/src/config/fields/servers.rs
+  h_3731d806487ea6 12
+crates/winc-config/src/font.rs
+  h_3731d806487ea6 66-153
+crates/winc-config/src/lib.rs
+  h_3731d806487ea6 31,38-40
+crates/winc-config/src/plugin.rs
+  h_3731d806487ea6 3,105-106,119-120,141-167,199-213,333,340,394-399,476-481,528,960,1002-1005,1030-1045,1054
+crates/winc-config/src/plugin/authoring/check.rs
+  h_3731d806487ea6 17-18,22-28,31,35,43,100
+crates/winc-config/src/plugin/authoring/targets.rs
+  h_3731d806487ea6 8-12,22,24-25,83-100
+crates/winc-config/src/plugin/command.rs
+  h_3731d806487ea6 79-80,378,436-440,474
+crates/winc-config/src/plugin/interface.rs
+  h_3731d806487ea6 70-71,76,206
+crates/winc-config/src/plugin/issue.rs
+  h_3731d806487ea6 283,446-447,518-519,979,1142-1148
+crates/winc-config/src/plugin/keys.rs
+  h_3731d806487ea6 35,41,52-54,93-107,128-139,178,239
+crates/winc-config/src/plugin/permissions.rs
+  h_3731d806487ea6 38
+crates/winc-config/src/plugin/snippets.rs
+  h_3731d806487ea6 6,62-63,67,74,97-141,154-158,160
+crates/winc-config/src/plugin/tests/manifest.rs
+  h_3731d806487ea6 35,62
+crates/winc-config/src/run.rs
+  h_3731d806487ea6 16,18,20-22,24,71-74,76,78,82,85-86,121,124-129,134,143,149-151,169-182,185-186,189,194,197,200,211-228,230,233,237
+crates/winc-config/src/run/debug.rs
+  h_3731d806487ea6 1-86
+crates/winc-config/src/run/detect.rs
+  h_3731d806487ea6 121,330,374-375
+crates/winc-config/src/run/draft.rs
+  h_3731d806487ea6 1-290
+crates/winc-config/src/run/tests.rs
+  h_3731d806487ea6 8,35,38,52-87
+crates/winc-config/src/state.rs
+  h_3731d806487ea6 322-323
+crates/winc-config/src/state/rename.rs
+  h_3731d806487ea6 26
+crates/winc-config/src/state/session.rs
+  h_3731d806487ea6 3,30-40,315-316,352-367
+crates/winc-core/src/editing/transform.rs
+  h_3731d806487ea6 1-2,12,15
+crates/winc-core/src/editing/transform/remove_lines.rs
+  h_3731d806487ea6 1-98
+crates/winc-core/src/editing/transform/tests.rs
+  h_3731d806487ea6 78-102
+crates/winc-editor/src/diff_view.rs
+  h_3731d806487ea6 23,25,135-137,753-756,758
+crates/winc-editor/src/diff_view/inline.rs
+  h_3731d806487ea6 1-154
+crates/winc-editor/src/diff_view/tests.rs
+  h_3731d806487ea6 107-131
+crates/winc-editor/src/document.rs
+  h_3731d806487ea6 599,605-606,738,1065-1067
+crates/winc-editor/src/document/columns.rs
+  h_3731d806487ea6 250
+crates/winc-editor/src/document/diagnostics.rs
+  h_3731d806487ea6 15-18
+crates/winc-editor/src/document/diagnostics/index.rs
+  h_3731d806487ea6 1-2,6-10,14,20-34,60,62-63,81,108,122,130,134,140,161
+crates/winc-editor/src/document/large.rs
+  h_3731d806487ea6 1082
+crates/winc-editor/src/document/lsp.rs
+  h_3731d806487ea6 1,14,22,28-29,84,103,106-108,172,179,195,238-239,257,263-295,432
+crates/winc-editor/src/document/lsp/inlays.rs
+  h_3731d806487ea6 286-297
+crates/winc-editor/src/document/parked.rs
+  h_3731d806487ea6 78-84
+crates/winc-editor/src/editing/command.rs
+  h_3731d806487ea6 171-174,618-619
+crates/winc-editor/src/editing/cursors/positions.rs
+  h_3731d806487ea6 17-20
+crates/winc-editor/src/editing/folding.rs
+  h_3731d806487ea6 105-106,591,597,609
+crates/winc-editor/src/editing/folding/wrapping.rs
+  h_3731d806487ea6 185,194-195,207,210-274,277-278,321,323,330,355-358,422-426,432-433,441,447,452,457,463-468,474-495,509-510,529-536,541-545,556-559,570,599-601,621,623,625,633,648,1146-1222
+crates/winc-editor/src/editing/long_lines.rs
+  h_3731d806487ea6 95-105,285,295-296,298-300
+crates/winc-editor/src/editing/scopes.rs
+  h_3731d806487ea6 701
+crates/winc-editor/src/git.rs
+  h_3731d806487ea6 39,44,85,172-179,193-196,475-476,598,682-683,730,732,734,760,1047-1051,1094-1100,1244-1252,1263-1264,1266-1270,1272-1281
+crates/winc-editor/src/git/commit.rs
+  h_3731d806487ea6 19-37,39,42-46,203,206,210,215-217,223-233,264,337,517-566
+crates/winc-editor/src/git/discover.rs
+  h_3731d806487ea6 23-30,41-52
+crates/winc-editor/src/git/history.rs
+  h_3731d806487ea6 15-55,815-823,833,842-844
+crates/winc-editor/src/git/locate.rs
+  h_3731d806487ea6 56
+crates/winc-editor/src/git/log.rs
+  h_3731d806487ea6 9-10,13,39-54,56-70,147-148,286-289,306-320,327-344,436,439-466,495,516,518-523,553-557,562-563,585-586,590,597,627-629,642-644,654-686
+crates/winc-editor/src/git/log/stream.rs
+  h_3731d806487ea6 1-125
+crates/winc-editor/src/git/log/tests.rs
+  h_3731d806487ea6 13-14
+crates/winc-editor/src/git/parse.rs
+  h_3731d806487ea6 404,406-407
+crates/winc-editor/src/git/remote.rs
+  h_3731d806487ea6 135-147,150-153,354,395,469,541-545
+crates/winc-editor/src/git/remote/blobs.rs
+  h_3731d806487ea6 142
+crates/winc-editor/src/git/sync.rs
+  h_3731d806487ea6 10-24,208,226,319-321,499-512,517-520,544,547-548,551,556-559,581-630,635,639-649,651,654-664,672,715,717,732-737,740-741,746,748-751,758,761-762,769-776,788-790,796-850,870
+crates/winc-editor/src/git/sync/tests.rs
+  h_3731d806487ea6 6-8,396-442,494,507
+crates/winc-editor/src/git/tests.rs
+  h_3731d806487ea6 187-213,248,274-302
+crates/winc-editor/src/git/tests/history.rs
+  h_3731d806487ea6 5-40,99-108,249-295
+crates/winc-editor/src/git/trust.rs
+  h_3731d806487ea6 6-7,57-62,80,169-171,175,180,185,258-287,291-294,315-356,365-453,460,467,475,482,486
+crates/winc-editor/src/git/worktree.rs
+  h_3731d806487ea6 293-299
+crates/winc-editor/src/navigation/bookmarks.rs
+  h_3731d806487ea6 1-2,14,16-17,21,25,27,42-52,81,83,93,104,110-115,117,125-128,131-138,141-155,171-175,181,211
+crates/winc-editor/src/proxy.rs
+  h_3731d806487ea6 23-24,30-31,34-42,277-295,305-306
+crates/winc-editor/src/tools/format.rs
+  h_3731d806487ea6 1054-1058
+crates/winc-editor/src/tools/format/large.rs
+  h_3731d806487ea6 116-120
+crates/winc-editor/src/tools/format/tools.rs
+  h_3731d806487ea6 145,183
+crates/winc-editor/src/tools/latex.rs
+  h_3731d806487ea6 626,649-650
+crates/winc-editor/src/tools/remote_env.rs
+  h_3731d806487ea6 5,22-29,33-35,63-66,80-82,90-97,204-220
+crates/winc-editor/src/tools/shell/lsp.rs
+  h_3731d806487ea6 103,386
+crates/winc-editor/src/tools/shell/lsp/place.rs
+  h_3731d806487ea6 19,159-160,317-322,325-326,355,399-402,420-474
+crates/winc-editor/src/tools/shell/lsp/typescript.rs
+  h_3731d806487ea6 5-8,16,61-68,74-79,93,109
+crates/winc-editor/src/tools/shell/process.rs
+  h_3731d806487ea6 4,6-7,14-20,146,157-158,167-169,171,174,176-180,187,221-223,225,229,236,241-245,318-322,520
+crates/winc-editor/src/tools/shell/process/group.rs
+  h_3731d806487ea6 1-257
+crates/winc-editor/src/tools/shell/process/pipe.rs
+  h_3731d806487ea6 1-158
+crates/winc-editor/src/tools/shell/process/stream.rs
+  h_3731d806487ea6 14,18,31-32,38,43-55,60-71,74,102-104,108,111,114-123,127-128,131,135-136,154-158,160-166,169-171,173-192,195-203,209-210
+crates/winc-editor/src/tools/shell/process/tests.rs
+  h_3731d806487ea6 32-33,36,42,58-60,63-64,67-68,70-91,93-94,98-118,127-136,138-144,146-169,175,212
+crates/winc-editor/src/tools/shell/tests.rs
+  h_3731d806487ea6 209-240
+crates/winc-editor/src/workspace/picker.rs
+  h_3731d806487ea6 595-596
+crates/winc-editor/src/workspace/picker/tests.rs
+  h_3731d806487ea6 116,133,161,167,175
+crates/winc-editor/src/workspace/tree.rs
+  h_3731d806487ea6 186-187,297,316,435-436,471-475,479-488,516-517,570-572,888-896,900,909,931,934-937,948,950,953-957,1031,1043,1057
+crates/winc-editor/src/workspace/tree/fetch.rs
+  h_3731d806487ea6 217-225
+crates/winc-editor/src/workspace/tree/folders.rs
+  h_3731d806487ea6 196-209
+crates/winc-editor/src/workspace/watch.rs
+  h_3731d806487ea6 39-40,43,63,88-90,108,366,374-375,377,384-391,394,399,402,409-411,419,434-438,440
+crates/winc-i18n/locales/en-US/commands.ftl
+  h_3731d806487ea6 8,38-39,63,191-192,259-260,348-356
+crates/winc-i18n/locales/en-US/common.ftl
+  h_3731d806487ea6 78-80
+crates/winc-i18n/locales/en-US/config.ftl
+  h_3731d806487ea6 30-33,71,207,240,290
+crates/winc-i18n/locales/en-US/debug.ftl
+  h_3731d806487ea6 1-38
+crates/winc-i18n/locales/en-US/git.ftl
+  h_3731d806487ea6 144-148,306-307,331,743-746,1077-1079
+crates/winc-i18n/locales/en-US/lsp.ftl
+  h_3731d806487ea6 41
+crates/winc-i18n/locales/en-US/menu.ftl
+  h_3731d806487ea6 41,142,226
+crates/winc-i18n/locales/en-US/settings.ftl
+  h_3731d806487ea6 73-75,153,201,230,254,314,344-345,466-467,488,505,579-580,600,752,754-755,969,995,1150,1158
+crates/winc-i18n/locales/en-US/workspace.ftl
+  h_3731d806487ea6 276,322,327-332,334-337,346-348,373,380-398,620-621,664-665,667-668
+crates/winc-i18n/locales/zh-CN/commands.ftl
+  h_3731d806487ea6 8,38-39,63,191-192,259-260,348-356
+crates/winc-i18n/locales/zh-CN/common.ftl
+  h_3731d806487ea6 72-74
+crates/winc-i18n/locales/zh-CN/config.ftl
+  h_3731d806487ea6 30-33,71,207,240,290
+crates/winc-i18n/locales/zh-CN/debug.ftl
+  h_3731d806487ea6 1-38
+crates/winc-i18n/locales/zh-CN/git.ftl
+  h_3731d806487ea6 131-135,277-278,302,598-601,872-874
+crates/winc-i18n/locales/zh-CN/lsp.ftl
+  h_3731d806487ea6 35
+crates/winc-i18n/locales/zh-CN/menu.ftl
+  h_3731d806487ea6 41,132,216
+crates/winc-i18n/locales/zh-CN/settings.ftl
+  h_3731d806487ea6 73-75,201,230,254,314,344-345,466-467,488,505,579-580,600,749,751-752,952,978,1133,1141
+crates/winc-i18n/locales/zh-CN/workspace.ftl
+  h_3731d806487ea6 222,268,273-278,280-283,292-294,319,326-344,526-527,570-572
+crates/winc-i18n/src/catalog.rs
+  h_3731d806487ea6 33
+crates/winc-i18n/src/lib.rs
+  h_3731d806487ea6 11-13,17,29-47,49,53-128,133-169,205,207-209,215-231,247,250,252-253,266-288
+crates/winc-i18n/src/locale.rs
+  h_3731d806487ea6 17,20,56,62,68-78,80-87,99-116,150,155,157-158,162,169-170,173-174,179,183,187,192,194-205
+crates/winc-i18n/src/tests.rs
+  h_3731d806487ea6 112,115-147
+crates/winc-keymap/Cargo.toml
+  h_3731d806487ea6 1-21
+crates/winc-keymap/src/action.rs
+  h_3731d806487ea6 15,23-24,119-120,207,265-268,350-353,508-525,595-596,652-656,658,750
+crates/winc-keymap/src/action/english.rs
+  h_3731d806487ea6 15,82,189-190,261-262,348-356
+crates/winc-keymap/src/action/group.rs
+  h_3731d806487ea6 15,181-182,238-239,331-339,384,482-490,511-512
+crates/winc-keymap/src/action/list.rs
+  h_3731d806487ea6 15,107,214-215,262-263,338-346
+crates/winc-keymap/src/action/title.rs
+  h_3731d806487ea6 17,84,97-103,203-204,275-276,363-371
+crates/winc-keymap/src/import.rs
+  h_3731d806487ea6 162-166,175-178
+crates/winc-keymap/src/import/ids.rs
+  h_3731d806487ea6 24-28,534-539,634-672
+crates/winc-keymap/src/lib.rs
+  h_3731d806487ea6 91,109,492,624-625,683,686-695
+crates/winc-keymap/src/presets.rs
+  h_3731d806487ea6 5,53,72,518-525,634-635,637-645,971-976,1045-1046,1048-1059
+crates/winc-keymap/src/presets/eclipse.rs
+  h_3731d806487ea6 13,38
+crates/winc-keymap/src/table.rs
+  h_3731d806487ea6 30-32,37-41
+crates/winc-layout/Cargo.toml
+  h_3731d806487ea6 1-24
+crates/winc-layout/src/dialog.rs
+  h_3731d806487ea6 1,14-15,63,65-66,92,94-95,100,227,256-263,278,520-526,532-554,565,584
+crates/winc-layout/src/lib.rs
+  h_3731d806487ea6 10-24,67,79-80,192,243,267,284,534,624-643
+crates/winc-layout/src/overlays.rs
+  h_3731d806487ea6 42
+crates/winc-layout/src/settings.rs
+  h_3731d806487ea6 23,39-40,149,151-152,195-196,229-230,277-280,325-326,415,464,466,468,470,472,474,476,478,480,482,484,486,496-499,592-593,596,667-668,794,815,827,907
+crates/winc-layout/src/settings/about.rs
+  h_3731d806487ea6 6,39
+crates/winc-layout/src/settings/choices.rs
+  h_3731d806487ea6 132-143,258,260-262
+crates/winc-layout/src/settings/controls.rs
+  h_3731d806487ea6 13,156,174,217,219-220,247,272,307,379,434,436,438,443,446,465,482,522,756
+crates/winc-layout/src/settings/descriptions.rs
+  h_3731d806487ea6 11,19-21,23,85,94,119,159,165,176,184-185
+crates/winc-layout/src/settings/keys.rs
+  h_3731d806487ea6 25,27,34,68,74,83-84,104,175
+crates/winc-layout/src/settings/listed.rs
+  h_3731d806487ea6 21-32,34,36,38,40-44,46,48,50,52-54,56-60,62,64,71,88,101
+crates/winc-layout/src/settings/names.rs
+  h_3731d806487ea6 61,79,106,130-131,137,177,223-224,242,334,352,369,406,450-451,469,535,543
+crates/winc-layout/src/settings/nav.rs
+  h_3731d806487ea6 70
+crates/winc-layout/src/settings/pages.rs
+  h_3731d806487ea6 3-4,7-17,42-43,59,61,63,65,69-70,75,85,102,120,145,168-171,174,176,179,190,192-193,270,335,556-561,569,638,687,697,739,762,794,850,892,906,935
+crates/winc-layout/src/settings/parts.rs
+  h_3731d806487ea6 69,71,73,75
+crates/winc-layout/src/settings/plugins.rs
+  h_3731d806487ea6 10-13,17,27-29,31,33,35-39,41-43,48-49,51,53,55,60-61,70-71,78,90,92-98,100,105,107,109,111,113,118,120,122,124,126,131,133,135,140-154,156,158,160,177,379,390-391,418,426,434,440,451-452,459-460,466-467,471-472,497-498,580-581,635-636,663,674,676,681,752,758,768
+crates/winc-layout/src/settings/plugins/provides.rs
+  h_3731d806487ea6 12,22,24,26,30,34-39,44,52,58,60,62,64,66,71,79
+crates/winc-layout/src/settings/plugins/runs.rs
+  h_3731d806487ea6 7,10,12,14,36,42
+crates/winc-layout/src/settings/plugins/shown.rs
+  h_3731d806487ea6 7,9,11,13,15,20,33,35,54
+crates/winc-layout/src/settings/plugins/split.rs
+  h_3731d806487ea6 8,19-21,53,141-142,150,228-229,231-233,238,253
+crates/winc-layout/src/settings/required.rs
+  h_3731d806487ea6 12,14,16,21,23,25,27,29,31,33,38,59,69,74,83,95,97,99,101,103,105,110,160
+crates/winc-layout/src/workspace/sidebar.rs
+  h_3731d806487ea6 86,114,167,175,180
+crates/winc-lsp/Cargo.toml
+  h_3731d806487ea6 24
+crates/winc-lsp/src/client.rs
+  h_3731d806487ea6 21,120-121,251,255,258,510,514-515,544,551-556,687-764
+crates/winc-lsp/src/client/reader.rs
+  h_3731d806487ea6 149-151
+crates/winc-lsp/src/client/writer.rs
+  h_3731d806487ea6 72,765,773-775,778
+crates/winc-lsp/src/dap.rs
+  h_3731d806487ea6 1-558
+crates/winc-lsp/src/dap/adapters.rs
+  h_3731d806487ea6 1-83
+crates/winc-lsp/src/dap/message.rs
+  h_3731d806487ea6 1-452
+crates/winc-lsp/src/lib.rs
+  h_3731d806487ea6 1,4
+crates/winc-lsp/src/protocol.rs
+  h_3731d806487ea6 49-59,194-195,434-443,570-575,609,766-790,814-838
+crates/winc-lsp/src/protocol/interactive.rs
+  h_3731d806487ea6 572,577-580,583,595-621
+crates/winc-lsp/src/transport.rs
+  h_3731d806487ea6 276-293
+crates/winc-preview/src/image.rs
+  h_3731d806487ea6 20,33,237-238,241-242
+crates/winc-preview/src/image/resample.rs
+  h_3731d806487ea6 1-191
+crates/winc-preview/src/markdown.rs
+  h_3731d806487ea6 70-71,1105-1106,1114-1115,1233-1260
+crates/winc-preview/src/markdown/cells.rs
+  h_3731d806487ea6 50-82,91-92,141-144,151-154,158,167,173,177-178,181-182,185,191-192,194,203-235,241-244,287,290-291,315-316,337-338,354,389,430-457
+crates/winc-preview/src/markdown/delims.rs
+  h_3731d806487ea6 96-97,104-105,110-113,116-117,119-125,127-130,134-136,141-143
+crates/winc-preview/src/markdown/enter.rs
+  h_3731d806487ea6 299-300,303-305,309,319-320,335-345,361-364
+crates/winc-preview/src/markdown/enter/tests.rs
+  h_3731d806487ea6 65-82
+crates/winc-preview/src/markdown/from_html.rs
+  h_3731d806487ea6 125-131,152-157,173-203,212-231,374-392,483-489,690-709,858-862,873-898
+crates/winc-preview/src/markdown/math.rs
+  h_3731d806487ea6 567,569-573,718-724,832-852,862
+crates/winc-preview/src/markdown/math/tests.rs
+  h_3731d806487ea6 47-84
+crates/winc-preview/src/markdown/mermaid.rs
+  h_3731d806487ea6 319-326,425,432-491,760
+crates/winc-preview/src/markdown/mermaid/tests.rs
+  h_3731d806487ea6 25-36
+crates/winc-preview/src/markdown/resize.rs
+  h_3731d806487ea6 120-124
+crates/winc-preview/src/markdown/reveal.rs
+  h_3731d806487ea6 21-31,63-70,77-78
+crates/winc-preview/src/markdown/reveal/tests.rs
+  h_3731d806487ea6 31-45
+crates/winc-preview/src/markdown/sections.rs
+  h_3731d806487ea6 48,75-92
+crates/winc-preview/src/markdown/toc.rs
+  h_3731d806487ea6 3,6,11,16,18-20,46,48-52,57,60,64,68,71,99-133
+crates/winc-preview/src/pdf.rs
+  h_3731d806487ea6 56-71
+crates/winc-preview/src/pdf/win.rs
+  h_3731d806487ea6 9,27-34,57,74
+crates/winc-preview/src/zip.rs
+  h_3731d806487ea6 117-120
+crates/winc-pty/shell/winc-open.sh
+  h_3731d806487ea6 14-24,30,35,40-53
+crates/winc-pty/shell/winc.fish
+  h_3731d806487ea6 49-59,63,68,70-85
+crates/winc-pty/src/helper.rs
+  h_3731d806487ea6 1168-1169,1182
+crates/winc-pty/src/term/graphics.rs
+  h_3731d806487ea6 9,322-324,331-360,363-382,384-385,387-390,392-396,755-756,953-977
+crates/winc-pty/tests/shells.rs
+  h_3731d806487ea6 380
+crates/winc-syntax/Cargo.toml
+  h_3731d806487ea6 13
+crates/winc-syntax/languages/angular.syntax
+  h_3731d806487ea6 1-11
+crates/winc-syntax/languages/order.txt
+  h_3731d806487ea6 101
+crates/winc-syntax/languages/tests/cangjie/main.cj.tokens
+  h_3731d806487ea6 7,17,23,27,33,35,40,44,47,55,59,63,69-70,82,84,89,91-92
+crates/winc-syntax/languages/tests/handlebars/main.hbs.tokens
+  h_3731d806487ea6 5,10,18,23,32
+crates/winc-syntax/languages/tests/ignore/.gitignore.tokens
+  h_3731d806487ea6 5,7
+crates/winc-syntax/languages/tests/prolog/main.prolog.tokens
+  h_3731d806487ea6 26
+crates/winc-syntax/src/definition/rules.rs
+  h_3731d806487ea6 21,25-28
+crates/winc-syntax/src/lang.rs
+  h_3731d806487ea6 111,128,502,507-515,559-577,579,589-595
+crates/winc-syntax/src/lang/generated.rs
+  h_3731d806487ea6 115
+crates/winc-syntax/src/lang/generated/part1.rs
+  h_3731d806487ea6 17-31
+crates/winc-syntax/src/lang/generated/part2.rs
+  h_3731d806487ea6 5-18
+crates/winc-syntax/src/lang/generated/part3.rs
+  h_3731d806487ea6 5-18
+crates/winc-syntax/src/lang/generated/part4.rs
+  h_3731d806487ea6 5-21
+crates/winc-syntax/src/lexer.rs
+  h_3731d806487ea6 26-27,34-41
+crates/winc-syntax/src/limn_cache.rs
+  h_3731d806487ea6 481
+crates/winc-syntax/src/limn_tokens.rs
+  h_3731d806487ea6 112-113,350-351
+crates/winc-syntax/src/limn_tokens/makefile.rs
+  h_3731d806487ea6 144-145,308,314
+crates/winc-syntax/src/limn_tokens/markup.rs
+  h_3731d806487ea6 169
+crates/winc-syntax/src/runtime/scanner.rs
+  h_3731d806487ea6 650-651,656-657,659
+crates/winc-syntax/src/tests.rs
+  h_3731d806487ea6 131-147
+crates/winc-theme/Cargo.toml
+  h_3731d806487ea6 1-21
+crates/winc-theme/src/custom.rs
+  h_3731d806487ea6 46-47,58-67,187,261,263,340,344,516-539
+crates/winc-theme/src/kinds.rs
+  h_3731d806487ea6 3,8-111,360
+crates/winc-theme/src/lib.rs
+  h_3731d806487ea6 11,28-30,185-186,197-198,205-220,242,254,266,375,380-382,425-478,480-485,491,602-621,636,649,680,682,686,689-693,695-697,699,846,916,918-919,1074,1086-1087
+crates/winc-theme/src/list.rs
+  h_3731d806487ea6 36,341
+crates/winc-theme/src/palettes.rs
+  h_3731d806487ea6 37,99,170,243,304,366,428,490
+crates/winc-theme/src/veil.rs
+  h_3731d806487ea6 40,99,158,217
+crates/winc-theme/src/vscode.rs
+  h_3731d806487ea6 5,15,17,19-25,31-32,208,212-213,215,269-273,282-286,335,337
+crates/winc-theme/src/vscode/colors.rs
+  h_3731d806487ea6 188,229-264
+crates/winc-theme/src/vscode/sources.rs
+  h_3731d806487ea6 5,7-15,20
+crates/winc-theme/src/winc.rs
+  h_3731d806487ea6 7,40,43,100,103,162,165,223,226
+crates/winc-typeset/src/diagram/rank.rs
+  h_3731d806487ea6 308,488,499-503
+crates/winc-typeset/src/diagram/square.rs
+  h_3731d806487ea6 187-189,191-193
+crates/winc-typeset/src/inline.rs
+  h_3731d806487ea6 277,293,317,382,387-388,482,981-989,1012-1054
+crates/winc-typeset/src/lib.rs
+  h_3731d806487ea6 801-802,840,885-889,896-898,900-913,915,949-954,1412-1425
+crates/winc-typeset/src/raw.rs
+  h_3731d806487ea6 97,319-326,339-345,349,355-356,359,394,398
+crates/winc-typeset/src/table.rs
+  h_3731d806487ea6 236-241
+crates/winc-vim/src/pattern.rs
+  h_3731d806487ea6 464-467,653-656
+crates/winc-vim/src/vim/block.rs
+  h_3731d806487ea6 12,96,98,101-111,113-126,130-131,134-135,313-328
+release/windows/installer.nsi
+  h_3731d806487ea6 735-736
+release/windows/installer.wxs
+  h_3731d806487ea6 231-233
+release/windows/verify.ps1
+  h_3731d806487ea6 45,172-176,207-212
+xtask/src/dev.rs
+  h_3731d806487ea6 42-43,49,82-105
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "9305c077484ee423cf8619a56480300e05009a7e",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
