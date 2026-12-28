@@ -1,74 +1,47 @@
-//! Local schedule polling and persistence, independent of provider execution.
-//!
-//! A 15-second wake and throttle keep idle polling within 30 seconds even when
-//! other runtime wakes interleave. Dropping the shell disconnects its timer.
+//! Read-only schedule definitions; commands, cursors and execution belong to runtime.
 use super::*;
-use winc_ade_runtime::{
-    PersistedState, collect_due_schedules, load_bot_schedules, load_state, next_run_after,
-    save_bot_schedules, save_state, schedule_run_key,
-};
+use winc_ade_runtime::{ScheduleRunRecord, ScheduleRunStatus, load_bot_schedules};
+
+pub(super) fn status_label(status: &str) -> &str {
+    match status {
+        "running" => "执行中",
+        "succeeded" => "成功",
+        "failed" => "失败",
+        "skipped_busy" => "忙时跳过",
+        other => other,
+    }
+}
+
+pub(super) fn short_summary(summary: &str) -> String {
+    let mut chars = summary
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c });
+    let mut text: String = chars.by_ref().take(80).collect();
+    if chars.next().is_some() {
+        text.push('…');
+    }
+    text
+}
+
+pub(super) fn run_notice(run: &ScheduleRunRecord) -> Option<String> {
+    if run.status == ScheduleRunStatus::Running {
+        return None;
+    }
+    let summary = run
+        .summary
+        .as_deref()
+        .map(short_summary)
+        .unwrap_or_default();
+    Some(format!(
+        "[计划] {} · {}{}{}",
+        run.schedule_title,
+        status_label(run.status.as_key()),
+        if summary.is_empty() { "" } else { " · " },
+        summary
+    ))
+}
 
 impl WincAdeShell {
-    pub(super) fn enable_schedule_persistence(&mut self) {
-        self.schedule_state_path = ade_state_path();
-        self.load_schedule_runs();
-        self.reload_all_bot_schedules();
-    }
-
-    fn checkpoint_path(&self) -> Option<PathBuf> {
-        Some(
-            self.schedule_state_path
-                .as_ref()?
-                .with_file_name("ade-schedule-state.json"),
-        )
-    }
-
-    fn load_schedule_runs(&mut self) {
-        let Some(path) = self.schedule_state_path.as_ref() else {
-            return;
-        };
-        // The runtime has no schedule-state command and owns ade-state.json while
-        // alive. A checkpoint prevents its subsequent saves from losing our runs.
-        let checkpoint = self.checkpoint_path().expect("state path exists");
-        let source = if checkpoint.exists() {
-            &checkpoint
-        } else {
-            path
-        };
-        match load_state(source) {
-            Ok(state) => self.schedule_runs = state.schedule_runs,
-            Err(err) => self.runtime_notices.push(err),
-        }
-    }
-
-    pub(super) fn persist_schedule_runs(&mut self) {
-        let Some(path) = self.checkpoint_path() else {
-            return;
-        };
-        let state = PersistedState {
-            schedule_runs: self.schedule_runs.clone(),
-            ..PersistedState::default()
-        };
-        if let Err(err) = save_state(&path, &state) {
-            self.runtime_notices
-                .push(format!("保存计划运行态失败：{err}"));
-        }
-    }
-
-    pub(super) fn merge_schedule_runs_on_exit(&mut self) {
-        let Some(path) = self.schedule_state_path.as_ref() else {
-            return;
-        };
-        // Only called after the in-process runtime has joined its worker.
-        let result = load_state(path).and_then(|mut state| {
-            state.schedule_runs = self.schedule_runs.clone();
-            save_state(path, &state)
-        });
-        if let Err(err) = result {
-            self.runtime_notices.push(err);
-        }
-    }
-
     fn schedule_home(&self, bot_id: &str) -> Option<PathBuf> {
         let bot = self.bot_records.iter().find(|bot| bot.id == bot_id)?;
         Some(BotHomePaths::from_record(&self.active_bots_root(), bot).home_dir)
@@ -78,21 +51,8 @@ impl WincAdeShell {
         let Some(home) = self.schedule_home(bot_id) else {
             return;
         };
-        let schedules = load_bot_schedules(&home);
-        let now = now_secs();
-        for schedule in &schedules {
-            let run = self
-                .schedule_runs
-                .entry(schedule_run_key(bot_id, &schedule.id))
-                .or_default();
-            if !schedule.enabled {
-                run.next_run_at = None;
-            } else if run.next_run_at.is_none() {
-                run.next_run_at = next_run_after(&schedule.expr, now);
-            }
-        }
         self.bot_schedules_cache
-            .insert(bot_id.to_owned(), schedules);
+            .insert(bot_id.to_owned(), load_bot_schedules(&home));
     }
 
     pub(super) fn reload_all_bot_schedules(&mut self) {
@@ -101,160 +61,55 @@ impl WincAdeShell {
         for id in ids {
             self.reload_bot_schedules(&id);
         }
-        self.persist_schedule_runs();
     }
 
-    pub(super) fn toggle_schedule_enabled(&mut self, bot_id: &str, schedule_id: &str) {
-        let Some(home) = self.schedule_home(bot_id) else {
-            return;
-        };
-        let Some(mut schedules) = self.bot_schedules_cache.get(bot_id).cloned() else {
-            return;
-        };
-        let Some(schedule) = schedules.iter_mut().find(|s| s.id == schedule_id) else {
-            return;
-        };
-        schedule.enabled = !schedule.enabled;
-        let next = if schedule.enabled {
-            next_run_after(&schedule.expr, now_secs())
-        } else {
-            None
-        };
-        if let Err(err) = save_bot_schedules(&home, &schedules) {
-            self.runtime_notices.push(format!("保存计划失败：{err}"));
-            return;
+    pub(super) fn request_schedule_reload(&mut self) {
+        if let Err(err) = self.runtime.send(RuntimeCommand::ReloadSchedules) {
+            self.runtime_notices.push(err.to_string());
         }
-        self.bot_schedules_cache
-            .insert(bot_id.to_owned(), schedules);
-        self.schedule_runs
-            .entry(schedule_run_key(bot_id, schedule_id))
-            .or_default()
-            .next_run_at = next;
-        self.persist_schedule_runs();
-    }
-
-    pub(super) fn delete_schedule(&mut self, bot_id: &str, schedule_id: &str) {
-        let Some(home) = self.schedule_home(bot_id) else {
-            return;
-        };
-        let Some(mut schedules) = self.bot_schedules_cache.get(bot_id).cloned() else {
-            return;
-        };
-        schedules.retain(|s| s.id != schedule_id);
-        if let Err(err) = save_bot_schedules(&home, &schedules) {
-            self.runtime_notices.push(format!("删除计划失败：{err}"));
-            return;
-        }
-        self.bot_schedules_cache
-            .insert(bot_id.to_owned(), schedules);
-        self.schedule_runs
-            .remove(&schedule_run_key(bot_id, schedule_id));
-        self.persist_schedule_runs();
-    }
-
-    fn trigger_schedule(
-        &mut self,
-        bot_id: &str,
-        schedule: &ScheduleRecord,
-        now: u64,
-        next: Option<u64>,
-    ) {
-        self.schedule_runs.insert(
-            schedule_run_key(bot_id, &schedule.id),
-            ScheduleRunState {
-                last_run_at: Some(now),
-                last_status: Some("triggered".into()),
-                next_run_at: if schedule.enabled { next } else { None },
-            },
-        );
-        let bot = self
-            .bot_records
-            .iter()
-            .find(|bot| bot.id == bot_id)
-            .map_or(bot_id, |bot| bot.name.as_str());
-        // Keep the complete prompt in the host notice path; triggering does not
-        // imply a provider has accepted or executed these instructions.
-        self.runtime_notices.push(format!(
-            "定时计划已触发：{bot} · {} [{} / {}]\n{}",
-            schedule.title, bot_id, schedule.id, schedule.prompt
-        ));
-    }
-
-    pub(super) fn run_schedule_now(&mut self, bot_id: &str, schedule_id: &str, now: u64) {
-        if let Some(schedule) = self
-            .bot_schedules_cache
-            .get(bot_id)
-            .and_then(|list| list.iter().find(|s| s.id == schedule_id))
-            .cloned()
-        {
-            let next = next_run_after(&schedule.expr, now);
-            self.trigger_schedule(bot_id, &schedule, now, next);
-            self.persist_schedule_runs();
-        }
-    }
-
-    pub(super) fn tick_due_schedules(&mut self, now: u64) {
-        let due: Vec<_> = self
-            .bot_schedules_cache
-            .iter()
-            .flat_map(|(id, schedules)| {
-                collect_due_schedules(id, schedules, &self.schedule_runs, now)
-                    .into_iter()
-                    .map(|(schedule, next)| (id.clone(), schedule, next))
-            })
-            .collect();
-        if due.is_empty() {
-            return;
-        }
-        for (id, schedule, next) in due {
-            self.trigger_schedule(&id, &schedule, now, Some(next));
-        }
-        self.persist_schedule_runs();
-    }
-
-    pub(super) fn maybe_tick_schedules(&mut self) -> bool {
-        if self
-            .last_schedule_tick_at
-            .is_some_and(|last| last.elapsed() < Duration::from_secs(15))
-        {
-            return false;
-        }
-        self.last_schedule_tick_at = Some(Instant::now());
-        // Include Bots discovered or added since startup without requiring Refresh.
-        let missing: Vec<_> = self
-            .bot_records
-            .iter()
-            .filter(|bot| !self.bot_schedules_cache.contains_key(&bot.id))
-            .map(|bot| bot.id.clone())
-            .collect();
-        let added = !missing.is_empty();
-        for id in missing {
-            self.reload_bot_schedules(&id);
-        }
-        if added {
-            self.persist_schedule_runs();
-        }
-        self.bot_schedules_cache
-            .retain(|id, _| self.bot_records.iter().any(|bot| bot.id == *id));
-        self.tick_due_schedules(now_secs());
-        true
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use winc_ade_runtime::MissedRunPolicy;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use winc_ade_runtime::{
+        MissedRunPolicy, RuntimeError, RuntimeTransport, ScheduleRunState, ScheduleTriggerKind,
+        save_bot_schedules, schedule_run_key,
+    };
+
+    #[derive(Default)]
+    struct TestState {
+        commands: Vec<RuntimeCommand>,
+        events: Vec<RuntimeEvent>,
+        snapshot: RuntimeSnapshot,
+    }
+    struct TestTransport(Rc<RefCell<TestState>>);
+    impl RuntimeTransport for TestTransport {
+        fn send(&mut self, command: RuntimeCommand) -> Result<(), RuntimeError> {
+            self.0.borrow_mut().commands.push(command);
+            Ok(())
+        }
+        fn drain_events(&mut self) -> Vec<RuntimeEvent> {
+            std::mem::take(&mut self.0.borrow_mut().events)
+        }
+        fn snapshot(&self) -> RuntimeSnapshot {
+            self.0.borrow().snapshot.clone()
+        }
+        fn shutdown(&mut self) {}
+    }
 
     struct Fixture {
         shell: WincAdeShell,
+        state: Rc<RefCell<TestState>>,
         root: PathBuf,
     }
-
     impl Fixture {
         fn new() -> Self {
             let root = std::env::temp_dir().join(format!(
-                "ade-schedules-{}-{}",
+                "ade-schedule-ui-{}-{}",
                 std::process::id(),
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -264,9 +119,7 @@ mod tests {
             let mut snapshot = RuntimeSnapshot::default();
             snapshot.ui.bots_root = Some(root.join("bots"));
             snapshot.ui.bots_auto_sync = false;
-            let mut shell =
-                WincAdeShell::with_runtime_snapshot(AppWake::Noop, RuntimeClient::new(), snapshot);
-            shell.bot_records = vec![BotRecord {
+            snapshot.bots = vec![BotRecord {
                 id: "bot".into(),
                 name: "Test Bot".into(),
                 avatar: None,
@@ -278,15 +131,20 @@ mod tests {
                 sessions: vec![],
                 created_at: 0,
             }];
-            shell.schedule_state_path = Some(root.join("ade-state.json"));
+            let state = Rc::new(RefCell::new(TestState {
+                snapshot: snapshot.clone(),
+                ..Default::default()
+            }));
+            let runtime = RuntimeClient::with_transport(Box::new(TestTransport(state.clone())));
+            let mut shell = WincAdeShell::with_runtime_snapshot(AppWake::Noop, runtime, snapshot);
             let home = shell.schedule_home("bot").unwrap();
             std::fs::create_dir_all(&home).unwrap();
             save_bot_schedules(
                 &home,
                 &[ScheduleRecord {
                     id: "daily".into(),
-                    title: "Daily summary".into(),
-                    prompt: "Keep the entire prompt\nincluding this second line".into(),
+                    title: "日报".into(),
+                    prompt: "Summarize".into(),
                     expr: "@every 30m".into(),
                     enabled: true,
                     missed_policy: MissedRunPolicy::Skip,
@@ -294,129 +152,239 @@ mod tests {
             )
             .unwrap();
             shell.reload_all_bot_schedules();
-            Self { shell, root }
+            state.borrow_mut().commands.clear();
+            Self { shell, state, root }
         }
-
-        fn key(&self) -> String {
-            schedule_run_key("bot", "daily")
+        fn run(&self, status: ScheduleRunStatus) -> ScheduleRunRecord {
+            ScheduleRunRecord {
+                id: "run-1".into(),
+                bot_id: "bot".into(),
+                schedule_id: "daily".into(),
+                schedule_title: "日报".into(),
+                trigger: ScheduleTriggerKind::Manual,
+                status,
+                started_at: 100,
+                finished_at: Some(101),
+                session_id: None,
+                summary: Some("真实执行摘要\n第二行".into()),
+                error_code: None,
+            }
         }
     }
-
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
     }
 
-    #[test]
-    fn loads_schedule_and_initializes_without_startup_trigger() {
-        let mut f = Fixture::new();
-        assert_eq!(f.shell.bot_schedules_cache["bot"][0].id, "daily");
-        let next = f.shell.schedule_runs[&f.key()].next_run_at.unwrap();
-        assert!(next > now_secs());
-        f.shell.tick_due_schedules(now_secs());
-        assert_eq!(f.shell.schedule_runs[&f.key()].last_run_at, None);
-        assert!(f.shell.runtime_notices.is_empty());
-        f.shell.load_schedule_runs();
-        assert_eq!(f.shell.schedule_runs[&f.key()].next_run_at, Some(next));
-    }
-
-    #[test]
-    fn toggle_writes_definition_without_local_run_fields() {
-        let mut f = Fixture::new();
-        f.shell.run_schedule_now("bot", "daily", 100);
-        f.shell.toggle_schedule_enabled("bot", "daily");
-        let home = f.shell.schedule_home("bot").unwrap();
-        assert!(!load_bot_schedules(&home)[0].enabled);
-        assert_eq!(f.shell.schedule_runs[&f.key()].next_run_at, None);
-        assert_eq!(f.shell.schedule_runs[&f.key()].last_run_at, Some(100));
-        f.shell.tick_due_schedules(u64::MAX);
-        assert_eq!(f.shell.schedule_runs[&f.key()].last_run_at, Some(100));
-        f.shell.run_schedule_now("bot", "daily", 200);
-        assert_eq!(f.shell.schedule_runs[&f.key()].last_run_at, Some(200));
-        assert_eq!(f.shell.schedule_runs[&f.key()].next_run_at, None);
-        let text = std::fs::read_to_string(home.join("schedules.json")).unwrap();
-        for field in [
-            "lastRunAt",
-            "lastStatus",
-            "nextRunAt",
-            "last_run_at",
-            "last_status",
-            "next_run_at",
-        ] {
-            assert!(!text.contains(field));
+    fn with_context(f: impl FnOnce(&mut HostContext<'_>)) {
+        struct Clipboard;
+        impl winc_app::shell::ShellClipboard for Clipboard {
+            fn get_text(&mut self) -> Option<String> {
+                None
+            }
+            fn set_text(&mut self, _: String) {}
         }
-        f.shell.toggle_schedule_enabled("bot", "daily");
-        assert!(load_bot_schedules(&home)[0].enabled);
-        assert!(f.shell.schedule_runs[&f.key()].next_run_at.unwrap() > now_secs());
+        let mut clipboard = Clipboard;
+        let mut actions = winc_app::shell::HostActions::default();
+        f(&mut HostContext {
+            viewport: (1440.0, 900.0),
+            scale_factor: 1.0,
+            controls_right_inset: 0.0,
+            palette: &winc_theme::DARK,
+            fonts: Default::default(),
+            clipboard: &mut clipboard,
+            agent_sessions: &[],
+            agent_client_order: &[],
+            agent_quotas: &[],
+            editor_lock: None,
+            git: Default::default(),
+            actions: &mut actions,
+        });
     }
 
     #[test]
-    fn delete_removes_definition_and_persisted_run_key() {
+    fn clicks_send_atomic_runtime_commands_without_local_writes() {
         let mut f = Fixture::new();
-        f.shell.delete_schedule("bot", "daily");
-        assert!(load_bot_schedules(&f.shell.schedule_home("bot").unwrap()).is_empty());
-        assert!(f.shell.bot_schedules_cache["bot"].is_empty());
-        assert!(!f.shell.schedule_runs.contains_key(&f.key()));
-        f.shell.load_schedule_runs();
-        assert!(!f.shell.schedule_runs.contains_key(&f.key()));
+        let path = f.shell.schedule_home("bot").unwrap().join("schedules.json");
+        let before = std::fs::read(&path).unwrap();
+        with_context(|ctx| {
+            for hit in [
+                HitTarget::ToggleScheduleEnabled {
+                    bot_id: "bot".into(),
+                    schedule_id: "daily".into(),
+                },
+                HitTarget::RunScheduleNow {
+                    bot_id: "bot".into(),
+                    schedule_id: "daily".into(),
+                },
+                HitTarget::DeleteSchedule {
+                    bot_id: "bot".into(),
+                    schedule_id: "daily".into(),
+                },
+                HitTarget::RefreshSchedules,
+            ] {
+                f.shell.handle_hit(hit, ctx);
+            }
+        });
+        let state = f.state.borrow();
+        assert_eq!(state.commands.len(), 4);
+        assert!(
+            matches!(&state.commands[0], RuntimeCommand::ToggleScheduleEnabled { bot_id, schedule_id }
+            if bot_id == "bot" && schedule_id == "daily")
+        );
+        assert!(
+            matches!(&state.commands[1], RuntimeCommand::RunScheduleNow { bot_id, schedule_id }
+            if bot_id == "bot" && schedule_id == "daily")
+        );
+        assert!(
+            matches!(&state.commands[2], RuntimeCommand::DeleteSchedule { bot_id, schedule_id }
+            if bot_id == "bot" && schedule_id == "daily")
+        );
+        assert!(matches!(
+            &state.commands[3],
+            RuntimeCommand::ReloadSchedules
+        ));
+        assert_eq!(std::fs::read(path).unwrap(), before);
+        assert!(f.shell.snapshot.schedule_runs.is_empty());
+        assert!(f.shell.snapshot.schedule_history.is_empty());
     }
 
     #[test]
-    fn due_tick_triggers_once_advances_and_keeps_prompt() {
+    fn schedules_changed_reloads_definitions_read_only_and_redraws() {
         let mut f = Fixture::new();
-        let key = f.key();
-        f.shell.schedule_runs.get_mut(&key).unwrap().next_run_at = Some(100);
-        f.shell.tick_due_schedules(100);
-        let run = &f.shell.schedule_runs[&key];
-        assert_eq!(run.last_run_at, Some(100));
-        assert_eq!(run.last_status.as_deref(), Some("triggered"));
-        assert_eq!(run.next_run_at, next_run_after("@every 30m", 100));
-        assert_eq!(f.shell.runtime_notices.len(), 1);
-        assert!(f.shell.runtime_notices[0].contains(&f.shell.bot_schedules_cache["bot"][0].prompt));
-        f.shell.tick_due_schedules(100);
-        assert_eq!(f.shell.runtime_notices.len(), 1);
-        f.shell.load_schedule_runs();
-        assert_eq!(
-            f.shell.schedule_runs[&key].last_status.as_deref(),
-            Some("triggered")
+        let home = f.shell.schedule_home("bot").unwrap();
+        let mut definitions = load_bot_schedules(&home);
+        definitions[0].title = "新标题".into();
+        definitions[0].enabled = false;
+        save_bot_schedules(&home, &definitions).unwrap();
+        let before = std::fs::read(home.join("schedules.json")).unwrap();
+        f.state
+            .borrow_mut()
+            .events
+            .push(RuntimeEvent::SchedulesChanged);
+        with_context(|ctx| {
+            let (redraw, notices) = f.shell.pump_runtime(ctx);
+            assert!(redraw);
+            assert!(notices.is_empty());
+        });
+        assert_eq!(f.shell.bot_schedules_cache["bot"], definitions);
+        assert_eq!(std::fs::read(home.join("schedules.json")).unwrap(), before);
+        assert!(f.shell.snapshot.schedule_runs.is_empty());
+        assert!(f.state.borrow().commands.is_empty()); // no reload feedback loop
+    }
+
+    #[test]
+    fn run_events_redraw_sync_snapshot_and_only_notify_outcomes() {
+        let mut f = Fixture::new();
+        for status in [
+            ScheduleRunStatus::Running,
+            ScheduleRunStatus::Succeeded,
+            ScheduleRunStatus::Failed,
+            ScheduleRunStatus::SkippedBusy,
+        ] {
+            let run = f.run(status);
+            let cursor = ScheduleRunState {
+                last_run_at: Some(100),
+                last_status: Some(status.as_key().into()),
+                next_run_at: Some(1900),
+            };
+            {
+                let mut state = f.state.borrow_mut();
+                state
+                    .snapshot
+                    .schedule_runs
+                    .insert(schedule_run_key("bot", "daily"), cursor.clone());
+                state.snapshot.schedule_history = vec![run.clone()];
+                state
+                    .events
+                    .push(RuntimeEvent::ScheduleRunUpdated(run.clone()));
+            }
+            with_context(|ctx| {
+                let (redraw, notices) = f.shell.pump_runtime(ctx);
+                assert!(redraw);
+                if status == ScheduleRunStatus::Running {
+                    assert!(notices.is_empty());
+                } else {
+                    assert_eq!(notices.len(), 1);
+                    assert!(notices[0].contains("[计划] 日报"));
+                    assert!(notices[0].contains(status_label(status.as_key())));
+                    assert!(notices[0].contains("真实执行摘要 第二行"));
+                }
+                let (redraw, notices) = f.shell.pump_runtime(ctx);
+                assert!(!redraw);
+                assert!(notices.is_empty());
+            });
+            assert_eq!(
+                f.shell.snapshot.schedule_runs[&schedule_run_key("bot", "daily")],
+                cursor
+            );
+            assert_eq!(f.shell.snapshot.schedule_history, vec![run]);
+        }
+    }
+
+    #[test]
+    fn shared_directory_refresh_requests_runtime_reload_even_without_bot_changes() {
+        let mut f = Fixture::new();
+        f.shell.sync_bots_from_root(false);
+        assert!(
+            f.state
+                .borrow()
+                .commands
+                .iter()
+                .any(|command| matches!(command, RuntimeCommand::ReloadSchedules))
         );
     }
 
     #[test]
-    fn failed_definition_save_preserves_memory_and_run_state() {
+    fn schedule_cards_use_snapshot_history_and_keep_buttons_clear_and_scrollable() {
         let mut f = Fixture::new();
-        let before = f.shell.schedule_runs.clone();
-        let path = f.shell.schedule_home("bot").unwrap().join("schedules.json");
-        std::fs::remove_file(&path).unwrap();
-        std::fs::create_dir(&path).unwrap();
-        f.shell.toggle_schedule_enabled("bot", "daily");
-        f.shell.delete_schedule("bot", "daily");
-        assert!(f.shell.bot_schedules_cache["bot"][0].enabled);
-        assert_eq!(f.shell.schedule_runs, before);
-        assert_eq!(f.shell.runtime_notices.len(), 2);
-    }
-
-    #[test]
-    fn exit_merge_preserves_other_state_and_checkpoint_wins_after_runtime_save() {
-        let mut f = Fixture::new();
-        let path = f.shell.schedule_state_path.clone().unwrap();
-        let mut state = PersistedState::default();
-        state.ui.bots_root = Some(f.root.join("unrelated"));
-        save_state(&path, &state).unwrap();
-        f.shell.run_schedule_now("bot", "daily", 100);
-        f.shell.merge_schedule_runs_on_exit();
-        let merged = load_state(&path).unwrap();
-        assert_eq!(merged.ui, state.ui);
-        assert_eq!(merged.schedule_runs, f.shell.schedule_runs);
-        save_state(&path, &state).unwrap();
-        f.shell.schedule_runs.clear();
-        f.shell.load_schedule_runs();
-        assert_eq!(f.shell.schedule_runs, merged.schedule_runs);
-        save_state(&path, &merged).unwrap();
-        std::fs::remove_file(f.shell.checkpoint_path().unwrap()).unwrap();
-        f.shell.schedule_runs.clear();
-        f.shell.load_schedule_runs();
-        assert_eq!(f.shell.schedule_runs, merged.schedule_runs);
+        f.shell.right_mode = RightPaneMode::BotPanel;
+        f.shell.diff_open = true;
+        f.shell.active_bot_id = Some("bot".into());
+        f.shell.bot_panel_tab = BotPanelTab::Schedules;
+        // Several cards ensure scroll bounds reflect the optional history row.
+        let definition = f.shell.bot_schedules_cache["bot"][0].clone();
+        for i in 1..6 {
+            let mut other = definition.clone();
+            other.id = format!("other-{i}");
+            f.shell
+                .bot_schedules_cache
+                .get_mut("bot")
+                .unwrap()
+                .push(other);
+        }
+        let mut renderer =
+            cpui_render::Renderer::offscreen(1440.0, 900.0, 1.0, winc_theme::DARK.frame_bg)
+                .unwrap();
+        let bounds = Rect::new(0.0, 0.0, 1440.0, 900.0);
+        with_context(|ctx| {
+            renderer.draw(|frame| f.shell.draw(ctx, frame, bounds));
+            let run_button = |shell: &WincAdeShell| {
+                shell.last_hits.iter().find(|h| matches!(
+                &h.target, HitTarget::RunScheduleNow { schedule_id, .. } if schedule_id == "daily"
+            )).unwrap().rect
+            };
+            let before = run_button(&f.shell);
+            let scroll = f.shell.bot_panel_max_scroll;
+            f.shell.snapshot.schedule_history = vec![f.run(ScheduleRunStatus::Succeeded)];
+            f.shell.snapshot.schedule_runs.insert(
+                schedule_run_key("bot", "daily"),
+                ScheduleRunState {
+                    last_run_at: Some(100),
+                    last_status: Some("succeeded".into()),
+                    next_run_at: Some(1900),
+                },
+            );
+            renderer.draw(|frame| f.shell.draw(ctx, frame, bounds));
+            assert_eq!(run_button(&f.shell).y, before.y + 24.0);
+            assert_eq!(f.shell.bot_panel_max_scroll, scroll + 24.0);
+        });
+        assert_eq!(status_label("running"), "执行中");
+        assert_eq!(status_label("succeeded"), "成功");
+        assert_eq!(status_label("failed"), "失败");
+        assert_eq!(status_label("skipped_busy"), "忙时跳过");
+        assert_eq!(status_label("future"), "future");
+        assert_eq!(short_summary(&"中".repeat(100)).chars().count(), 81);
     }
 }

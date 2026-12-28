@@ -15,8 +15,8 @@ use cpui_render::{Color, Font, Frame, Rect, Stroke};
 use winc_ade_runtime::{
     ApprovalDecision, Backend, BotItemKind, BotItemRecord, BotItemStatus, BotItemVerdict,
     DiffChange, DispatchRecord, DispatchStatus, InboxItem, InboxKind, InboxState, ProjectRecord,
-    RuntimeSnapshot, ScheduleRecord, ScheduleRunState, SessionRecord, SessionStatus,
-    TranscriptEntry, TranscriptKind, WorktreeCheckSummary, format_schedule_cadence,
+    RuntimeSnapshot, ScheduleRecord, ScheduleRunState, ScheduleTriggerKind, SessionRecord,
+    SessionStatus, TranscriptEntry, TranscriptKind, WorktreeCheckSummary, format_schedule_cadence,
     format_schedule_next_hint, schedule_run_key,
 };
 use winc_app::shell::{ShellAgentSession, ShellEditorLock, ShellFonts, ShellGitStatus};
@@ -40,7 +40,7 @@ use crate::layout::{
 pub struct BotPanelState<'a> {
     /// Definitions for the selected Bot.
     pub schedules: &'a [ScheduleRecord],
-    /// Machine-local execution states, indexed by Bot and schedule ID.
+    /// Runtime snapshot execution cursors, indexed by Bot and schedule ID.
     pub schedule_runs: &'a BTreeMap<String, ScheduleRunState>,
     /// 当前面板查看的 Bot ID。
     pub active_bot_id: Option<&'a str>,
@@ -5548,7 +5548,14 @@ fn draw_bot_panel_schedules_tab(
         if state.bot_panel.focus == Some(sched.id.as_str()) {
             out.bot_panel_scroll_to = Some(y - start);
         }
-        let card = Rect::new(body.x, y, body.w, 146.0);
+        let history = state
+            .snapshot
+            .schedule_history
+            .iter()
+            .filter(|run| run.bot_id == bot_id && run.schedule_id == sched.id)
+            .max_by_key(|run| run.started_at);
+        let extra_height = if history.is_some() { 24.0 } else { 0.0 };
+        let card = Rect::new(body.x, y, body.w, 146.0 + extra_height);
         frame.rect_clipped(card, RADIUS_ROW, p.group_bg, body);
         let toggle = Rect::new(card.right() - 54.0, y + 6.0, 48.0, BUTTON_SMALL);
         let title = Rect::new(card.x + 8.0, y + 6.0, (card.w - 70.0).max(0.0), 24.0);
@@ -5599,14 +5606,27 @@ fn draw_bot_panel_schedules_tab(
                 format!(
                     "上次 {} · {}",
                     r.last_run_at.map_or_else(|| "—".into(), |t| t.to_string()),
-                    r.last_status.as_deref().unwrap_or("—")
+                    crate::schedules::status_label(r.last_status.as_deref().unwrap_or("—"))
                 )
             })
             .unwrap_or_else(|| "尚未执行".into());
-        for (index, text) in [format_schedule_cadence(&sched.expr), next, last]
-            .iter()
-            .enumerate()
-        {
+        let mut rows = vec![format_schedule_cadence(&sched.expr), next, last];
+        if let Some(run) = history {
+            let trigger = match run.trigger {
+                ScheduleTriggerKind::Scheduled => "定时",
+                ScheduleTriggerKind::Manual => "手动",
+            };
+            rows.push(format!(
+                "{} · {}{}",
+                trigger,
+                crate::schedules::status_label(run.status.as_key()),
+                run.summary
+                    .as_deref()
+                    .map(|s| format!(" · {}", crate::schedules::short_summary(s)))
+                    .unwrap_or_default()
+            ));
+        }
+        for (index, text) in rows.iter().enumerate() {
             let row = Rect::new(
                 card.x + 8.0,
                 y + 34.0 + index as f32 * 24.0,
@@ -5624,7 +5644,7 @@ fn draw_bot_panel_schedules_tab(
         for (index, label) in ["运行", "删除"].iter().enumerate() {
             let rect = Rect::new(
                 card.x + 8.0 + index as f32 * 54.0,
-                y + 114.0,
+                y + 114.0 + extra_height,
                 48.0,
                 BUTTON_SMALL,
             );
@@ -5655,7 +5675,7 @@ fn draw_bot_panel_schedules_tab(
                 push_top_hit(out, hit, target);
             }
         }
-        y += 154.0;
+        y += card.h + 8.0;
     }
     y - start
 }
