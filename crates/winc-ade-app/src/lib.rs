@@ -2311,6 +2311,27 @@ impl WincAdeShell {
                 }
                 ctx.actions.request_redraw = true;
             }
+            HitTarget::ToggleTerminal => {
+                if self.diff_open && self.right_mode == RightPaneMode::Terminal {
+                    self.diff_open = false;
+                    self.right_mode = RightPaneMode::Tools;
+                } else {
+                    self.diff_open = true;
+                    self.right_mode = RightPaneMode::Terminal;
+                    self.focus = FocusTarget::None;
+                    self.bot_panel_focus = None;
+                    self.last_ime_cursor = None;
+                    ctx.actions.open_terminal = Some(winc_app::shell::ShellTerminalRequest {
+                        cwd: self
+                            .selected_worktree
+                            .clone()
+                            .or_else(|| self.selected_project.clone()),
+                    });
+                }
+                self.sync_layout_rects();
+                self.save_ui_prefs();
+                ctx.actions.request_redraw = true;
+            }
             HitTarget::ToggleDiff => {
                 if self.diff_open {
                     self.diff_open = false;
@@ -3344,6 +3365,10 @@ fn select_right_tab(
 }
 
 impl ShellHost for WincAdeShell {
+    fn on_terminal_toggled(&mut self, ctx: &mut HostContext<'_>) {
+        self.handle_hit(HitTarget::ToggleTerminal, ctx);
+    }
+
     fn on_tools_tab_clicked(
         &mut self,
         ctx: &mut HostContext<'_>,
@@ -3805,6 +3830,7 @@ impl ShellHost for WincAdeShell {
             editor_rect: self.last_editor_rect,
             tools_rect: self.last_tools_rect,
             tools_shell_content: self.right_mode == RightPaneMode::BotPanel,
+            tools_terminal_content: self.diff_open && self.right_mode == RightPaneMode::Terminal,
             tools_bot_context: self.active_bot_id.is_some(),
             git_branch_rect: self.last_git_branch_rect,
             capturing_pointer: self.dragging_divider.is_some() || self.quota_popover_open,
@@ -4885,6 +4911,72 @@ mod tests {
     }
 
     #[test]
+    fn terminal_status_button_real_hit_switches_modes_and_passes_selected_cwd() {
+        let mut shell = sync_test_shell();
+        let bounds = Rect::new(0.0, 0.0, 1440.0, 900.0);
+        let worktree = PathBuf::from("G:/repo/selected-worktree");
+        shell.selected_project = Some(PathBuf::from("G:/repo"));
+        shell.selected_worktree = Some(worktree.clone());
+        let mut renderer =
+            cpui_render::Renderer::offscreen(1440.0, 900.0, 1.0, winc_theme::DARK.frame_bg)
+                .unwrap();
+        let press = WindowEvent::MouseInput {
+            device_id: winit::event::DeviceId::dummy(),
+            state: ElementState::Pressed,
+            button: MouseButton::Left,
+        };
+        with_test_context(|ctx| {
+            for start in [
+                RightPaneMode::Tools,
+                RightPaneMode::BotPanel,
+                RightPaneMode::Terminal,
+                RightPaneMode::Review,
+                RightPaneMode::FullscreenEditor,
+            ] {
+                shell.right_mode = start;
+                shell.diff_open = start != RightPaneMode::Terminal;
+                shell.focus = FocusTarget::Search;
+                renderer.draw(|frame| shell.draw(ctx, frame, bounds));
+                let button = shell
+                    .last_hits
+                    .iter()
+                    .find(|h| h.target == HitTarget::ToggleTerminal)
+                    .unwrap()
+                    .rect;
+                assert!(button.x > bounds.w - 50.0);
+                shell.hover = (button.x + 5.0, button.y + 5.0);
+                shell.on_window_event(ctx, &press);
+                assert_eq!(shell.right_mode, RightPaneMode::Terminal);
+                assert_eq!(
+                    ctx.actions.open_terminal.take().unwrap().cwd,
+                    Some(worktree.clone())
+                );
+                let meta = shell.frame_meta(ctx.viewport);
+                assert!(meta.tools_terminal_content);
+                assert_eq!(shell.focus, FocusTarget::None);
+                assert!(meta.ime_cursor.is_none());
+                assert!(!meta.tools_shell_content);
+                assert!(meta.tools_rect.is_some());
+                assert!(meta.editor_rect.is_none());
+                shell.on_window_event(ctx, &press);
+                assert!(!shell.diff_open);
+                assert!(!shell.frame_meta(ctx.viewport).tools_terminal_content);
+                assert!(ctx.actions.open_terminal.is_none());
+            }
+            shell.on_terminal_toggled(ctx);
+            shell.on_tools_tab_clicked(ctx, ShellToolsView::Search);
+            assert_eq!(shell.right_mode, RightPaneMode::Tools);
+            shell.on_terminal_toggled(ctx);
+            shell.on_bot_tab_clicked(ctx);
+            assert_eq!(shell.right_mode, RightPaneMode::BotPanel);
+            shell.on_terminal_toggled(ctx);
+            shell.on_file_opened(ctx, ShellFileOpenSource::Tools);
+            assert_eq!(shell.right_mode, RightPaneMode::FullscreenEditor);
+            assert!(!shell.frame_meta(ctx.viewport).tools_terminal_content);
+        });
+    }
+
+    #[test]
     fn shared_tools_real_callbacks_and_bot_details_survive_same_owner_refresh() {
         use winc_app::shell::ShellToolsView;
         let mut shell = sync_test_shell();
@@ -4895,6 +4987,7 @@ mod tests {
                 RightPaneMode::Review,
                 RightPaneMode::FullscreenEditor,
                 RightPaneMode::BotPanel,
+                RightPaneMode::Terminal,
             ] {
                 shell.right_mode = mode;
                 shell.diff_open = false;
@@ -5473,6 +5566,7 @@ mod tests {
             RightPaneMode::Review,
             RightPaneMode::FullscreenEditor,
             RightPaneMode::BotPanel,
+            RightPaneMode::Terminal,
         ] {
             for initially_open in [false, true] {
                 let mut mode = initial;

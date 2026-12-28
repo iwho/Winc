@@ -281,6 +281,8 @@ pub struct FrameMeta {
     pub tools_rect: Option<Rect>,
     /// Shell owns the tools body; host still draws and handles the shared header.
     pub tools_shell_content: bool,
+    /// Host draws its native terminal below the shared tools header.
+    pub tools_terminal_content: bool,
     /// Active context is a Bot (shows Bot tab and hides Git Commit tab in the right sidebar).
     pub tools_bot_context: bool,
     /// 外壳底部状态栏中 Git 分支按钮的矩形（供原生分支选择器向上贴齐锚点）。
@@ -330,9 +332,18 @@ pub enum ShellToolsView {
     Commit,
 }
 
+/// Open the retained native terminal, creating its first tab in the requested cwd.
+#[derive(Debug, Default)]
+pub struct ShellTerminalRequest {
+    /// Initial cwd for the first native terminal tab.
+    pub cwd: Option<PathBuf>,
+}
+
 /// 外壳在事件或绘制期间请求宿主代办的轻量动作（在回调结束后由 `App` 统一执行）。
 #[derive(Debug, Default)]
 pub struct HostActions {
+    /// Focus the retained native terminal; use this cwd only for its first tab.
+    pub open_terminal: Option<ShellTerminalRequest>,
     /// 请求切换右栏经典工具视图。
     pub switch_tools_view: Option<ShellToolsView>,
     /// 是否请求下一帧重绘。
@@ -392,6 +403,8 @@ pub trait ShellHost {
     fn on_tools_tab_clicked(&mut self, _ctx: &mut HostContext<'_>, _view: ShellToolsView) {}
     /// Collapse the shared tools island, including shell supplied content.
     fn on_tools_collapsed(&mut self, _ctx: &mut HostContext<'_>) {}
+    /// Route the native terminal shortcut through the shell sidebar mode.
+    fn on_terminal_toggled(&mut self, _ctx: &mut HostContext<'_>) {}
 
     /// 窗口首次就绪后的回调。
     fn on_resumed(&mut self, _ctx: &mut HostContext<'_>) {}

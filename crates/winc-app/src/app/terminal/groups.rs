@@ -632,7 +632,7 @@ impl App {
 
     /// 把当前停靠栏正在看的标签连同拆分出的终端移到另一侧面板。
     pub(in crate::app) fn move_terminal_to_other_dock(&mut self) {
-        if self.terminal_in_editor() {
+        if self.terminal_layout_fixed() || self.terminal_in_editor() {
             return;
         }
         let Some(id) = self.terminal.tab().map(|tab| tab.id) else {
@@ -650,6 +650,15 @@ impl App {
     ///
     /// 原来那一栏空了时去掉。
     pub(in crate::app) fn move_terminal_tab(&mut self, id: u16, drop: GroupDrop) {
+        if self.terminal_layout_fixed() {
+            let dock = match drop {
+                GroupDrop::Into { group, .. } => self.terminal.group_dock(group),
+                GroupDrop::New(_, dock) => dock,
+            };
+            if dock != Dock::Primary {
+                return;
+            }
+        }
         let Some(mut from) = self.terminal.group_of(id) else {
             return;
         };

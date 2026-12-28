@@ -310,12 +310,24 @@ impl App {
                     moved: false,
                     clock,
                 });
+        if !open && dock == Dock::Primary && self.shell_meta.tools_terminal_content {
+            self.with_shell(|shell, ctx| shell.on_tools_collapsed(ctx));
+            self.refresh_shell_meta((self.layout.window.w, self.layout.window.h));
+            self.apply_shell_layout();
+            if self.focus == Focus::Editor && self.shell_meta.editor_rect.is_none() {
+                self.set_focus(Focus::Agent);
+            }
+        }
     }
 
     /// 状态栏上的终端按钮和 ⌘J：默认面板开着就收起，收起时就打开（没有标签时开一个）。
     ///
     /// 与焦点位置无关，收起时焦点在面板外的留在原处。
     pub(in crate::app) fn click_terminal_button(&mut self) {
+        if self.shell.is_some() {
+            self.toggle_terminal();
+            return;
+        }
         if self.terminal.primary.open {
             self.set_terminal_open(false);
         } else {
@@ -442,6 +454,9 @@ impl App {
     /// 大小逐渐变化，shell 随尺寸更新重排，与拖动分隔条时相同。默认面板收起时打开并直接最大化。
     /// 最大化后编辑区和另一侧面板不可见，焦点放进目标面板。
     pub(in crate::app) fn toggle_terminal_maximized(&mut self) {
+        if self.terminal_layout_fixed() {
+            return;
+        }
         let dock = self.terminal_action_dock();
         if !self.terminal.dock(dock).open {
             self.terminal.primary.maximized = true;
@@ -476,6 +491,9 @@ impl App {
     ///
     /// 上一段过渡还没走完时（例如拖动时吸附又松开）从当前的位置往回走。
     pub(in crate::app) fn set_terminal_maximized(&mut self, dock: Dock, maximized: bool) {
+        if self.terminal_layout_fixed() {
+            return;
+        }
         if maximized {
             self.reveal_terminal_dock(dock);
         } else if self.focus == Focus::Debug {
@@ -503,6 +521,9 @@ impl App {
     /// 切换默认面板的位置（编辑区右边或下面），写回配置文件并重新排版（见
     /// [`Self::terminal_position_changed`]）。
     pub(in crate::app) fn toggle_terminal_position(&mut self) {
+        if self.terminal_layout_fixed() {
+            return;
+        }
         self.config.terminal_right = Some(!self.terminal_right());
         self.save_config();
         self.terminal_position_changed();

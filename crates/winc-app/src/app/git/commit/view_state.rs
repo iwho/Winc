@@ -130,6 +130,7 @@ impl App {
     /// 提交视图是否正在显示。
     pub(crate) fn commit_shown(&self) -> bool {
         !self.shell_meta.tools_shell_content
+            && !self.shell_meta.tools_terminal_content
             && !self.shell_meta.tools_bot_context
             && self.panels.sidebar.view == winc_layout::SidebarView::Commit
             && self.layout.sidebar.right() > 0.0

@@ -1432,7 +1432,9 @@ impl App {
         if self.shell.is_none() {
             return;
         }
-        if (self.shell_meta.tools_shell_content || self.shell_meta.tools_rect.is_none())
+        if (self.shell_meta.tools_shell_content
+            || self.shell_meta.tools_terminal_content
+            || self.shell_meta.tools_rect.is_none())
             && matches!(
                 self.focus,
                 Focus::Tree
@@ -1447,6 +1449,39 @@ impl App {
                     | Focus::Outline
             )
         {
+            self.set_focus(if self.shell_meta.editor_rect.is_some() {
+                Focus::Editor
+            } else {
+                Focus::Agent
+            });
+        }
+        self.layout.terminal = Rect::default();
+        self.layout.other_terminal = Rect::default();
+        self.layout.terminal_divider = Rect::default();
+        self.layout.other_terminal_divider = Rect::default();
+        if self.shell_meta.tools_terminal_content
+            && self.terminal.primary.open
+            && let Some(tools) = self.shell_meta.tools_rect
+        {
+            self.layout.terminal = Rect::new(
+                tools.x,
+                tools.y + TOP_BAR,
+                tools.w,
+                (tools.h - TOP_BAR).max(0.0),
+            );
+        }
+        let terminal_visible = if self.terminal_in_editor() {
+            self.shell_meta.editor_rect.is_some()
+        } else {
+            self.active_terminal_dock_card().h > 0.0
+        };
+        if !terminal_visible {
+            self.hits.terminal.clear();
+            self.hits.terminal_groups.clear();
+            self.terminal.find = None;
+            self.terminal.rename = None;
+        }
+        if self.focus.in_terminal() && !terminal_visible {
             self.set_focus(if self.shell_meta.editor_rect.is_some() {
                 Focus::Editor
             } else {
@@ -1483,7 +1518,7 @@ impl App {
                 tools.w,
                 (tools.bottom() - self.layout.sidebar_header.bottom()).max(0.0),
             );
-            if self.shell_meta.tools_shell_content {
+            if self.shell_meta.tools_shell_content || self.shell_meta.tools_terminal_content {
                 self.layout.sidebar_header = Rect::default();
                 self.layout.tree = Rect::default();
                 self.hits.project = Rect::default();
@@ -1609,6 +1644,10 @@ impl App {
 
     /// 执行外壳在回调中上报的轻量宿主动作。
     fn run_shell_actions(&mut self, actions: crate::shell::HostActions) {
+        if let Some(cwd) = actions.open_terminal {
+            self.refresh_shell_meta((self.layout.window.w, self.layout.window.h));
+            self.open_shell_terminal(cwd.cwd);
+        }
         if actions.open_settings {
             self.open_settings_target(crate::winc::SettingsTarget::Default);
         }

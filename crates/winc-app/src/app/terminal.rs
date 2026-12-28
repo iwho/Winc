@@ -602,6 +602,13 @@ impl App {
     /// ⌃\`：面板关着时打开并把焦点放进去；开着、焦点在里面时收起，焦点回编辑区；开着但焦点在
     /// 面板外时把焦点放进去。
     pub(super) fn toggle_terminal(&mut self) {
+        if self.shell.is_some() {
+            self.with_shell(|shell, ctx| shell.on_terminal_toggled(ctx));
+            self.refresh_shell_meta((self.layout.window.w, self.layout.window.h));
+            self.apply_shell_layout();
+            self.request_redraw();
+            return;
+        }
         let in_terminal = self.focus.in_terminal();
         if !self.terminal.primary.open || !self.terminal.dock_visible(Dock::Primary) {
             self.open_terminal_panel();
@@ -633,6 +640,30 @@ impl App {
         self.ensure_open_terminal_tab();
         self.set_focus(Focus::Terminal);
         self.start_terminal();
+    }
+
+    /// The shell owns the primary dock's geometry; native layout moves are unavailable.
+    pub(crate) fn terminal_layout_fixed(&self) -> bool {
+        self.shell.is_some()
+    }
+
+    /// Open the shell's native dock while preserving all existing sessions.
+    pub(in crate::app) fn open_shell_terminal(&mut self, cwd: Option<PathBuf>) {
+        let first = !self.terminal.dock_has_tabs(Dock::Primary) && self.terminal.want.is_empty();
+        if first {
+            let group = self.ensure_terminal_panel_group();
+            self.blur_terminal_tab();
+            self.rotate_terminal_group(group);
+            self.new_terminal_tab_in(
+                cwd.map(|p| helper::os_bytes(p.as_os_str()))
+                    .unwrap_or_default(),
+            );
+        } else {
+            self.open_terminal_panel();
+            self.relayout();
+        }
+        self.set_focus(Focus::Terminal);
+        self.request_redraw();
     }
 
     /// 终端面板处于展开状态且没有任何终端或待建终端时，在当前目录补建一个默认终端。

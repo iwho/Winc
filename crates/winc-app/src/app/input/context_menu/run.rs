@@ -7,8 +7,27 @@ use super::*;
 mod plugins;
 
 impl App {
+    pub(super) fn terminal_layout_command_unavailable(&self, command: MenuCommand) -> bool {
+        self.terminal_layout_fixed()
+            && matches!(
+                command,
+                MenuCommand::TerminalMaximize
+                    | MenuCommand::TerminalDock
+                    | MenuCommand::TerminalPosition(_)
+                    | MenuCommand::MoveTerminalToEditor
+                    | MenuCommand::MoveTerminalToDock(_)
+                    | MenuCommand::NewEditorTerminal
+                    | MenuCommand::NewEditorTerminalShell(_)
+            )
+    }
+
     /// 处理菜单中选中的命令 `command`：作用于弹出菜单时记录的目标。
     pub(in crate::app) fn run_menu_command(&mut self, command: MenuCommand) {
+        if self.terminal_layout_command_unavailable(command) {
+            self.overlays.context_menu = None;
+            self.overlays.menu_button = None;
+            return;
+        }
         // 「未提交的更改」中的逐行追溯作用于所有文件，同命令「Git：逐行追溯」。
         if command == MenuCommand::ToggleBlame && self.combined_active() {
             self.overlays.context_menu = None;
