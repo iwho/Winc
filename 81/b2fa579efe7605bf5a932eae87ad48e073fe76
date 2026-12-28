@@ -1,0 +1,25 @@
+crates/winc-agent/src/protocol/tests.rs
+  s_39dd1a7730075c::t_a4cc9dc0ba4e47 65-86
+  s_39dd1a7730075c::t_6edd84b48c2162 3-4,9-40,46-64,87-94,114-119
+  s_39dd1a7730075c::t_c9b65742a3ad2a 5-8,41-45,95-113
+crates/winc-agent/src/protocol.rs
+  s_39dd1a7730075c::t_c3ec9d0560fa61 555
+  s_39dd1a7730075c::t_c9b65742a3ad2a 259-261
+  s_39dd1a7730075c::t_34059b5928ec5e 222-242,254-258,262-265,554,556-561
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "81b2fa579efe7605bf5a932eae87ad48e073fe76",
+  "prompts": {},
+  "sessions": {
+    "s_39dd1a7730075c": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2ba82-d398-7a50-927d-82c954167ee9",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
