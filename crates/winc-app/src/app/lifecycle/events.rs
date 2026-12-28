@@ -485,9 +485,13 @@ impl App {
                             WindowEvent::MouseInput {
                                 state: ElementState::Pressed,
                                 ..
+                            } => {
+                                in_native_rect
+                                    && !in_rect(self.shell_meta.mode_switch_rect, mx, my)
                             }
-                            | WindowEvent::MouseWheel { .. }
-                            | WindowEvent::DroppedFile(_) => in_native_rect,
+                            WindowEvent::MouseWheel { .. } | WindowEvent::DroppedFile(_) => {
+                                in_native_rect
+                            }
                             WindowEvent::MouseInput {
                                 state: ElementState::Released,
                                 ..
@@ -505,7 +509,9 @@ impl App {
                                     || in_git_panel_area(self, x, y)
                                     || self.in_tree_overflow(x, y)
                                     || self.in_commit_overflow(x, y);
-                                native_dragging || now_in
+                                native_dragging
+                                    || (now_in
+                                        && !in_rect(self.shell_meta.mode_switch_rect, x, y))
                             }
                             _ => false,
                         }));
@@ -516,6 +522,9 @@ impl App {
                         self.shell_meta.cursor_icon == Some(winit::window::CursorIcon::ColResize);
                     if let Some(shell) = self.shell.as_mut() {
                         shell.on_pointer_leave();
+                    }
+                    if in_rect(self.shell_meta.mode_switch_rect, mx, my) {
+                        self.request_redraw();
                     }
                     if had_col_resize {
                         self.shell_meta.cursor_icon = Some(winit::window::CursorIcon::Default);
@@ -528,6 +537,15 @@ impl App {
                 self.apply_shell_layout();
             }
             if !route_to_native {
+                let mode_switch_clicked =
+                    matches!(
+                        event,
+                        WindowEvent::MouseInput {
+                            state: ElementState::Pressed,
+                            button: winit::event::MouseButton::Left,
+                            ..
+                        }
+                    ) && in_rect(self.shell_meta.mode_switch_rect, mx, my);
                 let prev_cursor = self.shell_meta.cursor_icon;
                 let flow = self.with_shell(|shell, ctx| shell.on_window_event(ctx, &event));
                 if matches!(
@@ -543,6 +561,15 @@ impl App {
                         && matches!(event, WindowEvent::MouseInput { .. })
                     {
                         self.apply_shell_layout();
+                        if mode_switch_clicked {
+                            if self.shell_meta.editor_rect.is_some()
+                                && self.shell_meta.agent_rect.is_none()
+                            {
+                                self.set_focus(Focus::Editor);
+                            } else if self.shell_meta.agent_rect.is_some() {
+                                self.set_focus(Focus::Agent);
+                            }
+                        }
                     }
                     if self.shell_meta.cursor_icon != prev_cursor
                         && let Some(window) = &self.window.handle
@@ -739,12 +766,14 @@ impl App {
                         || self.git.log.refs_popover.is_some()
                         || self.overlays.color_picker.is_some();
                     let native_dragging = !matches!(self.pointer.drag, Drag::None);
-                    if in_agent
-                        || in_editor
-                        || in_tools
-                        || in_git_panel
-                        || has_native_overlay
+                    let over_mode_switch = self
+                        .shell_meta
+                        .mode_switch_rect
+                        .is_some_and(|r| r.contains(x, y));
+                    if has_native_overlay
                         || native_dragging
+                        || (!over_mode_switch
+                            && (in_agent || in_editor || in_tools || in_git_panel))
                     {
                         self.on_mouse_move(x, y);
                     } else {
@@ -1554,4 +1583,107 @@ impl App {
 /// 将 `at` 并入下一次唤醒的时间，取两者中较早的一个；`at` 为 `None` 时不变。
 fn earliest(wake: &mut Option<Instant>, at: Option<Instant>) {
     *wake = (*wake).into_iter().chain(at).min();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::{EventFlow, FrameMeta, HostContext, ShellHost};
+    use winit::event::{DeviceId, MouseButton};
+
+    #[test]
+    fn shell_header_click_preserves_agent_draft_and_dirty_preview() {
+        #[derive(Default)]
+        struct ModeShell {
+            editor: bool,
+        }
+
+        impl ShellHost for ModeShell {
+            fn frame_meta(&self, _: (f32, f32)) -> FrameMeta {
+                let pane = Rect::new(200.0, 10.0, 600.0, 500.0);
+                let button = Rect::new(760.0, 12.0, 24.0, 24.0);
+                FrameMeta {
+                    agent_rect: (!self.editor).then_some(pane),
+                    editor_rect: self.editor.then_some(Rect::new(200.0, 40.0, 600.0, 470.0)),
+                    mode_switch_rect: Some(button),
+                    caption_exclude_rects: vec![button],
+                    ..FrameMeta::default()
+                }
+            }
+
+            fn on_window_event(
+                &mut self,
+                _: &mut HostContext<'_>,
+                event: &WindowEvent,
+            ) -> EventFlow {
+                if matches!(
+                    event,
+                    WindowEvent::MouseInput {
+                        state: ElementState::Pressed,
+                        button: MouseButton::Left,
+                        ..
+                    }
+                ) {
+                    self.editor = !self.editor;
+                    EventFlow::Handled
+                } else {
+                    EventFlow::PassToHost
+                }
+            }
+        }
+
+        let mut app = crate::app::snapshot::blank_app(false);
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("note.md");
+        std::fs::write(&file, "# Preview\n").unwrap();
+        app.open_path(&file);
+        app.set_preview_mode(winc_editor::PreviewMode::Source);
+        app.run(winc_editor::Command::Insert("Unsaved ".into()));
+        app.set_preview_mode(winc_editor::PreviewMode::Split);
+        let doc = app.editor.active().unwrap().id;
+        let revision = app.editor.active().unwrap().revision;
+
+        let mut panel = crate::app::agent::Panel::new();
+        panel.field.set_text("Agent draft");
+        app.agent = Some(Box::new(panel));
+        app.shell = Some(Box::new(ModeShell::default()));
+        app.set_focus(Focus::Agent);
+        crate::app::snapshot::paint_once(&mut app);
+
+        assert!(
+            app.agent
+                .as_ref()
+                .unwrap()
+                .hits
+                .iter()
+                .all(|(_, hit)| { !matches!(hit, crate::app::agent::Hit::Split) })
+        );
+        let button = app.shell_meta.mode_switch_rect.unwrap();
+        let scale = f64::from(app.frame.renderer.as_ref().unwrap().scale());
+        app.handle_window_event(WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: winit::dpi::PhysicalPosition::new(
+                f64::from(button.x + button.w * 0.5) * scale,
+                f64::from(button.y + button.h * 0.5) * scale,
+            ),
+        });
+        for focus in [Focus::Editor, Focus::Agent, Focus::Editor] {
+            app.handle_window_event(WindowEvent::MouseInput {
+                device_id: DeviceId::dummy(),
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+            });
+            assert_eq!(app.focus, focus);
+            assert_eq!(app.shell_meta.editor_rect.is_some(), focus == Focus::Editor);
+            assert!(!app.agent_split.open);
+        }
+
+        let active = app.editor.active().unwrap();
+        assert_eq!(active.id, doc);
+        assert_eq!(active.revision, revision);
+        assert!(active.is_dirty());
+        assert_eq!(active.preview_mode(), winc_editor::PreviewMode::Split);
+        assert_eq!(app.agent.as_ref().unwrap().field.text(), "Agent draft");
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "# Preview\n");
+    }
 }

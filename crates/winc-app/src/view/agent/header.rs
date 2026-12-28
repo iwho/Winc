@@ -130,11 +130,7 @@ pub(super) fn draw_caption(
         )
     };
     let close = button(caption_row.right());
-    let split = if in_shell {
-        close
-    } else {
-        button(caption_row.right() - step)
-    };
+    let split = button(caption_row.right() - step);
     let maximize = button(caption_row.right() - 2.0 * step);
     let icon = Rect::new(
         caption_row.x,
@@ -150,7 +146,10 @@ pub(super) fn draw_caption(
         icon.right() + TAB_GAP
     };
     let tabs_end = if in_shell {
-        split.x - gap
+        app.shell_meta
+            .mode_switch_rect
+            .filter(|button| overlaps_caption(*button))
+            .map_or(caption_row.right(), |button| button.x - gap)
     } else {
         maximize.x - gap
     };
@@ -177,20 +176,20 @@ pub(super) fn draw_caption(
             }
         }
     }
-    let split = split.intersect(caption_row);
-    draw_button(
-        frame,
-        &p,
-        split,
-        area,
-        split.contains(x, y),
-        app.agent_split.open,
-    );
-    icons::split(frame, center(split), p.text_muted, split);
-    if split.w > 0.0 {
-        panel.hits.push((split, Hit::Split));
-    }
     if !in_shell {
+        let split = split.intersect(caption_row);
+        draw_button(
+            frame,
+            &p,
+            split,
+            area,
+            split.contains(x, y),
+            app.agent_split.open,
+        );
+        icons::split(frame, center(split), p.text_muted, split);
+        if split.w > 0.0 {
+            panel.hits.push((split, Hit::Split));
+        }
         let close = close.intersect(caption_row);
         draw_button(frame, &p, close, area, close.contains(x, y), false);
         icons::collapse(

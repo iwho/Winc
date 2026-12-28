@@ -709,6 +709,7 @@ pub struct WincAdeShell {
     last_caption_excludes: Vec<Rect>,
     last_ime_cursor: Option<Rect>,
     last_agent_rect: Option<Rect>,
+    last_mode_button: Option<Rect>,
     last_editor_rect: Option<Rect>,
     last_tools_rect: Option<Rect>,
     last_git_branch_rect: Option<Rect>,
@@ -1024,6 +1025,7 @@ impl WincAdeShell {
             last_caption_excludes: Vec::new(),
             last_ime_cursor: None,
             last_agent_rect: None,
+            last_mode_button: None,
             last_editor_rect: None,
             last_tools_rect: None,
             last_git_branch_rect: None,
@@ -1304,7 +1306,7 @@ impl WincAdeShell {
         self.last_agent_rect = (layout.main_visible
             && self.view == MainView::Session
             && self.selected_worktree.is_some())
-        .then(|| layout.main.inset(6.0, 6.0));
+        .then(|| layout.main.inset(4.0, 4.0));
         self.last_editor_rect = layout.review.map(|rev| {
             let hh = 30.0_f32.min(rev.h);
             Rect::new(
@@ -1455,17 +1457,41 @@ impl WincAdeShell {
         Vec::new()
     }
 
+    fn agent_tools_mode(&self) -> RightPaneMode {
+        if self.active_bot_id.is_some() && self.bot_right_tab.is_none() {
+            RightPaneMode::BotPanel
+        } else {
+            RightPaneMode::Tools
+        }
+    }
+
+    fn shows_bot_tools(&self) -> bool {
+        self.right_mode == RightPaneMode::BotPanel
+            || (self.right_mode == RightPaneMode::FullscreenEditor
+                && self.agent_tools_mode() == RightPaneMode::BotPanel)
+    }
+
+    fn enter_editor_mode(&mut self, ctx: &mut HostContext<'_>, mode: RightPaneMode) {
+        if mode == RightPaneMode::Review && self.right_mode != RightPaneMode::Review {
+            self.review_ratio = None;
+        }
+        self.right_mode = mode;
+        self.sync_layout_rects();
+        if mode == RightPaneMode::FullscreenEditor {
+            ctx.actions.agent_action = Some(ShellAgentAction::Blur);
+        }
+        ctx.actions.request_redraw = true;
+    }
+
     /// 退出审阅预览或全屏编辑器模式，立即切回对话 + 右侧功能栏模式并恢复原栏宽比例。
     fn exit_review_or_editor(&mut self, ctx: &mut HostContext<'_>) {
         if matches!(
             self.right_mode,
             RightPaneMode::Review | RightPaneMode::FullscreenEditor
         ) {
-            self.right_mode = RightPaneMode::Tools;
+            self.right_mode = self.agent_tools_mode();
             self.review_ratio = None;
-            self.diff_open = true;
             self.sync_layout_rects();
-            self.save_ui_prefs();
             ctx.actions.request_redraw = true;
         }
     }
@@ -2333,8 +2359,17 @@ impl WincAdeShell {
                     );
                 }
             }
-            HitTarget::CloseReview => {
-                self.exit_review_or_editor(ctx);
+            HitTarget::ToggleEditorMode => {
+                self.focus = FocusTarget::None;
+                self.ime_preedit = None;
+                if matches!(
+                    self.right_mode,
+                    RightPaneMode::Review | RightPaneMode::FullscreenEditor
+                ) {
+                    self.exit_review_or_editor(ctx);
+                } else {
+                    self.enter_editor_mode(ctx, RightPaneMode::FullscreenEditor);
+                }
             }
             HitTarget::ToggleBotPanel => {
                 if self.right_mode == RightPaneMode::BotPanel && self.diff_open {
@@ -3308,7 +3343,7 @@ impl WincAdeShell {
         if let Some(diff) = self.last_layout.diff
             && diff.contains(x, y)
         {
-            if self.right_mode == RightPaneMode::BotPanel {
+            if self.shows_bot_tools() {
                 self.bot_panel_scroll =
                     (self.bot_panel_scroll - dy).clamp(0.0, self.bot_panel_max_scroll);
             } else {
@@ -3450,25 +3485,19 @@ impl ShellHost for WincAdeShell {
     }
 
     fn on_file_opened(&mut self, ctx: &mut HostContext<'_>, source: ShellFileOpenSource) {
-        let next_mode = match source {
-            ShellFileOpenSource::Agent => RightPaneMode::Review,
-            ShellFileOpenSource::Tools => RightPaneMode::FullscreenEditor,
-        };
-        if next_mode == RightPaneMode::Review && self.right_mode != RightPaneMode::Review {
-            self.review_ratio = None;
-        }
-        self.diff_open = true;
-        self.right_mode = next_mode;
-        self.sync_layout_rects();
-        if self.right_mode == RightPaneMode::FullscreenEditor {
-            ctx.actions.agent_action = Some(ShellAgentAction::Blur);
-        }
-        self.save_ui_prefs();
-        ctx.actions.request_redraw = true;
+        self.enter_editor_mode(
+            ctx,
+            match source {
+                ShellFileOpenSource::Agent => RightPaneMode::Review,
+                ShellFileOpenSource::Tools => RightPaneMode::FullscreenEditor,
+            },
+        );
     }
 
     fn on_review_empty(&mut self, ctx: &mut HostContext<'_>) {
-        self.exit_review_or_editor(ctx);
+        if self.right_mode == RightPaneMode::Review {
+            self.exit_review_or_editor(ctx);
+        }
     }
 
     fn on_folder_picked(&mut self, ctx: &mut HostContext<'_>, path: Option<PathBuf>) {
@@ -3567,6 +3596,11 @@ impl ShellHost for WincAdeShell {
             WindowEvent::CursorMoved { position, .. } => {
                 let s = ctx.scale_factor.max(1.0);
                 let (x, y) = ((position.x / s) as f32, (position.y / s) as f32);
+                if let Some(button) = self.last_mode_button
+                    && button.contains(x, y) != button.contains(self.hover.0, self.hover.1)
+                {
+                    ctx.actions.request_redraw = true;
+                }
                 self.hover = (x, y);
                 if let Some(div) = self.dragging_divider {
                     let inner_w =
@@ -3800,9 +3834,10 @@ impl ShellHost for WincAdeShell {
             ime_cursor: self.last_ime_cursor,
             cursor_icon,
             agent_rect: self.last_agent_rect,
+            mode_switch_rect: self.last_mode_button,
             editor_rect: self.last_editor_rect,
             tools_rect: self.last_tools_rect,
-            tools_shell_content: self.right_mode == RightPaneMode::BotPanel,
+            tools_shell_content: self.shows_bot_tools(),
             tools_bot_context: self.active_bot_id.is_some(),
             git_branch_rect: self.last_git_branch_rect,
             capturing_pointer: self.dragging_divider.is_some() || self.quota_popover_open,
@@ -3859,7 +3894,7 @@ impl ShellHost for WincAdeShell {
             .flatten()
             .map(str::to_owned);
         self.follow_bot_session(ctx.agent_sessions);
-        if self.right_mode == RightPaneMode::BotPanel {
+        if self.shows_bot_tools() {
             self.ensure_active_bot_id();
             if self.bot_panel_tab == BotPanelTab::Files && self.bot_file_preview.is_none() {
                 if self.active_bot_id.is_some() {
@@ -4012,6 +4047,7 @@ impl ShellHost for WincAdeShell {
             active_divider: self.dragging_divider.or(self.hover_divider),
             mount_real_agent: true,
             right_mode: self.right_mode,
+            shows_bot_tools: self.shows_bot_tools(),
             editor_lock: ctx.editor_lock,
             git: &ctx.git,
             agent_sessions: &display_sessions,
@@ -4032,6 +4068,7 @@ impl ShellHost for WincAdeShell {
         self.last_caption_excludes = out.caption_excludes;
         self.last_ime_cursor = out.ime_cursor;
         self.last_agent_rect = out.agent_rect;
+        self.last_mode_button = out.mode_button;
         self.last_editor_rect = out.editor_rect;
         self.last_tools_rect = out.tools_rect;
         self.last_git_branch_rect = out.git_branch_rect;
@@ -4052,6 +4089,17 @@ impl ShellHost for WincAdeShell {
     }
 
     fn draw_overlay(&mut self, ctx: &mut HostContext<'_>, frame: &mut Frame<'_>, bounds: Rect) {
+        if let Some(button) = self.last_mode_button {
+            draw::draw_mode_button(
+                frame,
+                ctx.palette,
+                ctx.fonts,
+                bounds,
+                button,
+                button.contains(self.hover.0, self.hover.1) && !self.quota_popover_open,
+                self.last_layout.review.is_some(),
+            );
+        }
         if !self.quota_popover_open {
             self.last_quota_hits.clear();
             return;
@@ -4878,6 +4926,119 @@ mod tests {
             git: Default::default(),
             actions: &mut actions,
         });
+    }
+
+    #[test]
+    fn rendered_mode_button_switches_editor_and_review_back_to_same_workspace() {
+        for (width, bot_context, tools_open) in [
+            (1440.0, false, true),
+            (1440.0, false, false),
+            (1440.0, true, true),
+            (640.0, false, true),
+        ] {
+            let mut shell = sync_test_shell();
+            let worktree = PathBuf::from("/worktree");
+            shell.selected_worktree = Some(worktree.clone());
+            let agent_mode = if bot_context {
+                let bot = BotRecord {
+                    id: "bot-1".into(),
+                    name: "Bot".into(),
+                    avatar: None,
+                    color: None,
+                    backend: Backend::Codex,
+                    workspace_dir: None,
+                    system_prompt: String::new(),
+                    memory_enabled: false,
+                    sessions: vec![],
+                    created_at: 0,
+                };
+                shell.active_bot_id = Some(bot.id.clone());
+                shell.bot_records.push(bot);
+                RightPaneMode::BotPanel
+            } else {
+                RightPaneMode::Tools
+            };
+            shell.right_mode = agent_mode;
+            shell.diff_open = tools_open;
+            let bounds = Rect::new(0.0, 0.0, width, 640.0);
+            let mut renderer =
+                cpui_render::Renderer::offscreen(width, bounds.h, 1.0, winc_theme::DARK.frame_bg)
+                    .expect("offscreen renderer");
+            with_test_context(|ctx| {
+                ctx.viewport = (width, bounds.h);
+                let press = WindowEvent::MouseInput {
+                    device_id: winit::event::DeviceId::dummy(),
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                };
+                let mut click_mode_button =
+                    |shell: &mut WincAdeShell, ctx: &mut HostContext<'_>| {
+                        assert!(renderer.draw(|frame| {
+                            shell.draw(ctx, frame, bounds);
+                            shell.draw_overlay(ctx, frame, bounds);
+                        }));
+                        let meta = shell.frame_meta(ctx.viewport);
+                        let button = meta.mode_switch_rect.expect("rendered mode button");
+                        assert!(meta.caption_exclude_rects.contains(&button));
+                        assert!(button.right() < width - ctx.controls_right_inset);
+                        assert_eq!(
+                            shell
+                                .last_hits
+                                .iter()
+                                .filter(|hit| { matches!(hit.target, HitTarget::ToggleEditorMode) })
+                                .count(),
+                            1
+                        );
+                        let cursor = WindowEvent::CursorMoved {
+                            device_id: winit::event::DeviceId::dummy(),
+                            position: winit::dpi::PhysicalPosition::new(
+                                f64::from(button.x + button.w * 0.5),
+                                f64::from(button.y + button.h * 0.5),
+                            ),
+                        };
+                        shell.on_window_event(ctx, &cursor);
+                        ctx.actions.agent_action = None;
+                        assert!(matches!(
+                            shell.on_window_event(ctx, &press),
+                            EventFlow::Handled
+                        ));
+                    };
+
+                click_mode_button(&mut shell, ctx);
+                assert_eq!(shell.right_mode, RightPaneMode::FullscreenEditor);
+                let meta = shell.frame_meta(ctx.viewport);
+                assert!(meta.agent_rect.is_none());
+                assert!(meta.editor_rect.is_some());
+                assert_eq!(meta.tools_shell_content, bot_context);
+                assert!(matches!(
+                    ctx.actions.agent_action,
+                    Some(ShellAgentAction::Blur)
+                ));
+
+                shell.on_review_empty(ctx);
+                assert_eq!(shell.right_mode, RightPaneMode::FullscreenEditor);
+                click_mode_button(&mut shell, ctx);
+                assert_eq!(shell.right_mode, agent_mode);
+                assert!(shell.frame_meta(ctx.viewport).agent_rect.is_some());
+                assert!(ctx.actions.agent_action.is_none());
+                assert_eq!(shell.diff_open, tools_open);
+
+                shell.on_file_opened(ctx, ShellFileOpenSource::Agent);
+                assert_eq!(shell.right_mode, RightPaneMode::Review);
+                click_mode_button(&mut shell, ctx);
+                assert_eq!(shell.right_mode, agent_mode);
+                assert!(ctx.actions.agent_action.is_none());
+                assert_eq!(shell.selected_worktree.as_ref(), Some(&worktree));
+                assert_eq!(shell.active_bot_id.is_some(), bot_context);
+                assert_eq!(shell.diff_open, tools_open);
+
+                shell.on_file_opened(ctx, ShellFileOpenSource::Tools);
+                assert_eq!(shell.right_mode, RightPaneMode::FullscreenEditor);
+                click_mode_button(&mut shell, ctx);
+                assert_eq!(shell.right_mode, agent_mode);
+                assert!(ctx.actions.agent_action.is_none());
+            });
+        }
     }
 
     #[test]

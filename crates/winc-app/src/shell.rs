@@ -275,6 +275,8 @@ pub struct FrameMeta {
     pub cursor_icon: Option<CursorIcon>,
     /// 宿主将原生 `winc-agent` 面板完整挂载绘制到的矩形（为空时隐藏）。
     pub agent_rect: Option<Rect>,
+    /// Shell-owned Agent/editor switch, with pointer priority over mounted content.
+    pub mode_switch_rect: Option<Rect>,
     /// 宿主将原生编辑器/审阅/预览面板挂载绘制到的矩形（为空时隐藏）。
     pub editor_rect: Option<Rect>,
     /// 宿主将经典 Winc 左侧功能栏（文件树 / 搜索 / Git）挂载绘制到的矩形（为空时隐藏）。

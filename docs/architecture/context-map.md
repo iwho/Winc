@@ -111,6 +111,17 @@ Agent 自有代码；`adapter` 是 `winc-app`、配置和 i18n 的必要接入�
 不要把生成产物当成源文件修改。详细约束见
 `docs/architecture/syntax-pipeline.md`。
 
+### ADE 主工作区模式切换
+
+`winc-ade-app` 统一绘制并处理 Agent 与完整编辑器之间的切换按钮，审阅、预览和
+Diff 共用编辑器标题栏上的返回入口。按钮复用审阅标题行并将实际点击矩形加入标题栏
+拖拽排除区。切换通过 `RightPaneMode` 更新 Agent 和编辑器的挂载区域，保留宿主中的
+会话、文档和预览状态，以及 ADE 的右栏显隐与当前视图。
+
+跨 crate 接入限于 `winc-app` 的窗口壳适配层。 `FrameMeta::mode_switch_rect`
+供宿主转发标题栏鼠标事件和预留 Agent 会话标签空间。经典 Winc 的标题栏分屏动作仍由
+Agent 面板处理。
+
 ## 高噪声文件
 
 - `crates/winc-syntax/src/lang/generated.rs`
