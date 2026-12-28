@@ -1,0 +1,40 @@
+crates/winc-app/src/app/agent/tests/provider.rs
+  s_2ccbe7d24ab65d::t_35f1b73e25006d 2447,2450-2457,2461,2474
+crates/winc-app/src/app/workspace/files.rs
+  s_2ccbe7d24ab65d::t_35f1b73e25006d 503-505
+crates/winc-app/src/app/workspace/session.rs
+  s_2ccbe7d24ab65d::t_35f1b73e25006d 743
+crates/winc-app/src/app/lifecycle/startup.rs
+  s_2ccbe7d24ab65d::t_35f1b73e25006d 66
+crates/winc-app/src/shell.rs
+  s_2ccbe7d24ab65d::t_35f1b73e25006d 282-283
+crates/winc-app/src/app.rs
+  s_2ccbe7d24ab65d::t_35f1b73e25006d 1144,1257-1259,1414-1417,1436-1444
+  s_2ccbe7d24ab65d::t_fd6d71a2a3e9d2 1445
+docs/architecture/context-map.md
+  s_2ccbe7d24ab65d::t_92a7bcb30ac75d 119-120,123-125
+crates/winc-ade-app/src/lib.rs
+  s_2ccbe7d24ab65d::t_e02099b29238e4 5038
+  s_2ccbe7d24ab65d::t_92a7bcb30ac75d 3378,3401
+  s_2ccbe7d24ab65d::t_35f1b73e25006d 5040,5042-5051,5091,5099-5110,5152
+  s_2ccbe7d24ab65d::t_2d8501d570ac8f 2395,3355-3361,3829,5092,5111,5134-5141,5711-5716
+  s_2ccbe7d24ab65d::t_5b586ef7098454 5035-5037,5039,5041,5052-5090,5093
+crates/winc-app/src/app/lifecycle/events.rs
+  s_2ccbe7d24ab65d::t_e7da1fbcf6b45a 1594-1696
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "cd23619906fca17ef2db30ba99d2d0ac84eda420",
+  "prompts": {},
+  "sessions": {
+    "s_2ccbe7d24ab65d": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2bacb-f781-7cd1-9476-f895e8a99d0b",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
