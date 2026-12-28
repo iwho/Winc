@@ -2392,21 +2392,7 @@ impl WincAdeShell {
                 self.save_ui_prefs();
                 ctx.actions.request_redraw = true;
             }
-            HitTarget::SelectToolsView(view) => {
-                if self.active_bot_id.is_some() {
-                    self.bot_right_tab = Some(view);
-                } else {
-                    self.worktree_right_tab = view;
-                }
-                select_right_tab(
-                    &mut self.right_mode,
-                    &mut self.diff_open,
-                    Some(view),
-                    ctx.actions,
-                );
-                self.sync_layout_rects();
-                self.save_ui_prefs();
-            }
+            HitTarget::SelectToolsView(view) => self.on_tools_tab_clicked(ctx, view),
             HitTarget::OpenBotPanel(bot_id) => {
                 self.bot_menu = None;
                 self.set_active_bot_id(Some(bot_id));
@@ -3366,11 +3352,13 @@ fn select_right_tab(
     view: Option<winc_app::shell::ShellToolsView>,
     actions: &mut winc_app::shell::HostActions,
 ) {
-    *mode = if view.is_some() {
-        RightPaneMode::Tools
-    } else {
-        RightPaneMode::BotPanel
-    };
+    if *mode != RightPaneMode::FullscreenEditor {
+        *mode = if view.is_some() {
+            RightPaneMode::Tools
+        } else {
+            RightPaneMode::BotPanel
+        };
+    }
     *open = true;
     actions.switch_tools_view = view;
     actions.request_redraw = true;
@@ -3387,6 +3375,7 @@ impl ShellHost for WincAdeShell {
         } else {
             self.worktree_right_tab = view;
         }
+        self.pending_right_tab_sync = None;
         select_right_tab(
             &mut self.right_mode,
             &mut self.diff_open,
@@ -3409,6 +3398,7 @@ impl ShellHost for WincAdeShell {
         self.bot_panel_tab = BotPanelTab::Overview;
         self.bot_panel_focus = None;
         self.bot_panel_scroll = 0.0;
+        self.pending_right_tab_sync = None;
         select_right_tab(&mut self.right_mode, &mut self.diff_open, None, ctx.actions);
         self.ensure_active_bot_id();
         if self.bot_panel_tab == BotPanelTab::Files && self.bot_file_preview.is_none() {
@@ -3836,6 +3826,7 @@ impl ShellHost for WincAdeShell {
             agent_rect: self.last_agent_rect,
             mode_switch_rect: self.last_mode_button,
             editor_rect: self.last_editor_rect,
+            editor_review: self.right_mode == RightPaneMode::Review,
             tools_rect: self.last_tools_rect,
             tools_shell_content: self.shows_bot_tools(),
             tools_bot_context: self.active_bot_id.is_some(),
@@ -5042,10 +5033,82 @@ mod tests {
     }
 
     #[test]
+    fn fullscreen_editor_keeps_layout_and_context_tabs_through_host_callbacks() {
+        let mut shell = sync_test_shell();
+        shell.selected_worktree = Some(PathBuf::from("/worktree"));
+        shell.last_layout.bounds = Rect::new(0.0, 0.0, 1440.0, 900.0);
+        shell.bot_records.push(BotRecord {
+            id: "bot-1".into(),
+            name: "Bot".into(),
+            avatar: None,
+            color: None,
+            backend: Backend::Codex,
+            workspace_dir: None,
+            system_prompt: String::new(),
+            memory_enabled: false,
+            sessions: vec![],
+            created_at: 0,
+        });
+        with_test_context(|ctx| {
+            shell.handle_hit(HitTarget::ToggleEditorMode, ctx);
+            for view in [
+                ShellToolsView::Files,
+                ShellToolsView::Search,
+                ShellToolsView::Commit,
+            ] {
+                shell.on_tools_collapsed(ctx);
+                assert!(shell.frame_meta(ctx.viewport).tools_rect.is_none());
+                shell.on_tools_tab_clicked(ctx, view);
+                let meta = shell.frame_meta(ctx.viewport);
+                assert!(meta.agent_rect.is_none());
+                assert!(meta.editor_rect.is_some());
+                assert!(meta.tools_rect.is_some());
+                assert_eq!(ctx.actions.switch_tools_view, Some(view));
+            }
+
+            shell.set_active_bot_id(Some("bot-1".into()));
+            shell.on_tools_tab_clicked(ctx, ShellToolsView::Search);
+            shell.on_tools_collapsed(ctx);
+            shell.on_bot_tab_clicked(ctx);
+            let meta = shell.frame_meta(ctx.viewport);
+            assert!(meta.agent_rect.is_none());
+            assert!(meta.editor_rect.is_some());
+            assert!(meta.tools_rect.is_some());
+            assert!(meta.tools_shell_content);
+            assert_eq!(shell.bot_right_tab, None);
+            assert_eq!(shell.worktree_right_tab, ShellToolsView::Commit);
+            shell.handle_hit(HitTarget::ToggleEditorMode, ctx);
+            assert_eq!(shell.right_mode, RightPaneMode::BotPanel);
+            assert!(shell.frame_meta(ctx.viewport).agent_rect.is_some());
+
+            shell.handle_hit(HitTarget::ToggleEditorMode, ctx);
+            shell.on_tools_tab_clicked(ctx, ShellToolsView::Files);
+            assert_eq!(shell.right_mode, RightPaneMode::FullscreenEditor);
+            shell.handle_hit(HitTarget::ToggleEditorMode, ctx);
+            assert_eq!(shell.right_mode, RightPaneMode::Tools);
+            assert_eq!(shell.bot_right_tab, Some(ShellToolsView::Files));
+            assert_eq!(shell.worktree_right_tab, ShellToolsView::Commit);
+        });
+    }
+
+    #[test]
     fn shared_tools_real_callbacks_and_bot_details_survive_same_owner_refresh() {
         use winc_app::shell::ShellToolsView;
         let mut shell = sync_test_shell();
         shell.last_layout.bounds = Rect::new(0.0, 0.0, 1440.0, 900.0);
+        shell.bot_records.push(BotRecord {
+            id: "a".into(),
+            name: "Bot".into(),
+            avatar: None,
+            color: None,
+            backend: Backend::Codex,
+            workspace_dir: None,
+            system_prompt: String::new(),
+            memory_enabled: false,
+            sessions: vec![],
+            created_at: 0,
+        });
+        shell.active_bot_id = Some("a".into());
         with_test_context(|ctx| {
             for mode in [
                 RightPaneMode::Tools,
@@ -5068,7 +5131,14 @@ mod tests {
                     ShellToolsView::Commit,
                 ] {
                     shell.on_tools_tab_clicked(ctx, view);
-                    assert_eq!(shell.right_mode, RightPaneMode::Tools);
+                    assert_eq!(
+                        shell.right_mode,
+                        if mode == RightPaneMode::FullscreenEditor {
+                            mode
+                        } else {
+                            RightPaneMode::Tools
+                        }
+                    );
                     assert_eq!(ctx.actions.switch_tools_view, Some(view));
                     assert!(!shell.frame_meta(ctx.viewport).tools_shell_content);
                     shell.on_bot_tab_clicked(ctx);
@@ -5079,6 +5149,7 @@ mod tests {
                 assert!(shell.frame_meta(ctx.viewport).tools_rect.is_none());
             }
         });
+        shell.active_bot_id = None;
         let sessions = [sample_session(
             Path::new("/home/a"),
             Some("a"),
@@ -5637,7 +5708,12 @@ mod tests {
                 let mut actions = winc_app::shell::HostActions::default();
                 for _ in 0..2 {
                     select_right_tab(&mut mode, &mut open, None, &mut actions);
-                    assert_eq!(mode, RightPaneMode::BotPanel);
+                    let expected = if initial == RightPaneMode::FullscreenEditor {
+                        initial
+                    } else {
+                        RightPaneMode::BotPanel
+                    };
+                    assert_eq!(mode, expected);
                     assert!(open);
                     assert!(actions.request_redraw);
                     assert_eq!(actions.switch_tools_view, None);

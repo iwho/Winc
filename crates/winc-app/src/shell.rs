@@ -279,6 +279,8 @@ pub struct FrameMeta {
     pub mode_switch_rect: Option<Rect>,
     /// 宿主将原生编辑器/审阅/预览面板挂载绘制到的矩形（为空时隐藏）。
     pub editor_rect: Option<Rect>,
+    /// The mounted editor is in temporary Agent review mode.
+    pub editor_review: bool,
     /// 宿主将经典 Winc 左侧功能栏（文件树 / 搜索 / Git）挂载绘制到的矩形（为空时隐藏）。
     pub tools_rect: Option<Rect>,
     /// Shell owns the tools body; host still draws and handles the shared header.

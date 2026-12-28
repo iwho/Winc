@@ -1592,6 +1592,109 @@ mod tests {
     use winit::event::{DeviceId, MouseButton};
 
     #[test]
+    fn shell_header_click_releases_temporary_review_lock_before_editing() {
+        use crate::shell::ShellFileOpenSource;
+
+        #[derive(Default)]
+        struct ReviewShell {
+            review: bool,
+            editor: bool,
+        }
+
+        impl ShellHost for ReviewShell {
+            fn frame_meta(&self, _: (f32, f32)) -> FrameMeta {
+                FrameMeta {
+                    agent_rect: (!self.editor).then_some(Rect::new(200.0, 10.0, 500.0, 500.0)),
+                    editor_rect: (self.review || self.editor)
+                        .then_some(Rect::new(700.0, 40.0, 240.0, 470.0)),
+                    editor_review: self.review,
+                    mode_switch_rect: Some(Rect::new(760.0, 12.0, 24.0, 24.0)),
+                    ..Default::default()
+                }
+            }
+
+            fn on_file_opened(&mut self, _: &mut HostContext<'_>, source: ShellFileOpenSource) {
+                self.review = matches!(source, ShellFileOpenSource::Agent);
+                self.editor = !self.review;
+            }
+
+            fn on_window_event(
+                &mut self,
+                _: &mut HostContext<'_>,
+                event: &WindowEvent,
+            ) -> EventFlow {
+                if !matches!(
+                    event,
+                    WindowEvent::MouseInput {
+                        state: ElementState::Pressed,
+                        button: MouseButton::Left,
+                        ..
+                    }
+                ) {
+                    return EventFlow::PassToHost;
+                }
+                self.editor = !self.review && !self.editor;
+                self.review = false;
+                EventFlow::Handled
+            }
+        }
+
+        let mut app = crate::app::snapshot::blank_app(false);
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("editable.txt");
+        let locked = temp.path().join("locked.txt");
+        std::fs::write(&file, "initial").unwrap();
+        std::fs::write(&locked, "locked").unwrap();
+        app.open_path(&locked);
+        let locked_id = app.editor.active().unwrap().id;
+        app.set_read_only(locked_id, true);
+        app.open_path(&file);
+        app.run(winc_editor::Command::Insert("dirty ".into()));
+        let revision = app.editor.active().unwrap().revision;
+
+        app.agent = Some(Box::new(crate::app::agent::Panel::new()));
+        app.shell = Some(Box::new(ReviewShell::default()));
+        app.notify_shell_file_opened(ShellFileOpenSource::Agent);
+        assert!(app.editor.all_locked());
+        crate::app::snapshot::paint_once(&mut app);
+        let button = app.shell_meta.mode_switch_rect.unwrap();
+        let scale = f64::from(app.frame.renderer.as_ref().unwrap().scale());
+        app.handle_window_event(WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: winit::dpi::PhysicalPosition::new(
+                f64::from(button.x + button.w * 0.5) * scale,
+                f64::from(button.y + button.h * 0.5) * scale,
+            ),
+        });
+        let click = |app: &mut App| {
+            app.handle_window_event(WindowEvent::MouseInput {
+                device_id: DeviceId::dummy(),
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+            });
+        };
+        click(&mut app);
+        assert_eq!(app.focus, Focus::Agent);
+        assert!(!app.editor.all_locked());
+        click(&mut app);
+        assert_eq!(app.focus, Focus::Editor);
+        let doc = app.editor.active().unwrap();
+        assert!(doc.readonly_reason().is_none());
+        assert!(doc.is_dirty());
+        assert_eq!(doc.revision, revision);
+        app.run(winc_editor::Command::Insert("editable ".into()));
+        assert!(app.editor.active().unwrap().revision > revision);
+        assert!(app.editor.document(locked_id).unwrap().is_locked());
+
+        app.set_read_only_all(true);
+        app.notify_shell_file_opened(ShellFileOpenSource::Agent);
+        click(&mut app);
+        click(&mut app);
+        assert_eq!(app.focus, Focus::Editor);
+        assert!(app.editor.all_locked());
+    }
+
+    #[test]
     fn shell_header_click_preserves_agent_draft_and_dirty_preview() {
         #[derive(Default)]
         struct ModeShell {
