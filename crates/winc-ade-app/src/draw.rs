@@ -1,4 +1,4 @@
-﻿//! Winc ADE 界面绘制逻辑（原生 Winc 圆角卡片岛 + Orca 式侧栏操作 + 底部状态栏）。
+//! Winc ADE 界面绘制逻辑（原生 Winc 圆角卡片岛 + Orca 式侧栏操作 + 底部状态栏）。
 //!
 //! 视觉原则：
 //! - 窗口底色使用 `p.frame_bg`，左/中/右三块内容以 `RADIUS_ISLAND`（10px）浮动圆角卡片呈现，
@@ -264,6 +264,10 @@ pub struct DrawState<'a> {
     pub git: &'a ShellGitStatus,
     /// 宿主当前已挂载与停放的原生 `winc-agent` 会话摘要列表（只读）。
     pub agent_sessions: &'a [ShellAgentSession],
+    /// 普通会话逐 tab 的已查看完成时间，以后端与会话 ID 区分。
+    pub viewed_completions: &'a BTreeMap<(String, String), std::time::Instant>,
+    /// Bot 会话逐 tab 的已查看完成时间，以后端与会话 ID 区分。
+    pub viewed_bot_completions: &'a BTreeMap<(String, String), std::time::Instant>,
     /// 有后台任务成功完成且尚未查看的工作区。
     pub unread_worktrees: &'a BTreeSet<&'a Path>,
     /// 有后台任务成功完成且尚未查看的 Bot ID 集合。
@@ -635,7 +639,22 @@ fn draw_thread_row(
                 list,
             );
         } else {
-            icons::check(frame, (srow.x + 9.0, srow.y + 12.0), 8.5, p.text_dim, list);
+            let viewed = if s.bot_id.is_some() {
+                state.viewed_bot_completions
+            } else {
+                state.viewed_completions
+            };
+            let seen = viewed.get(&(s.backend_key.to_owned(), s.id.clone()));
+            let unread = s
+                .completed_at
+                .is_some_and(|done| seen.is_none_or(|seen| *seen < done));
+            icons::check(
+                frame,
+                (srow.x + 9.0, srow.y + 12.0),
+                8.5,
+                if unread { p.git_added } else { p.text_dim },
+                list,
+            );
         }
         draw_client_icon(
             frame,
@@ -1026,7 +1045,7 @@ fn draw_nav_card(
 
             let sync_btn = Rect::new(search_btn.x - 24.0, bots_hdr.y + 3.0, 20.0, 20.0);
             draw_tiny_icon(frame, p, sync_btn, state.hover, list, |f, c, col, cl| {
-                icons::swap(f, c, col, cl);
+                icons::sync(f, c, col, cl);
             });
             push_hit(out, sync_btn, list, HitTarget::PickBotsRoot);
             // Inline hover hint: the shell has no tooltip layer, so label the icon in the header.
@@ -5169,6 +5188,38 @@ fn draw_bot_panel_pill(
     hovered
 }
 
+fn draw_bot_tab_icon(
+    frame: &mut Frame<'_>,
+    tab: BotPanelTab,
+    center: (f32, f32),
+    color: Color,
+    clip: Rect,
+) {
+    let (id, paths) = match tab {
+        BotPanelTab::Overview => (
+            "bot-tab-overview",
+            r#"<rect x="3" y="3" width="6" height="6" rx="1"/><rect x="15" y="3" width="6" height="6" rx="1"/><rect x="3" y="15" width="6" height="6" rx="1"/><rect x="15" y="15" width="6" height="6" rx="1"/>"#,
+        ),
+        BotPanelTab::Items => (
+            "bot-tab-items",
+            r#"<path d="m3 6 2 2 4-4M13 6h8M3 13l2 2 4-4M13 13h8M3 20l2 2 4-4M13 20h8"/>"#,
+        ),
+        BotPanelTab::Chats => (
+            "bot-tab-chats",
+            r#"<path d="M13 12H7l-4 4V3h13v6M11 16v3h6l4 3V10h-2"/>"#,
+        ),
+        BotPanelTab::Files => ("bot-tab-files", r#"<path d="M3 8V4h7l3 3h8v13H3V8h18"/>"#),
+        BotPanelTab::Schedules => (
+            "bot-tab-schedules",
+            r#"<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 2v6M16 2v6M7 14h2M12 14h2M17 14h1M7 18h2M12 18h2"/>"#,
+        ),
+    };
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">{paths}</svg>"#
+    );
+    draw_mono_svg_icon(frame, id, &svg, center, 16.0, color, clip);
+}
+
 fn draw_bot_panel_card(
     frame: &mut Frame<'_>,
     p: &Palette,
@@ -5185,7 +5236,7 @@ fn draw_bot_panel_card(
         (area.h - 4.0 - PANE_HEADER_HEIGHT).max(0.0),
     );
     let hdr = Rect::new(inner.x, inner.y, inner.w, 0.0);
-    let secondary = Rect::new(inner.x, hdr.bottom(), inner.w, 32.0);
+    let secondary = Rect::new(inner.x, hdr.bottom(), inner.w, 42.0);
     let font_small = Font::ui(fonts.ui_small);
     let tabs = [
         (BotPanelTab::Overview, "\u{6982}\u{89c8}"),
@@ -5194,25 +5245,117 @@ fn draw_bot_panel_card(
         (BotPanelTab::Files, "\u{6587}\u{4ef6}"),
         (BotPanelTab::Schedules, "\u{8ba1}\u{5212}"),
     ];
-    let width = ((secondary.w - 20.0 - 4.0 * 4.0) / 5.0).max(0.0);
+    let width = ((secondary.w - 16.0) / 5.0).max(0.0);
+    let open_items = state.bot_panel.items.received.len() + state.bot_panel.items.outgoing.len();
+    let chat_activity = state.bot_panel.sessions.iter().any(|s| s.running)
+        || state
+            .bot_panel
+            .active_bot_id
+            .is_some_and(|id| state.unread_bots.contains(id));
+    frame.rect_clipped(
+        Rect::new(
+            secondary.x + 8.0,
+            secondary.bottom() - 1.0,
+            (secondary.w - 16.0).max(0.0),
+            1.0,
+        ),
+        0.0,
+        p.border.alpha(0.55),
+        secondary,
+    );
     for (i, (tab, label)) in tabs.into_iter().enumerate() {
         let rect = Rect::new(
-            secondary.x + 10.0 + i as f32 * (width + 4.0),
-            secondary.y + 6.0,
+            secondary.x + 8.0 + i as f32 * width,
+            secondary.y,
             width,
-            BUTTON_SMALL,
+            secondary.h,
         );
-        draw_bot_panel_pill(
-            frame,
-            p,
-            fonts,
-            rect,
-            rect.intersect(secondary),
+        let clip = rect.intersect(secondary);
+        let selected = state.bot_panel.tab == tab;
+        if rect.contains(state.hover.0, state.hover.1) {
+            frame.rect_clipped(
+                Rect::new(
+                    rect.x + 2.0,
+                    rect.y + 3.0,
+                    (rect.w - 4.0).max(0.0),
+                    rect.h - 7.0,
+                ),
+                4.0,
+                p.hover,
+                clip,
+            );
+        }
+        let label_w = frame.measure(font_small, label);
+        let show_icon = width >= label_w + 28.0;
+        let count =
+            (tab == BotPanelTab::Items && open_items > 0 && width >= label_w + 56.0).then(|| {
+                if open_items > 99 {
+                    "99+".to_owned()
+                } else {
+                    open_items.to_string()
+                }
+            });
+        let badge_w = count.as_ref().map_or(0.0, |text| {
+            (frame.measure(font_small, text) + 10.0).max(18.0)
+        });
+        let dot = tab == BotPanelTab::Chats && chat_activity && width >= label_w + 44.0;
+        let content_w = label_w
+            + if show_icon { 22.0 } else { 0.0 }
+            + if count.is_some() {
+                badge_w + 6.0
+            } else if dot {
+                12.0
+            } else {
+                0.0
+            };
+        let x = rect.x + ((rect.w - content_w) * 0.5).max(2.0);
+        if show_icon {
+            draw_bot_tab_icon(
+                frame,
+                tab,
+                (x + 8.0, rect.y + 20.0),
+                if selected { p.accent } else { p.text_muted },
+                clip,
+            );
+        }
+        let tx = x + if show_icon { 22.0 } else { 0.0 };
+        frame.text(
+            font_small,
+            (tx, fonts.ui_baseline(rect, fonts.ui_small)),
             label,
-            state.bot_panel.tab == tab,
-            false,
-            state.hover,
+            if selected { p.text } else { p.text_muted },
+            clip,
         );
+        if let Some(count) = count {
+            let badge = Rect::new(tx + label_w + 6.0, rect.y + 11.0, badge_w, 18.0);
+            frame.rect_clipped(badge, 9.0, p.selected_inactive, clip);
+            let tw = frame.measure(font_small, &count);
+            frame.text(
+                font_small,
+                (
+                    badge.x + (badge.w - tw) * 0.5,
+                    fonts.ui_baseline(badge, fonts.ui_small),
+                ),
+                &count,
+                p.text_muted,
+                clip,
+            );
+        } else if dot {
+            frame.rect_clipped(
+                Rect::new(tx + label_w + 6.0, rect.y + 17.0, 6.0, 6.0),
+                3.0,
+                p.git_added,
+                clip,
+            );
+        }
+        if selected {
+            frame.rect_clipped(
+                Rect::new(x - 2.0, secondary.bottom() - 2.0, content_w + 4.0, 2.0),
+                0.0,
+                p.accent,
+                clip,
+            );
+        }
         push_hit(out, rect, secondary, HitTarget::SelectBotPanelTab(tab));
     }
 

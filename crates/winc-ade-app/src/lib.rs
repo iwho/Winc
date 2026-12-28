@@ -478,7 +478,7 @@ fn next_free_bot_color(existing: &[BotRecord]) -> u8 {
 }
 
 fn unread_worktrees<'a>(
-    viewed: &mut BTreeMap<PathBuf, Instant>,
+    viewed: &mut BTreeMap<(String, String), Instant>,
     sessions: &'a [ShellAgentSession],
     active: Option<&Path>,
 ) -> BTreeSet<&'a Path> {
@@ -491,11 +491,12 @@ fn unread_worktrees<'a>(
             continue;
         }
         let path = session.worktree.as_path();
-        if viewed.get(path).is_some_and(|seen| *seen >= done) {
+        let key = (session.backend_key.to_owned(), session.id.clone());
+        if viewed.get(&key).is_some_and(|seen| *seen >= done) {
             continue;
         }
-        if active == Some(path) {
-            viewed.insert(path.to_owned(), done);
+        if active == Some(path) && session.active {
+            viewed.insert(key, done);
         } else {
             unread.insert(path);
         }
@@ -504,7 +505,7 @@ fn unread_worktrees<'a>(
 }
 
 fn unread_bots<'a>(
-    viewed: &mut BTreeMap<String, Instant>,
+    viewed: &mut BTreeMap<(String, String), Instant>,
     sessions: &'a [ShellAgentSession],
     active_bot_id: Option<&str>,
 ) -> BTreeSet<&'a str> {
@@ -516,11 +517,12 @@ fn unread_bots<'a>(
         let Some(done) = session.completed_at else {
             continue;
         };
-        if viewed.get(bot_id).is_some_and(|seen| *seen >= done) {
+        let key = (session.backend_key.to_owned(), session.id.clone());
+        if viewed.get(&key).is_some_and(|seen| *seen >= done) {
             continue;
         }
-        if active_bot_id == Some(bot_id) {
-            viewed.insert(bot_id.to_owned(), done);
+        if active_bot_id == Some(bot_id) && session.active {
+            viewed.insert(key, done);
         } else {
             unread.insert(bot_id);
         }
@@ -685,8 +687,8 @@ pub struct WincAdeShell {
     last_persisted_tabs: Vec<SavedAgentTab>,
     restored_worktrees: BTreeSet<PathBuf>,
     seen_live_worktrees: BTreeSet<PathBuf>,
-    viewed_completions: BTreeMap<PathBuf, Instant>,
-    viewed_bot_completions: BTreeMap<String, Instant>,
+    viewed_completions: BTreeMap<(String, String), Instant>,
+    viewed_bot_completions: BTreeMap<(String, String), Instant>,
     dragging_divider: Option<DragDivider>,
     hover_divider: Option<DragDivider>,
     focus: FocusTarget,
@@ -4015,6 +4017,8 @@ impl ShellHost for WincAdeShell {
             editor_lock: ctx.editor_lock,
             git: &ctx.git,
             agent_sessions: &display_sessions,
+            viewed_completions: &self.viewed_completions,
+            viewed_bot_completions: &self.viewed_bot_completions,
             unread_worktrees: &unread,
             unread_bots: &unread_bot_ids,
             open_items_by_bot: &open_items_by_bot,
@@ -5599,10 +5603,21 @@ mod tests {
         tabs[0].completed_at = Some(done);
         assert!(unread_worktrees(&mut seen, &tabs, None).contains(path));
         assert!(unread_worktrees(&mut seen, &tabs, Some(Path::new("other"))).contains(path));
+        tabs[0].active = true;
         assert!(unread_worktrees(&mut seen, &tabs, Some(path)).is_empty());
+        tabs[0].active = false;
         assert!(unread_worktrees(&mut seen, &tabs, None).is_empty());
         tabs[0].completed_at = Some(done + Duration::from_secs(1));
         assert!(unread_worktrees(&mut seen, &tabs, None).contains(path));
+        // Viewing one tab must not clear an older completion in another tab.
+        let mut siblings = vec![tabs[0].clone(), tabs[0].clone()];
+        siblings[0].active = true;
+        siblings[1].id = "other-thread".into();
+        siblings[1].completed_at = Some(done);
+        assert!(unread_worktrees(&mut seen, &siblings, Some(path)).contains(path));
+        siblings[0].active = false;
+        siblings[1].active = true;
+        assert!(unread_worktrees(&mut seen, &siblings, Some(path)).is_empty());
         tabs[0].bot_id = Some("bot".into());
         assert!(unread_worktrees(&mut seen, &tabs, None).is_empty());
     }
@@ -5637,11 +5652,21 @@ mod tests {
         // 切换到其他 Bot 仍保持未读
         assert!(unread_bots(&mut seen, &tabs, Some("bot-2")).contains("bot-1"));
         // 切到该 Bot 清除未读
+        tabs[0].active = true;
         assert!(unread_bots(&mut seen, &tabs, Some("bot-1")).is_empty());
+        tabs[0].active = false;
         assert!(unread_bots(&mut seen, &tabs, None).is_empty());
         // 再次有更新的 completed_at 重新进入未读
         tabs[0].completed_at = Some(done + Duration::from_secs(1));
         assert!(unread_bots(&mut seen, &tabs, None).contains("bot-1"));
+        let mut siblings = vec![tabs[0].clone(), tabs[0].clone()];
+        siblings[0].active = true;
+        siblings[1].id = "other-thread".into();
+        siblings[1].completed_at = Some(done);
+        assert!(unread_bots(&mut seen, &siblings, Some("bot-1")).contains("bot-1"));
+        siblings[0].active = false;
+        siblings[1].active = true;
+        assert!(unread_bots(&mut seen, &siblings, Some("bot-1")).is_empty());
     }
 
     #[test]

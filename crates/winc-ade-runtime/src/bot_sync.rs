@@ -117,10 +117,30 @@ fn failure(op: &'static str, e: impl fmt::Display) -> BotSyncError {
 }
 fn command(root: &Path) -> Command {
     let mut c = Command::new("git");
-    c.arg("-C")
-        .arg(root)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("LC_ALL", "C");
+    // A launcher may itself run inside a worktree. Never let its repository
+    // selection override the explicitly bound Bot root.
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        c.env_remove(key);
+    }
+    c.args([
+        "-c",
+        "submodule.recurse=false",
+        "-c",
+        "fetch.recurseSubmodules=false",
+        "-c",
+        "push.recurseSubmodules=no",
+    ])
+    .arg("-C")
+    .arg(root)
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .env("LC_ALL", "C");
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000);
     c
@@ -271,22 +291,10 @@ pub fn sync_bots_repo(
         }
     }
     checked(root, "fetch", &["fetch", "origin"])?;
-    let upstream = run(
-        root,
-        &[
-            "rev-parse",
-            "--abbrev-ref",
-            "--symbolic-full-name",
-            "@{upstream}",
-        ],
-    )?;
-    let has_upstream = upstream.status.success();
     let branch = checked(root, "branch", &["symbolic-ref", "--short", "HEAD"])?;
     let branch = String::from_utf8_lossy(&branch.stdout).trim().to_owned();
     let remote = format!("refs/remotes/origin/{branch}");
-    let target = if has_upstream {
-        Some("@{upstream}".to_owned())
-    } else if run(root, &["rev-parse", "--verify", &remote])?
+    let target = if run(root, &["rev-parse", "--verify", &remote])?
         .status
         .success()
     {
@@ -295,16 +303,12 @@ pub fn sync_bots_repo(
         None
     };
     if target.is_some() {
-        let args = if has_upstream {
-            vec!["pull", if auto_push { "--rebase" } else { "--ff-only" }]
-        } else {
-            vec![
-                "pull",
-                if auto_push { "--rebase" } else { "--ff-only" },
-                "origin",
-                &branch,
-            ]
-        };
+        let args = vec![
+            "pull",
+            if auto_push { "--rebase" } else { "--ff-only" },
+            "origin",
+            &branch,
+        ];
         let o = run(root, &args)?;
         if !o.status.success() {
             let mut rebasing = false;
@@ -349,15 +353,8 @@ pub fn sync_bots_repo(
             true
         };
         if ahead {
-            checked(
-                root,
-                "push",
-                if has_upstream {
-                    &["push"]
-                } else {
-                    &["push", "-u", "origin", "HEAD"]
-                },
-            )?;
+            let refspec = format!("HEAD:refs/heads/{branch}");
+            checked(root, "push", &["push", "origin", &refspec])?;
             result.pushed = true;
         }
     }
@@ -419,6 +416,55 @@ mod tests {
             let _ = fs::remove_dir_all(&self.base);
         }
     }
+    #[test]
+    fn sync_uses_bound_origin_despite_other_upstream_and_push_defaults() {
+        let f = Fixture::new();
+        let root = f.clone_to("bots");
+        fs::write(root.join("SOUL.md"), "initial\n").unwrap();
+        f.sync(&root);
+        checked(
+            &root,
+            "config",
+            &["config", "branch.main.remote", "unrelated"],
+        )
+        .unwrap();
+        checked(
+            &root,
+            "config",
+            &["config", "branch.main.merge", "refs/heads/other"],
+        )
+        .unwrap();
+        checked(
+            &root,
+            "config",
+            &["config", "remote.pushDefault", "unrelated"],
+        )
+        .unwrap();
+        checked(
+            &root,
+            "config",
+            &["config", "remote.origin.push", "HEAD:refs/heads/wrong"],
+        )
+        .unwrap();
+        fs::write(root.join("SOUL.md"), "updated\n").unwrap();
+        let outcome = f.sync(&root);
+        assert!(outcome.pulled && outcome.pushed);
+        let other = f.clone_to("verify");
+        assert_eq!(
+            fs::read_to_string(other.join("SOUL.md")).unwrap().trim(),
+            "updated"
+        );
+        assert!(
+            !run(
+                &root,
+                &["rev-parse", "--verify", "refs/remotes/origin/wrong"]
+            )
+            .unwrap()
+            .status
+            .success()
+        );
+    }
+
     #[test]
     fn urls() {
         for raw in [
