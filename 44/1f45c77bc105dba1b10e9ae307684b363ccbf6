@@ -1,0 +1,22 @@
+crates/winc-ade-app/src/lib.rs
+  s_ec295e2aa5f514::t_bfcac5b657c846 649,966,1475-1511,1513,1518-1519,1522-1523,1525,1893-1894,2168-2169,2792-2793,2871-2883,2893,2901,2931-2932,4436-4454
+  s_ec295e2aa5f514::t_88f65679af3dcd 5965-5984
+  s_ec295e2aa5f514::t_a1f23357374a65 1512,1514-1517,1520-1521,2884,2891-2892,2894,5087-5094,5114,5901-5964,5985-6015
+  s_ec295e2aa5f514::t_21c6096f61fbb4 4455,6016
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "441f45c77bc105dba1b10e9ae307684b363ccbf6",
+  "prompts": {},
+  "sessions": {
+    "s_ec295e2aa5f514": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2baa5-de3f-7342-91a2-a7efc9adfb4b",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
