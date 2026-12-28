@@ -16,6 +16,7 @@ pub const MAX_PLACEHOLDER_TITLE_CHARS: usize = 48;
 
 /// Preferred language for automatically generated thread titles.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum TitleLanguage {
     #[default]
     ZhCn,
@@ -25,6 +26,7 @@ pub enum TitleLanguage {
     Provider,
 }
 
+#[allow(dead_code)]
 impl TitleLanguage {
     /// Returns the configuration string key.
     pub const fn as_str(self) -> &'static str {
@@ -63,6 +65,7 @@ impl TitleLanguage {
 
 /// Strategy for automatic thread title generation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum TitleGenerationMode {
     /// Use provider native titles directly with no LLM call.
     ProviderNative,
@@ -73,6 +76,7 @@ pub enum TitleGenerationMode {
     WincManaged,
 }
 
+#[allow(dead_code)]
 impl TitleGenerationMode {
     /// Returns the configuration string key.
     pub const fn as_str(self) -> &'static str {
@@ -142,6 +146,7 @@ impl TitleSource {
 
 /// Processing status for automatic title generation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum TitleStatus {
     #[default]
     Pending,
@@ -475,6 +480,7 @@ pub fn convert_title_prompt(native_title: &str, target: TitleLanguage) -> String
 }
 
 /// Builds the prompt used to generate a title from the first user message.
+#[allow(dead_code)]
 pub fn generate_title_prompt(first_user_message: &str, target: TitleLanguage) -> String {
     let clipped = truncate_chars(
         &collapse_whitespace(first_user_message),
