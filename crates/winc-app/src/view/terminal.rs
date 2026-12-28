@@ -791,7 +791,8 @@ fn draw_header(app: &mut App, frame: &mut Frame<'_>, card: Rect) {
     let slot = BUTTON + TAB_GAP;
     let hide = Rect::new(end - BUTTONS_END - BUTTON, button_y, BUTTON, BUTTON);
     // 两侧面板都在用时不显示换位置：各终端分别移到另一侧面板。辅助标签总能整体移过去。
-    let position = (aux || !app.terminal.other_dock_in_use())
+    let fixed_layout = app.terminal_layout_fixed();
+    let position = (!fixed_layout && (aux || !app.terminal.other_dock_in_use()))
         .then(|| Rect::new(hide.x - slot, button_y, BUTTON, BUTTON));
     let buttons_x = position.map_or(hide.x, |position| position.x);
     let reopen_shown = shown_aux == Some(crate::app::AuxTab::Result(None));
@@ -816,8 +817,8 @@ fn draw_header(app: &mut App, frame: &mut Frame<'_>, card: Rect) {
             Rect::new(x, button_y, BUTTON, BUTTON)
         })
     };
-    let maximize = next(kept >= 1);
-    let editor = next(!aux && kept >= 2);
+    let maximize = next(!fixed_layout && kept >= 1);
+    let editor = next(!fixed_layout && !aux && kept >= 2);
     let split = match actions {
         true => next(!aux && kept >= 3),
         false => Some(hide),

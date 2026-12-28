@@ -878,6 +878,18 @@ impl App {
 
     /// 命令当前是否可用：属于某个模块的命令只在模块开着时可用。
     pub(in crate::app) fn action_available(&self, action: Action) -> bool {
+        if self.terminal_layout_fixed()
+            && matches!(
+                action,
+                Action::MoveTerminalToEditor
+                    | Action::MoveTerminalToOtherDock
+                    | Action::NewEditorTerminal
+                    | Action::MaximizeTerminal
+                    | Action::ToggleTerminalPosition
+            )
+        {
+            return false;
+        }
         match action {
             Action::Save | Action::SaveWithoutFormatting | Action::SaveAs
                 if self.editor.active().is_some_and(|doc| doc.terminal) =>

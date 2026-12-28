@@ -642,6 +642,11 @@ impl App {
         self.start_terminal();
     }
 
+    /// The shell owns the primary dock's geometry; native layout moves are unavailable.
+    pub(crate) fn terminal_layout_fixed(&self) -> bool {
+        self.shell.is_some()
+    }
+
     /// Open the shell's native dock while preserving all existing sessions.
     pub(in crate::app) fn open_shell_terminal(&mut self, cwd: Option<PathBuf>) {
         let first = !self.terminal.dock_has_tabs(Dock::Primary) && self.terminal.want.is_empty();

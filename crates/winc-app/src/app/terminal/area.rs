@@ -253,7 +253,7 @@ impl App {
     ///
     /// 新终端排进待建的队列，辅助进程建好后从面板的栏移到编辑区（见 `App::sync_terminal`）。
     pub(in crate::app) fn new_editor_terminal(&mut self, shell: Option<String>) {
-        if !self.terminal_enabled() {
+        if self.terminal_layout_fixed() || !self.terminal_enabled() {
             return;
         }
         if self.terminal.crashed {
@@ -283,6 +283,9 @@ impl App {
 
     /// 把面板标签 `id` 放进指定编辑器窗格或边缘拆分目标，不发送关闭或新建 shell 的消息。
     pub(in crate::app) fn move_terminal_tab_to_editor(&mut self, id: u16, drop: TabDrop) {
+        if self.terminal_layout_fixed() {
+            return;
+        }
         let Some(from) = self
             .terminal
             .group_of(id)
@@ -462,7 +465,7 @@ impl App {
 
     /// 面板终端拖入编辑器的目标，与文件标签使用相同的边缘拆分和标签插入位置。
     pub(crate) fn terminal_editor_drop(&self) -> Option<(TabDrop, Rect)> {
-        if !self.terminal_tab_dragged_out() {
+        if self.terminal_layout_fixed() || !self.terminal_tab_dragged_out() {
             return None;
         }
         let (x, y) = self.pointer.mouse;

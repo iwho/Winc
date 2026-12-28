@@ -17,6 +17,13 @@ editor or Agent. Switching modes never closes tabs or terminates the helper.
 Opening again focuses the retained dock; cwd is used only when creating its
 first tab. Classic Winc layout remains on its existing path.
 
+Shell-owned docks have fixed layout. Native headers hide move-to-editor,
+maximize and position controls; command and context-menu entries are disabled.
+The underlying layout methods also reject those operations, including terminal
+tab drops into the editor or another dock, before moving sessions or saving
+configuration. Creating editor terminals is unavailable in this shell layout.
+Splits and tab ordering within the primary dock remain available.
+
 Validation covers status-button dispatch, sidebar modes and geometry, native
 host actions, cwd, focus and helper-backed process survival across hiding.
 

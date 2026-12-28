@@ -1292,6 +1292,23 @@ impl App {
 
         self.add_plugin_menu(&target, &mut entries);
 
+        fn disable_fixed_terminal_layout(app: &App, entries: &mut [MenuEntry]) {
+            for entry in entries {
+                match entry {
+                    MenuEntry::Item(command, enabled) | MenuEntry::Alternate(command, enabled)
+                        if app.terminal_layout_command_unavailable(*command) =>
+                    {
+                        *enabled = false;
+                    }
+                    MenuEntry::Submenu(_, entries) => disable_fixed_terminal_layout(app, entries),
+                    _ => {}
+                }
+            }
+        }
+        if self.terminal_layout_fixed() {
+            disable_fixed_terminal_layout(self, &mut entries);
+        }
+
         // 菜单上显示的快捷键按菜单弹出的位置取：文件树中取文件树的键位，编辑区中取编辑区的键位，
         // 编辑 Markdown 时取 Markdown 的键位（「粘贴为纯文本」只在这里有键）。
         let context = match &target {

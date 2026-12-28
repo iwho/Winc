@@ -454,6 +454,9 @@ impl App {
     /// 大小逐渐变化，shell 随尺寸更新重排，与拖动分隔条时相同。默认面板收起时打开并直接最大化。
     /// 最大化后编辑区和另一侧面板不可见，焦点放进目标面板。
     pub(in crate::app) fn toggle_terminal_maximized(&mut self) {
+        if self.terminal_layout_fixed() {
+            return;
+        }
         let dock = self.terminal_action_dock();
         if !self.terminal.dock(dock).open {
             self.terminal.primary.maximized = true;
@@ -488,6 +491,9 @@ impl App {
     ///
     /// 上一段过渡还没走完时（例如拖动时吸附又松开）从当前的位置往回走。
     pub(in crate::app) fn set_terminal_maximized(&mut self, dock: Dock, maximized: bool) {
+        if self.terminal_layout_fixed() {
+            return;
+        }
         if maximized {
             self.reveal_terminal_dock(dock);
         } else if self.focus == Focus::Debug {
@@ -515,6 +521,9 @@ impl App {
     /// 切换默认面板的位置（编辑区右边或下面），写回配置文件并重新排版（见
     /// [`Self::terminal_position_changed`]）。
     pub(in crate::app) fn toggle_terminal_position(&mut self) {
+        if self.terminal_layout_fixed() {
+            return;
+        }
         self.config.terminal_right = Some(!self.terminal_right());
         self.save_config();
         self.terminal_position_changed();

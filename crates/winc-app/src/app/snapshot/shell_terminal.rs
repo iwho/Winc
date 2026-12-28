@@ -1,5 +1,6 @@
 //! Native host contract for the ADE sidebar, including a real ConPTY smoke test.
 use super::*;
+use crate::app::input::context_menu::MenuEntry;
 use crate::shell::{FrameMeta, HostContext, ShellHost, ShellTerminalRequest, ShellToolsView};
 
 struct TerminalShell {
@@ -48,6 +49,162 @@ fn app(cwd: PathBuf) -> App {
         cwd,
     }));
     app
+}
+
+fn retained_app() -> App {
+    let mut app = app(PathBuf::from("G:/selected-worktree"));
+    app.config.terminal_enabled = Some(true);
+    app.terminal
+        .tabs
+        .push(crate::app::terminal::TermTab::new(7, app.terminal_size()));
+    app.toggle_terminal();
+    paint(&mut app);
+    app
+}
+
+fn assert_retained(app: &App, position: Option<bool>) {
+    assert_eq!(
+        app.terminal
+            .all_tabs()
+            .map(|tab| tab.id)
+            .collect::<Vec<_>>(),
+        [7]
+    );
+    assert_eq!(app.terminal.tab().unwrap().id, 7);
+    assert!(
+        app.terminal
+            .groups
+            .iter()
+            .all(|group| group.editor.is_none())
+    );
+    assert!(!app.editor.tabs().iter().any(|doc| doc.terminal));
+    assert_eq!(
+        app.terminal.group_dock(app.terminal.group_at),
+        crate::app::terminal::Dock::Primary
+    );
+    assert!(app.layout.terminal.w > 0.0);
+    assert!(!app.terminal.primary.maximized);
+    assert_eq!(app.config.terminal_right, position);
+    assert_eq!(
+        app.store.config_rev, 0,
+        "invalid actions must never save config"
+    );
+    assert!(app.terminal.want.is_empty());
+}
+
+#[test]
+fn shell_terminal_fixed_layout_header_and_action_entries_preserve_session_and_config() {
+    use crate::app::terminal::HeaderHit;
+    use winc_keymap::Action;
+    let mut app = retained_app();
+    let position = app.config.terminal_right;
+    for (_, hit) in &app.hits.terminal {
+        assert!(!matches!(
+            hit,
+            HeaderHit::Editor | HeaderHit::Maximize | HeaderHit::Position
+        ));
+    }
+    for action in [
+        Action::MoveTerminalToEditor,
+        Action::MoveTerminalToOtherDock,
+        Action::MaximizeTerminal,
+        Action::ToggleTerminalPosition,
+        Action::NewEditorTerminal,
+    ] {
+        assert!(!app.action_available(action));
+        assert!(!app.run_action(action));
+        assert_retained(&app, position);
+    }
+    // Header dispatch and settings also call these methods without action_available.
+    app.move_terminal_to_editor();
+    app.toggle_terminal_maximized();
+    app.toggle_terminal_position();
+    app.set_terminal_position(!app.terminal_right());
+    assert_retained(&app, position);
+}
+
+#[test]
+fn shell_terminal_fixed_layout_context_menu_entries_cannot_move_or_write_config() {
+    let mut app = retained_app();
+    let position = app.config.terminal_right;
+    let card = app.layout.terminal;
+    for command in [
+        MenuCommand::MoveTerminalToEditor,
+        MenuCommand::MoveTerminalToDock(!app.terminal_group_right()),
+        MenuCommand::TerminalMaximize,
+        MenuCommand::TerminalDock,
+    ] {
+        right_click(&mut app, (card.x + card.w / 2.0, card.y + card.h / 2.0));
+        let menu = app
+            .overlays
+            .context_menu
+            .as_ref()
+            .expect("native terminal menu");
+        assert!(
+            menu.entries.contains(&MenuEntry::Item(command, false)),
+            "{command:?}"
+        );
+        // Dispatch even a stale/enabled menu selection through the real command entry.
+        app.run_menu_command(command);
+        assert_retained(&app, position);
+    }
+}
+
+#[test]
+fn shell_terminal_fixed_layout_drag_and_low_level_moves_keep_visible_session() {
+    use crate::app::terminal::groups::GroupDrop;
+    use crate::app::terminal::{Dock, HeaderHit};
+    use crate::app::workspace::panes::TabDrop;
+    let mut app = retained_app();
+    let position = app.config.terminal_right;
+    let tab = app
+        .hits
+        .terminal
+        .iter()
+        .find_map(|(rect, hit)| matches!(hit, HeaderHit::Tab(0)).then_some(*rect))
+        .expect("native terminal tab");
+    app.on_mouse_move(tab.x + tab.w / 2.0, tab.y + tab.h / 2.0);
+    app.on_mouse_down(MouseButton::Left);
+    app.on_mouse_move(300.0, 300.0);
+    assert!(app.terminal_tab_dragged_out());
+    assert!(app.terminal_editor_drop().is_none());
+    app.on_mouse_up(MouseButton::Left);
+    assert_retained(&app, position);
+    app.move_terminal_tab_to_editor(
+        7,
+        TabDrop::Into {
+            pane: app.editor.panes.focused,
+            at: None,
+        },
+    );
+    app.move_terminal_tab(7, GroupDrop::New(1, Dock::Other));
+    assert_retained(&app, position);
+    app.toggle_terminal();
+    app.toggle_terminal();
+    assert_retained(&app, position);
+}
+
+#[test]
+fn shell_terminal_classic_layout_keeps_header_and_editor_move_available() {
+    use crate::app::terminal::HeaderHit;
+    use winc_keymap::Action;
+    let mut app = blank_app(false);
+    app.config.terminal_enabled = Some(true);
+    app.terminal
+        .tabs
+        .push(crate::app::terminal::TermTab::new(7, app.terminal_size()));
+    app.terminal.primary.open = true;
+    app.relayout();
+    paint(&mut app);
+    for expected in [HeaderHit::Editor, HeaderHit::Maximize, HeaderHit::Position] {
+        assert!(app.hits.terminal.iter().any(|(_, hit)| *hit == expected));
+    }
+    app.focus = Focus::Terminal;
+    assert!(app.action_available(Action::MoveTerminalToEditor));
+    assert!(app.run_action(Action::MoveTerminalToEditor));
+    assert!(app.editor.active().unwrap().terminal);
+    assert_eq!(app.terminal.tab().unwrap().id, 7);
+    assert!(app.layout.editor.w > 0.0);
 }
 
 #[test]
