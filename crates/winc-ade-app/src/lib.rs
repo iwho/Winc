@@ -646,6 +646,7 @@ pub struct WincAdeShell {
     bot_panel_scroll: f32,
     bot_panel_focus: Option<String>,
     followed_bot_session: Option<(PathBuf, String, String)>,
+    recent_session_tabs: BTreeMap<SessionTabScope, SessionTabId>,
     bot_panel_max_scroll: f32,
     bot_panel_show_done: bool,
     bot_item_inline_action: Option<BotItemInlineAction>,
@@ -962,6 +963,7 @@ impl WincAdeShell {
             bot_panel_scroll: 0.0,
             bot_panel_focus: None,
             followed_bot_session: None,
+            recent_session_tabs: BTreeMap::new(),
             bot_panel_max_scroll: 0.0,
             bot_panel_show_done: false,
             bot_item_inline_action: None,
@@ -1470,7 +1472,57 @@ impl WincAdeShell {
         }
     }
 
+    fn remember_foreground_session(&mut self, live: &[ShellAgentSession]) {
+        if let Some(session) = live.iter().find(|s| s.active) {
+            self.remember_session_tab(
+                session.bot_id.as_deref(),
+                &session.worktree,
+                session.backend_key,
+                &session.id,
+            );
+        }
+    }
+
+    fn remember_session_tab(
+        &mut self,
+        bot_id: Option<&str>,
+        worktree: &Path,
+        backend_key: &str,
+        session_id: &str,
+    ) {
+        if session_id.is_empty() || session_id.starts_with("__pending__:") {
+            return;
+        }
+        self.recent_session_tabs.insert(
+            match bot_id {
+                Some(id) => SessionTabScope::Bot(id.to_owned()),
+                None => SessionTabScope::Worktree(worktree.to_path_buf()),
+            },
+            SessionTabId {
+                worktree: worktree.to_path_buf(),
+                backend_key: backend_key.to_owned(),
+                session_id: session_id.to_owned(),
+            },
+        );
+    }
+
+    fn preferred_session_in_scope<'a>(
+        &self,
+        scope: &SessionTabScope,
+        mut candidates: impl Iterator<Item = &'a ShellAgentSession> + Clone,
+    ) -> Option<&'a ShellAgentSession> {
+        let preferred = pick_preferred_session(candidates.clone())?;
+        if preferred.active {
+            return Some(preferred);
+        }
+        self.recent_session_tabs
+            .get(scope)
+            .and_then(|tab| candidates.find(|s| tab.matches(&s.worktree, s.backend_key, &s.id)))
+            .or(Some(preferred))
+    }
+
     fn sync_agent_tabs(&mut self, live: &[ShellAgentSession]) {
+        self.remember_foreground_session(live);
         let next = compute_next_saved_tabs(
             live,
             &self.saved_agent_tabs,
@@ -1838,6 +1890,8 @@ impl WincAdeShell {
     }
 
     fn handle_hit(&mut self, target: HitTarget, ctx: &mut HostContext<'_>) {
+        // Snapshot the outgoing selection before the host applies the click action.
+        self.remember_foreground_session(ctx.agent_sessions);
         let ordinary_path = match &target {
             HitTarget::SelectWorktree(_, path)
             | HitTarget::NewSessionInProject(path)
@@ -2111,7 +2165,8 @@ impl WincAdeShell {
                 self.bot_menu = None;
                 self.set_active_bot_id(Some(bot_id.clone()));
                 let sessions = self.build_display_sessions(ctx.agent_sessions);
-                if let Some(s) = pick_preferred_session(
+                if let Some(s) = self.preferred_session_in_scope(
+                    &SessionTabScope::Bot(bot_id.clone()),
                     sessions
                         .iter()
                         .filter(|s| s.bot_id.as_ref() == Some(&bot_id)),
@@ -2734,7 +2789,8 @@ impl WincAdeShell {
                 if sessions
                     .iter()
                     .any(|s| s.worktree == path && s.bot_id.is_some())
-                    && let Some(s) = pick_preferred_session(
+                    && let Some(s) = self.preferred_session_in_scope(
+                        &SessionTabScope::Worktree(path.clone()),
                         sessions
                             .iter()
                             .filter(|s| s.worktree == path && s.bot_id.is_none()),
@@ -2812,38 +2868,37 @@ impl WincAdeShell {
             } => {
                 self.wt_client_picker = None;
                 self.client_picker_open = false;
-                let bot_id = ctx
-                    .agent_sessions
-                    .iter()
-                    .find(|s| {
-                        s.worktree == worktree && s.backend_key == backend_key && s.id == session_id
-                    })
-                    .map(|s| s.bot_id.clone())
-                    .or_else(|| {
-                        self.saved_agent_tabs
-                            .iter()
-                            .find(|s| {
-                                s.worktree == worktree
-                                    && s.backend.key() == backend_key
-                                    && s.session_id == session_id
-                            })
-                            .map(|s| s.bot_id.clone())
-                    })
-                    .flatten();
+                let live_tab = ctx.agent_sessions.iter().find(|s| {
+                    s.worktree == worktree && s.backend_key == backend_key && s.id == session_id
+                });
+                let tab_bot = live_tab.map(|s| s.bot_id.clone()).or_else(|| {
+                    self.saved_agent_tabs
+                        .iter()
+                        .find(|s| {
+                            s.worktree == worktree
+                                && s.backend.key() == backend_key
+                                && s.session_id == session_id
+                        })
+                        .map(|s| s.bot_id.clone())
+                });
+                let bot_id = tab_bot.as_ref().and_then(|id| id.as_deref());
                 if bot_id.is_none() && self.is_bot_home(&worktree) {
                     ctx.actions
                         .notices
                         .push("Bot Home 的旧会话缺少 Bot 身份，请从 Bot 入口新建会话".to_owned());
                     return;
                 }
-                self.set_active_bot_id(bot_id);
+                if tab_bot.is_some() {
+                    self.remember_session_tab(bot_id, &worktree, &backend_key, &session_id);
+                }
+                self.set_active_bot_id(tab_bot.flatten());
                 self.selected_worktree = Some(worktree.clone());
                 self.temp_wt_last_interaction
                     .insert(worktree.clone(), now_secs());
                 self.view = MainView::Session;
                 self.focus = FocusTarget::None;
                 self.exit_review_or_editor(ctx);
-                if !self.restored_worktrees.contains(&worktree) {
+                if live_tab.is_none() && !self.restored_worktrees.contains(&worktree) {
                     for tab in &mut self.saved_agent_tabs {
                         if tab.worktree == worktree {
                             tab.active =
@@ -2873,6 +2928,8 @@ impl WincAdeShell {
                 backend_key,
                 session_id,
             } => {
+                self.recent_session_tabs
+                    .retain(|_, tab| !tab.matches(&worktree, &backend_key, &session_id));
                 let prev_len = self.saved_agent_tabs.len();
                 self.saved_agent_tabs.retain(|t| {
                     !(t.worktree == worktree
@@ -4376,6 +4433,26 @@ struct TempWorktreeMeta {
     from_bot: Option<String>,
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum SessionTabScope {
+    Bot(String),
+    Worktree(PathBuf),
+}
+
+struct SessionTabId {
+    worktree: PathBuf,
+    backend_key: String,
+    session_id: String,
+}
+
+impl SessionTabId {
+    fn matches(&self, worktree: &Path, backend_key: &str, session_id: &str) -> bool {
+        self.worktree == worktree
+            && self.backend_key == backend_key
+            && self.session_id == session_id
+    }
+}
+
 struct DispatchSourceTab {
     bot_id: String,
     worktree: PathBuf,
@@ -5008,6 +5085,14 @@ mod tests {
         shell: &mut WincAdeShell,
         callback: impl FnOnce(&mut WincAdeShell, &mut HostContext<'_>),
     ) -> Option<ShellAgentAction> {
+        shell_action_with_sessions(shell, &[], callback)
+    }
+
+    fn shell_action_with_sessions(
+        shell: &mut WincAdeShell,
+        sessions: &[ShellAgentSession],
+        callback: impl FnOnce(&mut WincAdeShell, &mut HostContext<'_>),
+    ) -> Option<ShellAgentAction> {
         struct Clipboard;
         impl winc_app::shell::ShellClipboard for Clipboard {
             fn get_text(&mut self) -> Option<String> {
@@ -5026,7 +5111,7 @@ mod tests {
                 palette: &winc_theme::DARK,
                 fonts: Default::default(),
                 clipboard: &mut clipboard,
-                agent_sessions: &[],
+                agent_sessions: sessions,
                 agent_client_order: &[],
                 agent_quotas: &[],
                 editor_lock: None,
@@ -5811,6 +5896,122 @@ mod tests {
             completed_at: None,
             order,
         }
+    }
+
+    #[test]
+    fn navigation_remembers_each_selection_when_bots_and_worktree_share_a_path() {
+        let mut shell = sync_test_shell();
+        let path = PathBuf::from("/shared-worktree");
+        let mut sessions = [
+            sample_session(&path, None, "worktree-old", true, true, 1),
+            sample_session(&path, None, "worktree-new", false, false, 2),
+            sample_session(&path, Some("a"), "a-old", false, false, 3),
+            sample_session(&path, Some("a"), "a-new", false, false, 4),
+            sample_session(&path, Some("b"), "b-old", false, false, 5),
+            sample_session(&path, Some("b"), "b-new", false, false, 6),
+        ]
+        .to_vec();
+        let select = |id: &str| HitTarget::SelectAgentSession {
+            worktree: path.clone(),
+            backend_key: "codex".into(),
+            session_id: id.into(),
+        };
+        let open_bot = |id: &str| HitTarget::OpenBot(id.into());
+        let open_worktree = || HitTarget::SelectWorktree(path.clone(), path.clone());
+        for (hit, expected) in [
+            (select("a-old"), "a-old"),
+            (open_worktree(), "worktree-old"),
+            (open_bot("a"), "a-old"),
+            (select("b-old"), "b-old"),
+            (open_bot("a"), "a-old"),
+            (open_bot("b"), "b-old"),
+            (open_worktree(), "worktree-old"),
+        ] {
+            let action = shell_action_with_sessions(&mut shell, &sessions, |shell, ctx| {
+                shell.handle_hit(hit, ctx)
+            });
+            assert!(
+                matches!(&action, Some(ShellAgentAction::OpenSession {
+                    path: opened_path, backend_key, session_id,
+                }) if opened_path == &path && backend_key == "codex" && session_id == expected),
+                "expected to open {expected}, got {action:?}",
+            );
+            // The host exposes only one selected tab for this path.
+            for session in &mut sessions {
+                session.active = session.id == expected;
+                session.selected_in_worktree = session.active;
+            }
+            shell.sync_agent_tabs(&sessions);
+        }
+
+        let close = HitTarget::CloseAgentSession {
+            worktree: path.clone(),
+            backend_key: "codex".into(),
+            session_id: "a-old".into(),
+        };
+        assert!(matches!(
+            shell_action_with_sessions(&mut shell, &sessions, |shell, ctx| {
+                shell.handle_hit(close, ctx)
+            }),
+            Some(ShellAgentAction::CloseSession { session_id, .. }) if session_id == "a-old"
+        ));
+        sessions.retain(|s| s.id != "a-old");
+        assert!(matches!(
+            shell_action_with_sessions(&mut shell, &sessions, |shell, ctx| {
+                shell.handle_hit(open_bot("a"), ctx)
+            }),
+            Some(ShellAgentAction::OpenSession { session_id, .. }) if session_id == "a-new"
+        ));
+
+        let dispatch_worktree = PathBuf::from("/dispatch-worktree");
+        shell.dispatch_source_tabs.insert(
+            dispatch_worktree.clone(),
+            DispatchSourceTab {
+                bot_id: "b".into(),
+                worktree: path,
+                backend_key: "codex".into(),
+                session_id: "b-new".into(),
+            },
+        );
+        assert!(matches!(
+            shell_action_with_sessions(&mut shell, &sessions, |shell, ctx| {
+                shell.handle_hit(HitTarget::OpenDispatchBot {
+                    bot_id: "b".into(),
+                    worktree: dispatch_worktree,
+                }, ctx)
+            }),
+            Some(ShellAgentAction::OpenSession { session_id, .. }) if session_id == "b-new"
+        ));
+    }
+
+    #[test]
+    fn bot_navigation_selects_the_saved_tab_when_the_path_needs_restoring() {
+        let mut shell = sync_test_shell();
+        let path = PathBuf::from("/unvisited-worktree");
+        let saved = [
+            sample_session(&path, Some("a"), "a-old", false, true, 1),
+            sample_session(&path, Some("a"), "a-new", false, false, 2),
+            sample_session(&path, Some("b"), "b-new", false, false, 3),
+            sample_session(&path, None, "ordinary", false, false, 4),
+        ];
+        shell.saved_agent_tabs =
+            compute_next_saved_tabs(&saved, &[], &mut BTreeSet::new(), &mut BTreeSet::new());
+
+        let action = hit_action(&mut shell, HitTarget::OpenBot("a".into()));
+        let Some(ShellAgentAction::RestoreTabs {
+            path: opened_path,
+            tabs,
+        }) = action
+        else {
+            panic!("expected to restore tabs, got {action:?}");
+        };
+        assert_eq!(opened_path, path);
+        assert_eq!(tabs.len(), saved.len());
+        let active: Vec<_> = tabs.iter().filter(|tab| tab.active).collect();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].bot_id.as_deref(), Some("a"));
+        assert_eq!(active[0].backend_key, "codex");
+        assert_eq!(active[0].session_id, "a-old");
     }
 
     #[test]
