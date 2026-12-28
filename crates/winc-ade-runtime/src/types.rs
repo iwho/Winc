@@ -777,6 +777,10 @@ pub struct BotItemRecord {
 /// 界面可即时拉取的只读运行时快照。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RuntimeSnapshot {
+    /// Machine-local schedule cursors.
+    pub schedule_runs: BTreeMap<String, crate::schedule::ScheduleRunState>,
+    /// Independent schedule execution history.
+    pub schedule_history: Vec<crate::schedule::ScheduleRunRecord>,
     /// 已登记项目列表。
     pub projects: Vec<ProjectRecord>,
     /// 按仓库主目录索引的 Worktree 列表缓存。
@@ -812,6 +816,29 @@ pub struct RuntimeSnapshot {
 /// 界面向运行时投递的命令。
 #[derive(Debug, Clone)]
 pub enum RuntimeCommand {
+    /// Execute a schedule immediately without consuming its timer slot.
+    RunScheduleNow {
+        /// Owning Bot.
+        bot_id: String,
+        /// Schedule definition.
+        schedule_id: String,
+    },
+    /// Atomically toggle a schedule definition.
+    ToggleScheduleEnabled {
+        /// Owning Bot.
+        bot_id: String,
+        /// Schedule definition.
+        schedule_id: String,
+    },
+    /// Remove a definition while retaining history.
+    DeleteSchedule {
+        /// Owning Bot.
+        bot_id: String,
+        /// Schedule definition.
+        schedule_id: String,
+    },
+    /// Reload all schedule definitions.
+    ReloadSchedules,
     /// 空操作占位，用于验证命令通道链路。
     Ping,
     /// 登记或更新项目。
@@ -1010,6 +1037,10 @@ pub enum RuntimeCommand {
 /// 运行时向界面发送的统一事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeEvent {
+    /// A durable schedule run changed.
+    ScheduleRunUpdated(crate::schedule::ScheduleRunRecord),
+    /// Schedule definitions were reloaded or modified.
+    SchedulesChanged,
     /// 运行时状态已更新，界面应拉取最新快照并重绘。
     StateChanged,
     /// `Ping` 的回执。

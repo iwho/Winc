@@ -280,6 +280,19 @@ impl DaemonServer {
         discovery_path: Option<PathBuf>,
         factory: Arc<dyn ProviderFactory>,
     ) -> io::Result<Self> {
+        if let Some(path) = &discovery_path
+            && let Ok(existing) = read_discovery(path)
+            && TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], existing.port)),
+                Duration::from_millis(300),
+            )
+            .is_ok()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "another winc-aded instance is already running",
+            ));
+        }
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
@@ -1883,7 +1896,11 @@ fn parse_bot_cli_args(args: &[String]) -> Result<BotCliAction, String> {
             let mut i = 0usize;
             while i < rest.len() {
                 match rest[i].as_str() {
-                    "--discovery" => set_once(&mut discovery, "--discovery", next_val(&mut i, "--discovery")?)?,
+                    "--discovery" => set_once(
+                        &mut discovery,
+                        "--discovery",
+                        next_val(&mut i, "--discovery")?,
+                    )?,
                     "--help" | "-h" => return Ok(BotCliAction::Help),
                     other => return Err(format!("unknown bot list argument: {other}")),
                 }
@@ -1899,7 +1916,11 @@ fn parse_bot_cli_args(args: &[String]) -> Result<BotCliAction, String> {
             let mut i = 0usize;
             while i < rest.len() {
                 match rest[i].as_str() {
-                    "--discovery" => set_once(&mut discovery, "--discovery", next_val(&mut i, "--discovery")?)?,
+                    "--discovery" => set_once(
+                        &mut discovery,
+                        "--discovery",
+                        next_val(&mut i, "--discovery")?,
+                    )?,
                     "--help" | "-h" => return Ok(BotCliAction::Help),
                     flag if flag.starts_with('-') => {
                         return Err(format!("unknown bot get argument: {flag}"));
@@ -1934,14 +1955,28 @@ fn parse_bot_cli_args(args: &[String]) -> Result<BotCliAction, String> {
             while i < rest.len() {
                 match rest[i].as_str() {
                     "--name" => set_once(&mut name, "--name", next_val(&mut i, "--name")?)?,
-                    "--backend" => set_once(&mut backend, "--backend", next_val(&mut i, "--backend")?)?,
-                    "--workspace" => set_once(&mut workspace, "--workspace", next_val(&mut i, "--workspace")?)?,
+                    "--backend" => {
+                        set_once(&mut backend, "--backend", next_val(&mut i, "--backend")?)?
+                    }
+                    "--workspace" => set_once(
+                        &mut workspace,
+                        "--workspace",
+                        next_val(&mut i, "--workspace")?,
+                    )?,
                     "--prompt" => set_once(&mut prompt, "--prompt", next_val(&mut i, "--prompt")?)?,
-                    "--prompt-file" => set_once(&mut prompt_file, "--prompt-file", next_val(&mut i, "--prompt-file")?)?,
+                    "--prompt-file" => set_once(
+                        &mut prompt_file,
+                        "--prompt-file",
+                        next_val(&mut i, "--prompt-file")?,
+                    )?,
                     "--avatar" => set_once(&mut avatar, "--avatar", next_val(&mut i, "--avatar")?)?,
                     "--color" => set_once(&mut color, "--color", next_val(&mut i, "--color")?)?,
                     "--memory" => set_once(&mut memory, "--memory", next_val(&mut i, "--memory")?)?,
-                    "--discovery" => set_once(&mut discovery, "--discovery", next_val(&mut i, "--discovery")?)?,
+                    "--discovery" => set_once(
+                        &mut discovery,
+                        "--discovery",
+                        next_val(&mut i, "--discovery")?,
+                    )?,
                     "--help" | "-h" => return Ok(BotCliAction::Help),
                     other => return Err(format!("unknown bot create argument: {other}")),
                 }
@@ -2011,18 +2046,32 @@ fn parse_bot_cli_args(args: &[String]) -> Result<BotCliAction, String> {
             while i < rest.len() {
                 match rest[i].as_str() {
                     "--name" => set_once(&mut name, "--name", next_val(&mut i, "--name")?)?,
-                    "--backend" => set_once(&mut backend, "--backend", next_val(&mut i, "--backend")?)?,
-                    "--workspace" => set_once(&mut workspace, "--workspace", next_val(&mut i, "--workspace")?)?,
+                    "--backend" => {
+                        set_once(&mut backend, "--backend", next_val(&mut i, "--backend")?)?
+                    }
+                    "--workspace" => set_once(
+                        &mut workspace,
+                        "--workspace",
+                        next_val(&mut i, "--workspace")?,
+                    )?,
                     "--clear-workspace" => clear_workspace = true,
                     "--prompt" => set_once(&mut prompt, "--prompt", next_val(&mut i, "--prompt")?)?,
-                    "--prompt-file" => set_once(&mut prompt_file, "--prompt-file", next_val(&mut i, "--prompt-file")?)?,
+                    "--prompt-file" => set_once(
+                        &mut prompt_file,
+                        "--prompt-file",
+                        next_val(&mut i, "--prompt-file")?,
+                    )?,
                     "--clear-prompt" => clear_prompt = true,
                     "--avatar" => set_once(&mut avatar, "--avatar", next_val(&mut i, "--avatar")?)?,
                     "--clear-avatar" => clear_avatar = true,
                     "--color" => set_once(&mut color, "--color", next_val(&mut i, "--color")?)?,
                     "--clear-color" => clear_color = true,
                     "--memory" => set_once(&mut memory, "--memory", next_val(&mut i, "--memory")?)?,
-                    "--discovery" => set_once(&mut discovery, "--discovery", next_val(&mut i, "--discovery")?)?,
+                    "--discovery" => set_once(
+                        &mut discovery,
+                        "--discovery",
+                        next_val(&mut i, "--discovery")?,
+                    )?,
                     "--help" | "-h" => return Ok(BotCliAction::Help),
                     flag if flag.starts_with('-') => {
                         return Err(format!("unknown bot update argument: {flag}"));
@@ -3600,5 +3649,46 @@ mod tests {
 
         drop(handle);
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn daemon_bind_rejects_live_discovery_and_replaces_stale_record() {
+        let dir = temp_dir("duplicate-bind");
+        let path = dir.join("winc-aded.json");
+        // A closed local listener supplies an unreachable stale port.
+        let stale = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = stale.local_addr().unwrap().port();
+        drop(stale);
+        write_discovery_atomic(
+            &path,
+            &DiscoveryRecord {
+                version: DISCOVERY_VERSION,
+                port,
+                token: "stale".into(),
+                pid: u32::MAX,
+            },
+        )
+        .unwrap();
+        let server = DaemonServer::bind(
+            RuntimeConfig::default(),
+            Some(path.clone()),
+            Arc::new(DefaultProviderFactory),
+        )
+        .unwrap();
+        let before = fs::read(&path).unwrap();
+        let duplicate = DaemonServer::bind(
+            RuntimeConfig::default(),
+            Some(path.clone()),
+            Arc::new(DefaultProviderFactory),
+        );
+        assert!(
+            matches!(duplicate, Err(ref err) if err.kind() == io::ErrorKind::AlreadyExists && err.to_string().contains("another winc-aded"))
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let handle = server.spawn().unwrap();
+        let mut client = IpcTransport::connect_from_discovery(&path, || {}).unwrap();
+        client.send(RuntimeCommand::Shutdown).unwrap();
+        drop(client);
+        drop(handle);
+        let _ = fs::remove_dir_all(dir);
     }
 }

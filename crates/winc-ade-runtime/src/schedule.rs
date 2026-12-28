@@ -47,6 +47,105 @@ pub struct ScheduleRunState {
     pub next_run_at: Option<u64>,
 }
 
+/// Maximum retained completed schedule runs (active runs are preserved).
+pub const MAX_SCHEDULE_HISTORY: usize = 200;
+/// Grace period in seconds for a missed occurrence using Skip.
+pub const SCHEDULE_MISSED_GRACE_SECS: u64 = 120;
+
+/// Origin of a schedule execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleTriggerKind {
+    /// Timer occurrence.
+    Scheduled,
+    /// Explicit user request.
+    Manual,
+}
+/// Lifecycle of an independent schedule run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleRunStatus {
+    /// Provider execution is active.
+    Running,
+    /// Provider completed successfully.
+    Succeeded,
+    /// Execution failed or was interrupted.
+    Failed,
+    /// A previous execution is still active.
+    SkippedBusy,
+}
+impl ScheduleRunStatus {
+    /// Stable persistence and protocol spelling.
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::SkippedBusy => "skipped_busy",
+        }
+    }
+}
+/// Durable execution history, independent of the schedule definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleRunRecord {
+    /// Unique runtime identifier.
+    pub id: String,
+    /// Owning Bot identifier.
+    pub bot_id: String,
+    /// Definition identifier.
+    pub schedule_id: String,
+    /// Title captured at execution time.
+    pub schedule_title: String,
+    /// Trigger origin.
+    pub trigger: ScheduleTriggerKind,
+    /// Execution lifecycle.
+    pub status: ScheduleRunStatus,
+    /// Unix start time in seconds.
+    pub started_at: u64,
+    /// Unix completion time in seconds.
+    pub finished_at: Option<u64>,
+    /// Associated structured provider session.
+    pub session_id: Option<String>,
+    /// Human-readable outcome.
+    pub summary: Option<String>,
+    /// Machine-readable failure code.
+    pub error_code: Option<String>,
+}
+
+/// Schedule definitions paired with their next occurrence after selection.
+pub type ScheduleOccurrences = Vec<(ScheduleRecord, u64)>;
+
+/// Select executable and skipped occurrences separately, advancing both beyond now.
+pub fn select_due_schedules(
+    bot_id: &str,
+    schedules: &[ScheduleRecord],
+    runs: &BTreeMap<String, ScheduleRunState>,
+    now: u64,
+) -> (ScheduleOccurrences, ScheduleOccurrences) {
+    let mut due = Vec::new();
+    let mut skipped = Vec::new();
+    for s in schedules.iter().filter(|s| s.enabled) {
+        let Some(at) = runs
+            .get(&schedule_run_key(bot_id, &s.id))
+            .and_then(|r| r.next_run_at)
+        else {
+            continue;
+        };
+        if at > now {
+            continue;
+        }
+        let Some(next) = next_run_after(&s.expr, now) else {
+            continue;
+        };
+        if s.missed_policy == MissedRunPolicy::Skip
+            && now.saturating_sub(at) > SCHEDULE_MISSED_GRACE_SECS
+        {
+            skipped.push((s.clone(), next));
+        } else {
+            due.push((s.clone(), next));
+        }
+    }
+    (due, skipped)
+}
+
 /// Read at most 1 MiB; missing, oversized or malformed documents are empty.
 pub fn load_bot_schedules(home_dir: &Path) -> Vec<ScheduleRecord> {
     let read = || -> Option<Vec<ScheduleRecord>> {
@@ -460,12 +559,11 @@ pub fn format_schedule_cadence(expr: &str) -> String {
         if let (Some(m), Some(h)) = (number(p[0]), number(p[1])) {
             return format!("每天 {h:02}:{m:02}");
         }
-        if p[1] == "*" {
-            if let Some(n) = p[0].strip_prefix("*/").and_then(number) {
-                if n <= 60 {
-                    return format!("每 {n} 分钟");
-                }
-            }
+        if p[1] == "*"
+            && let Some(n) = p[0].strip_prefix("*/").and_then(number)
+            && n <= 60
+        {
+            return format!("每 {n} 分钟");
         }
     }
     expr.to_owned()
@@ -845,5 +943,39 @@ mod tests {
                 .schedule_runs
                 .is_empty()
         );
+    }
+}
+
+#[cfg(test)]
+mod due_policy_tests {
+    use super::*;
+    #[test]
+    fn skipped_missed_occurrences_advance_and_run_once_coalesces() {
+        let mut schedule = ScheduleRecord {
+            id: "s".into(),
+            title: "t".into(),
+            prompt: "p".into(),
+            expr: "@every 1m".into(),
+            enabled: true,
+            missed_policy: MissedRunPolicy::Skip,
+        };
+        let runs = BTreeMap::from([(
+            schedule_run_key("b", "s"),
+            ScheduleRunState {
+                next_run_at: Some(100),
+                ..Default::default()
+            },
+        )]);
+        for now in [100, 220, 221, 10000] {
+            let (due, skipped) = select_due_schedules("b", &[schedule.clone()], &runs, now);
+            assert_eq!(due.len(), usize::from(now <= 220));
+            assert_eq!(skipped.len(), usize::from(now > 220));
+            assert!(due.iter().chain(&skipped).all(|(_, next)| *next > now));
+        }
+        schedule.missed_policy = MissedRunPolicy::RunOnce;
+        let (due, skipped) = select_due_schedules("b", &[schedule], &runs, 10000);
+        assert_eq!(due.len(), 1);
+        assert!(due[0].1 > 10000);
+        assert!(skipped.is_empty());
     }
 }

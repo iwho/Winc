@@ -15,6 +15,8 @@ use winc_agent::{
     ItemKind, TurnKey, TurnStatus,
 };
 
+use crate::bot_home::{self, BotHomePaths};
+use crate::schedule::*;
 use crate::store::{PersistedState, default_name, load_state, save_state};
 use crate::types::{
     BotItemRecord, BotItemRequest, BotItemStatus, BotItemVerdict, DispatchRecord, DispatchRequest,
@@ -278,6 +280,8 @@ struct Engine {
     wake: Arc<dyn Fn() + Send + Sync>,
     state: PersistedState,
     conns: HashMap<String, SessionConn>,
+    schedule_cache: BTreeMap<String, Vec<ScheduleRecord>>,
+    schedule_next_check: Instant,
     worktrees: BTreeMap<PathBuf, Vec<WorktreeRecord>>,
     worktree_watches: BTreeMap<PathBuf, (PathBuf, Option<SystemTime>)>,
     transcripts: BTreeMap<String, Vec<TranscriptEntry>>,
@@ -311,10 +315,29 @@ impl Engine {
             },
             None => PersistedState::default(),
         };
+        let original_runs = state.schedule_runs.clone();
+        let original_history = state.schedule_history.clone();
         normalize_projects_and_worktrees(&mut state);
         let next_id = next_id_from_state(&state);
 
-        let engine = Self {
+        let now = now_secs();
+        for run in state
+            .schedule_history
+            .iter_mut()
+            .filter(|r| r.status == ScheduleRunStatus::Running)
+        {
+            run.status = ScheduleRunStatus::Failed;
+            run.finished_at = Some(now);
+            run.error_code = Some("interrupted".into());
+            run.summary = Some("进程重启中断".into());
+            if let Some(cursor) = state
+                .schedule_runs
+                .get_mut(&schedule_run_key(&run.bot_id, &run.schedule_id))
+            {
+                cursor.last_status = Some("failed".into());
+            }
+        }
+        let mut engine = Self {
             config,
             factory,
             self_tx,
@@ -324,6 +347,8 @@ impl Engine {
             wake,
             state,
             conns: HashMap::new(),
+            schedule_cache: BTreeMap::new(),
+            schedule_next_check: Instant::now() + Duration::from_secs(15),
             worktrees: BTreeMap::new(),
             worktree_watches: BTreeMap::new(),
             transcripts: BTreeMap::new(),
@@ -335,6 +360,14 @@ impl Engine {
             next_id,
             dirty: false,
         };
+        engine.reload_schedules(now);
+        engine.trim_schedule_history();
+        if startup_err.is_none()
+            && (engine.state.schedule_runs != original_runs
+                || engine.state.schedule_history != original_history)
+        {
+            engine.persist();
+        }
         engine.publish_snapshot();
         if let Some(err) = startup_err {
             engine.emit(RuntimeEvent::Error(err));
@@ -346,6 +379,14 @@ impl Engine {
         let interval = Duration::from_secs(2);
         let mut next_check = Instant::now() + interval;
         loop {
+            if Instant::now() >= self.schedule_next_check {
+                self.poll_schedules(now_secs());
+                self.schedule_next_check = Instant::now() + Duration::from_secs(15);
+                if self.dirty {
+                    self.dirty = false;
+                    self.persist();
+                }
+            }
             if Instant::now() >= next_check {
                 // 仅轮询 Git 登记目录，外部删除后工作区目录本身可能仍被占用。
                 let changed: Vec<_> = self
@@ -359,7 +400,11 @@ impl Engine {
                 }
                 next_check = Instant::now() + interval;
             }
-            let msg = match rx.recv_timeout(next_check.saturating_duration_since(Instant::now())) {
+            let msg = match rx.recv_timeout(
+                next_check
+                    .min(self.schedule_next_check)
+                    .saturating_duration_since(Instant::now()),
+            ) {
                 Ok(msg) => msg,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -385,6 +430,306 @@ impl Engine {
             self.dirty = false;
             self.persist();
         }
+    }
+
+    fn schedule_paths(&self, bot_id: &str) -> Option<BotHomePaths> {
+        let bot = self.state.bots.iter().find(|b| b.id == bot_id)?;
+        let root = bot_home::resolve_bots_root(self.state.ui.bots_root.as_deref());
+        Some(BotHomePaths::from_record(&root, bot))
+    }
+
+    fn reload_schedules(&mut self, now: u64) {
+        let mut cache = BTreeMap::new();
+        for bot in &self.state.bots {
+            let paths = self.schedule_paths(&bot.id).expect("known Bot");
+            let schedules = load_bot_schedules(&paths.home_dir);
+            for schedule in &schedules {
+                let run = self
+                    .state
+                    .schedule_runs
+                    .entry(schedule_run_key(&bot.id, &schedule.id))
+                    .or_default();
+                if !schedule.enabled {
+                    run.next_run_at = None;
+                } else if run.next_run_at.is_none() {
+                    run.next_run_at = next_run_after(&schedule.expr, now);
+                }
+            }
+            cache.insert(bot.id.clone(), schedules);
+        }
+        if cache != self.schedule_cache {
+            self.schedule_cache = cache;
+            self.emit(RuntimeEvent::SchedulesChanged);
+        }
+        self.mark_changed();
+    }
+
+    fn poll_schedules(&mut self, now: u64) {
+        self.reload_schedules(now);
+        let mut pending = Vec::new();
+        for (bot, schedules) in &self.schedule_cache {
+            let (due, skipped) =
+                select_due_schedules(bot, schedules, &self.state.schedule_runs, now);
+            for (s, next) in skipped {
+                if let Some(run) = self
+                    .state
+                    .schedule_runs
+                    .get_mut(&schedule_run_key(bot, &s.id))
+                {
+                    run.next_run_at = Some(next);
+                }
+            }
+            pending.extend(due.into_iter().map(|(s, next)| (bot.clone(), s, next)));
+        }
+        for (bot, schedule, next) in pending {
+            self.execute_schedule(
+                &bot,
+                schedule,
+                ScheduleTriggerKind::Scheduled,
+                now,
+                Some(next),
+            );
+        }
+        self.mark_changed();
+    }
+
+    fn edit_schedule(&mut self, bot_id: &str, schedule_id: &str, delete: bool) {
+        let Some(paths) = self.schedule_paths(bot_id) else {
+            self.emit(RuntimeEvent::Error(RuntimeError::InvalidArgument(
+                "Bot not found".into(),
+            )));
+            return;
+        };
+        let mut schedules = load_bot_schedules(&paths.home_dir);
+        let Some(index) = schedules.iter().position(|s| s.id == schedule_id) else {
+            self.emit(RuntimeEvent::Error(RuntimeError::InvalidArgument(
+                "schedule not found".into(),
+            )));
+            return;
+        };
+        if delete {
+            schedules.remove(index);
+        } else {
+            schedules[index].enabled = !schedules[index].enabled;
+        }
+        if let Err(err) = save_bot_schedules(&paths.home_dir, &schedules) {
+            self.emit(RuntimeEvent::Error(RuntimeError::Persistence(
+                err.to_string(),
+            )));
+            return;
+        }
+        let key = schedule_run_key(bot_id, schedule_id);
+        if delete {
+            self.state.schedule_runs.remove(&key);
+        } else {
+            let schedule = &schedules[index];
+            self.state.schedule_runs.entry(key).or_default().next_run_at = if schedule.enabled {
+                next_run_after(&schedule.expr, now_secs())
+            } else {
+                None
+            };
+        }
+        self.schedule_cache.insert(bot_id.to_owned(), schedules);
+        self.emit(RuntimeEvent::SchedulesChanged);
+        self.mark_changed();
+    }
+
+    fn trim_schedule_history(&mut self) {
+        while self.state.schedule_history.len() > MAX_SCHEDULE_HISTORY {
+            let Some(index) = self
+                .state
+                .schedule_history
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.status != ScheduleRunStatus::Running)
+                .min_by_key(|(_, r)| r.started_at)
+                .map(|(i, _)| i)
+            else {
+                break;
+            };
+            self.state.schedule_history.remove(index);
+        }
+    }
+
+    fn execute_schedule(
+        &mut self,
+        bot_id: &str,
+        schedule: ScheduleRecord,
+        trigger: ScheduleTriggerKind,
+        now: u64,
+        next_after_run: Option<u64>,
+    ) {
+        let Some(bot) = self.state.bots.iter().find(|b| b.id == bot_id).cloned() else {
+            return;
+        };
+        let paths = self.schedule_paths(bot_id).expect("known Bot");
+        let busy = self.state.schedule_history.iter().any(|r| {
+            r.bot_id == bot_id
+                && r.schedule_id == schedule.id
+                && r.status == ScheduleRunStatus::Running
+        });
+        let cursor = self
+            .state
+            .schedule_runs
+            .entry(schedule_run_key(bot_id, &schedule.id))
+            .or_default();
+        if trigger == ScheduleTriggerKind::Scheduled && schedule.enabled {
+            cursor.next_run_at = next_after_run;
+        }
+        cursor.last_run_at = Some(now);
+        cursor.last_status = Some(if busy { "skipped_busy" } else { "running" }.into());
+        let mut run = ScheduleRunRecord {
+            id: format!("sched-run-{}", self.alloc_id()),
+            bot_id: bot_id.into(),
+            schedule_id: schedule.id.clone(),
+            schedule_title: schedule.title.clone(),
+            trigger,
+            status: ScheduleRunStatus::Running,
+            started_at: now,
+            finished_at: None,
+            session_id: None,
+            summary: None,
+            error_code: None,
+        };
+        if busy {
+            run.status = ScheduleRunStatus::SkippedBusy;
+            run.finished_at = Some(now);
+            run.summary = Some("上一次执行仍在进行中，已跳过本次触发".into());
+            self.state.schedule_history.push(run.clone());
+            self.trim_schedule_history();
+            self.emit(RuntimeEvent::ScheduleRunUpdated(run));
+            self.mark_changed();
+            return;
+        }
+        // Persist the advanced cursor and active record before connecting to the provider.
+        let session_id = format!("session-{}", self.alloc_id());
+        run.session_id = Some(session_id.clone());
+        self.state.sessions.push(SessionRecord {
+            id: session_id.clone(),
+            backend: bot.backend,
+            provider_session_id: None,
+            project_root: paths.working_dir.clone(),
+            worktree_path: paths.working_dir.clone(),
+            title: format!("[计划] {}", schedule.title),
+            status: SessionStatus::Starting,
+            active_turn: None,
+            last_turn_status: None,
+            last_error: None,
+            pending_approvals: Vec::new(),
+            pending_elicitations: Vec::new(),
+            updated_at: now,
+        });
+        self.state.schedule_history.push(run.clone());
+        self.trim_schedule_history();
+        self.emit(RuntimeEvent::ScheduleRunUpdated(run));
+        self.mark_changed();
+        self.persist();
+        let context = bot_home::build_bot_context(
+            &paths,
+            &bot.system_prompt,
+            Some(&schedule.title),
+            bot.memory_enabled,
+        )
+        .unwrap_or_default();
+        let brief = if context.trim().is_empty() {
+            schedule.prompt
+        } else {
+            format!(
+                "## Bot context\n{context}\n\n## 计划：{}\n{}",
+                schedule.title, schedule.prompt
+            )
+        };
+        match self.connect_provider(bot.backend, paths.working_dir, &session_id) {
+            Ok(provider) => {
+                self.conns.insert(
+                    session_id.clone(),
+                    SessionConn {
+                        provider,
+                        pending_new_session: true,
+                        pending_open: true,
+                        pending_resume_id: None,
+                        pending_brief: Some(brief),
+                    },
+                );
+                self.drain_session(&session_id);
+            }
+            Err(err) => {
+                if let Some(s) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+                    s.status = SessionStatus::Disconnected;
+                    s.last_error = Some(err.to_string());
+                }
+                self.finish_schedule(
+                    &session_id,
+                    false,
+                    Some("connect_failed"),
+                    format!("连接失败：{err}"),
+                );
+            }
+        }
+        self.mark_changed();
+    }
+
+    fn finish_schedule(
+        &mut self,
+        session_id: &str,
+        success: bool,
+        code: Option<&str>,
+        summary: String,
+    ) -> bool {
+        let Some(run) = self.state.schedule_history.iter_mut().find(|r| {
+            r.status == ScheduleRunStatus::Running && r.session_id.as_deref() == Some(session_id)
+        }) else {
+            return false;
+        };
+        run.status = if success {
+            ScheduleRunStatus::Succeeded
+        } else {
+            ScheduleRunStatus::Failed
+        };
+        run.finished_at = Some(now_secs());
+        run.summary = Some(cap_text(&summary));
+        run.error_code = code.map(str::to_owned);
+        let updated = run.clone();
+        if let Some(session) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+            session.updated_at = now_secs();
+            session.active_turn = None;
+            if session.last_turn_status != Some(TurnStatus::Interrupted) {
+                session.last_turn_status = Some(if success {
+                    TurnStatus::Completed
+                } else {
+                    TurnStatus::Failed
+                });
+            }
+            if !success {
+                session.last_error = Some(summary.clone());
+                if !matches!(code, Some("turn_failed" | "interrupted")) {
+                    session.status = SessionStatus::Disconnected;
+                }
+            }
+        }
+        // A deleted definition must not be resurrected by a late provider event.
+        if let Some(cursor) = self
+            .state
+            .schedule_runs
+            .get_mut(&schedule_run_key(&updated.bot_id, &updated.schedule_id))
+        {
+            cursor.last_status = Some(updated.status.as_key().into());
+        }
+        self.push_inbox(
+            if success {
+                InboxKind::TurnCompleted
+            } else {
+                InboxKind::TurnFailed
+            },
+            session_id,
+            format!("[计划] {}", updated.schedule_title),
+            summary,
+            None,
+        );
+        self.trim_schedule_history();
+        self.emit(RuntimeEvent::ScheduleRunUpdated(updated));
+        self.mark_changed();
+        true
     }
 
     fn refresh_worktrees(&mut self, repo: PathBuf, background: bool) {
@@ -416,6 +761,16 @@ impl Engine {
     }
 
     fn shutdown_all(&mut self) {
+        let running: Vec<_> = self
+            .state
+            .schedule_history
+            .iter()
+            .filter(|r| r.status == ScheduleRunStatus::Running)
+            .filter_map(|r| r.session_id.clone())
+            .collect();
+        for id in running {
+            self.finish_schedule(&id, false, Some("shutdown"), "运行时关闭中断".into());
+        }
         self.conns.clear();
         for session in &mut self.state.sessions {
             session.status = SessionStatus::Idle;
@@ -431,6 +786,46 @@ impl Engine {
 
     fn handle_command(&mut self, cmd: RuntimeCommand) {
         match cmd {
+            RuntimeCommand::ReloadSchedules => {
+                self.reload_schedules(now_secs());
+                self.emit(RuntimeEvent::SchedulesChanged);
+                self.mark_changed();
+            }
+            RuntimeCommand::RunScheduleNow {
+                bot_id,
+                schedule_id,
+            } => {
+                if let Some(paths) = self.schedule_paths(&bot_id) {
+                    let schedules = load_bot_schedules(&paths.home_dir);
+                    let schedule = schedules.iter().find(|s| s.id == schedule_id).cloned();
+                    self.schedule_cache.insert(bot_id.clone(), schedules);
+                    if let Some(schedule) = schedule {
+                        self.execute_schedule(
+                            &bot_id,
+                            schedule,
+                            ScheduleTriggerKind::Manual,
+                            now_secs(),
+                            None,
+                        );
+                    } else {
+                        self.emit(RuntimeEvent::Error(RuntimeError::InvalidArgument(
+                            "schedule not found".into(),
+                        )));
+                    }
+                } else {
+                    self.emit(RuntimeEvent::Error(RuntimeError::InvalidArgument(
+                        "Bot not found".into(),
+                    )));
+                }
+            }
+            RuntimeCommand::ToggleScheduleEnabled {
+                bot_id,
+                schedule_id,
+            } => self.edit_schedule(&bot_id, &schedule_id, false),
+            RuntimeCommand::DeleteSchedule {
+                bot_id,
+                schedule_id,
+            } => self.edit_schedule(&bot_id, &schedule_id, true),
             RuntimeCommand::Ping => {
                 self.emit(RuntimeEvent::Pong);
             }
@@ -1113,6 +1508,13 @@ impl Engine {
             plan_mode,
         };
         if let Err(err) = conn.provider.submit(cmd) {
+            self.finish_schedule(
+                session_id,
+                false,
+                Some("send_failed"),
+                format!("下发失败：{err:?}"),
+            );
+            self.mark_changed();
             self.emit(RuntimeEvent::Error(RuntimeError::Provider(format!(
                 "{err:?}"
             ))));
@@ -1206,6 +1608,12 @@ impl Engine {
         self.elicitations.retain(|_, v| v.session_id != session_id);
         self.transcripts.remove(session_id);
         self.state.inbox.retain(|i| i.session_id != session_id);
+        self.finish_schedule(
+            session_id,
+            false,
+            Some("session_closed"),
+            "计划会话已关闭".into(),
+        );
 
         let Some(pos) = self.state.sessions.iter().position(|s| s.id == session_id) else {
             self.emit(RuntimeEvent::Error(RuntimeError::SessionNotFound(
@@ -1323,7 +1731,7 @@ impl Engine {
                 }
                 if let Some(s) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
                     s.provider_session_id = Some(info.id.clone());
-                    if !info.title.trim().is_empty() {
+                    if !s.title.starts_with("[计划] ") && !info.title.trim().is_empty() {
                         s.title = info.title;
                     }
                     s.status = SessionStatus::Ready;
@@ -1346,7 +1754,9 @@ impl Engine {
                 if let Some(title) = title.filter(|t| !t.trim().is_empty())
                     && let Some(s) = self.state.sessions.iter_mut().find(|s| s.id == session_id)
                 {
-                    s.title = title;
+                    if !s.title.starts_with("[计划] ") {
+                        s.title = title;
+                    }
                     s.updated_at = now;
                     return true;
                 }
@@ -1403,40 +1813,68 @@ impl Engine {
                         d.updated_at = now;
                         d.clone()
                     });
+                let schedule_session = self
+                    .state
+                    .schedule_history
+                    .iter()
+                    .any(|r| r.session_id.as_deref() == Some(session_id));
                 match status {
                     TurnStatus::Completed => {
-                        let detail = dispatch_update
-                            .as_ref()
-                            .map(|d| {
-                                let from = d.from_bot.as_deref().unwrap_or("Bot");
-                                format!("派工 {}（来自 {}）已完成，分支 {}", d.id, from, d.branch)
-                            })
-                            .unwrap_or_else(|| format!("Turn {} 已完成", key.turn));
-                        self.push_inbox(
-                            InboxKind::TurnCompleted,
-                            session_id,
-                            format!("已完成：{title}"),
-                            detail,
-                            None,
-                        );
+                        self.finish_schedule(session_id, true, None, format!("{title} 已完成"));
                     }
                     TurnStatus::Failed | TurnStatus::Interrupted => {
-                        let detail = dispatch_update
-                            .as_ref()
-                            .map(|d| {
-                                let from = d.from_bot.as_deref().unwrap_or("Bot");
-                                format!("派工 {}（来自 {}）失败：{status:?}", d.id, from)
-                            })
-                            .unwrap_or_else(|| format!("Turn {} 状态：{status:?}", key.turn));
-                        self.push_inbox(
-                            InboxKind::TurnFailed,
+                        self.finish_schedule(
                             session_id,
-                            format!("执行失败：{title}"),
-                            detail,
-                            None,
+                            false,
+                            Some(if status == TurnStatus::Interrupted {
+                                "interrupted"
+                            } else {
+                                "turn_failed"
+                            }),
+                            format!("{title} 执行失败：{status:?}"),
                         );
                     }
                     TurnStatus::Running => {}
+                }
+                if !schedule_session {
+                    match status {
+                        TurnStatus::Completed => {
+                            let detail = dispatch_update
+                                .as_ref()
+                                .map(|d| {
+                                    let from = d.from_bot.as_deref().unwrap_or("Bot");
+                                    format!(
+                                        "派工 {}（来自 {}）已完成，分支 {}",
+                                        d.id, from, d.branch
+                                    )
+                                })
+                                .unwrap_or_else(|| format!("Turn {} 已完成", key.turn));
+                            self.push_inbox(
+                                InboxKind::TurnCompleted,
+                                session_id,
+                                format!("已完成：{title}"),
+                                detail,
+                                None,
+                            );
+                        }
+                        TurnStatus::Failed | TurnStatus::Interrupted => {
+                            let detail = dispatch_update
+                                .as_ref()
+                                .map(|d| {
+                                    let from = d.from_bot.as_deref().unwrap_or("Bot");
+                                    format!("派工 {}（来自 {}）失败：{status:?}", d.id, from)
+                                })
+                                .unwrap_or_else(|| format!("Turn {} 状态：{status:?}", key.turn));
+                            self.push_inbox(
+                                InboxKind::TurnFailed,
+                                session_id,
+                                format!("执行失败：{title}"),
+                                detail,
+                                None,
+                            );
+                        }
+                        TurnStatus::Running => {}
+                    }
                 }
                 if let Some(updated) = dispatch_update {
                     self.emit(RuntimeEvent::DispatchUpdated(updated));
@@ -1612,7 +2050,12 @@ impl Engine {
                     s.updated_at = now;
                     changed = true;
                 }
-                if in_flight {
+                if in_flight
+                    || self.state.schedule_history.iter().any(|r| {
+                        r.status == ScheduleRunStatus::Running
+                            && r.session_id.as_deref() == Some(session_id)
+                    })
+                {
                     if let Some(conn) = self.conns.get_mut(session_id) {
                         conn.pending_brief = None;
                     }
@@ -1627,6 +2070,8 @@ impl Engine {
 
     /// 将该会话关联的未完结派工标记为失败，写入 Inbox 并广播；返回是否有派工被更新。
     fn fail_dispatch_for_session(&mut self, session_id: &str, reason: String) -> bool {
+        let schedule_changed =
+            self.finish_schedule(session_id, false, Some("provider_failed"), reason.clone());
         let now = now_secs();
         let Some(updated) = self
             .state
@@ -1643,7 +2088,7 @@ impl Engine {
                 d.clone()
             })
         else {
-            return false;
+            return schedule_changed;
         };
         self.push_inbox(
             InboxKind::TurnFailed,
@@ -1833,9 +2278,7 @@ impl Engine {
             sessions: Vec::new(),
             created_at: now_secs(),
         };
-        let bots_root = crate::bot_home::resolve_bots_root(
-            self.state.ui.bots_root.as_deref(),
-        );
+        let bots_root = crate::bot_home::resolve_bots_root(self.state.ui.bots_root.as_deref());
         if let Err(err) = crate::bot_home::ensure_bot_home(&bots_root, &rec) {
             self.emit(RuntimeEvent::Error(RuntimeError::Persistence(format!(
                 "failed to create bot home: {err}"
@@ -1898,9 +2341,7 @@ impl Engine {
         if let Some(mem) = req.memory_enabled {
             updated.memory_enabled = mem;
         }
-        let bots_root = crate::bot_home::resolve_bots_root(
-            self.state.ui.bots_root.as_deref(),
-        );
+        let bots_root = crate::bot_home::resolve_bots_root(self.state.ui.bots_root.as_deref());
         if let Err(err) = crate::bot_home::ensure_bot_home(&bots_root, &updated) {
             self.emit(RuntimeEvent::Error(RuntimeError::Persistence(format!(
                 "failed to sync bot home: {err}"
@@ -2069,6 +2510,8 @@ impl Engine {
 
     fn publish_snapshot(&self) {
         let snap = RuntimeSnapshot {
+            schedule_runs: self.state.schedule_runs.clone(),
+            schedule_history: self.state.schedule_history.clone(),
             projects: self.state.projects.clone(),
             worktrees: self.worktrees.clone(),
             visible_worktrees: self.state.visible_worktrees.clone(),
@@ -2272,7 +2715,21 @@ fn parse_prefixed_id(id: &str, prefix: &str) -> Option<u64> {
 }
 
 fn next_id_from_state(state: &PersistedState) -> u64 {
-    let mut max_id = 0u64;
+    let mut max_id = state
+        .schedule_history
+        .iter()
+        .filter_map(|r| parse_prefixed_id(&r.id, "sched-run-"))
+        .max()
+        .unwrap_or(0);
+    for run in &state.schedule_history {
+        if let Some(n) = run
+            .session_id
+            .as_deref()
+            .and_then(|id| parse_prefixed_id(id, "session-"))
+        {
+            max_id = max_id.max(n);
+        }
+    }
     for d in &state.dispatches {
         if let Some(n) = parse_prefixed_id(&d.id, "dispatch-") {
             max_id = max_id.max(n);
@@ -3688,5 +4145,587 @@ mod tests {
             .expect("codex snapshot");
         assert_eq!(codex.updated_at, 150);
         assert_eq!(codex.buckets[0].remaining_pct, 80.0);
+    }
+    struct ScheduleFixture {
+        engine: Engine,
+        dir: PathBuf,
+        submitted: Arc<Mutex<Vec<(PathBuf, String)>>>,
+        events: Receiver<RuntimeEvent>,
+    }
+    impl Drop for ScheduleFixture {
+        fn drop(&mut self) {
+            self.engine.conns.clear();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+    fn schedule_engine(
+        config: RuntimeConfig,
+        factory: Arc<dyn ProviderFactory>,
+    ) -> (Engine, Receiver<RuntimeEvent>) {
+        let (tx, _) = mpsc::channel();
+        let (events_tx, events) = mpsc::channel();
+        (
+            Engine::new(
+                config,
+                factory,
+                tx,
+                events_tx,
+                Arc::new(Mutex::new(Vec::new())),
+                Arc::new(Mutex::new(RuntimeSnapshot::default())),
+                Arc::new(|| {}),
+            ),
+            events,
+        )
+    }
+    fn schedule_fixture(host: bool) -> ScheduleFixture {
+        let dir = std::env::temp_dir().join(format!(
+            "winc-schedule-engine-{}-{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = PersistedState::default();
+        state.ui.bots_root = Some(dir.join("bots"));
+        state.bots.push(crate::types::BotRecord {
+            id: "bot-1".into(),
+            name: "Bot".into(),
+            avatar: None,
+            color: None,
+            backend: Backend::Codex,
+            workspace_dir: Some(dir.join("work")),
+            system_prompt: "role context from Bot".into(),
+            memory_enabled: false,
+            sessions: Vec::new(),
+            created_at: 1,
+        });
+        std::fs::create_dir_all(dir.join("work")).unwrap();
+        let paths =
+            BotHomePaths::from_record(state.ui.bots_root.as_deref().unwrap(), &state.bots[0]);
+        save_bot_schedules(
+            &paths.home_dir,
+            &[ScheduleRecord {
+                id: "s".into(),
+                title: "日报".into(),
+                prompt: "schedule prompt body".into(),
+                expr: "@every 1m".into(),
+                enabled: true,
+                missed_policy: MissedRunPolicy::RunOnce,
+            }],
+        )
+        .unwrap();
+        save_state(&dir.join("ade-state.json"), &state).unwrap();
+        let submitted = Arc::new(Mutex::new(Vec::new()));
+        let (engine, events) = schedule_engine(
+            RuntimeConfig {
+                state_path: Some(dir.join("ade-state.json")),
+                host_managed_dispatch: host,
+            },
+            Arc::new(MockFactory {
+                submitted: submitted.clone(),
+                controls: None,
+            }),
+        );
+        ScheduleFixture {
+            engine,
+            dir,
+            submitted,
+            events,
+        }
+    }
+    fn trigger_manual(engine: &mut Engine) {
+        engine.handle_command(RuntimeCommand::RunScheduleNow {
+            bot_id: "bot-1".into(),
+            schedule_id: "s".into(),
+        });
+    }
+    fn finish_test_run(engine: &mut Engine, session: &str, status: TurnStatus) {
+        engine.apply_agent_event(
+            session,
+            AgentEvent::TurnEnded(
+                TurnKey {
+                    session: "provider".into(),
+                    turn: "t-1".into(),
+                },
+                status,
+            ),
+        );
+    }
+
+    #[test]
+    fn schedules_execute_structured_protocol_in_both_host_modes_and_report_terminal_state() {
+        for host in [false, true] {
+            for status in [
+                TurnStatus::Completed,
+                TurnStatus::Failed,
+                TurnStatus::Interrupted,
+            ] {
+                let mut f = schedule_fixture(host);
+                let key = schedule_run_key("bot-1", "s");
+                let now = now_secs();
+                f.engine
+                    .state
+                    .schedule_runs
+                    .get_mut(&key)
+                    .unwrap()
+                    .next_run_at = Some(now - 1);
+                f.engine.poll_schedules(now);
+                assert_eq!(f.engine.state.sessions.len(), 1);
+                let sid = f.engine.state.sessions[0].id.clone();
+                f.engine.drain_session(&sid);
+                let submitted = f.submitted.lock().unwrap().clone();
+                assert_eq!(submitted[0].1, "NewSession");
+                assert_eq!(submitted[0].0, f.dir.join("work"));
+                assert!(submitted[1].1.starts_with("Send:"));
+                assert!(submitted[1].1.contains("role context from Bot"));
+                assert!(submitted[1].1.contains("schedule prompt body"));
+                assert_eq!(
+                    f.engine.state.schedule_history[0].status,
+                    ScheduleRunStatus::Running
+                );
+                assert_eq!(
+                    f.engine.state.schedule_runs[&key].last_status.as_deref(),
+                    Some("running")
+                );
+                assert!(f.engine.state.schedule_runs[&key].next_run_at.unwrap() > now);
+                let disk = load_state(&f.dir.join("ade-state.json")).unwrap();
+                assert_eq!(disk.schedule_history[0].status, ScheduleRunStatus::Running);
+                assert!(disk.schedule_runs[&key].next_run_at.unwrap() > now);
+                f.events.try_iter().for_each(drop);
+                finish_test_run(&mut f.engine, &sid, status);
+                let expected = if status == TurnStatus::Completed {
+                    ScheduleRunStatus::Succeeded
+                } else {
+                    ScheduleRunStatus::Failed
+                };
+                assert_eq!(f.engine.state.schedule_history[0].status, expected);
+                assert!(f.engine.state.schedule_history[0].finished_at.is_some());
+                assert_eq!(
+                    f.engine.state.schedule_runs[&key].last_status.as_deref(),
+                    Some(expected.as_key())
+                );
+                let notifications: Vec<_> = f
+                    .engine
+                    .state
+                    .inbox
+                    .iter()
+                    .filter(|i| matches!(i.kind, InboxKind::TurnCompleted | InboxKind::TurnFailed))
+                    .collect();
+                assert_eq!(notifications.len(), 1);
+                assert!(notifications[0].title.starts_with("[计划]"));
+                let events: Vec<_> = f.events.try_iter().collect();
+                assert!(events.iter().any(
+                    |e| matches!(e, RuntimeEvent::ScheduleRunUpdated(r) if r.status == expected)
+                ));
+                finish_test_run(&mut f.engine, &sid, status);
+                f.engine
+                    .apply_agent_event(&sid, AgentEvent::Disconnected(winc_agent::Failure::Exited));
+                assert_eq!(
+                    f.engine
+                        .state
+                        .inbox
+                        .iter()
+                        .filter(|i| matches!(
+                            i.kind,
+                            InboxKind::TurnCompleted | InboxKind::TurnFailed
+                        ))
+                        .count(),
+                    1
+                );
+                f.engine.persist();
+                let disk = load_state(&f.dir.join("ade-state.json")).unwrap();
+                assert_eq!(disk.schedule_history, f.engine.state.schedule_history);
+            }
+        }
+    }
+
+    #[test]
+    fn schedule_busy_guard_preserves_manual_timer_slot_and_advances_scheduled_slot() {
+        let mut f = schedule_fixture(true);
+        let key = schedule_run_key("bot-1", "s");
+        let original = f.engine.state.schedule_runs[&key].next_run_at;
+        trigger_manual(&mut f.engine);
+        assert_eq!(f.engine.state.schedule_runs[&key].next_run_at, original);
+        trigger_manual(&mut f.engine);
+        assert_eq!(
+            f.engine.state.schedule_history[1].status,
+            ScheduleRunStatus::SkippedBusy
+        );
+        assert_eq!(
+            f.engine.state.schedule_history[1].trigger,
+            ScheduleTriggerKind::Manual
+        );
+        assert_eq!(f.engine.state.sessions.len(), 1);
+        assert_eq!(f.engine.state.schedule_runs[&key].next_run_at, original);
+        let now = now_secs();
+        f.engine
+            .state
+            .schedule_runs
+            .get_mut(&key)
+            .unwrap()
+            .next_run_at = Some(now);
+        f.engine.poll_schedules(now);
+        assert_eq!(
+            f.engine.state.schedule_history[2].status,
+            ScheduleRunStatus::SkippedBusy
+        );
+        assert_eq!(
+            f.engine.state.schedule_history[2].trigger,
+            ScheduleTriggerKind::Scheduled
+        );
+        assert!(f.engine.state.schedule_runs[&key].next_run_at.unwrap() > now);
+        assert_eq!(f.engine.state.sessions.len(), 1);
+        assert_eq!(
+            f.submitted
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, c)| c == "NewSession")
+                .count(),
+            1
+        );
+        assert!(
+            f.engine.state.schedule_history[1..]
+                .iter()
+                .all(|r| r.finished_at.is_some() && r.session_id.is_none())
+        );
+    }
+
+    #[test]
+    fn manual_execution_of_disabled_schedule_and_definition_edits_preserve_history() {
+        let mut f = schedule_fixture(false);
+        let key = schedule_run_key("bot-1", "s");
+        f.engine.edit_schedule("bot-1", "s", false);
+        assert!(!f.engine.schedule_cache["bot-1"][0].enabled);
+        assert_eq!(f.engine.state.schedule_runs[&key].next_run_at, None);
+        trigger_manual(&mut f.engine);
+        assert_eq!(f.engine.state.schedule_runs[&key].next_run_at, None);
+        let sid = f.engine.state.sessions[0].id.clone();
+        f.engine.edit_schedule("bot-1", "s", false);
+        assert!(f.engine.state.schedule_runs[&key].next_run_at.unwrap() > now_secs());
+        f.engine.handle_command(RuntimeCommand::DeleteSchedule {
+            bot_id: "bot-1".into(),
+            schedule_id: "s".into(),
+        });
+        assert!(!f.engine.state.schedule_runs.contains_key(&key));
+        assert!(f.engine.schedule_cache["bot-1"].is_empty());
+        assert!(load_bot_schedules(&f.engine.schedule_paths("bot-1").unwrap().home_dir).is_empty());
+        assert_eq!(f.engine.state.sessions.len(), 1);
+        assert_eq!(f.engine.state.schedule_history.len(), 1);
+        finish_test_run(&mut f.engine, &sid, TurnStatus::Completed);
+        assert!(!f.engine.state.schedule_runs.contains_key(&key));
+        assert_eq!(
+            f.engine.state.schedule_history[0].status,
+            ScheduleRunStatus::Succeeded
+        );
+    }
+
+    #[test]
+    fn schedule_restart_recovery_and_shutdown_close_active_history_and_advance_ids() {
+        let mut f = schedule_fixture(false);
+        trigger_manual(&mut f.engine);
+        let run_id = f.engine.state.schedule_history[0].id.clone();
+        let (recovered, _) = schedule_engine(
+            f.engine.config.clone(),
+            Arc::new(MockFactory {
+                submitted: f.submitted.clone(),
+                controls: None,
+            }),
+        );
+        assert_eq!(
+            recovered.state.schedule_history[0].status,
+            ScheduleRunStatus::Failed
+        );
+        assert_eq!(
+            recovered.state.schedule_history[0].error_code.as_deref(),
+            Some("interrupted")
+        );
+        assert_eq!(
+            recovered.state.schedule_history[0].summary.as_deref(),
+            Some("进程重启中断")
+        );
+        assert_eq!(
+            recovered.state.schedule_runs[&schedule_run_key("bot-1", "s")]
+                .last_status
+                .as_deref(),
+            Some("failed")
+        );
+        assert!(recovered.state.schedule_history[0].finished_at.is_some());
+        let mut recovered = recovered;
+        trigger_manual(&mut recovered);
+        assert_ne!(recovered.state.schedule_history[1].id, run_id);
+        recovered.shutdown_all();
+        assert_eq!(
+            recovered.state.schedule_history[1].error_code.as_deref(),
+            Some("shutdown")
+        );
+        let mut state = PersistedState::default();
+        let mut run = recovered.state.schedule_history[0].clone();
+        run.id = "sched-run-9999".into();
+        state.schedule_history.push(run);
+        assert_eq!(next_id_from_state(&state), 10000);
+    }
+
+    #[test]
+    fn reload_initializes_without_backfill_preserves_existing_cursor_and_skips_missed_runs() {
+        let mut f = schedule_fixture(false);
+        let key = schedule_run_key("bot-1", "s");
+        assert!(f.engine.state.schedule_history.is_empty());
+        let next = f.engine.state.schedule_runs[&key].next_run_at;
+        f.engine.handle_command(RuntimeCommand::ReloadSchedules);
+        assert_eq!(f.engine.state.schedule_runs[&key].next_run_at, next);
+        let paths = f.engine.schedule_paths("bot-1").unwrap();
+        let mut schedules = load_bot_schedules(&paths.home_dir);
+        schedules[0].missed_policy = MissedRunPolicy::Skip;
+        save_bot_schedules(&paths.home_dir, &schedules).unwrap();
+        let now = now_secs();
+        f.engine
+            .state
+            .schedule_runs
+            .get_mut(&key)
+            .unwrap()
+            .next_run_at = Some(now - 121);
+        f.engine.poll_schedules(now);
+        assert!(f.engine.state.schedule_history.is_empty());
+        assert!(f.engine.state.schedule_runs[&key].next_run_at.unwrap() > now);
+        f.engine
+            .state
+            .schedule_runs
+            .get_mut(&key)
+            .unwrap()
+            .next_run_at = Some(now - 120);
+        f.engine.poll_schedules(now);
+        assert_eq!(f.engine.state.schedule_history.len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn schedule_definition_write_failure_leaves_cache_and_cursor_unchanged() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut f = schedule_fixture(false);
+        let path = f
+            .engine
+            .schedule_paths("bot-1")
+            .unwrap()
+            .home_dir
+            .join("schedules.json");
+        // Allow reading but deny renaming/deleting the destination of the atomic replacement.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&path)
+            .unwrap();
+        let cache = f.engine.schedule_cache.clone();
+        let runs = f.engine.state.schedule_runs.clone();
+        for delete in [false, true] {
+            f.events.try_iter().for_each(drop);
+            f.engine.edit_schedule("bot-1", "s", delete);
+            assert_eq!(f.engine.schedule_cache, cache);
+            assert_eq!(f.engine.state.schedule_runs, runs);
+            assert!(
+                f.events
+                    .try_iter()
+                    .any(|e| matches!(e, RuntimeEvent::Error(RuntimeError::Persistence(_))))
+            );
+        }
+        drop(lock);
+    }
+
+    struct ScheduleConnectFailure;
+    impl ProviderFactory for ScheduleConnectFailure {
+        fn connect(
+            &self,
+            _: Backend,
+            _: PathBuf,
+            _: Arc<dyn Fn() + Send + Sync>,
+        ) -> std::io::Result<Box<dyn AgentProvider>> {
+            Err(std::io::Error::other("test connect failure"))
+        }
+    }
+    #[test]
+    fn schedule_connect_and_provider_failures_close_once_without_freezing_cursor() {
+        let mut f = schedule_fixture(true);
+        f.engine.factory = Arc::new(ScheduleConnectFailure);
+        let now = now_secs();
+        let key = schedule_run_key("bot-1", "s");
+        f.engine
+            .state
+            .schedule_runs
+            .get_mut(&key)
+            .unwrap()
+            .next_run_at = Some(now);
+        f.engine.poll_schedules(now);
+        assert_eq!(
+            f.engine.state.schedule_history[0].error_code.as_deref(),
+            Some("connect_failed")
+        );
+        assert_eq!(
+            f.engine.state.sessions[0].status,
+            SessionStatus::Disconnected
+        );
+        assert!(f.engine.state.schedule_runs[&key].next_run_at.unwrap() > now);
+        assert_eq!(f.engine.state.inbox.len(), 1);
+        for failure in [
+            AgentEvent::RequestFailed(1, winc_agent::Failure::Exited),
+            AgentEvent::Disconnected(winc_agent::Failure::Exited),
+        ] {
+            f.engine.factory = Arc::new(MockFactory {
+                submitted: f.submitted.clone(),
+                controls: None,
+            });
+            trigger_manual(&mut f.engine);
+            let sid = f.engine.state.sessions.last().unwrap().id.clone();
+            f.engine.apply_agent_event(&sid, failure);
+            assert_eq!(
+                f.engine.state.schedule_history.last().unwrap().status,
+                ScheduleRunStatus::Failed
+            );
+            let before = f.engine.state.inbox.len();
+            f.engine
+                .apply_agent_event(&sid, AgentEvent::Disconnected(winc_agent::Failure::Exited));
+            assert_eq!(f.engine.state.inbox.len(), before);
+        }
+    }
+
+    #[test]
+    fn schedule_history_trimming_keeps_running_records_and_removes_oldest_finished() {
+        let mut f = schedule_fixture(false);
+        trigger_manual(&mut f.engine);
+        let active = f.engine.state.schedule_history[0].clone();
+        for n in 0..MAX_SCHEDULE_HISTORY + 5 {
+            let mut run = active.clone();
+            run.id = format!("old-{n}");
+            run.started_at = n as u64;
+            run.status = ScheduleRunStatus::Succeeded;
+            f.engine.state.schedule_history.push(run);
+        }
+        f.engine.trim_schedule_history();
+        assert_eq!(f.engine.state.schedule_history.len(), MAX_SCHEDULE_HISTORY);
+        assert_eq!(f.engine.state.schedule_history[0], active);
+        assert!(
+            !f.engine
+                .state
+                .schedule_history
+                .iter()
+                .any(|r| r.id == "old-0")
+        );
+        for n in 0..MAX_SCHEDULE_HISTORY {
+            let mut run = active.clone();
+            run.id = format!("active-{n}");
+            f.engine.state.schedule_history.push(run);
+        }
+        f.engine.trim_schedule_history();
+        assert_eq!(
+            f.engine.state.schedule_history.len(),
+            MAX_SCHEDULE_HISTORY + 1
+        );
+        assert!(
+            f.engine
+                .state
+                .schedule_history
+                .iter()
+                .all(|r| r.status == ScheduleRunStatus::Running)
+        );
+    }
+    #[test]
+    fn schedule_waits_for_ready_and_session_open_before_sending_brief() {
+        for host in [false, true] {
+            let mut f = schedule_fixture(host);
+            let controls = Arc::new(Mutex::new(Vec::new()));
+            f.engine.factory = Arc::new(MockFactory {
+                submitted: f.submitted.clone(),
+                controls: Some(controls.clone()),
+            });
+            trigger_manual(&mut f.engine);
+            let sid = f.engine.state.sessions[0].id.clone();
+            assert!(f.submitted.lock().unwrap().is_empty());
+            let ctl = controls.lock().unwrap()[0].clone();
+            ctl.push(AgentEvent::Ready {
+                login_required: false,
+            });
+            f.engine.drain_session(&sid);
+            assert_eq!(f.submitted.lock().unwrap().len(), 1);
+            assert_eq!(f.submitted.lock().unwrap()[0].1, "NewSession");
+            f.engine.drain_session(&sid);
+            assert!(f.submitted.lock().unwrap()[1].1.contains("Send:"));
+        }
+    }
+
+    struct ScheduleSubmitFailureFactory {
+        fail_send: bool,
+    }
+    struct ScheduleSubmitFailureProvider {
+        fail_send: bool,
+        queue: VecDeque<AgentEvent>,
+    }
+    impl AgentProvider for ScheduleSubmitFailureProvider {
+        fn submit(&mut self, command: AgentCommand) -> Result<u64, SubmitError> {
+            if self.fail_send && matches!(command, AgentCommand::NewSession) {
+                self.queue.push_back(AgentEvent::SessionOpened(
+                    1,
+                    Session {
+                        id: "provider".into(),
+                        cwd: PathBuf::new(),
+                        title: String::new(),
+                        model: None,
+                        effort: None,
+                        updated_at: None,
+                    },
+                    Vec::new(),
+                    None,
+                ));
+                Ok(1)
+            } else {
+                Err(SubmitError::Disconnected)
+            }
+        }
+        fn drain(&mut self) -> Vec<AgentEvent> {
+            self.queue.drain(..).collect()
+        }
+    }
+    impl ProviderFactory for ScheduleSubmitFailureFactory {
+        fn connect(
+            &self,
+            _: Backend,
+            _: PathBuf,
+            _: Arc<dyn Fn() + Send + Sync>,
+        ) -> std::io::Result<Box<dyn AgentProvider>> {
+            Ok(Box::new(ScheduleSubmitFailureProvider {
+                fail_send: self.fail_send,
+                queue: VecDeque::from([AgentEvent::Ready {
+                    login_required: false,
+                }]),
+            }))
+        }
+    }
+    #[test]
+    fn schedule_handshake_and_send_rejection_are_terminal_failures() {
+        for fail_send in [false, true] {
+            let mut f = schedule_fixture(true);
+            f.engine.factory = Arc::new(ScheduleSubmitFailureFactory { fail_send });
+            trigger_manual(&mut f.engine);
+            let sid = f.engine.state.sessions[0].id.clone();
+            f.engine.drain_session(&sid);
+            assert_eq!(
+                f.engine.state.schedule_history[0].status,
+                ScheduleRunStatus::Failed
+            );
+            assert_eq!(
+                f.engine.state.schedule_history[0].error_code.as_deref(),
+                Some(if fail_send {
+                    "send_failed"
+                } else {
+                    "provider_failed"
+                })
+            );
+            assert_eq!(
+                f.engine
+                    .state
+                    .inbox
+                    .iter()
+                    .filter(|i| i.kind == InboxKind::TurnFailed)
+                    .count(),
+                1
+            );
+        }
     }
 }
