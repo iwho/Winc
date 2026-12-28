@@ -1026,7 +1026,7 @@ fn draw_nav_card(
 
             let sync_btn = Rect::new(search_btn.x - 24.0, bots_hdr.y + 3.0, 20.0, 20.0);
             draw_tiny_icon(frame, p, sync_btn, state.hover, list, |f, c, col, cl| {
-                icons::sync(f, c, col, cl);
+                icons::swap(f, c, col, cl);
             });
             push_hit(out, sync_btn, list, HitTarget::PickBotsRoot);
             // Inline hover hint: the shell has no tooltip layer, so label the icon in the header.

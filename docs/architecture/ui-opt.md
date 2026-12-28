@@ -482,7 +482,7 @@ space.12 = 48px
 建议：
 
 ```text
-conversation.max_width = 880px
+conversation.max_width = 800px
 conversation.horizontal_padding = 24px
 conversation.minimum_padding = 16px
 ```
