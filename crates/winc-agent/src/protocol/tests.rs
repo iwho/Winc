@@ -1,6 +1,123 @@
 use super::*;
 
 #[test]
+fn bot_context_is_sent_but_hidden_in_live_items_and_saved_turns() {
+    let bot =
+        "<bot_system_instructions>\nFollow the project conventions.\n</bot_system_instructions>";
+    let mentions =
+        "<mentioned_bots>\n<bot name=\"reviewer\">\nReview changes.\n</bot>\n</mentioned_bots>";
+    let body = "<bot_system_instructions>\nUser-authored example.\n</bot_system_instructions>";
+    let mut protocol = Protocol::default();
+    protocol.loaded.insert("thread".into());
+
+    for (context, text) in [
+        (bot.to_owned(), body),
+        (mentions.to_owned(), body),
+        (format!("{bot}\n\n{mentions}"), body),
+        (bot.to_owned(), ""),
+    ] {
+        let (request, _) = protocol
+            .command(
+                1,
+                Command::Send {
+                    session: "thread".into(),
+                    text: text.into(),
+                    context: Some(context.clone()),
+                    images: vec![std::sync::Arc::from(&[0_u8][..])],
+                    model: None,
+                    effort: None,
+                    permissions: PermissionMode::Ask,
+                    plan_mode: false,
+                },
+                Path::new("/workspace"),
+            )
+            .unwrap();
+        let input = &request["params"]["input"];
+        assert_eq!(input[0]["text"], context);
+        assert_eq!(input[1]["text"], text);
+        assert_eq!(input[2]["url"], "data:image/png;base64,AA==");
+
+        let mut content = input.as_array().unwrap().clone();
+        let suffix = if text.is_empty() {
+            ""
+        } else {
+            "\nSecond text part."
+        };
+        if !suffix.is_empty() {
+            content.push(json!({"type": "text", "text": suffix, "text_elements": []}));
+        }
+        let expected = format!("{text}{suffix}");
+        let message = json!({"type": "userMessage", "id": "user", "content": content});
+        let params = json!({"threadId": "thread", "turnId": "turn", "item": message});
+        let mut events = Vec::new();
+        protocol.notification("item/started", &params, &mut events);
+        protocol.notification("item/completed", &params, &mut events);
+        assert!(matches!(
+            events.as_slice(),
+            [Event::Item(_, started, false), Event::Item(_, completed, true)]
+                if started.text == expected && completed.text == expected
+        ));
+
+        // A fresh protocol instance opening the thread has no record of the send.
+        let saved_page = json!({"data": [{
+            "id": "turn", "status": "completed", "items": [message]
+        }]});
+        let session = session(&json!({"id": "thread", "cwd": "/workspace"})).unwrap();
+        let mut reopened = Protocol::default();
+        let recent = reopened.reply(
+            2,
+            Reply::Recent(session),
+            &saved_page,
+            Path::new("/workspace"),
+        );
+        assert!(matches!(
+            recent,
+            Some(Event::SessionOpened(_, _, turns, _)) if turns[0].items[0].text == expected
+        ));
+        let older = reopened.reply(
+            3,
+            Reply::Older("thread".into()),
+            &saved_page,
+            Path::new("/workspace"),
+        );
+        assert!(matches!(
+            older,
+            Some(Event::Older(_, _, turns, _)) if turns[0].items[0].text == expected
+        ));
+    }
+}
+
+#[test]
+fn preserves_bot_markup_without_a_separate_leading_context_part() {
+    let markup = "<bot_system_instructions>\nExample.\n</bot_system_instructions>";
+    let image = json!({"type": "image", "url": "data:image/png;base64,AA=="});
+    for (content, expected) in [
+        (
+            json!([{"type": "text", "text": markup, "text_elements": []}]),
+            markup.to_owned(),
+        ),
+        (
+            json!([{"type": "text", "text": markup, "text_elements": []}, image]),
+            markup.to_owned(),
+        ),
+        (
+            json!([
+                {"type": "text", "text": "Example:\n", "text_elements": []},
+                {"type": "text", "text": markup, "text_elements": []}
+            ]),
+            format!("Example:\n{markup}"),
+        ),
+        (
+            json!([{"type": "text", "text": format!("{markup}\nMy question"), "text_elements": []}]),
+            format!("{markup}\nMy question"),
+        ),
+    ] {
+        let message = json!({"type": "userMessage", "id": "user", "content": content});
+        assert_eq!(item(&message).unwrap().text, expected);
+    }
+}
+
+#[test]
 fn identifies_commentary_in_live_messages_and_history() {
     let mut protocol = Protocol::default();
     let mut events = Vec::new();

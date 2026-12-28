@@ -219,6 +219,27 @@ fn is_commentary(value: &Value) -> bool {
     value["type"] == "agentMessage" && value["phase"] == "commentary"
 }
 
+fn is_winc_bot_context(part: &Value) -> bool {
+    if part["type"] != "text" || !array(&part["text_elements"]).is_empty() {
+        return false;
+    }
+    let Some(text) = part["text"].as_str() else {
+        return false;
+    };
+    let is_mentions = |text: &str| {
+        text.starts_with("<mentioned_bots>\n<bot name=\"")
+            && text.ends_with("\n</bot>\n</mentioned_bots>")
+    };
+    if let Some(bot) = text.strip_prefix("<bot_system_instructions>\n") {
+        bot.ends_with("\n</bot_system_instructions>")
+            || bot
+                .match_indices("\n</bot_system_instructions>\n\n")
+                .any(|(index, separator)| is_mentions(&bot[index + separator.len()..]))
+    } else {
+        is_mentions(text)
+    }
+}
+
 fn item(value: &Value) -> Option<Item> {
     let id = string(&value["id"])?;
     let mut text = String::new();
@@ -230,7 +251,18 @@ fn item(value: &Value) -> Option<Item> {
     let mut duration_ms = None;
     let kind = match value["type"].as_str()? {
         "userMessage" => {
-            for part in array(&value["content"]) {
+            let mut parts = array(&value["content"]);
+            // Winc sends Bot context separately, before the user's text part.
+            // Older image-only turns lack that boundary and can be user-authored markup.
+            if let Some((first, rest)) = parts.split_first()
+                && is_winc_bot_context(first)
+                && rest
+                    .first()
+                    .is_some_and(|part| part["type"] == "text" && part["text"].is_string())
+            {
+                parts = rest;
+            }
+            for part in parts {
                 if let Some(part) = part["text"].as_str() {
                     append(&mut text, part, MAX_MESSAGE);
                 }
@@ -519,7 +551,14 @@ impl Protocol {
                 };
                 let mut input = Vec::new();
                 if let Some(ctx) = context.filter(|c| !c.trim().is_empty()) {
-                    input.push(json!({"type": "text", "text": ctx, "text_elements": []}));
+                    let part = json!({"type": "text", "text": ctx, "text_elements": []});
+                    // Keep the body boundary when turn_input would send only images.
+                    let needs_text_boundary =
+                        wire_text.is_empty() && !images.is_empty() && is_winc_bot_context(&part);
+                    input.push(part);
+                    if needs_text_boundary {
+                        input.extend(turn_input(String::new(), &[]));
+                    }
                 }
                 input.extend(turn_input(wire_text, &images));
                 (
