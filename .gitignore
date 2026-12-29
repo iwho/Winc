@@ -9,3 +9,4 @@ docs/*
 .devin/
 .claude/
 .codex/
+.codegraph/
