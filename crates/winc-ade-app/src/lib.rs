@@ -9,6 +9,28 @@ pub mod avatars;
 pub mod draw;
 pub mod layout;
 mod schedules;
+use winc_ade_runtime::BotItemKind;
+use winc_ade_runtime::delivery::{Ledger, Ticket};
+fn delivery_path() -> Option<PathBuf> {
+    ade_state_path().map(|p| p.with_file_name("ade-delivery.json"))
+}
+fn effective_items(items: &[BotItemRecord], ledger: &Ledger) -> Vec<BotItemRecord> {
+    let mut rows = items.to_vec();
+    for i in &mut rows {
+        if i.kind == BotItemKind::Merge
+            && ledger
+                .entries
+                .get(&i.id)
+                .is_some_and(|p| p.merged && p.error.is_empty())
+        {
+            i.status = BotItemStatus::Done;
+        }
+    }
+    rows.sort_by_key(|i| std::cmp::Reverse(i.updated_at));
+    let mut seen = BTreeSet::new();
+    rows.retain(|i| seen.insert(i.id.clone()));
+    rows
+}
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -706,6 +728,10 @@ pub struct WincAdeShell {
     hover: (f32, f32),
     scale_factor: f64,
     nav_scroll: f32,
+    ledger_path: Option<PathBuf>,
+    ledger: Ledger,
+    auto_checked: BTreeSet<String>,
+    delivery_rx: Option<mpsc::Receiver<(Ledger, String)>>,
     main_scroll: f32,
     diff_scroll: f32,
     nav_max_scroll: f32,
@@ -817,7 +843,19 @@ impl WincAdeShell {
     /// 使用指定的运行时客户端构建外壳（便于注入自定义传输或测试客户端）。
     #[must_use]
     pub fn with_runtime(wake: ShellWake, runtime: RuntimeClient) -> Self {
-        Self::with_runtime_wake(AppWake::Host(wake), runtime)
+        {
+            let mut shell = Self::with_runtime_wake(AppWake::Host(wake), runtime);
+            if let Some(path) = delivery_path() {
+                match Ledger::load(&path) {
+                    Ok(l) => {
+                        shell.ledger_path = Some(path);
+                        shell.ledger = l;
+                    }
+                    Err(e) => shell.runtime_notices.push(e),
+                }
+            }
+            shell
+        }
     }
 
     fn with_runtime_wake(wake: AppWake, runtime: RuntimeClient) -> Self {
@@ -1005,6 +1043,10 @@ impl WincAdeShell {
             hover: (-1.0, -1.0),
             scale_factor: 1.0,
             nav_scroll: 0.0,
+            ledger_path: None,
+            ledger: Ledger::default(),
+            auto_checked: BTreeSet::new(),
+            delivery_rx: None,
             main_scroll: 0.0,
             diff_scroll: 0.0,
             nav_max_scroll: 0.0,
@@ -1758,6 +1800,63 @@ impl WincAdeShell {
     }
 
     fn pump_runtime(&mut self, ctx: &mut HostContext<'_>) -> (bool, Vec<String>) {
+        if let Some(rx) = &self.delivery_rx {
+            match rx.try_recv() {
+                Ok((l, msg)) => {
+                    for (id, progress) in &l.entries {
+                        if !progress.error.is_empty()
+                            && self
+                                .ledger
+                                .entries
+                                .get(id)
+                                .is_none_or(|old| old.error.is_empty())
+                            && let Some(i) = self
+                                .snapshot
+                                .items
+                                .iter()
+                                .find(|i| i.id == *id && i.kind == BotItemKind::Merge)
+                        {
+                            let _ = self.runtime.send(RuntimeCommand::CreateBotItem(
+                                winc_ade_runtime::BotItemRequest {
+                                    from_bot: i.from_bot.clone(),
+                                    to_bot: i.to_bot.clone(),
+                                    kind: BotItemKind::Task,
+                                    branch: i.branch.clone(),
+                                    worktree: i.worktree.clone(),
+                                    title: format!("架构师跟进交付失败 {id}"),
+                                    note: progress.error.clone(),
+                                },
+                            ));
+                        }
+                    }
+                    self.ledger = l;
+                    self.runtime_notices.push(msg);
+                    self.delivery_rx = None;
+                    ctx.actions.request_redraw = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.delivery_rx = None;
+                    self.runtime_notices.push("交付中断".into());
+                }
+                _ => {}
+            }
+        }
+        if self.delivery_rx.is_none()
+            && (self.ledger.settings.0[0] || self.ledger.settings.0[3])
+            && let Some(path) = self.ledger_path.clone()
+            && let Some(i) = self.snapshot.items.iter().find(|i| {
+                i.kind == BotItemKind::Merge
+                    && !self.ledger.entries.get(&i.id).is_some_and(|p| p.pushed)
+                    && !self.auto_checked.contains(&i.id)
+                    && i.id
+                        .strip_prefix("item-")
+                        .is_some_and(|v| v.parse::<u64>().is_ok())
+                    && path.with_file_name(format!("{}.sig", i.id)).is_file()
+            })
+        {
+            self.auto_checked.insert(i.id.clone());
+            self.handle_hit(HitTarget::Deliver(i.id.clone(), i.version, None), ctx);
+        }
         let events = self.runtime.drain_events();
         if events.is_empty() {
             return (false, std::mem::take(&mut self.runtime_notices));
@@ -2692,7 +2791,122 @@ impl WincAdeShell {
                 self.send_cmd(RuntimeCommand::ReloadSchedules, ctx);
                 ctx.actions.request_redraw = true;
             }
+            HitTarget::DeliverySetting(n) => {
+                if self.delivery_rx.is_none()
+                    && n < 5
+                    && let Some(path) = self.ledger_path.clone()
+                {
+                    let mut next = self.ledger.clone();
+                    next.settings.0[n] = !next.settings.0[n];
+                    match next.save(&path) {
+                        Ok(()) => {
+                            self.ledger = next;
+                            self.auto_checked.clear();
+                        }
+                        Err(e) => ctx.actions.notices.push(e),
+                    }
+                }
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::ApprovePlan(id, expected_version) => {
+                if let Some(i) = self.snapshot.items.iter().find(|i| {
+                    i.id == id
+                        && i.kind == BotItemKind::Plan
+                        && i.status == BotItemStatus::Open
+                        && i.version == expected_version
+                }) {
+                    self.send_cmd(
+                        RuntimeCommand::CompleteBotItem {
+                            id,
+                            expected_version,
+                            verdict: Some(winc_ade_runtime::BotItemVerdict::Pass),
+                            note: format!("主人确认实施\n{}", i.note),
+                        },
+                        ctx,
+                    );
+                }
+            }
+            HitTarget::Deliver(id, v, push) => {
+                if self.delivery_rx.is_none()
+                    && let Some(path) = self.ledger_path.clone()
+                    && let Some(i) = self
+                        .snapshot
+                        .items
+                        .iter()
+                        .find(|i| i.id == id && i.version == v)
+                    && let Some(ticket) = Ticket::read(i)
+                    && self.snapshot.projects.iter().any(|p| p.root == ticket.repo)
+                {
+                    let reviewer = i.to_bot.clone();
+                    let body = i.note.clone();
+                    let (tx, rx) = mpsc::channel();
+                    self.delivery_rx = Some(rx);
+                    let mut ledger = self.ledger.clone();
+                    let wake = self.wake.clone();
+                    std::thread::spawn(move || {
+                        let settings = ledger.settings.clone();
+                        let auth = ticket.authenticate(
+                            path.parent().unwrap_or(Path::new(".")),
+                            &id,
+                            &reviewer,
+                            &body,
+                        );
+                        if push.is_none() && auth.is_ok() && settings.0[3] {
+                            let mut observed = ledger.entries.get(&id).cloned().unwrap_or_default();
+                            if ticket.reconcile(&mut observed).is_ok() && observed.merged {
+                                ledger.entries.insert(id.clone(), observed);
+                                let msg = ledger
+                                    .save(&path)
+                                    .err()
+                                    .unwrap_or_else(|| "已核对合入状态".into());
+                                let _ = tx.send((ledger, msg));
+                                wake.wake();
+                                return;
+                            }
+                        }
+                        if push.is_none()
+                            && (auth.is_err()
+                                || ledger.entries.contains_key(&id)
+                                || !matches!(ticket.automatic(&settings), Ok(true)))
+                        {
+                            let _ = tx.send((
+                                ledger,
+                                auth.err().unwrap_or_else(|| "需要人工确认".into()),
+                            ));
+                            wake.wake();
+                            return;
+                        }
+                        let push = push.unwrap_or(settings.0[1]);
+                        let mut progress = ledger.entries.get(&id).cloned().unwrap_or_default();
+                        progress.error = "执行中或上次中断".into();
+                        let settings = ledger.settings.clone();
+                        let mut save = |p: &winc_ade_runtime::delivery::Progress| {
+                            ledger.entries.insert(id.clone(), p.clone());
+                            ledger.save(&path)
+                        };
+                        let res = auth.and_then(|()| save(&progress)).and_then(|()| {
+                            ticket.execute(&mut progress, push, &settings, &mut save)
+                        });
+                        progress.error = res.err().unwrap_or_default();
+                        let msg = match save(&progress) {
+                            Err(e) => e,
+                            Ok(()) if progress.error.is_empty() => "交付完成".into(),
+                            _ => format!("交付失败 {}", progress.error),
+                        };
+                        let _ = tx.send((ledger, msg));
+                        wake.wake();
+                    });
+                } else {
+                    ctx.actions.notices.push("交付忙或项目未登记".into())
+                }
+                ctx.actions.request_redraw = true;
+            }
             HitTarget::ShowBotItem(id) => {
+                if self.view == MainView::Delivery
+                    && let Some(i) = self.snapshot.items.iter().find(|i| i.id == id)
+                {
+                    self.handle_hit(HitTarget::OpenBotPanel(i.to_bot.clone()), ctx);
+                }
                 self.bot_panel_tab = BotPanelTab::Items;
                 self.bot_panel_show_done = true;
                 self.bot_panel_focus = Some(id);
@@ -2790,6 +3004,30 @@ impl WincAdeShell {
                     ctx,
                 );
                 ctx.actions.request_redraw = true;
+            }
+            HitTarget::DeliveryDiff(id) => {
+                if let Some(i) = self.snapshot.items.iter().find(|i| i.id == id)
+                    && let Some(t) = Ticket::read(i)
+                    && let Some(wt) = i.worktree.clone()
+                    && self.snapshot.dispatches.iter().any(|d| {
+                        d.repo == t.repo
+                            && d.worktree == wt
+                            && d.branch == t.source
+                            && d.base_ref.as_ref() == Some(&t.target)
+                    })
+                    && !t.target.starts_with('-')
+                {
+                    self.handle_hit(HitTarget::SelectWorktree(t.repo, wt.clone()), ctx);
+                    self.diff_open = true;
+                    self.send_cmd(
+                        RuntimeCommand::LoadDiffFiles {
+                            root: wt,
+                            base_ref: Some(format!("refs/heads/{}", t.target)),
+                        },
+                        ctx,
+                    );
+                    self.sync_layout_rects();
+                }
             }
             HitTarget::JumpBotItemWorktree(wt) => {
                 let repo = self
@@ -2919,7 +3157,7 @@ impl WincAdeShell {
                 };
                 self.view = next;
                 self.main_scroll = 0.0;
-                if next == MainView::Inbox {
+                if next != MainView::Session {
                     ctx.actions.agent_action = Some(ShellAgentAction::Hide);
                 } else if let Some(wt) = self.selected_worktree.clone() {
                     self.exit_review_or_editor(ctx);
@@ -4182,9 +4420,14 @@ impl ShellHost for WincAdeShell {
             self.last_git_panel_cut,
         );
         self.last_layout = layout;
-        let open_items_by_bot = count_open_items_by_bot(&self.snapshot.items);
+        let delivery_items = effective_items(&self.snapshot.items, &self.ledger);
+        let open_items_by_bot = if self.ledger.settings.0[4] {
+            count_open_items_by_bot(&delivery_items)
+        } else {
+            BTreeMap::new()
+        };
         let (bot_item_groups, bot_dispatches, bot_sessions) = scope_bot_panel_data(
-            &self.snapshot.items,
+            &delivery_items,
             &self.snapshot.dispatches,
             &display_sessions,
             self.active_bot_id.as_deref(),
@@ -4240,6 +4483,9 @@ impl ShellHost for WincAdeShell {
             focus: self.focus,
             composer: &self.composer,
             wt_branch: &self.wt_branch,
+            delivery_items: &delivery_items,
+            ledger: &self.ledger,
+            delivering: self.delivery_rx.is_some(),
             main_scroll: self.main_scroll,
             nav_scroll: self.nav_scroll,
             diff_scroll: self.diff_scroll,
@@ -6981,6 +7227,196 @@ mod tests {
         }
     }
 
+    #[test]
+    fn delivery_signed_auto_then_manual_push() {
+        let mut shell = sync_test_shell();
+        let dir = shell.snapshot.ui.bots_root.clone().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = dir.join("repo");
+        let run = |cwd: &Path, exe: &str, args: &[&str]| {
+            let output = std::process::Command::new(exe)
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{exe} {args:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        run(&dir, "git", &["init", "-b", "base", "repo"]);
+        run(&dir, "git", &["init", "--bare", "remote.git"]);
+        let git = |args: &[&str]| run(&repo, "git", args);
+        git(&["config", "user.name", "fixture"]);
+        git(&["config", "user.email", "test@example.invalid"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        git(&[
+            "remote",
+            "add",
+            "origin",
+            dir.join("remote.git").to_str().unwrap(),
+        ]);
+        std::fs::create_dir(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "").unwrap();
+        std::fs::write(repo.join(".gitignore"), "target/").unwrap();
+        std::fs::write(
+            repo.join("Cargo.toml"),
+            "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        run(&repo, "cargo", &["generate-lockfile", "--offline"]);
+        git(&["add", "."]);
+        git(&["commit", "-m", "base"]);
+        git(&["switch", "-c", "topic"]);
+        std::fs::write(repo.join("README.md"), "change").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "docs"]);
+        let sha = git(&["rev-parse", "HEAD"]);
+        git(&["switch", "base"]);
+        let mut item = make_test_item("item-1", "worker", "architect", BotItemStatus::Open);
+        item.kind = BotItemKind::Merge;
+        item.note = format!(
+            r#"{{"repo":"{}","source":"topic","target":"base","review":"item-0","proof":{{"sha":"{}","risk":"low","tests":true,"build":true,"evidence":"fixture"}}}}"#,
+            repo.display().to_string().replace('\\', "\\\\"),
+            sha
+        );
+        run(
+            &dir,
+            "ssh-keygen",
+            &["-q", "-t", "ed25519", "-N", "", "-f", "fixture_key"],
+        );
+        std::fs::write(
+            dir.join("ade-architects"),
+            format!(
+                "architect {}",
+                std::fs::read_to_string(dir.join("fixture_key.pub")).unwrap()
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("item-1"), &item.note).unwrap();
+        run(
+            &dir,
+            "ssh-keygen",
+            &[
+                "-Y",
+                "sign",
+                "-n",
+                "winc-ade",
+                "-f",
+                "fixture_key",
+                "item-1",
+            ],
+        );
+        shell.snapshot.items = vec![item];
+        shell
+            .snapshot
+            .projects
+            .push(winc_ade_runtime::ProjectRecord {
+                root: repo.clone(),
+                name: "fixture".into(),
+                last_opened_at: 0,
+                color: None,
+            });
+        shell.ledger_path = Some(dir.join("delivery.json"));
+        let drain = |shell: &mut WincAdeShell| {
+            let until = Instant::now() + Duration::from_secs(60);
+            loop {
+                shell_action(shell, |s, ctx| {
+                    s.pump_runtime(ctx);
+                });
+                if shell.delivery_rx.is_none() {
+                    break;
+                }
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        drain(&mut shell);
+        let progress = &shell.ledger.entries["item-1"];
+        assert!(
+            progress.merged && progress.tested && !progress.pushed,
+            "{progress:?}"
+        );
+        assert!(git(&["ls-remote", "origin"]).is_empty());
+        hit_action(
+            &mut shell,
+            HitTarget::Deliver("item-1".into(), 1, Some(true)),
+        );
+        drain(&mut shell);
+        assert!(
+            Ledger::load(shell.ledger_path.as_ref().unwrap())
+                .unwrap()
+                .entries["item-1"]
+                .pushed
+        );
+        assert!(git(&["ls-remote", "origin", "refs/heads/base"]).starts_with(&sha));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn delivery_plan_hit_creates_task_and_settings_round_trip() {
+        let mut shell = sync_test_shell();
+        let dir = shell.snapshot.ui.bots_root.clone().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("delivery.json");
+        shell.ledger_path = Some(path.clone());
+        hit_action(&mut shell, HitTarget::DeliverySetting(1));
+        assert_eq!(
+            Ledger::load(&path).unwrap().settings.0,
+            [true, true, true, true, true]
+        );
+        shell.runtime = RuntimeClient::start_in_process(
+            RuntimeConfig {
+                state_path: None,
+                host_managed_dispatch: true,
+            },
+            || {},
+        );
+        shell
+            .runtime
+            .send(RuntimeCommand::CreateBotItem(
+                winc_ade_runtime::BotItemRequest {
+                    from_bot: "dev".into(),
+                    to_bot: "lead".into(),
+                    worktree: None,
+                    branch: None,
+                    kind: BotItemKind::Plan,
+                    title: "plan".into(),
+                    note: "details".into(),
+                },
+            ))
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while shell.runtime.snapshot().items.is_empty() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        shell.snapshot = shell.runtime.snapshot();
+        let id = shell.snapshot.items[0].id.clone();
+        hit_action(&mut shell, HitTarget::ApprovePlan(id.clone(), 2));
+        hit_action(&mut shell, HitTarget::ApprovePlan(id, 1));
+        while shell.runtime.snapshot().items.len() < 2 {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let snap = shell.runtime.snapshot();
+        assert_eq!(snap.items[0].kind, BotItemKind::Task);
+        assert_eq!(snap.items[0].to_bot, "dev");
+        assert_eq!(snap.items[1].status, BotItemStatus::Done);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn delivery_navigation_hides_session() {
+        let mut shell = sync_test_shell();
+        assert!(matches!(
+            hit_action(&mut shell, HitTarget::SelectView(MainView::Delivery)),
+            Some(ShellAgentAction::Hide)
+        ));
+        assert_eq!(shell.view, MainView::Delivery);
+        let mut i = make_test_item("one", "a", "b", BotItemStatus::Open);
+        i.kind = BotItemKind::Merge;
+        let mut ledger = Ledger::default();
+        ledger.entries.entry(i.id.clone()).or_default().merged = true;
+        assert!(count_open_items_by_bot(&effective_items(&[i], &ledger)).is_empty());
+    }
     #[test]
     fn partition_bot_items_groups_by_active_bot() {
         let items = vec![

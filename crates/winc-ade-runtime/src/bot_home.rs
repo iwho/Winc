@@ -1100,12 +1100,13 @@ fn render_item_skill_md(rec: &BotRecord) -> String {
          ```\n\n\
          ## 2. 新建任务单\n\n\
          ```text\n\
-         winc-ade item add --from {bot_id} --to <bot-id> --kind <task|review|question> --title \"<标题>\" [--worktree <path>] [--branch <branch>] [--note \"<说明>\" | --note-file <utf8-path>]\n\
+         winc-ade item add --from {bot_id} --to <bot-id> --kind <task|review|plan> --title \"<标题>\" [--worktree <path>] [--branch <branch>] [--note \"<说明>\" | --note-file <utf8-path>]\n\
          ```\n\n\
          ## 3. 转派任务单\n\n\
          ```text\n\
          winc-ade item reassign <id> --to <bot-id> --expected-version <v> [--note \"<说明>\" | --note-file <utf8-path>]\n\
          ```\n\n\
+         方案使用 plan。独立架构师对派工的 worktree 和 branch 建 review（发起与接收 Bot 必须不同），确认 base_ref 是目标本地分支。编译和测试通过后用 done --verdict pass，备注文件写 JSON，字段 sha 为完整提交，risk 为 low/medium/high/unknown，build 和 tests 为 true，evidence 为审查和测试记录。系统生成 merge 单，禁止直接创建。派工必须已完成。架构师核对 item list 中合入单的 note 全部字段后，使用 winc-ade item attest <item-id> <签名公钥绝对路径>（密钥仅供架构师，主人在 ADE 状态目录的 ade-architects 按 SSH allowed_signers 格式预置信任，principal 为审查接收 Bot ID）。失败由架构师排查后从总览重试。\n\n\
          ## 4. 完成并回执\n\n\
          ```text\n\
          winc-ade item done <id> --expected-version <v> [--verdict <pass|changes_requested|reject>] [--note \"<说明>\" | --note-file <utf8-path>]\n\

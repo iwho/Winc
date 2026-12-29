@@ -12,6 +12,7 @@ pub use bot_sync::{
     normalize_repo_url, sync_bots_repo,
 };
 pub mod codec;
+pub mod delivery;
 pub mod ipc;
 pub mod maintenance;
 pub mod quota;

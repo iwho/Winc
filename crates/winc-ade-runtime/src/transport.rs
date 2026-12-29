@@ -2446,6 +2446,12 @@ impl Engine {
     }
 
     fn create_bot_item(&mut self, req: BotItemRequest) {
+        if req.kind == crate::BotItemKind::Merge {
+            self.emit(RuntimeEvent::Error(RuntimeError::InvalidArgument(
+                "merge requires completed review".into(),
+            )));
+            return;
+        }
         let from_bot = req.from_bot.trim().to_owned();
         let to_bot = req.to_bot.trim().to_owned();
         let title = req.title.trim().to_owned();
@@ -2678,6 +2684,12 @@ impl Engine {
             return;
         };
         let item = &self.state.items[pos];
+        if item.kind == crate::BotItemKind::Merge {
+            self.emit(RuntimeEvent::Error(RuntimeError::InvalidArgument(
+                "managed delivery".into(),
+            )));
+            return;
+        }
         if item.status != BotItemStatus::Open {
             self.emit(RuntimeEvent::Error(RuntimeError::InvalidArgument(format!(
                 "item {id} is not open (status: {})",
@@ -2733,6 +2745,12 @@ impl Engine {
             return;
         };
         let item = &self.state.items[pos];
+        if item.kind == crate::BotItemKind::Merge {
+            self.emit(RuntimeEvent::Error(RuntimeError::InvalidArgument(
+                "managed delivery".into(),
+            )));
+            return;
+        }
         if item.status != BotItemStatus::Open {
             self.emit(RuntimeEvent::Error(RuntimeError::InvalidArgument(format!(
                 "item {id} is not open (status: {})",
@@ -2754,6 +2772,35 @@ impl Engine {
         item.version = item.version.saturating_add(1);
         item.updated_at = now_secs();
         let rec = item.clone();
+        if rec.kind == crate::BotItemKind::Plan && rec.verdict == Some(BotItemVerdict::Pass) {
+            let mut task = rec.clone();
+            task.kind = crate::BotItemKind::Task;
+            task.id = format!("item-{}", self.alloc_id());
+            task.version = 1;
+            task.status = BotItemStatus::Open;
+            task.verdict = None;
+            task.created_at = task.updated_at;
+            task.title = format!("实施 {} · {}", rec.id, rec.title);
+            std::mem::swap(&mut task.from_bot, &mut task.to_bot);
+            self.state.items.insert(0, task);
+        }
+        if let Some((ticket, body)) = crate::delivery::candidate(&rec, &self.state.dispatches)
+            && !self
+                .state
+                .items
+                .iter()
+                .any(|i| crate::delivery::Ticket::read(i).is_some_and(|t| t.key() == ticket.key()))
+        {
+            let mut merge = rec.clone();
+            merge.id = format!("item-{}", self.alloc_id());
+            merge.kind = crate::BotItemKind::Merge;
+            merge.version = 1;
+            merge.status = BotItemStatus::Open;
+            merge.verdict = None;
+            merge.created_at = merge.updated_at;
+            merge.note = body;
+            self.state.items.insert(0, merge);
+        }
         let receipt_tag = match rec.verdict {
             Some(v) => format!("done:{}", v.as_key()),
             None => "done".to_owned(),
@@ -3718,8 +3765,11 @@ mod tests {
             || {},
         );
 
-        rt.send(dispatch_req(&dir, &worktree, "feat/host", "host brief"))
-            .unwrap();
+        let mut request = dispatch_req(&dir, &worktree, "feat/host", "host brief");
+        if let RuntimeCommand::DispatchTask(req) = &mut request {
+            req.base_ref = Some("base".into());
+        }
+        rt.send(request).unwrap();
         wait_until(|| {
             rt.drain_events()
                 .iter()
@@ -3773,6 +3823,40 @@ mod tests {
         assert_eq!(rt.snapshot().inbox.len(), 1);
         assert!(submitted.lock().unwrap().is_empty());
 
+        for n in 1..=2 {
+            rt.send(RuntimeCommand::CreateBotItem(BotItemRequest {
+                from_bot: "bot-2".into(),
+                to_bot: "architect".into(),
+                kind: crate::BotItemKind::Review,
+                worktree: Some(worktree.clone()),
+                branch: Some("feat/host".into()),
+                title: format!("review {n}"),
+                note: String::new(),
+            }))
+            .unwrap();
+            wait_until(|| {
+                rt.snapshot()
+                    .items
+                    .iter()
+                    .any(|i| i.title == format!("review {n}"))
+            });
+            let id = rt.snapshot().items[0].id.clone();
+            rt.send(RuntimeCommand::CompleteBotItem{id:id.clone(),expected_version:1,verdict:Some(BotItemVerdict::Pass),note:serde_json::json!({"sha":"a".repeat(40),"risk":"low","tests":true,"build":true,"evidence":"reviewed"}).to_string()}).unwrap();
+            wait_until(|| {
+                rt.snapshot()
+                    .items
+                    .iter()
+                    .any(|i| i.id == id && i.status == BotItemStatus::Done)
+            });
+            assert_eq!(
+                rt.snapshot()
+                    .items
+                    .iter()
+                    .filter(|i| i.kind == crate::BotItemKind::Merge)
+                    .count(),
+                1
+            );
+        }
         rt.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

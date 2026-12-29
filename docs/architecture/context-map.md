@@ -164,3 +164,9 @@ Unix 秒选择原文，核对差异后复制回 MEMORY.md。主题文件保持�
 关闭记忆或排除的 Bot 不参与自动及手动清理。梳理不创建普通调度游标。
 准备失败时释放本次自动租约，通过 ScheduleRunUpdated 和历史记录向面板
 展示可重试错误。Git 自动提交使用独立索引，仅取消跟踪已识别的日志和临时输出。
+
+### ADE Bots 交付
+
+- `winc-ade-runtime` 的 BotItem 使用稳定键 plan、review 和 merge。派工指定 --from-bot 与 --base，完成后由发起 Bot 向独立架构师提交同工作树、同分支的 review。通过回执 JSON 包含 sha、risk、tests、build、evidence。运行时按仓库、源分支、目标分支、提交去重生成只读 merge。
+- 架构师通过 `winc-ade item list` 核对提案，再用 `winc-ade item attest item-N /absolute/path/to/key.pub`（独立 SSH agent）。主人预先在 ade-state.json 同目录的 ade-architects 按 OpenSSH allowed_signers 格式登记审查 Bot ID 与公钥。签名覆盖 merge.note 原始字节，namespace 为 winc-ade。Worker 不得访问签名密钥、签名代理或写入信任名单。
+- `winc-ade-app` 主区读取同目录 ade-delivery.json 的全局设置与分阶段进度。后台线程验证签名，对已登记项目执行固定 Git 与 Cargo 命令。只支持快进，推送只向 origin 发送本次验证提交。IPC 保留原始提案，默认 CLI 列表和桌面端按本地进度投影完成。阶段失败由主人和架构师在总览核对并重试。

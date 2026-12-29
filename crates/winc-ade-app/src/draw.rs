@@ -189,6 +189,12 @@ pub struct DrawState<'a> {
     pub composer: &'a TextField,
     /// Worktree 新建分支名输入框。
     pub wt_branch: &'a TextField,
+    /// 跨 Bot 交付投影。
+    pub delivery_items: &'a [BotItemRecord],
+    /// 本地交付进度。
+    pub ledger: &'a winc_ade_runtime::delivery::Ledger,
+    /// 交付执行中。
+    pub delivering: bool,
     /// 主区纵向滚动偏移。
     pub main_scroll: f32,
     /// 左导航纵向滚动偏移。
@@ -370,6 +376,7 @@ pub fn draw_shell(
                     draw_session_card(frame, p, fonts, state, &mut out);
                 }
             }
+            MainView::Delivery => bot_overview::dashboard(frame, p, fonts, state, &mut out),
             MainView::Inbox => draw_inbox_card(frame, p, fonts, state, &mut out),
         }
     }
@@ -1098,6 +1105,21 @@ fn draw_nav_card(
     }
     y += 30.0;
 
+    let nav = Rect::new(list.x + pad, y, inner_w, TREE_ROW);
+    let count = state
+        .delivery_items
+        .iter()
+        .filter(|i| bot_overview::pending(i))
+        .count();
+    frame.text(
+        Font::ui(fonts.ui_small).bold(),
+        (nav.x + 6., fonts.ui_baseline(nav, fonts.ui_small)),
+        &format!("总览   ·   {count} 待决"),
+        p.text,
+        list,
+    );
+    push_hit(out, nav, list, HitTarget::SelectView(MainView::Delivery));
+    y += TREE_ROW;
     if !state.bots_collapsed {
         if state.bots.is_empty() {
             let hint = Rect::new(list.x + pad + 2.0, y, inner_w, TREE_ROW);
@@ -5979,6 +6001,8 @@ fn draw_bot_item_card(
     let kind_label = match item.kind {
         BotItemKind::Review => "[审查]",
         BotItemKind::Task => "[任务]",
+        BotItemKind::Merge => "[合入]",
+        BotItemKind::Plan => "[方案]",
     };
     let kind_w = frame.measure(font_small, kind_label) + 4.0;
     let kind_rect = Rect::new(card.x + pad, cy, kind_w, 16.0);
@@ -6080,7 +6104,12 @@ fn draw_bot_item_card(
     if is_open {
         cy += 4.0;
         let btn_h = 20.0;
-        let done_label = "完成";
+        let managed = matches!(item.kind, BotItemKind::Merge | BotItemKind::Plan);
+        let done_label = if managed {
+            "打开交付总览"
+        } else {
+            "完成"
+        };
         let done_w = frame.measure(font_small, done_label) + 14.0;
         let done_btn = Rect::new(card.x + pad, cy, done_w, btn_h);
         draw_bot_panel_pill(
@@ -6098,9 +6127,16 @@ fn draw_bot_item_card(
             out,
             done_btn,
             body,
-            HitTarget::ToggleBotItemActionComplete(item.id.clone()),
+            if managed {
+                HitTarget::SelectView(MainView::Delivery)
+            } else {
+                HitTarget::ToggleBotItemActionComplete(item.id.clone())
+            },
         );
 
+        if managed {
+            return next_y;
+        }
         let reassign_label = "转交";
         let reassign_w = frame.measure(font_small, reassign_label) + 14.0;
         let reassign_btn = Rect::new(done_btn.right() + 6.0, cy, reassign_w, btn_h);

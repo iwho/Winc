@@ -1735,7 +1735,15 @@ fn encode_bot_item_cli_json(rec: &crate::types::BotItemRecord) -> Json {
 ///
 /// 参数无效、未找到运行中的 `winc-ade` / `winc-aded`、连接失败或运行时拒收命令时返回错误。
 pub fn run_item_cli(args: &[String]) -> Result<String, String> {
-    let action = parse_item_cli_args(args)?;
+    let signing = args.first().is_some_and(|a| a == "attest");
+    if signing && args.len() != 3 {
+        return Err("item attest <item-id> <SSH public key path for signing agent>".into());
+    }
+    let action = if signing {
+        parse_item_cli_args(&["list".into()])?
+    } else {
+        parse_item_cli_args(args)?
+    };
     let (cmd_opt, expected_id, discovery_path, filter) = match action {
         ItemCliAction::Add { req, discovery } => (
             Some(RuntimeCommand::CreateBotItem(req)),
@@ -1797,13 +1805,60 @@ pub fn run_item_cli(args: &[String]) -> Result<String, String> {
     if let Some((to_bot, from_bot, status)) = filter {
         let snap = transport.snapshot();
         transport.shutdown();
+        if signing {
+            let i = snap
+                .items
+                .iter()
+                .find(|i| i.id == args[1] && i.kind == crate::BotItemKind::Merge)
+                .ok_or("merge not found")?;
+            let dir = crate::ade_state_path()
+                .and_then(|p| p.parent().map(Path::to_owned))
+                .ok_or("missing state directory")?;
+            crate::delivery::attest(&dir, i, Path::new(&args[2]))?;
+            return Ok(encode_bot_item_cli_json(i).write(0));
+        }
+        let ledger = if default_discovery_path().as_ref() == Some(&discovery) {
+            crate::ade_state_path().and_then(|p| {
+                crate::delivery::Ledger::load(&p.with_file_name("ade-delivery.json")).ok()
+            })
+        } else {
+            None
+        };
         let items: Vec<Json> = snap
             .items
             .iter()
             .filter(|it| to_bot.as_deref().is_none_or(|t| it.to_bot == t))
             .filter(|it| from_bot.as_deref().is_none_or(|f| it.from_bot == f))
-            .filter(|it| status.is_none_or(|s| it.status == s))
-            .map(encode_bot_item_cli_json)
+            .filter_map(|it| {
+                let mut item = it.clone();
+                let mut progress = None;
+                if item.kind == crate::BotItemKind::Merge
+                    && let Some(p) = ledger.as_ref().and_then(|l| l.entries.get(&it.id))
+                {
+                    if p.merged && p.error.is_empty() {
+                        item.status = crate::BotItemStatus::Done;
+                    }
+                    progress = Some(p);
+                }
+                if status.is_some_and(|s| s != item.status) {
+                    return None;
+                }
+                let mut encoded = encode_bot_item_cli_json(&item);
+                if let Some(p) = progress
+                    && let Json::Object(fields) = &mut encoded
+                {
+                    fields.insert(
+                        "delivery".into(),
+                        Json::object(vec![
+                            ("merged", Json::Bool(p.merged)),
+                            ("tested", Json::Bool(p.tested)),
+                            ("pushed", Json::Bool(p.pushed)),
+                            ("error", Json::String(p.error.clone())),
+                        ]),
+                    );
+                }
+                Some(encoded)
+            })
             .collect();
         return Ok(Json::Array(items).write(0));
     }

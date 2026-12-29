@@ -90,6 +90,22 @@ pub(super) fn draw_bot_panel_overview(
     let panel = &state.bot_panel;
     let start = body.y - panel.scroll;
     let mut y = start;
+    let n = state
+        .delivery_items
+        .iter()
+        .filter(|i| pending(i) && Some(i.to_bot.as_str()) == panel.active_bot_id)
+        .count();
+    overview_row(
+        frame,
+        p,
+        fonts,
+        state,
+        body,
+        &mut y,
+        &format!("本人待决 {n} · 交付总览与设置 →"),
+        Some(HitTarget::SelectView(MainView::Delivery)),
+        out,
+    );
     let waiting: Vec<_> = panel.sessions.iter().filter(|s| s.waiting).collect();
     let running: Vec<_> = panel
         .sessions
@@ -417,4 +433,136 @@ mod tests {
             "received Open Items are not human approval requests"
         );
     }
+}
+
+pub(super) fn pending(i: &BotItemRecord) -> bool {
+    i.status == BotItemStatus::Open && matches!(i.kind, BotItemKind::Plan | BotItemKind::Merge)
+}
+pub(super) fn dashboard(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    state: &DrawState<'_>,
+    out: &mut DrawOutput,
+) {
+    let body = state.layout.main.inset(18., 14.);
+    let mut y = body.y - state.main_scroll;
+    let mut row = |s: String, t| overview_row(frame, p, fonts, state, body, &mut y, &s, t, out);
+    let group = |i: &BotItemRecord| {
+        if i.status != BotItemStatus::Open {
+            4
+        } else {
+            match i.kind {
+                BotItemKind::Merge => 0,
+                BotItemKind::Plan => 1,
+                BotItemKind::Task => 2,
+                BotItemKind::Review => 3,
+            }
+        }
+    };
+    let names = ["待合入", "方案确认", "开发中", "审查中", "最近完成"];
+    let mut counts = [0; 5];
+    for i in state.delivery_items {
+        counts[group(i)] += 1
+    }
+    row(
+        format!(
+            "交付总览   ·   需要主人处理 {}     开发中 {}     审查中 {}     完成 {}",
+            counts[0] + counts[1],
+            counts[2],
+            counts[3],
+            counts[4]
+        ),
+        None,
+    );
+    if state.delivering {
+        row("正在执行交付…".into(), None)
+    }
+    for (g, name) in names.iter().enumerate() {
+        if counts[g] == 0 {
+            continue;
+        }
+        row(format!("{name}   {}", counts[g]), None);
+        for i in state.delivery_items.iter().filter(|i| group(i) == g) {
+            row(
+                format!(
+                    "{} → {}   ·   {}   ·   查看详情",
+                    i.from_bot, i.to_bot, i.title
+                ),
+                Some(HitTarget::ShowBotItem(i.id.clone())),
+            );
+            if let Some(t) = winc_ade_runtime::delivery::Ticket::read(i) {
+                row(
+                    format!(
+                        "{}   {} → {}   ·   {}   ·   {}\n验收单声明编译、测试与审查通过 · {}   {}",
+                        t.repo.display(),
+                        t.source,
+                        t.target,
+                        t.proof.risk,
+                        t.proof.sha,
+                        t.review,
+                        t.proof.evidence
+                    ),
+                    None,
+                );
+                let progress = state.ledger.entries.get(&i.id).cloned().unwrap_or_default();
+                row(
+                    format!(
+                        "已合入 {}   复测 {}   已推送 {}   {}",
+                        progress.merged, progress.tested, progress.pushed, progress.error
+                    ),
+                    None,
+                );
+                if i.worktree.is_some() {
+                    row(
+                        "查看变更工作树 →".into(),
+                        Some(HitTarget::DeliveryDiff(i.id.clone())),
+                    )
+                }
+                if !progress.pushed && !state.delivering {
+                    for push in [false, true] {
+                        row(
+                            if push {
+                                "确认合入、复测并推送 origin"
+                            } else {
+                                "确认合入（允许运行 Cargo 验证）"
+                            }
+                            .into(),
+                            Some(HitTarget::Deliver(i.id.clone(), i.version, Some(push))),
+                        )
+                    }
+                }
+            } else if g == 1 {
+                row(i.note.clone(), None);
+                row(
+                    "确认实施".into(),
+                    Some(HitTarget::ApprovePlan(i.id.clone(), i.version)),
+                )
+            }
+        }
+    }
+    row("全局交付设置".into(), None);
+    for (n, label) in [
+        "低风险自动合入",
+        "自动推送",
+        "合入复测",
+        "外部识别",
+        "Bot 角标",
+    ]
+    .iter()
+    .enumerate()
+    {
+        row(
+            format!(
+                "{}   {label}",
+                if state.ledger.settings.0[n] {
+                    "✓"
+                } else {
+                    "○"
+                }
+            ),
+            Some(HitTarget::DeliverySetting(n)),
+        )
+    }
+    out.main_max_scroll = (y + state.main_scroll - body.bottom()).max(0.);
 }

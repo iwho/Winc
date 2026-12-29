@@ -94,6 +94,8 @@ pub enum MainView {
     Session,
     /// 统一持久化收件箱列表。
     Inbox,
+    /// 全局交付。
+    Delivery,
 }
 
 /// 当前键盘焦点所在的输入框。
@@ -342,6 +344,14 @@ pub enum HitTarget {
     SelectBotPanelTab(BotPanelTab),
     /// Open the exact existing task or schedule in its detail tab.
     ShowBotItem(String),
+    /// 查看合入单相对目标分支的变更。
+    DeliveryDiff(String),
+    /// 主人确认。
+    ApprovePlan(String, u64),
+    /// 交付策略。
+    DeliverySetting(usize),
+    /// 执行指定合入单。
+    Deliver(String, u64, Option<bool>),
     /// Bring the selected schedule into view.
     ShowBotSchedule(String),
     /// Toggle a shared schedule definition.
