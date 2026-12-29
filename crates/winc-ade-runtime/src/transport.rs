@@ -497,6 +497,9 @@ impl Engine {
         let Some(bot) = self.state.bots.iter().find(|b| b.id == id) else {
             return;
         };
+        if !bot.memory_enabled || p.excluded.iter().any(|v| v == id) {
+            return;
+        }
         let Some(paths) = self.schedule_paths(id) else {
             return;
         };
@@ -537,13 +540,11 @@ impl Engine {
         if p.clean && !manual && after && m::safe_dir(home) && !runtime.exists() {
             let _ = std::fs::create_dir(&runtime);
         }
-        if !m::safe_dir(&runtime) {
-            return;
-        }
         let log = runtime.join("cleanup");
         if !manual
             && p.clean
             && after
+            && m::safe_dir(&runtime)
             && !log.is_symlink()
             && !std::fs::read_to_string(&log)
                 .unwrap_or_default()
@@ -552,9 +553,6 @@ impl Engine {
             let list = m::preview(home, id, p, &self.state.dispatches);
             let count = m::clean(home, id, p, &self.state.dispatches, &list);
             let _ = bot_home::atomic_write(&log, &format!("{date} 清理 {count}/{}", list.len()));
-        }
-        if !bot.memory_enabled || p.excluded.iter().any(|v| v == id) {
-            return;
         }
         let scheduled = after
             && (p.mode == 1
@@ -580,8 +578,39 @@ impl Engine {
             return;
         }
         let key = format!("{date}-{now}");
-        let Ok(prompt) = m::prepare(home, &key) else {
-            return;
+        let prompt = match m::prepare(home, &key) {
+            Ok(prompt) => prompt,
+            Err(err) => {
+                if !manual {
+                    let _ =
+                        std::fs::remove_file(archive.join(format!("{date}-{}.lease", now / 900)));
+                }
+                let run = ScheduleRunRecord {
+                    id: format!("sched-run-{}", self.alloc_id()),
+                    bot_id: id.into(),
+                    schedule_id: format!("@memory-{key}"),
+                    schedule_title: "记忆梳理".into(),
+                    trigger: if manual {
+                        ScheduleTriggerKind::Manual
+                    } else {
+                        ScheduleTriggerKind::Scheduled
+                    },
+                    status: ScheduleRunStatus::Failed,
+                    started_at: now,
+                    finished_at: Some(now),
+                    session_id: None,
+                    summary: Some(format!("准备失败（{}），可重试", err.kind())),
+                    error_code: Some("memory_prepare".into()),
+                };
+                self.state.schedule_history.push(run.clone());
+                self.trim_schedule_history();
+                if let Err(err) = self.try_persist() {
+                    self.emit(RuntimeEvent::Error(RuntimeError::Persistence(err)));
+                }
+                self.emit(RuntimeEvent::ScheduleRunUpdated(run));
+                self.mark_changed();
+                return;
+            }
         };
         self.execute_schedule(
             id,
@@ -720,16 +749,18 @@ impl Engine {
         });
         // No events or provider effects may escape until this tentative state is saved.
         let previous = self.state.clone();
-        let cursor = self
-            .state
-            .schedule_runs
-            .entry(schedule_run_key(bot_id, &schedule.id))
-            .or_default();
-        if trigger == ScheduleTriggerKind::Scheduled && schedule.enabled {
-            cursor.next_run_at = next_after_run;
+        if !schedule.id.starts_with("@memory-") {
+            let cursor = self
+                .state
+                .schedule_runs
+                .entry(schedule_run_key(bot_id, &schedule.id))
+                .or_default();
+            if trigger == ScheduleTriggerKind::Scheduled && schedule.enabled {
+                cursor.next_run_at = next_after_run;
+            }
+            cursor.last_run_at = Some(now);
+            cursor.last_status = Some(if busy { "skipped_busy" } else { "running" }.into());
         }
-        cursor.last_run_at = Some(now);
-        cursor.last_status = Some(if busy { "skipped_busy" } else { "running" }.into());
         let mut run = ScheduleRunRecord {
             id: format!("sched-run-{}", self.alloc_id()),
             bot_id: bot_id.into(),
@@ -4486,6 +4517,63 @@ mod tests {
         }
     }
     #[test]
+    fn maintenance_restart_and_prepare_failure() {
+        use chrono::{Local, TimeZone};
+        let mut f = schedule_fixture(false);
+        let e = &mut f.engine;
+        e.state.bots[0].memory_enabled = true;
+        let mut ui = e.state.ui.clone();
+        let p = &mut ui.maintenance;
+        p.mode = 2;
+        p.day = 1;
+        p.hour = 10;
+        p.minute = 15;
+        p.clean = true;
+        p.excluded.push("bot-1".into());
+        e.handle_command(RuntimeCommand::SaveUiPreferences(ui));
+        e.try_persist().unwrap();
+        let (mut e, events) = schedule_engine(
+            e.config.clone(),
+            Arc::new(MockFactory {
+                submitted: f.submitted.clone(),
+                controls: None,
+            }),
+        );
+        let paths =
+            bot_home::ensure_bot_home(e.state.ui.bots_root.as_ref().unwrap(), &e.state.bots[0])
+                .unwrap();
+        let log = paths.home_dir.join("home.log");
+        std::fs::File::create(&log)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        let now = Local
+            .with_ymd_and_hms(2026, 1, 5, 10, 15, 0)
+            .unwrap()
+            .timestamp() as u64;
+        e.maintain("bot-1", now, false);
+        assert!(log.exists() && e.state.schedule_history.is_empty());
+        e.state.ui.maintenance.excluded.clear();
+        e.maintain("bot-1", now - 86400, false);
+        e.maintain("bot-1", now - 60, false);
+        assert!(e.state.schedule_history.is_empty());
+        std::fs::write(&paths.memory_md, vec![b'x'; 1048577]).unwrap();
+        e.maintain("bot-1", now, false);
+        assert!(events.try_iter().any(|ev|matches!(ev,RuntimeEvent::ScheduleRunUpdated(r) if r.status==ScheduleRunStatus::Failed && r.summary.as_deref().unwrap_or_default().contains("可重试"))));
+        std::fs::write(&paths.memory_md, "# Memory").unwrap();
+        e.maintain("bot-1", now + 301, false);
+        assert_eq!(
+            e.state.schedule_history.last().unwrap().status,
+            ScheduleRunStatus::Running
+        );
+        assert!(
+            e.state
+                .schedule_runs
+                .keys()
+                .all(|k| !k.contains(":@memory-"))
+        );
+    }
+    #[test]
     fn maintenance_due_once() {
         let mut f = schedule_fixture(false);
         let e = &mut f.engine;
@@ -4502,7 +4590,7 @@ mod tests {
             .unwrap()
             .set_modified(std::time::UNIX_EPOCH)
             .unwrap();
-        let now = now_secs();
+        let now = 1767608100;
         e.maintain("bot-1", now, false);
         assert!(!log.exists());
         assert!(crate::maintenance::last_cleanup(&paths.home_dir).ends_with("清理 1/1"));
@@ -4510,7 +4598,21 @@ mod tests {
         e.maintain("bot-1", now + 1, false);
         assert_eq!(e.state.schedule_history.len(), 1);
         assert!(paths.home_dir.join("memory-history").exists());
-        let run = e.state.schedule_history[0].clone();
+        let sid = e.state.schedule_history[0].session_id.clone().unwrap();
+        finish_test_run(e, &sid, TurnStatus::Failed);
+        assert_eq!(
+            e.state.schedule_history[0].status,
+            ScheduleRunStatus::Failed
+        );
+        e.maintain("bot-1", now + 901, false);
+        let now = now + 901;
+        assert!(
+            e.state
+                .schedule_runs
+                .keys()
+                .all(|k| !k.contains(":@memory-"))
+        );
+        let run = e.state.schedule_history[1].clone();
         let key = run.schedule_id.strip_prefix("@memory-").unwrap();
         std::fs::write(
             crate::maintenance::proposal(&paths.home_dir, key),
@@ -4519,7 +4621,7 @@ mod tests {
         .unwrap();
         finish_test_run(e, run.session_id.as_deref().unwrap(), TurnStatus::Completed);
         assert_eq!(
-            e.state.schedule_history[0].status,
+            e.state.schedule_history[1].status,
             ScheduleRunStatus::Succeeded
         );
         assert_eq!(
@@ -4533,7 +4635,7 @@ mod tests {
                 .exists()
         );
         e.maintain("bot-1", now, false);
-        assert_eq!(e.state.schedule_history.len(), 1);
+        assert_eq!(e.state.schedule_history.len(), 2);
     }
     fn trigger_manual(engine: &mut Engine) {
         engine.handle_command(RuntimeCommand::RunScheduleNow {

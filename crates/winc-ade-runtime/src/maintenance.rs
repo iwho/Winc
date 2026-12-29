@@ -97,7 +97,8 @@ pub(crate) fn transient(path: &str) -> bool {
     let parts: Vec<_> = path.split('/').collect();
     match parts.as_slice() {
         [_, n] => scratch(n) || HOME_LOGS.contains(n),
-        [_, ".runtime", "tmp" | "logs" | "dispatch", ..] => true,
+        [_, ".runtime", "tmp", n] => scratch(n),
+        [_, ".runtime", "logs", n] => HOME_LOGS.contains(n),
         _ => false,
     }
 }
@@ -115,6 +116,9 @@ pub struct Candidate(PathBuf, SystemTime, pub u64);
 /// Collect expired known artifacts only.
 pub fn preview(home: &Path, bot: &str, p: &Policy, tasks: &[DispatchRecord]) -> Vec<Candidate> {
     let mut result = vec![];
+    if p.excluded.iter().any(|id| id == bot) {
+        return result;
+    }
     for (folder, kind) in [
         ("", 0),
         (".runtime/tmp", 0),

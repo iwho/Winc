@@ -219,8 +219,14 @@ mod tests {
                 HitTarget::PickBotsRoot,
                 HitTarget::Maintenance(99),
                 HitTarget::Maintenance(0),
+                HitTarget::Maintenance(6),
+                HitTarget::Maintenance(12),
                 HitTarget::Maintenance(12),
             ] {
+                f.shell.handle_hit(hit, ctx);
+            }
+            assert!(file.exists());
+            for hit in [HitTarget::Maintenance(6), HitTarget::Maintenance(12)] {
                 f.shell.handle_hit(hit, ctx);
             }
             assert!(file.exists());
@@ -250,6 +256,36 @@ mod tests {
             .unwrap();
         assert_eq!(timestamp.len(), 16);
         assert_eq!(f.shell.maintenance.mode, 1);
+        with_context(|ctx| {
+            for i in [0, 1, 2, 3, 6, 11] {
+                f.shell.handle_hit(HitTarget::Maintenance(i), ctx);
+            }
+        });
+        let saved = &f.shell.maintenance;
+        assert_eq!(saved.mode, 2);
+        assert!(saved.excluded.iter().any(|id| id == "bot"));
+        assert!(f.state.borrow().commands.iter().any(|c|matches!(c,RuntimeCommand::SaveUiPreferences(ui) if ui.maintenance.encode()==saved.encode())));
+        use winc_ade_runtime::schedule::{
+            ScheduleRunRecord, ScheduleRunStatus, ScheduleTriggerKind,
+        };
+        f.shell.snapshot.schedule_history.push(ScheduleRunRecord {
+            id: "sample".into(),
+            bot_id: "bot".into(),
+            schedule_id: "@memory-sample".into(),
+            schedule_title: "记忆梳理".into(),
+            trigger: ScheduleTriggerKind::Manual,
+            status: ScheduleRunStatus::Failed,
+            started_at: 1,
+            finished_at: Some(1),
+            session_id: None,
+            error_code: Some("memory_prepare".into()),
+            summary: Some("准备失败（归档错误），可重试".into()),
+        });
+        assert!(
+            f.shell
+                .maintenance_label(f.shell.bot_records.first())
+                .contains("归档错误），可重试")
+        );
         assert!(f.state.borrow().commands.iter().any(|c|matches!(c,RuntimeCommand::RunScheduleNow{bot_id,schedule_id} if bot_id=="bot"&&schedule_id=="@memory")));
     }
     #[test]

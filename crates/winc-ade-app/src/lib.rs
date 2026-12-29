@@ -1142,6 +1142,27 @@ impl WincAdeShell {
         self.bot_sync_status = Some("已扫描本地共享目录".to_owned());
     }
 
+    fn maintenance_label(&self, bot: Option<&BotRecord>) -> String {
+        self.snapshot
+            .schedule_history
+            .iter()
+            .filter(|r| {
+                bot.is_some_and(|b| b.id == r.bot_id) && r.schedule_id.starts_with("@memory-")
+            })
+            .max_by_key(|r| r.started_at)
+            .map(|r| {
+                format!(
+                    "上次梳理 · {} {}",
+                    winc_ade_runtime::maintenance::local_time(r.started_at),
+                    if r.error_code.as_deref() == Some("memory_prepare") {
+                        r.summary.as_deref().unwrap_or("准备失败，可重试")
+                    } else {
+                        r.status.as_key()
+                    }
+                )
+            })
+            .unwrap_or_else(|| "暂无梳理记录".into())
+    }
     fn cleanup_label(&self, bot: Option<&BotRecord>) -> String {
         let Some(bot) = bot else { return String::new() };
         let paths = BotHomePaths::from_record(&self.active_bots_root(), bot);
@@ -2043,7 +2064,11 @@ impl WincAdeShell {
                             let mut count = 0;
                             let mut bytes = 0;
                             let approved = a.preview.take();
-                            for b in &self.bot_records {
+                            for b in self
+                                .bot_records
+                                .iter()
+                                .filter(|b| b.memory_enabled && !p.excluded.contains(&b.id))
+                            {
                                 let paths = BotHomePaths::from_record(&root, b);
                                 if self.snapshot.schedule_history.iter().any(|r|r.bot_id==b.id&&r.status==winc_ade_runtime::schedule::ScheduleRunStatus::Running)||self.snapshot.sessions.iter().any(|s| {
                                     (draw::same_path(&s.worktree_path,&paths.working_dir)||b.sessions.iter().any(|session|session.id==s.id))
@@ -4279,22 +4304,7 @@ impl ShellHost for WincAdeShell {
                             a.note.clone(),
                             "本地时间 · 离线设备可能重复执行 · 立即梳理会保存维护策略".into(),
                             self.cleanup_label(bot),
-                            self.snapshot
-                                .schedule_history
-                                .iter()
-                                .filter(|r| {
-                                    bot.is_some_and(|b| b.id == r.bot_id)
-                                        && r.schedule_id.starts_with("@memory-")
-                                })
-                                .max_by_key(|r| r.started_at)
-                                .map(|r| {
-                                    format!(
-                                        "上次梳理 · {} {}",
-                                        winc_ade_runtime::maintenance::local_time(r.started_at),
-                                        r.status.as_key()
-                                    )
-                                })
-                                .unwrap_or_else(|| "暂无梳理记录".into()),
+                            self.maintenance_label(bot),
                         ]
                     } else {
                         vec![]
