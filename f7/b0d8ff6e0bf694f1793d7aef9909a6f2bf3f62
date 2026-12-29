@@ -1,0 +1,37 @@
+crates/winc-ade-app/src/lib.rs
+  s_14cc86fe0a1c18::t_02798c54f7d6ba 1145-1165,2067-2071,4307
+crates/winc-ade-app/src/schedules.rs
+  s_6ddc68ee1196b2::t_86e2fdb3ef59fc 222-223,229-232,259-288
+crates/winc-ade-runtime/src/bot_sync.rs
+  s_6ddc68ee1196b2::t_f8906dd2344ea4 295-307,312-319,322-381,383-396,398,617-642,650-660,678,680-683
+crates/winc-ade-runtime/src/maintenance.rs
+  s_14cc86fe0a1c18::t_c89e9c89427f25 100-101,119-121
+crates/winc-ade-runtime/src/transport.rs
+  s_14cc86fe0a1c18::t_76facf26b1b014 500-502,547,581-613,752-762,4520-4576,4593,4601-4615,4624,4638
+docs/architecture/context-map.md
+  s_14cc86fe0a1c18::t_aafa1f56e741d9 163-166
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "f7b0d8ff6e0bf694f1793d7aef9909a6f2bf3f62",
+  "prompts": {},
+  "sessions": {
+    "s_14cc86fe0a1c18": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2bb3f-6b1f-7ef1-893a-08a97d3d5b61",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    },
+    "s_6ddc68ee1196b2": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c1a0-c671-7c81-8033-ee46764acb1c",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
