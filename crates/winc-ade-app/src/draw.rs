@@ -5553,7 +5553,9 @@ fn draw_bot_panel_schedules_tab(
             .schedule_history
             .iter()
             .filter(|run| run.bot_id == bot_id && run.schedule_id == sched.id)
-            .max_by_key(|run| run.started_at);
+            .enumerate()
+            .max_by_key(|(idx, run)| (run.started_at, *idx))
+            .map(|(_, run)| run);
         let extra_height = if history.is_some() { 24.0 } else { 0.0 };
         let card = Rect::new(body.x, y, body.w, 146.0 + extra_height);
         frame.rect_clipped(card, RADIUS_ROW, p.group_bg, body);

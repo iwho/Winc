@@ -56,6 +56,14 @@ wake callback (`ShellWake::wake` in `winc-ade-app`).
   `shutdown_daemon()` stops it gracefully and cleans up `winc-aded.json`).
 - Standalone binary: `crates/winc-ade-runtime/src/bin/winc-aded.rs` accepts
   optional `--state <path>` and `--discovery <path>`.
+- With discovery enabled, `DaemonServer` holds an exclusive standard-library
+  file lock on the sibling `.lock` file before reading discovery and through
+  runtime shutdown and discovery cleanup. The lock file stays on disk; only its
+  open handle owns the lock. Contenders fail before touching discovery, even if
+  its version or contents have become invalid. Legacy unlocked endpoints must
+  answer a bounded token-authenticated Hello/Welcome probe to block takeover;
+  an unrelated TCP listener does not count as an ADE daemon. Cleanup checks PID,
+  token and port together.
 - GUI opt-in: setting `WINC_ADE_DAEMON=1` lets `WincAdeShell::new` connect via
   `RuntimeClient::connect_daemon`, falling back seamlessly to
   `InProcessTransport` when no daemon is running.
@@ -75,6 +83,17 @@ wake callback (`ShellWake::wake` in `winc-ade-app`).
 - `InProcessTransport::start` waits on a one-shot readiness channel until the
   initial snapshot is loaded and published so the first UI frame restores saved
   state synchronously.
+- Schedule starts save the cursor, Running history and session before publishing
+  the run or connecting a provider. A failed save rolls back these changes and
+  leaves a scheduled slot eligible for retry. Terminal history, cursor, session
+  result and Inbox are saved together before terminal run events are published;
+  failed terminal saves retain their outcome in memory for later persistence
+  retries. Ordinary save failures keep the runtime dirty. A restart closes saved
+  Running sessions through the same terminal path as failed/interrupted, adding
+  one TurnFailed Inbox item per run. Closing a session clears its Inbox after
+  closing its active schedule run. Both polling and manual execution use the
+  same definition-cache update path and notify `SchedulesChanged` on changes;
+  manual execution preserves an existing scheduled slot.
 
 ## Inbox lifecycle
 

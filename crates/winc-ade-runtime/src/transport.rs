@@ -3,7 +3,7 @@
 //! [`RuntimeTransport`] 抽象了客户端与运行时后端之间的通信协议；阶段 I 使用
 //! [`InProcessTransport`] 在单一协调线程上运行，后续可无缝替换为本地 IPC 客户端。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -270,6 +270,13 @@ impl Drop for InProcessTransport {
 }
 
 /// 运行时协调引擎（仅在协调线程内部拥有可变状态）。
+#[derive(Clone)]
+struct PendingScheduleFinish {
+    success: bool,
+    code: Option<String>,
+    summary: String,
+}
+
 struct Engine {
     config: RuntimeConfig,
     factory: Arc<dyn ProviderFactory>,
@@ -282,6 +289,8 @@ struct Engine {
     conns: HashMap<String, SessionConn>,
     schedule_cache: BTreeMap<String, Vec<ScheduleRecord>>,
     schedule_next_check: Instant,
+    pending_schedule_finishes: BTreeMap<String, PendingScheduleFinish>,
+    pending_session_closes: BTreeSet<String>,
     worktrees: BTreeMap<PathBuf, Vec<WorktreeRecord>>,
     worktree_watches: BTreeMap<PathBuf, (PathBuf, Option<SystemTime>)>,
     transcripts: BTreeMap<String, Vec<TranscriptEntry>>,
@@ -321,22 +330,12 @@ impl Engine {
         let next_id = next_id_from_state(&state);
 
         let now = now_secs();
-        for run in state
+        let interrupted: Vec<_> = state
             .schedule_history
-            .iter_mut()
+            .iter()
             .filter(|r| r.status == ScheduleRunStatus::Running)
-        {
-            run.status = ScheduleRunStatus::Failed;
-            run.finished_at = Some(now);
-            run.error_code = Some("interrupted".into());
-            run.summary = Some("进程重启中断".into());
-            if let Some(cursor) = state
-                .schedule_runs
-                .get_mut(&schedule_run_key(&run.bot_id, &run.schedule_id))
-            {
-                cursor.last_status = Some("failed".into());
-            }
-        }
+            .filter_map(|r| r.session_id.clone())
+            .collect();
         let mut engine = Self {
             config,
             factory,
@@ -348,6 +347,8 @@ impl Engine {
             state,
             conns: HashMap::new(),
             schedule_cache: BTreeMap::new(),
+            pending_schedule_finishes: BTreeMap::new(),
+            pending_session_closes: BTreeSet::new(),
             schedule_next_check: Instant::now() + Duration::from_secs(15),
             worktrees: BTreeMap::new(),
             worktree_watches: BTreeMap::new(),
@@ -360,6 +361,14 @@ impl Engine {
             next_id,
             dirty: false,
         };
+        for session_id in interrupted {
+            engine.finish_schedule(
+                &session_id,
+                false,
+                Some("interrupted"),
+                "进程重启中断".into(),
+            );
+        }
         engine.reload_schedules(now);
         engine.trim_schedule_history();
         if startup_err.is_none()
@@ -438,28 +447,39 @@ impl Engine {
         Some(BotHomePaths::from_record(&root, bot))
     }
 
-    fn reload_schedules(&mut self, now: u64) {
-        let mut cache = BTreeMap::new();
-        for bot in &self.state.bots {
-            let paths = self.schedule_paths(&bot.id).expect("known Bot");
-            let schedules = load_bot_schedules(&paths.home_dir);
-            for schedule in &schedules {
-                let run = self
-                    .state
-                    .schedule_runs
-                    .entry(schedule_run_key(&bot.id, &schedule.id))
-                    .or_default();
-                if !schedule.enabled {
-                    run.next_run_at = None;
-                } else if run.next_run_at.is_none() {
-                    run.next_run_at = next_run_after(&schedule.expr, now);
-                }
+    fn reload_bot_schedules_inner(&mut self, bot_id: &str, now: u64) {
+        let Some(paths) = self.schedule_paths(bot_id) else {
+            return;
+        };
+        let schedules = load_bot_schedules(&paths.home_dir);
+        for schedule in &schedules {
+            let run = self
+                .state
+                .schedule_runs
+                .entry(schedule_run_key(bot_id, &schedule.id))
+                .or_default();
+            if !schedule.enabled {
+                run.next_run_at = None;
+            } else if run.next_run_at.is_none() {
+                run.next_run_at = next_run_after(&schedule.expr, now);
             }
-            cache.insert(bot.id.clone(), schedules);
         }
-        if cache != self.schedule_cache {
-            self.schedule_cache = cache;
+        if self.schedule_cache.get(bot_id) != Some(&schedules) {
+            self.schedule_cache.insert(bot_id.to_owned(), schedules);
             self.emit(RuntimeEvent::SchedulesChanged);
+            self.mark_changed();
+        }
+    }
+
+    fn reload_schedules(&mut self, now: u64) {
+        let bots: Vec<_> = self.state.bots.iter().map(|b| b.id.clone()).collect();
+        let previous_len = self.schedule_cache.len();
+        self.schedule_cache.retain(|id, _| bots.contains(id));
+        if self.schedule_cache.len() != previous_len {
+            self.emit(RuntimeEvent::SchedulesChanged);
+        }
+        for id in bots {
+            self.reload_bot_schedules_inner(&id, now);
         }
         self.mark_changed();
     }
@@ -568,6 +588,8 @@ impl Engine {
                 && r.schedule_id == schedule.id
                 && r.status == ScheduleRunStatus::Running
         });
+        // No events or provider effects may escape until this tentative state is saved.
+        let previous = self.state.clone();
         let cursor = self
             .state
             .schedule_runs
@@ -597,6 +619,12 @@ impl Engine {
             run.summary = Some("上一次执行仍在进行中，已跳过本次触发".into());
             self.state.schedule_history.push(run.clone());
             self.trim_schedule_history();
+            if let Err(err) = self.try_persist() {
+                self.state = previous;
+                self.dirty = true;
+                self.emit(RuntimeEvent::Error(RuntimeError::Persistence(err)));
+                return;
+            }
             self.emit(RuntimeEvent::ScheduleRunUpdated(run));
             self.mark_changed();
             return;
@@ -621,9 +649,14 @@ impl Engine {
         });
         self.state.schedule_history.push(run.clone());
         self.trim_schedule_history();
+        if let Err(err) = self.try_persist() {
+            self.state = previous;
+            self.dirty = true;
+            self.emit(RuntimeEvent::Error(RuntimeError::Persistence(err)));
+            return;
+        }
         self.emit(RuntimeEvent::ScheduleRunUpdated(run));
         self.mark_changed();
-        self.persist();
         let context = bot_home::build_bot_context(
             &paths,
             &bot.system_prompt,
@@ -676,6 +709,18 @@ impl Engine {
         code: Option<&str>,
         summary: String,
     ) -> bool {
+        // Duplicate provider failures must not replace an already observed outcome.
+        let pending = self.pending_schedule_finishes.get(session_id).cloned();
+        let (success, code, summary) = match &pending {
+            Some(outcome) => (
+                outcome.success,
+                outcome.code.as_deref(),
+                outcome.summary.clone(),
+            ),
+            None => (success, code, summary),
+        };
+        // Roll back all terminal changes together; the outcome is retained for retry.
+        let previous = self.state.clone();
         let Some(run) = self.state.schedule_history.iter_mut().find(|r| {
             r.status == ScheduleRunStatus::Running && r.session_id.as_deref() == Some(session_id)
         }) else {
@@ -693,7 +738,12 @@ impl Engine {
         if let Some(session) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
             session.updated_at = now_secs();
             session.active_turn = None;
-            if session.last_turn_status != Some(TurnStatus::Interrupted) {
+            if code == Some("interrupted") {
+                session.status = SessionStatus::Idle;
+            }
+            if code == Some("interrupted")
+                || session.last_turn_status != Some(TurnStatus::Interrupted)
+            {
                 session.last_turn_status = Some(if success {
                     TurnStatus::Completed
                 } else {
@@ -723,10 +773,24 @@ impl Engine {
             },
             session_id,
             format!("[计划] {}", updated.schedule_title),
-            summary,
+            summary.clone(),
             None,
         );
         self.trim_schedule_history();
+        if let Err(err) = self.try_persist() {
+            self.state = previous;
+            self.pending_schedule_finishes
+                .entry(session_id.to_owned())
+                .or_insert(PendingScheduleFinish {
+                    success,
+                    code: code.map(str::to_owned),
+                    summary,
+                });
+            self.dirty = true;
+            self.emit(RuntimeEvent::Error(RuntimeError::Persistence(err)));
+            return true;
+        }
+        self.pending_schedule_finishes.remove(session_id);
         self.emit(RuntimeEvent::ScheduleRunUpdated(updated));
         self.mark_changed();
         true
@@ -795,10 +859,12 @@ impl Engine {
                 bot_id,
                 schedule_id,
             } => {
-                if let Some(paths) = self.schedule_paths(&bot_id) {
-                    let schedules = load_bot_schedules(&paths.home_dir);
-                    let schedule = schedules.iter().find(|s| s.id == schedule_id).cloned();
-                    self.schedule_cache.insert(bot_id.clone(), schedules);
+                if self.schedule_paths(&bot_id).is_some() {
+                    self.reload_bot_schedules_inner(&bot_id, now_secs());
+                    let schedule = self.schedule_cache[&bot_id]
+                        .iter()
+                        .find(|s| s.id == schedule_id)
+                        .cloned();
                     if let Some(schedule) = schedule {
                         self.execute_schedule(
                             &bot_id,
@@ -1607,13 +1673,18 @@ impl Engine {
         self.approvals.retain(|_, v| v.session_id != session_id);
         self.elicitations.retain(|_, v| v.session_id != session_id);
         self.transcripts.remove(session_id);
-        self.state.inbox.retain(|i| i.session_id != session_id);
         self.finish_schedule(
             session_id,
             false,
             Some("session_closed"),
             "计划会话已关闭".into(),
         );
+        if self.pending_schedule_finishes.contains_key(session_id) {
+            self.pending_session_closes.insert(session_id.to_owned());
+            return;
+        }
+        self.pending_session_closes.remove(session_id);
+        self.state.inbox.retain(|i| i.session_id != session_id);
 
         let Some(pos) = self.state.sessions.iter().position(|s| s.id == session_id) else {
             self.emit(RuntimeEvent::Error(RuntimeError::SessionNotFound(
@@ -2362,7 +2433,9 @@ pub(crate) fn validate_bot_id(id: &str) -> Result<(), String> {
         return Err("bot id cannot be empty".to_owned());
     }
     if trimmed != id {
-        return Err(format!("invalid bot id '{id}': leading/trailing whitespace"));
+        return Err(format!(
+            "invalid bot id '{id}': leading/trailing whitespace"
+        ));
     }
     if trimmed == "." || trimmed == ".." || trimmed.contains("..") {
         return Err(format!("invalid bot id '{id}': path traversal not allowed"));
@@ -2531,12 +2604,33 @@ impl Engine {
         *self.snapshot.lock().unwrap_or_else(PoisonError::into_inner) = snap;
     }
 
+    fn try_persist(&mut self) -> Result<(), String> {
+        match self.config.state_path.as_deref() {
+            Some(path) => save_state(path, &self.state),
+            None => Ok(()),
+        }
+    }
+
     fn persist(&mut self) {
-        let Some(path) = self.config.state_path.as_deref() else {
-            return;
-        };
-        if let Err(err) = save_state(path, &self.state) {
-            self.emit(RuntimeEvent::Error(RuntimeError::Persistence(err)));
+        for (session, outcome) in self.pending_schedule_finishes.clone() {
+            self.finish_schedule(
+                &session,
+                outcome.success,
+                outcome.code.as_deref(),
+                outcome.summary,
+            );
+        }
+        for session in self.pending_session_closes.clone() {
+            if !self.pending_schedule_finishes.contains_key(&session) {
+                self.close_session(&session);
+            }
+        }
+        match self.try_persist() {
+            Ok(()) => self.dirty = !self.pending_schedule_finishes.is_empty(),
+            Err(err) => {
+                self.dirty = true;
+                self.emit(RuntimeEvent::Error(RuntimeError::Persistence(err)));
+            }
         }
     }
 
@@ -4251,6 +4345,297 @@ mod tests {
         );
     }
 
+    // A directory at the destination reliably rejects atomic replacement on every platform.
+    fn block_state_file(f: &ScheduleFixture) -> PathBuf {
+        let path = f.engine.config.state_path.as_ref().unwrap();
+        let backup = path.with_extension("backup");
+        std::fs::rename(path, &backup).unwrap();
+        std::fs::create_dir(path).unwrap();
+        backup
+    }
+
+    fn restore_state_file(f: &ScheduleFixture, backup: PathBuf) {
+        let path = f.engine.config.state_path.as_ref().unwrap();
+        std::fs::remove_dir(path).unwrap();
+        std::fs::rename(backup, path).unwrap();
+    }
+
+    #[test]
+    fn schedule_start_persistence_failure_rolls_back_before_connect_and_retries_once() {
+        for manual in [false, true] {
+            let mut f = schedule_fixture(false);
+            let controls = Arc::new(Mutex::new(Vec::new()));
+            f.engine.factory = Arc::new(MockFactory {
+                submitted: f.submitted.clone(),
+                controls: Some(controls.clone()),
+            });
+            let now = now_secs();
+            let key = schedule_run_key("bot-1", "s");
+            f.engine
+                .state
+                .schedule_runs
+                .get_mut(&key)
+                .unwrap()
+                .next_run_at = Some(now);
+            f.engine.persist();
+            let previous = f.engine.state.clone();
+            let backup = block_state_file(&f);
+            f.events.try_iter().for_each(drop);
+            if manual {
+                trigger_manual(&mut f.engine);
+            } else {
+                f.engine.poll_schedules(now);
+            }
+            assert_eq!(f.engine.state, previous);
+            assert!(f.engine.conns.is_empty());
+            assert!(
+                controls.lock().unwrap().is_empty(),
+                "connect must not be called"
+            );
+            assert!(f.submitted.lock().unwrap().is_empty());
+            assert!(f.engine.dirty);
+            let events: Vec<_> = f.events.try_iter().collect();
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, RuntimeEvent::Error(RuntimeError::Persistence(_))))
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, RuntimeEvent::ScheduleRunUpdated(_)))
+            );
+            assert_eq!(
+                load_state(&backup).unwrap().schedule_history,
+                previous.schedule_history
+            );
+            restore_state_file(&f, backup);
+            if manual {
+                trigger_manual(&mut f.engine);
+            } else {
+                f.engine.poll_schedules(now);
+            }
+            // Ready is injected only after checking that exactly one connection was created.
+            assert_eq!(controls.lock().unwrap().len(), 1);
+            controls.lock().unwrap()[0].push(AgentEvent::Ready {
+                login_required: false,
+            });
+            let session = f.engine.state.sessions[0].id.clone();
+            f.engine.drain_session(&session);
+            f.engine.drain_session(&session);
+            let submitted = f.submitted.lock().unwrap();
+            assert_eq!(
+                submitted
+                    .iter()
+                    .filter(|(_, cmd)| cmd == "NewSession")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                submitted
+                    .iter()
+                    .filter(|(_, cmd)| cmd.starts_with("Send:"))
+                    .count(),
+                1
+            );
+            assert_eq!(f.engine.state.schedule_history.len(), 1);
+            if manual {
+                assert_eq!(f.engine.state.schedule_runs[&key].next_run_at, Some(now));
+            } else {
+                assert!(f.engine.state.schedule_runs[&key].next_run_at.unwrap() > now);
+            }
+        }
+    }
+
+    #[test]
+    fn schedule_finish_persistence_failure_retries_without_publishing_terminal_state() {
+        for success in [false, true] {
+            let mut f = schedule_fixture(false);
+            trigger_manual(&mut f.engine);
+            let session = f.engine.state.sessions[0].id.clone();
+            let previous = f.engine.state.clone();
+            let backup = block_state_file(&f);
+            f.events.try_iter().for_each(drop);
+            assert!(
+                f.engine
+                    .finish_schedule(&session, success, Some("test"), "result".into())
+            );
+            assert_eq!(f.engine.state, previous);
+            assert!(f.engine.dirty);
+            let events: Vec<_> = f.events.try_iter().collect();
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, RuntimeEvent::Error(RuntimeError::Persistence(_))))
+            );
+            assert!(!events.iter().any(|e| matches!(
+                e,
+                RuntimeEvent::ScheduleRunUpdated(_) | RuntimeEvent::StateChanged
+            )));
+            assert_eq!(
+                f.engine.snapshot.lock().unwrap().schedule_history[0].status,
+                ScheduleRunStatus::Running
+            );
+            restore_state_file(&f, backup);
+            f.engine.persist();
+            assert!(f.engine.pending_schedule_finishes.is_empty());
+            assert!(!f.engine.dirty);
+            let expected = if success {
+                ScheduleRunStatus::Succeeded
+            } else {
+                ScheduleRunStatus::Failed
+            };
+            assert_eq!(f.engine.state.schedule_history[0].status, expected);
+            assert_eq!(
+                load_state(f.engine.config.state_path.as_ref().unwrap())
+                    .unwrap()
+                    .schedule_history[0]
+                    .status,
+                expected
+            );
+            let events: Vec<_> = f.events.try_iter().collect();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| matches!(e, RuntimeEvent::ScheduleRunUpdated(_)))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                f.engine
+                    .state
+                    .inbox
+                    .iter()
+                    .filter(|i| i.session_id == session
+                        && matches!(i.kind, InboxKind::TurnCompleted | InboxKind::TurnFailed))
+                    .count(),
+                1
+            );
+            f.engine.persist();
+            assert!(
+                !f.events
+                    .try_iter()
+                    .any(|e| matches!(e, RuntimeEvent::ScheduleRunUpdated(_)))
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_persistence_failure_keeps_dirty_until_recovery() {
+        let mut f = schedule_fixture(false);
+        let backup = block_state_file(&f);
+        f.engine.dirty = false;
+        f.engine.persist();
+        assert!(f.engine.dirty);
+        restore_state_file(&f, backup);
+        f.engine.persist();
+        assert!(!f.engine.dirty);
+    }
+
+    #[test]
+    fn close_after_failed_terminal_save_preserves_first_outcome_and_cleans_inbox() {
+        let mut f = schedule_fixture(false);
+        trigger_manual(&mut f.engine);
+        let session = f.engine.state.sessions[0].id.clone();
+        let backup = block_state_file(&f);
+        f.engine
+            .finish_schedule(&session, true, None, "first result".into());
+        f.engine
+            .finish_schedule(&session, false, Some("disconnected"), "late failure".into());
+        f.engine.close_session(&session);
+        assert!(f.engine.pending_session_closes.contains(&session));
+        restore_state_file(&f, backup);
+        f.engine.persist();
+        assert!(f.engine.pending_session_closes.is_empty());
+        assert!(f.engine.pending_schedule_finishes.is_empty());
+        assert!(!f.engine.state.sessions.iter().any(|s| s.id == session));
+        assert!(!f.engine.state.inbox.iter().any(|i| i.session_id == session));
+        let run = &f.engine.state.schedule_history[0];
+        assert_eq!(run.status, ScheduleRunStatus::Succeeded);
+        assert_eq!(run.summary.as_deref(), Some("first result"));
+        let disk = load_state(f.engine.config.state_path.as_ref().unwrap()).unwrap();
+        assert_eq!(disk.schedule_history, f.engine.state.schedule_history);
+        assert!(!disk.inbox.iter().any(|i| i.session_id == session));
+    }
+
+    #[test]
+    fn closing_schedule_sessions_removes_inbox_and_is_idempotent_even_after_write_failure() {
+        for completed in [false, true] {
+            for blocked in [false, true] {
+                let mut f = schedule_fixture(false);
+                trigger_manual(&mut f.engine);
+                let session = f.engine.state.sessions[0].id.clone();
+                if completed {
+                    finish_test_run(&mut f.engine, &session, TurnStatus::Completed);
+                }
+                let backup = blocked.then(|| block_state_file(&f));
+                f.engine.close_session(&session);
+                if let Some(backup) = backup {
+                    restore_state_file(&f, backup);
+                    f.engine.persist();
+                }
+                f.engine.persist();
+                assert!(!f.engine.state.sessions.iter().any(|s| s.id == session));
+                assert!(!f.engine.state.inbox.iter().any(|i| i.session_id == session));
+                let run = &f.engine.state.schedule_history[0];
+                assert_eq!(
+                    run.status,
+                    if completed {
+                        ScheduleRunStatus::Succeeded
+                    } else {
+                        ScheduleRunStatus::Failed
+                    }
+                );
+                if !completed {
+                    assert_eq!(run.error_code.as_deref(), Some("session_closed"));
+                }
+                let previous = f.engine.state.clone();
+                f.engine.close_session(&session);
+                assert_eq!(f.engine.state, previous);
+                let disk = load_state(f.engine.config.state_path.as_ref().unwrap()).unwrap();
+                assert!(!disk.sessions.iter().any(|s| s.id == session));
+                assert!(!disk.inbox.iter().any(|i| i.session_id == session));
+            }
+        }
+    }
+
+    #[test]
+    fn manual_run_notifies_external_schedule_changes_including_deleted_target() {
+        for deleted in [false, true] {
+            let mut f = schedule_fixture(false);
+            let paths = f.engine.schedule_paths("bot-1").unwrap();
+            let mut schedules = load_bot_schedules(&paths.home_dir);
+            if deleted {
+                schedules.clear();
+            } else {
+                schedules[0].title = "external title".into();
+                schedules[0].expr = "@every 2m".into();
+            }
+            save_bot_schedules(&paths.home_dir, &schedules).unwrap();
+            let next = f.engine.state.schedule_runs[&schedule_run_key("bot-1", "s")].next_run_at;
+            f.events.try_iter().for_each(drop);
+            trigger_manual(&mut f.engine);
+            assert!(
+                f.events
+                    .try_iter()
+                    .any(|e| matches!(e, RuntimeEvent::SchedulesChanged))
+            );
+            assert_eq!(f.engine.schedule_cache["bot-1"], schedules);
+            assert_eq!(
+                f.engine.state.schedule_runs[&schedule_run_key("bot-1", "s")].next_run_at,
+                next
+            );
+            if deleted {
+                assert!(f.engine.state.schedule_history.is_empty());
+            } else {
+                assert_eq!(
+                    f.engine.state.schedule_history[0].schedule_title,
+                    "external title"
+                );
+            }
+        }
+    }
+
     #[test]
     fn schedules_execute_structured_protocol_in_both_host_modes_and_report_terminal_state() {
         for host in [false, true] {
@@ -4450,6 +4835,30 @@ mod tests {
             Some("failed")
         );
         assert!(recovered.state.schedule_history[0].finished_at.is_some());
+        let session = recovered.state.schedule_history[0]
+            .session_id
+            .as_ref()
+            .unwrap();
+        let record = recovered
+            .state
+            .sessions
+            .iter()
+            .find(|s| &s.id == session)
+            .unwrap();
+        assert_eq!(record.last_turn_status, Some(TurnStatus::Failed));
+        assert_eq!(record.last_error.as_deref(), Some("进程重启中断"));
+        assert_eq!(record.status, SessionStatus::Idle);
+        assert_eq!(
+            recovered
+                .state
+                .inbox
+                .iter()
+                .filter(|i| &i.session_id == session && i.kind == InboxKind::TurnFailed)
+                .count(),
+            1
+        );
+        let (again, _) = schedule_engine(recovered.config.clone(), recovered.factory.clone());
+        assert_eq!(again.state.inbox, recovered.state.inbox);
         let mut recovered = recovered;
         trigger_manual(&mut recovered);
         assert_ne!(recovered.state.schedule_history[1].id, run_id);
