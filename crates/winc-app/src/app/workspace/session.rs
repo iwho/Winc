@@ -740,6 +740,7 @@ impl App {
             .agent
             .as_ref()
             .and_then(|panel| panel.review_guard_previous_all_locked)
+            .or(self.shell_review_previous_all_locked)
             .unwrap_or_else(|| self.editor.all_locked());
         let pinned = (self.editor.documents.iter())
             .filter(|doc| doc.is_pinned())

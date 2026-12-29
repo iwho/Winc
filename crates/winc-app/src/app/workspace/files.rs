@@ -500,6 +500,9 @@ impl App {
         if self.agent_guard_blocks() || self.set_agent_review_lock(on) {
             return;
         }
+        if let Some(previous) = &mut self.shell_review_previous_all_locked {
+            *previous = on;
+        }
         self.editor.set_all_locked(on);
         self.reset_blink();
         self.remember_session();

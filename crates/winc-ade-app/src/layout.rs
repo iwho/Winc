@@ -60,9 +60,9 @@ pub enum RightPaneMode {
     /// 默认状态：主工作区（Agent）+ 右侧功能区（Winc 文件树/搜索/Git），审阅区隐藏。
     #[default]
     Tools,
-    /// 从主工作区点击文件进入：主工作区 + 审阅区（编辑器/Diff/预览），功能区隐藏；关闭审阅区后回到 `Tools`。
+    /// 从主工作区点击文件进入：主工作区 + 审阅区（编辑器/Diff/预览），功能区隐藏。
     Review,
-    /// 从功能区点击文件进入：主工作区隐藏，审阅区 + 功能区全屏展现（完整文件编辑器模式）。
+    /// 从模式切换按钮或功能区文件进入：隐藏 Agent，显示完整编辑器和已展开的功能区。
     FullscreenEditor,
     /// Bot content inside the host tools island, below its shared header.
     BotPanel,
@@ -149,8 +149,8 @@ pub enum HitTarget {
     ToggleTerminal,
     /// 开启或关闭单进程内嵌回环 IPC 监听（供 `winc-ade dispatch` 连接）。
     ToggleIpc,
-    /// 关闭审阅区 / 退出全屏编辑器，恢复功能区与主工作区。
-    CloseReview,
+    /// 在 Agent 主工作区与完整编辑器之间切换，审阅时返回 Agent。
+    ToggleEditorMode,
     /// 打开宿主基础设置窗口。
     OpenSettings,
     /// 切换当前编辑/审阅区的锁定（只读）状态。
@@ -539,7 +539,7 @@ impl AdeLayout {
 
         let (main, main_visible, review, diff_divider, diff) = match right_mode {
             RightPaneMode::FullscreenEditor => {
-                if can_split {
+                if right_open && can_split {
                     let rev_w = (rest_w - ISLAND_GAP - side_w).max(0.0);
                     let rev_r = Rect::new(rest_x, top, rev_w, card_h);
                     let div_r = Rect::new(rev_r.right(), top, ISLAND_GAP, card_h);

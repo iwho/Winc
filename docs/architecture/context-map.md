@@ -113,6 +113,20 @@ ADE 右栏原生终端的跨 crate 接入见 `docs/architecture/ade-right-termin
 不要把生成产物当成源文件修改。详细约束见
 `docs/architecture/syntax-pipeline.md`。
 
+### ADE 主工作区模式切换
+
+`winc-ade-app` 统一绘制并处理 Agent 与完整编辑器之间的切换按钮，审阅、预览和
+Diff 共用编辑器标题栏上的返回入口。按钮复用审阅标题行并将实际点击矩形加入标题栏
+拖拽排除区。切换通过 `RightPaneMode` 更新 Agent 和编辑器的挂载区域，保留宿主中的
+会话、文档和预览状态。完整编辑器中的右栏点击只更新右栏显隐和所属上下文的标签，
+返回 Agent 时继续使用对应的 Bot 或工作树标签。
+
+跨 crate 接入限于 `winc-app` 的窗口壳适配层。 `FrameMeta::mode_switch_rect`
+供宿主转发标题栏鼠标事件和预留 Agent 会话标签空间。宿主根据
+`FrameMeta::editor_review` 管理临时全局只读锁，离开审阅时恢复此前的全局锁设置，
+各文档的显式锁独立保留。经典 Winc 的标题栏分屏动作仍由
+Agent 面板处理。
+
 ## 高噪声文件
 
 - `crates/winc-syntax/src/lang/generated.rs`

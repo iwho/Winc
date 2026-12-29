@@ -1141,6 +1141,7 @@ pub struct App {
     pub(crate) shell: Option<Box<dyn crate::shell::ShellHost>>,
     /// 上一帧由 [`crate::shell::ShellHost::frame_meta`] 上报的平台铬与交互元数据。
     pub(crate) shell_meta: crate::shell::FrameMeta,
+    shell_review_previous_all_locked: Option<bool>,
     /// 外壳指定的窗口标题；为空时沿用默认标题。
     pub(crate) shell_title: Option<String>,
     /// 退出时是否跳过经典编辑器的现场写回。
@@ -1253,7 +1254,9 @@ impl App {
         if self.editor.all_locked() {
             let id = doc.id;
             self.editor.set_all_locked(false);
-            if let Some(doc) = self.editor.document_mut(id) {
+            if self.shell_review_previous_all_locked.is_none()
+                && let Some(doc) = self.editor.document_mut(id)
+            {
                 doc.set_locked(false);
             }
             self.reset_blink();
@@ -1405,15 +1408,13 @@ impl App {
         source: crate::shell::ShellFileOpenSource,
     ) {
         if self.shell.is_some() {
-            // 审阅区默认只读预览；从右侧功能区打开进入编辑器时恢复可读写，均可在底部状态栏手动切换。
-            match source {
-                crate::shell::ShellFileOpenSource::Agent => self.editor.set_all_locked(true),
-                crate::shell::ShellFileOpenSource::Tools => self.editor.set_all_locked(false),
-            }
-            self.reset_blink();
             self.with_shell(|shell, ctx| shell.on_file_opened(ctx, source));
             self.refresh_shell_meta((self.layout.window.w, self.layout.window.h));
             self.apply_shell_layout();
+            if self.shell_meta.editor_review {
+                self.editor.set_all_locked(true);
+            }
+            self.reset_blink();
             self.request_redraw();
         }
     }
@@ -1431,6 +1432,16 @@ impl App {
     pub(crate) fn apply_shell_layout(&mut self) {
         if self.shell.is_none() {
             return;
+        }
+        if self.shell_meta.editor_review {
+            if self.shell_review_previous_all_locked.is_none() {
+                self.shell_review_previous_all_locked = Some(self.editor.all_locked());
+                self.editor.set_all_locked(true);
+                self.reset_blink();
+            }
+        } else if let Some(previous) = self.shell_review_previous_all_locked.take() {
+            self.editor.set_all_locked(previous);
+            self.reset_blink();
         }
         if (self.shell_meta.tools_shell_content
             || self.shell_meta.tools_terminal_content

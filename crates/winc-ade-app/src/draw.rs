@@ -257,7 +257,9 @@ pub struct DrawState<'a> {
     /// 是否将中心主工作区交给宿主挂载的真实 `winc-agent` 面板。
     pub mount_real_agent: bool,
     /// 当前右边栏显示模式。
-    pub right_mode: crate::layout::RightPaneMode,
+    pub right_mode: RightPaneMode,
+    /// 右侧功能区是否挂载 Bot 内容。
+    pub shows_bot_tools: bool,
     /// 宿主当前编辑/审阅区的锁定（只读）状态。
     pub editor_lock: Option<ShellEditorLock>,
     /// 宿主当前仓库的 Git 分支与底部日志面板状态。
@@ -313,6 +315,8 @@ pub struct DrawOutput {
     pub bot_panel_scroll_to: Option<f32>,
     /// 本帧请求宿主挂载真实 `winc-agent` 面板的逻辑矩形。
     pub agent_rect: Option<Rect>,
+    /// 模式切换按钮的绘制、点击与标题栏排除矩形。
+    pub mode_button: Option<Rect>,
     /// 本帧请求宿主挂载原生审阅区 / 全屏编辑器的逻辑矩形。
     pub editor_rect: Option<Rect>,
     /// 本帧请求宿主挂载经典 Winc 功能区侧栏（文件树 / 搜索 / Git）的逻辑矩形。
@@ -388,58 +392,48 @@ pub fn draw_shell(
             MainView::Inbox => draw_inbox_card(frame, p, fonts, state, &mut out),
         }
     }
+    if let Some(pane) = layout.review.or(out.agent_rect.map(|_| layout.main))
+        && state.bot_modal.is_none()
+        && state.bot_sync_modal.is_none()
+    {
+        let right =
+            (pane.right() - 8.0).min(layout.bounds.right() - state.controls_right_inset - 4.0);
+        if right - pane.x >= BUTTON_SMALL + 4.0 && pane.h >= 30.0 {
+            let button = Rect::new(
+                right - BUTTON_SMALL,
+                pane.y + 5.0,
+                BUTTON_SMALL,
+                BUTTON_SMALL,
+            );
+            out.mode_button = Some(button);
+            out.hits.push(HitRegion {
+                rect: button,
+                target: HitTarget::ToggleEditorMode,
+            });
+            out.caption_excludes.push(button);
+        }
+    }
     if let Some(rev) = layout.review {
         let header_h = 30.0_f32.min(rev.h);
         let header = Rect::new(rev.x, rev.y, rev.w, header_h);
-        let right_inset = if layout.diff.is_none() {
-            state.controls_right_inset
-        } else {
-            0.0
-        };
         let label = match state.right_mode {
-            crate::layout::RightPaneMode::FullscreenEditor => "编辑器（返回 Agent）",
+            RightPaneMode::FullscreenEditor => "编辑器",
             _ => "审阅",
         };
+        let label_clip = Rect::new(
+            header.x,
+            header.y,
+            out.mode_button
+                .map_or(header.w, |button| (button.x - header.x - 4.0).max(0.0)),
+            header.h,
+        );
         frame.text(
             Font::ui(fonts.ui_small).bold(),
             (header.x + 12.0, fonts.ui_baseline(header, fonts.ui_small)),
             label,
             p.text_muted,
-            header,
+            label_clip,
         );
-        let close_rect = Rect::new(
-            (header.right() - right_inset - BUTTON_SMALL - 6.0).max(header.x),
-            header.y + (header.h - BUTTON_SMALL) * 0.5,
-            BUTTON_SMALL,
-            BUTTON_SMALL.min(header.h),
-        );
-        draw_winc_button(
-            frame,
-            p,
-            close_rect,
-            header,
-            close_rect.contains(state.hover.0, state.hover.1),
-            false,
-        );
-        icons::collapse(
-            frame,
-            (
-                close_rect.x + close_rect.w * 0.5,
-                close_rect.y + close_rect.h * 0.5,
-            ),
-            icons::Direction::Right,
-            if close_rect.contains(state.hover.0, state.hover.1) {
-                p.text
-            } else {
-                p.text_muted
-            },
-            header,
-        );
-        out.hits.push(HitRegion {
-            rect: close_rect,
-            target: HitTarget::CloseReview,
-        });
-        out.caption_excludes.push(close_rect);
         frame.rect_clipped(
             Rect::new(
                 rev.x + 1.0,
@@ -464,7 +458,7 @@ pub fn draw_shell(
         }
     }
     if let Some(tools_rect) = layout.diff {
-        if state.right_mode == RightPaneMode::BotPanel {
+        if state.shows_bot_tools {
             out.tools_rect = Some(Rect::new(
                 tools_rect.x + 4.0,
                 tools_rect.y + 2.0,
@@ -540,6 +534,45 @@ pub fn draw_shell(
         draw_bot_sync_modal(frame, p, fonts, state, modal, &mut out);
     }
     out
+}
+
+pub(super) fn draw_mode_button(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    bounds: Rect,
+    button: Rect,
+    hovered: bool,
+    returns_to_agent: bool,
+) {
+    draw_winc_button(frame, p, button, bounds, hovered, false);
+    let center = (button.x + button.w * 0.5, button.y + button.h * 0.5);
+    let color = if hovered { p.text } else { p.text_muted };
+    let hint = if returns_to_agent {
+        icons::sparkle(frame, center, color, button);
+        "返回 Agent"
+    } else {
+        icons::code(frame, center, color, button);
+        "切换到编辑器"
+    };
+    if hovered {
+        let font = Font::ui(fonts.ui_small);
+        let width = frame.measure(font, hint) + 16.0;
+        let tooltip = Rect::new(
+            (button.right() - width).max(bounds.x),
+            button.bottom() + 4.0,
+            width,
+            24.0,
+        );
+        draw_surface(frame, tooltip, p.editor_bg, p.border, 4.0, bounds);
+        frame.text(
+            font,
+            (tooltip.x + 8.0, fonts.ui_baseline(tooltip, fonts.ui_small)),
+            hint,
+            p.text,
+            tooltip.intersect(bounds),
+        );
+    }
 }
 
 /// 左侧导航栏 Bot 卡片与收起态头像的聚合主状态（按展示优先级排序）。

@@ -2444,11 +2444,21 @@ fn shell_review_file_open_displays_tab_without_hold_or_animation() {
 fn shell_mode_disables_agent_guard_and_switches_lock_between_review_and_editor() {
     struct LockShell {
         editor_rect: Option<Rect>,
+        review: bool,
     }
     impl crate::shell::ShellHost for LockShell {
+        fn on_file_opened(
+            &mut self,
+            _: &mut crate::shell::HostContext<'_>,
+            source: crate::shell::ShellFileOpenSource,
+        ) {
+            self.review = matches!(source, crate::shell::ShellFileOpenSource::Agent);
+        }
+
         fn frame_meta(&self, _viewport: (f32, f32)) -> crate::shell::FrameMeta {
             crate::shell::FrameMeta {
                 editor_rect: self.editor_rect,
+                editor_review: self.review,
                 ..Default::default()
             }
         }
@@ -2461,6 +2471,7 @@ fn shell_mode_disables_agent_guard_and_switches_lock_between_review_and_editor()
     let (mut app, _) = test_panel(0);
     app.shell = Some(Box::new(LockShell {
         editor_rect: Some(Rect::new(260.0, 6.0, 600.0, 600.0)),
+        review: false,
     }));
     app.refresh_shell_meta((1200.0, 800.0));
     app.sync_agent_guard();

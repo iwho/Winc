@@ -63,6 +63,7 @@ impl App {
             agent_worktrees: agent::WorktreeChannel::default(),
             shell: None,
             shell_meta: Default::default(),
+            shell_review_previous_all_locked: None,
             shell_title: None,
             shell_skip_classic_restore: false,
             run: terminal::run::RunConfigs::default(),
