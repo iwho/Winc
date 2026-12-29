@@ -1799,6 +1799,12 @@ mod tests {
         let ui = UiPreferences {
             bots_repo_url: Some("git@host:bots.git".into()),
             bots_auto_sync: false,
+            maintenance: crate::maintenance::Policy {
+                mode: 2,
+                capacity: true,
+                excluded: vec!["bot".into()],
+                ..Default::default()
+            },
             ..UiPreferences::default()
         };
         let msg = ClientMessage::Command(RuntimeCommand::SaveUiPreferences(ui.clone()));
@@ -1868,6 +1874,7 @@ mod tests {
                 bots_root: Some(PathBuf::from("/shared/ade-bots")),
                 bots_repo_url: Some("https://example.com/bots.git".into()),
                 bots_auto_sync: false,
+                maintenance: Default::default(),
                 nav_ratio: Some(0.16),
                 right_ratio: Some(0.2),
                 diff_open: true,

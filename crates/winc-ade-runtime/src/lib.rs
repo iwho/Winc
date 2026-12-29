@@ -13,6 +13,7 @@ pub use bot_sync::{
 };
 pub mod codec;
 pub mod ipc;
+pub mod maintenance;
 pub mod quota;
 pub mod schedule;
 pub mod store;
@@ -53,11 +54,12 @@ pub use transport::{
 };
 pub use types::{
     BotCreateRequest, BotItemKind, BotItemRecord, BotItemRequest, BotItemStatus, BotItemVerdict,
-    BotRecord, BotSessionRecord, BotUpdateRequest, DiffChange, DiffFileSummary, DiffReport, DispatchRecord, DispatchRequest,
-    DispatchStatus, FileDiff, InboxItem, InboxKind, InboxState, MAX_DIFF_BYTES,
-    MAX_TRANSCRIPT_ITEMS, MAX_TRANSCRIPT_TEXT_BYTES, ProjectRecord, RuntimeCommand, RuntimeError,
-    RuntimeEvent, RuntimeSnapshot, SavedAgentTab, SessionRecord, SessionStatus, TranscriptEntry,
-    TranscriptKind, UiPreferences, WorktreeCheckSummary, WorktreeRecord, backend_from_key,
+    BotRecord, BotSessionRecord, BotUpdateRequest, DiffChange, DiffFileSummary, DiffReport,
+    DispatchRecord, DispatchRequest, DispatchStatus, FileDiff, InboxItem, InboxKind, InboxState,
+    MAX_DIFF_BYTES, MAX_TRANSCRIPT_ITEMS, MAX_TRANSCRIPT_TEXT_BYTES, ProjectRecord, RuntimeCommand,
+    RuntimeError, RuntimeEvent, RuntimeSnapshot, SavedAgentTab, SessionRecord, SessionStatus,
+    TranscriptEntry, TranscriptKind, UiPreferences, WorktreeCheckSummary, WorktreeRecord,
+    backend_from_key,
 };
 pub use winc_agent::{ApprovalDecision, Backend, ElicitationResponse, PermissionMode, TurnStatus};
 

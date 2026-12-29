@@ -227,6 +227,9 @@ fn scan_changes(root: &Path) -> Result<bool, BotSyncError> {
             entries.next();
         }
         let path = std::str::from_utf8(&entry[3..]).map_err(|e| failure("status path", e))?;
+        if crate::maintenance::transient(path) {
+            continue;
+        }
         let full = root.join(path);
         if !full.exists() {
             continue;
@@ -272,23 +275,127 @@ pub fn sync_bots_repo(
         result.message = "已克隆 Bot 仓库".into();
         return Ok(result);
     }
-    if auto_push && scan_changes(root)? {
-        checked(root, "add", &["add", "-A"])?;
-        let diff = run(root, &["diff", "--cached", "--quiet"])?;
-        if diff.status.code() == Some(1) {
-            checked(
-                root,
-                "commit",
-                &[
+    if !run(root, &["diff", "--cached", "--quiet"])?
+        .status
+        .success()
+    {
+        return Err(failure("index", "暂存区非空，已暂停同步"));
+    }
+    let files = checked(
+        root,
+        "files",
+        &[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ],
+    )?;
+    let retained = files
+        .stdout
+        .split(|b| *b == 0)
+        .filter_map(|b| std::str::from_utf8(b).ok())
+        .filter(|path| {
+            matches!(path.split('/').nth(1), Some(".runtime"))
+                && matches!(path.split('/').nth(2), Some("tmp" | "logs" | "dispatch"))
+                && !crate::maintenance::transient(path)
+        })
+        .count();
+    if retained > 0 {
+        result.message = format!("同步完成，保留 {retained} 个未确认的运行目录文件");
+    }
+    let skip: Vec<_> = files
+        .stdout
+        .split(|b| *b == 0)
+        .filter_map(|b| std::str::from_utf8(b).ok())
+        .filter(|p| {
+            crate::maintenance::transient(p)
+                && root.join(p).symlink_metadata().is_ok_and(|m| m.is_file())
+                && root
+                    .join(p)
+                    .parent()
+                    .is_some_and(crate::maintenance::safe_dir)
+        })
+        .collect();
+    if auto_push && (scan_changes(root)? || !skip.is_empty()) {
+        // Reserve the real index while Git operates on a disposable copy.
+        let location = checked(root, "index", &["rev-parse", "--absolute-git-dir"])?;
+        let dir = std::path::PathBuf::from(
+            std::str::from_utf8(&location.stdout)
+                .map_err(|e| failure("index", e))?
+                .trim_end_matches(['\r', '\n']),
+        );
+        let index = dir.join("index");
+        let lock = dir.join("index.lock");
+        let mut reservation = fs::File::create_new(&lock).map_err(|e| failure("index", e))?;
+        let outcome = (|| {
+            if !run(root, &["diff", "--cached", "--quiet"])?
+                .status
+                .success()
+            {
+                return Err(failure("index", "暂存区非空，已暂停同步"));
+            }
+            if index.try_exists().map_err(|e| failure("index", e))? {
+                let mut source = fs::File::open(&index).map_err(|e| failure("index", e))?;
+                std::io::copy(&mut source, &mut reservation).map_err(|e| failure("index", e))?;
+            }
+            drop(reservation);
+            let stage = |op, args: &[&str]| {
+                let o = command(root)
+                    .env("GIT_INDEX_FILE", &lock)
+                    .args(args)
+                    .output()
+                    .map_err(|e| failure(op, e))?;
+                if o.status.success() {
+                    Ok(o)
+                } else {
+                    Err(failure(op, detail(&o)))
+                }
+            };
+            if !index.exists() {
+                stage("index", &["read-tree", "--empty"])?;
+            }
+            let excludes: Vec<_> = skip
+                .iter()
+                .map(|p| format!(":(exclude,literal){p}"))
+                .collect();
+            let mut args = vec!["add", "-A", "--", "."];
+            args.extend(excludes.iter().map(String::as_str));
+            stage("add", &args)?;
+            for &path in &skip {
+                stage(
+                    "untrack",
+                    &[
+                        "--literal-pathspecs",
+                        "rm",
+                        "--cached",
+                        "--ignore-unmatch",
+                        "--",
+                        path,
+                    ],
+                )?;
+            }
+            let diff = stage("diff", &["diff", "--cached", "--name-only", "-z"])?;
+            if !diff.stdout.is_empty() {
+                stage(
                     "commit",
-                    "-m",
-                    commit_message.unwrap_or("chore(bots): auto sync"),
-                ],
-            )?;
-            result.committed = true;
-        } else if !diff.status.success() {
-            return Err(failure("diff", detail(&diff)));
+                    &[
+                        "commit",
+                        "-m",
+                        commit_message.unwrap_or("chore(bots): auto sync"),
+                    ],
+                )?;
+                result.committed = true;
+
+                fs::rename(&lock, &index).map_err(|e| failure("index", e))?;
+            }
+            Ok(())
+        })();
+        if !result.committed {
+            let _ = fs::remove_file(lock);
         }
+        outcome?;
     }
     checked(root, "fetch", &["fetch", "origin"])?;
     let branch = checked(root, "branch", &["symbolic-ref", "--short", "HEAD"])?;
@@ -309,7 +416,49 @@ pub fn sync_bots_repo(
             "origin",
             &branch,
         ];
+        // A pull-only client must keep local copies when another device untracks artifacts.
+        let mut copies = Vec::new();
+        if !auto_push {
+            for name in &skip {
+                let path = root.join(name);
+                if !path.try_exists().map_err(|e| failure("backup", e))? {
+                    continue;
+                }
+                if !crate::maintenance::safe_dir(path.parent().unwrap_or(root))
+                    || path.is_symlink()
+                    || !path.is_file()
+                {
+                    return Err(failure("backup", "unsafe transient path"));
+                }
+                copies.push((
+                    path.clone(),
+                    fs::File::open(path).map_err(|e| failure("backup", e))?,
+                ));
+            }
+        }
         let o = run(root, &args)?;
+        for (path, mut source) in copies {
+            if path.try_exists().map_err(|e| failure("restore", e))? {
+                continue;
+            }
+            let parent = path.parent().unwrap_or(root);
+            for dir in parent
+                .ancestors()
+                .take_while(|p| *p != root)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+            {
+                if !dir.try_exists().map_err(|e| failure("restore", e))? {
+                    fs::create_dir(dir).map_err(|e| failure("restore", e))?
+                }
+                if !crate::maintenance::safe_dir(dir) {
+                    return Err(failure("restore", "unsafe transient parent"));
+                }
+            }
+            let mut dest = fs::File::create_new(path).map_err(|e| failure("restore", e))?;
+            std::io::copy(&mut source, &mut dest).map_err(|e| failure("restore", e))?;
+        }
         if !o.status.success() {
             let mut rebasing = false;
             for state in ["rebase-merge", "rebase-apply"] {
@@ -465,6 +614,114 @@ mod tests {
         );
     }
 
+    #[test]
+    fn commit_failure_recovers() {
+        let f = Fixture::new();
+        let root = f.clone_to("retry");
+        fs::write(root.join("note"), "user").unwrap();
+        checked(&root, "add", &["add", "note"]).unwrap();
+        let staged = || {
+            checked(&root, "diff", &["diff", "--cached", "--binary"])
+                .unwrap()
+                .stdout
+        };
+        let before = staged();
+        assert!(!before.is_empty());
+        assert!(sync_bots_repo(&root, &f.url, true, None).is_err());
+        assert_eq!(before, staged());
+        checked(&root, "reset", &["reset"]).unwrap();
+        checked(&root, "config", &["config", "user.name", ""]).unwrap();
+        assert!(sync_bots_repo(&root, &f.url, true, None).is_err());
+        assert!(staged().is_empty());
+        checked(&root, "config", &["config", "user.name", "Bot Test"]).unwrap();
+        assert!(f.sync(&root).committed);
+        assert_eq!(
+            fs::read_to_string(f.clone_to("verify").join("note")).unwrap(),
+            "user"
+        );
+    }
+    #[test]
+    fn legacy_untrack() {
+        let f = Fixture::new();
+        let root = f.clone_to("a");
+        let name = "bot/inspect-aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb.err";
+        fs::create_dir(root.join("bot")).unwrap();
+        let wake = "bot/wake123-AAAAAAAA-1111-2222-3333-bbbbbbbbbbbb.out";
+        let keep = [
+            "bot/.runtime/dispatch/evidence.json",
+            "bot/.runtime/dispatch/task.out",
+            "bot/.runtime/tmp/notes",
+            "bot/.runtime/logs/sub/home.log",
+            "bot/memory/home.log",
+        ];
+        for file in keep {
+            fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            fs::write(root.join(file), "keep").unwrap();
+        }
+        let mut legacy = vec![name.to_owned(), wake.to_owned()];
+        legacy.extend(
+            crate::maintenance::HOME_LOGS
+                .iter()
+                .map(|n| format!("bot/{n}")),
+        );
+        for file in &legacy {
+            fs::write(root.join(file), "local").unwrap();
+        }
+        fs::write(root.join(".gitignore"), "# custom").unwrap();
+        checked(&root, "add", &["add", "-f", "bot"]).unwrap();
+        assert!(sync_bots_repo(&root, &f.url, true, None).is_err());
+        checked(&root, "commit", &["commit", "-m", "legacy"]).unwrap();
+        checked(&root, "add", &["add", ".gitignore"]).unwrap();
+        checked(&root, "commit", &["commit", "-m", "rules"]).unwrap();
+        checked(&root, "push", &["push", "origin", "HEAD"]).unwrap();
+        let peer = f.clone_to("peer");
+        assert!(f.sync(&root).message.contains("保留 4 个"));
+        sync_bots_repo(&peer, &f.url, false, None).unwrap();
+        for file in keep {
+            checked(&root, "tracked", &["ls-files", "--error-unmatch", file]).unwrap();
+            assert_eq!(fs::read_to_string(peer.join(file)).unwrap(), "keep");
+        }
+        assert_eq!(fs::read_to_string(peer.join(name)).unwrap(), "local");
+        assert!(root.join(name).exists());
+        assert!(
+            checked(&root, "ls", &["ls-files", name])
+                .unwrap()
+                .stdout
+                .is_empty()
+        );
+        let rules = fs::read_to_string(root.join(".gitignore")).unwrap();
+        assert!(rules.contains("# custom"));
+        for file in &legacy {
+            assert_eq!(fs::read_to_string(peer.join(file)).unwrap(), "local");
+            assert!(
+                checked(&root, "ls", &["ls-files", file])
+                    .unwrap()
+                    .stdout
+                    .is_empty()
+            );
+            checked(&root, "ignored", &["check-ignore", "--no-index", file]).unwrap();
+        }
+        for file in [
+            "bot/home-user.log".into(),
+            format!("{name}/notes"),
+            "bot/memory/home-error.log".into(),
+            wake.replace("123", "1a2"),
+            wake.replace("123", ""),
+            wake.replace("AAAA", "ZZZZ"),
+            name.replace("err", "txt"),
+        ] {
+            assert_eq!(
+                run(&root, &["check-ignore", "--no-index", &file])
+                    .unwrap()
+                    .status
+                    .code(),
+                Some(1),
+                "{file}"
+            );
+        }
+        f.sync(&root);
+        assert_eq!(rules, fs::read_to_string(root.join(".gitignore")).unwrap());
+    }
     #[test]
     fn urls() {
         for raw in [

@@ -389,6 +389,8 @@ pub struct UiPreferences {
     pub bots_repo_url: Option<String>,
     /// Enables automatic synchronization when a repository is configured.
     pub bots_auto_sync: bool,
+    /// Global local maintenance policy.
+    pub maintenance: crate::maintenance::Policy,
     /// 上次选中的项目根目录。
     pub selected_project: Option<PathBuf>,
     /// 上次选中的工作树路径。
@@ -409,6 +411,7 @@ impl Default for UiPreferences {
             bots_root: None,
             bots_repo_url: None,
             bots_auto_sync: true,
+            maintenance: Default::default(),
             selected_project: None,
             selected_worktree: None,
             nav_ratio: None,
