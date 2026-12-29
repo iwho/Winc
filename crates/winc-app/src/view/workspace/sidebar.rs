@@ -52,6 +52,18 @@ pub(in crate::view) fn draw_sidebar(app: &mut App, frame: &mut Frame<'_>) {
         app.panels.tree.overflow = None;
         app.panels.global.overflow = None;
         app.git.commit.overflow = None;
+        app.panels.sidebar.agent_events.clear_hits();
+        return;
+    }
+    if app.shell_meta.tools_agent_content {
+        app.hits.plugin_sidebar.clear();
+        app.hits.project = Rect::default();
+        app.hits.commit.clear();
+        app.hits.outline.clear();
+        app.panels.tree.overflow = None;
+        app.panels.global.overflow = None;
+        app.git.commit.overflow = None;
+        agent_events::draw_agent_events(app, frame);
         return;
     }
     if app.panels.sidebar.view != SidebarView::Files {

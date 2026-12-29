@@ -42,13 +42,11 @@ pub(super) fn draw_view_tabs(app: &App, frame: &mut Frame<'_>) {
     let (Some(first), Some(last)) = (tabs.first(), tabs.last()) else {
         return;
     };
+    let agent_active = app.shell_meta.tools_shell_content || app.shell_meta.tools_agent_content;
     let track = Rect::new(
         first.0.x - 2.0,
         first.0.y - 2.0,
-        app.shell_bot_tab_rect()
-            .map_or(last.0.right(), |r| r.right())
-            - first.0.x
-            + 4.0,
+        last.0.right() - first.0.x + 4.0,
         first.0.h + 4.0,
     );
     frame.rect_clipped(track, RADIUS_TAB, p.hover, clip);
@@ -58,14 +56,9 @@ pub(super) fn draw_view_tabs(app: &App, frame: &mut Frame<'_>) {
     // 凸起的那一段：切换视图时从上一个视图的位置滑过来（`Sidebar::view_slide`），先绘制，
     // 图标压在上面。
     let at = |view: SidebarView| tabs.iter().find(|t| t.1 == view).map(|t| t.0);
-    if let Some(to) = app
-        .shell_bot_tab_rect()
-        .filter(|_| app.shell_meta.tools_shell_content)
-        .or_else(|| {
-            (!app.shell_meta.tools_terminal_content)
-                .then(|| at(app.panels.sidebar.view))
-                .flatten()
-        })
+    if !agent_active
+        && !app.shell_meta.tools_terminal_content
+        && let Some(to) = at(app.panels.sidebar.view)
     {
         let slot = match app
             .panels
@@ -81,7 +74,7 @@ pub(super) fn draw_view_tabs(app: &App, frame: &mut Frame<'_>) {
     }
 
     for &(rect, view) in &tabs {
-        let on = !app.shell_meta.tools_shell_content
+        let on = !agent_active
             && !app.shell_meta.tools_terminal_content
             && app.panels.sidebar.view == view;
         let hovered = app.pointer.hover == Hover::ViewTab(view);
@@ -117,8 +110,13 @@ pub(super) fn draw_view_tabs(app: &App, frame: &mut Frame<'_>) {
         }
     }
     if let Some(rect) = app.shell_bot_tab_rect() {
+        let standalone_track = rect.inset(-2.0, -2.0);
+        frame.rect_clipped(standalone_track, RADIUS_TAB, p.hover, clip);
         let hovered = app.pointer.hover == Hover::ShellBotTab;
-        if hovered && !app.shell_meta.tools_shell_content {
+        if agent_active {
+            frame.rect_clipped(rect, RADIUS_ROW, edge, clip);
+            frame.rect_clipped(rect.inset(0.5, 0.5), RADIUS_ROW - 0.5, raised, clip);
+        } else if hovered {
             frame.rect_clipped(rect, RADIUS_ROW, p.hover, clip);
         }
         icons::bot(
@@ -1370,7 +1368,11 @@ pub(in crate::view) fn tooltip(app: &App) -> Option<(Rect, String)> {
             Some((hit.tab, label))
         }
         Hover::TabList => Some((app.tabs.list?, t!("workspace-tip-all-tabs").to_owned())),
-        Hover::ShellBotTab => Some((app.shell_bot_tab_rect()?, "Bot".to_owned())),
+        Hover::ShellBotTab => Some((app.shell_bot_tab_rect()?, "\u{667a}\u{80fd}\u{4f53}".to_owned())),
+        Hover::AgentEventRow(index) => {
+            let (rect, _, _, display) = app.panels.sidebar.agent_events.hits.get(index)?;
+            Some((*rect, format!("{display}\n\u{53cc}\u{51fb}\u{5728}\u{7f16}\u{8f91}\u{5668}\u{4e2d}\u{6253}\u{5f00}")))
+        }
         Hover::ShellToolsCollapse => Some((
             app.shell_tools_collapse_rect()?,
             "\u{6536}\u{8d77}\u{5de5}\u{5177}\u{6846}".to_owned(),

@@ -458,6 +458,7 @@ impl App {
     pub(crate) fn panel_shown(&self) -> bool {
         !self.shell_meta.tools_shell_content
             && !self.shell_meta.tools_terminal_content
+            && !self.shell_meta.tools_agent_content
             && self.panels.sidebar.view == SidebarView::Search
             && self.layout.sidebar.right() > 0.0
     }

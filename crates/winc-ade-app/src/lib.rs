@@ -28,8 +28,9 @@ use winc_ade_runtime::{
     normalize_repo_url, probe_agy_quota, probe_codex_quota, resolve_bots_root, sync_bots_repo,
 };
 use winc_app::shell::{
-    EventFlow, FrameMeta, HostContext, ShellAgentAction, ShellAgentSession, ShellFactory,
-    ShellFileOpenSource, ShellHost, ShellOptions, ShellSavedTab, ShellToolsView, ShellWake,
+    EventFlow, FrameMeta, HostContext, ShellAgentAction, ShellAgentSession, ShellExternalAction,
+    ShellFactory, ShellFileOpenSource, ShellHost, ShellOptions, ShellSavedTab, ShellToolsView,
+    ShellWake,
 };
 use winc_app::ui_kit::{TextField, Unit};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
@@ -44,6 +45,71 @@ use crate::layout::{
     FocusTarget, HitRegion, HitTarget, MAX_PANE_RATIO, MIN_PANE_RATIO, MainView, NAV_MAX_WIDTH,
     NAV_MIN_WIDTH, RightPaneMode,
 };
+
+/// 外部文件临时项目工作区（仅在内存中维护，不写入持久化项目列表）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExternalWorkspace {
+    /// 已打开的外部文件路径列表（按打开顺序去重保存）。
+    pub files: Vec<PathBuf>,
+    /// 当前激活的外部文件路径。
+    pub active_file: Option<PathBuf>,
+    /// 左侧导航中的临时项目列表是否折叠。
+    pub collapsed: bool,
+}
+
+/// 比较两个外部文件路径是否相同（Windows 下忽略大小写与分隔符差异）。
+#[must_use]
+pub fn external_paths_equal(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let norm = |p: &Path| {
+            p.to_string_lossy()
+                .replace('/', "\\")
+                .trim_start_matches(r"\\?\")
+                .to_ascii_lowercase()
+        };
+        norm(a) == norm(b)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+impl ExternalWorkspace {
+    /// 添加或激活一组外部文件（按路径去重，保留打开顺序）。
+    pub fn add_files(&mut self, paths: &[PathBuf]) {
+        for path in paths {
+            if let Some(existing) = self.files.iter().find(|p| external_paths_equal(p, path)) {
+                self.active_file = Some(existing.clone());
+            } else {
+                self.files.push(path.clone());
+                self.active_file = Some(path.clone());
+            }
+        }
+    }
+
+    /// 根据宿主当前实际打开的外部文件标签同步临时项目文件列表。
+    pub fn sync_files(&mut self, open_paths: &[PathBuf]) {
+        self.files
+            .retain(|p| open_paths.iter().any(|open| external_paths_equal(p, open)));
+        for path in open_paths {
+            if !self.files.iter().any(|p| external_paths_equal(p, path)) {
+                self.files.push(path.clone());
+            }
+        }
+        if self
+            .active_file
+            .as_ref()
+            .is_some_and(|active| !self.files.iter().any(|p| external_paths_equal(p, active)))
+        {
+            self.active_file = self.files.last().cloned();
+        }
+    }
+}
 
 /// Bot Home 文件只读预览最大读取字节数（64 KiB）。
 pub const BOT_FILE_PREVIEW_MAX_BYTES: usize = 64 * 1024;
@@ -634,6 +700,12 @@ pub struct WincAdeShell {
     external_daemon: bool,
     embedded_ipc: Option<EmbeddedIpcHandle>,
     right_mode: RightPaneMode,
+    /// 外部文件临时项目工作区（仅在有外部文件打开期间存在）。
+    external_workspace: Option<ExternalWorkspace>,
+    /// 进入 `ExternalEditor` 前的右边栏模式，退出后恢复。
+    mode_before_external: Option<RightPaneMode>,
+    /// 启动直接进入 `ExternalEditor` 而跳过了默认工作树挂载，退出时补挂载。
+    pending_worktree_mount: bool,
     selected_diff_file: Option<PathBuf>,
     inbox_unread_only: bool,
     search: TextField,
@@ -647,6 +719,7 @@ pub struct WincAdeShell {
     bot_panel_tab: BotPanelTab,
     bot_right_tab: Option<ShellToolsView>,
     worktree_right_tab: ShellToolsView,
+    worktree_agent_tab: bool,
     pending_right_tab_sync: Option<ShellToolsView>,
     bot_schedules_cache: BTreeMap<String, Vec<ScheduleRecord>>,
     bot_panel_scroll: f32,
@@ -934,6 +1007,9 @@ impl WincAdeShell {
             external_daemon: false,
             embedded_ipc: None,
             right_mode: RightPaneMode::Tools,
+            external_workspace: None,
+            mode_before_external: None,
+            pending_worktree_mount: false,
             selected_diff_file: None,
             inbox_unread_only: false,
             search: TextField::default(),
@@ -947,6 +1023,7 @@ impl WincAdeShell {
             bot_panel_tab: BotPanelTab::Overview,
             bot_right_tab: None,
             worktree_right_tab: ShellToolsView::Files,
+            worktree_agent_tab: false,
             pending_right_tab_sync: None,
             bot_schedules_cache: BTreeMap::new(),
             bot_panel_scroll: 0.0,
@@ -1502,16 +1579,60 @@ impl WincAdeShell {
         if mode == RightPaneMode::Review && self.right_mode != RightPaneMode::Review {
             self.review_ratio = None;
         }
+        if mode == RightPaneMode::ExternalEditor {
+            if self.right_mode != RightPaneMode::ExternalEditor {
+                self.mode_before_external = Some(self.right_mode);
+            }
+            self.diff_open = true;
+        }
         self.right_mode = mode;
         self.sync_layout_rects();
-        if mode == RightPaneMode::FullscreenEditor {
+        if matches!(
+            mode,
+            RightPaneMode::FullscreenEditor | RightPaneMode::ExternalEditor
+        ) {
             ctx.actions.agent_action = Some(ShellAgentAction::Blur);
         }
         ctx.actions.request_redraw = true;
     }
 
-    /// 退出审阅预览或全屏编辑器模式，立即切回对话 + 右侧功能栏模式并恢复原栏宽比例。
+    /// 退出审阅预览、全屏编辑器或外部文件临时项目纯编辑器模式，切回原工作区模式。
     fn exit_review_or_editor(&mut self, ctx: &mut HostContext<'_>) {
+        if self.right_mode == RightPaneMode::ExternalEditor {
+            let prev = self
+                .mode_before_external
+                .take()
+                .unwrap_or(RightPaneMode::Tools);
+            self.right_mode = if prev == RightPaneMode::ExternalEditor {
+                RightPaneMode::Tools
+            } else {
+                prev
+            };
+            self.review_ratio = None;
+            self.diff_open = true;
+            self.sync_layout_rects();
+            let discard = self.external_workspace.is_none();
+            ctx.actions.external_action = Some(ShellExternalAction::Leave { discard });
+            if std::mem::take(&mut self.pending_worktree_mount)
+                && let Some(root) = self
+                    .selected_worktree
+                    .clone()
+                    .or_else(|| self.selected_project.clone())
+                && !self.is_bot_home(&root)
+            {
+                ctx.actions.agent_action = Some(self.open_or_restore_worktree(root.clone()));
+                self.send_cmd(
+                    RuntimeCommand::LoadDiffFiles {
+                        root,
+                        base_ref: None,
+                    },
+                    ctx,
+                );
+            }
+            self.save_ui_prefs();
+            ctx.actions.request_redraw = true;
+            return;
+        }
         if matches!(
             self.right_mode,
             RightPaneMode::Review | RightPaneMode::FullscreenEditor
@@ -2354,6 +2475,13 @@ impl WincAdeShell {
             }
             HitTarget::OpenBot(bot_id) => {
                 self.bot_menu = None;
+                self.pending_worktree_mount = false;
+                if self.right_mode == RightPaneMode::ExternalEditor {
+                    self.right_mode = RightPaneMode::Tools;
+                    self.mode_before_external = None;
+                    self.diff_open = true;
+                    self.sync_layout_rects();
+                }
                 self.set_active_bot_id(Some(bot_id.clone()));
                 let sessions = self.build_display_sessions(ctx.agent_sessions);
                 if let Some(s) = self.preferred_session_in_scope(
@@ -2605,12 +2733,58 @@ impl WincAdeShell {
                 self.ime_preedit = None;
                 if matches!(
                     self.right_mode,
-                    RightPaneMode::Review | RightPaneMode::FullscreenEditor
+                    RightPaneMode::Review
+                        | RightPaneMode::FullscreenEditor
+                        | RightPaneMode::ExternalEditor
                 ) {
                     self.exit_review_or_editor(ctx);
                 } else {
                     self.enter_editor_mode(ctx, RightPaneMode::FullscreenEditor);
                 }
+            }
+            HitTarget::SelectExternalWorkspace => {
+                if self.external_workspace.is_some() {
+                    if self.right_mode != RightPaneMode::ExternalEditor {
+                        self.mode_before_external = Some(self.right_mode);
+                    }
+                    self.right_mode = RightPaneMode::ExternalEditor;
+                    self.view = MainView::Session;
+                    self.focus = FocusTarget::None;
+                    self.sync_layout_rects();
+                    ctx.actions.agent_action = Some(ShellAgentAction::Blur);
+                    ctx.actions.external_action = Some(ShellExternalAction::Activate);
+                    ctx.actions.request_redraw = true;
+                }
+            }
+            HitTarget::ToggleExternalWorkspace => {
+                if let Some(ws) = self.external_workspace.as_mut() {
+                    ws.collapsed = !ws.collapsed;
+                    ctx.actions.request_redraw = true;
+                }
+            }
+            HitTarget::OpenExternalFile(path) => {
+                if self.right_mode != RightPaneMode::ExternalEditor {
+                    self.mode_before_external = Some(self.right_mode);
+                }
+                let ws = self
+                    .external_workspace
+                    .get_or_insert_with(ExternalWorkspace::default);
+                ws.add_files(std::slice::from_ref(&path));
+                self.right_mode = RightPaneMode::ExternalEditor;
+                self.view = MainView::Session;
+                self.focus = FocusTarget::None;
+                self.sync_layout_rects();
+                ctx.actions.agent_action = Some(ShellAgentAction::Blur);
+                ctx.actions.open_file = Some((path, ShellFileOpenSource::External));
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::CloseExternalFile(path) => {
+                ctx.actions.external_action = Some(ShellExternalAction::CloseFile(path));
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::CloseExternalWorkspace => {
+                ctx.actions.external_action = Some(ShellExternalAction::Leave { discard: true });
+                ctx.actions.request_redraw = true;
             }
             HitTarget::ToggleBotPanel => {
                 if self.right_mode == RightPaneMode::BotPanel && self.diff_open {
@@ -2982,9 +3156,14 @@ impl WincAdeShell {
                 self.wt_menu_project = None;
                 self.wt_client_picker = None;
                 self.client_picker_open = false;
+                self.pending_worktree_mount = false;
                 self.set_active_bot_id(None);
-                if self.right_mode == RightPaneMode::BotPanel {
+                if matches!(
+                    self.right_mode,
+                    RightPaneMode::BotPanel | RightPaneMode::ExternalEditor
+                ) {
                     self.right_mode = RightPaneMode::Tools;
+                    self.mode_before_external = None;
                 }
                 self.selected_project = Some(repo.clone());
                 self.selected_worktree = Some(path.clone());
@@ -3081,6 +3260,13 @@ impl WincAdeShell {
             } => {
                 self.wt_client_picker = None;
                 self.client_picker_open = false;
+                self.pending_worktree_mount = false;
+                if self.right_mode == RightPaneMode::ExternalEditor {
+                    self.right_mode = RightPaneMode::Tools;
+                    self.mode_before_external = None;
+                    self.diff_open = true;
+                    self.sync_layout_rects();
+                }
                 let live_tab = ctx.agent_sessions.iter().find(|s| {
                     s.worktree == worktree && s.backend_key == backend_key && s.id == session_id
                 });
@@ -3629,6 +3815,7 @@ impl ShellHost for WincAdeShell {
             self.bot_right_tab = Some(view);
         } else {
             self.worktree_right_tab = view;
+            self.worktree_agent_tab = false;
         }
         self.pending_right_tab_sync = None;
         select_right_tab(
@@ -3649,15 +3836,24 @@ impl ShellHost for WincAdeShell {
     }
 
     fn on_bot_tab_clicked(&mut self, ctx: &mut HostContext<'_>) {
-        self.bot_right_tab = None;
-        self.bot_panel_tab = BotPanelTab::Overview;
-        self.bot_panel_focus = None;
-        self.bot_panel_scroll = 0.0;
         self.pending_right_tab_sync = None;
-        select_right_tab(&mut self.right_mode, &mut self.diff_open, None, ctx.actions);
         self.ensure_active_bot_id();
-        if self.bot_panel_tab == BotPanelTab::Files && self.bot_file_preview.is_none() {
-            self.refresh_bot_home_files_cache();
+        if self.active_bot_id.is_some() {
+            self.bot_right_tab = None;
+            self.bot_panel_tab = BotPanelTab::Overview;
+            self.bot_panel_focus = None;
+            self.bot_panel_scroll = 0.0;
+            select_right_tab(&mut self.right_mode, &mut self.diff_open, None, ctx.actions);
+            if self.bot_panel_tab == BotPanelTab::Files && self.bot_file_preview.is_none() {
+                self.refresh_bot_home_files_cache();
+            }
+        } else {
+            self.worktree_agent_tab = true;
+            if self.right_mode != RightPaneMode::FullscreenEditor {
+                self.right_mode = RightPaneMode::Tools;
+            }
+            self.diff_open = true;
+            ctx.actions.request_redraw = true;
         }
         self.sync_layout_rects();
         self.save_ui_prefs();
@@ -3677,6 +3873,13 @@ impl ShellHost for WincAdeShell {
             .collect();
         for repo in repos {
             self.send_cmd(RuntimeCommand::ListWorktrees { repo }, ctx);
+        }
+        if self.right_mode == RightPaneMode::ExternalEditor {
+            // 直接以外部文件启动时跳过默认工作树自动挂载与 Agent 进程启动，
+            // 仅在用户退出纯编辑器模式后补挂载。
+            self.pending_worktree_mount = true;
+            ctx.actions.request_redraw = true;
+            return;
         }
         if let Some(root) = self
             .selected_worktree
@@ -3733,12 +3936,48 @@ impl ShellHost for WincAdeShell {
             match source {
                 ShellFileOpenSource::Agent => RightPaneMode::Review,
                 ShellFileOpenSource::Tools => RightPaneMode::FullscreenEditor,
+                ShellFileOpenSource::External => RightPaneMode::ExternalEditor,
             },
         );
     }
 
+    fn on_external_files_opened(&mut self, ctx: &mut HostContext<'_>, paths: &[PathBuf]) {
+        if paths.is_empty() && self.external_workspace.is_none() {
+            return;
+        }
+        if self.right_mode != RightPaneMode::ExternalEditor {
+            self.mode_before_external = Some(self.right_mode);
+        }
+        let ws = self
+            .external_workspace
+            .get_or_insert_with(ExternalWorkspace::default);
+        ws.add_files(paths);
+        self.right_mode = RightPaneMode::ExternalEditor;
+        self.view = MainView::Session;
+        self.focus = FocusTarget::None;
+        self.diff_open = true;
+        self.sync_layout_rects();
+        ctx.actions.agent_action = Some(ShellAgentAction::Blur);
+        ctx.actions.request_redraw = true;
+    }
+
+    fn on_external_files_synced(&mut self, ctx: &mut HostContext<'_>, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            self.external_workspace = None;
+        } else {
+            let ws = self
+                .external_workspace
+                .get_or_insert_with(ExternalWorkspace::default);
+            ws.sync_files(paths);
+        }
+        ctx.actions.request_redraw = true;
+    }
+
     fn on_review_empty(&mut self, ctx: &mut HostContext<'_>) {
-        if self.right_mode == RightPaneMode::Review {
+        if self.right_mode == RightPaneMode::ExternalEditor {
+            self.external_workspace = None;
+            self.exit_review_or_editor(ctx);
+        } else if self.right_mode == RightPaneMode::Review {
             self.exit_review_or_editor(ctx);
         }
     }
@@ -4084,6 +4323,13 @@ impl ShellHost for WincAdeShell {
             tools_rect: self.last_tools_rect,
             tools_shell_content: self.shows_bot_tools(),
             tools_terminal_content: self.diff_open && self.right_mode == RightPaneMode::Terminal,
+            tools_agent_content: self.diff_open
+                && matches!(
+                    self.right_mode,
+                    RightPaneMode::Tools | RightPaneMode::FullscreenEditor
+                )
+                && self.active_bot_id.is_none()
+                && self.worktree_agent_tab,
             tools_bot_context: self.active_bot_id.is_some(),
             git_branch_rect: self.last_git_branch_rect,
             capturing_pointer: self.dragging_divider.is_some() || self.quota_popover_open,
@@ -4250,6 +4496,7 @@ impl ShellHost for WincAdeShell {
             bots_collapsed: self.bots_collapsed,
             projects_collapsed: self.projects_collapsed,
             collapsed_projects: &self.collapsed_projects,
+            external_workspace: self.external_workspace.as_ref(),
             bots: &self.bots,
             wt_input_project: self.wt_input_project.as_ref(),
             visible_worktrees: &self.visible_worktrees,
@@ -4460,7 +4707,8 @@ impl WincAdeShell {
                     if self.right_mode == RightPaneMode::BotPanel {
                         self.right_mode = RightPaneMode::Tools;
                     }
-                    self.pending_right_tab_sync = Some(self.worktree_right_tab);
+                    self.pending_right_tab_sync = (!self.worktree_agent_tab)
+                        .then_some(self.worktree_right_tab);
                 }
             }
         }
@@ -5295,7 +5543,8 @@ mod tests {
             assert_eq!(shell.right_mode, RightPaneMode::Tools);
             shell.on_terminal_toggled(ctx);
             shell.on_bot_tab_clicked(ctx);
-            assert_eq!(shell.right_mode, RightPaneMode::BotPanel);
+            assert_eq!(shell.right_mode, RightPaneMode::Tools);
+            assert!(shell.frame_meta(ctx.viewport).tools_agent_content);
             shell.on_terminal_toggled(ctx);
             shell.on_file_opened(ctx, ShellFileOpenSource::Tools);
             assert_eq!(shell.right_mode, RightPaneMode::FullscreenEditor);
@@ -5479,6 +5728,19 @@ mod tests {
     fn shared_tools_real_callbacks_and_bot_details_survive_same_owner_refresh() {
         use winc_app::shell::ShellToolsView;
         let mut shell = sync_test_shell();
+        shell.bot_records = vec![BotRecord {
+            id: "a".into(),
+            name: "Bot A".into(),
+            avatar: None,
+            color: None,
+            backend: Backend::Antigravity,
+            workspace_dir: None,
+            system_prompt: String::new(),
+            memory_enabled: false,
+            sessions: vec![],
+            created_at: 0,
+        }];
+        shell.set_active_bot_id(Some("a".into()));
         shell.last_layout.bounds = Rect::new(0.0, 0.0, 1440.0, 900.0);
         shell.bot_records.push(BotRecord {
             id: "a".into(),
@@ -6086,6 +6348,58 @@ mod tests {
         hit_action(&mut shell, HitTarget::RefreshBotsFromRoot);
         assert!(shell.bot_sync_last_success.is_some());
         assert!(!shell.bot_sync_in_flight);
+    }
+
+    #[test]
+    fn worktree_agent_tab_opens_event_stream_and_switches_back_to_tools() {
+        let mut shell = sync_test_shell();
+        shell.bot_records = vec![BotRecord {
+            id: "a".into(),
+            name: "Bot A".into(),
+            avatar: None,
+            color: None,
+            backend: Backend::Antigravity,
+            workspace_dir: None,
+            system_prompt: String::new(),
+            memory_enabled: false,
+            sessions: vec![],
+            created_at: 0,
+        }];
+        shell.set_active_bot_id(None);
+        shell.last_layout.bounds = Rect::new(0.0, 0.0, 1440.0, 900.0);
+        with_test_context(|ctx| {
+            shell.diff_open = false;
+            shell.on_bot_tab_clicked(ctx);
+            assert!(shell.diff_open);
+            assert_eq!(shell.right_mode, RightPaneMode::Tools);
+            assert!(shell.worktree_agent_tab);
+            let meta = shell.frame_meta(ctx.viewport);
+            assert!(meta.tools_agent_content);
+            assert!(!meta.tools_shell_content);
+            assert!(meta.tools_rect.is_some());
+
+            // Opening a file from the event stream enters editor mode without switching back to Files.
+            shell.on_file_opened(ctx, ShellFileOpenSource::Tools);
+            assert_eq!(shell.right_mode, RightPaneMode::FullscreenEditor);
+            assert!(shell.frame_meta(ctx.viewport).tools_agent_content);
+
+            // Switching to a left-group tool tab clears the agent event stream flag.
+            shell.on_tools_tab_clicked(ctx, ShellToolsView::Commit);
+            assert!(!shell.worktree_agent_tab);
+            assert!(!shell.frame_meta(ctx.viewport).tools_agent_content);
+            assert_eq!(ctx.actions.switch_tools_view, Some(ShellToolsView::Commit));
+
+            // Re-open agent event stream, switch to Bot context, then back to Workspace.
+            shell.on_bot_tab_clicked(ctx);
+            assert!(shell.frame_meta(ctx.viewport).tools_agent_content);
+            shell.set_active_bot_id(Some("a".to_owned()));
+            let bot_meta = shell.frame_meta(ctx.viewport);
+            assert!(!bot_meta.tools_agent_content);
+            assert!(bot_meta.tools_bot_context);
+            shell.set_active_bot_id(None);
+            assert!(shell.frame_meta(ctx.viewport).tools_agent_content);
+            assert_eq!(shell.pending_right_tab_sync, None);
+        });
     }
 
     #[test]
@@ -7572,5 +7886,139 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn external_editor_layout_occupies_full_main_workspace_without_agent_or_tools() {
+        let bounds = Rect::new(0.0, 0.0, 1440.0, 900.0);
+        let layout = AdeLayout::compute_with_mode(
+            bounds,
+            true,
+            RightPaneMode::ExternalEditor,
+            None,
+            Some(0.22),
+        );
+        assert!(!layout.main_visible);
+        assert!(layout.diff.is_none());
+        assert!(layout.diff_divider.is_none());
+        let editor = layout.review.expect("external editor should occupy main workspace");
+        assert!((editor.x - (layout.nav.right() + winc_theme::ISLAND_GAP)).abs() < 0.5);
+        assert!((editor.right() - (bounds.right() - winc_theme::ISLAND_MARGIN)).abs() < 0.5);
+    }
+
+    #[test]
+    fn external_workspace_adds_dedups_syncs_and_exits_cleanly() {
+        let mut shell = sync_test_shell();
+        let file_a = PathBuf::from("C:/temp/notes.md");
+        let file_b = PathBuf::from("C:/temp/script.py");
+
+        with_test_context(|ctx| {
+            shell.on_external_files_opened(ctx, &[file_a.clone(), file_b.clone(), file_a.clone()]);
+            assert_eq!(shell.right_mode, RightPaneMode::ExternalEditor);
+            assert!(shell.last_agent_rect.is_none());
+            assert!(shell.last_tools_rect.is_none());
+            assert!(shell.last_editor_rect.is_some());
+            assert_eq!(ctx.actions.agent_action, Some(ShellAgentAction::Blur));
+            let ws = shell.external_workspace.as_ref().expect("temp workspace created");
+            assert_eq!(ws.files, vec![file_a.clone(), file_b.clone()]);
+            assert_eq!(ws.active_file.as_ref(), Some(&file_a));
+        });
+
+        // 模拟宿主关闭一个外部标签后同步列表。
+        with_test_context(|ctx| {
+            shell.on_external_files_synced(ctx, std::slice::from_ref(&file_b));
+            let ws = shell.external_workspace.as_ref().expect("still has file_b");
+            assert_eq!(ws.files, vec![file_b.clone()]);
+            assert_eq!(ws.active_file.as_ref(), Some(&file_b));
+        });
+
+        // 顶部返回按钮退出纯编辑器模式但保留临时项目以便再切回。
+        with_test_context(|ctx| {
+            shell.handle_hit(HitTarget::ToggleEditorMode, ctx);
+            assert_eq!(shell.right_mode, RightPaneMode::Tools);
+            assert!(shell.external_workspace.is_some());
+            assert_eq!(
+                ctx.actions.external_action,
+                Some(ShellExternalAction::Leave { discard: false })
+            );
+        });
+
+        // 再次点击左栏临时项目回到纯编辑器模式。
+        with_test_context(|ctx| {
+            shell.handle_hit(HitTarget::SelectExternalWorkspace, ctx);
+            assert_eq!(shell.right_mode, RightPaneMode::ExternalEditor);
+            assert_eq!(
+                ctx.actions.external_action,
+                Some(ShellExternalAction::Activate)
+            );
+        });
+
+        // 最后一个标签关闭后自动清空临时项目并退出。
+        with_test_context(|ctx| {
+            shell.on_external_files_synced(ctx, &[]);
+            shell.on_review_empty(ctx);
+            assert!(shell.external_workspace.is_none());
+            assert_eq!(shell.right_mode, RightPaneMode::Tools);
+            assert_eq!(
+                ctx.actions.external_action,
+                Some(ShellExternalAction::Leave { discard: true })
+            );
+        });
+    }
+
+    #[test]
+    fn external_launch_on_resumed_skips_auto_mounting_agent_until_exit() {
+        let project = PathBuf::from("G:/code/sample-repo");
+        let file = PathBuf::from("C:/temp/readme.md");
+        let mut shell = sync_test_shell();
+        shell.selected_project = Some(project.clone());
+        shell.selected_worktree = Some(project.clone());
+
+        with_test_context(|ctx| {
+            shell.on_external_files_opened(ctx, std::slice::from_ref(&file));
+        });
+        with_test_context(|ctx| {
+            shell.on_resumed(ctx);
+            assert_eq!(shell.right_mode, RightPaneMode::ExternalEditor);
+            assert!(shell.pending_worktree_mount);
+            assert!(ctx.actions.agent_action.is_none());
+        });
+
+        // 退出纯编辑器模式后补挂载原工作树。
+        with_test_context(|ctx| {
+            shell.handle_hit(HitTarget::ToggleEditorMode, ctx);
+            assert_eq!(shell.right_mode, RightPaneMode::Tools);
+            assert!(!shell.pending_worktree_mount);
+            assert!(matches!(
+                &ctx.actions.agent_action,
+                Some(ShellAgentAction::OpenWorktree { path, .. }) if *path == project
+            ));
+        });
+    }
+
+    #[test]
+    fn selecting_worktree_exits_external_editor_mode_while_preserving_temp_workspace() {
+        let project = PathBuf::from("G:/code/sample-repo");
+        let file = PathBuf::from("C:/temp/scratch.txt");
+        let mut shell = sync_test_shell();
+        shell.snapshot.projects.push(winc_ade_runtime::ProjectRecord {
+            root: project.clone(),
+            name: "sample-repo".to_owned(),
+            last_opened_at: 0,
+            color: None,
+        });
+        with_test_context(|ctx| {
+            shell.on_external_files_opened(ctx, std::slice::from_ref(&file));
+            assert_eq!(shell.right_mode, RightPaneMode::ExternalEditor);
+        });
+        with_test_context(|ctx| {
+            shell.handle_hit(HitTarget::SelectWorktree(project.clone(), project.clone()), ctx);
+            assert_eq!(shell.right_mode, RightPaneMode::Tools);
+            assert!(shell.external_workspace.is_some());
+            assert!(matches!(
+                &ctx.actions.agent_action,
+                Some(ShellAgentAction::OpenWorktree { path, .. }) if *path == project
+            ));
+        });
     }
 }

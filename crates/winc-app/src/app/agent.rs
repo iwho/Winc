@@ -718,6 +718,9 @@ impl App {
         backend_key: Option<&str>,
         system_prompt: Option<String>,
     ) {
+        if self.shell_external.active {
+            self.leave_shell_external_workspace(false);
+        }
         if !self.agent_enabled() {
             return;
         }

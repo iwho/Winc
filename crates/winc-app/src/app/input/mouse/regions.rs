@@ -39,6 +39,14 @@ impl App {
         if self.shell_meta.tools_shell_content || self.shell_meta.tools_terminal_content {
             return None;
         }
+        if self.agent_events_shown() {
+            return self
+                .panels
+                .sidebar
+                .agent_events
+                .row_at(x, y)
+                .map(Hover::AgentEventRow);
+        }
         if self.hits.project.contains(x, y) {
             return Some(Hover::ProjectName);
         }
@@ -566,6 +574,14 @@ impl App {
         if self.shell_meta.tools_shell_content || self.shell_meta.tools_terminal_content {
             return false;
         }
+        if self.agent_events_shown() {
+            if let Some(index) = self.panels.sidebar.agent_events.row_at(x, y) {
+                let count = self.click_count(x, y);
+                self.press_agent_event_row(index, count);
+                return true;
+            }
+            return true;
+        }
         if self.hits.project.contains(x, y) {
             self.open_project_menu();
             return true;
@@ -1003,7 +1019,10 @@ mod shell_bot_tab_tests {
         app.layout.sidebar = Rect::new(600.0, 0.0, 300.0, 700.0);
         let rect = app.shell_bot_tab_rect().unwrap();
         let last = app.sidebar_tabs().last().unwrap().0;
-        assert_eq!(rect.x, last.right() + winc_layout::SEGMENT_SPACING);
+        assert_eq!(
+            rect.x,
+            last.right() + crate::app::git::commit::SHELL_AGENT_TAB_OFFSET
+        );
         assert_eq!(rect.y, last.y);
         assert_eq!(rect.h, last.h);
         assert!(rect.right() <= app.layout.sidebar.right() - 28.0);
@@ -1049,6 +1068,7 @@ mod shell_bot_tab_tests {
             app.window.fullscreen = false;
             app.shell_meta.tools_rect = Some(Rect::new(600.0, 8.0, width, 600.0));
             app.shell_meta.tools_shell_content = true;
+            app.shell_meta.tools_agent_content = false;
             app.shell_meta.tools_bot_context = true;
             app.focus = Focus::GlobalQuery;
             app.apply_shell_layout();
@@ -1059,12 +1079,12 @@ mod shell_bot_tab_tests {
             );
             let tabs = app.sidebar_tabs();
             assert!(
-                tabs.iter().all(|(_, v)| *v != SidebarView::Commit),
-                "Git Commit tab must be hidden in Bot context"
+                tabs.iter().any(|(_, v)| *v == SidebarView::Commit),
+                "Git Commit tab must stay unified in Bot context when in a Git repo"
             );
             let bot = app
                 .shell_bot_tab_rect()
-                .expect("Bot must fit in Bot context with window controls");
+                .expect("Agent tab must fit in Bot context with window controls");
             assert_eq!(bot.w, tabs[0].0.w);
             assert_eq!(bot.h, tabs[0].0.h);
             assert!(bot.right() < app.shell_tools_collapse_rect().unwrap().x);
@@ -1081,11 +1101,21 @@ mod shell_bot_tab_tests {
             app.shell_meta.tools_shell_content = false;
             app.shell_meta.tools_bot_context = false;
             app.apply_shell_layout();
-            assert!(app.shell_bot_tab_rect().is_none());
+            let ws_agent = app
+                .shell_bot_tab_rect()
+                .expect("Agent tab must also be shown in Workspace context");
+            assert_eq!(ws_agent, bot);
             assert!(app.sidebar_tabs().iter().any(|(_, v)| *v == SidebarView::Commit));
             assert!(app.commit_shown());
             assert!(app.shell_native_tools_at(body.0, body.1));
             assert!(app.layout.tree.h > 0.0);
+            // Workspace Agent event stream hides classic tabs body.
+            app.shell_meta.tools_agent_content = true;
+            app.apply_shell_layout();
+            assert!(!app.panel_shown());
+            assert!(!app.commit_shown());
+            assert!(app.agent_events_shown());
+            app.shell_meta.tools_agent_content = false;
         }
     }
 

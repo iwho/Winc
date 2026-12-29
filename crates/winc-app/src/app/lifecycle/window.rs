@@ -148,6 +148,26 @@ impl App {
         if self.window.hidden && !self.store.problems.is_empty() {
             self.refresh_config_notice(true);
         }
+        if self.shell.is_some() {
+            let files: Vec<PathBuf> = targets
+                .iter()
+                .filter(|t| !self.is_folder(&t.path))
+                .map(|t| t.path.clone())
+                .collect();
+            if !files.is_empty() {
+                self.enter_shell_external_workspace(&files);
+                for target in targets {
+                    if let Some(pos) = target.pos
+                        && !self.is_folder(&target.path)
+                    {
+                        self.open_path_or_new(&target.path);
+                        self.jump_to_target(pos);
+                    }
+                }
+            }
+            self.raise();
+            return;
+        }
         for target in targets {
             if self.is_folder(&target.path) {
                 continue;

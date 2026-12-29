@@ -258,6 +258,23 @@ pub enum ShellFileOpenSource {
     Agent,
     /// 来自右侧功能区（文件树 / 搜索 / Git 提交）：隐藏主工作区，右侧全屏展现完整编辑器。
     Tools,
+    /// 来自外部入口（拖入文件、命令行 / 右键「打开方式」）：
+    /// 归入临时项目工作区并进入纯编辑器模式，占据主工作区编辑。
+    External,
+}
+
+/// 外壳请求宿主操作外部文件临时项目工作区的命令。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellExternalAction {
+    /// 激活已停放的外部文件临时项目编辑器（不新增文件）。
+    Activate,
+    /// 退出外部文件临时项目编辑器；`discard` 为 `true` 时关闭全部临时文件标签（未保存会弹提示）。
+    Leave {
+        /// 是否关闭并清空全部外部文件标签。
+        discard: bool,
+    },
+    /// 关闭临时项目中的单个文件标签（未保存会弹提示）。
+    CloseFile(PathBuf),
 }
 
 /// 外壳每帧上报给宿主的平台铬与交互元数据。
@@ -287,7 +304,9 @@ pub struct FrameMeta {
     pub tools_shell_content: bool,
     /// Host draws its native terminal below the shared tools header.
     pub tools_terminal_content: bool,
-    /// Active context is a Bot (shows Bot tab and hides Git Commit tab in the right sidebar).
+    /// Host draws its native workspace agent event stream below the shared tools header.
+    pub tools_agent_content: bool,
+    /// Active context is a Bot (standalone Agent tab opens the shell Bot panel instead of event stream).
     pub tools_bot_context: bool,
     /// 外壳底部状态栏中 Git 分支按钮的矩形（供原生分支选择器向上贴齐锚点）。
     pub git_branch_rect: Option<Rect>,
@@ -364,6 +383,8 @@ pub struct HostActions {
     pub toggle_git_panel: bool,
     /// 请求宿主在编辑器或审阅区打开指定本地文件，并按来源设置初始读写状态与右栏模式。
     pub open_file: Option<(PathBuf, ShellFileOpenSource)>,
+    /// 请求宿主操作外部文件临时项目工作区。
+    pub external_action: Option<ShellExternalAction>,
     /// 请求宿主控制原生 `winc-agent` 面板。
     pub agent_action: Option<ShellAgentAction>,
     /// 请求宿主展示的轻量通知消息。
@@ -422,6 +443,10 @@ pub trait ShellHost {
     fn on_folder_picked(&mut self, _ctx: &mut HostContext<'_>, _path: Option<PathBuf>) {}
     /// 宿主打开文件/Diff 时通知外壳切换右栏审阅区或全屏编辑器。
     fn on_file_opened(&mut self, _ctx: &mut HostContext<'_>, _source: ShellFileOpenSource) {}
+    /// 宿主从外部入口打开了文件（拖入文件、命令行 / 右键「打开方式」）。
+    fn on_external_files_opened(&mut self, _ctx: &mut HostContext<'_>, _paths: &[PathBuf]) {}
+    /// 宿主中的外部文件标签集合发生变化（如关闭了其中某个标签）。
+    fn on_external_files_synced(&mut self, _ctx: &mut HostContext<'_>, _paths: &[PathBuf]) {}
     /// 宿主关闭最后一个已打开文件标签时通知外壳自动收起审阅区/编辑器。
     fn on_review_empty(&mut self, _ctx: &mut HostContext<'_>) {}
     /// 指针离开外壳区域（滑入原生挂载面板且未处于拖拽捕获中）时清除悬停状态。

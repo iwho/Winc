@@ -47,6 +47,8 @@ pub(crate) enum ScrollTarget {
     Problems,
     /// 全局搜索的结果列表。
     Results,
+    /// 工作区右栏「智能体」事件流。
+    AgentEvents,
     /// 文件树。
     Tree,
     /// 日志的详情一栏。
@@ -93,6 +95,7 @@ impl ScrollTarget {
                 | Self::Outline
                 | Self::Debug(_)
                 | Self::Results
+                | Self::AgentEvents
                 | Self::Tree
                 | Self::TerminalStrip
                 | Self::LogFiles
@@ -217,6 +220,8 @@ impl App {
             ScrollTarget::Debug(pane)
         } else if self.problems_tab_shown() && self.problems_list().contains(x, y) {
             ScrollTarget::Problems
+        } else if self.agent_events_shown() && l.sidebar.contains(x, y) {
+            ScrollTarget::AgentEvents
         } else if self.panel_shown() && l.sidebar.contains(x, y) {
             ScrollTarget::Results
         } else if l.sidebar.contains(x, y) || self.in_tree_overflow(x, y) {
@@ -365,6 +370,7 @@ impl App {
             | ScrollTarget::Debug(_)
             | ScrollTarget::Problems
             | ScrollTarget::Results
+            | ScrollTarget::AgentEvents
             | ScrollTarget::LogDetails
             | ScrollTarget::LogBranches
             | ScrollTarget::LogRail
@@ -409,6 +415,7 @@ impl App {
             ScrollTarget::Debug(pane) => Some(self.debug_scroll(pane)),
             ScrollTarget::Problems => Some(self.problems_scroll()),
             ScrollTarget::Results => Some(self.panels.global.scroll),
+            ScrollTarget::AgentEvents => Some(self.panels.sidebar.agent_events.scroll),
             ScrollTarget::Tree => Some(self.panels.tree.scroll),
             ScrollTarget::LogDetails => {
                 let view = self.log_view();
@@ -443,6 +450,7 @@ impl App {
             ScrollTarget::Debug(pane) => self.debug_max_scroll(pane),
             ScrollTarget::Problems => self.problems_max_scroll(),
             ScrollTarget::Results => self.results_max_scroll(),
+            ScrollTarget::AgentEvents => self.agent_events_max_scroll(),
             ScrollTarget::Tree => {
                 let rows = self.editor.workspace.as_ref().map_or(0, |w| w.rows().len());
                 tree_max_scroll(self.layout.tree, rows)
@@ -485,6 +493,7 @@ impl App {
             ScrollTarget::Debug(pane) => self.set_debug_scroll(pane, scroll),
             ScrollTarget::Problems => self.lsp.panel.scroll = scroll,
             ScrollTarget::Results => self.panels.global.scroll = scroll,
+            ScrollTarget::AgentEvents => self.panels.sidebar.agent_events.set_scroll(scroll),
             ScrollTarget::Tree => self.panels.tree.scroll = scroll,
             ScrollTarget::LogDetails => {
                 let view = self.log_view_mut();

@@ -1148,7 +1148,9 @@ impl Transcript {
         let old_files_len = card.item.files.len();
         let was_empty_commentary = card.empty_commentary();
         let old_turn_finished = card.turn_finished;
-        if card.message_time.is_none() && matches!(kind, ItemKind::User | ItemKind::Message) {
+        if card.message_time.is_none()
+            && matches!(kind, ItemKind::User | ItemKind::Message | ItemKind::FileChange)
+        {
             let (_, _, _, hour, minute, _) = crate::system::local_time();
             card.message_time = Some((hour, minute));
             card.dirty = true;

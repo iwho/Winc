@@ -209,6 +209,23 @@ fn strip_windows_url_slash(path: &str) -> &str {
     }
 }
 
+/// 解析 Agent 内容区中的文件链接：
+/// - 相对路径严格限制在当前项目 `root` 内（拒绝 `..` 逃逸）；
+/// - 绝对本机路径允许直接审阅外部文件（拒绝远端、网络/设备路径及 `..` 跳转）。
+pub(super) fn resolve_agent_link_path(root: &Path, path: &Path) -> Option<PathBuf> {
+    let text = path.to_string_lossy();
+    if winc_backend::is_remote(path) || winc_backend::names_host(&text) {
+        return None;
+    }
+    if path.is_absolute() {
+        if path.components().any(|c| c == Component::ParentDir) {
+            return None;
+        }
+        return Some(path.to_path_buf());
+    }
+    project_path(root, path)
+}
+
 pub(super) fn project_path(root: &Path, path: &Path) -> Option<PathBuf> {
     let full = root.join(path);
     let relative = full.strip_prefix(root).ok()?;
@@ -381,7 +398,7 @@ impl App {
         let Some(root) = self.agent.as_ref().and_then(|panel| panel.root.clone()) else {
             return;
         };
-        let Some(path) = project_path(&root, &link.path) else {
+        let Some(path) = resolve_agent_link_path(&root, &link.path) else {
             self.flash(t!("agent-invalid-path"));
             return;
         };
@@ -432,10 +449,11 @@ impl App {
             self.flash(t!("agent-project-changed", name = name));
             return;
         }
-        let Some(path) = real.filter(|p| project_path(&root, p).is_some()) else {
+        let Some(path) = real.filter(|p| resolve_agent_link_path(&root, p).is_some()) else {
             self.flash(t!("agent-invalid-path"));
             return;
         };
+        let in_project = project_path(&root, &path).is_some();
         if self.shell.is_some() {
             // ADE 审阅区每次只打开一个文件：打开新文件前关闭其它未修改的标签（保留未保存修改与同文件复用）。
             let stale_ids: Vec<_> = self
@@ -451,8 +469,9 @@ impl App {
                 self.close_documents(&stale_ids);
             }
         }
-        let open_as_diff = diff
+        let open_as_diff = (diff && (in_project || self.repo_of(&path).is_some()))
             || (self.shell.is_some()
+                && in_project
                 && link.line.is_none()
                 && self.repo_of(&path).is_some_and(|(repo_root, rel)| {
                     self.status_in(&repo_root, |s| s.entries.iter().any(|e| e.path == rel))
@@ -572,5 +591,58 @@ mod tests {
         assert!(Link::parse("https://example.org/src/lib.rs", true).is_none());
         assert!(Link::parse("file://host/winc/a", true).is_none());
         assert!(project_path(Path::new("/winc"), Path::new("../escape")).is_none());
+        assert!(resolve_agent_link_path(Path::new("/winc"), Path::new("../escape")).is_none());
+        assert!(resolve_agent_link_path(Path::new("/winc"), Path::new("//host/share/a")).is_none());
+        assert!(
+            resolve_agent_link_path(Path::new("/winc"), Path::new("/tmp/outside/../secret"))
+                .is_none()
+        );
+        let abs_outside = if cfg!(windows) {
+            Path::new("C:/tmp/outside.md")
+        } else {
+            Path::new("/tmp/outside.md")
+        };
+        assert_eq!(
+            resolve_agent_link_path(Path::new("/winc"), abs_outside),
+            Some(abs_outside.to_path_buf())
+        );
+        assert_eq!(
+            resolve_agent_link_path(Path::new("/winc"), Path::new("src/main.rs")),
+            Some(PathBuf::from("/winc/src/main.rs"))
+        );
+    }
+
+    #[test]
+    fn finish_agent_link_opens_external_local_file_in_review_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let outside = dir.path().join("outside-note.md");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(&outside, "# External\nline 2\n").unwrap();
+
+        let mut editor = winc_editor::Editor::default();
+        editor.open_folder(&project).unwrap();
+        let config = winc_config::Config {
+            auto_save: Some(winc_config::AutoSave::Off),
+            ..Default::default()
+        };
+        let mut app = App::for_test_with(editor, config, |set| {
+            let preload = cpui_render::FontPreload::new(set).unwrap();
+            crate::app::font_system_from_preload(preload)
+        });
+        let mut panel = Box::new(Panel::new());
+        panel.root = Some(project.clone());
+        panel.workspace_root = Some(project.clone());
+        app.agent = Some(panel);
+
+        app.finish_agent_link(
+            project,
+            secure_path(outside.clone()),
+            Link::from_path(outside.clone()),
+            false,
+        );
+
+        let opened = app.editor.active().and_then(|d| d.path.as_deref());
+        assert_eq!(opened, secure_path(outside).as_deref());
     }
 }

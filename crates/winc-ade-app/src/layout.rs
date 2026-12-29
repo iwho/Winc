@@ -68,6 +68,9 @@ pub enum RightPaneMode {
     BotPanel,
     /// Native terminal in the shared right sidebar.
     Terminal,
+    /// 外部文件临时项目模式（拖入或右键打开外部文件）：
+    /// 隐藏主工作区 Agent 与右侧工具栏，临时文件编辑器占据整个主工作区。
+    ExternalEditor,
 }
 
 /// Bot 右边栏当前激活的页签。
@@ -405,6 +408,18 @@ pub enum HitTarget {
     CancelDispatch(String),
     /// 重试处于 `failed` 状态的派工。
     RetryDispatch(String),
+
+    // 临时项目（外部文件）
+    /// 激活临时外部文件项目（切入纯编辑器模式）。
+    SelectExternalWorkspace,
+    /// 展开或折叠左侧导航中的临时项目列表。
+    ToggleExternalWorkspace,
+    /// 在临时外部文件项目中切换打开指定文件。
+    OpenExternalFile(PathBuf),
+    /// 关闭临时外部文件项目中的单个文件。
+    CloseExternalFile(PathBuf),
+    /// 关闭整个临时外部文件项目（未保存文件将由宿主弹窗确认）。
+    CloseExternalWorkspace,
 }
 
 /// 一条带屏幕矩形的命中区域（后注册的项优先级更高）。
@@ -584,6 +599,13 @@ impl AdeLayout {
                     )
                 }
             }
+            RightPaneMode::ExternalEditor => (
+                Rect::default(),
+                false,
+                Some(Rect::new(rest_x, top, rest_w, card_h)),
+                None,
+                None,
+            ),
             RightPaneMode::Tools | RightPaneMode::BotPanel | RightPaneMode::Terminal => {
                 if right_open && can_split {
                     let main_w = (rest_w - ISLAND_GAP - side_w).max(0.0);

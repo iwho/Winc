@@ -66,6 +66,7 @@ impl App {
             shell_review_previous_all_locked: None,
             shell_title: None,
             shell_skip_classic_restore: false,
+            shell_external: Default::default(),
             run: terminal::run::RunConfigs::default(),
             debug: Default::default(),
             remote_projects: Default::default(),

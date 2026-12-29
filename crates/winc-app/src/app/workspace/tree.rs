@@ -716,9 +716,9 @@ impl App {
         self.config.tree_auto_reveal != Some(false)
     }
 
-    /// 按设置（[`App::auto_reveal`]）在文件树中定位当前文件；关闭时文件树保持不动。
+    /// 按设置（[`App::auto_reveal`]）在文件树中定位当前文件；关闭或正在查看智能体事件流时文件树保持不动。
     pub(in crate::app) fn auto_reveal_active(&mut self) {
-        if self.auto_reveal() {
+        if self.auto_reveal() && !self.shell_meta.tools_agent_content {
             self.reveal_active();
         }
     }

@@ -209,6 +209,8 @@ pub struct DrawState<'a> {
     pub projects_collapsed: bool,
     /// 已收起子项的项目根路径集合。
     pub collapsed_projects: &'a BTreeSet<PathBuf>,
+    /// 外部文件临时项目工作区（有外部文件时显示在左栏并可切入纯编辑器模式）。
+    pub external_workspace: Option<&'a crate::ExternalWorkspace>,
     /// `Bots` 列表。
     pub bots: &'a [BotEntry],
     /// 正在展开内联分支输入框的项目路径。
@@ -398,7 +400,8 @@ pub fn draw_shell(
         let header_h = 30.0_f32.min(rev.h);
         let header = Rect::new(rev.x, rev.y, rev.w, header_h);
         let label = match state.right_mode {
-            RightPaneMode::FullscreenEditor => "编辑器",
+            RightPaneMode::FullscreenEditor => "编辑器（返回 Agent）",
+            RightPaneMode::ExternalEditor => "临时文件编辑器（纯编辑器模式）",
             _ => "审阅",
         };
         let label_clip = Rect::new(
@@ -1322,6 +1325,146 @@ fn draw_nav_card(
         );
     }
     y += 12.0;
+
+    // 2.5 临时项目（外部文件）分区：仅在拖入或右键打开外部文件后出现，不写入持久化项目列表。
+    if let Some(ext) = state.external_workspace {
+        let active_ext = state.right_mode == crate::layout::RightPaneMode::ExternalEditor;
+        let hdr = Rect::new(list.x + pad, y, inner_w, 26.0);
+        if hdr.bottom() >= list.y && hdr.y <= list.bottom() {
+            let hovered = hdr.contains(state.hover.0, state.hover.1);
+            if active_ext {
+                frame.rect_clipped(hdr, RADIUS_TAB, p.selected_inactive, list);
+            } else if hovered {
+                frame.rect_clipped(hdr, RADIUS_TAB, p.hover, list);
+            }
+            push_hit(out, hdr, list, HitTarget::SelectExternalWorkspace);
+
+            let chev_rect = Rect::new(hdr.x + 2.0, hdr.y + 3.0, 18.0, 20.0);
+            draw_tiny_icon(frame, p, chev_rect, state.hover, list, |f, c, col, cl| {
+                icons::chevron(
+                    f,
+                    c,
+                    7.0,
+                    if ext.collapsed {
+                        icons::Direction::Right
+                    } else {
+                        icons::Direction::Down
+                    },
+                    col,
+                    cl,
+                );
+            });
+            push_hit(out, chev_rect, list, HitTarget::ToggleExternalWorkspace);
+
+            let badge_label = "临时";
+            let badge_w = frame.measure(Font::ui(fonts.ui_small), badge_label) + 8.0;
+            let close_rect = Rect::new(hdr.right() - 21.0, hdr.y + 3.0, 18.0, 20.0);
+            let title_x = chev_rect.right() + 2.0;
+            let max_title_w = (close_rect.x - badge_w - 10.0 - title_x).max(20.0);
+            let title = ellipsize(frame, "外部文件", fonts.ui_small, max_title_w);
+            let title_w = frame.measure(Font::ui(fonts.ui_small).bold(), &title);
+            frame.text(
+                Font::ui(fonts.ui_small).bold(),
+                (title_x, fonts.ui_baseline(hdr, fonts.ui_small)),
+                &title,
+                if active_ext || hovered {
+                    p.text
+                } else {
+                    p.text_muted
+                },
+                list,
+            );
+            let badge_rect = Rect::new(
+                (title_x + title_w.min(max_title_w) + 6.0).min(close_rect.x - badge_w - 4.0),
+                hdr.y + 5.0,
+                badge_w,
+                16.0,
+            );
+            frame.rect_clipped(badge_rect, 4.0, p.accent.alpha(0.16), list);
+            frame.text(
+                Font::ui(fonts.ui_small - 1.0),
+                (
+                    badge_rect.x + 4.0,
+                    fonts.ui_baseline(badge_rect, fonts.ui_small - 1.0),
+                ),
+                badge_label,
+                p.accent,
+                list,
+            );
+            if hovered || active_ext {
+                draw_tiny_icon(frame, p, close_rect, state.hover, list, |f, c, col, cl| {
+                    icons::close(f, c, 9.0, col, cl);
+                });
+                push_hit(out, close_rect, list, HitTarget::CloseExternalWorkspace);
+            }
+        }
+        y += 28.0;
+
+        if !ext.collapsed {
+            for file in &ext.files {
+                let row = Rect::new(list.x + pad + 6.0, y, (inner_w - 6.0).max(20.0), 24.0);
+                if row.bottom() >= list.y && row.y <= list.bottom() {
+                    let row_hovered = row.contains(state.hover.0, state.hover.1);
+                    let is_active_file = active_ext
+                        && ext
+                            .active_file
+                            .as_deref()
+                            .is_some_and(|a| crate::external_paths_equal(a, file));
+                    if is_active_file {
+                        frame.rect_clipped(row, RADIUS_TAB, p.hover, list);
+                    } else if row_hovered {
+                        frame.rect_clipped(row, RADIUS_TAB, p.hover.alpha(0.7), list);
+                    }
+                    push_hit(out, row, list, HitTarget::OpenExternalFile(file.clone()));
+
+                    let close_btn = Rect::new(row.right() - 20.0, row.y + 3.0, 18.0, 18.0);
+                    let file_name = file.file_name().map_or_else(
+                        || file.display().to_string(),
+                        |n| n.to_string_lossy().into_owned(),
+                    );
+                    let text_max = if row_hovered || is_active_file {
+                        (close_btn.x - row.x - 10.0).max(20.0)
+                    } else {
+                        (row.w - 14.0).max(20.0)
+                    };
+                    let shown = ellipsize(frame, &file_name, fonts.ui_small, text_max);
+                    frame.text(
+                        Font::ui(fonts.ui_small),
+                        (row.x + 8.0, fonts.ui_baseline(row, fonts.ui_small)),
+                        &shown,
+                        if is_active_file {
+                            p.text
+                        } else {
+                            p.text_muted
+                        },
+                        list,
+                    );
+                    if row_hovered || is_active_file {
+                        draw_tiny_icon(frame, p, close_btn, state.hover, list, |f, c, col, cl| {
+                            icons::close(f, c, 8.0, col, cl);
+                        });
+                        push_hit(
+                            out,
+                            close_btn,
+                            list,
+                            HitTarget::CloseExternalFile(file.clone()),
+                        );
+                    }
+                }
+                y += 26.0;
+            }
+        }
+        y += 6.0;
+        if y >= list.y && y <= list.bottom() {
+            frame.rect_clipped(
+                Rect::new(list.x + 4.0, y, (list.w - 8.0).max(0.0), 1.0),
+                0.0,
+                p.border.alpha(0.32),
+                list,
+            );
+        }
+        y += 10.0;
+    }
 
     // 3. 项目分区（可整体收起；每个项目点击标题行即可收起/展开其工作树卡片）
     let proj_hdr = Rect::new(list.x + pad, y, inner_w, 24.0);
