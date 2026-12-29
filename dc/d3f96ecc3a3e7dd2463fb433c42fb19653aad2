@@ -1,0 +1,23 @@
+xtask/src/dmg.rs
+  s_b515fb476d7e82::t_fbddca7fa42cca 434
+release/README.md
+  s_b515fb476d7e82::t_b6c05848acba9e 27-30
+crates/winc-app/src/shell_command.rs
+  s_b515fb476d7e82::t_b6c05848acba9e 129-130
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "dcd3f96ecc3a3e7dd2463fb433c42fb19653aad2",
+  "prompts": {},
+  "sessions": {
+    "s_b515fb476d7e82": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2ba6d-8fd8-7821-8093-ba9f4a4a5621",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
