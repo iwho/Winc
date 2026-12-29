@@ -287,6 +287,7 @@ struct Engine {
     wake: Arc<dyn Fn() + Send + Sync>,
     state: PersistedState,
     conns: HashMap<String, SessionConn>,
+    deferred_memory: std::collections::BTreeSet<String>,
     schedule_cache: BTreeMap<String, Vec<ScheduleRecord>>,
     schedule_next_check: Instant,
     pending_schedule_finishes: BTreeMap<String, PendingScheduleFinish>,
@@ -346,6 +347,7 @@ impl Engine {
             wake,
             state,
             conns: HashMap::new(),
+            deferred_memory: Default::default(),
             schedule_cache: BTreeMap::new(),
             pending_schedule_finishes: BTreeMap::new(),
             pending_session_closes: BTreeSet::new(),
@@ -484,7 +486,132 @@ impl Engine {
         self.mark_changed();
     }
 
+    fn maintain(&mut self, id: &str, now: u64, manual: bool) {
+        use crate::maintenance as m;
+        use chrono::{Datelike, Local, Timelike};
+        let manual = manual || self.deferred_memory.remove(id);
+        let p = &self.state.ui.maintenance;
+        if !manual && p.mode == 0 && !p.capacity && !p.clean {
+            return;
+        }
+        let Some(bot) = self.state.bots.iter().find(|b| b.id == id) else {
+            return;
+        };
+        let Some(paths) = self.schedule_paths(id) else {
+            return;
+        };
+        if self
+            .state
+            .schedule_history
+            .iter()
+            .any(|r| r.bot_id == id && r.status == ScheduleRunStatus::Running)
+            || self.state.sessions.iter().any(|s| {
+                (m::same_workspace(&s.worktree_path, &paths.working_dir)
+                    || bot.sessions.iter().any(|b| b.id == s.id))
+                    && matches!(
+                        s.status,
+                        SessionStatus::Starting
+                            | SessionStatus::Running
+                            | SessionStatus::WaitingInput
+                    )
+            })
+            || self.state.dispatches.iter().any(|d| {
+                d.from_bot.as_deref() == Some(id)
+                    && matches!(d.status, DispatchStatus::Running | DispatchStatus::Queued)
+            })
+        {
+            if manual {
+                self.deferred_memory.insert(id.to_owned());
+            }
+            return;
+        }
+        let home = &paths.home_dir;
+        let Some(t) =
+            chrono::DateTime::from_timestamp(now as i64, 0).map(|t| t.with_timezone(&Local))
+        else {
+            return;
+        };
+        let date = t.format("%Y%m%d");
+        let after = (t.hour(), t.minute()) >= (p.hour.into(), p.minute.into());
+        let runtime = home.join(".runtime");
+        if !m::safe_dir(&runtime) {
+            return;
+        }
+        let log = runtime.join("cleanup");
+        if !manual
+            && p.clean
+            && after
+            && !log.is_symlink()
+            && !std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .starts_with(&date.to_string())
+        {
+            let list = m::preview(home, id, p, &self.state.dispatches);
+            let count = m::clean(home, id, p, &self.state.dispatches, &list);
+            let _ = bot_home::atomic_write(&log, &format!("{date} 清理 {count}/{}", list.len()));
+        }
+        if !bot.memory_enabled || p.excluded.iter().any(|v| v == id) {
+            return;
+        }
+        let scheduled = after
+            && (p.mode == 1
+                || p.mode == 2 && t.weekday().num_days_from_sunday() == u32::from(p.day));
+        let capacity = p.capacity
+            && paths
+                .memory_md
+                .symlink_metadata()
+                .is_ok_and(|v| v.len() >= 20480);
+        let archive = home.join("memory-history");
+        if !manual
+            && (!(scheduled || capacity)
+                || archive.join(format!("{date}.done")).exists()
+                || self.state.schedule_history.iter().any(|r| {
+                    r.bot_id == id
+                        && r.schedule_id.starts_with("@memory-")
+                        && now.saturating_sub(r.started_at) < 300
+                }))
+        {
+            return;
+        }
+        if !manual && !m::claim(home, &date.to_string(), now) {
+            return;
+        }
+        let key = format!("{date}-{now}");
+        let Ok(prompt) = m::prepare(home, &key) else {
+            return;
+        };
+        self.execute_schedule(
+            id,
+            ScheduleRecord {
+                id: format!("@memory-{key}"),
+                title: "记忆梳理".into(),
+                prompt,
+                expr: String::new(),
+                enabled: false,
+                missed_policy: Default::default(),
+            },
+            if manual {
+                ScheduleTriggerKind::Manual
+            } else {
+                ScheduleTriggerKind::Scheduled
+            },
+            now,
+            None,
+        );
+    }
     fn poll_schedules(&mut self, now: u64) {
+        let p = &self.state.ui.maintenance;
+        if p.mode != 0 || p.capacity || p.clean || !self.deferred_memory.is_empty() {
+            for id in self
+                .state
+                .bots
+                .iter()
+                .map(|b| b.id.clone())
+                .collect::<Vec<_>>()
+            {
+                self.maintain(&id, now, false)
+            }
+        }
         self.reload_schedules(now);
         let mut pending = Vec::new();
         for (bot, schedules) in &self.schedule_cache {
@@ -719,6 +846,31 @@ impl Engine {
             ),
             None => (success, code, summary),
         };
+        let mut success = success;
+        let mut summary = summary;
+        if success
+            && pending.is_none()
+            && let Some(run) = self.state.schedule_history.iter().find(|r| {
+                r.status == ScheduleRunStatus::Running
+                    && r.session_id.as_deref() == Some(session_id)
+            })
+            && let Some(key) = run.schedule_id.strip_prefix("@memory-")
+            && let Some(paths) = self.schedule_paths(&run.bot_id)
+        {
+            match crate::maintenance::complete(&paths.home_dir, key) {
+                Ok(()) => {
+                    let date = key.split('-').next().unwrap_or_default();
+                    let _ = bot_home::atomic_write(
+                        &paths.home_dir.join(format!("memory-history/{date}.done")),
+                        key,
+                    );
+                }
+                Err(e) => {
+                    success = false;
+                    summary = format!("梳理未发布：{e}");
+                }
+            }
+        }
         // Roll back all terminal changes together; the outcome is retained for retry.
         let previous = self.state.clone();
         let Some(run) = self.state.schedule_history.iter_mut().find(|r| {
@@ -859,6 +1011,10 @@ impl Engine {
                 bot_id,
                 schedule_id,
             } => {
+                if schedule_id == "@memory" {
+                    self.maintain(&bot_id, now_secs(), true);
+                    return;
+                }
                 if self.schedule_paths(&bot_id).is_some() {
                     self.reload_bot_schedules_inner(&bot_id, now_secs());
                     let schedule = self.schedule_cache[&bot_id]
@@ -4325,6 +4481,47 @@ mod tests {
             submitted,
             events,
         }
+    }
+    #[test]
+    fn maintenance_due_once() {
+        let mut f = schedule_fixture(false);
+        let e = &mut f.engine;
+        e.state.bots[0].memory_enabled = true;
+        let paths =
+            bot_home::ensure_bot_home(e.state.ui.bots_root.as_ref().unwrap(), &e.state.bots[0])
+                .unwrap();
+        e.state.ui.maintenance.mode = 1;
+        e.state.ui.maintenance.hour = 0;
+        let now = now_secs();
+        e.maintain("bot-1", now, false);
+        assert_eq!(e.state.schedule_history.len(), 1);
+        e.maintain("bot-1", now + 1, false);
+        assert_eq!(e.state.schedule_history.len(), 1);
+        assert!(paths.home_dir.join("memory-history").exists());
+        let run = e.state.schedule_history[0].clone();
+        let key = run.schedule_id.strip_prefix("@memory-").unwrap();
+        std::fs::write(
+            crate::maintenance::proposal(&paths.home_dir, key),
+            "# Memory\n- 待确认",
+        )
+        .unwrap();
+        finish_test_run(e, run.session_id.as_deref().unwrap(), TurnStatus::Completed);
+        assert_eq!(
+            e.state.schedule_history[0].status,
+            ScheduleRunStatus::Succeeded
+        );
+        assert_eq!(
+            std::fs::read_to_string(paths.memory_md).unwrap(),
+            "# Memory\n- 待确认\n"
+        );
+        assert!(
+            paths
+                .home_dir
+                .join(format!("memory-history/{}.done", &key[..8]))
+                .exists()
+        );
+        e.maintain("bot-1", now, false);
+        assert_eq!(e.state.schedule_history.len(), 1);
     }
     fn trigger_manual(engine: &mut Engine) {
         engine.handle_command(RuntimeCommand::RunScheduleNow {

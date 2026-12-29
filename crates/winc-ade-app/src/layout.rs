@@ -189,6 +189,8 @@ pub enum HitTarget {
     BotSyncUseDefaultFolder,
     /// 切换自动同步。
     BotSyncToggleAuto,
+    /// Maintenance panel action.
+    Maintenance(usize),
     /// 保存同步设置并同步。
     BotSyncSave,
     /// 关闭同步配置弹窗。

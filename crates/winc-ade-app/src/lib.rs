@@ -403,7 +403,16 @@ fn format_sync_age(at: SystemTime, now: SystemTime) -> String {
     }
 }
 
+#[derive(Default)]
+struct Panel {
+    open: bool,
+    index: usize,
+    policy: winc_ade_runtime::maintenance::Policy,
+    preview: Option<Vec<(String, Vec<winc_ade_runtime::maintenance::Candidate>)>>,
+    note: String,
+}
 struct BotSyncModalDraft {
+    panel: Panel,
     url: TextField,
     root: Option<PathBuf>,
     auto_sync: bool,
@@ -655,6 +664,7 @@ pub struct WincAdeShell {
     pending_folder: Option<FolderPurpose>,
     bots_root: Option<PathBuf>,
     bots_repo_url: Option<String>,
+    maintenance: winc_ade_runtime::maintenance::Policy,
     bots_auto_sync: bool,
     bot_sync_modal: Option<BotSyncModalDraft>,
     bot_sync_status: Option<String>,
@@ -908,6 +918,7 @@ impl WincAdeShell {
             .bots_repo_url
             .clone()
             .filter(|url| !url.trim().is_empty());
+        let maintenance = snapshot.ui.maintenance.clone();
         let bots_auto_sync = snapshot.ui.bots_auto_sync;
         let active_bot_id = None;
         let mut shell = Self {
@@ -953,6 +964,7 @@ impl WincAdeShell {
             pending_folder: None,
             bots_root: configured_bots_root,
             bots_repo_url,
+            maintenance,
             bots_auto_sync,
             bot_sync_modal: None,
             bot_sync_status: None,
@@ -1099,6 +1111,7 @@ impl WincAdeShell {
         };
         let new_root = draft.root.clone();
         let new_auto = draft.auto_sync;
+        self.maintenance = draft.panel.policy.clone();
         if self.bots_root != new_root || self.bots_repo_url != url {
             // A different repository or directory must not inherit the previous success time.
             self.bot_sync_phase = BotSyncPhase::Idle;
@@ -1268,6 +1281,7 @@ impl WincAdeShell {
             ipc_enabled: self.ipc_enabled,
             bots_root: self.bots_root.clone(),
             bots_repo_url: self.bots_repo_url.clone(),
+            maintenance: self.maintenance.clone(),
             bots_auto_sync: self.bots_auto_sync,
         }
     }
@@ -1748,6 +1762,13 @@ impl WincAdeShell {
                     redraw = true;
                 }
                 RuntimeEvent::ScheduleRunUpdated(run) => {
+                    if run.schedule_id.starts_with("@memory-")
+                        && self.bots_auto_sync
+                        && self.bots_repo_url.is_some()
+                    {
+                        self.bot_sync_dirty = true;
+                        let _ = self.bot_sync_timer.send(Duration::from_secs(5));
+                    }
                     if let Some(notice) = schedules::run_notice(&run) {
                         notices.push(notice);
                     }
@@ -1815,11 +1836,9 @@ impl WincAdeShell {
                     .max()
                     .unwrap_or(0);
                 self.next_bot_seq = self.next_bot_seq.max(max_seq.saturating_add(1));
-                self.active_bot_id = validate_active_bot_id(
-                    self.active_bot_id.as_deref(),
-                    &self.bot_records,
-                )
-                .map(str::to_owned);
+                self.active_bot_id =
+                    validate_active_bot_id(self.active_bot_id.as_deref(), &self.bot_records)
+                        .map(str::to_owned);
             }
             // 仅对尚未有持久化显隐记录的仓库进行首次初始化（主工作树 + 已有会话的工作树）。
             let mut changed = Vec::new();
@@ -1930,6 +1949,10 @@ impl WincAdeShell {
                 let mut url = TextField::default();
                 url.set_text(self.bots_repo_url.as_deref().unwrap_or(""));
                 self.bot_sync_modal = Some(BotSyncModalDraft {
+                    panel: Panel {
+                        policy: self.maintenance.clone(),
+                        ..Default::default()
+                    },
                     url,
                     root: self.bots_root.clone(),
                     auto_sync: self.bots_auto_sync,
@@ -1948,6 +1971,120 @@ impl WincAdeShell {
                 if let Some(m) = self.bot_sync_modal.as_mut() {
                     m.root = None;
                 }
+            }
+            HitTarget::Maintenance(i) => {
+                use winc_ade_runtime::maintenance as m;
+                let root = self.active_bots_root();
+                if let Some(d) = self.bot_sync_modal.as_mut() {
+                    let a = &mut d.panel;
+                    let p = &mut a.policy;
+                    if i != 12 {
+                        a.preview = None;
+                        a.note.clear()
+                    }
+                    match i {
+                        99 => a.open = !a.open,
+                        0 => p.mode = (p.mode + 1) % 3,
+                        1 => p.day = (p.day + 1) % 7,
+                        2 => p.hour = (p.hour + 1) % 24,
+                        3 => p.minute = (p.minute + 1) % 60,
+                        4 => p.capacity = !p.capacity,
+                        5 => a.index = (a.index + 1) % self.bot_records.len().max(1),
+                        6 => {
+                            if let Some(b) = self.bot_records.get(a.index) {
+                                if p.excluded.contains(&b.id) {
+                                    p.excluded.retain(|id| id != &b.id)
+                                } else {
+                                    p.excluded.push(b.id.clone())
+                                }
+                            }
+                        }
+                        7 => p.clean = !p.clean,
+                        8..=10 => {
+                            let v = &mut p.days[i - 8];
+                            *v = *v % 30 + 1
+                        }
+                        11 | 12 if d.root != self.bots_root || self.bot_sync_in_flight => {
+                            a.note = "请先保存目录并等待同步完成".into()
+                        }
+                        11 => {
+                            self.maintenance = p.clone();
+                            let ids: Vec<_> = self
+                                .bot_records
+                                .iter()
+                                .filter(|b| b.memory_enabled && !p.excluded.contains(&b.id))
+                                .map(|b| b.id.clone())
+                                .collect();
+                            a.note = format!("请求梳理 {} 个 Bot，忙时延后", ids.len());
+                            self.save_ui_prefs();
+                            for bot_id in ids {
+                                self.send_cmd(
+                                    RuntimeCommand::RunScheduleNow {
+                                        bot_id,
+                                        schedule_id: "@memory".into(),
+                                    },
+                                    ctx,
+                                )
+                            }
+                        }
+                        12 => {
+                            let mut list = vec![];
+                            let mut count = 0;
+                            let mut bytes = 0;
+                            let approved = a.preview.take();
+                            for b in &self.bot_records {
+                                let paths = BotHomePaths::from_record(&root, b);
+                                if self.snapshot.schedule_history.iter().any(|r|r.bot_id==b.id&&r.status==winc_ade_runtime::schedule::ScheduleRunStatus::Running)||self.snapshot.sessions.iter().any(|s| {
+                                    (draw::same_path(&s.worktree_path,&paths.working_dir)||b.sessions.iter().any(|session|session.id==s.id))
+                                        && matches!(
+                                            s.status,
+                                            winc_ade_runtime::SessionStatus::Starting
+                                                | winc_ade_runtime::SessionStatus::Running
+                                                | winc_ade_runtime::SessionStatus::WaitingInput
+                                        )
+                                }) || self.snapshot.dispatches.iter().any(|t| {
+                                    t.from_bot.as_ref() == Some(&b.id)
+                                        && matches!(
+                                            t.status,
+                                            DispatchStatus::Running | DispatchStatus::Queued
+                                        )
+                                }) {
+                                    continue;
+                                }
+                                if let Some(old) = &approved {
+                                    if let Some((_, files)) = old.iter().find(|(id, _)| id == &b.id)
+                                    {
+                                        count += m::clean(
+                                            &paths.home_dir,
+                                            &b.id,
+                                            p,
+                                            &self.snapshot.dispatches,
+                                            files,
+                                        )
+                                    }
+                                } else {
+                                    let files = m::preview(
+                                        &paths.home_dir,
+                                        &b.id,
+                                        p,
+                                        &self.snapshot.dispatches,
+                                    );
+                                    count += files.len();
+                                    bytes += files.iter().map(|c| c.2).sum::<u64>();
+                                    list.push((b.id.clone(), files))
+                                }
+                            }
+                            if approved.is_none() {
+                                a.preview = Some(list);
+                                a.note = format!("预览 {count} 个文件，{bytes} 字节")
+                            } else {
+                                a.note = format!("已清理 {count} 个文件")
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                ctx.actions.request_redraw = true;
             }
             HitTarget::BotSyncToggleAuto => {
                 if let Some(m) = self.bot_sync_modal.as_mut() {
@@ -3640,6 +3777,7 @@ impl ShellHost for WincAdeShell {
                             HitTarget::BotSyncUrlInput
                                 | HitTarget::BotSyncPickFolder
                                 | HitTarget::BotSyncUseDefaultFolder
+                                | HitTarget::Maintenance(_)
                                 | HitTarget::BotSyncToggleAuto
                                 | HitTarget::BotSyncSave
                                 | HitTarget::BotSyncCancel
@@ -4090,6 +4228,75 @@ impl ShellHost for WincAdeShell {
             bot_sync_modal: self.bot_sync_modal.as_ref().map(|m| {
                 let (policy, phase, last_success, refresh_label) = self.bot_sync_view_text();
                 draw::BotSyncModalState {
+                    buttons: if m.panel.open {
+                        let a = &m.panel;
+                        let p = &a.policy;
+                        let bot = self.bot_records.get(a.index);
+                        let flag = |on| if on { "开" } else { "关" };
+                        vec![
+                            format!(
+                                "梳理 {}",
+                                ["手动", "每日", "每周"]
+                                    .get(p.mode as usize)
+                                    .unwrap_or(&"关")
+                            ),
+                            format!(
+                                "周{}",
+                                "日一二三四五六".chars().nth(p.day.into()).unwrap_or('日')
+                            ),
+                            format!("{:02} 时", p.hour),
+                            format!("{:02} 分", p.minute),
+                            format!("20 KiB {}", flag(p.capacity)),
+                            format!("切换 {}", bot.map_or("无", |b| b.name.as_str())),
+                            format!(
+                                "参与 {}",
+                                flag(bot.is_some_and(
+                                    |b| b.memory_enabled && !p.excluded.contains(&b.id)
+                                ))
+                            ),
+                            format!("每日清理 {}", flag(p.clean)),
+                            format!("临时 {} 天", p.days[0]),
+                            format!("日志 {} 天", p.days[1]),
+                            format!("派工 {} 天", p.days[2]),
+                            "立即梳理".into(),
+                            if a.preview.is_some() {
+                                "确认清理"
+                            } else {
+                                "预览清理"
+                            }
+                            .into(),
+                            if a.note.is_empty() {
+                                bot.map(|b| {
+                                    winc_ade_runtime::maintenance::last_cleanup(
+                                        &BotHomePaths::from_record(&self.active_bots_root(), b)
+                                            .home_dir,
+                                    )
+                                })
+                                .unwrap_or_default()
+                            } else {
+                                a.note.clone()
+                            },
+                            "本地时间 · 离线设备可能重复执行 · 立即梳理会保存维护策略".into(),
+                            self.snapshot
+                                .schedule_history
+                                .iter()
+                                .rev()
+                                .filter(|r| r.schedule_id.starts_with("@memory-"))
+                                .take(3)
+                                .map(|r| {
+                                    format!(
+                                        "{} {} {}",
+                                        r.bot_id,
+                                        winc_ade_runtime::maintenance::local_time(r.started_at),
+                                        r.status.as_key()
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" / "),
+                        ]
+                    } else {
+                        vec![]
+                    },
                     url: &m.url,
                     root: m.root.as_deref(),
                     auto_sync: m.auto_sync,
@@ -5551,6 +5758,7 @@ mod tests {
         let mut url = TextField::default();
         url.set_text(raw);
         BotSyncModalDraft {
+            panel: Panel::default(),
             url,
             root: None,
             auto_sync: false,

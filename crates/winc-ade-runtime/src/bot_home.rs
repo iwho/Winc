@@ -165,7 +165,24 @@ pub fn default_bots_root() -> PathBuf {
 pub fn ensure_bot_home(bots_root: &Path, rec: &BotRecord) -> io::Result<BotHomePaths> {
     let paths = BotHomePaths::from_record(bots_root, rec);
     fs::create_dir_all(&paths.home_dir)?;
+    if !crate::maintenance::safe_dir(&paths.home_dir) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     fs::create_dir_all(&paths.memory_dir)?;
+    for name in [
+        ".runtime",
+        ".runtime/tmp",
+        ".runtime/logs",
+        ".runtime/dispatch",
+    ] {
+        let dir = paths.home_dir.join(name);
+        if !dir.try_exists()? {
+            fs::create_dir(&dir)?
+        }
+        if !crate::maintenance::safe_dir(&dir) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+    }
     fs::create_dir_all(&paths.skills_dir)?;
 
     if rec.workspace_dir.is_some() {
@@ -863,10 +880,37 @@ pub fn merge_discovered_bots(existing: &[BotRecord], discovered: &[BotRecord]) -
 /// # Errors
 /// Returns filesystem errors encountered while creating the root or file.
 pub fn ensure_bots_root_gitignore(bots_root: &Path) -> io::Result<()> {
-    write_if_missing(
-        &bots_root.join(".gitignore"),
-        "**/AGENTS.md\n**/CLAUDE.md\n**/.agents/\n**/.claude/\n",
-    )
+    let path = bots_root.join(".gitignore");
+    if path.is_symlink() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut text = if path.try_exists()? {
+        fs::read_to_string(&path)?
+    } else {
+        String::new()
+    };
+    let old = text.len();
+    for rule in [
+        "**/AGENTS.md",
+        "**/CLAUDE.md",
+        "**/.agents/",
+        "**/.claude/",
+        "/*/.runtime/",
+        "/*/home.log",
+        "/*/bot-home.log",
+    ] {
+        if !text.lines().any(|l| l == rule) {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n')
+            }
+            text.push_str(rule);
+            text.push('\n')
+        }
+    }
+    if old != text.len() {
+        atomic_write(&path, &text)?
+    }
+    Ok(())
 }
 
 fn render_bot_json(rec: &BotRecord) -> String {
@@ -948,7 +992,7 @@ fn render_agents_md(rec: &BotRecord, paths: &BotHomePaths) -> String {
         "# {name}\n\n\
          你是 {name}，运行在 Winc ADE 中的常驻 Bot。此目录是你的独立控制目录（Bot Home）。\n\n\
          - `SOUL.md` 定义你的角色、工作方式与行为边界；主人调整你的职责时可同步更新它。\n\
-         {memory_note}\n\
+         临时输出放 .runtime/tmp，日志放 .runtime/logs/home.log，派工输出放 .runtime/dispatch/<派工ID>.out 或 .err。证据另存，勿放入临时目录。\n         {memory_note}\n\
          - `skills/` 存放你的私有技能，`.agents/skills` 与 `.claude/skills` 均链接到此目录。{external_note}\n\n\
          Winc ADE 会自动维护此文件、`CLAUDE.md` 与 `bot.json`；对这三个文件的手动修改会被覆盖。\n",
         name = rec.name
@@ -1137,21 +1181,17 @@ fn write_if_changed(path: &Path, content: &str) -> io::Result<()> {
     atomic_write(path, content)
 }
 
-fn atomic_write(path: &Path, content: &str) -> io::Result<()> {
+pub(crate) fn atomic_write(path: &Path, content: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     let tmp = path.with_file_name(format!(".{file_name}.{seq}.tmp"));
-    let mut file = fs::File::create(&tmp)?;
+    let mut file = fs::File::create_new(&tmp)?;
     file.write_all(content.as_bytes())?;
     file.sync_all()?;
     drop(file);
-    #[cfg(windows)]
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
     fs::rename(&tmp, path)
 }
 
@@ -1607,11 +1647,14 @@ mod tests {
         let path = root.join(".gitignore");
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            "**/AGENTS.md\n**/CLAUDE.md\n**/.agents/\n**/.claude/\n"
+            "**/AGENTS.md\n**/CLAUDE.md\n**/.agents/\n**/.claude/\n/*/.runtime/\n/*/home.log\n/*/bot-home.log\n"
         );
         fs::write(&path, "user rules\n").unwrap();
         ensure_bots_root_gitignore(&root).unwrap();
-        assert_eq!(fs::read_to_string(path).unwrap(), "user rules\n");
+        let patched = fs::read_to_string(&path).unwrap();
+        assert!(patched.starts_with("user rules\n"));
+        ensure_bots_root_gitignore(&root).unwrap();
+        assert_eq!(patched, fs::read_to_string(path).unwrap());
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 

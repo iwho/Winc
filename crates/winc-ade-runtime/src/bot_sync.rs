@@ -227,6 +227,9 @@ fn scan_changes(root: &Path) -> Result<bool, BotSyncError> {
             entries.next();
         }
         let path = std::str::from_utf8(&entry[3..]).map_err(|e| failure("status path", e))?;
+        if crate::maintenance::transient(path) {
+            continue;
+        }
         let full = root.join(path);
         if !full.exists() {
             continue;
@@ -272,8 +275,51 @@ pub fn sync_bots_repo(
         result.message = "已克隆 Bot 仓库".into();
         return Ok(result);
     }
-    if auto_push && scan_changes(root)? {
-        checked(root, "add", &["add", "-A"])?;
+    if !run(root, &["diff", "--cached", "--quiet"])?
+        .status
+        .success()
+    {
+        return Err(failure("index", "暂存区非空，已暂停同步"));
+    }
+    let files = checked(
+        root,
+        "files",
+        &[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ],
+    )?;
+    let skip: Vec<_> = files
+        .stdout
+        .split(|b| *b == 0)
+        .filter_map(|b| std::str::from_utf8(b).ok())
+        .filter(|p| crate::maintenance::transient(p))
+        .collect();
+    if auto_push && (scan_changes(root)? || !skip.is_empty()) {
+        let excludes: Vec<_> = skip
+            .iter()
+            .map(|p| format!(":(exclude,literal){p}"))
+            .collect();
+        let mut args = vec!["add", "-A", "--", "."];
+        args.extend(excludes.iter().map(String::as_str));
+        checked(root, "add", &args)?;
+        for &path in &skip {
+            checked(
+                root,
+                "untrack",
+                &[
+                    "--literal-pathspecs",
+                    "rm",
+                    "--cached",
+                    "--ignore-unmatch",
+                    "--",
+                    path,
+                ],
+            )?;
+        }
         let diff = run(root, &["diff", "--cached", "--quiet"])?;
         if diff.status.code() == Some(1) {
             checked(
@@ -309,7 +355,49 @@ pub fn sync_bots_repo(
             "origin",
             &branch,
         ];
+        // A pull-only client must keep local copies when another device untracks artifacts.
+        let mut copies = Vec::new();
+        if !auto_push {
+            for name in &skip {
+                let path = root.join(name);
+                if !path.try_exists().map_err(|e| failure("backup", e))? {
+                    continue;
+                }
+                if !crate::maintenance::safe_dir(path.parent().unwrap_or(root))
+                    || path.is_symlink()
+                    || !path.is_file()
+                {
+                    return Err(failure("backup", "unsafe transient path"));
+                }
+                copies.push((
+                    path.clone(),
+                    fs::File::open(path).map_err(|e| failure("backup", e))?,
+                ));
+            }
+        }
         let o = run(root, &args)?;
+        for (path, mut source) in copies {
+            if path.try_exists().map_err(|e| failure("restore", e))? {
+                continue;
+            }
+            let parent = path.parent().unwrap_or(root);
+            for dir in parent
+                .ancestors()
+                .take_while(|p| *p != root)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+            {
+                if !dir.try_exists().map_err(|e| failure("restore", e))? {
+                    fs::create_dir(dir).map_err(|e| failure("restore", e))?
+                }
+                if !crate::maintenance::safe_dir(dir) {
+                    return Err(failure("restore", "unsafe transient parent"));
+                }
+            }
+            let mut dest = fs::File::create_new(path).map_err(|e| failure("restore", e))?;
+            std::io::copy(&mut source, &mut dest).map_err(|e| failure("restore", e))?;
+        }
         if !o.status.success() {
             let mut rebasing = false;
             for state in ["rebase-merge", "rebase-apply"] {
@@ -465,6 +553,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn legacy_untrack() {
+        let f = Fixture::new();
+        let root = f.clone_to("a");
+        let name = "bot/inspect-aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb.err";
+        fs::create_dir(root.join("bot")).unwrap();
+        fs::write(root.join(name), "local").unwrap();
+        fs::write(root.join(".gitignore"), "# custom").unwrap();
+        checked(&root, "add", &["add", "-f", name]).unwrap();
+        assert!(sync_bots_repo(&root, &f.url, true, None).is_err());
+        checked(&root, "commit", &["commit", "-m", "legacy"]).unwrap();
+        checked(&root, "add", &["add", ".gitignore"]).unwrap();
+        checked(&root, "commit", &["commit", "-m", "rules"]).unwrap();
+        checked(&root, "push", &["push", "origin", "HEAD"]).unwrap();
+        let peer = f.clone_to("peer");
+        f.sync(&root);
+        sync_bots_repo(&peer, &f.url, false, None).unwrap();
+        assert_eq!(fs::read_to_string(peer.join(name)).unwrap(), "local");
+        assert!(root.join(name).exists());
+        assert!(
+            checked(&root, "ls", &["ls-files", name])
+                .unwrap()
+                .stdout
+                .is_empty()
+        );
+        let rules = fs::read_to_string(root.join(".gitignore")).unwrap();
+        assert!(rules.contains("# custom"));
+        f.sync(&root);
+        assert_eq!(rules, fs::read_to_string(root.join(".gitignore")).unwrap());
+    }
     #[test]
     fn urls() {
         for raw in [

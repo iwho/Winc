@@ -164,6 +164,7 @@ pub fn encode_state(state: &PersistedState) -> Json {
     let mut ui_items = vec![
         ("diffOpen", Json::Bool(state.ui.diff_open)),
         ("ipcEnabled", Json::Bool(state.ui.ipc_enabled)),
+        ("maintenance", Json::String(state.ui.maintenance.encode())),
         ("botsAutoSync", Json::Bool(state.ui.bots_auto_sync)),
     ];
     if let Some(url) = &state.ui.bots_repo_url {
@@ -577,6 +578,9 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
                 .map(str::trim)
                 .filter(|url| !url.is_empty())
                 .map(str::to_owned),
+            maintenance: crate::maintenance::Policy::decode(
+                u.get("maintenance").and_then(Json::as_str).unwrap_or(""),
+            ),
             bots_auto_sync: u
                 .get("botsAutoSync")
                 .and_then(Json::as_bool)
@@ -756,14 +760,8 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
                         .get("fromBot")
                         .and_then(Json::as_str)
                         .map(str::to_owned);
-                    let model = item
-                        .get("model")
-                        .and_then(Json::as_str)
-                        .map(str::to_owned);
-                    let effort = item
-                        .get("effort")
-                        .and_then(Json::as_str)
-                        .map(str::to_owned);
+                    let model = item.get("model").and_then(Json::as_str).map(str::to_owned);
+                    let effort = item.get("effort").and_then(Json::as_str).map(str::to_owned);
                     let permissions = item
                         .get("permissions")
                         .and_then(Json::as_str)

@@ -144,3 +144,16 @@ Agent 面板处理。
 ```text
 cargo xtask docs --check
 ```
+
+## ADE Bot 维护
+
+同步设置由 `winc-ade-app` 的 BotSyncModal 编辑，随 UiPreferences 经
+`winc-ade-runtime/src/store.rs` 持久化。旧配置默认手动，容量和清理关闭。
+`transport.rs` 在调度轮询中检查本地日期、忙闲及维护租约，手动请求使用
+RunScheduleNow 的保留 ID `@memory`。各 Bot 的后端只应提交候选索引。
+`maintenance.rs` 校验后替换 MEMORY.md。恢复时从 memory-history 中按日期和
+Unix 秒选择原文，核对差异后复制回 MEMORY.md。主题文件保持原样。
+
+共享目录通过独占创建租约协调，Git 设备在同步后可看到租约和当日完成标记。
+租约有效期 15 分钟。离线、同步延迟或长任务可能导致重复执行。
+清理只在本地进行，手动操作需二次确认，自动清理由单独开关授权。

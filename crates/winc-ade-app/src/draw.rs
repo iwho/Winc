@@ -130,32 +130,13 @@ pub struct PendingWorktreeRemoval {
 
 /// 判断两个工作区路径是否指向同一目录（兼容 Windows 大小写与斜杠差异）。
 pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        let normalize = |p: &Path| {
-            p.to_string_lossy()
-                .replace('/', "\\")
-                .trim_end_matches('\\')
-                .to_ascii_lowercase()
-        };
-        let na = normalize(a);
-        let nb = normalize(b);
-        !na.is_empty() && na == nb
-    }
-    #[cfg(not(windows))]
-    {
-        let normalize = |p: &Path| p.to_string_lossy().trim_end_matches('/').to_owned();
-        let na = normalize(a);
-        let nb = normalize(b);
-        !na.is_empty() && na == nb
-    }
+    winc_ade_runtime::maintenance::same_workspace(a, b)
 }
 
 /// Bot 同步配置弹窗的只读视图状态。
 pub struct BotSyncModalState<'a> {
+    /// Maintenance settings.
+    pub buttons: Vec<String>,
     /// 仓库地址输入框。
     pub url: &'a TextField,
     /// 草稿目录，None 表示默认目录。
@@ -763,12 +744,7 @@ fn nav_top_geometry(
     has_query: bool,
 ) -> NavTopGeometry {
     let inner_w = (clip.w - pad * 2.0).max(0.0);
-    let inbox = Rect::new(
-        clip.x + pad,
-        clip.y + 5.0 + title_bar_inset,
-        inner_w,
-        30.0,
-    );
+    let inbox = Rect::new(clip.x + pad, clip.y + 5.0 + title_bar_inset, inner_w, 30.0);
     let (search, clear, list_top) = if show_search {
         let search_rect = Rect::new(clip.x + pad, inbox.bottom() + 6.0, inner_w, 30.0);
         let clear_rect = has_query
@@ -4615,6 +4591,68 @@ fn draw_bot_sync_modal(
         p.text,
         card,
     );
+    let tab = Rect::new(card.right() - 130., y, 110., 24.);
+    frame.text(
+        Font::ui(fonts.ui_small),
+        (tab.x, y + 16.),
+        if modal.buttons.is_empty() {
+            "自动维护 →"
+        } else {
+            "← 同步设置"
+        },
+        p.text,
+        card,
+    );
+    out.hits.push(HitRegion {
+        rect: tab,
+        target: HitTarget::Maintenance(99),
+    });
+    if !modal.buttons.is_empty() {
+        let col = (w - 36.) / 3.;
+        let step = (h - 108.) / 8.;
+        for (i, label) in modal.buttons.iter().enumerate() {
+            let rect = if i < 13 {
+                Rect::new(
+                    x + (i % 3) as f32 * col,
+                    y + 32. + (i / 3) as f32 * step,
+                    col - 4.,
+                    step - 4.,
+                )
+            } else {
+                Rect::new(x, y + 32. + (i - 8) as f32 * step, w - 36., step)
+            };
+            if i < 13 {
+                draw_surface(frame, rect, p.editor_bg, p.border, 5., card);
+                out.hits.push(HitRegion {
+                    rect,
+                    target: HitTarget::Maintenance(i),
+                })
+            }
+            frame.text(
+                Font::ui(fonts.ui_small),
+                (rect.x + 4., fonts.ui_baseline(rect, fonts.ui_small)),
+                label,
+                p.text,
+                rect,
+            );
+        }
+        for (offset, label, target) in [
+            (0., "关闭", HitTarget::BotSyncCancel),
+            (140., "保存并同步", HitTarget::BotSyncSave),
+        ] {
+            let rect = Rect::new(x + offset, card.bottom() - 44., 120., 30.);
+            draw_surface(frame, rect, p.editor_bg, p.border, 5., card);
+            frame.text(
+                Font::ui(fonts.ui_small),
+                (rect.x + 8., fonts.ui_baseline(rect, fonts.ui_small)),
+                label,
+                p.text,
+                card,
+            );
+            out.hits.push(HitRegion { rect, target });
+        }
+        return;
+    }
     frame.text(
         Font::ui(fonts.ui_small),
         (x, y + 48.0),

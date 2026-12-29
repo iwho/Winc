@@ -204,6 +204,30 @@ mod tests {
     }
 
     #[test]
+    fn maintenance_clicks() {
+        let mut f = Fixture::new();
+        let file = f.shell.schedule_home("bot").unwrap().join("home.log");
+        std::fs::File::create(&file)
+            .unwrap()
+            .set_modified(UNIX_EPOCH)
+            .unwrap();
+        with_context(|ctx| {
+            for hit in [
+                HitTarget::PickBotsRoot,
+                HitTarget::Maintenance(99),
+                HitTarget::Maintenance(0),
+                HitTarget::Maintenance(12),
+                HitTarget::Maintenance(12),
+                HitTarget::Maintenance(11),
+            ] {
+                f.shell.handle_hit(hit, ctx);
+            }
+        });
+        assert!(!file.exists());
+        assert_eq!(f.shell.maintenance.mode, 1);
+        assert!(f.state.borrow().commands.iter().any(|c|matches!(c,RuntimeCommand::RunScheduleNow{bot_id,schedule_id} if bot_id=="bot"&&schedule_id=="@memory")));
+    }
+    #[test]
     fn clicks_send_atomic_runtime_commands_without_local_writes() {
         let mut f = Fixture::new();
         let path = f.shell.schedule_home("bot").unwrap().join("schedules.json");
