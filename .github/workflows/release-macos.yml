@@ -73,7 +73,7 @@ jobs:
         run: node release/common/servers.mjs manifest --dir target/remote-server
       - name: Compile
         run: |
-          cargo build --release --locked --target "$TARGET" -p winc -p winc-pty
+          cargo build --release --locked --target "$TARGET" -p winc-ade -p winc-pty
           cargo xtask icons "target/$TARGET/release/bundle/icons"
       - name: Bundle app
         # The external provider receives an ad-hoc app; local Apple signing is

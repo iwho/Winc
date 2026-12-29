@@ -18,9 +18,11 @@ const BUNDLE_ID: &str = "com.deeix.winc";
 
 /// 应用的显示名：菜单栏、访达、程序坞、「打开方式」和更新窗口里写的名字，也是 dmg 的卷名。
 ///
-/// 应用包（`winc.app`）、可执行文件和命令行命令仍是小写的 `winc`；访达按 `CFBundleDisplayName`
+/// 应用包（`winc.app`）和命令行命令仍是小写的 `winc`；访达按 `CFBundleDisplayName`
 /// 显示应用的名字，不显示包名。
 const APP_NAME: &str = "Winc";
+
+pub(crate) const APP_EXECUTABLE: &str = "winc-ade";
 
 /// 构建 release，组成临时签名（ad-hoc）的 `target/release/bundle/winc.app`，返回路径和版本号。
 ///
@@ -65,7 +67,11 @@ pub fn app(target: Option<&str>, prebuilt: bool) -> Result<(PathBuf, String), St
     std::fs::create_dir_all(contents.join("Resources")).map_err(io)?;
     // 终端模块的辅助进程和主程序放在一起，主程序按自身旁边的位置查找辅助进程。
     let helper = contents.join("MacOS/winc-pty");
-    std::fs::copy(built.join("winc"), contents.join("MacOS/winc")).map_err(io)?;
+    std::fs::copy(
+        built.join(APP_EXECUTABLE),
+        contents.join("MacOS").join(APP_EXECUTABLE),
+    )
+    .map_err(io)?;
     std::fs::copy(built.join("winc-pty"), &helper).map_err(io)?;
     // 主程序不链接 Sparkle，运行时从 `Contents/Frameworks` 加载；没有更新配置时也带着。
     sparkle::embed(&contents)?;
@@ -140,9 +146,10 @@ fn mac_arch(arch: &str) -> &str {
 ///
 /// `lipo` 运行失败或退出状态非零时返回原因。
 pub fn app_arch(app: &Path) -> Result<String, String> {
+    let executable = bundle_value(app, "CFBundleExecutable")?;
     let output = Command::new("lipo")
         .arg("-archs")
-        .arg(app.join("Contents/MacOS/winc"))
+        .arg(app.join("Contents/MacOS").join(executable))
         .output()
         .map_err(|e| format!("无法运行 lipo：{e}"))?;
     if !output.status.success() {
@@ -297,16 +304,20 @@ pub fn dmg(signed: Option<&Path>, output: Option<&Path>) -> Result<(), String> {
 ///
 /// `PlistBuddy` 无法运行、读不到这一项时返回错误描述。
 fn bundle_version(app: &Path) -> Result<String, String> {
+    bundle_value(app, "CFBundleShortVersionString")
+}
+
+fn bundle_value(app: &Path, key: &str) -> Result<String, String> {
     let output = Command::new("/usr/libexec/PlistBuddy")
-        .args(["-c", "Print :CFBundleShortVersionString"])
+        .args(["-c", &format!("Print :{key}")])
         .arg(app.join("Contents/Info.plist"))
         .output()
         .map_err(|e| format!("无法运行 PlistBuddy：{e}"))?;
-    let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if !output.status.success() || version.is_empty() {
-        return Err(format!("读不到 {} 的版本号", app.display()));
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !output.status.success() || value.is_empty() {
+        return Err(format!("读不到 {} 的 {key}", app.display()));
     }
-    Ok(version)
+    Ok(value)
 }
 
 /// 填充 dmg 的卷 `volume`（挂载着的根目录）：签好名的应用 `app`、「应用程序」的替身、
@@ -420,7 +431,7 @@ fn set_finder_flags(path: &Path, flags: u16) -> Result<(), String> {
     // 文件和目录的标志都在第 8、9 字节。
     info[8..10].copy_from_slice(&flags.to_be_bytes());
     let hex: String = info.iter().map(|b| format!("{b:02x}")).collect();
-    run(Command::new("xattr")
+    run(Command::new("/usr/bin/xattr")
         .args(["-wx", "com.apple.FinderInfo", &hex])
         .arg(path))
 }
@@ -1263,7 +1274,7 @@ fn info_plist(
 	<key>CFBundleDisplayName</key>
 	<string>{APP_NAME}</string>
 	<key>CFBundleExecutable</key>
-	<string>winc</string>
+	<string>{APP_EXECUTABLE}</string>
 	<key>CFBundleIconFile</key>
 	<string>{ICON_NAME}</string>{icon_name}
 	<key>CFBundleIdentifier</key>

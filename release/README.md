@@ -24,6 +24,10 @@ of releasing it again. To retry a failed build, rerun the Release workflow on th
 | `release/windows/` | `package.ps1` (NSIS, MSI, portable zip), `sign.ps1`, `signpath.ps1`, `verify.ps1`, installer templates |
 | `release/common/` | Shared by all platforms: version, build config, update signing, remote servers, asset staging, publication |
 
+On macOS, `cargo xtask app` builds `target/release/bundle/winc.app` with
+`Contents/MacOS/winc-ade` as its entry point. `cargo xtask dmg` builds the same app
+and packages it as a disk image.
+
 ## Version and source
 
 The release version is the single line of the `VERSION` file at the repository root. To prepare a

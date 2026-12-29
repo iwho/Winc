@@ -92,6 +92,7 @@ verify_app() {
   plist="$app/Contents/Info.plist"
   minimum="$(plutil -extract LSMinimumSystemVersion raw -o - "$plist")" || fail "$plist has no LSMinimumSystemVersion"
   executable="$(plutil -extract CFBundleExecutable raw -o - "$plist")" || fail "$plist has no CFBundleExecutable"
+  [[ "$executable" == winc-ade ]] || fail "CFBundleExecutable is '$executable', expected winc-ade"
   dev_region="$(plutil -extract CFBundleDevelopmentRegion raw -o - "$plist")" || fail "$plist has no CFBundleDevelopmentRegion"
   [[ "$dev_region" == en ]] || fail "CFBundleDevelopmentRegion is '$dev_region', expected en"
   for lang in en zh-Hans zh-Hant; do
