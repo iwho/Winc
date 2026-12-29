@@ -25,7 +25,7 @@ use winc_app::ui_kit::{
 };
 use winc_theme::{
     BUTTON_SMALL, ISLAND_MARGIN, Palette, RADIUS_ISLAND, RADIUS_POPUP, RADIUS_ROW, RADIUS_TAB,
-    TAB_GAP, TAB_HEIGHT, TREE_ROW,
+    TAB_GAP, TAB_HEIGHT, TOP_BAR, TREE_ROW,
 };
 
 mod bot_overview;
@@ -310,6 +310,17 @@ pub struct DrawOutput {
     pub quota_anchor_rect: Option<Rect>,
 }
 
+/// 将主工作区卡片 `layout.main` 内缩为原生 `winc-agent` 挂载矩形：
+/// 顶部留 2px（与右栏 `tools_rect` 对齐，使会话 tab 与右栏图标行中心一致），左右与底部留 4px。
+pub(super) fn agent_body_rect(main: Rect) -> Rect {
+    Rect::new(
+        main.x + 4.0,
+        main.y + 2.0,
+        (main.w - 8.0).max(0.0),
+        (main.h - 6.0).max(0.0),
+    )
+}
+
 /// 绘制整个 ADE 主界面（左导航 / 主工作区 / 审阅区 / 功能区浮动圆角卡片 + 底部状态栏）。
 pub fn draw_shell(
     frame: &mut Frame<'_>,
@@ -367,7 +378,7 @@ pub fn draw_shell(
             MainView::Session => {
                 if state.mount_real_agent && state.selected_worktree.is_some() {
                     // 留出 4px 边距以避开 10px 圆角岛边缘，把主工作区交给原生 `winc-agent` 面板渲染与交互。
-                    out.agent_rect = Some(layout.main.inset(4.0, 4.0));
+                    out.agent_rect = Some(agent_body_rect(layout.main));
                 } else {
                     draw_session_card(frame, p, fonts, state, &mut out);
                 }
@@ -382,12 +393,16 @@ pub fn draw_shell(
         let right =
             (pane.right() - 8.0).min(layout.bounds.right() - state.controls_right_inset - 4.0);
         if right - pane.x >= BUTTON_SMALL + 4.0 && pane.h >= 30.0 {
-            let button = Rect::new(
-                right - BUTTON_SMALL,
-                pane.y + 5.0,
-                BUTTON_SMALL,
-                BUTTON_SMALL,
-            );
+            let button_y = if layout.review.is_some() {
+                // 审阅/编辑器头部高 30px，垂直居中放置切换按钮。
+                let header_h = 30.0_f32.min(pane.h);
+                pane.y + ((header_h - BUTTON_SMALL) * 0.5).max(0.0)
+            } else {
+                // Agent 模式下与原生 session tab 严格水平对齐（与右栏顶栏同为 TOP_BAR = 36px，顶部内缩 2px）。
+                let agent_y = out.agent_rect.map_or(pane.y, |r| r.y);
+                agent_y + (TOP_BAR - BUTTON_SMALL) * 0.5
+            };
+            let button = Rect::new(right - BUTTON_SMALL, button_y, BUTTON_SMALL, BUTTON_SMALL);
             out.mode_button = Some(button);
             out.hits.push(HitRegion {
                 rect: button,

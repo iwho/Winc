@@ -1409,7 +1409,7 @@ impl WincAdeShell {
         self.last_agent_rect = (layout.main_visible
             && self.view == MainView::Session
             && self.selected_worktree.is_some())
-        .then(|| layout.main.inset(4.0, 4.0));
+        .then(|| draw::agent_body_rect(layout.main));
         self.last_editor_rect = layout.review.map(|rev| {
             let hh = 30.0_f32.min(rev.h);
             Rect::new(
@@ -5603,6 +5603,14 @@ mod tests {
                         }));
                         let meta = shell.frame_meta(ctx.viewport);
                         let button = meta.mode_switch_rect.expect("rendered mode button");
+                        if let Some(editor_rect) = meta.editor_rect {
+                            let header_y = editor_rect.y - 30.0;
+                            assert_eq!(button.y, header_y + (30.0 - winc_theme::BUTTON_SMALL) * 0.5);
+                        } else if let Some(agent_rect) = meta.agent_rect {
+                            let tab_y = agent_rect.y
+                                + (winc_theme::TOP_BAR - winc_theme::BUTTON_SMALL) * 0.5;
+                            assert_eq!(button.y, tab_y);
+                        }
                         assert!(meta.caption_exclude_rects.contains(&button));
                         assert!(button.right() < width - ctx.controls_right_inset);
                         assert_eq!(
