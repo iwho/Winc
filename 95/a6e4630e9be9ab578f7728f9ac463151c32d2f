@@ -1,0 +1,14 @@
+.codegraph/.gitignore
+  h_3731d806487ea6 1-16
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "95a6e4630e9be9ab578f7728f9ac463151c32d2f",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
