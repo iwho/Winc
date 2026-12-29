@@ -66,6 +66,17 @@ pub fn default_discovery_path() -> Option<PathBuf> {
 ///
 /// 当文件不存在、无法读取或格式非法时返回 I/O 错误。
 pub fn read_discovery(path: &Path) -> io::Result<DiscoveryRecord> {
+    let record = read_discovery_unversioned(path)?;
+    if record.version != DISCOVERY_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported discovery version",
+        ));
+    }
+    Ok(record)
+}
+
+fn read_discovery_unversioned(path: &Path) -> io::Result<DiscoveryRecord> {
     let text = fs::read_to_string(path)?;
     let json =
         Json::parse(&text).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad json"))?;
@@ -73,12 +84,6 @@ pub fn read_discovery(path: &Path) -> io::Result<DiscoveryRecord> {
         .get("version")
         .and_then(Json::as_number)
         .map_or(0, |n| n.max(0.0) as u32);
-    if version != DISCOVERY_VERSION {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unsupported discovery version",
-        ));
-    }
     let port = json
         .get("port")
         .and_then(Json::as_number)
@@ -128,12 +133,68 @@ fn write_discovery_atomic(path: &Path, rec: &DiscoveryRecord) -> io::Result<()> 
     fs::rename(&tmp, path)
 }
 
-fn remove_discovery_if_owned(path: &Path, pid: u32) {
+fn remove_discovery_if_owned(path: &Path, pid: u32, token: &str, port: u16) {
     if let Ok(existing) = read_discovery(path)
         && existing.pid == pid
+        && existing.token == token
+        && existing.port == port
     {
         let _ = fs::remove_file(path);
     }
+}
+
+fn instance_conflict() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "another winc-aded instance is already running",
+    )
+}
+
+// Compatibility probe for older daemons which do not acquire the instance lock.
+fn discovery_responds(record: &DiscoveryRecord) -> bool {
+    use std::io::Read;
+    let probe = || -> io::Result<bool> {
+        let timeout = Duration::from_millis(300);
+        let addr = SocketAddr::from(([127, 0, 0, 1], record.port));
+        let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
+        stream.set_write_timeout(Some(timeout))?;
+        write_line(
+            &mut stream,
+            &encode_client_message(&ClientMessage::Hello {
+                token: record.token.clone(),
+            }),
+        )?;
+        let deadline = std::time::Instant::now() + timeout;
+        let mut frame = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() || frame.len() > MAX_IPC_FRAME {
+                return Ok(false);
+            }
+            stream.set_read_timeout(Some(remaining))?;
+            let mut chunk = [0; 8192];
+            let count = stream.read(&mut chunk)?;
+            if count == 0 {
+                return Ok(false);
+            }
+            let newline = chunk[..count].iter().position(|&b| b == b'\n');
+            let take = newline.unwrap_or(count);
+            if frame.len() + take > MAX_IPC_FRAME {
+                return Ok(false);
+            }
+            frame.extend_from_slice(&chunk[..take]);
+            if newline.is_some() {
+                break;
+            }
+        }
+        Ok(std::str::from_utf8(&frame).ok().is_some_and(|line| {
+            matches!(
+                decode_server_message(line),
+                Ok(ServerMessage::Welcome { .. })
+            )
+        }))
+    };
+    probe().unwrap_or(false)
 }
 
 fn generate_token() -> String {
@@ -224,6 +285,8 @@ fn write_line(stream: &mut TcpStream, line: &str) -> io::Result<()> {
 /// 独立运行的 `winc-aded` 回环守护进程服务。
 pub struct DaemonServer {
     listener: TcpListener,
+    // Never unlink the lock file: all contenders must lock the same inode.
+    _instance_lock: Option<fs::File>,
     addr: SocketAddr,
     token: String,
     discovery_path: Option<PathBuf>,
@@ -280,6 +343,42 @@ impl DaemonServer {
         discovery_path: Option<PathBuf>,
         factory: Arc<dyn ProviderFactory>,
     ) -> io::Result<Self> {
+        // Lock before inspecting discovery, and retain the handle through shutdown cleanup.
+        let instance_lock = if let Some(path) = &discovery_path {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path.with_extension("lock"))?;
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => return Err(instance_conflict()),
+                Err(std::fs::TryLockError::Error(err)) => return Err(err),
+            }
+            match read_discovery(path) {
+                Ok(existing) if discovery_responds(&existing) => return Err(instance_conflict()),
+                Ok(_) => {} // Stale record, possibly an unrelated service reusing the port.
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                // With the exclusive lock held, malformed/unsupported/unreadable records
+                // cannot belong to another lock-aware live daemon.
+                Err(_) => {
+                    // A legacy daemon might not lock, yet still speak the token handshake
+                    // despite advertising a different discovery version.
+                    if let Ok(existing) = read_discovery_unversioned(path)
+                        && discovery_responds(&existing)
+                    {
+                        return Err(instance_conflict());
+                    }
+                }
+            }
+            Some(file)
+        } else {
+            None
+        };
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
@@ -340,6 +439,7 @@ impl DaemonServer {
 
         Ok(Self {
             listener,
+            _instance_lock: instance_lock,
             addr,
             token,
             discovery_path,
@@ -408,7 +508,7 @@ impl DaemonServer {
         }
         self.stop.store(true, Ordering::Release);
         if let Some(path) = &self.discovery_path {
-            remove_discovery_if_owned(path, std::process::id());
+            remove_discovery_if_owned(path, std::process::id(), &self.token, self.addr.port());
         }
         if let Ok(mut rt) = self.runtime.lock() {
             rt.shutdown();
@@ -1883,7 +1983,11 @@ fn parse_bot_cli_args(args: &[String]) -> Result<BotCliAction, String> {
             let mut i = 0usize;
             while i < rest.len() {
                 match rest[i].as_str() {
-                    "--discovery" => set_once(&mut discovery, "--discovery", next_val(&mut i, "--discovery")?)?,
+                    "--discovery" => set_once(
+                        &mut discovery,
+                        "--discovery",
+                        next_val(&mut i, "--discovery")?,
+                    )?,
                     "--help" | "-h" => return Ok(BotCliAction::Help),
                     other => return Err(format!("unknown bot list argument: {other}")),
                 }
@@ -1899,7 +2003,11 @@ fn parse_bot_cli_args(args: &[String]) -> Result<BotCliAction, String> {
             let mut i = 0usize;
             while i < rest.len() {
                 match rest[i].as_str() {
-                    "--discovery" => set_once(&mut discovery, "--discovery", next_val(&mut i, "--discovery")?)?,
+                    "--discovery" => set_once(
+                        &mut discovery,
+                        "--discovery",
+                        next_val(&mut i, "--discovery")?,
+                    )?,
                     "--help" | "-h" => return Ok(BotCliAction::Help),
                     flag if flag.starts_with('-') => {
                         return Err(format!("unknown bot get argument: {flag}"));
@@ -1934,14 +2042,28 @@ fn parse_bot_cli_args(args: &[String]) -> Result<BotCliAction, String> {
             while i < rest.len() {
                 match rest[i].as_str() {
                     "--name" => set_once(&mut name, "--name", next_val(&mut i, "--name")?)?,
-                    "--backend" => set_once(&mut backend, "--backend", next_val(&mut i, "--backend")?)?,
-                    "--workspace" => set_once(&mut workspace, "--workspace", next_val(&mut i, "--workspace")?)?,
+                    "--backend" => {
+                        set_once(&mut backend, "--backend", next_val(&mut i, "--backend")?)?
+                    }
+                    "--workspace" => set_once(
+                        &mut workspace,
+                        "--workspace",
+                        next_val(&mut i, "--workspace")?,
+                    )?,
                     "--prompt" => set_once(&mut prompt, "--prompt", next_val(&mut i, "--prompt")?)?,
-                    "--prompt-file" => set_once(&mut prompt_file, "--prompt-file", next_val(&mut i, "--prompt-file")?)?,
+                    "--prompt-file" => set_once(
+                        &mut prompt_file,
+                        "--prompt-file",
+                        next_val(&mut i, "--prompt-file")?,
+                    )?,
                     "--avatar" => set_once(&mut avatar, "--avatar", next_val(&mut i, "--avatar")?)?,
                     "--color" => set_once(&mut color, "--color", next_val(&mut i, "--color")?)?,
                     "--memory" => set_once(&mut memory, "--memory", next_val(&mut i, "--memory")?)?,
-                    "--discovery" => set_once(&mut discovery, "--discovery", next_val(&mut i, "--discovery")?)?,
+                    "--discovery" => set_once(
+                        &mut discovery,
+                        "--discovery",
+                        next_val(&mut i, "--discovery")?,
+                    )?,
                     "--help" | "-h" => return Ok(BotCliAction::Help),
                     other => return Err(format!("unknown bot create argument: {other}")),
                 }
@@ -2011,18 +2133,32 @@ fn parse_bot_cli_args(args: &[String]) -> Result<BotCliAction, String> {
             while i < rest.len() {
                 match rest[i].as_str() {
                     "--name" => set_once(&mut name, "--name", next_val(&mut i, "--name")?)?,
-                    "--backend" => set_once(&mut backend, "--backend", next_val(&mut i, "--backend")?)?,
-                    "--workspace" => set_once(&mut workspace, "--workspace", next_val(&mut i, "--workspace")?)?,
+                    "--backend" => {
+                        set_once(&mut backend, "--backend", next_val(&mut i, "--backend")?)?
+                    }
+                    "--workspace" => set_once(
+                        &mut workspace,
+                        "--workspace",
+                        next_val(&mut i, "--workspace")?,
+                    )?,
                     "--clear-workspace" => clear_workspace = true,
                     "--prompt" => set_once(&mut prompt, "--prompt", next_val(&mut i, "--prompt")?)?,
-                    "--prompt-file" => set_once(&mut prompt_file, "--prompt-file", next_val(&mut i, "--prompt-file")?)?,
+                    "--prompt-file" => set_once(
+                        &mut prompt_file,
+                        "--prompt-file",
+                        next_val(&mut i, "--prompt-file")?,
+                    )?,
                     "--clear-prompt" => clear_prompt = true,
                     "--avatar" => set_once(&mut avatar, "--avatar", next_val(&mut i, "--avatar")?)?,
                     "--clear-avatar" => clear_avatar = true,
                     "--color" => set_once(&mut color, "--color", next_val(&mut i, "--color")?)?,
                     "--clear-color" => clear_color = true,
                     "--memory" => set_once(&mut memory, "--memory", next_val(&mut i, "--memory")?)?,
-                    "--discovery" => set_once(&mut discovery, "--discovery", next_val(&mut i, "--discovery")?)?,
+                    "--discovery" => set_once(
+                        &mut discovery,
+                        "--discovery",
+                        next_val(&mut i, "--discovery")?,
+                    )?,
                     "--help" | "-h" => return Ok(BotCliAction::Help),
                     flag if flag.starts_with('-') => {
                         return Err(format!("unknown bot update argument: {flag}"));
@@ -2487,7 +2623,7 @@ impl EmbeddedIpcHandle {
             let _ = join.join();
         }
         if let Some(path) = &self.discovery_path {
-            remove_discovery_if_owned(path, std::process::id());
+            remove_discovery_if_owned(path, std::process::id(), &self.token, self.addr.port());
         }
     }
 }
@@ -3600,5 +3736,287 @@ mod tests {
 
         drop(handle);
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn daemon_bind_rejects_live_discovery_and_replaces_stale_record() {
+        let dir = temp_dir("duplicate-bind");
+        let path = dir.join("winc-aded.json");
+        // A closed local listener supplies an unreachable stale port.
+        let stale = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = stale.local_addr().unwrap().port();
+        drop(stale);
+        write_discovery_atomic(
+            &path,
+            &DiscoveryRecord {
+                version: DISCOVERY_VERSION,
+                port,
+                token: "stale".into(),
+                pid: u32::MAX,
+            },
+        )
+        .unwrap();
+        let server = DaemonServer::bind(
+            RuntimeConfig::default(),
+            Some(path.clone()),
+            Arc::new(DefaultProviderFactory),
+        )
+        .unwrap();
+        let before = fs::read(&path).unwrap();
+        let duplicate = DaemonServer::bind(
+            RuntimeConfig::default(),
+            Some(path.clone()),
+            Arc::new(DefaultProviderFactory),
+        );
+        assert!(
+            matches!(duplicate, Err(ref err) if err.kind() == io::ErrorKind::AlreadyExists && err.to_string().contains("another winc-aded"))
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let handle = server.spawn().unwrap();
+        let mut client = IpcTransport::connect_from_discovery(&path, || {}).unwrap();
+        client.send(RuntimeCommand::Shutdown).unwrap();
+        drop(client);
+        drop(handle);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_daemon_binds_have_one_winner_without_overwriting_discovery() {
+        // Repeat with fresh paths, retaining the winner until both attempts have returned.
+        for _ in 0..8 {
+            let dir = temp_dir("racing-bind");
+            let path = dir.join("winc-aded.json");
+            let barrier = Arc::new(std::sync::Barrier::new(3));
+            let attempts: Vec<_> = (0..2)
+                .map(|_| {
+                    let path = path.clone();
+                    let barrier = barrier.clone();
+                    thread::spawn(move || {
+                        barrier.wait();
+                        DaemonServer::bind(
+                            RuntimeConfig::default(),
+                            Some(path),
+                            Arc::new(DefaultProviderFactory),
+                        )
+                    })
+                })
+                .collect();
+            barrier.wait();
+            let mut winner = None;
+            let mut conflicts = 0;
+            for attempt in attempts {
+                match attempt.join().unwrap() {
+                    Ok(server) => {
+                        assert!(winner.is_none());
+                        winner = Some(server);
+                    }
+                    Err(err) => {
+                        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+                        conflicts += 1;
+                    }
+                }
+            }
+            assert_eq!(conflicts, 1);
+            let server = winner.unwrap();
+            let record = read_discovery(&path).unwrap();
+            assert_eq!(record.token, server.token());
+            assert_eq!(record.port, server.local_addr().port());
+            let mut handle = server.spawn().unwrap();
+            handle.stop();
+            assert!(!path.exists());
+            // Shutdown released the file lock, without unlinking the lock file.
+            let server = DaemonServer::bind(
+                RuntimeConfig::default(),
+                Some(path),
+                Arc::new(DefaultProviderFactory),
+            )
+            .unwrap();
+            server.spawn().unwrap().stop();
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn daemon_lock_is_exclusive_across_processes() {
+        const CHILD_PATH: &str = "WINC_ADE_TEST_LOCK_CHILD_PATH";
+        if let Some(path) = std::env::var_os(CHILD_PATH) {
+            let result = DaemonServer::bind(
+                RuntimeConfig::default(),
+                Some(path.into()),
+                Arc::new(DefaultProviderFactory),
+            );
+            assert!(matches!(result, Err(err) if err.kind() == io::ErrorKind::AlreadyExists));
+            return;
+        }
+        let dir = temp_dir("process-lock");
+        let path = dir.join("winc-aded.json");
+        let server = DaemonServer::bind(
+            RuntimeConfig::default(),
+            Some(path.clone()),
+            Arc::new(DefaultProviderFactory),
+        )
+        .unwrap();
+        let before = fs::read(&path).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ipc::tests::daemon_lock_is_exclusive_across_processes",
+            ])
+            .env(CHILD_PATH, &path)
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "child failed: {} {}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        server.spawn().unwrap().stop();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn live_lock_prevents_overwriting_unsupported_malformed_or_missing_discovery() {
+        for damaged in ["version", "malformed", "missing"] {
+            let dir = temp_dir("damaged-live-discovery");
+            let path = dir.join("winc-aded.json");
+            let server = DaemonServer::bind(
+                RuntimeConfig::default(),
+                Some(path.clone()),
+                Arc::new(DefaultProviderFactory),
+            )
+            .unwrap();
+            let original = fs::read(&path).unwrap();
+            match damaged {
+                "version" => {
+                    let mut record = read_discovery(&path).unwrap();
+                    record.version = 999;
+                    write_discovery_atomic(&path, &record).unwrap();
+                }
+                "malformed" => fs::write(&path, "{broken").unwrap(),
+                _ => fs::remove_file(&path).unwrap(),
+            }
+            let before = fs::read(&path).ok();
+            let duplicate = DaemonServer::bind(
+                RuntimeConfig::default(),
+                Some(path.clone()),
+                Arc::new(DefaultProviderFactory),
+            );
+            assert!(matches!(duplicate, Err(err) if err.kind() == io::ErrorKind::AlreadyExists));
+            assert_eq!(fs::read(&path).ok(), before);
+            fs::write(&path, original).unwrap();
+            server.spawn().unwrap().stop();
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn stale_discovery_with_reused_port_requires_ade_welcome() {
+        for silent in [false, true] {
+            let dir = temp_dir("reused-port");
+            let path = dir.join("winc-aded.json");
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            write_discovery_atomic(
+                &path,
+                &DiscoveryRecord {
+                    version: DISCOVERY_VERSION,
+                    port: listener.local_addr().unwrap().port(),
+                    token: "dead-instance".into(),
+                    pid: u32::MAX,
+                },
+            )
+            .unwrap();
+            let unrelated = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                if silent {
+                    thread::sleep(Duration::from_millis(450));
+                } else {
+                    let _ = stream.write_all(b"unrelated service\n");
+                }
+            });
+            let server = DaemonServer::bind(
+                RuntimeConfig::default(),
+                Some(path.clone()),
+                Arc::new(DefaultProviderFactory),
+            )
+            .unwrap();
+            assert_eq!(read_discovery(&path).unwrap().token, server.token());
+            unrelated.join().unwrap();
+            server.spawn().unwrap().stop();
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn legacy_unlocked_daemon_welcome_prevents_takeover_even_with_unknown_version() {
+        for version in [DISCOVERY_VERSION, 999] {
+            let dir = temp_dir("legacy-daemon");
+            let path = dir.join("winc-aded.json");
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let record = DiscoveryRecord {
+                version,
+                port: listener.local_addr().unwrap().port(),
+                token: "legacy-token".into(),
+                pid: std::process::id(),
+            };
+            write_discovery_atomic(&path, &record).unwrap();
+            let before = fs::read(&path).unwrap();
+            let legacy = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let line = read_bounded_line(
+                    &mut BufReader::new(stream.try_clone().unwrap()),
+                    &mut Vec::new(),
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+                assert!(
+                    matches!(decode_client_message(&line), Ok(ClientMessage::Hello { token }) if token == "legacy-token")
+                );
+                write_line(
+                    &mut stream,
+                    &encode_server_message(&ServerMessage::Welcome {
+                        snapshot: RuntimeSnapshot::default(),
+                    }),
+                )
+                .unwrap();
+            });
+            let result = DaemonServer::bind(
+                RuntimeConfig::default(),
+                Some(path.clone()),
+                Arc::new(DefaultProviderFactory),
+            );
+            assert!(matches!(result, Err(err) if err.kind() == io::ErrorKind::AlreadyExists));
+            assert_eq!(fs::read(&path).unwrap(), before);
+            legacy.join().unwrap();
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn discovery_cleanup_checks_pid_token_and_port() {
+        let dir = temp_dir("cleanup-identity");
+        let path = dir.join("winc-aded.json");
+        let record = DiscoveryRecord {
+            version: DISCOVERY_VERSION,
+            port: 12345,
+            token: "owner".into(),
+            pid: std::process::id(),
+        };
+        write_discovery_atomic(&path, &record).unwrap();
+        for (pid, token, port) in [
+            (record.pid + 1, "owner", record.port),
+            (record.pid, "other", record.port),
+            (record.pid, "owner", record.port + 1),
+        ] {
+            remove_discovery_if_owned(&path, pid, token, port);
+            assert_eq!(read_discovery(&path).unwrap(), record);
+        }
+        remove_discovery_if_owned(&path, record.pid, &record.token, record.port);
+        assert!(!path.exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

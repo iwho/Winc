@@ -28,6 +28,9 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, PartialEq)]
 pub struct PersistedState {
     /// 本机计划执行态，不随 Bot 计划定义共享。
+    /// Independent schedule execution history.
+    pub schedule_history: Vec<crate::schedule::ScheduleRunRecord>,
+    /// Machine-local schedule cursors, separate from shared Bot definitions.
     pub schedule_runs: BTreeMap<String, ScheduleRunState>,
     /// schema 版本号。
     pub version: u32,
@@ -58,6 +61,7 @@ impl Default for PersistedState {
         Self {
             version: STATE_SCHEMA_VERSION,
             schedule_runs: BTreeMap::new(),
+            schedule_history: Vec::new(),
             projects: Vec::new(),
             visible_worktrees: BTreeMap::new(),
             ui: UiPreferences::default(),
@@ -340,6 +344,16 @@ pub fn encode_state(state: &PersistedState) -> Json {
         .collect();
 
     let mut root = vec![
+        (
+            "scheduleHistory",
+            Json::Array(
+                state
+                    .schedule_history
+                    .iter()
+                    .map(encode_schedule_run)
+                    .collect(),
+            ),
+        ),
         (
             "scheduleRuns",
             Json::Object(
@@ -933,6 +947,16 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
         .map(str::to_owned);
 
     Ok(PersistedState {
+        schedule_history: json
+            .get("scheduleHistory")
+            .and_then(Json::as_array)
+            .map(|a| {
+                a.iter()
+                    .map(decode_schedule_run)
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?
+            .unwrap_or_default(),
         schedule_runs: json
             .get("scheduleRuns")
             .and_then(Json::as_object)
@@ -1067,6 +1091,76 @@ pub fn default_name(path: &Path) -> String {
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
+pub(crate) fn encode_schedule_run(r: &crate::schedule::ScheduleRunRecord) -> Json {
+    use crate::schedule::ScheduleTriggerKind;
+    let mut fields = vec![
+        ("id", Json::String(r.id.clone())),
+        ("botId", Json::String(r.bot_id.clone())),
+        ("scheduleId", Json::String(r.schedule_id.clone())),
+        ("scheduleTitle", Json::String(r.schedule_title.clone())),
+        (
+            "trigger",
+            Json::String(
+                match r.trigger {
+                    ScheduleTriggerKind::Scheduled => "scheduled",
+                    ScheduleTriggerKind::Manual => "manual",
+                }
+                .into(),
+            ),
+        ),
+        ("status", Json::String(r.status.as_key().into())),
+        ("startedAt", schedule_timestamp(r.started_at)),
+    ];
+    if let Some(at) = r.finished_at {
+        fields.push(("finishedAt", schedule_timestamp(at)));
+    }
+    for (key, val) in [
+        ("sessionId", &r.session_id),
+        ("summary", &r.summary),
+        ("errorCode", &r.error_code),
+    ] {
+        if let Some(val) = val {
+            fields.push((key, Json::String(val.clone())));
+        }
+    }
+    Json::object(fields)
+}
+pub(crate) fn decode_schedule_run(j: &Json) -> Result<crate::schedule::ScheduleRunRecord, String> {
+    use crate::schedule::{ScheduleRunRecord, ScheduleRunStatus, ScheduleTriggerKind};
+    let string = |k| {
+        j.get(k)
+            .and_then(Json::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("invalid schedule run {k}"))
+    };
+    Ok(ScheduleRunRecord {
+        id: string("id")?,
+        bot_id: string("botId")?,
+        schedule_id: string("scheduleId")?,
+        schedule_title: string("scheduleTitle")?,
+        trigger: match string("trigger")?.as_str() {
+            "scheduled" => ScheduleTriggerKind::Scheduled,
+            "manual" => ScheduleTriggerKind::Manual,
+            _ => return Err("invalid schedule trigger".into()),
+        },
+        status: match string("status")?.as_str() {
+            "running" => ScheduleRunStatus::Running,
+            "succeeded" => ScheduleRunStatus::Succeeded,
+            "failed" => ScheduleRunStatus::Failed,
+            "skipped_busy" => ScheduleRunStatus::SkippedBusy,
+            _ => return Err("invalid schedule status".into()),
+        },
+        started_at: j
+            .get("startedAt")
+            .and_then(parse_schedule_timestamp)
+            .ok_or("invalid startedAt")?,
+        finished_at: j.get("finishedAt").and_then(parse_schedule_timestamp),
+        session_id: string("sessionId").ok(),
+        summary: string("summary").ok(),
+        error_code: string("errorCode").ok(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1137,6 +1231,7 @@ mod tests {
         let state = PersistedState {
             version: STATE_SCHEMA_VERSION,
             schedule_runs: BTreeMap::new(),
+            schedule_history: Vec::new(),
             projects: vec![ProjectRecord {
                 root: PathBuf::from("/repo/demo"),
                 name: "demo".to_owned(),

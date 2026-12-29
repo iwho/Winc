@@ -411,7 +411,8 @@ fn decode_bot_item(json: &Json) -> Result<BotItemRecord, String> {
 pub fn encode_snapshot(snap: &RuntimeSnapshot) -> Json {
     let persisted = PersistedState {
         version: STATE_SCHEMA_VERSION,
-        schedule_runs: Default::default(),
+        schedule_runs: snap.schedule_runs.clone(),
+        schedule_history: snap.schedule_history.clone(),
         projects: snap.projects.clone(),
         visible_worktrees: snap.visible_worktrees.clone(),
         ui: snap.ui.clone(),
@@ -497,6 +498,8 @@ pub fn decode_snapshot(json: &Json) -> Result<RuntimeSnapshot, String> {
         None => None,
     };
     Ok(RuntimeSnapshot {
+        schedule_runs: persisted.schedule_runs,
+        schedule_history: persisted.schedule_history,
         projects: persisted.projects,
         worktrees,
         visible_worktrees: persisted.visible_worktrees,
@@ -520,6 +523,31 @@ pub fn decode_snapshot(json: &Json) -> Result<RuntimeSnapshot, String> {
 
 fn encode_command(cmd: &RuntimeCommand) -> Json {
     match cmd {
+        RuntimeCommand::RunScheduleNow {
+            bot_id,
+            schedule_id,
+        } => Json::object([
+            ("kind", jstr("runScheduleNow")),
+            ("botId", jstr(bot_id)),
+            ("scheduleId", jstr(schedule_id)),
+        ]),
+        RuntimeCommand::ToggleScheduleEnabled {
+            bot_id,
+            schedule_id,
+        } => Json::object([
+            ("kind", jstr("toggleScheduleEnabled")),
+            ("botId", jstr(bot_id)),
+            ("scheduleId", jstr(schedule_id)),
+        ]),
+        RuntimeCommand::DeleteSchedule {
+            bot_id,
+            schedule_id,
+        } => Json::object([
+            ("kind", jstr("deleteSchedule")),
+            ("botId", jstr(bot_id)),
+            ("scheduleId", jstr(schedule_id)),
+        ]),
+        RuntimeCommand::ReloadSchedules => Json::object([("kind", jstr("reloadSchedules"))]),
         RuntimeCommand::Ping => Json::object([("kind", jstr("ping"))]),
         RuntimeCommand::Shutdown => Json::object([("kind", jstr("shutdown"))]),
         RuntimeCommand::AddProject { root, name } => {
@@ -923,6 +951,19 @@ fn encode_command(cmd: &RuntimeCommand) -> Json {
 
 fn decode_command(json: &Json) -> Result<RuntimeCommand, String> {
     match req_str(json, "kind")? {
+        "runScheduleNow" => Ok(RuntimeCommand::RunScheduleNow {
+            bot_id: req_str(json, "botId")?.to_owned(),
+            schedule_id: req_str(json, "scheduleId")?.to_owned(),
+        }),
+        "toggleScheduleEnabled" => Ok(RuntimeCommand::ToggleScheduleEnabled {
+            bot_id: req_str(json, "botId")?.to_owned(),
+            schedule_id: req_str(json, "scheduleId")?.to_owned(),
+        }),
+        "deleteSchedule" => Ok(RuntimeCommand::DeleteSchedule {
+            bot_id: req_str(json, "botId")?.to_owned(),
+            schedule_id: req_str(json, "scheduleId")?.to_owned(),
+        }),
+        "reloadSchedules" => Ok(RuntimeCommand::ReloadSchedules),
         "ping" => Ok(RuntimeCommand::Ping),
         "shutdown" => Ok(RuntimeCommand::Shutdown),
         "addProject" => Ok(RuntimeCommand::AddProject {
@@ -1072,10 +1113,11 @@ fn decode_command(json: &Json) -> Result<RuntimeCommand, String> {
             let workspace_dir = match json.get("workspaceDir") {
                 None => None,
                 Some(Json::Null) => Some(None),
-                Some(v) => Some(Some(PathBuf::from(
-                    v.as_str()
-                        .ok_or_else(|| "workspaceDir must be string or null".to_owned())?,
-                ))),
+                Some(v) => {
+                    Some(Some(PathBuf::from(v.as_str().ok_or_else(|| {
+                        "workspaceDir must be string or null".to_owned()
+                    })?)))
+                }
             };
             let avatar = match json.get("avatar") {
                 None => None,
@@ -1239,6 +1281,11 @@ fn decode_command(json: &Json) -> Result<RuntimeCommand, String> {
 
 fn encode_event(ev: &RuntimeEvent) -> Json {
     match ev {
+        RuntimeEvent::ScheduleRunUpdated(run) => Json::object([
+            ("kind", jstr("scheduleRunUpdated")),
+            ("run", crate::store::encode_schedule_run(run)),
+        ]),
+        RuntimeEvent::SchedulesChanged => Json::object([("kind", jstr("schedulesChanged"))]),
         RuntimeEvent::StateChanged => Json::object([("kind", jstr("stateChanged"))]),
         RuntimeEvent::Pong => Json::object([("kind", jstr("pong"))]),
         RuntimeEvent::WorktreesUpdated { repo, worktrees } => Json::object([
@@ -1284,7 +1331,10 @@ fn encode_event(ev: &RuntimeEvent) -> Json {
                 bots: vec![rec.clone()],
                 ..PersistedState::default()
             };
-            Json::object([("kind", jstr("botUpdated")), ("state", encode_state(&state))])
+            Json::object([
+                ("kind", jstr("botUpdated")),
+                ("state", encode_state(&state)),
+            ])
         }
         RuntimeEvent::Error(err) => {
             Json::object([("kind", jstr("error")), ("error", encode_error(err))])
@@ -1294,6 +1344,10 @@ fn encode_event(ev: &RuntimeEvent) -> Json {
 
 fn decode_event(json: &Json) -> Result<RuntimeEvent, String> {
     match req_str(json, "kind")? {
+        "scheduleRunUpdated" => Ok(RuntimeEvent::ScheduleRunUpdated(
+            crate::store::decode_schedule_run(json.get("run").ok_or("missing run")?)?,
+        )),
+        "schedulesChanged" => Ok(RuntimeEvent::SchedulesChanged),
         "stateChanged" => Ok(RuntimeEvent::StateChanged),
         "pong" => Ok(RuntimeEvent::Pong),
         "worktreesUpdated" => {
@@ -2107,5 +2161,108 @@ mod tests {
                 .expect_err(&format!("expected error for version={bad_version}"));
             assert!(err.contains("version"), "unexpected error: {err}");
         }
+    }
+}
+
+#[cfg(test)]
+mod schedule_protocol_tests {
+    use super::*;
+    use crate::schedule::*;
+
+    #[test]
+    fn schedule_commands_events_snapshot_and_store_roundtrip() {
+        let commands = [
+            RuntimeCommand::RunScheduleNow {
+                bot_id: "b".into(),
+                schedule_id: "s".into(),
+            },
+            RuntimeCommand::ToggleScheduleEnabled {
+                bot_id: "b".into(),
+                schedule_id: "s".into(),
+            },
+            RuntimeCommand::DeleteSchedule {
+                bot_id: "b".into(),
+                schedule_id: "s".into(),
+            },
+            RuntimeCommand::ReloadSchedules,
+        ];
+        for cmd in commands {
+            let wire = encode_command(&cmd);
+            assert_eq!(encode_command(&decode_command(&wire).unwrap()), wire);
+        }
+        assert!(matches!(
+            decode_event(&encode_event(&RuntimeEvent::SchedulesChanged)).unwrap(),
+            RuntimeEvent::SchedulesChanged
+        ));
+        let mut state = PersistedState::default();
+        for trigger in [ScheduleTriggerKind::Scheduled, ScheduleTriggerKind::Manual] {
+            for status in [
+                ScheduleRunStatus::Running,
+                ScheduleRunStatus::Succeeded,
+                ScheduleRunStatus::Failed,
+                ScheduleRunStatus::SkippedBusy,
+            ] {
+                let run = ScheduleRunRecord {
+                    id: "sched-run-42".into(),
+                    bot_id: "b".into(),
+                    schedule_id: "s".into(),
+                    schedule_title: "计划".into(),
+                    trigger,
+                    status,
+                    started_at: u64::MAX,
+                    finished_at: Some(u64::MAX),
+                    session_id: Some("session-41".into()),
+                    summary: Some("结果".into()),
+                    error_code: Some("failure".into()),
+                };
+                assert_eq!(
+                    decode_event(&encode_event(&RuntimeEvent::ScheduleRunUpdated(
+                        run.clone()
+                    )))
+                    .unwrap(),
+                    RuntimeEvent::ScheduleRunUpdated(run.clone())
+                );
+                state.schedule_history.push(run);
+            }
+        }
+        state.schedule_runs.insert(
+            schedule_run_key("b", "s"),
+            ScheduleRunState {
+                last_run_at: Some(u64::MAX),
+                last_status: Some("running".into()),
+                next_run_at: Some(100),
+            },
+        );
+        let decoded = decode_state(&encode_state(&state)).unwrap();
+        assert_eq!(decoded.schedule_runs, state.schedule_runs);
+        assert_eq!(decoded.schedule_history, state.schedule_history);
+        let snap = RuntimeSnapshot {
+            schedule_runs: state.schedule_runs,
+            schedule_history: state.schedule_history,
+            ..Default::default()
+        };
+        let decoded = decode_snapshot(&encode_snapshot(&snap)).unwrap();
+        assert_eq!(decoded.schedule_runs, snap.schedule_runs);
+        assert_eq!(decoded.schedule_history, snap.schedule_history);
+        let old = decode_state(&Json::parse(r#"{"version":1}"#).unwrap()).unwrap();
+        assert!(old.schedule_runs.is_empty());
+        assert!(old.schedule_history.is_empty());
+        let run = ScheduleRunRecord {
+            id: "sched-run-1".into(),
+            bot_id: "b".into(),
+            schedule_id: "s".into(),
+            schedule_title: "t".into(),
+            trigger: ScheduleTriggerKind::Manual,
+            status: ScheduleRunStatus::Running,
+            started_at: 1,
+            finished_at: None,
+            session_id: None,
+            summary: None,
+            error_code: None,
+        };
+        assert_eq!(
+            crate::store::decode_schedule_run(&crate::store::encode_schedule_run(&run)).unwrap(),
+            run
+        );
     }
 }
