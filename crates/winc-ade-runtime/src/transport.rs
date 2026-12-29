@@ -534,6 +534,9 @@ impl Engine {
         let date = t.format("%Y%m%d");
         let after = (t.hour(), t.minute()) >= (p.hour.into(), p.minute.into());
         let runtime = home.join(".runtime");
+        if p.clean && !manual && after && m::safe_dir(home) && !runtime.exists() {
+            let _ = std::fs::create_dir(&runtime);
+        }
         if !m::safe_dir(&runtime) {
             return;
         }
@@ -4492,8 +4495,17 @@ mod tests {
                 .unwrap();
         e.state.ui.maintenance.mode = 1;
         e.state.ui.maintenance.hour = 0;
+        e.state.ui.maintenance.minute = 0;
+        e.state.ui.maintenance.clean = true;
+        let log = paths.home_dir.join("home-status.log");
+        std::fs::File::create(&log)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
         let now = now_secs();
         e.maintain("bot-1", now, false);
+        assert!(!log.exists());
+        assert!(crate::maintenance::last_cleanup(&paths.home_dir).ends_with("清理 1/1"));
         assert_eq!(e.state.schedule_history.len(), 1);
         e.maintain("bot-1", now + 1, false);
         assert_eq!(e.state.schedule_history.len(), 1);

@@ -207,7 +207,10 @@ mod tests {
     fn maintenance_clicks() {
         let mut f = Fixture::new();
         let file = f.shell.schedule_home("bot").unwrap().join("home.log");
-        std::fs::File::create(&file)
+        std::fs::write(&file, "sample").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
             .unwrap()
             .set_modified(UNIX_EPOCH)
             .unwrap();
@@ -217,13 +220,35 @@ mod tests {
                 HitTarget::Maintenance(99),
                 HitTarget::Maintenance(0),
                 HitTarget::Maintenance(12),
-                HitTarget::Maintenance(12),
-                HitTarget::Maintenance(11),
             ] {
+                f.shell.handle_hit(hit, ctx);
+            }
+            assert!(file.exists());
+            assert!(
+                f.shell
+                    .bot_sync_modal
+                    .as_ref()
+                    .unwrap()
+                    .panel
+                    .note
+                    .contains("预计释放 6 字节")
+            );
+            for hit in [HitTarget::Maintenance(12), HitTarget::Maintenance(11)] {
                 f.shell.handle_hit(hit, ctx);
             }
         });
         assert!(!file.exists());
+        assert!(
+            winc_ade_runtime::maintenance::last_cleanup(file.parent().unwrap())
+                .ends_with("清理 1/1")
+        );
+        let label = f.shell.cleanup_label(f.shell.bot_records.first());
+        let timestamp = label
+            .strip_prefix("上次清理 · ")
+            .unwrap()
+            .strip_suffix(" 清理 1/1")
+            .unwrap();
+        assert_eq!(timestamp.len(), 16);
         assert_eq!(f.shell.maintenance.mode, 1);
         assert!(f.state.borrow().commands.iter().any(|c|matches!(c,RuntimeCommand::RunScheduleNow{bot_id,schedule_id} if bot_id=="bot"&&schedule_id=="@memory")));
     }

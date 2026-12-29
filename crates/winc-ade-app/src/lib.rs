@@ -1142,6 +1142,17 @@ impl WincAdeShell {
         self.bot_sync_status = Some("已扫描本地共享目录".to_owned());
     }
 
+    fn cleanup_label(&self, bot: Option<&BotRecord>) -> String {
+        let Some(bot) = bot else { return String::new() };
+        let paths = BotHomePaths::from_record(&self.active_bots_root(), bot);
+        let result = winc_ade_runtime::maintenance::last_cleanup(&paths.home_dir);
+        if result.is_empty() {
+            "暂无清理记录".into()
+        } else {
+            format!("上次清理 · {result}")
+        }
+    }
+
     fn bot_sync_view_text(&self) -> (String, String, String, &'static str) {
         let repo = self.bots_repo_url.is_some();
         let policy = match (repo, self.bots_auto_sync) {
@@ -2076,7 +2087,7 @@ impl WincAdeShell {
                             }
                             if approved.is_none() {
                                 a.preview = Some(list);
-                                a.note = format!("预览 {count} 个文件，{bytes} 字节")
+                                a.note = format!("预览 {count} 个文件，预计释放 {bytes} 字节")
                             } else {
                                 a.note = format!("已清理 {count} 个文件")
                             }
@@ -4265,34 +4276,25 @@ impl ShellHost for WincAdeShell {
                                 "预览清理"
                             }
                             .into(),
-                            if a.note.is_empty() {
-                                bot.map(|b| {
-                                    winc_ade_runtime::maintenance::last_cleanup(
-                                        &BotHomePaths::from_record(&self.active_bots_root(), b)
-                                            .home_dir,
-                                    )
-                                })
-                                .unwrap_or_default()
-                            } else {
-                                a.note.clone()
-                            },
+                            a.note.clone(),
                             "本地时间 · 离线设备可能重复执行 · 立即梳理会保存维护策略".into(),
+                            self.cleanup_label(bot),
                             self.snapshot
                                 .schedule_history
                                 .iter()
-                                .rev()
-                                .filter(|r| r.schedule_id.starts_with("@memory-"))
-                                .take(3)
+                                .filter(|r| {
+                                    bot.is_some_and(|b| b.id == r.bot_id)
+                                        && r.schedule_id.starts_with("@memory-")
+                                })
+                                .max_by_key(|r| r.started_at)
                                 .map(|r| {
                                     format!(
-                                        "{} {} {}",
-                                        r.bot_id,
+                                        "上次梳理 · {} {}",
                                         winc_ade_runtime::maintenance::local_time(r.started_at),
                                         r.status.as_key()
                                     )
                                 })
-                                .collect::<Vec<_>>()
-                                .join(" / "),
+                                .unwrap_or_else(|| "暂无梳理记录".into()),
                         ]
                     } else {
                         vec![]

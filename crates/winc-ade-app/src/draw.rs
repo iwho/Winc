@@ -4609,7 +4609,7 @@ fn draw_bot_sync_modal(
     });
     if !modal.buttons.is_empty() {
         let col = (w - 36.) / 3.;
-        let step = (h - 108.) / 8.;
+        let step = (h - 108.) / 9.;
         for (i, label) in modal.buttons.iter().enumerate() {
             let rect = if i < 13 {
                 Rect::new(

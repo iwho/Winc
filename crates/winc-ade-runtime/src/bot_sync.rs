@@ -559,9 +559,18 @@ mod tests {
         let root = f.clone_to("a");
         let name = "bot/inspect-aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb.err";
         fs::create_dir(root.join("bot")).unwrap();
-        fs::write(root.join(name), "local").unwrap();
+        let wake = "bot/wake123-AAAAAAAA-1111-2222-3333-bbbbbbbbbbbb.out";
+        let mut legacy = vec![name.to_owned(), wake.to_owned()];
+        legacy.extend(
+            crate::maintenance::HOME_LOGS
+                .iter()
+                .map(|n| format!("bot/{n}")),
+        );
+        for file in &legacy {
+            fs::write(root.join(file), "local").unwrap();
+        }
         fs::write(root.join(".gitignore"), "# custom").unwrap();
-        checked(&root, "add", &["add", "-f", name]).unwrap();
+        checked(&root, "add", &["add", "-f", "bot"]).unwrap();
         assert!(sync_bots_repo(&root, &f.url, true, None).is_err());
         checked(&root, "commit", &["commit", "-m", "legacy"]).unwrap();
         checked(&root, "add", &["add", ".gitignore"]).unwrap();
@@ -580,6 +589,34 @@ mod tests {
         );
         let rules = fs::read_to_string(root.join(".gitignore")).unwrap();
         assert!(rules.contains("# custom"));
+        for file in &legacy {
+            assert_eq!(fs::read_to_string(peer.join(file)).unwrap(), "local");
+            assert!(
+                checked(&root, "ls", &["ls-files", file])
+                    .unwrap()
+                    .stdout
+                    .is_empty()
+            );
+            checked(&root, "ignored", &["check-ignore", "--no-index", file]).unwrap();
+        }
+        for file in [
+            "bot/home-user.log".into(),
+            format!("{name}/notes"),
+            "bot/memory/home-error.log".into(),
+            wake.replace("123", "1a2"),
+            wake.replace("123", ""),
+            wake.replace("AAAA", "ZZZZ"),
+            name.replace("err", "txt"),
+        ] {
+            assert_eq!(
+                run(&root, &["check-ignore", "--no-index", &file])
+                    .unwrap()
+                    .status
+                    .code(),
+                Some(1),
+                "{file}"
+            );
+        }
         f.sync(&root);
         assert_eq!(rules, fs::read_to_string(root.join(".gitignore")).unwrap());
     }

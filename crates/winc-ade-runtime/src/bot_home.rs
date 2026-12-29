@@ -890,20 +890,35 @@ pub fn ensure_bots_root_gitignore(bots_root: &Path) -> io::Result<()> {
         String::new()
     };
     let old = text.len();
-    for rule in [
+    let mut rules = [
         "**/AGENTS.md",
         "**/CLAUDE.md",
         "**/.agents/",
         "**/.claude/",
         "/*/.runtime/",
-        "/*/home.log",
-        "/*/bot-home.log",
-    ] {
+    ]
+    .map(String::from)
+    .to_vec();
+    for name in crate::maintenance::HOME_LOGS {
+        rules.push(format!("/*/{name}"));
+        rules.push(format!("!/*/{name}/"));
+    }
+    let uuid = [8, 4, 4, 4, 12].map(|n| "[0-9a-fA-F]".repeat(n)).join("-");
+    for ext in ["out", "err"] {
+        for prefix in ["inspect", "wake[0-9]*"] {
+            let pattern = format!("/*/{prefix}-{uuid}.{ext}");
+            rules.push(pattern.clone());
+            rules.push(format!("!{pattern}/"));
+        }
+        // Git's * also accepts non-digits. Exclude those before the fixed UUID suffix.
+        rules.push(format!("!/*/wake[0-9]*[^0-9]*-{uuid}.{ext}"));
+    }
+    for rule in rules {
         if !text.lines().any(|l| l == rule) {
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n')
             }
-            text.push_str(rule);
+            text.push_str(&rule);
             text.push('\n')
         }
     }
@@ -1645,9 +1660,11 @@ mod tests {
         let root = temp_root("gitignore").join("new-root");
         ensure_bots_root_gitignore(&root).unwrap();
         let path = root.join(".gitignore");
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            "**/AGENTS.md\n**/CLAUDE.md\n**/.agents/\n**/.claude/\n/*/.runtime/\n/*/home.log\n/*/bot-home.log\n"
+        let template = fs::read_to_string(&path).unwrap();
+        assert!(
+            template.starts_with(
+                "**/AGENTS.md\n**/CLAUDE.md\n**/.agents/\n**/.claude/\n/*/.runtime/\n"
+            )
         );
         fs::write(&path, "user rules\n").unwrap();
         ensure_bots_root_gitignore(&root).unwrap();

@@ -83,10 +83,20 @@ fn scratch(n: &str) -> bool {
                 .strip_prefix("wake")
                 .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())))
 }
+pub(crate) const HOME_LOGS: &[&str] = &[
+    "home.log",
+    "bot-home.log",
+    "home-error.log",
+    "home-items.log",
+    "home-reviewer.log",
+    "home-schedules.log",
+    "home-status.log",
+];
+
 pub(crate) fn transient(path: &str) -> bool {
     let parts: Vec<_> = path.split('/').collect();
     match parts.as_slice() {
-        [_, n] => scratch(n) || matches!(*n, "home.log" | "bot-home.log"),
+        [_, n] => scratch(n) || HOME_LOGS.contains(n),
         [_, ".runtime", "tmp" | "logs" | "dispatch", ..] => true,
         _ => false,
     }
@@ -141,7 +151,7 @@ pub fn preview(home: &Path, bot: &str, p: &Policy, tasks: &[DispatchRecord]) -> 
                 2
             } else if kind != 1 && scratch(n) {
                 0
-            } else if (folder.is_empty() || kind == 1) && matches!(n, "home.log" | "bot-home.log") {
+            } else if (folder.is_empty() || kind == 1) && HOME_LOGS.contains(&n) {
                 1
             } else {
                 continue;
@@ -295,6 +305,28 @@ mod tests {
         assert_eq!(list.len(), 1);
         fs::write(&file, "changed").unwrap();
         assert_eq!(clean(&root, "bot", &p, &[], &list), 0);
+        assert!(last_cleanup(&root).ends_with("清理 0/1"));
+        #[cfg(unix)]
+        fs::remove_file(root.join("home.log")).unwrap();
+        for n in HOME_LOGS.iter().copied().chain([
+            "home-user.log",
+            "home-status.log.bak",
+            "inspect-example.err",
+        ]) {
+            fs::write(root.join(n), "abc").unwrap();
+            fs::File::options()
+                .write(true)
+                .open(root.join(n))
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap();
+        }
+        let logs = preview(&root, "bot", &p, &[]);
+        assert_eq!(logs.len(), 7);
+        assert_eq!(logs.iter().map(|c| c.2).sum::<u64>(), 21);
+        assert_eq!(clean(&root, "bot", &p, &[], &logs), 7);
+        assert!(HOME_LOGS.iter().all(|n| !root.join(n).exists()));
+        assert!(root.join("home-user.log").exists());
         fs::create_dir_all(root.join(".runtime/tmp")).unwrap();
         let dispatch = root.join(".runtime/dispatch");
         fs::create_dir(&dispatch).unwrap();
@@ -358,6 +390,9 @@ mod tests {
 /// Record the latest local cleanup result.
 pub fn record_cleanup(home: &Path, removed: usize, total: usize) {
     let dir = home.join(".runtime");
+    if safe_dir(home) && !dir.exists() {
+        let _ = fs::create_dir(&dir);
+    }
     if safe_dir(&dir) {
         let _ = crate::bot_home::atomic_write(
             &dir.join("last-cleanup"),
