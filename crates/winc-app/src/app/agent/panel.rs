@@ -2013,9 +2013,13 @@ impl Panel {
 
     pub(crate) fn new_conversation(&mut self, send: bool) {
         self.auto_resume_request = None;
+        let command = self.pending_bot_id.as_ref()
+            .and_then(|id| self.bot_mentions.iter().find(|bot| &bot.id == id))
+            .and_then(|bot| bot.workspace_binding.clone())
+            .map_or(Command::NewSession, |(project, home)| Command::NewBotSession(project, home));
         if self.connection == Connection::Ready
             && self.opening.is_none()
-            && let Some(id) = self.submit(Command::NewSession)
+            && let Some(id) = self.submit(command)
         {
             self.opening = Some(Opening {
                 request: id,
@@ -2198,6 +2202,9 @@ impl Panel {
             Command::Send {
                 session: session_id.to_owned(),
                 text: prompt,
+                workspace_binding: session.bot_id.as_ref().and_then(|id| {
+                    self.bot_mentions.iter().find(|bot| &bot.id == id)?.workspace_binding.clone()
+                }),
                 context,
                 images,
                 model: self.model_for(Some(session)).map(|model| model.id.clone()),
@@ -2290,6 +2297,7 @@ impl Panel {
                 session: session.session.id.clone(),
                 text: "/compact".into(),
                 context: None,
+                workspace_binding: None,
                 images: Vec::new(),
                 model: None,
                 effort: None,

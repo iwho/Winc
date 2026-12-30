@@ -611,6 +611,7 @@ fn bot_entry_from_record(rec: &BotRecord) -> BotEntry {
         rec.system_prompt.trim().to_owned()
     };
     BotEntry {
+        has_repository: rec.workspace_dir.is_some(),
         id: rec.id.clone(),
         name: rec.name.clone(),
         avatar: rec.avatar.clone(),
@@ -2392,6 +2393,11 @@ impl WincAdeShell {
                     modal.backend = backend;
                 }
             }
+            HitTarget::ClearBotFolder => {
+                if let Some(modal) = self.bot_modal.as_mut() {
+                    modal.workspace_dir = None;
+                }
+            }
             HitTarget::PickBotFolder => {
                 self.pending_folder = Some(FolderPurpose::BotWorkspace);
                 ctx.actions.pick_folder = true;
@@ -2484,11 +2490,15 @@ impl WincAdeShell {
                 }
                 self.set_active_bot_id(Some(bot_id.clone()));
                 let sessions = self.build_display_sessions(ctx.agent_sessions);
+                // Keep old tabs available, but never reopen a previous binding by default.
+                let current_dir = self.bot_records.iter().find(|rec| rec.id == bot_id)
+                    .map(|rec| BotHomePaths::from_record(&self.active_bots_root(), rec).working_dir);
                 if let Some(s) = self.preferred_session_in_scope(
                     &SessionTabScope::Bot(bot_id.clone()),
-                    sessions
-                        .iter()
-                        .filter(|s| s.bot_id.as_ref() == Some(&bot_id)),
+                    sessions.iter().filter(|s| {
+                        s.bot_id.as_ref() == Some(&bot_id)
+                            && current_dir.as_ref().is_none_or(|dir| draw::same_path(&s.worktree, dir))
+                    }),
                 ) {
                     self.handle_hit(
                         HitTarget::SelectAgentSession {
@@ -4270,6 +4280,9 @@ impl ShellHost for WincAdeShell {
                     }
                 };
                 Some(winc_app::shell::ShellBotMention {
+                    workspace_binding: rec.workspace_dir.clone().map(|project| {
+                        (project, BotHomePaths::from_record(&self.active_bots_root(), rec).home_dir)
+                    }),
                     id: rec.id.clone(),
                     name: rec.name.clone(),
                     description,
@@ -5971,6 +5984,21 @@ mod tests {
             assert_eq!(shell.active_bot_id, None);
             assert_eq!(shell.selected_worktree.as_ref(), Some(&project));
         }
+        let repo = shell.active_bots_root().join("repo");
+        shell.bot_records[0].workspace_dir = Some(repo.clone());
+        shell.bots = shell.bot_records.iter().map(bot_entry_from_record).collect();
+        assert!(shell.bots[0].has_repository);
+        let action = hit_action(&mut shell, HitTarget::AddBotSession("bot-2".into())).unwrap();
+        assert!(matches!(action, ShellAgentAction::NewSession {
+            path, system_prompt: Some(prompt), ..
+        } if path == repo && prompt.contains("private persona")));
+        assert_eq!(shell.bot_mentions()[0].workspace_binding, Some((repo, home.clone())));
+        hit_action(&mut shell, HitTarget::EditBot("bot-2".into()));
+        hit_action(&mut shell, HitTarget::ClearBotFolder);
+        assert!(shell.bot_records[0].workspace_dir.is_some());
+        hit_action(&mut shell, HitTarget::ConfirmCreateBot);
+        assert!(!shell.bots[0].has_repository);
+        assert!(shell.bot_mentions()[0].workspace_binding.is_none());
         shell.selected_worktree = Some(home.clone());
         let action = shell_action(&mut shell, |shell, ctx| shell.on_resumed(ctx)).unwrap();
         assert!(matches!(action, ShellAgentAction::NewSession {

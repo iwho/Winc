@@ -73,6 +73,8 @@ pub struct BotPanelState<'a> {
 /// 左侧 `Bots` 分区下的单个 Bot 项（阶段 II 先为本地占位与折叠结构，阶段 III 接入 Bot 运行时）。
 #[derive(Debug, Clone)]
 pub struct BotEntry {
+    /// Whether this Bot has a separate project workspace.
+    pub has_repository: bool,
     /// 稳定 Bot ID。
     pub id: String,
     /// 显示名（如 `小秘书`）。
@@ -1029,6 +1031,9 @@ fn draw_nav_card(
                     fonts.ui_small,
                     list,
                 );
+                if bot.has_repository {
+                    draw_repository_badge(frame, p, tr, list);
+                }
                 if let Some(status) =
                     bot_nav_status(&bot.id, state.agent_sessions, state.unread_bots)
                 {
@@ -1177,6 +1182,9 @@ fn draw_nav_card(
                     list,
                 );
 
+                if bot.has_repository {
+                    draw_repository_badge(frame, p, avatar, list);
+                }
                 // 右侧展开/收起箭头按钮（默认收起，点击才展开子会话列表）
                 let arrow_rect = Rect::new(row.right() - 24.0, row.y + 12.0, 20.0, 20.0);
                 let arrow_hovered = arrow_rect.contains(state.hover.0, state.hover.1);
@@ -2573,6 +2581,14 @@ fn draw_nav_card(
     let content_h = (y + state.nav_scroll) - list.y + 14.0;
     out.nav_max_scroll = (content_h - list.h).max(0.0);
     wt_picker_anchor
+}
+
+fn draw_repository_badge(frame: &mut Frame<'_>, p: &Palette, avatar: Rect, clip: Rect) {
+    let x = avatar.x - 1.0;
+    let y = avatar.bottom() - 11.0;
+    frame.rect_clipped(Rect::new(x, y, 14.0, 12.0), 3.0, p.group_bg, clip);
+    frame.rect_clipped(Rect::new(x + 2.0, y + 2.0, 5.0, 4.0), 1.0, p.accent, clip);
+    frame.rect_clipped(Rect::new(x + 2.0, y + 4.0, 10.0, 6.0), 1.0, p.accent, clip);
 }
 
 fn draw_home_icon(frame: &mut Frame<'_>, (cx, cy): (f32, f32), color: Color, clip: Rect) {
@@ -5276,14 +5292,17 @@ fn draw_bot_modal(
     });
     y += prompt_h + BOT_MODAL_PROMPT_GAP;
 
-    // 可选工作目录
-    let dir_label = modal
-        .workspace_dir
-        .and_then(|d| d.file_name())
-        .and_then(|n| n.to_str())
-        .map(|s| format!("工作目录：{s}"))
-        .unwrap_or_else(|| "工作目录：默认独立目录（点击选择）".to_owned());
-    let dir_r = Rect::new(card.x + pad, y, iw, 26.0);
+    let dir_label = modal.workspace_dir.map_or_else(
+        || "绑定代码库（默认使用 Bot Home）".to_owned(),
+        |path| format!("代码库：{}", path.display()),
+    );
+    let mut dir_r = Rect::new(card.x + pad, y, iw, 26.0);
+    if modal.workspace_dir.is_some() {
+        let clear = Rect::new(dir_r.right() - 60.0, y, 60.0, dir_r.h);
+        dir_r.w -= 66.0;
+        draw_pill_button(frame, p, fonts, clear, "解绑", false, state.hover, card);
+        push_hit(out, clear, card, HitTarget::ClearBotFolder);
+    }
     draw_surface(
         frame,
         dir_r,
@@ -5296,7 +5315,7 @@ fn draw_bot_modal(
         RADIUS_ROW,
         card,
     );
-    let dir_txt = ellipsize(frame, &dir_label, fonts.ui_small, (iw - 16.0).max(20.0));
+    let dir_txt = ellipsize(frame, &dir_label, fonts.ui_small, (dir_r.w - 16.0).max(20.0));
     frame.text(
         Font::ui(fonts.ui_small),
         (dir_r.x + 8.0, fonts.ui_baseline(dir_r, fonts.ui_small)),

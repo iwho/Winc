@@ -12,6 +12,14 @@ pub use winc_config::PermissionMode;
 
 use std::path::PathBuf;
 
+fn bound_home(root: &std::path::Path, (project, home): (PathBuf, PathBuf)) -> Option<PathBuf> {
+    (home.is_absolute()
+        && home != root
+        && (project == root
+            || winc_config::files::canonicalize(&project).is_ok_and(|p| p == root)))
+        .then_some(home)
+}
+
 /// Agent backend selectable in the editor.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum Backend {
@@ -215,6 +223,8 @@ pub enum Command {
     RateLimits,
     /// Create a session in the project's root.
     NewSession,
+    /// Create a Bot session with an additional Home directory scoped to its project.
+    NewBotSession(PathBuf, PathBuf),
     /// Start an ephemeral session with a read-only sandbox.
     NewReadOnlySession,
     /// Load a saved session and its recent turns.
@@ -240,6 +250,8 @@ pub enum Command {
         text: String,
         /// Optional non-authoritative background memory context injected separately from `text`.
         context: Option<String>,
+        /// Trusted (primary workspace, additional writable directory) for this turn.
+        workspace_binding: Option<(PathBuf, PathBuf)>,
         /// Optional attached images, encoded as PNG.
         images: Vec<std::sync::Arc<[u8]>>,
         /// Model ID from discovery.

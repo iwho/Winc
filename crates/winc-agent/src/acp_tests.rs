@@ -10,6 +10,7 @@ fn start_watchdog_turn(client: &mut AcpClient<'_>, events: &mut Vec<Event>) {
                 session: "s".into(),
                 text: "Finish the task".into(),
                 context: None,
+                workspace_binding: None,
                 images: vec![],
                 model: None,
                 effort: None,
@@ -344,6 +345,7 @@ fn prompt_response_finishes_the_turn_after_streamed_updates() {
                 session: "s".into(),
                 text: "hello".into(),
                 context: None,
+                workspace_binding: None,
                 images: Vec::new(),
                 model: None,
                 effort: None,
@@ -947,6 +949,32 @@ fn resume_falls_back_when_load_is_unsupported_and_surfaces_auth_required() {
 }
 
 #[test]
+fn bot_home_requires_advertised_additional_directories() {
+    for supported in [true, false] {
+        let (wire, outbound) = std::sync::mpsc::sync_channel(16);
+        let project = std::env::temp_dir().join("project");
+        let home = std::env::temp_dir().join("bot-home");
+        let mut client = AcpClient::new(project.clone(), &wire);
+        let mut events = Vec::new();
+        let caps = if supported { json!({"additionalDirectories": {}}) } else { json!({}) };
+        client.receive(json!({
+            "id": 0, "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"sessionCapabilities": caps}
+            }
+        }), &mut events).unwrap();
+        client.command(1, Command::NewBotSession(project.clone(), home.clone()), &mut events).unwrap();
+        let request = outbound.recv().unwrap();
+        assert_eq!(request["params"]["cwd"], json!(project));
+        if supported {
+            assert_eq!(request["params"]["additionalDirectories"], json!([home]));
+        } else {
+            assert!(request["params"].get("additionalDirectories").is_none());
+        }
+    }
+}
+
+#[test]
 fn history_matches_windows_uri_cwd_sorts_by_updated_at_and_falls_back_to_resume() {
     let (wire, outbound) = std::sync::mpsc::sync_channel(16);
     let mut client = AcpClient::new(PathBuf::from(r"C:\Users\hundo\code\Winc"), &wire);
@@ -1339,6 +1367,7 @@ fn fork_capability_and_multi_image_prompt_encode_wire_requests() {
                 session: "fork-1".into(),
                 text: "Compare these".into(),
                 context: None,
+                workspace_binding: None,
                 images: vec![img1, img2],
                 model: None,
                 effort: None,
@@ -1565,6 +1594,7 @@ fn acp_injects_context_as_separate_block_without_mutating_user_item() {
                 session: "s-mem".into(),
                 text: "Refactor agent".into(),
                 context: Some(ctx.clone()),
+                workspace_binding: None,
                 images: Vec::new(),
                 model: None,
                 effort: None,

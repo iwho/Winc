@@ -23,6 +23,7 @@ fn bot_context_is_sent_but_hidden_in_live_items_and_saved_turns() {
                     session: "thread".into(),
                     text: text.into(),
                     context: Some(context.clone()),
+                    workspace_binding: None,
                     images: vec![std::sync::Arc::from(&[0_u8][..])],
                     model: None,
                     effort: None,
@@ -181,6 +182,28 @@ fn resume_uses_thread_resume_without_a_preflight_read() {
 }
 
 #[test]
+fn previous_workspace_does_not_receive_bot_home_access() {
+    let mut protocol = Protocol::default();
+    protocol.loaded.insert("thread".into());
+    let (request, _) = protocol.command(
+        1,
+        Command::Send {
+            session: "thread".into(),
+            text: "Hello".into(),
+            context: None,
+            workspace_binding: Some(("/new".into(), std::env::temp_dir())),
+            images: Vec::new(),
+            model: None,
+            effort: None,
+            permissions: crate::PermissionMode::Ask,
+            plan_mode: false,
+        },
+        Path::new("/old"),
+    ).unwrap();
+    assert!(request["params"]["sandboxPolicy"].get("writableRoots").is_none());
+}
+
+#[test]
 fn turn_start_applies_the_selected_permissions() {
     use crate::PermissionMode;
 
@@ -208,6 +231,7 @@ fn turn_start_applies_the_selected_permissions() {
                     session: "thread".into(),
                     text: "Hello".into(),
                     context: None,
+                    workspace_binding: Some(("/workspace".into(), std::env::temp_dir())),
                     images: Vec::new(),
                     model: None,
                     effort: None,
@@ -223,6 +247,12 @@ fn turn_start_applies_the_selected_permissions() {
         assert_eq!(params["sandboxPolicy"]["type"], sandbox);
         if sandbox == "workspaceWrite" {
             assert_eq!(params["sandboxPolicy"]["networkAccess"], false);
+            assert_eq!(
+                params["sandboxPolicy"]["writableRoots"],
+                serde_json::json!([std::env::temp_dir()])
+            );
+        } else {
+            assert!(params["sandboxPolicy"].get("writableRoots").is_none());
         }
     }
 }
@@ -363,6 +393,7 @@ fn p0_codex_commands_encode_plan_compact_review_rename_archive_and_fork() {
                 session: "t1".into(),
                 text: String::new(),
                 context: None,
+                workspace_binding: None,
                 images: Vec::new(),
                 model: None,
                 effort: None,
@@ -613,6 +644,7 @@ fn follow_up_uses_an_ephemeral_read_only_thread_and_denies_escalation() {
                 session: "question".into(),
                 text: "Why was this changed?".into(),
                 context: None,
+                workspace_binding: None,
                 images: Vec::new(),
                 model: None,
                 effort: None,
@@ -731,6 +763,7 @@ fn codex_injects_context_as_separate_leading_input_without_mutating_user_text() 
                 session: "t-mem".into(),
                 text: "Design a module".into(),
                 context: Some(ctx.clone()),
+                workspace_binding: None,
                 images: Vec::new(),
                 model: None,
                 effort: None,

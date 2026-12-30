@@ -112,6 +112,8 @@ pub struct ShellAgentQuota {
 /// 供宿主 `@bot` 补全与本轮角色上下文注入使用的 Bot 摘要。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellBotMention {
+    /// Project and home for sessions owned by this Bot. Mentions never grant access.
+    pub workspace_binding: Option<(PathBuf, PathBuf)>,
     /// Bot 唯一 ID。
     pub id: String,
     /// Bot 显示名称（用于 `@<name>` 匹配与补全）。

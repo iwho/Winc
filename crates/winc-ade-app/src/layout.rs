@@ -214,6 +214,8 @@ pub enum HitTarget {
     PickBotBackend(Backend),
     /// 为新建 Bot 选择可选工作目录。
     PickBotFolder,
+    /// 解除代码库绑定。
+    ClearBotFolder,
     /// 切换 Bot 的独立记忆开关（`MEMORY.md` / `memory/*.md`）。
     ToggleBotMemory,
     /// 确认创建 Bot 并持久化。

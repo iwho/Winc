@@ -99,6 +99,7 @@ pub(crate) struct AcpClient<'a> {
     can_list: bool,
     can_load: bool,
     can_resume: bool,
+    additional_directories: bool,
     can_fork: bool,
     requests: HashMap<u64, (Instant, Request)>,
     request_roots: HashMap<u64, PathBuf>,
@@ -126,6 +127,7 @@ impl<'a> AcpClient<'a> {
             can_list: false,
             can_load: false,
             can_resume: false,
+            additional_directories: false,
             can_fork: false,
             requests: HashMap::new(),
             request_roots: HashMap::new(),
@@ -770,12 +772,19 @@ impl AcpClient<'_> {
     ) -> Result<(), Failure> {
         let target_root = root_override.unwrap_or(&self.root).to_path_buf();
         match command {
-            Command::NewSession if self.requests.len() < 64 => {
+            Command::NewSession | Command::NewBotSession(..) if self.requests.len() < 64 => {
+                let mut params = json!(NewSessionRequest::new(&target_root));
+                if self.additional_directories
+                    && let Command::NewBotSession(project, home) = command
+                    && let Some(home) = crate::bound_home(&target_root, (project, home))
+                {
+                    params["additionalDirectories"] = json!([home]);
+                }
                 self.request_in(
                     id,
                     root_override,
                     "session/new",
-                    json!(NewSessionRequest::new(target_root)),
+                    params,
                     Request::Session,
                 )?;
             }
@@ -1075,6 +1084,8 @@ impl AcpClient<'_> {
                 .is_some();
             self.can_load = handshake.agent_capabilities.load_session
                 || result["agentCapabilities"]["sessionCapabilities"]["load"].is_object();
+            self.additional_directories =
+                result["agentCapabilities"]["sessionCapabilities"]["additionalDirectories"].is_object();
             self.can_resume = handshake
                 .agent_capabilities
                 .session_capabilities

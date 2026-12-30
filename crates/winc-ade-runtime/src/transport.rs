@@ -1724,6 +1724,17 @@ impl Engine {
         }
     }
 
+    fn schedule_binding(&self, session_id: &str) -> Option<(PathBuf, PathBuf)> {
+        self.state.schedule_history.iter()
+            .find(|run| run.session_id.as_deref() == Some(session_id))
+            .and_then(|run| self.state.bots.iter().find(|bot| bot.id == run.bot_id))
+            .and_then(|bot| {
+                let project = bot.workspace_dir.clone()?;
+                let root = bot_home::resolve_bots_root(self.state.ui.bots_root.as_deref());
+                Some((project, BotHomePaths::from_record(&root, bot).home_dir))
+            })
+    }
+
     fn send_prompt(
         &mut self,
         session_id: &str,
@@ -1746,6 +1757,7 @@ impl Engine {
             return;
         };
 
+        let workspace_binding = self.schedule_binding(session_id);
         let Some(conn) = self.conns.get_mut(session_id) else {
             self.emit(RuntimeEvent::Error(RuntimeError::Provider(format!(
                 "session {session_id} is not connected"
@@ -1757,6 +1769,7 @@ impl Engine {
             session: provider_session_id,
             text: text.clone(),
             context: None,
+            workspace_binding,
             images: Vec::new(),
             model,
             effort,
@@ -1947,12 +1960,15 @@ impl Engine {
                     s.updated_at = now;
                     changed = true;
                 }
+                let binding = self.schedule_binding(session_id);
                 let submit_result = match self.conns.get_mut(session_id) {
                     Some(conn) if conn.pending_new_session => {
                         conn.pending_new_session = false;
                         let cmd = match conn.pending_resume_id.clone() {
                             Some(pid) => AgentCommand::Resume(pid),
-                            None => AgentCommand::NewSession,
+                            None => binding.map_or(AgentCommand::NewSession, |(project, home)| {
+                                AgentCommand::NewBotSession(project, home)
+                            }),
                         };
                         Some(conn.provider.submit(cmd))
                     }
@@ -3077,7 +3093,7 @@ mod tests {
     impl AgentProvider for MockProvider {
         fn submit(&mut self, command: AgentCommand) -> Result<u64, SubmitError> {
             match command {
-                AgentCommand::NewSession => {
+                AgentCommand::NewSession | AgentCommand::NewBotSession(..) => {
                     let prov_id = format!("p-{}", self.root.display());
                     self.queue.push_back(AgentEvent::SessionOpened(
                         1,
@@ -5379,7 +5395,9 @@ mod tests {
     }
     impl AgentProvider for ScheduleSubmitFailureProvider {
         fn submit(&mut self, command: AgentCommand) -> Result<u64, SubmitError> {
-            if self.fail_send && matches!(command, AgentCommand::NewSession) {
+            if self.fail_send
+                && matches!(command, AgentCommand::NewSession | AgentCommand::NewBotSession(..))
+            {
                 self.queue.push_back(AgentEvent::SessionOpened(
                     1,
                     Session {
