@@ -148,7 +148,16 @@ struct SessionConn {
     pending_new_session: bool,
     pending_open: bool,
     pending_resume_id: Option<String>,
-    pending_brief: Option<String>,
+    pending_brief: Option<PendingPrompt>,
+}
+
+#[derive(Default)]
+struct PendingPrompt {
+    text: String,
+    model: Option<String>,
+    effort: Option<String>,
+    permissions: winc_agent::PermissionMode,
+    plan_mode: bool,
 }
 
 /// 基于单一协调线程的进程内传输实现。
@@ -842,7 +851,10 @@ impl Engine {
                         pending_new_session: true,
                         pending_open: true,
                         pending_resume_id: None,
-                        pending_brief: Some(brief),
+                        pending_brief: Some(PendingPrompt {
+                            text: brief,
+                            ..Default::default()
+                        }),
                     },
                 );
                 self.drain_session(&session_id);
@@ -912,6 +924,19 @@ impl Engine {
         }) else {
             return false;
         };
+        // A scheduled run owns its provider. Persistence retries need only the
+        // outcome, never the process or its MCP children.
+        self.conns.remove(session_id);
+        self.approvals.retain(|_, req| req.session_id != session_id);
+        self.elicitations
+            .retain(|_, req| req.session_id != session_id);
+        self.state.inbox.retain(|item| {
+            item.session_id != session_id
+                || !matches!(
+                    item.kind,
+                    InboxKind::ApprovalPending | InboxKind::ElicitationPending
+                )
+        });
         run.status = if success {
             ScheduleRunStatus::Succeeded
         } else {
@@ -924,9 +949,9 @@ impl Engine {
         if let Some(session) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
             session.updated_at = now_secs();
             session.active_turn = None;
-            if code == Some("interrupted") {
-                session.status = SessionStatus::Idle;
-            }
+            session.pending_approvals.clear();
+            session.pending_elicitations.clear();
+            session.status = SessionStatus::Idle;
             if code == Some("interrupted")
                 || session.last_turn_status != Some(TurnStatus::Interrupted)
             {
@@ -1480,7 +1505,10 @@ impl Engine {
                             pending_new_session: true,
                             pending_open: true,
                             pending_resume_id: None,
-                            pending_brief: Some(brief.clone()),
+                            pending_brief: Some(PendingPrompt {
+                                text: brief.clone(),
+                                ..Default::default()
+                            }),
                         },
                     );
                 }
@@ -1665,6 +1693,16 @@ impl Engine {
     }
 
     fn resume_session(&mut self, session_id: &str) {
+        self.resume_with_prompt(session_id, None);
+    }
+
+    fn resume_with_prompt(&mut self, session_id: &str, prompt: Option<PendingPrompt>) {
+        if self.pending_schedule_finishes.contains_key(session_id) {
+            self.emit(RuntimeEvent::Error(RuntimeError::Provider(
+                "Schedule result pending persistence".into(),
+            )));
+            return;
+        }
         let Some((backend, worktree_path, provider_session_id)) = self
             .state
             .sessions
@@ -1698,9 +1736,9 @@ impl Engine {
                     SessionConn {
                         provider,
                         pending_new_session: true,
-                        pending_open: provider_session_id.is_none(),
+                        pending_open: true,
                         pending_resume_id: provider_session_id,
-                        pending_brief: None,
+                        pending_brief: prompt,
                     },
                 );
                 if let Some(s) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
@@ -1757,6 +1795,25 @@ impl Engine {
             return;
         };
 
+        if !self.conns.contains_key(session_id)
+            && self
+                .state
+                .sessions
+                .iter()
+                .any(|s| s.id == session_id && s.status == SessionStatus::Idle)
+        {
+            self.resume_with_prompt(
+                session_id,
+                Some(PendingPrompt {
+                    text,
+                    model,
+                    effort,
+                    permissions,
+                    plan_mode,
+                }),
+            );
+            return;
+        }
         let workspace_binding = self.schedule_binding(session_id);
         let Some(conn) = self.conns.get_mut(session_id) else {
             self.emit(RuntimeEvent::Error(RuntimeError::Provider(format!(
@@ -1942,6 +1999,9 @@ impl Engine {
         let mut changed = false;
         for event in events {
             changed |= self.apply_agent_event(session_id, event);
+            if !self.conns.contains_key(session_id) {
+                break;
+            }
         }
         if changed {
             self.mark_changed();
@@ -2018,11 +2078,11 @@ impl Engine {
                 if let Some(brief) = pending_brief {
                     self.send_prompt(
                         session_id,
-                        brief,
-                        None,
-                        None,
-                        winc_agent::PermissionMode::default(),
-                        false,
+                        brief.text,
+                        brief.model,
+                        brief.effort,
+                        brief.permissions,
+                        brief.plan_mode,
                     );
                 }
                 true
@@ -2159,6 +2219,25 @@ impl Engine {
                 true
             }
             AgentEvent::Approval(approval) => {
+                let summary = approval
+                    .command
+                    .as_ref()
+                    .and_then(|c| c.command.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(approval.details);
+                // File review details may arrive after the original request.
+                if let Some((&id, _)) = self
+                    .approvals
+                    .iter()
+                    .find(|(_, req)| req.session_id == session_id && req.provider_id == approval.id)
+                {
+                    if let Some(item) = self.state.inbox.iter_mut().find(|item| {
+                        item.kind == InboxKind::ApprovalPending && item.request_id == Some(id)
+                    }) {
+                        item.summary = summary;
+                    }
+                    return true;
+                }
                 let global_id = self.alloc_id();
                 self.approvals.insert(
                     global_id,
@@ -2172,12 +2251,6 @@ impl Engine {
                     s.status = SessionStatus::WaitingInput;
                     s.updated_at = now;
                 }
-                let summary = approval
-                    .command
-                    .as_ref()
-                    .and_then(|c| c.command.clone())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(approval.details);
                 self.push_inbox(
                     InboxKind::ApprovalPending,
                     session_id,
@@ -3093,8 +3166,11 @@ mod tests {
     impl AgentProvider for MockProvider {
         fn submit(&mut self, command: AgentCommand) -> Result<u64, SubmitError> {
             match command {
-                AgentCommand::NewSession | AgentCommand::NewBotSession(..) => {
-                    let prov_id = format!("p-{}", self.root.display());
+                AgentCommand::NewSession | AgentCommand::NewBotSession(..) | AgentCommand::Resume(_) => {
+                    let (prov_id, action) = match command {
+                        AgentCommand::Resume(id) => (id, "Resume"),
+                        _ => (format!("p-{}", self.root.display()), "NewSession"),
+                    };
                     self.queue.push_back(AgentEvent::SessionOpened(
                         1,
                         Session {
@@ -3111,7 +3187,7 @@ mod tests {
                     self.submitted
                         .lock()
                         .unwrap()
-                        .push((self.root.clone(), "NewSession".to_owned()));
+                        .push((self.root.clone(), action.to_owned()));
                     (self.wake)();
                     Ok(1)
                 }
@@ -4787,6 +4863,7 @@ mod tests {
                 f.engine
                     .finish_schedule(&session, success, Some("test"), "result".into())
             );
+            assert!(!f.engine.conns.contains_key(&session));
             assert_eq!(f.engine.state, previous);
             assert!(f.engine.dirty);
             let events: Vec<_> = f.events.try_iter().collect();
@@ -5003,7 +5080,11 @@ mod tests {
                 assert_eq!(disk.schedule_history[0].status, ScheduleRunStatus::Running);
                 assert!(disk.schedule_runs[&key].next_run_at.unwrap() > now);
                 f.events.try_iter().for_each(drop);
+                assert!(f.engine.conns.contains_key(&sid));
                 finish_test_run(&mut f.engine, &sid, status);
+                assert!(!f.engine.conns.contains_key(&sid));
+                assert_eq!(f.engine.state.sessions[0].status, SessionStatus::Idle);
+                assert!(f.engine.state.sessions[0].provider_session_id.is_some());
                 let expected = if status == TurnStatus::Completed {
                     ScheduleRunStatus::Succeeded
                 } else {
@@ -5048,6 +5129,84 @@ mod tests {
                 assert_eq!(disk.schedule_history, f.engine.state.schedule_history);
             }
         }
+    }
+
+    #[test]
+    fn scheduled_runs_release_providers_and_resume_only_on_follow_up() {
+        let mut f = schedule_fixture(true);
+        for _ in 0..10 {
+            trigger_manual(&mut f.engine);
+            let sid = f.engine.state.sessions.last().unwrap().id.clone();
+            f.engine.drain_session(&sid);
+            assert_eq!(f.engine.conns.len(), 1);
+            assert_eq!(f.engine.approvals.len(), 1);
+            assert_eq!(f.engine.elicitations.len(), 1);
+            finish_test_run(&mut f.engine, &sid, TurnStatus::Completed);
+            assert!(f.engine.conns.is_empty());
+            assert!(f.engine.approvals.is_empty());
+            assert!(f.engine.elicitations.is_empty());
+            assert!(f.engine.state.inbox.iter().all(|i| i.request_id.is_none()));
+        }
+        let sid = f.engine.state.sessions[0].id.clone();
+        assert!(!f.engine.transcripts[&sid].is_empty());
+        f.engine.send_prompt(
+            &sid,
+            "continue".into(),
+            None,
+            None,
+            Default::default(),
+            false,
+        );
+        f.engine.drain_session(&sid);
+        let log = f.submitted.lock().unwrap();
+        assert_eq!(log[log.len() - 2].1, "Resume");
+        assert_eq!(log.last().unwrap().1, "Send:continue");
+        assert_eq!(f.engine.conns.len(), 1);
+    }
+
+    #[test]
+    fn schedule_approval_updates_and_expiry_do_not_spawn_or_duplicate_requests() {
+        let mut f = schedule_fixture(false);
+        trigger_manual(&mut f.engine);
+        let sid = f.engine.state.sessions[0].id.clone();
+        f.engine.drain_session(&sid);
+        let request = f.engine.state.sessions[0].pending_approvals[0];
+        f.engine.apply_agent_event(
+            &sid,
+            AgentEvent::Approval(Approval {
+                id: 1,
+                turn: TurnKey {
+                    session: "provider".into(),
+                    turn: "t-1".into(),
+                },
+                item: "i-1".into(),
+                kind: ApprovalKind::Files,
+                details: "updated patch".into(),
+                command: None,
+                reviewable: true,
+                decisions: vec![ApprovalDecision::Decline],
+            }),
+        );
+        assert_eq!(f.engine.state.sessions[0].pending_approvals, [request]);
+        assert_eq!(
+            f.engine
+                .state
+                .inbox
+                .iter()
+                .find(|i| i.request_id == Some(request))
+                .unwrap()
+                .summary,
+            "updated patch"
+        );
+        trigger_manual(&mut f.engine);
+        assert_eq!(f.engine.state.sessions.len(), 1);
+        f.engine
+            .apply_agent_event(&sid, AgentEvent::ApprovalExpired(1));
+        assert!(f.engine.approvals.is_empty());
+        assert!(f.engine.state.sessions[0].pending_approvals.is_empty());
+        assert_eq!(f.engine.conns.len(), 1);
+        finish_test_run(&mut f.engine, &sid, TurnStatus::Interrupted);
+        assert!(f.engine.conns.is_empty());
     }
 
     #[test]
