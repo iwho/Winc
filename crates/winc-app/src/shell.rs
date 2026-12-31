@@ -188,15 +188,19 @@ pub enum ShellAgentAction {
         /// 可选 Bot 系统/角色上下文（`SOUL.md` + 内置 `MEMORY.md` 召回 + Skills，仅在新会话首轮前置注入）。
         system_prompt: Option<String>,
     },
-    /// 恢复指定工作树下已持久化的会话标签并自动连接恢复激活会话的历史记录。
+    /// 恢复指定工作树与归属作用域下已持久化的会话标签并自动连接恢复激活会话的历史记录。
     RestoreTabs {
+        /// 所属 Bot ID；`None` 表示普通工作区 thread 面板。
+        bot_id: Option<String>,
         /// 工作树根目录。
         path: PathBuf,
         /// 待恢复的会话标签列表。
         tabs: Vec<ShellSavedTab>,
     },
-    /// 切换到指定工作树下的某个具体会话（按需切换后端）。
+    /// 切换到指定工作树与归属作用域下的某个具体会话（按需切换后端）。
     OpenSession {
+        /// 所属 Bot ID；`None` 表示普通工作区 thread 面板。
+        bot_id: Option<String>,
         /// 工作树根目录。
         path: PathBuf,
         /// 客户端后端标识。
@@ -204,8 +208,10 @@ pub enum ShellAgentAction {
         /// 会话 ID。
         session_id: String,
     },
-    /// 关闭指定工作树下的某个会话标签。
+    /// 关闭指定工作树与归属作用域下的某个会话标签。
     CloseSession {
+        /// 所属 Bot ID；`None` 表示普通工作区 thread 面板。
+        bot_id: Option<String>,
         /// 工作树根目录。
         path: PathBuf,
         /// 客户端后端标识。
@@ -432,6 +438,14 @@ pub trait ShellHost {
     fn on_tools_collapsed(&mut self, _ctx: &mut HostContext<'_>) {}
     /// Route the native terminal shortcut through the shell sidebar mode.
     fn on_terminal_toggled(&mut self, _ctx: &mut HostContext<'_>) {}
+    /// Create a new Bot session tab with the requested backend from inside the mounted Bot panel.
+    fn on_new_bot_session(
+        &mut self,
+        _ctx: &mut HostContext<'_>,
+        _bot_id: String,
+        _backend_key: String,
+    ) {
+    }
 
     /// 窗口首次就绪后的回调。
     fn on_resumed(&mut self, _ctx: &mut HostContext<'_>) {}

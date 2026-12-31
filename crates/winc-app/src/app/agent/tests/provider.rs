@@ -1717,25 +1717,47 @@ fn restore_shell_tabs_populates_stubs_and_resumes_active_on_ready() {
 
     app.restore_shell_tabs(
         worktree.clone(),
-        vec![
-            crate::shell::ShellSavedTab {
-                bot_id: Some("bot-a".into()),
-                backend_key: "codex".to_owned(),
-                session_id: "codex-real-1".to_owned(),
-                title: "Restored Codex".to_owned(),
-                active: true,
-                order: 10,
-            },
-            crate::shell::ShellSavedTab {
-                bot_id: None,
-                backend_key: "claude".to_owned(),
-                session_id: "claude-real-2".to_owned(),
-                title: "Restored Claude".to_owned(),
-                active: false,
-                order: 20,
-            },
-        ],
+        Some("bot-a".into()),
+        vec![crate::shell::ShellSavedTab {
+            bot_id: Some("bot-a".into()),
+            backend_key: "codex".to_owned(),
+            session_id: "codex-real-1".to_owned(),
+            title: "Restored Codex".to_owned(),
+            active: true,
+            order: 10,
+        }],
     );
+    let (bot_provider, bot_commands, _) = RecordingProvider::new();
+    {
+        let panel = app.agent.as_mut().unwrap();
+        assert_eq!(panel.owner_bot_id.as_deref(), Some("bot-a"));
+        assert_eq!(panel.backend, Backend::Codex);
+        panel.provider = Some(Box::new(bot_provider));
+        panel.event(Event::Ready {
+            login_required: false,
+        });
+    }
+    assert!(
+        bot_commands
+            .borrow()
+            .iter()
+            .any(|(_, cmd)| matches!(cmd, Command::Resume(id) if id == "codex-real-1")),
+        "Ready after restore_shell_tabs should resume active session ID"
+    );
+    app.restore_shell_tabs(
+        worktree.clone(),
+        None,
+        vec![crate::shell::ShellSavedTab {
+            bot_id: None,
+            backend_key: "claude".to_owned(),
+            session_id: "claude-real-2".to_owned(),
+            title: "Restored Claude".to_owned(),
+            active: true,
+            order: 20,
+        }],
+    );
+    assert!(app.bot_agents.contains_key(&(worktree.clone(), "bot-a".into())));
+    assert!(app.agent.as_ref().unwrap().owner_bot_id.is_none());
     let tabs = app.collect_shell_agent_sessions();
     assert!(tabs.iter().all(|tab| tab.completed_at.is_none()));
     assert_eq!(
@@ -1753,43 +1775,57 @@ fn restore_shell_tabs_populates_stubs_and_resumes_active_on_ready() {
             .bot_id
             .is_none()
     );
+    // Active panel tab list contains only the ordinary workspace scope.
+    let active_tabs = app.agent.as_ref().unwrap().session_tabs();
+    assert_eq!(active_tabs.len(), 1);
+    assert_eq!(active_tabs[0].id, "claude-real-2");
+    assert!(!app.agent.as_ref().unwrap().conversations["claude-real-2"].loaded);
+    assert_eq!(
+        app.agent.as_ref().unwrap().conversations["claude-real-2"]
+            .session
+            .title,
+        "Restored Claude"
+    );
+    assert!(panel::next_global_session_order() > 20);
+}
 
-    let (provider, commands, _) = RecordingProvider::new();
-    {
-        let panel = app.agent.as_mut().unwrap();
-        assert_eq!(panel.backend, Backend::Codex);
-        assert_eq!(panel.selected.as_deref(), Some("codex-real-1"));
-        assert!(!panel.pending_new_session);
-        let codex_conv = panel.conversations.get("codex-real-1").expect("codex stub");
-        assert!(!codex_conv.loaded);
-        assert_eq!(codex_conv.order, 10);
-        assert_eq!(codex_conv.session.title, "Restored Codex");
+#[test]
+fn new_session_button_inside_bot_panel_delegates_to_shell_host() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
-        let parked = panel
-            .parked_backends
-            .get(&Backend::Claude)
-            .expect("claude parked panel");
-        let claude_conv = parked
-            .conversations
-            .get("claude-real-2")
-            .expect("claude stub");
-        assert!(!claude_conv.loaded);
-        assert_eq!(claude_conv.order, 20);
-        assert_eq!(claude_conv.session.title, "Restored Claude");
-        assert!(panel::next_global_session_order() > 20);
-
-        panel.provider = Some(Box::new(provider));
-        panel.event(Event::Ready {
-            login_required: false,
-        });
+    type Call = (String, String);
+    struct RecordingShell(Rc<RefCell<Vec<Call>>>);
+    impl crate::shell::ShellHost for RecordingShell {
+        fn on_new_bot_session(
+            &mut self,
+            _ctx: &mut crate::shell::HostContext<'_>,
+            bot_id: String,
+            backend_key: String,
+        ) {
+            self.0.borrow_mut().push((bot_id, backend_key));
+        }
     }
 
-    assert!(
-        commands
-            .borrow()
-            .iter()
-            .any(|(_, cmd)| matches!(cmd, Command::Resume(id) if id == "codex-real-1")),
-        "Ready after restore_shell_tabs should resume active session ID"
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let (mut app, _) = test_panel(0);
+    app.shell = Some(Box::new(RecordingShell(Rc::clone(&calls))));
+    app.config.agent_enabled = Some(true);
+    let hit_rect = Rect::new(20.0, 40.0, 40.0, 20.0);
+    app.shell_meta.agent_rect = Some(Rect::new(0.0, 0.0, 300.0, 400.0));
+    {
+        let panel = app.agent.as_mut().unwrap();
+        panel.shown = true;
+        panel.owner_bot_id = Some("bot-repo".into());
+        panel.workspace_root = Some(PathBuf::from("/shared-repo"));
+        panel.rects.body = Rect::new(0.0, 0.0, 300.0, 400.0);
+        panel.client_picker_open = true;
+        panel.hits = vec![(hit_rect, Hit::NewSessionWithBackend(Backend::Claude))];
+    }
+    assert!(app.agent_click(hit_rect.x + 2.0, hit_rect.y + 2.0));
+    assert_eq!(
+        *calls.borrow(),
+        vec![("bot-repo".to_owned(), "claude".to_owned())]
     );
 }
 
@@ -1922,6 +1958,7 @@ fn shell_bot_and_worktree_contexts_restore_independently_for_every_backend() {
         ] {
             app.restore_shell_tabs(
                 root.clone(),
+                bot_id.map(str::to_owned),
                 vec![crate::shell::ShellSavedTab {
                     bot_id: bot_id.map(str::to_owned),
                     backend_key: backend.key().into(),
@@ -1980,7 +2017,12 @@ fn shell_bot_and_worktree_contexts_restore_independently_for_every_backend() {
             (&ordinary, None, "ordinary-saved"),
             (&bot, Some("bot-2"), "bot-saved"),
         ] {
-            app.mount_shell_agent(root.clone(), Some(backend.key()), None);
+            app.mount_shell_agent_scoped(
+                root.clone(),
+                bot_id.map(str::to_owned),
+                Some(backend.key()),
+                None,
+            );
             let panel = app.agent.as_ref().unwrap();
             assert_eq!(panel.root.as_ref(), Some(root));
             assert_eq!(panel.workspace_root.as_ref(), Some(root));
@@ -1990,8 +2032,11 @@ fn shell_bot_and_worktree_contexts_restore_independently_for_every_backend() {
                 assert_eq!(conv.session.cwd, *root);
                 assert_eq!(conv.bot_id.as_deref(), bot_id);
             }
-            let other = if root == &bot { &ordinary } else { &bot };
-            assert!(app.worktree_agents.contains_key(other));
+            if root == &bot {
+                assert!(app.worktree_agents.contains_key(&ordinary));
+            } else {
+                assert!(app.bot_agents.contains_key(&(bot.clone(), "bot-2".into())));
+            }
         }
     }
 }
@@ -2090,7 +2135,14 @@ fn shell_bot_threads_keep_owner_when_sharing_a_worktree() {
     for (id, owner) in [("first", Some("a")), ("second", Some("b")), ("plain", None)] {
         app.new_shell_session(path.clone(), "codex", None, owner.map(str::to_owned));
         let panel = app.agent.as_mut().unwrap();
+        panel.provider = Some(Box::new(RecordingProvider::new().0));
+        panel.connection = Connection::Ready;
+        if panel.opening.is_none() && panel.pending_new_session {
+            panel.pending_new_session = false;
+            panel.new_conversation(false);
+        }
         let request = panel.opening.unwrap().request;
+        assert_eq!(panel.session_tabs().len(), 1);
         assert_eq!(
             panel
                 .session_tabs()
@@ -2123,12 +2175,14 @@ fn shell_bot_threads_keep_owner_when_sharing_a_worktree() {
             owner
         );
     }
-    app.open_shell_session(path.clone(), "codex", "first".into());
+    app.open_shell_session(path.clone(), Some("a".into()), "codex", "first".into());
     assert_eq!(
         app.agent.as_ref().unwrap().selected.as_deref(),
         Some("first")
     );
-    app.close_shell_session(path, "codex", "second");
+    assert_eq!(app.agent.as_ref().unwrap().owner_bot_id.as_deref(), Some("a"));
+    assert_eq!(app.agent.as_ref().unwrap().session_tabs().len(), 1);
+    app.close_shell_session(path, Some("b".into()), "codex", "second");
     let remaining = app.collect_shell_agent_sessions();
     assert_eq!(remaining.len(), 2);
     assert!(!remaining.iter().any(|s| s.id == "second"));
@@ -2295,7 +2349,7 @@ fn open_shell_session_switches_parked_backend_without_creating_new_session() {
             .insert(Backend::Claude, Box::new(parked_claude));
     }
 
-    app.open_shell_session(worktree, "claude", "claude-2".into());
+    app.open_shell_session(worktree, None, "claude", "claude-2".into());
 
     let panel = app.agent.as_ref().unwrap();
     assert_eq!(panel.backend, Backend::Claude);
@@ -2351,6 +2405,7 @@ fn restore_shell_tabs_failed_auto_resume_does_not_create_new_session() {
 
     app.restore_shell_tabs(
         worktree,
+        None,
         vec![crate::shell::ShellSavedTab {
             bot_id: None,
             backend_key: "codex".to_owned(),

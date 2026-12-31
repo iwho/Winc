@@ -78,7 +78,11 @@ impl App {
         for panel in self.agent.iter_mut().chain(&mut self.agent_split.peer) {
             store(panel);
         }
-        for context in self.worktree_agents.values_mut() {
+        for context in self
+            .worktree_agents
+            .values_mut()
+            .chain(self.bot_agents.values_mut())
+        {
             for panel in context.primary.iter_mut().chain(&mut context.secondary) {
                 store(panel);
             }

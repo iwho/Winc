@@ -1535,6 +1535,7 @@ fn restore_shell_tabs_restores_per_session_preferences_and_falls_back_when_missi
     );
     app.restore_shell_tabs(
         root,
+        None,
         vec![
             crate::shell::ShellSavedTab {
                 session_id: "tab-a".into(),
@@ -1657,6 +1658,7 @@ fn restore_shell_tabs_syncs_antigravity_skip_permissions_to_panel_and_parked() {
     );
     app.restore_shell_tabs(
         root,
+        None,
         vec![
             crate::shell::ShellSavedTab {
                 session_id: "codex-1".into(),
@@ -1837,7 +1839,7 @@ fn close_skip_permissions_tab_requests_rebind_to_normal_neighbor() {
     panel.conversations.insert("ag-skip".into(), conv_skip);
     panel.selected = Some("ag-skip".into());
 
-    app.close_shell_session(root, "antigravity", "ag-skip");
+    app.close_shell_session(root, None, "antigravity", "ag-skip");
 
     let panel = app.agent.as_ref().unwrap();
     assert_eq!(panel.selected.as_deref(), Some("ag-normal"));

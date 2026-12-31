@@ -204,6 +204,7 @@ impl App {
             .chain(
                 self.worktree_agents
                     .values()
+                    .chain(self.bot_agents.values())
                     .flat_map(|context| context.primary.iter().chain(&context.secondary)),
             )
             .any(|panel| {
@@ -321,6 +322,53 @@ impl App {
         self.worktree_agents.insert(root, context);
     }
 
+    /// ADE 模式下停放当前面板到 `(workspace_root, owner_bot_id)` 对应的槽位。
+    fn park_current_shell_panel(&mut self) {
+        let Some(prev_root) = self.agent.as_ref().and_then(|p| p.workspace_root.clone()) else {
+            return;
+        };
+        let owner_bot_id = self.agent.as_ref().and_then(|p| p.owner_bot_id.clone());
+        let mut ctx = self.take_agent_context();
+        if let Some(bot_id) = owner_bot_id {
+            let grace = self.parked_provider_grace();
+            ctx.release_expired_idle_provider_with_grace(Instant::now(), grace);
+            self.bot_agents.insert((prev_root, bot_id), ctx);
+        } else {
+            self.park_agent_context(prev_root, ctx);
+        }
+    }
+
+    /// ADE 模式下从 `(target, bot_id)` 对应的槽位换入面板；不存在时按模板创建空面板。
+    fn restore_shell_panel(
+        &mut self,
+        target: &Path,
+        bot_id: Option<&str>,
+        template: Option<(bool, Backend)>,
+    ) {
+        let mut context = match bot_id {
+            Some(id) => self
+                .bot_agents
+                .remove(&(target.to_path_buf(), id.to_owned()))
+                .unwrap_or_default(),
+            None => self.worktree_agents.remove(target).unwrap_or_default(),
+        };
+        self.agent = context.primary.take();
+        self.agent_split.peer = context.secondary.take();
+        if self.agent.is_none()
+            && let Some((shown, backend)) = template
+        {
+            let mut panel = Box::new(Panel::new());
+            panel.shown = shown;
+            panel.backend = backend;
+            panel.workspace_root = Some(target.to_path_buf());
+            panel.selected_worktree = Some(target.to_path_buf());
+            panel.owner_bot_id = bot_id.map(str::to_owned);
+            self.agent = Some(panel);
+        } else if let Some(panel) = self.agent.as_mut() {
+            panel.owner_bot_id = bot_id.map(str::to_owned);
+        }
+    }
+
     /// 换入目标工作树的 Agent 面板；第一次进入时沿用当前面板的显示方式和后端。
     pub(crate) fn restore_agent_context(
         &mut self,
@@ -402,12 +450,23 @@ impl App {
                     p.backend == notice.backend && p.conversations.contains_key(&notice.session)
                 })
         };
-        let (primary, secondary) = if self.current_agent_workspace_is(&notice.workspace) {
+        let (primary, secondary) = if self.current_agent_workspace_is(&notice.workspace)
+            && (self.agent.as_deref().is_some_and(contains)
+                || self.agent_split.peer.as_deref().is_some_and(contains))
+        {
             (self.agent.as_deref(), self.agent_split.peer.as_deref())
         } else if let Some((_, context)) = self
             .worktree_agents
             .iter()
             .find(|(path, _)| winc_editor::same_folder(path, &notice.workspace))
+            .filter(|(_, context)| context.primary.as_deref().is_some_and(contains))
+        {
+            (context.primary.as_deref(), context.secondary.as_deref())
+        } else if let Some((_, context)) = self
+            .bot_agents
+            .iter()
+            .find(|((path, _), _)| winc_editor::same_folder(path, &notice.workspace))
+            .filter(|(_, context)| context.primary.as_deref().is_some_and(contains))
         {
             (context.primary.as_deref(), context.secondary.as_deref())
         } else {
@@ -473,7 +532,11 @@ impl App {
         let mut hidden_approval = None;
         let mut checkpoints = Vec::new();
         let mut status_changed = false;
-        for context in self.worktree_agents.values_mut() {
+        for context in self
+            .worktree_agents
+            .values_mut()
+            .chain(self.bot_agents.values_mut())
+        {
             let previous = context.state();
             for panel in context.primary.iter_mut().chain(&mut context.secondary) {
                 let mut parked_backends = std::mem::take(&mut panel.parked_backends);
@@ -710,11 +773,22 @@ impl App {
         self.request_redraw();
     }
 
-    /// 供反转控制外壳（如 `winc-ade`）将原生 `winc-agent` 面板完整挂载到指定工作树，
-    /// 保留原有会话、流式输出、审批、附件、记忆召回、历史与全部功能。
+    /// 供反转控制外壳（如 `winc-ade`）将原生 `winc-agent` 面板完整挂载到指定工作树（普通 thread 作用域）。
     pub(in crate::app) fn mount_shell_agent(
         &mut self,
         worktree: PathBuf,
+        backend_key: Option<&str>,
+        system_prompt: Option<String>,
+    ) {
+        self.mount_shell_agent_scoped(worktree, None, backend_key, system_prompt);
+    }
+
+    /// 供反转控制外壳按 `(worktree, bot_id)` 独立作用域挂载原生 `winc-agent` 面板，
+    /// 保证 Bot 会话与普通工作区 thread 拥有各自独立的停放面板与 Tab 栏。
+    pub(in crate::app) fn mount_shell_agent_scoped(
+        &mut self,
+        worktree: PathBuf,
+        bot_id: Option<String>,
         backend_key: Option<&str>,
         system_prompt: Option<String>,
     ) {
@@ -730,24 +804,19 @@ impl App {
             "opencode" => Backend::OpenCode,
             _ => Backend::Codex,
         });
-        let same_ws = self
-            .agent
-            .as_ref()
-            .is_some_and(|p| p.workspace_root.as_ref() == Some(&worktree));
+        let same_scope = self.agent.as_ref().is_some_and(|p| {
+            p.workspace_root.as_ref() == Some(&worktree) && p.owner_bot_id == bot_id
+        });
         let template = requested_backend
             .map(|b| (true, b))
             .or_else(|| self.agent.as_ref().map(|p| (p.shown, p.backend)));
-        if !same_ws {
-            if let Some(prev_root) = self.agent.as_ref().and_then(|p| p.workspace_root.clone())
-                && self.agent.is_some()
-            {
-                let ctx = self.take_agent_context();
-                self.park_agent_context(prev_root, ctx);
-            }
-            self.restore_agent_context(&worktree, template);
+        if !same_scope {
+            self.park_current_shell_panel();
+            self.restore_shell_panel(&worktree, bot_id.as_deref(), template);
         }
         let panel = self.agent.get_or_insert_with(|| Box::new(Panel::new()));
         let root_mismatch = panel.workspace_root.as_ref() != Some(&worktree);
+        panel.owner_bot_id = bot_id.clone();
         panel.workspace_root = Some(worktree.clone());
         panel.selected_worktree = Some(worktree.clone());
         panel.standalone = false;
@@ -788,6 +857,7 @@ impl App {
             let backend = requested_backend.expect("checked above");
             self.choose_agent_backend(backend);
             if let Some(panel) = self.agent.as_mut() {
+                panel.owner_bot_id = bot_id.clone();
                 panel.workspace_root = Some(worktree.clone());
                 panel.selected_worktree = Some(worktree.clone());
                 panel.standalone = false;
@@ -854,13 +924,18 @@ impl App {
     pub(in crate::app) fn restore_shell_tabs(
         &mut self,
         worktree: PathBuf,
+        bot_id: Option<String>,
         tabs: Vec<crate::shell::ShellSavedTab>,
     ) {
         if !self.agent_enabled() {
             return;
         }
+        let tabs: Vec<_> = tabs
+            .into_iter()
+            .filter(|t| t.bot_id == bot_id)
+            .collect();
         if tabs.is_empty() {
-            self.mount_shell_agent(worktree, None, None);
+            self.mount_shell_agent_scoped(worktree, bot_id, None, None);
             return;
         }
         let active_tab = tabs
@@ -871,26 +946,21 @@ impl App {
             .expect("tabs is non-empty");
         let active_backend = backend_from_key(&active_tab.backend_key);
 
-        let same_ws = self
-            .agent
-            .as_ref()
-            .is_some_and(|p| p.workspace_root.as_ref() == Some(&worktree));
-        if !same_ws {
-            if let Some(prev_root) = self.agent.as_ref().and_then(|p| p.workspace_root.clone())
-                && self.agent.is_some()
-            {
-                let ctx = self.take_agent_context();
-                self.park_agent_context(prev_root, ctx);
-            }
-            self.restore_agent_context(&worktree, Some((true, active_backend)));
+        let same_scope = self.agent.as_ref().is_some_and(|p| {
+            p.workspace_root.as_ref() == Some(&worktree) && p.owner_bot_id == bot_id
+        });
+        if !same_scope {
+            self.park_current_shell_panel();
+            self.restore_shell_panel(&worktree, bot_id.as_deref(), Some((true, active_backend)));
         }
 
         let panel = self.agent.get_or_insert_with(|| Box::new(Panel::new()));
-        // 若该工作树已有实时会话，不覆盖。
+        // 若该作用域已有实时会话，不覆盖。
         if !panel.conversations.is_empty() || !panel.parked_backends.is_empty() {
-            self.mount_shell_agent(worktree, Some(active_backend.key()), None);
+            self.mount_shell_agent_scoped(worktree, bot_id, Some(active_backend.key()), None);
             return;
         }
+        panel.owner_bot_id = bot_id.clone();
         panel.backend = active_backend;
         panel.root = Some(worktree.clone());
         panel.workspace_root = Some(worktree.clone());
@@ -916,6 +986,7 @@ impl App {
                 let entry = panel.parked_backends.entry(backend).or_insert_with(|| {
                     let mut p = Panel::new();
                     p.backend = backend;
+                    p.owner_bot_id = bot_id.clone();
                     p.root = Some(worktree.clone());
                     p.workspace_root = Some(worktree.clone());
                     p.selected_worktree = Some(worktree.clone());
@@ -1050,14 +1121,15 @@ impl App {
         }
     }
 
-    /// 供反转控制外壳在指定工作树下切换到指定后端与会话。
+    /// 供反转控制外壳在指定工作树与归属作用域下切换到指定后端与会话。
     pub(in crate::app) fn open_shell_session(
         &mut self,
         worktree: PathBuf,
+        bot_id: Option<String>,
         backend_key: &str,
         session_id: String,
     ) {
-        self.mount_shell_agent(worktree, Some(backend_key), None);
+        self.mount_shell_agent_scoped(worktree, bot_id, Some(backend_key), None);
         if let Some(panel) = &mut self.agent {
             panel.pending_retry = None;
             panel.client_picker_open = false;
@@ -1089,12 +1161,10 @@ impl App {
             return;
         }
         let backend = backend_from_key(backend_key);
-        if !self
-            .agent
-            .as_ref()
-            .is_some_and(|p| p.workspace_root.as_ref() == Some(&worktree))
-        {
-            self.mount_shell_agent(worktree, Some(backend_key), None);
+        if !self.agent.as_ref().is_some_and(|p| {
+            p.workspace_root.as_ref() == Some(&worktree) && p.owner_bot_id == bot_id
+        }) {
+            self.mount_shell_agent_scoped(worktree, bot_id.clone(), Some(backend_key), None);
         }
         self.start_new_session_with_backend(
             backend,
@@ -1121,10 +1191,9 @@ impl App {
             return;
         }
         let backend = backend_from_key(backend_key);
-        let is_current = self
-            .agent
-            .as_ref()
-            .is_some_and(|p| p.workspace_root.as_ref() == Some(&worktree));
+        let is_current = self.agent.as_ref().is_some_and(|p| {
+            p.workspace_root.as_ref() == Some(&worktree) && p.owner_bot_id.is_none()
+        });
         let target_root_panel: &mut Panel = if is_current {
             self.agent.as_deref_mut().expect("checked is_current")
         } else {
@@ -1154,7 +1223,10 @@ impl App {
             && target_root_panel.parked_backends.is_empty()
         {
             for tab in restore {
-                if tab.session_id.is_empty() || tab.session_id.starts_with("__pending__:") {
+                if tab.session_id.is_empty()
+                    || tab.session_id.starts_with("__pending__:")
+                    || tab.bot_id.is_some()
+                {
                     continue;
                 }
                 let tab_backend = backend_from_key(&tab.backend_key);
@@ -1269,18 +1341,18 @@ impl App {
         self.request_redraw();
     }
 
-    /// 供反转控制外壳关闭指定工作树下的单个会话标签。
+    /// 供反转控制外壳关闭指定工作树与归属作用域下的单个会话标签。
     pub(in crate::app) fn close_shell_session(
         &mut self,
         worktree: PathBuf,
+        bot_id: Option<String>,
         backend_key: &str,
         session_id: &str,
     ) {
         let backend = backend_from_key(backend_key);
-        let is_current = self
-            .agent
-            .as_ref()
-            .is_some_and(|p| p.workspace_root.as_ref() == Some(&worktree));
+        let is_current = self.agent.as_ref().is_some_and(|p| {
+            p.workspace_root.as_ref() == Some(&worktree) && p.owner_bot_id == bot_id
+        });
         if is_current {
             let neighbor = self
                 .agent
@@ -1296,7 +1368,11 @@ impl App {
             self.request_redraw();
             return;
         }
-        if let Some(ctx) = self.worktree_agents.get_mut(&worktree)
+        let target_ctx = match bot_id {
+            Some(id) => self.bot_agents.get_mut(&(worktree, id)),
+            None => self.worktree_agents.get_mut(&worktree),
+        };
+        if let Some(ctx) = target_ctx
             && let Some(panel) = ctx.primary.as_mut()
         {
             let _ = panel.remove_session_tab(backend, session_id);
@@ -1339,6 +1415,11 @@ impl App {
             push_panel(panel, wt, true, &mut out);
         }
         for (wt, ctx) in &self.worktree_agents {
+            if let Some(panel) = ctx.primary.as_deref() {
+                push_panel(panel, wt, false, &mut out);
+            }
+        }
+        for ((wt, _bot_id), ctx) in &self.bot_agents {
             if let Some(panel) = ctx.primary.as_deref() {
                 push_panel(panel, wt, false, &mut out);
             }
@@ -1390,7 +1471,7 @@ impl App {
                 push_panel(parked);
             }
         }
-        for ctx in self.worktree_agents.values() {
+        for ctx in self.worktree_agents.values().chain(self.bot_agents.values()) {
             if let Some(panel) = ctx.primary.as_deref() {
                 push_panel(panel);
                 for parked in panel.parked_backends.values() {
@@ -1704,11 +1785,16 @@ impl App {
 
     fn release_expired_parked_providers(&mut self, now: Instant) -> Option<Instant> {
         let grace = self.parked_provider_grace();
-        for context in self.worktree_agents.values_mut() {
+        for context in self
+            .worktree_agents
+            .values_mut()
+            .chain(self.bot_agents.values_mut())
+        {
             context.release_expired_idle_provider_with_grace(now, grace);
         }
         self.worktree_agents
             .values()
+            .chain(self.bot_agents.values())
             .filter_map(|ctx| ctx.next_provider_release_with_grace(grace))
             .min()
     }
@@ -2438,7 +2524,16 @@ impl App {
                     None
                 }
             }) {
-                self.start_new_session_with_backend(backend, None, None);
+                let owner_bot_id = panel.owner_bot_id.clone();
+                if let Some(bot_id) = owner_bot_id
+                    && self.shell.is_some()
+                {
+                    self.with_shell(|shell, ctx| {
+                        shell.on_new_bot_session(ctx, bot_id, backend.key().to_owned());
+                    });
+                } else {
+                    self.start_new_session_with_backend(backend, None, None);
+                }
                 return true;
             }
             self.request_redraw();
@@ -2514,7 +2609,15 @@ impl App {
                     self.focus = Focus::Agent;
                 }
                 Hit::NewSessionWithBackend(backend) => {
-                    self.start_new_session_with_backend(backend, None, None);
+                    if let Some(bot_id) = panel.owner_bot_id.clone()
+                        && self.shell.is_some()
+                    {
+                        self.with_shell(|shell, ctx| {
+                            shell.on_new_bot_session(ctx, bot_id, backend.key().to_owned());
+                        });
+                    } else {
+                        self.start_new_session_with_backend(backend, None, None);
+                    }
                     return true;
                 }
                 Hit::SessionTab(backend, id) => {
@@ -3221,6 +3324,8 @@ impl App {
         next.shown = panel.shown;
         next.width = panel.width;
         next.maximized = panel.maximized;
+        next.owner_bot_id = panel.owner_bot_id.clone();
+        next.bot_mentions = panel.bot_mentions.clone();
         next.workspace_root = panel.workspace_root.clone();
         next.git_repo = panel.git_repo.clone();
         next.selected_worktree = panel.selected_worktree.clone();

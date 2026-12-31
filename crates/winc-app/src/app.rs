@@ -1063,6 +1063,9 @@ pub struct App {
     pub(crate) agent_split: agent::Split,
     /// 每个工作区保留的 Agent 面板；与编辑器上下文分开停放。
     pub(crate) worktree_agents: std::collections::HashMap<PathBuf, agent::WorktreeAgentContext>,
+    /// ADE 外壳下按 `(工作树路径, bot_id)` 独立停放的 Bot 面板；与普通工作区 thread 面板隔离。
+    pub(crate) bot_agents:
+        std::collections::HashMap<(PathBuf, String), agent::WorktreeAgentContext>,
     /// 滚动的状态：滚轮与触控板的输入、平滑滚动的过渡、惯性滚动和滚动条的显示。
     pub(crate) scroll: scroll::ScrollState,
 
@@ -1716,22 +1719,24 @@ impl App {
                 } => {
                     self.mount_shell_agent(path, backend_key.as_deref(), system_prompt);
                 }
-                crate::shell::ShellAgentAction::RestoreTabs { path, tabs } => {
-                    self.restore_shell_tabs(path, tabs);
+                crate::shell::ShellAgentAction::RestoreTabs { bot_id, path, tabs } => {
+                    self.restore_shell_tabs(path, bot_id, tabs);
                 }
                 crate::shell::ShellAgentAction::OpenSession {
+                    bot_id,
                     path,
                     backend_key,
                     session_id,
                 } => {
-                    self.open_shell_session(path, &backend_key, session_id);
+                    self.open_shell_session(path, bot_id, &backend_key, session_id);
                 }
                 crate::shell::ShellAgentAction::CloseSession {
+                    bot_id,
                     path,
                     backend_key,
                     session_id,
                 } => {
-                    self.close_shell_session(path, &backend_key, &session_id);
+                    self.close_shell_session(path, bot_id, &backend_key, &session_id);
                 }
                 crate::shell::ShellAgentAction::NewSession {
                     bot_id,
@@ -1741,7 +1746,7 @@ impl App {
                     system_prompt,
                 } => {
                     if !restore.is_empty() {
-                        self.restore_shell_tabs(path.clone(), restore);
+                        self.restore_shell_tabs(path.clone(), bot_id.clone(), restore);
                     }
                     self.new_shell_session(path, &backend_key, system_prompt, bot_id);
                 }

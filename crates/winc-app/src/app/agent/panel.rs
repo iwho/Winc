@@ -756,6 +756,8 @@ pub(crate) struct Panel {
     pub(crate) usage_popover_rect: Rect,
     /// ADE 模式下正在创建/连接中的乐观占位标签顺序号（连接完成后沿用，确保不跳位）。
     pub(crate) pending_session_order: Option<u64>,
+    /// ADE 模式下该面板所属的 Bot ID；`None` 表示普通工作区 thread 面板（或经典编辑器模式）。
+    pub(crate) owner_bot_id: Option<String>,
     /// 会话所属 Bot，独立于工作目录。
     pub(crate) pending_bot_id: Option<String>,
     /// ADE 模式下待写入下一个新建 Bot 会话的系统提示词（消费于 `SessionOpened`）。
@@ -876,6 +878,7 @@ impl Panel {
             usage_popover_open: false,
             usage_popover_rect: Rect::default(),
             pending_session_order: None,
+            owner_bot_id: None,
             pending_bot_id: None,
             pending_system_prompt: None,
             pending_new_session: false,

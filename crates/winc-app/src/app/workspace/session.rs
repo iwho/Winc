@@ -473,6 +473,7 @@ impl App {
         // 目录关掉了，为它的各个工作区保留的编辑现场和 Agent 现场也不再需要。
         self.worktree_contexts.clear();
         self.worktree_agents.clear();
+        self.bot_agents.clear();
         self.prune_config_problems();
         self.disk.restoring = None;
         // 放开这个目录的备份锁（见 `release_folder_lock`）。留下的未命名文档之后备份到没有目录的

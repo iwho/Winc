@@ -86,7 +86,9 @@ Codex 协议层用独立的临时线程承接追问，在线程和每轮执行�
 - 会话归属根目录必须验证；恢复历史不能跨工作区。
 - ADE 首次打开 Bot 通过带 `bot_id` 和角色上下文的 `NewSession` 创建，已有标签按保存的身份恢复。
   普通会话从所选项目的工作树中确定目录，不能沿用 Bot Home 的 UI 选择；启动恢复 Bot Home
-  也必须路由回 Bot 入口。宿主按 `workspace_root` 停放面板，后端连接与 ACP 请求使用该目标目录。
+  也必须路由回 Bot 入口。宿主按 `(workspace_root, owner_bot_id)` 独立停放 Bot 面板与普通工作区面板
+  （`App::bot_agents` 与 `App::worktree_agents`），确保绑定同一代码库时 Tab、草稿与激活状态互不串扰；
+  Bot 面板内点击新建会话经 `ShellHost::on_new_bot_session` 交回外壳组装角色上下文。后端连接与 ACP 请求使用目标目录。
 - UI 裁剪转录只影响本地显示，不能假设它改变服务端模型上下文。
 - 支持压缩的后端在当前会话用量超过 400,000 Token 或窗口的 90% 时，先压缩再发送
   下一轮消息。手动发送与队列发送都经由 `Panel::send_message`，并等待压缩回合完成。

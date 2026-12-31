@@ -183,6 +183,7 @@ impl App {
             },
             worktree_contexts: std::collections::HashMap::new(),
             worktree_agents: std::collections::HashMap::new(),
+            bot_agents: std::collections::HashMap::new(),
             scroll: crate::app::scroll::ScrollState {
                 bars: Scrollbars::default(),
                 glide: None,
