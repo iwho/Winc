@@ -3713,7 +3713,10 @@ fn draw_inbox_card(
                     out,
                     open_btn,
                     scroll_area,
-                    HitTarget::InboxJumpSession(item.session_id.clone()),
+                    HitTarget::InboxJumpSession {
+                        id: item.id.clone(),
+                        session_id: item.session_id.clone(),
+                    },
                 );
                 push_hit(
                     out,

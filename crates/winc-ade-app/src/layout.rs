@@ -325,8 +325,13 @@ pub enum HitTarget {
     // 收件箱视图
     /// 切换收件箱「仅未读 / 全部」过滤。
     ToggleInboxFilter,
-    /// 跳转到收件箱条目对应的会话。
-    InboxJumpSession(String),
+    /// 跳转到收件箱条目对应的会话并标记该条目已读。
+    InboxJumpSession {
+        /// 收件箱条目 ID。
+        id: String,
+        /// 目标会话 ID。
+        session_id: String,
+    },
     /// 标记收件箱条目已读。
     InboxMarkRead(String),
     /// 标记所有未读收件箱条目已读。

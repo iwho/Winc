@@ -3779,9 +3779,17 @@ impl WincAdeShell {
                 self.inbox_unread_only = !self.inbox_unread_only;
                 self.main_scroll = 0.0;
             }
-            HitTarget::InboxJumpSession(session_id) => {
+            HitTarget::InboxJumpSession { id, session_id } => {
                 self.view = MainView::Session;
                 self.main_scroll = 0.0;
+                if self
+                    .snapshot
+                    .inbox
+                    .iter()
+                    .any(|item| item.id == id && item.state == winc_ade_runtime::InboxState::Unread)
+                {
+                    self.send_cmd(RuntimeCommand::MarkInboxRead { id }, ctx);
+                }
                 self.send_cmd(
                     RuntimeCommand::SelectSession {
                         session_id: Some(session_id),
@@ -6317,6 +6325,77 @@ mod tests {
     #[test]
     fn collect_unread_inbox_ids_empty_inbox() {
         assert!(collect_unread_inbox_ids(&[]).is_empty());
+    }
+
+    #[test]
+    fn inbox_open_marks_clicked_item_read_and_switches_to_session() {
+        use winc_ade_runtime::{BotItemKind, BotItemRequest, InboxState};
+
+        let mut shell = sync_test_shell();
+        shell.runtime = RuntimeClient::start_in_process(
+            RuntimeConfig {
+                state_path: None,
+                host_managed_dispatch: true,
+            },
+            || {},
+        );
+        for title in ["first", "second"] {
+            shell
+                .runtime
+                .send(RuntimeCommand::CreateBotItem(BotItemRequest {
+                    from_bot: "dev".into(),
+                    to_bot: "lead".into(),
+                    worktree: None,
+                    branch: None,
+                    kind: BotItemKind::Plan,
+                    title: title.into(),
+                    note: "details".into(),
+                }))
+                .unwrap();
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        while shell.runtime.snapshot().inbox.len() < 2 {
+            assert!(Instant::now() < until, "timed out waiting for inbox items");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        shell.snapshot = shell.runtime.snapshot();
+        let target = shell.snapshot.inbox[0].clone();
+        let other_id = shell.snapshot.inbox[1].id.clone();
+        assert_eq!(target.state, InboxState::Unread);
+
+        shell.view = MainView::Inbox;
+        shell.main_scroll = 42.0;
+        hit_action(
+            &mut shell,
+            HitTarget::InboxJumpSession {
+                id: target.id.clone(),
+                session_id: target.session_id.clone(),
+            },
+        );
+        assert_eq!(shell.view, MainView::Session);
+        assert_eq!(shell.main_scroll, 0.0);
+
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = shell.runtime.snapshot();
+            let target_read = snap
+                .inbox
+                .iter()
+                .any(|item| item.id == target.id && item.state == InboxState::Read);
+            let other_unread = snap
+                .inbox
+                .iter()
+                .any(|item| item.id == other_id && item.state == InboxState::Unread);
+            if target_read && other_unread {
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "timed out waiting for MarkInboxRead"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        shell.runtime.shutdown();
     }
 
     fn sync_test_shell() -> WincAdeShell {
