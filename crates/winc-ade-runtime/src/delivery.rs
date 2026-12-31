@@ -1,5 +1,7 @@
 //! Local desktop delivery with separate passive and interactive validation.
+mod policy;
 use crate::{BotItemKind, BotItemRecord, BotItemVerdict, DispatchRecord};
+pub use policy::ReviewedBase;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -240,10 +242,10 @@ impl Ticket {
         }
         self.check()?;
         self.git(&["merge-base", "--is-ancestor", "HEAD", &self.proof.sha])?;
-        self.passive_diff("HEAD")
+        self.passive_diff("HEAD", false)
     }
 
-    fn passive_diff(&self, base: &str) -> Result<bool, String> {
+    fn passive_diff(&self, base: &str, reviewed: bool) -> Result<bool, String> {
         let raw = self.git(&[
             "diff",
             "--raw",
@@ -259,6 +261,7 @@ impl Ticket {
         ])?;
         let mut fields = raw.split_terminator('\0');
         let mut count = 0;
+        let mut budget = 60;
         while let Some(meta) = fields.next() {
             let Some(name) = fields.next() else {
                 return Ok(false);
@@ -267,7 +270,7 @@ impl Ticket {
             if count > 8
                 || !(meta.starts_with(":000000 100644 ") && meta.ends_with(" A")
                     || meta.starts_with(":100644 100644 ") && meta.ends_with(" M"))
-                || !(name == "README.md" || name.starts_with("docs/") && name.ends_with(".md"))
+                || (reviewed && count > 3)
                 || name.split('/').any(|part| {
                     part.starts_with('.')
                         || !part
@@ -287,6 +290,24 @@ impl Ticket {
             {
                 return Ok(false);
             }
+            if name != "README.md" && !(name.starts_with("docs/") && name.ends_with(".md")) {
+                let patch = self.git(&[
+                    "diff",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-renames",
+                    "--unified=0",
+                    "--inter-hunk-context=0",
+                    base,
+                    &self.proof.sha,
+                    "--",
+                    name,
+                ])?;
+                if !policy::allowed(name, &patch, reviewed, &mut budget) {
+                    return Ok(false);
+                }
+            }
         }
         Ok(count > 0)
     }
@@ -299,7 +320,7 @@ impl Ticket {
         path: &Path,
         id: &str,
         binding: String,
-        expected_base: Option<&str>,
+        bases: (Option<&str>, Option<&ReviewedBase>),
     ) -> Result<(), String> {
         let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
         let dir = self.git(&common)?;
@@ -311,7 +332,15 @@ impl Ticket {
             .map_err(|e| e.to_string())?;
         lock.try_lock().map_err(|e| e.to_string())?;
         let base = self.git(&["rev-parse", "HEAD"])?;
-        if expected_base.is_some_and(|oid| oid != base) {
+        let (expected_base, reviewed_base) = bases;
+        let reviewed = reviewed_base.is_some();
+        if reviewed_base.is_some_and(|r| {
+            r.base != base
+                || r.binding != binding
+                || r.worktree != wt
+                || serde_json::to_string(self).as_ref().ok() != Some(&r.ticket)
+        }) || expected_base.is_some_and(|oid| oid != base)
+        {
             return Err("目标提交已变化".into());
         }
         let registered = format!(
@@ -360,7 +389,12 @@ impl Ticket {
             ])?;
             Ok(())
         };
-        if !self.automatic(&ledger.settings)? || !self.passive_diff(&base)? {
+        self.check()?;
+        self.git(&["merge-base", "--is-ancestor", &base, sha])?;
+        if !ledger.settings.0[0]
+            || self.proof.risk != "low"
+            || !self.passive_diff(&base, reviewed)?
+        {
             return Err("超出自动范围，需要独立审查".into());
         }
         verify(&base)?;
@@ -382,7 +416,7 @@ impl Ticket {
         ledger.entries.entry(id.into()).or_default().merged = true;
         ledger.save(path)?;
         verify(sha)?;
-        if !self.passive_diff(&base)? {
+        if !self.passive_diff(&base, reviewed)? {
             return Err("静态复测失败".into());
         }
         ledger.entries.entry(id.into()).or_default().tested = true;

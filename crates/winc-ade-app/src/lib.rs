@@ -2141,7 +2141,6 @@ impl WincAdeShell {
                 continue;
             };
             let auto = self.ledger.settings.0[0]
-                && i.from_bot == i.to_bot
                 && t.proof.risk == "low"
                 && !self.ledger.entries.contains_key(&i.id)
                 && self
@@ -2203,10 +2202,10 @@ impl WincAdeShell {
                     .push("请核对派工架构师与审查 Bot 身份".into());
                 return;
             }
+            let reviewed_base = ticket.reviewed_base(i, &self.snapshot);
             let passive =
                 !accept
                     && push.is_none()
-                    && !independent
                     && self.ledger.settings.0[0]
                     && ticket.proof.risk == "low"
                     && !self.ledger.entries.contains_key(&id)
@@ -2242,16 +2241,22 @@ impl WincAdeShell {
                 if passive {
                     ledger.entries.entry(id.clone()).or_default().error = "执行中或上次中断".into();
                     let result = ledger.save(&path).and_then(|()| {
+                        if independent && reviewed_base.is_none() {
+                            return Err("独立审查与架构师验收凭据不匹配".into());
+                        }
                         ticket.deliver_passive(
                             &wt,
                             &mut ledger,
                             &path,
                             &id,
                             binding,
-                            expected_base.as_deref(),
+                            (expected_base.as_deref(), reviewed_base.as_ref()),
                         )
                     });
-                    let error = result.err().unwrap_or_default();
+                    let error = result
+                        .err()
+                        .map(|e| format!("待人工决策 · {e}"))
+                        .unwrap_or_default();
                     ledger.entries.entry(id).or_default().error = error.clone();
                     let msg = ledger.save(&path).err().unwrap_or_else(|| {
                         if error.is_empty() {
@@ -7783,8 +7788,17 @@ mod tests {
         exercise_delivery("script");
     }
 
+    #[test]
+    fn delivery_static_resources_and_reviewed_changes() {
+        for sample in ["resources", "reviewed", "danger", "stale", "missing"] {
+            exercise_delivery(sample)
+        }
+    }
+
     fn exercise_delivery(sample: &str) {
-        let risk = if sample == "script" { "low" } else { sample };
+        let risk = if sample == "high" { "high" } else { "low" };
+        let code = matches!(sample, "reviewed" | "danger" | "stale" | "missing");
+        let independent = code || risk == "high";
         let mut shell = sync_test_shell();
         let dir = std::env::temp_dir().join(format!(
             "ade-fixture-{sample}-{}-{}",
@@ -7837,7 +7851,16 @@ mod tests {
         .unwrap();
         run(&repo, "cargo", &["generate-lockfile", "--offline"]);
         git(&["add", "."]);
+        if code {
+            std::fs::write(
+                repo.join("src/layout.rs"),
+                "fn layout() {\n    let padding = 1;\n}\n",
+            )
+            .unwrap();
+            git(&["add", "."]);
+        }
         git(&["commit", "-m", "base"]);
+        let base = git(&["rev-parse", "HEAD"]);
         git(&["switch", "-c", "topic"]);
         std::fs::write(repo.join("README.md"), "change").unwrap();
         git(&["add", "."]);
@@ -7846,6 +7869,35 @@ mod tests {
             std::fs::write(
                 repo.join("tests/probe.rs"),
                 r#"compile_error!("must never run");"#,
+            )
+            .unwrap();
+            git(&["add", "."]);
+        }
+        if sample == "resources" {
+            for (dir, name, content) in [
+                ("locales", "zh-CN.ftl", "save = 保存"),
+                ("styles", "panel.css", ".panel {\n color: #abc;\n}"),
+            ] {
+                std::fs::create_dir(repo.join(dir)).unwrap();
+                std::fs::write(repo.join(dir).join(name), content).unwrap();
+            }
+            git(&["add", "."]);
+        }
+        if code {
+            std::fs::write(
+                repo.join("src/layout.rs"),
+                "fn layout() {\n    let padding = 2;\n}\n",
+            )
+            .unwrap();
+            std::fs::create_dir(repo.join("tests")).unwrap();
+            let body = if sample == "danger" {
+                "std::process::Command::new(\"sh\").spawn().unwrap();"
+            } else {
+                "assert_eq!(1, 1);"
+            };
+            std::fs::write(
+                repo.join("tests/layout.rs"),
+                format!("#[test]\nfn test_layout() {{\n    {body}\n}}\n"),
             )
             .unwrap();
             git(&["add", "."]);
@@ -7862,7 +7914,7 @@ mod tests {
             r#"{{"repo":"{}","source":"topic","target":"base","review":"item-0","proof":{proof}}}"#,
             repo.display().to_string().replace('\\', "\\\\")
         );
-        if risk == "high" {
+        if independent {
             item.to_bot = "reviewer".into();
         }
         let wt = dir.join("topic");
@@ -7875,7 +7927,7 @@ mod tests {
         review.status = BotItemStatus::Done;
         review.verdict = Some(winc_ade_runtime::BotItemVerdict::Pass);
         review.note = proof;
-        if risk == "high" {
+        if independent {
             review.kind = BotItemKind::Review;
         }
         shell
@@ -7916,12 +7968,34 @@ mod tests {
             sessions: vec![],
             created_at: 0,
         });
-        if risk == "high" {
+        if independent {
             let mut reviewer = shell.snapshot.bots[0].clone();
             reviewer.id = "reviewer".into();
             shell.snapshot.bots.push(reviewer);
         }
         shell.snapshot.items = vec![item, review];
+        if code {
+            let review = &mut shell.snapshot.items[1];
+            review.updated_at = 2;
+            let scope = format!(
+                r#""dispatch":"dispatch","session":"worker","target":"base","base":"{base}""#
+            );
+            review.note.pop();
+            review
+                .note
+                .push_str(&format!(r#",{scope},"acceptance":"item-2"}}"#));
+            let mut a = review.clone();
+            a.id = "item-2".into();
+            a.kind = BotItemKind::Task;
+            a.to_bot = a.from_bot.clone();
+            let accepted = if sample == "stale" { &base } else { &sha };
+            a.note = format!(
+                r#"{{{scope},"sha":"{accepted}","accepted":true,"validation":"checked fixture results"}}"#
+            );
+            if sample != "missing" {
+                shell.snapshot.items.push(a)
+            }
+        }
         shell
             .snapshot
             .projects
@@ -7962,6 +8036,25 @@ mod tests {
             assert!(shell.ledger.entries.is_empty());
             shell.snapshot.dispatches[0].status = winc_ade_runtime::DispatchStatus::Completed;
             drain(&mut shell);
+            if code || sample == "resources" {
+                let progress = &shell.ledger.entries["item-1"];
+                if matches!(sample, "danger" | "missing" | "stale") {
+                    assert_eq!(git(&["rev-parse", "HEAD"]), base);
+                    assert!(
+                        !progress.merged && progress.error.contains("待人工决策"),
+                        "{progress:?}"
+                    );
+                } else {
+                    assert!(
+                        progress.merged && progress.tested && !progress.pushed,
+                        "{progress:?}"
+                    );
+                    assert_eq!(git(&["rev-parse", "HEAD"]), sha);
+                }
+                assert!(!wt.join("target").exists() && !repo.join("target").exists());
+                std::fs::remove_dir_all(dir).unwrap();
+                return;
+            }
             if sample == "script" {
                 assert_ne!(git(&["rev-parse", "HEAD"]), sha);
                 assert!(shell.ledger.entries["item-1"].error.contains("独立审查"));

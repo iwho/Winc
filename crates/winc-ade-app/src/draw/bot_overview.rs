@@ -527,7 +527,9 @@ pub(super) fn dashboard(
                         "架构师验收并确认已核实独立审查"
                     };
                     row(
-                        format!("{label} · 允许运行 Cargo 验证（低风险按设置自动合入/推送）"),
+                        format!(
+                            "待人工决策 · {label} · 允许运行 Cargo 验证（低风险按设置自动合入/推送）"
+                        ),
                         Some(HitTarget::AcceptDelivery(i.id.clone(), i.version)),
                     );
                 } else if (!progress.pushed || !progress.error.is_empty()) && !state.delivering {
