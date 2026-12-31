@@ -25,7 +25,7 @@ use winc_app::ui_kit::{
 };
 use winc_theme::{
     BUTTON_SMALL, ISLAND_MARGIN, Palette, RADIUS_ISLAND, RADIUS_POPUP, RADIUS_ROW, RADIUS_TAB,
-    TAB_GAP, TAB_HEIGHT, TREE_ROW,
+    TAB_GAP, TAB_HEIGHT, TOP_BAR, TREE_ROW,
 };
 
 mod bot_overview;
@@ -38,6 +38,7 @@ use crate::layout::{
 
 /// Bot 右边栏绘制所需的只读视图状态。
 pub struct BotPanelState<'a> {
+    pub(crate) tree: &'a crate::home_tree::HomeTree,
     /// Definitions for the selected Bot.
     pub schedules: &'a [ScheduleRecord],
     /// Runtime snapshot execution cursors, indexed by Bot and schedule ID.
@@ -73,6 +74,8 @@ pub struct BotPanelState<'a> {
 /// 左侧 `Bots` 分区下的单个 Bot 项（阶段 II 先为本地占位与折叠结构，阶段 III 接入 Bot 运行时）。
 #[derive(Debug, Clone)]
 pub struct BotEntry {
+    /// Whether this Bot has a separate project workspace.
+    pub has_repository: bool,
     /// 稳定 Bot ID。
     pub id: String,
     /// 显示名（如 `小秘书`）。
@@ -215,6 +218,8 @@ pub struct DrawState<'a> {
     pub projects_collapsed: bool,
     /// 已收起子项的项目根路径集合。
     pub collapsed_projects: &'a BTreeSet<PathBuf>,
+    /// 外部文件临时项目工作区（有外部文件时显示在左栏并可切入纯编辑器模式）。
+    pub external_workspace: Option<&'a crate::ExternalWorkspace>,
     /// `Bots` 列表。
     pub bots: &'a [BotEntry],
     /// 正在展开内联分支输入框的项目路径。
@@ -314,6 +319,17 @@ pub struct DrawOutput {
     pub quota_anchor_rect: Option<Rect>,
 }
 
+/// 将主工作区卡片 `layout.main` 内缩为原生 `winc-agent` 挂载矩形：
+/// 顶部留 2px（与右栏 `tools_rect` 对齐，使会话 tab 与右栏图标行中心一致），左右与底部留 4px。
+pub(super) fn agent_body_rect(main: Rect) -> Rect {
+    Rect::new(
+        main.x + 4.0,
+        main.y + 2.0,
+        (main.w - 8.0).max(0.0),
+        (main.h - 6.0).max(0.0),
+    )
+}
+
 /// 绘制整个 ADE 主界面（左导航 / 主工作区 / 审阅区 / 功能区浮动圆角卡片 + 底部状态栏）。
 pub fn draw_shell(
     frame: &mut Frame<'_>,
@@ -371,7 +387,7 @@ pub fn draw_shell(
             MainView::Session => {
                 if state.mount_real_agent && state.selected_worktree.is_some() {
                     // 留出 4px 边距以避开 10px 圆角岛边缘，把主工作区交给原生 `winc-agent` 面板渲染与交互。
-                    out.agent_rect = Some(layout.main.inset(4.0, 4.0));
+                    out.agent_rect = Some(agent_body_rect(layout.main));
                 } else {
                     draw_session_card(frame, p, fonts, state, &mut out);
                 }
@@ -387,12 +403,16 @@ pub fn draw_shell(
         let right =
             (pane.right() - 8.0).min(layout.bounds.right() - state.controls_right_inset - 4.0);
         if right - pane.x >= BUTTON_SMALL + 4.0 && pane.h >= 30.0 {
-            let button = Rect::new(
-                right - BUTTON_SMALL,
-                pane.y + 5.0,
-                BUTTON_SMALL,
-                BUTTON_SMALL,
-            );
+            let button_y = if layout.review.is_some() {
+                // 审阅/编辑器头部高 30px，垂直居中放置切换按钮。
+                let header_h = 30.0_f32.min(pane.h);
+                pane.y + ((header_h - BUTTON_SMALL) * 0.5).max(0.0)
+            } else {
+                // Agent 模式下与原生 session tab 严格水平对齐（与右栏顶栏同为 TOP_BAR = 36px，顶部内缩 2px）。
+                let agent_y = out.agent_rect.map_or(pane.y, |r| r.y);
+                agent_y + (TOP_BAR - BUTTON_SMALL) * 0.5
+            };
+            let button = Rect::new(right - BUTTON_SMALL, button_y, BUTTON_SMALL, BUTTON_SMALL);
             out.mode_button = Some(button);
             out.hits.push(HitRegion {
                 rect: button,
@@ -405,7 +425,8 @@ pub fn draw_shell(
         let header_h = 30.0_f32.min(rev.h);
         let header = Rect::new(rev.x, rev.y, rev.w, header_h);
         let label = match state.right_mode {
-            RightPaneMode::FullscreenEditor => "编辑器",
+            RightPaneMode::FullscreenEditor => "编辑器（返回 Agent）",
+            RightPaneMode::ExternalEditor => "临时文件编辑器（纯编辑器模式）",
             _ => "审阅",
         };
         let label_clip = Rect::new(
@@ -1018,6 +1039,9 @@ fn draw_nav_card(
                     fonts.ui_small,
                     list,
                 );
+                if bot.has_repository {
+                    draw_repository_badge(frame, p, tr, list);
+                }
                 if let Some(status) =
                     bot_nav_status(&bot.id, state.agent_sessions, state.unread_bots)
                 {
@@ -1181,6 +1205,9 @@ fn draw_nav_card(
                     list,
                 );
 
+                if bot.has_repository {
+                    draw_repository_badge(frame, p, avatar, list);
+                }
                 // 右侧展开/收起箭头按钮（默认收起，点击才展开子会话列表）
                 let arrow_rect = Rect::new(row.right() - 24.0, row.y + 12.0, 20.0, 20.0);
                 let arrow_hovered = arrow_rect.contains(state.hover.0, state.hover.1);
@@ -1344,6 +1371,142 @@ fn draw_nav_card(
         );
     }
     y += 12.0;
+
+    // 2.5 临时项目（外部文件）分区：仅在拖入或右键打开外部文件后出现，不写入持久化项目列表。
+    if let Some(ext) = state.external_workspace {
+        let active_ext = state.right_mode == crate::layout::RightPaneMode::ExternalEditor;
+        let hdr = Rect::new(list.x + pad, y, inner_w, 26.0);
+        if hdr.bottom() >= list.y && hdr.y <= list.bottom() {
+            let hovered = hdr.contains(state.hover.0, state.hover.1);
+            if active_ext {
+                frame.rect_clipped(hdr, RADIUS_TAB, p.selected_inactive, list);
+            } else if hovered {
+                frame.rect_clipped(hdr, RADIUS_TAB, p.hover, list);
+            }
+            push_hit(out, hdr, list, HitTarget::SelectExternalWorkspace);
+
+            let chev_rect = Rect::new(hdr.x + 2.0, hdr.y + 3.0, 18.0, 20.0);
+            draw_tiny_icon(frame, p, chev_rect, state.hover, list, |f, c, col, cl| {
+                icons::chevron(
+                    f,
+                    c,
+                    7.0,
+                    if ext.collapsed {
+                        icons::Direction::Right
+                    } else {
+                        icons::Direction::Down
+                    },
+                    col,
+                    cl,
+                );
+            });
+            push_hit(out, chev_rect, list, HitTarget::ToggleExternalWorkspace);
+
+            let badge_label = "临时";
+            let badge_w = frame.measure(Font::ui(fonts.ui_small), badge_label) + 8.0;
+            let close_rect = Rect::new(hdr.right() - 21.0, hdr.y + 3.0, 18.0, 20.0);
+            let title_x = chev_rect.right() + 2.0;
+            let max_title_w = (close_rect.x - badge_w - 10.0 - title_x).max(20.0);
+            let title = ellipsize(frame, "外部文件", fonts.ui_small, max_title_w);
+            let title_w = frame.measure(Font::ui(fonts.ui_small).bold(), &title);
+            frame.text(
+                Font::ui(fonts.ui_small).bold(),
+                (title_x, fonts.ui_baseline(hdr, fonts.ui_small)),
+                &title,
+                if active_ext || hovered {
+                    p.text
+                } else {
+                    p.text_muted
+                },
+                list,
+            );
+            let badge_rect = Rect::new(
+                (title_x + title_w.min(max_title_w) + 6.0).min(close_rect.x - badge_w - 4.0),
+                hdr.y + 5.0,
+                badge_w,
+                16.0,
+            );
+            frame.rect_clipped(badge_rect, 4.0, p.accent.alpha(0.16), list);
+            frame.text(
+                Font::ui(fonts.ui_small - 1.0),
+                (
+                    badge_rect.x + 4.0,
+                    fonts.ui_baseline(badge_rect, fonts.ui_small - 1.0),
+                ),
+                badge_label,
+                p.accent,
+                list,
+            );
+            if hovered || active_ext {
+                draw_tiny_icon(frame, p, close_rect, state.hover, list, |f, c, col, cl| {
+                    icons::close(f, c, 9.0, col, cl);
+                });
+                push_hit(out, close_rect, list, HitTarget::CloseExternalWorkspace);
+            }
+        }
+        y += 28.0;
+
+        if !ext.collapsed {
+            for file in &ext.files {
+                let row = Rect::new(list.x + pad + 6.0, y, (inner_w - 6.0).max(20.0), 24.0);
+                if row.bottom() >= list.y && row.y <= list.bottom() {
+                    let row_hovered = row.contains(state.hover.0, state.hover.1);
+                    let is_active_file = active_ext
+                        && ext
+                            .active_file
+                            .as_deref()
+                            .is_some_and(|a| crate::external_paths_equal(a, file));
+                    if is_active_file {
+                        frame.rect_clipped(row, RADIUS_TAB, p.hover, list);
+                    } else if row_hovered {
+                        frame.rect_clipped(row, RADIUS_TAB, p.hover.alpha(0.7), list);
+                    }
+                    push_hit(out, row, list, HitTarget::OpenExternalFile(file.clone()));
+
+                    let close_btn = Rect::new(row.right() - 20.0, row.y + 3.0, 18.0, 18.0);
+                    let file_name = file.file_name().map_or_else(
+                        || file.display().to_string(),
+                        |n| n.to_string_lossy().into_owned(),
+                    );
+                    let text_max = if row_hovered || is_active_file {
+                        (close_btn.x - row.x - 10.0).max(20.0)
+                    } else {
+                        (row.w - 14.0).max(20.0)
+                    };
+                    let shown = ellipsize(frame, &file_name, fonts.ui_small, text_max);
+                    frame.text(
+                        Font::ui(fonts.ui_small),
+                        (row.x + 8.0, fonts.ui_baseline(row, fonts.ui_small)),
+                        &shown,
+                        if is_active_file { p.text } else { p.text_muted },
+                        list,
+                    );
+                    if row_hovered || is_active_file {
+                        draw_tiny_icon(frame, p, close_btn, state.hover, list, |f, c, col, cl| {
+                            icons::close(f, c, 8.0, col, cl);
+                        });
+                        push_hit(
+                            out,
+                            close_btn,
+                            list,
+                            HitTarget::CloseExternalFile(file.clone()),
+                        );
+                    }
+                }
+                y += 26.0;
+            }
+        }
+        y += 6.0;
+        if y >= list.y && y <= list.bottom() {
+            frame.rect_clipped(
+                Rect::new(list.x + 4.0, y, (list.w - 8.0).max(0.0), 1.0),
+                0.0,
+                p.border.alpha(0.32),
+                list,
+            );
+        }
+        y += 10.0;
+    }
 
     // 3. 项目分区（可整体收起；每个项目点击标题行即可收起/展开其工作树卡片）
     let proj_hdr = Rect::new(list.x + pad, y, inner_w, 24.0);
@@ -2437,6 +2600,14 @@ fn draw_nav_card(
     let content_h = (y + state.nav_scroll) - list.y + 14.0;
     out.nav_max_scroll = (content_h - list.h).max(0.0);
     wt_picker_anchor
+}
+
+fn draw_repository_badge(frame: &mut Frame<'_>, p: &Palette, avatar: Rect, clip: Rect) {
+    let x = avatar.x - 1.0;
+    let y = avatar.bottom() - 11.0;
+    frame.rect_clipped(Rect::new(x, y, 14.0, 12.0), 3.0, p.group_bg, clip);
+    frame.rect_clipped(Rect::new(x + 2.0, y + 2.0, 5.0, 4.0), 1.0, p.accent, clip);
+    frame.rect_clipped(Rect::new(x + 2.0, y + 4.0, 10.0, 6.0), 1.0, p.accent, clip);
 }
 
 fn draw_home_icon(frame: &mut Frame<'_>, (cx, cy): (f32, f32), color: Color, clip: Rect) {
@@ -5140,14 +5311,17 @@ fn draw_bot_modal(
     });
     y += prompt_h + BOT_MODAL_PROMPT_GAP;
 
-    // 可选工作目录
-    let dir_label = modal
-        .workspace_dir
-        .and_then(|d| d.file_name())
-        .and_then(|n| n.to_str())
-        .map(|s| format!("工作目录：{s}"))
-        .unwrap_or_else(|| "工作目录：默认独立目录（点击选择）".to_owned());
-    let dir_r = Rect::new(card.x + pad, y, iw, 26.0);
+    let dir_label = modal.workspace_dir.map_or_else(
+        || "绑定代码库（默认使用 Bot Home）".to_owned(),
+        |path| format!("代码库：{}", path.display()),
+    );
+    let mut dir_r = Rect::new(card.x + pad, y, iw, 26.0);
+    if modal.workspace_dir.is_some() {
+        let clear = Rect::new(dir_r.right() - 60.0, y, 60.0, dir_r.h);
+        dir_r.w -= 66.0;
+        draw_pill_button(frame, p, fonts, clear, "解绑", false, state.hover, card);
+        push_hit(out, clear, card, HitTarget::ClearBotFolder);
+    }
     draw_surface(
         frame,
         dir_r,
@@ -5160,7 +5334,12 @@ fn draw_bot_modal(
         RADIUS_ROW,
         card,
     );
-    let dir_txt = ellipsize(frame, &dir_label, fonts.ui_small, (iw - 16.0).max(20.0));
+    let dir_txt = ellipsize(
+        frame,
+        &dir_label,
+        fonts.ui_small,
+        (dir_r.w - 16.0).max(20.0),
+    );
     frame.text(
         Font::ui(fonts.ui_small),
         (dir_r.x + 8.0, fonts.ui_baseline(dir_r, fonts.ui_small)),
@@ -6687,6 +6866,8 @@ fn draw_bot_panel_files_tab(
 ) -> f32 {
     let font_small = Font::ui(fonts.ui_small);
 
+    use crate::HomeAction::*;
+    let tree = state.bot_panel.tree;
     // 预览模式
     if let Some(preview) = state.bot_panel.file_preview {
         let mut y = body.y;
@@ -6708,29 +6889,18 @@ fn draw_bot_panel_files_tab(
         push_hit(out, back_btn, body, HitTarget::CloseBotFilePreview);
 
         let mut title_max = (bar.right() - back_btn.right() - 8.0).max(20.0);
-        if let Some(bot_id) = state.bot_panel.active_bot_id {
-            let open_label = "打开目录";
-            let ow = frame.measure(font_small, open_label) + 10.0;
-            let open_btn = Rect::new(bar.right() - ow, bar.y + 1.0, ow, 20.0);
-            draw_bot_panel_pill(
-                frame,
-                p,
-                fonts,
-                open_btn,
-                body,
-                open_label,
-                false,
-                false,
-                state.hover,
-            );
-            push_hit(
-                out,
-                open_btn,
-                body,
-                HitTarget::OpenBotFolder(bot_id.to_owned()),
-            );
-            title_max = (open_btn.x - back_btn.right() - 12.0).max(20.0);
+        let managed = state
+            .bot_panel
+            .files
+            .iter()
+            .any(|e| e.path == preview.path && e.managed);
+        let label = if managed { "系统托管" } else { "编辑" };
+        let btn = Rect::new(bar.right() - 68., bar.y, 68., 22.);
+        draw_bot_panel_pill(frame, p, fonts, btn, body, label, false, false, state.hover);
+        if !managed {
+            push_hit(out, btn, body, HitTarget::HomeEditor(preview.path.clone()));
         }
+        title_max = title_max.min(btn.x - back_btn.right() - 12.);
         let title_txt = ellipsize(frame, &preview.title, fonts.ui_small, title_max);
         frame.text(
             font_small.bold(),
@@ -6795,29 +6965,63 @@ fn draw_bot_panel_files_tab(
     let start_y = y;
 
     if let Some(bot_id) = state.bot_panel.active_bot_id {
-        let open_label = "打开目录";
-        let ow = frame.measure(font_small, open_label) + 14.0;
-        let open_btn = Rect::new(body.right() - ow, y, ow, 20.0);
-        draw_bot_panel_pill(
-            frame,
-            p,
-            fonts,
-            open_btn,
-            body,
-            open_label,
-            false,
-            false,
-            state.hover,
-        );
-        push_hit(
-            out,
-            open_btn,
-            body,
-            HitTarget::OpenBotFolder(bot_id.to_owned()),
-        );
-        y += 26.0;
+        let mut x = body.x;
+        for (label, target) in [
+            ("+ 文件", HitTarget::HomeEdit(File, tree.root.clone())),
+            ("+ 目录", HitTarget::HomeEdit(Folder, tree.root.clone())),
+            ("刷新", HitTarget::HomeRefresh),
+            ("打开目录", HitTarget::OpenBotFolder(bot_id.to_owned())),
+        ] {
+            let w = frame.measure(font_small, label) + 12.;
+            if x + w > body.right() {
+                x = body.x;
+                y += 26.;
+            }
+            let btn = Rect::new(x, y, w, 22.);
+            draw_bot_panel_pill(frame, p, fonts, btn, body, label, false, false, state.hover);
+            push_hit(out, btn, body, target);
+            x += w + 4.;
+        }
+        y += 30.;
     }
-
+    if let Some((action, path, field)) = &tree.edit {
+        let rel = path.strip_prefix(&tree.root).unwrap_or(path);
+        let label = format!("{}  /{}", action.label(), rel.display());
+        let line = Rect::new(body.x, y, body.w, 22.);
+        frame.text(
+            font_small.bold(),
+            (line.x, fonts.ui_baseline(line, fonts.ui_small)),
+            &label,
+            p.text,
+            body,
+        );
+        y += 24.;
+        if *action != Delete {
+            let input = Rect::new(body.x, y, body.w, 28.);
+            draw_text_field_single(
+                frame,
+                p,
+                fonts,
+                input,
+                field,
+                "输入名称",
+                state.focus == FocusTarget::HomeName,
+                state.ime_preedit,
+                body,
+            );
+            push_hit(out, input, body, HitTarget::HomeInput);
+            y += 32.;
+        }
+        for (dx, label, target) in [
+            (0., "取消", HitTarget::HomeCancel),
+            (78., action.label(), HitTarget::HomeApply),
+        ] {
+            let btn = Rect::new(body.x + dx, y, 74., 22.);
+            draw_bot_panel_pill(frame, p, fonts, btn, body, label, false, false, state.hover);
+            push_hit(out, btn, body, target);
+        }
+        y += 30.;
+    }
     if state.bot_panel.files.is_empty() {
         let empty = Rect::new(body.x, y, body.w, 34.0);
         frame.rect_clipped(empty, RADIUS_ROW, p.group_bg, body);
@@ -6832,9 +7036,10 @@ fn draw_bot_panel_files_tab(
     }
 
     for (title, group) in [
-        ("人设与记忆", crate::BotHomeFileGroup::Core),
-        ("专题记忆", crate::BotHomeFileGroup::Memory),
+        ("核心配置", crate::BotHomeFileGroup::Core),
+        ("记忆", crate::BotHomeFileGroup::Memory),
         ("技能", crate::BotHomeFileGroup::Skill),
+        ("其他文件", crate::BotHomeFileGroup::Other),
     ] {
         let entries: Vec<&crate::BotHomeFileEntry> = state
             .bot_panel
@@ -6856,15 +7061,62 @@ fn draw_bot_panel_files_tab(
                 if hovered { p.hover } else { p.group_bg },
                 body,
             );
-            let label = ellipsize(frame, &entry.title, fonts.ui_small, row.w - 16.0);
+            push_hit(out, row, body, HitTarget::OpenBotFile(entry.path.clone()));
+            let mut right = row.right() - 4.;
+            if hovered && !entry.managed {
+                for (action, label) in [
+                    (Delete, "删除"),
+                    (Rename, "改名"),
+                    (Folder, "+目录"),
+                    (File, "+文件"),
+                ] {
+                    if !entry.directory && matches!(action, Folder | File) {
+                        continue;
+                    }
+                    let w = frame.measure(font_small, label) + 8.;
+                    right -= w;
+                    let btn = Rect::new(right, y + 2., w, 22.);
+                    draw_bot_panel_pill(
+                        frame,
+                        p,
+                        fonts,
+                        btn,
+                        body,
+                        label,
+                        false,
+                        false,
+                        state.hover,
+                    );
+                    push_hit(
+                        out,
+                        btn,
+                        body,
+                        HitTarget::HomeEdit(action, entry.path.clone()),
+                    );
+                }
+            }
+            let x = row.x + 8. + (entry.depth.min(6) as f32) * 12.;
+            let prefix = if entry.expanded {
+                "▾ "
+            } else if entry.directory {
+                "▸ "
+            } else {
+                ""
+            };
+            let suffix = if entry.managed { " · 托管" } else { "" };
+            let label = ellipsize(
+                frame,
+                &format!("{prefix}{}{suffix}", entry.title),
+                fonts.ui_small,
+                (right - x - 4.).max(0.),
+            );
             frame.text(
                 font_small,
-                (row.x + 8.0, fonts.ui_baseline(row, fonts.ui_small)),
+                (x, fonts.ui_baseline(row, fonts.ui_small)),
                 &label,
                 if hovered { p.text } else { p.text_muted },
                 body,
             );
-            push_hit(out, row, body, HitTarget::OpenBotFile(entry.path.clone()));
             y = row.bottom() + 4.0;
         }
         y += 6.0;

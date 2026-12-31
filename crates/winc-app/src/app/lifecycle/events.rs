@@ -363,7 +363,18 @@ impl ApplicationHandler<UserEvent> for App {
         }
 
         if self.shell.is_some() {
+            let launch_files = std::mem::take(&mut self.shell_external.launch_files);
+            if !launch_files.is_empty() {
+                self.editor.set_all_locked(false);
+                self.set_focus(Focus::Editor);
+                self.with_shell(|shell, ctx| shell.on_external_files_opened(ctx, &launch_files));
+            }
             self.with_shell(|shell, ctx| shell.on_resumed(ctx));
+            if !launch_files.is_empty() {
+                self.refresh_shell_meta((self.layout.window.w, self.layout.window.h));
+                self.apply_shell_layout();
+                self.relayout();
+            }
         }
         window.request_redraw();
     }
@@ -452,8 +463,15 @@ impl App {
                 || self.git.log.refs_popover.is_some()
                 || self.overlays.color_picker.is_some();
             let shell_text_focused = self.shell_meta.ime_cursor.is_some();
+            let is_file_drop = matches!(
+                &event,
+                WindowEvent::HoveredFile(_)
+                    | WindowEvent::HoveredFileCancelled
+                    | WindowEvent::DroppedFile(_)
+            );
             let route_to_native = !capturing
                 && (has_native_overlay
+                    || is_file_drop
                     || (has_any_native
                         && match &event {
                             WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) => {
@@ -492,9 +510,10 @@ impl App {
                                 in_native_rect
                                     && !in_rect(self.shell_meta.mode_switch_rect, mx, my)
                             }
-                            WindowEvent::MouseWheel { .. } | WindowEvent::DroppedFile(_) => {
-                                in_native_rect
-                            }
+                            WindowEvent::MouseWheel { .. } => in_native_rect,
+                            WindowEvent::HoveredFile(_)
+                            | WindowEvent::HoveredFileCancelled
+                            | WindowEvent::DroppedFile(_) => true,
                             WindowEvent::MouseInput {
                                 state: ElementState::Released,
                                 ..
@@ -1112,6 +1131,23 @@ impl App {
                 crate::windows::FileDrag::Hovered => self.hover_file(),
                 crate::windows::FileDrag::Cancelled => self.end_file_hover(),
                 crate::windows::FileDrag::Dropped(paths) => {
+                    if self.shell.is_some() {
+                        let (x, y) = self.drop_point();
+                        let drop_on_composer = self
+                            .shell_meta
+                            .agent_rect
+                            .is_some_and(|r| r.contains(x, y))
+                            && self.agent_rects().composer.contains(x, y);
+                        let drop_on_special = matches!(
+                            self.drop_zone(x, y),
+                            DropZone::Tree(_) | DropZone::Terminal(_)
+                        ) || drop_on_composer;
+                        if !drop_on_special && paths.iter().all(|p| !self.is_folder(p)) {
+                            self.end_file_hover();
+                            self.enter_shell_external_workspace(&paths);
+                            return;
+                        }
+                    }
                     for path in &paths {
                         self.drop_file(path);
                     }

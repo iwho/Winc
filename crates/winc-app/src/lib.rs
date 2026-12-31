@@ -493,6 +493,17 @@ pub fn run_with_shell(options: Option<shell::ShellOptions>, factory: Option<shel
         // Agent 偏好（授权模式、模型、推理强度、各会话偏好等）；经典 Winc 窗口与最近目录
         // 写入在外壳模式下会被守卫跳过。
         app.store.state_path = state_path;
+        let launch_files: Vec<PathBuf> = args
+            .targets
+            .iter()
+            .filter(|t| !winc_backend::is_remote(&t.path) && !winc_backend::fs::is_dir(&t.path))
+            .map(|t| instance::absolute(&t.path))
+            .collect();
+        if !launch_files.is_empty() {
+            app.shell_external.active = true;
+            app.shell_external.parked_project_editor = Some(Editor::default());
+            app.shell_external.launch_files = launch_files;
+        }
     } else if args.one_off() {
         app.start_one_off(&args);
         app.open_diffs(&args.diffs);

@@ -467,7 +467,7 @@ impl Protocol {
         root: &Path,
     ) -> Result<(Value, Option<Reply>), Failure> {
         let (method, params, reply) = match cmd {
-            Command::NewSession => (
+            Command::NewSession | Command::NewBotSession(..) => (
                 "thread/start",
                 json!({"cwd": root, "approvalPolicy": "on-request", "approvalsReviewer": "user", "sandbox": "workspace-write"}),
                 Reply::Session,
@@ -510,6 +510,7 @@ impl Protocol {
                 session,
                 text,
                 context,
+                workspace_binding,
                 images,
                 model,
                 effort,
@@ -545,7 +546,12 @@ impl Protocol {
                     let sandbox = if permissions == PermissionMode::FullAccess {
                         json!({"type": "dangerFullAccess"})
                     } else {
-                        json!({"type": "workspaceWrite", "networkAccess": false})
+                        let mut policy = json!({"type": "workspaceWrite", "networkAccess": false});
+                        if let Some(home) = workspace_binding.and_then(|pair| crate::bound_home(root, pair))
+                        {
+                            policy["writableRoots"] = json!([home]);
+                        }
+                        policy
                     };
                     (approval, reviewer, sandbox, text)
                 };

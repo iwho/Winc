@@ -1146,6 +1146,8 @@ pub struct App {
     pub(crate) shell_title: Option<String>,
     /// 退出时是否跳过经典编辑器的现场写回。
     pub(crate) shell_skip_classic_restore: bool,
+    /// 外部文件临时项目编辑态（与普通项目工作树上下文隔离）。
+    pub(crate) shell_external: workspace::external::ShellExternalState,
 }
 
 impl App {
@@ -1408,6 +1410,13 @@ impl App {
         source: crate::shell::ShellFileOpenSource,
     ) {
         if self.shell.is_some() {
+            // 审阅区默认只读预览；从右侧功能区或外部文件打开进入编辑器时恢复可读写，均可在底部状态栏手动切换。
+            match source {
+                crate::shell::ShellFileOpenSource::Agent => self.editor.set_all_locked(true),
+                crate::shell::ShellFileOpenSource::Tools
+                | crate::shell::ShellFileOpenSource::External => self.editor.set_all_locked(false),
+            }
+            self.reset_blink();
             self.with_shell(|shell, ctx| shell.on_file_opened(ctx, source));
             self.refresh_shell_meta((self.layout.window.w, self.layout.window.h));
             self.apply_shell_layout();
@@ -1445,6 +1454,7 @@ impl App {
         }
         if (self.shell_meta.tools_shell_content
             || self.shell_meta.tools_terminal_content
+            || self.shell_meta.tools_agent_content
             || self.shell_meta.tools_rect.is_none())
             && matches!(
                 self.focus,
@@ -1529,7 +1539,10 @@ impl App {
                 tools.w,
                 (tools.bottom() - self.layout.sidebar_header.bottom()).max(0.0),
             );
-            if self.shell_meta.tools_shell_content || self.shell_meta.tools_terminal_content {
+            if self.shell_meta.tools_shell_content
+                || self.shell_meta.tools_terminal_content
+                || self.shell_meta.tools_agent_content
+            {
                 self.layout.sidebar_header = Rect::default();
                 self.layout.tree = Rect::default();
                 self.hits.project = Rect::default();
@@ -1543,6 +1556,11 @@ impl App {
                 self.panels.tree.overflow = None;
                 self.panels.global.overflow = None;
                 self.git.commit.overflow = None;
+                if !self.shell_meta.tools_agent_content {
+                    self.panels.sidebar.agent_events.clear_hits();
+                }
+            } else {
+                self.panels.sidebar.agent_events.clear_hits();
             }
         } else {
             self.layout.sidebar = Rect::default();
@@ -1759,7 +1777,9 @@ impl App {
             }
         }
         if let Some((path, source)) = actions.open_file {
-            if winc_backend::fs::is_file(&path) {
+            if matches!(source, crate::shell::ShellFileOpenSource::External) {
+                self.enter_shell_external_workspace(&[path]);
+            } else if winc_backend::fs::is_file(&path) {
                 self.open_path(&path);
                 self.notify_shell_file_opened(source);
             } else {
@@ -1768,6 +1788,9 @@ impl App {
                     format!("文件不存在或无法打开：{}", path.display()),
                 );
             }
+        }
+        if let Some(action) = actions.external_action {
+            self.run_shell_external_action(action);
         }
         for notice in actions.notices {
             self.notify(NoticeKind::Info, notice);

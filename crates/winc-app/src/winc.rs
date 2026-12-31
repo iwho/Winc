@@ -1263,6 +1263,11 @@ impl Winc {
             .as_deref()
             .filter(|file| !winc_backend::is_remote(file));
         if let (None, Some(file)) = (&folder, local) {
+            if self.windows.iter().any(|slot| slot.app.shell.is_some())
+                && let Some(key) = self.local_window()
+            {
+                return Ok(key);
+            }
             let inside = self.shared.window_containing(file);
             let apart = self
                 .windows

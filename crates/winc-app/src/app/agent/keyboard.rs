@@ -104,6 +104,24 @@ impl App {
                 self.request_redraw();
             }
         } else if self.ime.field_preedit.is_empty()
+            && !cmd
+            && !self.pointer.modifiers.shift_key()
+            && !self.pointer.modifiers.alt_key()
+            && event.logical_key == Key::Named(NamedKey::ArrowUp)
+            && self.agent.as_ref().is_some_and(|panel| {
+                !panel.history_field_focused()
+                    && !panel.elicitation_field_focused()
+                    && panel.field.text().is_empty()
+            })
+        {
+            if let Some(panel) = &mut self.agent
+                && panel.recall_latest_input()
+            {
+                self.composer_changed();
+                self.reset_blink();
+                self.request_redraw();
+            }
+        } else if self.ime.field_preedit.is_empty()
             && self.pointer.modifiers.alt_key()
             && matches!(
                 event.logical_key,
@@ -122,5 +140,68 @@ impl App {
         } else {
             self.on_key_field(event, base, cmd);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app::agent::{Conversation, Panel};
+    use winc_agent::{Item, ItemKind, Session, TurnKey};
+
+    #[test]
+    fn arrow_up_recalls_latest_message_only_when_composer_is_empty() {
+        let mut panel = Panel::new();
+        let mut conv = Conversation::new(Session {
+            id: "s1".into(),
+            cwd: std::path::PathBuf::from("/project"),
+            title: String::new(),
+            model: None,
+            effort: None,
+            updated_at: None,
+        });
+        conv.transcript
+            .cards
+            .push_back(crate::app::agent::Card::new(
+                TurnKey {
+                    session: "s1".into(),
+                    turn: "t1".into(),
+                },
+                Item {
+                    id: "u1".into(),
+                    kind: ItemKind::User,
+                    text: "first historical prompt".into(),
+                    output: String::new(),
+                    files: Vec::new(),
+                    file_stats: Vec::new(),
+                    status: String::new(),
+                    cwd: None,
+                    exit_code: None,
+                    duration_ms: None,
+                },
+                true,
+            ));
+        panel.conversations.insert("s1".into(), conv);
+        panel.selected = Some("s1".into());
+
+        // 输入框为空时，即使本进程还没发过消息，也能回填转录中最新一条用户消息。
+        assert!(panel.recall_latest_input());
+        assert_eq!(panel.field.text(), "first historical prompt");
+        assert_eq!(panel.field.caret(), panel.field.text().len());
+
+        // 输入框非空时，不覆盖现有草稿。
+        panel.field.set_text("draft in progress");
+        assert!(!panel.recall_latest_input());
+        assert_eq!(panel.field.text(), "draft in progress");
+
+        // 有更新的 submitted 消息时，清空后按上优先回填最新一条。
+        panel.conversations.get_mut("s1").unwrap().last_submission =
+            Some(crate::app::agent::QueuedMessage {
+                text: "latest submitted prompt".into(),
+                attachments: Vec::new(),
+                images: Vec::new(),
+            });
+        panel.field.set_text("");
+        assert!(panel.recall_latest_input());
+        assert_eq!(panel.field.text(), "latest submitted prompt");
     }
 }

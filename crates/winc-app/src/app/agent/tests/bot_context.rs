@@ -149,12 +149,14 @@ fn inline_at_bot_mention_injects_role_context_and_ignores_emails() {
     let (mut panel, commands) = setup_panel(Backend::Codex);
     panel.bot_mentions = vec![
         crate::shell::ShellBotMention {
+            workspace_binding: None,
             id: "bot-review".into(),
             name: "评审".into(),
             description: "代码评审".into(),
             context: "# 评审\n先看边界条件。".into(),
         },
         crate::shell::ShellBotMention {
+            workspace_binding: None,
             id: "bot-sec".into(),
             name: "安全".into(),
             description: "安全检查".into(),

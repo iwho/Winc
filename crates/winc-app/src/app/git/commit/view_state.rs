@@ -2,11 +2,14 @@
 
 use super::*;
 
+/// 宿主右栏左侧工具组末段右边到右侧独立「智能体」图标左边的间距（2px 轨道边 + 6px 间隔 + 2px 轨道边）。
+pub(crate) const SHELL_AGENT_TAB_OFFSET: f32 = 10.0;
+
 impl App {
     /// 当前能用的侧栏视图：文件、搜索，Git 模块开着且目录在仓库里时再加提交。
     pub(crate) fn sidebar_views(&self) -> Vec<winc_layout::SidebarView> {
         let mut views = winc_layout::BASE_VIEWS.to_vec();
-        if self.git.root.is_some() && !self.shell_meta.tools_bot_context {
+        if self.git.root.is_some() {
             views.push(winc_layout::SidebarView::Commit);
         }
         views
@@ -18,9 +21,7 @@ impl App {
     pub(crate) fn sidebar_tabs(&self) -> Vec<(Rect, winc_layout::SidebarView)> {
         use winc_layout::SidebarView;
         let mut views = self.sidebar_views();
-        if !views.contains(&SidebarView::Commit)
-            && !self.shell_meta.tools_bot_context
-            && self.view_tab_share(SidebarView::Commit) > 0.0
+        if !views.contains(&SidebarView::Commit) && self.view_tab_share(SidebarView::Commit) > 0.0
         {
             views.push(SidebarView::Commit);
         }
@@ -35,17 +36,11 @@ impl App {
             let right = self
                 .shell_tools_collapse_rect()
                 .map_or(self.layout.sidebar.right(), |r| r.x - 4.0);
-            let extra = if self.shell_meta.tools_bot_context {
-                winc_layout::SEGMENT_W
-            } else {
-                0.0
-            };
+            // 左侧分组（文件、搜索、Git）与右侧独立的「智能体」图标之间留出独立间距。
+            let extra = winc_layout::SEGMENT_W;
             let full = tabs.iter().map(|(r, _)| r.w).sum::<f32>() + extra;
-            let gaps = if self.shell_meta.tools_bot_context {
-                tabs.len() as f32
-            } else {
-                tabs.len().saturating_sub(1) as f32
-            } * winc_layout::SEGMENT_SPACING;
+            let gaps = tabs.len().saturating_sub(1) as f32 * winc_layout::SEGMENT_SPACING
+                + SHELL_AGENT_TAB_OFFSET;
             let scale = ((right - left - gaps).max(0.0) / full.max(1.0)).min(1.0);
             let mut x = left;
             for (rect, _) in &mut tabs {
@@ -57,14 +52,13 @@ impl App {
         tabs
     }
 
-    /// 宿主专用 Bot 标签，位于经典标签轨道右侧并避开关闭按钮。
+    /// 宿主右栏独立的「智能体」图标按钮，位于左侧工具组轨道右侧并避开关闭按钮。
+    ///
+    /// Bots 模式下打开 Bot 面板，工作区模式下打开智能体事件流面板。
     pub(crate) fn shell_bot_tab_rect(&self) -> Option<Rect> {
         self.shell.as_ref()?;
-        if !self.shell_meta.tools_bot_context {
-            return None;
-        }
         let (last, _) = self.sidebar_tabs().last().copied()?;
-        let x = last.right() + winc_layout::SEGMENT_SPACING;
+        let x = last.right() + SHELL_AGENT_TAB_OFFSET;
         let right = self.shell_tools_collapse_rect()?.x - 4.0;
         let width = self.sidebar_tabs().first()?.0.w;
         (width >= 12.0 && x + width <= right + 0.01).then(|| Rect::new(x, last.y, width, last.h))
@@ -131,7 +125,7 @@ impl App {
     pub(crate) fn commit_shown(&self) -> bool {
         !self.shell_meta.tools_shell_content
             && !self.shell_meta.tools_terminal_content
-            && !self.shell_meta.tools_bot_context
+            && !self.shell_meta.tools_agent_content
             && self.panels.sidebar.view == winc_layout::SidebarView::Commit
             && self.layout.sidebar.right() > 0.0
     }

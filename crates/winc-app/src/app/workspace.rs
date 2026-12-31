@@ -10,6 +10,7 @@
 
 use super::*;
 
+pub(crate) mod agent_events;
 pub(super) mod background_save;
 pub(super) mod compare;
 mod copy_prompt;
@@ -17,6 +18,7 @@ pub(crate) use copy_prompt::PromptCopyError;
 pub(crate) mod aux_tabs;
 pub(super) mod copying;
 pub(super) mod exclude;
+pub(crate) mod external;
 pub(super) mod file_drop;
 pub(super) mod file_work;
 pub(super) mod files;
@@ -63,6 +65,8 @@ pub struct Sidebar {
     pub(crate) project_open: bool,
     /// 已打开项目列表展开、收起的过渡：起点的列表高度与时钟；不在过渡中时为 `None`。
     pub(crate) project_motion: Option<(f32, crate::app::animation::Clock)>,
+    /// 工作区右栏「智能体」事件流面板的界面状态。
+    pub(crate) agent_events: agent_events::AgentEventsState,
 }
 
 impl Default for Sidebar {
@@ -76,6 +80,7 @@ impl Default for Sidebar {
             project_scroll: 0.0,
             project_open: true,
             project_motion: None,
+            agent_events: agent_events::AgentEventsState::default(),
         }
     }
 }

@@ -718,6 +718,9 @@ impl App {
         backend_key: Option<&str>,
         system_prompt: Option<String>,
     ) {
+        if self.shell_external.active {
+            self.leave_shell_external_workspace(false);
+        }
         if !self.agent_enabled() {
             return;
         }
@@ -1406,6 +1409,9 @@ impl App {
     ) {
         self.choose_agent_backend(backend);
         if let Some(panel) = &mut self.agent {
+            if bot_id.is_some() && let Some(shell) = self.shell.as_ref() {
+                panel.bot_mentions = shell.bot_mentions();
+            }
             // 每个后端只有一个新建请求槽，不能用下一次点击覆盖在途会话的归属与提示词。
             if panel.opening.is_some_and(|opening| opening.is_new) || panel.pending_new_session {
                 return;

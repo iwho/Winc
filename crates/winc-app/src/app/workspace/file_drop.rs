@@ -165,7 +165,7 @@ impl App {
     ///
     /// 系统在拖动期间不发送鼠标移动事件，需要向系统查询；查不到时（测试中没有窗口）使用最后一次
     /// 鼠标移动的位置。Wayland 上 winit 不传递拖入的文件，不会走到这里。
-    fn drop_point(&self) -> (f32, f32) {
+    pub(in crate::app) fn drop_point(&self) -> (f32, f32) {
         #[cfg(target_os = "macos")]
         let query = crate::macos::mouse_location;
         #[cfg(windows)]
@@ -189,7 +189,36 @@ impl App {
     /// 处理在 (`x`, `y`) 处放下的外部文件或目录 `path`，按 [`Self::drop_zone`] 的结果选择处理方式。
     ///
     /// 可以加为附加目录的目录先按设置询问或添加（见 [`App::drop_folder`]）。
+    /// 在外壳模式（如 `winc-ade`）下，拖入窗口的外部文件（除非落在文件树、终端或 Agent 输入框）
+    /// 将进入纯编辑器模式并归入临时项目工作区。
     pub(in crate::app) fn drop_file_at(&mut self, path: &Path, x: f32, y: f32) {
+        if self.shell.is_some() && !self.is_folder(path) {
+            match self.drop_zone(x, y) {
+                DropZone::Tree(dir) => {
+                    self.drop_folder(path, Some(dir));
+                    return;
+                }
+                DropZone::Terminal(group) => {
+                    self.drop_path_on_terminal(group, path);
+                    return;
+                }
+                DropZone::Agent
+                    if self
+                        .shell_meta
+                        .agent_rect
+                        .is_some_and(|r| r.contains(x, y))
+                        && self.agent_rects().composer.contains(x, y) =>
+                {
+                    self.focus_agent_pane_at(x, y);
+                    self.agent_drop_file(path);
+                    return;
+                }
+                _ => {
+                    self.enter_shell_external_workspace(&[path.to_path_buf()]);
+                    return;
+                }
+            }
+        }
         let into = match self.drop_zone(x, y) {
             DropZone::Tree(dir) => Some(dir),
             DropZone::Terminal(group) => {

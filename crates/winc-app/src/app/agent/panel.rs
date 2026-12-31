@@ -669,6 +669,7 @@ pub(crate) enum WorktreeAgentState {
 pub(crate) struct PanelRects {
     pub(crate) body: Rect,
     pub(crate) divider: Rect,
+    pub(crate) composer: Rect,
 }
 
 pub(crate) enum WorktreeOutcome {
@@ -2012,9 +2013,13 @@ impl Panel {
 
     pub(crate) fn new_conversation(&mut self, send: bool) {
         self.auto_resume_request = None;
+        let command = self.pending_bot_id.as_ref()
+            .and_then(|id| self.bot_mentions.iter().find(|bot| &bot.id == id))
+            .and_then(|bot| bot.workspace_binding.clone())
+            .map_or(Command::NewSession, |(project, home)| Command::NewBotSession(project, home));
         if self.connection == Connection::Ready
             && self.opening.is_none()
-            && let Some(id) = self.submit(Command::NewSession)
+            && let Some(id) = self.submit(command)
         {
             self.opening = Some(Opening {
                 request: id,
@@ -2033,6 +2038,37 @@ impl Panel {
     pub(crate) fn editing_queue(&self) -> bool {
         self.current()
             .is_some_and(|session| session.editing.is_some())
+    }
+
+    /// 返回当前会话最近一次提交的非空用户消息（优先取 `last_submission`，否则回退到转录中的最后一条用户消息）。
+    fn latest_user_message(&self) -> Option<&str> {
+        let session = self.current()?;
+        session
+            .last_submission
+            .as_ref()
+            .map(|msg| msg.text.trim())
+            .filter(|text| !text.is_empty())
+            .or_else(|| {
+                session
+                    .transcript
+                    .cards
+                    .iter()
+                    .rev()
+                    .filter(|card| card.item.kind == ItemKind::User)
+                    .map(|card| card.item.text.trim())
+                    .find(|text| !text.is_empty())
+            })
+    }
+
+    /// 输入框为空时，填入最新一次输入的消息（并把光标移到末尾）。
+    pub(crate) fn recall_latest_input(&mut self) -> bool {
+        if !self.field.text().is_empty() {
+            return false;
+        }
+        if let Some(latest) = self.latest_user_message().map(str::to_owned) {
+            self.field.remember_text(&latest);
+        }
+        self.field.recall(true)
     }
 
     pub(crate) fn draft_message(&self) -> QueuedMessage {
@@ -2166,6 +2202,9 @@ impl Panel {
             Command::Send {
                 session: session_id.to_owned(),
                 text: prompt,
+                workspace_binding: session.bot_id.as_ref().and_then(|id| {
+                    self.bot_mentions.iter().find(|bot| &bot.id == id)?.workspace_binding.clone()
+                }),
                 context,
                 images,
                 model: self.model_for(Some(session)).map(|model| model.id.clone()),
@@ -2258,6 +2297,7 @@ impl Panel {
                 session: session.session.id.clone(),
                 text: "/compact".into(),
                 context: None,
+                workspace_binding: None,
                 images: Vec::new(),
                 model: None,
                 effort: None,
@@ -2275,12 +2315,14 @@ impl Panel {
         let Some(id) = self.submit(command) else {
             return Err(submission);
         };
+        let submitted = submission.text.trim().to_owned();
+        let queued = submission.queued;
         submission.id = id;
         let session = self
             .conversations
             .get_mut(session_id)
             .expect("sending session");
-        if !submission.queued {
+        if !queued {
             session.flush_stream();
             session.transcript.reset_follow_state();
             if !submission.steer {
@@ -2294,8 +2336,11 @@ impl Panel {
             session.stop_requested_at = None;
             session.system_prompt_sent = true;
         }
-        let show_chat = !submission.queued && self.selected.as_deref() == Some(session_id);
+        let show_chat = !queued && self.selected.as_deref() == Some(session_id);
         session.send_request = Some(submission);
+        if !queued && !submitted.is_empty() {
+            self.field.remember_text(&submitted);
+        }
         if show_chat {
             self.show_tab(Tab::Chat);
         }

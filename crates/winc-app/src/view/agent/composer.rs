@@ -107,6 +107,7 @@ pub(super) fn draw_composer(
     let composer_h =
         input_h + BUTTON_SMALL + 2.0 * composer_pad_y + SIDEBAR_LIST_GAP + context_h + images_h;
     let composer = Rect::new(body.x, body.bottom() - composer_h, body.w, composer_h);
+    panel.rects.composer = composer;
     let footer = Rect::new(
         composer.x + composer_pad,
         composer.bottom() - BUTTON_SMALL - composer_pad_y,

@@ -28,6 +28,7 @@ winc
 | 编辑命令 | `crates/winc-editor/src/editing/command.rs` | 同目录测试 |
 | 项目搜索 | `crates/winc-editor/src/workspace/project_search.rs` | `crates/winc-search/src` |
 | 文件选择器与项目索引 | `crates/winc-editor/src/workspace/picker.rs` | `crates/winc-app/src/app/workspace` |
+| ADE Bot 代码库绑定 | `winc-ade-app` 的 `workspace_dir` 决定会话工作目录，未绑定时使用 Bot Home。人设、记忆由 `winc-ade-runtime/src/bot_home.rs` 加载。支持附加目录的 ACP 客户端在新建会话时接收 Home。Codex 仅在绑定目录匹配的 Bot 工作区写入模式下追加 Home 写权限。 | `crates/winc-agent/src/protocol/tests.rs` |
 | Agent 顶部的工作区 / Git worktree 切换 | `crates/winc-app/src/app/workspace/worktree.rs`、`crates/winc-app/src/view/agent/workspaces.rs` | `crates/winc-app/src/app/snapshot/workspace/worktrees.rs` |
 | 实验工作区的来源、合回、丢弃 | `crates/winc-editor/src/git/worktree/experiment.rs`、`crates/winc-app/src/app/git/experiment.rs` | `crates/winc-editor/src/git/worktree/tests.rs`、`crates/winc-app/src/app/snapshot/workspace/worktrees.rs` |
 | 文件树下方的已打开项目与跨窗口切换 | `crates/winc-app/src/app/workspace/project_windows.rs`、`crates/winc-app/src/winc.rs` | `crates/winc-app/src/app/snapshot/windows.rs` |

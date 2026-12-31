@@ -68,6 +68,9 @@ pub enum RightPaneMode {
     BotPanel,
     /// Native terminal in the shared right sidebar.
     Terminal,
+    /// 外部文件临时项目模式（拖入或右键打开外部文件）：
+    /// 隐藏主工作区 Agent 与右侧工具栏，临时文件编辑器占据整个主工作区。
+    ExternalEditor,
 }
 
 /// Bot 右边栏当前激活的页签。
@@ -101,6 +104,8 @@ pub enum MainView {
 /// 当前键盘焦点所在的输入框。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FocusTarget {
+    /// Bot 文件名输入框。
+    HomeName,
     /// 无文本输入焦点。
     #[default]
     None,
@@ -213,6 +218,8 @@ pub enum HitTarget {
     PickBotBackend(Backend),
     /// 为新建 Bot 选择可选工作目录。
     PickBotFolder,
+    /// 解除代码库绑定。
+    ClearBotFolder,
     /// 切换 Bot 的独立记忆开关（`MEMORY.md` / `memory/*.md`）。
     ToggleBotMemory,
     /// 确认创建 Bot 并持久化。
@@ -411,12 +418,36 @@ pub enum HitTarget {
     JumpBotItemWorktree(PathBuf),
     /// 在 `Files` 页签内打开指定文件的只读预览。
     OpenBotFile(PathBuf),
+    /// 开始文件或目录操作。
+    HomeEdit(crate::HomeAction, PathBuf),
+    /// 确认文件操作。
+    HomeApply,
+    /// 取消文件操作。
+    HomeCancel,
+    /// 聚焦文件名输入框。
+    HomeInput,
+    /// 刷新 Bot Home。
+    HomeRefresh,
+    /// 在编辑器打开文件。
+    HomeEditor(PathBuf),
     /// 关闭文件只读预览，返回 Bot Home 文件列表。
     CloseBotFilePreview,
     /// 取消处于 `queued` / `running` 状态的派工。
     CancelDispatch(String),
     /// 重试处于 `failed` 状态的派工。
     RetryDispatch(String),
+
+    // 临时项目（外部文件）
+    /// 激活临时外部文件项目（切入纯编辑器模式）。
+    SelectExternalWorkspace,
+    /// 展开或折叠左侧导航中的临时项目列表。
+    ToggleExternalWorkspace,
+    /// 在临时外部文件项目中切换打开指定文件。
+    OpenExternalFile(PathBuf),
+    /// 关闭临时外部文件项目中的单个文件。
+    CloseExternalFile(PathBuf),
+    /// 关闭整个临时外部文件项目（未保存文件将由宿主弹窗确认）。
+    CloseExternalWorkspace,
 }
 
 /// 一条带屏幕矩形的命中区域（后注册的项优先级更高）。
@@ -596,6 +627,13 @@ impl AdeLayout {
                     )
                 }
             }
+            RightPaneMode::ExternalEditor => (
+                Rect::default(),
+                false,
+                Some(Rect::new(rest_x, top, rest_w, card_h)),
+                None,
+                None,
+            ),
             RightPaneMode::Tools | RightPaneMode::BotPanel | RightPaneMode::Terminal => {
                 if right_open && can_split {
                     let main_w = (rest_w - ISLAND_GAP - side_w).max(0.0);

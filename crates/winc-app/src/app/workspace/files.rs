@@ -1072,7 +1072,7 @@ impl App {
     }
 
     /// 开启「自动保存」时，在切换离开之前保存当前文档。
-    fn auto_save_active(&mut self) {
+    pub(super) fn auto_save_active(&mut self) {
         if let Some(id) = self.active_save_document() {
             self.auto_save(&[id]);
         }
