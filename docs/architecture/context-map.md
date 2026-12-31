@@ -168,5 +168,7 @@ Unix 秒选择原文，核对差异后复制回 MEMORY.md。主题文件保持�
 
 ### ADE Bots 交付
 
-- 架构师用 plan 提交方案，确认后查收实施 task。派工指定 --from-bot 和 --base 本地目标分支。派工完成后，发起架构师核对 worktree、branch、完整提交与测试。低风险同一 Bot 给自己建 task 自审，中高风险或范围超限则给不同的独立审查 Bot 建 review。均须指定派工 worktree 与 branch，审查通过用 done --verdict pass，备注文件写 JSON，sha 为完整提交，risk 为 low/medium/high/unknown，build 和 tests 为 true，evidence 写审查与测试依据。回执只生成 merge 提案。桌面交付总览查看变更并核实验收，低风险按设置自动合入，其余须核实独立审查并人工确认合入。失败查收跟进任务，从总览重试。
-- 桌面是信任入口。仅在信任项目代码、允许执行 Cargo 后验收。ade-delivery.json 在本地保存派工、会话、任务版本和完整提案绑定，须隔离 Worker 对桌面状态目录的写权限。验证前后检查干净工作树和 SHA。自动范围限最多八个文档、样式、翻译或 tests 下 Rust 文件，仅快进。推送默认关闭，开启后仅推复测通过的提交到 origin。重新进入总览核对外部合入。
+- 架构师用 plan 提交方案，确认后查收实施 task。派工指定 --from-bot 和 --base 本地目标分支。派工完成后，发起架构师核对 worktree、branch、完整提交与测试。低风险同一 Bot 给自己建 task 自审，中高风险或范围超限则给不同的独立审查 Bot 建 review。均须指定派工 worktree 与 branch，审查通过用 done --verdict pass，备注文件写 JSON，sha 为完整提交，risk 为 low/medium/high/unknown，build 和 tests 为 true，evidence 写审查与测试依据。回执只生成 merge 提案。中高风险和超范围变更必须由不同 Bot 独立审查，桌面人工授权 Cargo 验收并确认合入。
+- 桌面 on_wake / on_resumed 刷新快照后串行扫描。开启低风险自动合入时，项目根目录必须已登记且与派工架构师的 workspace_dir 完全一致。只给可信仓库配置此关联，保护好本机 Git 配置、项目登记、Bot 绑定和 ade-delivery.json，禁止 Worker 写入这些信任数据。
+- 无点击路径要求已完成派工、非空会话、对应自审回执与开放提案完全匹配。检查 Git 登记、共同 git common-dir、两端分支和干净状态。以目标缓存 SHA（如有）和锁内 HEAD 为基线，源必须保持验收 SHA。仅允许新增或修改最多八个普通非执行 UTF-8 文件，每个最多 256 KiB，范围为 README.md 和 docs/ 下的 .md，路径仅允许 ASCII 字母、数字、点、下划线和连字符，不允许隐藏路径。脚本、Rust 测试、符号链接和二进制内容不进入自动流程。
+- 后台检查 Git 对象、文件模式和 diff --check，按完整 SHA 仅快进，合入后强制静态复测，复核工作树与提交。不会运行 Cargo、项目测试或 Git 钩子。自动推送默认关闭，显式开启才在复测通过后推送该 SHA 到 origin。执行前持久化中断标记，失败留在总览并尝试创建跟进任务，重启不自动重试。人工重试前核对工作树及代码可信性，桌面人工验收和复测可执行 Cargo。

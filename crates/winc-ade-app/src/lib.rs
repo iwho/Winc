@@ -1892,7 +1892,7 @@ impl WincAdeShell {
                                 .iter()
                                 .find(|i| i.id == *id && i.kind == BotItemKind::Merge)
                         {
-                            let _ = self.runtime.send(RuntimeCommand::CreateBotItem(
+                            if let Err(e) = self.runtime.send(RuntimeCommand::CreateBotItem(
                                 winc_ade_runtime::BotItemRequest {
                                     from_bot: i.from_bot.clone(),
                                     to_bot: i.to_bot.clone(),
@@ -1902,7 +1902,10 @@ impl WincAdeShell {
                                     title: format!("架构师跟进交付失败 {id}"),
                                     note: progress.error.clone(),
                                 },
-                            ));
+                            )) {
+                                self.runtime_notices
+                                    .push(format!("创建跟进任务失败 {id} {e}"));
+                            }
                         }
                     }
                     self.ledger = l;
@@ -1918,30 +1921,8 @@ impl WincAdeShell {
                 _ => {}
             }
         }
-        if self.delivery_rx.is_none()
-            && (self.ledger.settings.0[0] || self.ledger.settings.0[3])
-            && self.ledger_path.is_some()
-            && let Some(i) = self.snapshot.items.iter().find(|i| {
-                i.kind == BotItemKind::Merge
-                    && !self
-                        .ledger
-                        .entries
-                        .get(&i.id)
-                        .is_some_and(|p| p.pushed && p.tested)
-                    && !self.auto_checked.contains(&i.id)
-                    && i.id
-                        .strip_prefix("item-")
-                        .is_some_and(|v| v.parse::<u64>().is_ok())
-                    && self.ledger.accepted.contains_key(&i.id)
-            })
-        {
-            self.auto_checked.insert(i.id.clone());
-            self.handle_hit(HitTarget::Deliver(i.id.clone(), i.version, None), ctx);
-        }
         let events = self.runtime.drain_events();
-        if events.is_empty() {
-            return (false, std::mem::take(&mut self.runtime_notices));
-        }
+
         let mut redraw = false;
         let mut notices = std::mem::take(&mut self.runtime_notices);
         let mut refreshed = BTreeSet::new();
@@ -2134,7 +2115,53 @@ impl WincAdeShell {
                 }
             }
         }
+        self.schedule_delivery(ctx);
         (redraw, notices)
+    }
+
+    fn schedule_delivery(&mut self, ctx: &mut HostContext<'_>) {
+        if self.delivery_rx.is_some() || self.ledger_path.is_none() {
+            return;
+        }
+        for i in &self.snapshot.items {
+            if i.kind != BotItemKind::Merge
+                || !i
+                    .id
+                    .strip_prefix("item-")
+                    .is_some_and(|n| n.parse::<u64>().is_ok())
+                || self.auto_checked.contains(&i.id)
+            {
+                continue;
+            }
+            let Some(t) = Ticket::read(i) else { continue };
+            if !self.snapshot.projects.iter().any(|p| p.root == t.repo) {
+                continue;
+            }
+            let Some(binding) = t.binding(i, &self.snapshot) else {
+                continue;
+            };
+            let auto = self.ledger.settings.0[0]
+                && i.from_bot == i.to_bot
+                && t.proof.risk == "low"
+                && !self.ledger.entries.contains_key(&i.id)
+                && self
+                    .snapshot
+                    .bots
+                    .iter()
+                    .any(|b| b.id == i.from_bot && b.workspace_dir.as_ref() == Some(&t.repo));
+            let observe = self.ledger.settings.0[3]
+                && self.ledger.accepted.get(&i.id) == Some(&binding)
+                && self
+                    .ledger
+                    .entries
+                    .get(&i.id)
+                    .is_none_or(|p| p.error.is_empty() && !p.pushed);
+            if auto || observe {
+                self.auto_checked.insert(i.id.clone());
+                self.start_delivery(i.id.clone(), i.version, None, false, ctx);
+                return;
+            }
+        }
     }
 
     fn start_delivery(
@@ -2159,6 +2186,12 @@ impl WincAdeShell {
                 ctx.actions.notices.push("派工或审查记录不匹配".into());
                 return;
             };
+            let expected_base = self
+                .snapshot
+                .worktrees
+                .get(&ticket.repo)
+                .and_then(|trees| trees.iter().find(|t| t.path == ticket.repo))
+                .and_then(|t| t.oid.clone());
             let wt = i.worktree.clone().unwrap();
             let independent = i.from_bot != i.to_bot;
             if ![&i.from_bot, &i.to_bot]
@@ -2170,7 +2203,17 @@ impl WincAdeShell {
                     .push("请核对派工架构师与审查 Bot 身份".into());
                 return;
             }
-            if !accept && self.ledger.accepted.get(&id) != Some(&binding) {
+            let passive =
+                !accept
+                    && push.is_none()
+                    && !independent
+                    && self.ledger.settings.0[0]
+                    && ticket.proof.risk == "low"
+                    && !self.ledger.entries.contains_key(&id)
+                    && self.snapshot.bots.iter().any(|b| {
+                        b.id == i.from_bot && b.workspace_dir.as_ref() == Some(&ticket.repo)
+                    });
+            if !accept && !passive && self.ledger.accepted.get(&id) != Some(&binding) {
                 ctx.actions.notices.push("请先完成桌面验收".into());
                 return;
             }
@@ -2196,6 +2239,31 @@ impl WincAdeShell {
                     wake.wake();
                     return;
                 }
+                if passive {
+                    ledger.entries.entry(id.clone()).or_default().error = "执行中或上次中断".into();
+                    let result = ledger.save(&path).and_then(|()| {
+                        ticket.deliver_passive(
+                            &wt,
+                            &mut ledger,
+                            &path,
+                            &id,
+                            binding,
+                            expected_base.as_deref(),
+                        )
+                    });
+                    let error = result.err().unwrap_or_default();
+                    ledger.entries.entry(id).or_default().error = error.clone();
+                    let msg = ledger.save(&path).err().unwrap_or_else(|| {
+                        if error.is_empty() {
+                            "静态验收、合入与复测完成".into()
+                        } else {
+                            format!("交付失败 {error}")
+                        }
+                    });
+                    let _ = tx.send((ledger, msg));
+                    wake.wake();
+                    return;
+                }
                 if push.is_none() && settings.0[3] {
                     let mut observed = ledger.entries.get(&id).cloned().unwrap_or_default();
                     if ticket.reconcile(&mut observed).is_ok() && observed.merged {
@@ -2212,15 +2280,11 @@ impl WincAdeShell {
                         return;
                     }
                 }
-                if push.is_none()
-                    && (ledger.entries.contains_key(&id)
-                        || !matches!(ticket.automatic(&settings), Ok(true)))
-                {
+                let Some(push) = push else {
                     let _ = tx.send((ledger, "需要人工确认".into()));
                     wake.wake();
                     return;
-                }
-                let push = push.unwrap_or(settings.0[1]);
+                };
                 let mut progress = ledger.entries.get(&id).cloned().unwrap_or_default();
                 progress.error = "执行中或上次中断".into();
                 let settings = ledger.settings.clone();
@@ -3068,6 +3132,7 @@ impl WincAdeShell {
                         Ok(()) => {
                             self.ledger = next;
                             self.auto_checked.clear();
+                            self.schedule_delivery(ctx);
                         }
                         Err(e) => ctx.actions.notices.push(e),
                     }
@@ -7713,10 +7778,16 @@ mod tests {
         exercise_delivery("high");
     }
 
-    fn exercise_delivery(risk: &str) {
+    #[test]
+    fn delivery_tick_rejects_rust_tests_once() {
+        exercise_delivery("script");
+    }
+
+    fn exercise_delivery(sample: &str) {
+        let risk = if sample == "script" { "low" } else { sample };
         let mut shell = sync_test_shell();
         let dir = std::env::temp_dir().join(format!(
-            "ade-fixture-{risk}-{}-{}",
+            "ade-fixture-{sample}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -7770,6 +7841,15 @@ mod tests {
         git(&["switch", "-c", "topic"]);
         std::fs::write(repo.join("README.md"), "change").unwrap();
         git(&["add", "."]);
+        if sample == "script" {
+            std::fs::create_dir(repo.join("tests")).unwrap();
+            std::fs::write(
+                repo.join("tests/probe.rs"),
+                r#"compile_error!("must never run");"#,
+            )
+            .unwrap();
+            git(&["add", "."]);
+        }
         git(&["commit", "-m", "docs"]);
         let sha = git(&["rev-parse", "HEAD"]);
         git(&["switch", "base"]);
@@ -7856,7 +7936,7 @@ mod tests {
             let until = Instant::now() + Duration::from_secs(60);
             loop {
                 shell_action(shell, |s, ctx| {
-                    s.pump_runtime(ctx);
+                    s.on_wake(ctx);
                 });
                 if shell.delivery_rx.is_none() {
                     break;
@@ -7865,18 +7945,49 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
         };
-        hit_action(&mut shell, HitTarget::DeliveryDiff("item-1".into()));
-        assert!(shell.diff_open && shell.right_mode == RightPaneMode::Tools);
-        assert_eq!(shell.selected_worktree.as_ref(), Some(&wt));
-        drain(&mut shell);
-        hit_action(
-            &mut shell,
-            HitTarget::Deliver("item-1".into(), 1, Some(false)),
-        );
-        assert!(shell.delivery_rx.is_none());
-        assert_ne!(git(&["rev-parse", "HEAD"]), sha);
-        hit_action(&mut shell, HitTarget::AcceptDelivery("item-1".into(), 1));
-        drain(&mut shell);
+        if risk == "low" {
+            drain(&mut shell);
+            assert!(shell.ledger.entries.is_empty());
+            shell.snapshot.bots[0].workspace_dir = Some(repo.clone());
+            shell.ledger.settings.0[0] = false;
+            drain(&mut shell);
+            assert!(shell.ledger.entries.is_empty());
+            shell.ledger.settings.0[0] = true;
+            let projects = std::mem::take(&mut shell.snapshot.projects);
+            drain(&mut shell);
+            assert!(shell.ledger.entries.is_empty());
+            shell.snapshot.projects = projects;
+            shell.snapshot.dispatches[0].status = winc_ade_runtime::DispatchStatus::Failed;
+            drain(&mut shell);
+            assert!(shell.ledger.entries.is_empty());
+            shell.snapshot.dispatches[0].status = winc_ade_runtime::DispatchStatus::Completed;
+            drain(&mut shell);
+            if sample == "script" {
+                assert_ne!(git(&["rev-parse", "HEAD"]), sha);
+                assert!(shell.ledger.entries["item-1"].error.contains("独立审查"));
+                assert!(shell.ledger.accepted.is_empty() && !wt.join("target").exists());
+                shell.auto_checked.clear();
+                shell_action(&mut shell, |s, ctx| s.on_wake(ctx));
+                assert!(shell.delivery_rx.is_none());
+                std::fs::remove_dir_all(dir).unwrap();
+                return;
+            }
+            assert_eq!(git(&["rev-parse", "HEAD"]), sha);
+            assert!(!wt.join("target").exists() && !repo.join("target").exists());
+        } else {
+            hit_action(&mut shell, HitTarget::DeliveryDiff("item-1".into()));
+            assert!(shell.diff_open && shell.right_mode == RightPaneMode::Tools);
+            assert_eq!(shell.selected_worktree.as_ref(), Some(&wt));
+            drain(&mut shell);
+            hit_action(
+                &mut shell,
+                HitTarget::Deliver("item-1".into(), 1, Some(false)),
+            );
+            assert!(shell.delivery_rx.is_none());
+            assert_ne!(git(&["rev-parse", "HEAD"]), sha);
+            hit_action(&mut shell, HitTarget::AcceptDelivery("item-1".into(), 1));
+            drain(&mut shell);
+        }
         assert!(shell.ledger.accepted.contains_key("item-1"));
         if risk == "high" {
             assert_ne!(git(&["rev-parse", "HEAD"]), sha);

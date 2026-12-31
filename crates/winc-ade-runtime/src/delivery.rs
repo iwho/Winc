@@ -1,4 +1,4 @@
-//! Delivery proposals are untrusted until independently accepted in the local UI.
+//! Local desktop delivery with separate passive and interactive validation.
 use crate::{BotItemKind, BotItemRecord, BotItemVerdict, DispatchRecord};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -111,7 +111,20 @@ pub struct Progress {
     pub error: String,
 }
 fn run(path: &Path, exe: &str, args: &[&str]) -> Result<String, String> {
-    let o = Command::new(exe)
+    let mut command = Command::new(exe);
+    if exe == "git" {
+        if !matches!(args.first(), Some(&"push" | &"merge")) {
+            command.args(["-c", "core.hooksPath=/dev/null"]);
+        }
+        command.args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "submodule.recurse=false",
+            "--no-replace-objects",
+        ]);
+    }
+    let o = command
         .args(args)
         .current_dir(path)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -120,7 +133,8 @@ fn run(path: &Path, exe: &str, args: &[&str]) -> Result<String, String> {
     if !o.status.success() {
         return Err(format!("{exe} {} {}", args[0], o.status));
     }
-    Ok(String::from_utf8_lossy(&o.stdout).trim().to_owned())
+    let output = String::from_utf8(o.stdout).map_err(|e| e.to_string())?;
+    Ok(output.trim_end_matches(['\r', '\n']).to_owned())
 }
 impl Ticket {
     /// 从只读快照重建提案。回执本身没有授权能力。
@@ -137,7 +151,8 @@ impl Ticket {
             .find(|d| Some(&d.worktree) == review.worktree.as_ref())?;
         if item.kind != BotItemKind::Merge
             || item.status != crate::BotItemStatus::Open
-            || d.session_id.is_empty()
+            || d.id.trim().is_empty()
+            || d.session_id.trim().is_empty()
             || d.status != crate::DispatchStatus::Completed
             || d.repo != expected.repo
             || d.branch != expected.source
@@ -225,27 +240,165 @@ impl Ticket {
         }
         self.check()?;
         self.git(&["merge-base", "--is-ancestor", "HEAD", &self.proof.sha])?;
-        let paths = self.git(&[
+        self.passive_diff("HEAD")
+    }
+
+    fn passive_diff(&self, base: &str) -> Result<bool, String> {
+        let raw = self.git(&[
             "diff",
+            "--raw",
+            "--no-abbrev",
             "--no-renames",
-            "--name-only",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=none",
             "-z",
-            "HEAD",
+            base,
             &self.proof.sha,
             "--",
         ])?;
-        let files = paths.split_terminator('\0').collect::<Vec<_>>();
-        Ok(!files.is_empty()
-            && files.len() <= 8
-            && files.iter().all(|f| {
-                !f.starts_with('.')
-                    && !f.contains("/.")
-                    && !f.contains("..")
-                    && (f.ends_with(".md")
-                        || f.ends_with(".css")
-                        || f.ends_with(".ftl")
-                        || f.starts_with("tests/") && f.ends_with(".rs"))
-            }))
+        let mut fields = raw.split_terminator('\0');
+        let mut count = 0;
+        while let Some(meta) = fields.next() {
+            let Some(name) = fields.next() else {
+                return Ok(false);
+            };
+            count += 1;
+            if count > 8
+                || !(meta.starts_with(":000000 100644 ") && meta.ends_with(" A")
+                    || meta.starts_with(":100644 100644 ") && meta.ends_with(" M"))
+                || !(name == "README.md" || name.starts_with("docs/") && name.ends_with(".md"))
+                || name.split('/').any(|part| {
+                    part.starts_with('.')
+                        || !part
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                })
+            {
+                return Ok(false);
+            }
+            let oid = meta.split_whitespace().nth(3).ok_or("缺少文件对象")?;
+            if self
+                .git(&["cat-file", "-s", oid])?
+                .parse::<usize>()
+                .unwrap_or(usize::MAX)
+                > 262144
+                || self.git(&["cat-file", "blob", oid])?.contains('\0')
+            {
+                return Ok(false);
+            }
+        }
+        Ok(count > 0)
+    }
+
+    /// 已登记且绑定架构师的项目使用本地静态验收，禁止运行项目命令。
+    pub fn deliver_passive(
+        &self,
+        wt: &Path,
+        ledger: &mut Ledger,
+        path: &Path,
+        id: &str,
+        binding: String,
+        expected_base: Option<&str>,
+    ) -> Result<(), String> {
+        let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+        let dir = self.git(&common)?;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(Path::new(&dir).join("ade-delivery.lock"))
+            .map_err(|e| e.to_string())?;
+        lock.try_lock().map_err(|e| e.to_string())?;
+        let base = self.git(&["rev-parse", "HEAD"])?;
+        if expected_base.is_some_and(|oid| oid != base) {
+            return Err("目标提交已变化".into());
+        }
+        let registered = format!(
+            "worktree {}",
+            wt.canonicalize().map_err(|e| e.to_string())?.display()
+        );
+        if !self
+            .git(&["worktree", "list", "--porcelain", "-z"])?
+            .split('\0')
+            .any(|field| field == registered)
+        {
+            return Err("派工工作树未在项目中登记".into());
+        }
+        let sha = self.proof.sha.as_str();
+        let verify = |target: &str| -> Result<(), String> {
+            self.check()?;
+            let git = |args: &[&str]| run(wt, "git", args);
+            if self.git(&["rev-parse", "HEAD"])? != target
+                || git(&common)? != dir
+                || git(&["rev-parse", "--show-toplevel"])?
+                    != wt
+                        .canonicalize()
+                        .map_err(|e| e.to_string())?
+                        .to_string_lossy()
+                || git(&["symbolic-ref", "HEAD"])? != format!("refs/heads/{}", self.source)
+                || git(&["rev-parse", "HEAD"])? != sha
+                || self.git(&["rev-parse", &format!("refs/heads/{}", self.source)])? != sha
+                || !git(&[
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=all",
+                    "--ignore-submodules=none",
+                ])?
+                .is_empty()
+            {
+                return Err("目标或派工工作树变化".into());
+            }
+            self.git(&[
+                "diff",
+                "--check",
+                "--no-ext-diff",
+                "--no-textconv",
+                &base,
+                sha,
+                "--",
+            ])?;
+            Ok(())
+        };
+        if !self.automatic(&ledger.settings)? || !self.passive_diff(&base)? {
+            return Err("超出自动范围，需要独立审查".into());
+        }
+        verify(&base)?;
+        if self.git(&["rev-parse", "HEAD"])? != base
+            || self.git(&["rev-parse", &format!("refs/heads/{}", self.source)])? != sha
+        {
+            return Err("验收后提交变化".into());
+        }
+        self.git(&[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "merge",
+            "--ff-only",
+            "--no-edit",
+            "--no-autostash",
+            sha,
+        ])?;
+        ledger.accepted.insert(id.into(), binding);
+        ledger.entries.entry(id.into()).or_default().merged = true;
+        ledger.save(path)?;
+        verify(sha)?;
+        if !self.passive_diff(&base)? {
+            return Err("静态复测失败".into());
+        }
+        ledger.entries.entry(id.into()).or_default().tested = true;
+        if ledger.settings.0[1] {
+            ledger.save(path)?;
+            verify(sha)?;
+            self.git(&[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "push",
+                "origin",
+                &format!("{sha}:refs/heads/{}", self.target),
+            ])?;
+            ledger.entries.entry(id.into()).or_default().pushed = true;
+        }
+        Ok(())
     }
     fn git(&self, args: &[&str]) -> Result<String, String> {
         run(&self.repo, "git", args)
@@ -273,7 +426,14 @@ impl Ticket {
                     .canonicalize()
                     .map_err(|e| e.to_string())?
                     .to_string_lossy()
-            || !self.git(&["status", "--porcelain"])?.is_empty()
+            || !self
+                .git(&[
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=all",
+                    "--ignore-submodules=none",
+                ])?
+                .is_empty()
         {
             return Err("目标错误或工作区不干净".into());
         }
