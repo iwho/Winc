@@ -1797,13 +1797,48 @@ pub fn run_item_cli(args: &[String]) -> Result<String, String> {
     if let Some((to_bot, from_bot, status)) = filter {
         let snap = transport.snapshot();
         transport.shutdown();
+        let ledger = if default_discovery_path().as_ref() == Some(&discovery) {
+            crate::ade_state_path().and_then(|p| {
+                crate::delivery::Ledger::load(&p.with_file_name("ade-delivery.json")).ok()
+            })
+        } else {
+            None
+        };
         let items: Vec<Json> = snap
             .items
             .iter()
             .filter(|it| to_bot.as_deref().is_none_or(|t| it.to_bot == t))
             .filter(|it| from_bot.as_deref().is_none_or(|f| it.from_bot == f))
-            .filter(|it| status.is_none_or(|s| it.status == s))
-            .map(encode_bot_item_cli_json)
+            .filter_map(|it| {
+                let mut item = it.clone();
+                let mut progress = None;
+                if item.kind == crate::BotItemKind::Merge
+                    && let Some(p) = ledger.as_ref().and_then(|l| l.entries.get(&it.id))
+                {
+                    if p.merged && p.error.is_empty() {
+                        item.status = crate::BotItemStatus::Done;
+                    }
+                    progress = Some(p);
+                }
+                if status.is_some_and(|s| s != item.status) {
+                    return None;
+                }
+                let mut encoded = encode_bot_item_cli_json(&item);
+                if let Some(p) = progress
+                    && let Json::Object(fields) = &mut encoded
+                {
+                    fields.insert(
+                        "delivery".into(),
+                        Json::object(vec![
+                            ("merged", Json::Bool(p.merged)),
+                            ("tested", Json::Bool(p.tested)),
+                            ("pushed", Json::Bool(p.pushed)),
+                            ("error", Json::String(p.error.clone())),
+                        ]),
+                    );
+                }
+                Some(encoded)
+            })
             .collect();
         return Ok(Json::Array(items).write(0));
     }

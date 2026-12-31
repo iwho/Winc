@@ -1100,12 +1100,13 @@ fn render_item_skill_md(rec: &BotRecord) -> String {
          ```\n\n\
          ## 2. 新建任务单\n\n\
          ```text\n\
-         winc-ade item add --from {bot_id} --to <bot-id> --kind <task|review|question> --title \"<标题>\" [--worktree <path>] [--branch <branch>] [--note \"<说明>\" | --note-file <utf8-path>]\n\
+         winc-ade item add --from {bot_id} --to <bot-id> --kind <task|review|plan> --title \"<标题>\" [--worktree <path>] [--branch <branch>] [--note \"<说明>\" | --note-file <utf8-path>]\n\
          ```\n\n\
          ## 3. 转派任务单\n\n\
          ```text\n\
          winc-ade item reassign <id> --to <bot-id> --expected-version <v> [--note \"<说明>\" | --note-file <utf8-path>]\n\
          ```\n\n\
+         架构师用 plan 提交方案，确认后查收实施 task。派工指定 --from-bot 和 --base 本地目标分支。派工完成后，发起架构师核对 worktree、branch、完整提交与测试。低风险同一 Bot 给自己建 task 自审，中高风险或范围超限则给不同的独立审查 Bot 建 review。均须指定派工 worktree 与 branch，审查通过用 done --verdict pass，备注文件写 JSON，sha 为完整提交，risk 为 low/medium/high/unknown，build 和 tests 为 true，evidence 写审查与测试依据。回执只生成 merge 提案。桌面交付总览查看变更并核实验收，低风险按设置自动合入，其余须核实独立审查并人工确认合入。失败查收跟进任务，从总览重试。\n\n\
          ## 4. 完成并回执\n\n\
          ```text\n\
          winc-ade item done <id> --expected-version <v> [--verdict <pass|changes_requested|reject>] [--note \"<说明>\" | --note-file <utf8-path>]\n\

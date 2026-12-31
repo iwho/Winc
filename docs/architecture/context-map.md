@@ -165,3 +165,13 @@ Unix 秒选择原文，核对差异后复制回 MEMORY.md。主题文件保持�
 关闭记忆或排除的 Bot 不参与自动及手动清理。梳理不创建普通调度游标。
 准备失败时释放本次自动租约，通过 ScheduleRunUpdated 和历史记录向面板
 展示可重试错误。Git 自动提交使用独立索引，仅取消跟踪已识别的日志和临时输出。
+
+### ADE Bots 交付
+
+- 架构师用 plan 提交方案，确认后查收实施 task。派工指定 --from-bot 和 --base 本地目标分支。派工完成后，发起架构师核对 worktree、branch、完整提交与测试。文档和静态资源可由同一 Bot 给自己建 task 自审。代码改动给不同的独立审查 Bot 建 review。均须指定派工 worktree 与 branch，审查通过用 done --verdict pass，备注文件写 JSON，sha 为完整提交，risk 为 low/medium/high/unknown，build 和 tests 为 true，evidence 写审查与测试依据。回执只生成 merge 提案。中高风险和超范围变更必须由不同 Bot 独立审查，桌面人工授权 Cargo 验收并确认合入。
+- 桌面 on_wake / on_resumed 刷新快照后串行扫描。开启低风险自动合入时，项目根目录必须已登记且与派工架构师的 workspace_dir 完全一致。只给可信仓库配置此关联，保护好本机 Git 配置、项目登记、Bot 绑定和 ade-delivery.json，禁止 Worker 写入这些信任数据。
+- 无点击路径要求已完成派工、非空会话、对应审查回执与开放提案完全匹配。检查 Git 登记、共同 git common-dir、两端分支和干净状态。以目标缓存 SHA（如有）和锁内 HEAD 为基线，源必须保持验收 SHA。仅允许新增或修改最多八个普通非执行 UTF-8 文件，每个最多 256 KiB，路径仅允许 ASCII 字母、数字、点、下划线和连字符，不允许隐藏路径。脚本、符号链接、二进制、删除和改名均转人工。
+- 自审范围包括 README.md、docs/ 下的 .md、locales/ 或 crates/winc-i18n/locales/ 下的简单 Fluent 键值翻译，以及 styles/ 或 assets/styles/ 下的 CSS 类样式（十六进制颜色和有限像素尺寸）。非 Markdown 累计增删最多 60 行，每行最多 240 字节。表达式、外部引用、敏感权限文案等超出范围。
+- 自动验收代码须先完成派工，再由架构师给自己建 task，独立 Bot 完成架构师发起的 review。两单同工作树和源分支，均 done --verdict pass。两份 JSON 备注都写 dispatch、session、sha、target、base，分别为派工 ID、Worker 会话 ID、源完整 SHA、目标分支、目标完整 SHA。架构师单额外写 accepted 为 true 和非空 validation（可信验证记录），独立单在原审查字段外写 acceptance 指向该 task ID。先完成架构师单再完成 review，避免缺证进入人工处理。桌面只核对本地记录及静态差异，不执行备注中的命令，也不证明外部测试确实执行过。必须隔离保护 Bot 回执与派工状态，不能让 Worker 代写。
+- 双回执最多三个文件。Rust 限 src/layout.rs、src/view/layout.rs、src/view/spacing.rs 的局部布局数字赋值调整，以及 tests/ 下 layout、math、spacing、format、render、ui 的 .rs 文件新增简单无参数 test_ 测试和整数 assert_eq! 断言。按实际增删行判定，low 标签不能放行构建、权限、协议、进程调用等变更。缺证、基线变化或超范围时显示待人工决策。
+- 后台检查 Git 对象、文件模式和 diff --check，按完整 SHA 仅快进，合入后强制静态复测，复核工作树与提交。不会运行 Cargo、项目测试或 Git 钩子。自动推送默认关闭，显式开启才在复测通过后推送该 SHA 到 origin。执行前持久化中断标记，失败留在总览并尝试创建跟进任务，重启不自动重试。人工重试前核对工作树及代码可信性，桌面人工验收和复测可执行 Cargo。

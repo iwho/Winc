@@ -633,6 +633,10 @@ pub struct DispatchRecord {
 pub enum BotItemKind {
     /// 普通任务移交。
     Task,
+    /// 主人确认实施方案。
+    Plan,
+    /// 绑定验收证据的合入单。
+    Merge,
     /// 代码或方案审查移交。
     Review,
 }
@@ -643,6 +647,8 @@ impl BotItemKind {
     pub const fn as_key(self) -> &'static str {
         match self {
             Self::Task => "task",
+            Self::Plan => "plan",
+            Self::Merge => "merge",
             Self::Review => "review",
         }
     }
@@ -652,6 +658,8 @@ impl BotItemKind {
     pub fn from_key(key: &str) -> Option<Self> {
         match key {
             "task" => Some(Self::Task),
+            "plan" => Some(Self::Plan),
+            "merge" => Some(Self::Merge),
             "review" => Some(Self::Review),
             _ => None,
         }
