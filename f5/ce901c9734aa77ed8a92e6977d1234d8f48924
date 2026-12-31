@@ -1,0 +1,24 @@
+crates/winc-ade-runtime/src/delivery.rs
+  s_30655ae65d3cc3::t_2d257570065615 114-123,125-127,136-137,154-155,243-247,249-250,252-254,256,260-300,303-312,327-343,348-349,351-358,360-362,365-366,371,373,375-378,380,383-385,387,400-401,431,436
+  s_30655ae65d3cc3::t_f6ae43d36fc562 1,124,301-302,313-326,344-347,350,359,363-364,367-370,372,374,379,381-382,386,388-399,429-430,432-435
+docs/architecture/context-map.md
+  s_30655ae65d3cc3::t_23de4431acd013 171-174
+crates/winc-ade-app/src/lib.rs
+  s_30655ae65d3cc3::t_e9df7480118581 1895,1905-1908,1925,2118,2122-2166,2189-2194,2206-2216,2242-2266,2283,2287,3135,7781-7787,7790,7844-7852,7939,7948-7990
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "f5ce901c9734aa77ed8a92e6977d1234d8f48924",
+  "prompts": {},
+  "sessions": {
+    "s_30655ae65d3cc3": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2cb4e-bd6e-7991-9bec-9a97a81a765e",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
