@@ -167,6 +167,5 @@ Unix 秒选择原文，核对差异后复制回 MEMORY.md。主题文件保持�
 
 ### ADE Bots 交付
 
-- `winc-ade-runtime` 的 BotItem 使用稳定键 plan、review 和 merge。派工指定 --from-bot 与 --base，完成后由发起 Bot 向独立架构师提交同工作树、同分支的 review。通过回执 JSON 包含 sha、risk、tests、build、evidence。运行时按仓库、源分支、目标分支、提交去重生成只读 merge。
-- 架构师通过 `winc-ade item list` 核对提案，再用 `winc-ade item attest item-N /absolute/path/to/key.pub`（独立 SSH agent）。主人预先在 ade-state.json 同目录的 ade-architects 按 OpenSSH allowed_signers 格式登记审查 Bot ID 与公钥。签名覆盖 merge.note 原始字节，namespace 为 winc-ade。Worker 不得访问签名密钥、签名代理或写入信任名单。
-- `winc-ade-app` 主区读取同目录 ade-delivery.json 的全局设置与分阶段进度。后台线程验证签名，对已登记项目执行固定 Git 与 Cargo 命令。只支持快进，推送只向 origin 发送本次验证提交。IPC 保留原始提案，默认 CLI 列表和桌面端按本地进度投影完成。阶段失败由主人和架构师在总览核对并重试。
+- 架构师用 plan 提交方案，确认后查收实施 task。派工指定 --from-bot 和 --base 本地目标分支。派工完成后，发起架构师核对 worktree、branch、完整提交与测试。低风险同一 Bot 给自己建 task 自审，中高风险或范围超限则给不同的独立审查 Bot 建 review。均须指定派工 worktree 与 branch，审查通过用 done --verdict pass，备注文件写 JSON，sha 为完整提交，risk 为 low/medium/high/unknown，build 和 tests 为 true，evidence 写审查与测试依据。回执只生成 merge 提案。桌面交付总览查看变更并核实验收，低风险按设置自动合入，其余须核实独立审查并人工确认合入。失败查收跟进任务，从总览重试。
+- 桌面是信任入口。仅在信任项目代码、允许执行 Cargo 后验收。ade-delivery.json 在本地保存派工、会话、任务版本和完整提案绑定，须隔离 Worker 对桌面状态目录的写权限。验证前后检查干净工作树和 SHA。自动范围限最多八个文档、样式、翻译或 tests 下 Rust 文件，仅快进。推送默认关闭，开启后仅推复测通过的提交到 origin。重新进入总览核对外部合入。

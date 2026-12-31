@@ -519,10 +519,22 @@ pub(super) fn dashboard(
                         Some(HitTarget::DeliveryDiff(i.id.clone())),
                     )
                 }
-                if !progress.pushed && !state.delivering {
+                if !state.delivering && !state.ledger.accepted.contains_key(&i.id) {
+                    let label = if i.from_bot == i.to_bot {
+                        "架构师自审通过"
+                    } else {
+                        "架构师验收并确认已核实独立审查"
+                    };
+                    row(
+                        format!("{label} · 允许运行 Cargo 验证（低风险按设置自动合入/推送）"),
+                        Some(HitTarget::AcceptDelivery(i.id.clone(), i.version)),
+                    );
+                } else if (!progress.pushed || !progress.error.is_empty()) && !state.delivering {
                     for push in [false, true] {
                         row(
-                            if push {
+                            if progress.merged && !push {
+                                "重试复测"
+                            } else if push {
                                 "确认合入、复测并推送 origin"
                             } else {
                                 "确认合入（允许运行 Cargo 验证）"

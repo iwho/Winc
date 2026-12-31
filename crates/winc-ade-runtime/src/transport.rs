@@ -2782,14 +2782,23 @@ impl Engine {
             task.created_at = task.updated_at;
             task.title = format!("实施 {} · {}", rec.id, rec.title);
             std::mem::swap(&mut task.from_bot, &mut task.to_bot);
-            self.state.items.insert(0, task);
+            self.push_inbox(
+                InboxKind::BotItem,
+                &format!("item:{}", task.id),
+                format!("方案确认 · 请 {} 实施", task.to_bot),
+                task.title.clone(),
+                None,
+            );
+            self.state.items.insert(0, task.clone());
+            self.emit(RuntimeEvent::BotItemUpdated(task));
         }
         if let Some((ticket, body)) = crate::delivery::candidate(&rec, &self.state.dispatches)
-            && !self
-                .state
-                .items
-                .iter()
-                .any(|i| crate::delivery::Ticket::read(i).is_some_and(|t| t.key() == ticket.key()))
+            && !self.state.items.iter().any(|i| {
+                crate::delivery::Ticket::read(i).is_some_and(|t| {
+                    t.key() == ticket.key()
+                        && (i.from_bot != i.to_bot || rec.from_bot == rec.to_bot)
+                })
+            })
         {
             let mut merge = rec.clone();
             merge.id = format!("item-{}", self.alloc_id());
@@ -3823,11 +3832,21 @@ mod tests {
         assert_eq!(rt.snapshot().inbox.len(), 1);
         assert!(submitted.lock().unwrap().is_empty());
 
-        for n in 1..=2 {
+        for (n, reviewer, risk, expected) in [
+            (0, "bot-2", None, 0),
+            (1, "bot-2", Some("high"), 0),
+            (2, "bot-2", Some("low"), 1),
+            (3, "architect", Some("high"), 2),
+            (4, "architect", Some("high"), 2),
+        ] {
             rt.send(RuntimeCommand::CreateBotItem(BotItemRequest {
                 from_bot: "bot-2".into(),
-                to_bot: "architect".into(),
-                kind: crate::BotItemKind::Review,
+                to_bot: reviewer.into(),
+                kind: if reviewer == "bot-2" {
+                    crate::BotItemKind::Task
+                } else {
+                    crate::BotItemKind::Review
+                },
                 worktree: Some(worktree.clone()),
                 branch: Some("feat/host".into()),
                 title: format!("review {n}"),
@@ -3841,7 +3860,20 @@ mod tests {
                     .any(|i| i.title == format!("review {n}"))
             });
             let id = rt.snapshot().items[0].id.clone();
-            rt.send(RuntimeCommand::CompleteBotItem{id:id.clone(),expected_version:1,verdict:Some(BotItemVerdict::Pass),note:serde_json::json!({"sha":"a".repeat(40),"risk":"low","tests":true,"build":true,"evidence":"reviewed"}).to_string()}).unwrap();
+            let note = match risk {
+                None => "worker: tested and approved".to_owned(),
+                Some(risk) => serde_json::json!({
+                    "sha":"a".repeat(40),"risk":risk,"tests":true,"build":true,"evidence":"reviewed"
+                })
+                .to_string(),
+            };
+            rt.send(RuntimeCommand::CompleteBotItem {
+                id: id.clone(),
+                expected_version: 1,
+                verdict: Some(BotItemVerdict::Pass),
+                note,
+            })
+            .unwrap();
             wait_until(|| {
                 rt.snapshot()
                     .items
@@ -3854,7 +3886,7 @@ mod tests {
                     .iter()
                     .filter(|i| i.kind == crate::BotItemKind::Merge)
                     .count(),
-                1
+                expected
             );
         }
         rt.shutdown();

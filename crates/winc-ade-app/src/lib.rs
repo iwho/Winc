@@ -169,6 +169,16 @@ pub fn count_open_items_by_bot(items: &[BotItemRecord]) -> BTreeMap<String, usiz
     counts
 }
 
+fn pending_counts(items: &[BotItemRecord]) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for item in items.iter().filter(|i| {
+        i.status == BotItemStatus::Open && matches!(i.kind, BotItemKind::Plan | BotItemKind::Merge)
+    }) {
+        *counts.entry(item.to_bot.clone()).or_default() += 1;
+    }
+    counts
+}
+
 /// 将右侧 `BotPanel` 的数据严格限制在当前选中的 `active_bot_id` 作用域内。
 ///
 /// 当 `active_bot_id` 为 `None` 时返回全空集合，绝不跨 Bot 混排。
@@ -1830,6 +1840,7 @@ impl WincAdeShell {
                         }
                     }
                     self.ledger = l;
+                    ctx.actions.request_redraw = true;
                     self.runtime_notices.push(msg);
                     self.delivery_rx = None;
                     ctx.actions.request_redraw = true;
@@ -1843,15 +1854,19 @@ impl WincAdeShell {
         }
         if self.delivery_rx.is_none()
             && (self.ledger.settings.0[0] || self.ledger.settings.0[3])
-            && let Some(path) = self.ledger_path.clone()
+            && self.ledger_path.is_some()
             && let Some(i) = self.snapshot.items.iter().find(|i| {
                 i.kind == BotItemKind::Merge
-                    && !self.ledger.entries.get(&i.id).is_some_and(|p| p.pushed)
+                    && !self
+                        .ledger
+                        .entries
+                        .get(&i.id)
+                        .is_some_and(|p| p.pushed && p.tested)
                     && !self.auto_checked.contains(&i.id)
                     && i.id
                         .strip_prefix("item-")
                         .is_some_and(|v| v.parse::<u64>().is_ok())
-                    && path.with_file_name(format!("{}.sig", i.id)).is_file()
+                    && self.ledger.accepted.contains_key(&i.id)
             })
         {
             self.auto_checked.insert(i.id.clone());
@@ -2056,6 +2071,113 @@ impl WincAdeShell {
         (redraw, notices)
     }
 
+    fn start_delivery(
+        &mut self,
+        id: String,
+        v: u64,
+        push: Option<bool>,
+        accept: bool,
+        ctx: &mut HostContext<'_>,
+    ) {
+        if self.delivery_rx.is_none()
+            && let Some(path) = self.ledger_path.clone()
+            && let Some(i) = self
+                .snapshot
+                .items
+                .iter()
+                .find(|i| i.id == id && i.version == v)
+            && let Some(ticket) = Ticket::read(i)
+            && self.snapshot.projects.iter().any(|p| p.root == ticket.repo)
+        {
+            let Some(binding) = ticket.binding(i, &self.snapshot) else {
+                ctx.actions.notices.push("派工或审查记录不匹配".into());
+                return;
+            };
+            let wt = i.worktree.clone().unwrap();
+            let independent = i.from_bot != i.to_bot;
+            if ![&i.from_bot, &i.to_bot]
+                .iter()
+                .all(|id| self.snapshot.bots.iter().any(|b| &b.id == *id))
+            {
+                ctx.actions
+                    .notices
+                    .push("请核对派工架构师与审查 Bot 身份".into());
+                return;
+            }
+            if !accept && self.ledger.accepted.get(&id) != Some(&binding) {
+                ctx.actions.notices.push("请先完成桌面验收".into());
+                return;
+            }
+            if accept {
+                self.auto_checked.remove(&id);
+            }
+            let (tx, rx) = mpsc::channel();
+            self.delivery_rx = Some(rx);
+            let mut ledger = self.ledger.clone();
+            let wake = self.wake.clone();
+            std::thread::spawn(move || {
+                let settings = ledger.settings.clone();
+                if accept {
+                    let result = ticket.validate_source(&wt, independent).and_then(|()| {
+                        let mut next = ledger.clone();
+                        next.entries.remove(&id);
+                        next.accepted.insert(id.clone(), binding);
+                        next.save(&path)?;
+                        ledger = next;
+                        Ok(())
+                    });
+                    let _ = tx.send((ledger, result.err().unwrap_or_else(|| "验收通过".into())));
+                    wake.wake();
+                    return;
+                }
+                if push.is_none() && settings.0[3] {
+                    let mut observed = ledger.entries.get(&id).cloned().unwrap_or_default();
+                    if ticket.reconcile(&mut observed).is_ok() && observed.merged {
+                        if settings.0[2] && !observed.tested && observed.error.is_empty() {
+                            observed.error = "外部合入待复测，请确认复测".into();
+                        }
+                        ledger.entries.insert(id.clone(), observed);
+                        let msg = ledger
+                            .save(&path)
+                            .err()
+                            .unwrap_or_else(|| "已核对合入状态".into());
+                        let _ = tx.send((ledger, msg));
+                        wake.wake();
+                        return;
+                    }
+                }
+                if push.is_none()
+                    && (ledger.entries.contains_key(&id)
+                        || !matches!(ticket.automatic(&settings), Ok(true)))
+                {
+                    let _ = tx.send((ledger, "需要人工确认".into()));
+                    wake.wake();
+                    return;
+                }
+                let push = push.unwrap_or(settings.0[1]);
+                let mut progress = ledger.entries.get(&id).cloned().unwrap_or_default();
+                progress.error = "执行中或上次中断".into();
+                let settings = ledger.settings.clone();
+                let mut save = |p: &winc_ade_runtime::delivery::Progress| {
+                    ledger.entries.insert(id.clone(), p.clone());
+                    ledger.save(&path)
+                };
+                let res = save(&progress)
+                    .and_then(|()| ticket.execute(&mut progress, push, &settings, &mut save));
+                progress.error = res.err().unwrap_or_default();
+                let msg = match save(&progress) {
+                    Err(e) => e,
+                    Ok(()) if progress.error.is_empty() => "交付完成".into(),
+                    _ => format!("交付失败 {}", progress.error),
+                };
+                let _ = tx.send((ledger, msg));
+                wake.wake();
+            });
+        } else {
+            ctx.actions.notices.push("交付忙或项目未登记".into())
+        }
+        ctx.actions.request_redraw = true;
+    }
     fn handle_hit(&mut self, target: HitTarget, ctx: &mut HostContext<'_>) {
         // Snapshot the outgoing selection before the host applies the click action.
         self.remember_foreground_session(ctx.agent_sessions);
@@ -2826,80 +2948,11 @@ impl WincAdeShell {
                     );
                 }
             }
+            HitTarget::AcceptDelivery(id, v) => {
+                self.start_delivery(id, v, None, true, ctx);
+            }
             HitTarget::Deliver(id, v, push) => {
-                if self.delivery_rx.is_none()
-                    && let Some(path) = self.ledger_path.clone()
-                    && let Some(i) = self
-                        .snapshot
-                        .items
-                        .iter()
-                        .find(|i| i.id == id && i.version == v)
-                    && let Some(ticket) = Ticket::read(i)
-                    && self.snapshot.projects.iter().any(|p| p.root == ticket.repo)
-                {
-                    let reviewer = i.to_bot.clone();
-                    let body = i.note.clone();
-                    let (tx, rx) = mpsc::channel();
-                    self.delivery_rx = Some(rx);
-                    let mut ledger = self.ledger.clone();
-                    let wake = self.wake.clone();
-                    std::thread::spawn(move || {
-                        let settings = ledger.settings.clone();
-                        let auth = ticket.authenticate(
-                            path.parent().unwrap_or(Path::new(".")),
-                            &id,
-                            &reviewer,
-                            &body,
-                        );
-                        if push.is_none() && auth.is_ok() && settings.0[3] {
-                            let mut observed = ledger.entries.get(&id).cloned().unwrap_or_default();
-                            if ticket.reconcile(&mut observed).is_ok() && observed.merged {
-                                ledger.entries.insert(id.clone(), observed);
-                                let msg = ledger
-                                    .save(&path)
-                                    .err()
-                                    .unwrap_or_else(|| "已核对合入状态".into());
-                                let _ = tx.send((ledger, msg));
-                                wake.wake();
-                                return;
-                            }
-                        }
-                        if push.is_none()
-                            && (auth.is_err()
-                                || ledger.entries.contains_key(&id)
-                                || !matches!(ticket.automatic(&settings), Ok(true)))
-                        {
-                            let _ = tx.send((
-                                ledger,
-                                auth.err().unwrap_or_else(|| "需要人工确认".into()),
-                            ));
-                            wake.wake();
-                            return;
-                        }
-                        let push = push.unwrap_or(settings.0[1]);
-                        let mut progress = ledger.entries.get(&id).cloned().unwrap_or_default();
-                        progress.error = "执行中或上次中断".into();
-                        let settings = ledger.settings.clone();
-                        let mut save = |p: &winc_ade_runtime::delivery::Progress| {
-                            ledger.entries.insert(id.clone(), p.clone());
-                            ledger.save(&path)
-                        };
-                        let res = auth.and_then(|()| save(&progress)).and_then(|()| {
-                            ticket.execute(&mut progress, push, &settings, &mut save)
-                        });
-                        progress.error = res.err().unwrap_or_default();
-                        let msg = match save(&progress) {
-                            Err(e) => e,
-                            Ok(()) if progress.error.is_empty() => "交付完成".into(),
-                            _ => format!("交付失败 {}", progress.error),
-                        };
-                        let _ = tx.send((ledger, msg));
-                        wake.wake();
-                    });
-                } else {
-                    ctx.actions.notices.push("交付忙或项目未登记".into())
-                }
-                ctx.actions.request_redraw = true;
+                self.start_delivery(id, v, push, false, ctx);
             }
             HitTarget::ShowBotItem(id) => {
                 if self.view == MainView::Delivery
@@ -3017,7 +3070,21 @@ impl WincAdeShell {
                     })
                     && !t.target.starts_with('-')
                 {
-                    self.handle_hit(HitTarget::SelectWorktree(t.repo, wt.clone()), ctx);
+                    if self.is_bot_home(&wt)
+                        || !self.snapshot.projects.iter().any(|p| p.root == t.repo)
+                    {
+                        ctx.actions
+                            .notices
+                            .push("无法展示未登记项目或 Bot Home".into());
+                        return;
+                    }
+                    self.view = MainView::Session;
+                    self.selected_project = Some(t.repo);
+                    self.selected_worktree = Some(wt.clone());
+                    self.selected_diff_file = None;
+                    self.diff_scroll = 0.0;
+                    self.exit_review_or_editor(ctx);
+                    self.right_mode = RightPaneMode::Tools;
                     self.diff_open = true;
                     self.send_cmd(
                         RuntimeCommand::LoadDiffFiles {
@@ -3150,6 +3217,9 @@ impl WincAdeShell {
             }
             HitTarget::ConsumeOverlay => {}
             HitTarget::SelectView(view) => {
+                if view == MainView::Delivery {
+                    self.auto_checked.clear();
+                }
                 let next = if view == MainView::Inbox && self.view == MainView::Inbox {
                     MainView::Session
                 } else {
@@ -3470,8 +3540,13 @@ impl WincAdeShell {
                 {
                     self.send_cmd(
                         RuntimeCommand::LoadDiffFiles {
+                            base_ref: self
+                                .snapshot
+                                .diff_report
+                                .as_ref()
+                                .filter(|r| r.root == root)
+                                .map(|r| r.base_ref.clone()),
                             root,
-                            base_ref: None,
                         },
                         ctx,
                     );
@@ -3487,9 +3562,14 @@ impl WincAdeShell {
                 {
                     self.send_cmd(
                         RuntimeCommand::LoadFileDiff {
+                            base_ref: self
+                                .snapshot
+                                .diff_report
+                                .as_ref()
+                                .filter(|r| r.root == root)
+                                .map(|r| r.base_ref.clone()),
                             root,
                             path,
-                            base_ref: None,
                         },
                         ctx,
                     );
@@ -4422,7 +4502,7 @@ impl ShellHost for WincAdeShell {
         self.last_layout = layout;
         let delivery_items = effective_items(&self.snapshot.items, &self.ledger);
         let open_items_by_bot = if self.ledger.settings.0[4] {
-            count_open_items_by_bot(&delivery_items)
+            pending_counts(&delivery_items)
         } else {
             BTreeMap::new()
         };
@@ -7228,9 +7308,25 @@ mod tests {
     }
 
     #[test]
-    fn delivery_signed_auto_then_manual_push() {
+    fn delivery_self_review_auto_then_manual_push() {
+        exercise_delivery("low");
+    }
+
+    #[test]
+    fn delivery_high_requires_confirmation_and_retries_failed_retest() {
+        exercise_delivery("high");
+    }
+
+    fn exercise_delivery(risk: &str) {
         let mut shell = sync_test_shell();
-        let dir = shell.snapshot.ui.bots_root.clone().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "ade-fixture-{risk}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let repo = dir.join("repo");
         let run = |cwd: &Path, exe: &str, args: &[&str]| {
@@ -7239,7 +7335,11 @@ mod tests {
                 .args(args)
                 .output()
                 .unwrap();
-            assert!(output.status.success(), "{exe} {args:?}");
+            assert!(
+                output.status.success(),
+                "{exe} {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
             String::from_utf8(output.stdout).unwrap().trim().to_string()
         };
         run(&dir, "git", &["init", "-b", "base", "repo"]);
@@ -7255,7 +7355,13 @@ mod tests {
             dir.join("remote.git").to_str().unwrap(),
         ]);
         std::fs::create_dir(repo.join("src")).unwrap();
-        std::fs::write(repo.join("src/lib.rs"), "").unwrap();
+        std::fs::write(
+            repo.join("src/lib.rs"),
+            r#"#[test] fn verify() {
+            assert!(!std::path::Path::new("target/fail-retest").exists());
+        }"#,
+        )
+        .unwrap();
         std::fs::write(repo.join(".gitignore"), "target/").unwrap();
         std::fs::write(
             repo.join("Cargo.toml"),
@@ -7271,41 +7377,75 @@ mod tests {
         git(&["commit", "-m", "docs"]);
         let sha = git(&["rev-parse", "HEAD"]);
         git(&["switch", "base"]);
-        let mut item = make_test_item("item-1", "worker", "architect", BotItemStatus::Open);
+        let mut item = make_test_item("item-1", "architect", "architect", BotItemStatus::Open);
         item.kind = BotItemKind::Merge;
+        let proof = format!(
+            r#"{{"sha":"{sha}","risk":"{risk}","tests":true,"build":true,"evidence":"fixture"}}"#
+        );
         item.note = format!(
-            r#"{{"repo":"{}","source":"topic","target":"base","review":"item-0","proof":{{"sha":"{}","risk":"low","tests":true,"build":true,"evidence":"fixture"}}}}"#,
-            repo.display().to_string().replace('\\', "\\\\"),
-            sha
+            r#"{{"repo":"{}","source":"topic","target":"base","review":"item-0","proof":{proof}}}"#,
+            repo.display().to_string().replace('\\', "\\\\")
         );
-        run(
-            &dir,
-            "ssh-keygen",
-            &["-q", "-t", "ed25519", "-N", "", "-f", "fixture_key"],
-        );
-        std::fs::write(
-            dir.join("ade-architects"),
-            format!(
-                "architect {}",
-                std::fs::read_to_string(dir.join("fixture_key.pub")).unwrap()
-            ),
-        )
-        .unwrap();
-        std::fs::write(dir.join("item-1"), &item.note).unwrap();
-        run(
-            &dir,
-            "ssh-keygen",
-            &[
-                "-Y",
-                "sign",
-                "-n",
-                "winc-ade",
-                "-f",
-                "fixture_key",
-                "item-1",
-            ],
-        );
-        shell.snapshot.items = vec![item];
+        if risk == "high" {
+            item.to_bot = "reviewer".into();
+        }
+        let wt = dir.join("topic");
+        git(&["worktree", "add", wt.to_str().unwrap(), "topic"]);
+        item.worktree = Some(wt.clone());
+        item.branch = Some("topic".into());
+        let mut review = item.clone();
+        review.id = "item-0".into();
+        review.kind = BotItemKind::Task;
+        review.status = BotItemStatus::Done;
+        review.verdict = Some(winc_ade_runtime::BotItemVerdict::Pass);
+        review.note = proof;
+        if risk == "high" {
+            review.kind = BotItemKind::Review;
+        }
+        shell
+            .snapshot
+            .dispatches
+            .push(winc_ade_runtime::DispatchRecord {
+                id: "dispatch".into(),
+                repo: repo.clone(),
+                branch: "topic".into(),
+                base_ref: Some("base".into()),
+                worktree: wt.clone(),
+                backend: Backend::Codex,
+                brief: String::new(),
+                from_bot: Some("architect".into()),
+                model: None,
+                effort: None,
+                permissions: None,
+                fallback_backends: vec![],
+                session_id: "worker".into(),
+                status: winc_ade_runtime::DispatchStatus::Completed,
+                summary: None,
+                error_code: None,
+                retry_at: None,
+                requested_backend: None,
+                fallback_reason: None,
+                created_at: 0,
+                updated_at: 1,
+            });
+        shell.snapshot.bots.push(BotRecord {
+            id: "architect".into(),
+            name: "Architect".into(),
+            avatar: None,
+            color: None,
+            backend: Backend::Codex,
+            workspace_dir: None,
+            system_prompt: String::new(),
+            memory_enabled: true,
+            sessions: vec![],
+            created_at: 0,
+        });
+        if risk == "high" {
+            let mut reviewer = shell.snapshot.bots[0].clone();
+            reviewer.id = "reviewer".into();
+            shell.snapshot.bots.push(reviewer);
+        }
+        shell.snapshot.items = vec![item, review];
         shell
             .snapshot
             .projects
@@ -7329,7 +7469,38 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
         };
+        hit_action(&mut shell, HitTarget::DeliveryDiff("item-1".into()));
+        assert!(shell.diff_open && shell.right_mode == RightPaneMode::Tools);
+        assert_eq!(shell.selected_worktree.as_ref(), Some(&wt));
         drain(&mut shell);
+        hit_action(
+            &mut shell,
+            HitTarget::Deliver("item-1".into(), 1, Some(false)),
+        );
+        assert!(shell.delivery_rx.is_none());
+        assert_ne!(git(&["rev-parse", "HEAD"]), sha);
+        hit_action(&mut shell, HitTarget::AcceptDelivery("item-1".into(), 1));
+        drain(&mut shell);
+        assert!(shell.ledger.accepted.contains_key("item-1"));
+        if risk == "high" {
+            assert_ne!(git(&["rev-parse", "HEAD"]), sha);
+            let marker = repo.join("target/fail-retest");
+            std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+            std::fs::write(&marker, "").unwrap();
+            hit_action(
+                &mut shell,
+                HitTarget::Deliver("item-1".into(), 1, Some(true)),
+            );
+            drain(&mut shell);
+            let failed = &shell.ledger.entries["item-1"];
+            assert!(failed.merged && !failed.tested && !failed.pushed && !failed.error.is_empty());
+            std::fs::remove_file(marker).unwrap();
+            hit_action(
+                &mut shell,
+                HitTarget::Deliver("item-1".into(), 1, Some(false)),
+            );
+            drain(&mut shell);
+        }
         let progress = &shell.ledger.entries["item-1"];
         assert!(
             progress.merged && progress.tested && !progress.pushed,
@@ -7400,6 +7571,11 @@ mod tests {
         let snap = shell.runtime.snapshot();
         assert_eq!(snap.items[0].kind, BotItemKind::Task);
         assert_eq!(snap.items[0].to_bot, "dev");
+        assert!(
+            snap.inbox
+                .iter()
+                .any(|i| i.session_id == format!("item:{}", snap.items[0].id))
+        );
         assert_eq!(snap.items[1].status, BotItemStatus::Done);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -7414,6 +7590,15 @@ mod tests {
         let mut i = make_test_item("one", "a", "b", BotItemStatus::Open);
         i.kind = BotItemKind::Merge;
         let mut ledger = Ledger::default();
+        let mut plan = i.clone();
+        plan.id = "plan".into();
+        plan.kind = BotItemKind::Plan;
+        plan.to_bot = "a".into();
+        let task = make_test_item("review", "a", "b", BotItemStatus::Open);
+        assert_eq!(
+            pending_counts(&[i.clone(), plan, task]),
+            BTreeMap::from([("a".into(), 1), ("b".into(), 1)])
+        );
         ledger.entries.entry(i.id.clone()).or_default().merged = true;
         assert!(count_open_items_by_bot(&effective_items(&[i], &ledger)).is_empty());
     }

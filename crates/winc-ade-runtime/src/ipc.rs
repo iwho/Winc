@@ -1735,15 +1735,7 @@ fn encode_bot_item_cli_json(rec: &crate::types::BotItemRecord) -> Json {
 ///
 /// 参数无效、未找到运行中的 `winc-ade` / `winc-aded`、连接失败或运行时拒收命令时返回错误。
 pub fn run_item_cli(args: &[String]) -> Result<String, String> {
-    let signing = args.first().is_some_and(|a| a == "attest");
-    if signing && args.len() != 3 {
-        return Err("item attest <item-id> <SSH public key path for signing agent>".into());
-    }
-    let action = if signing {
-        parse_item_cli_args(&["list".into()])?
-    } else {
-        parse_item_cli_args(args)?
-    };
+    let action = parse_item_cli_args(args)?;
     let (cmd_opt, expected_id, discovery_path, filter) = match action {
         ItemCliAction::Add { req, discovery } => (
             Some(RuntimeCommand::CreateBotItem(req)),
@@ -1805,18 +1797,6 @@ pub fn run_item_cli(args: &[String]) -> Result<String, String> {
     if let Some((to_bot, from_bot, status)) = filter {
         let snap = transport.snapshot();
         transport.shutdown();
-        if signing {
-            let i = snap
-                .items
-                .iter()
-                .find(|i| i.id == args[1] && i.kind == crate::BotItemKind::Merge)
-                .ok_or("merge not found")?;
-            let dir = crate::ade_state_path()
-                .and_then(|p| p.parent().map(Path::to_owned))
-                .ok_or("missing state directory")?;
-            crate::delivery::attest(&dir, i, Path::new(&args[2]))?;
-            return Ok(encode_bot_item_cli_json(i).write(0));
-        }
         let ledger = if default_discovery_path().as_ref() == Some(&discovery) {
             crate::ade_state_path().and_then(|p| {
                 crate::delivery::Ledger::load(&p.with_file_name("ade-delivery.json")).ok()

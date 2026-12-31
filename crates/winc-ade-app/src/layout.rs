@@ -351,6 +351,8 @@ pub enum HitTarget {
     /// 交付策略。
     DeliverySetting(usize),
     /// 执行指定合入单。
+    AcceptDelivery(String, u64),
+    /// 合入或核对已验收提交。
     Deliver(String, u64, Option<bool>),
     /// Bring the selected schedule into view.
     ShowBotSchedule(String),

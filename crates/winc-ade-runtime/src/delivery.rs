@@ -48,14 +48,24 @@ impl Ticket {
     }
 }
 pub(crate) fn candidate(i: &BotItemRecord, ds: &[DispatchRecord]) -> Option<(Ticket, String)> {
-    if i.kind != BotItemKind::Review
+    let own = i.from_bot == i.to_bot;
+    if i.status != crate::BotItemStatus::Done
+        || i.kind
+            != (if own {
+                BotItemKind::Task
+            } else {
+                BotItemKind::Review
+            })
         || i.verdict != Some(BotItemVerdict::Pass)
-        || i.from_bot == i.to_bot
+        || i.from_bot.trim().is_empty()
+        || i.to_bot.trim().is_empty()
     {
         return None;
     }
     let proof: Review = serde_json::from_str(&i.note).ok()?;
-    if !proof.tests
+    if !matches!(proof.risk.as_str(), "low" | "medium" | "high" | "unknown")
+        || (own && proof.risk != "low")
+        || !proof.tests
         || !proof.build
         || proof.evidence.trim().is_empty()
         || !matches!(proof.sha.len(), 40 | 64)
@@ -113,46 +123,83 @@ fn run(path: &Path, exe: &str, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&o.stdout).trim().to_owned())
 }
 impl Ticket {
-    /// Verify the exact immutable proposal with an independently provisioned reviewer key.
-    pub fn authenticate(
+    /// 从只读快照重建提案。回执本身没有授权能力。
+    pub fn binding(
         &self,
-        dir: &Path,
-        id: &str,
-        reviewer: &str,
-        body: &str,
-    ) -> Result<(), String> {
-        use std::io::Write;
-        use std::process::Stdio;
-        let safe = |s: &str| {
-            !s.is_empty()
-                && s.bytes()
-                    .all(|x| x.is_ascii_alphanumeric() || matches!(x, b'-' | b'_'))
-        };
-        if !safe(id) || !safe(reviewer) || serde_json::to_string(self).ok().as_deref() != Some(body)
+        item: &BotItemRecord,
+        snapshot: &crate::RuntimeSnapshot,
+    ) -> Option<String> {
+        let review = snapshot.items.iter().find(|r| r.id == self.review)?;
+        let (expected, body) = candidate(review, &snapshot.dispatches)?;
+        let d = snapshot
+            .dispatches
+            .iter()
+            .find(|d| Some(&d.worktree) == review.worktree.as_ref())?;
+        if item.kind != BotItemKind::Merge
+            || item.status != crate::BotItemStatus::Open
+            || d.session_id.is_empty()
+            || d.status != crate::DispatchStatus::Completed
+            || d.repo != expected.repo
+            || d.branch != expected.source
+            || d.base_ref.as_ref() != Some(&expected.target)
+            || d.from_bot.as_ref() != Some(&review.from_bot)
+            || item.from_bot != review.from_bot
+            || item.to_bot != review.to_bot
+            || item.worktree != review.worktree
+            || item.branch != review.branch
+            || item.note != body
+            || self.key() != expected.key()
         {
-            return Err("无效验收记录".into());
+            return None;
         }
-        let mut child = Command::new("ssh-keygen")
-            .args(["-Y", "verify", "-n", "winc-ade", "-I", reviewer, "-f"])
-            .arg(dir.join("ade-architects"))
-            .arg("-s")
-            .arg(dir.join(format!("{id}.sig")))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        let sent = child
-            .stdin
-            .take()
-            .is_some_and(|mut w| w.write_all(body.as_bytes()).is_ok());
-        if child.wait().is_ok_and(|s| s.success()) && sent {
-            Ok(())
-        } else {
-            Err("需要独立架构师签署此合入单".into())
-        }
+        serde_json::to_string(&(
+            &d.id,
+            &d.session_id,
+            d.updated_at,
+            &d.worktree,
+            &item.id,
+            item.version,
+            &item.from_bot,
+            &item.to_bot,
+            review.version,
+            body,
+        ))
+        .ok()
     }
-    /// Reconcile a signed proposal using local history and the remote branch.
+
+    /// 桌面显式许可后，在派工工作树实际验证；验证前后均检查版本。
+    pub fn validate_source(&self, wt: &Path, independent: bool) -> Result<(), String> {
+        let verify = || -> Result<(), String> {
+            self.check()?;
+            let git = |args: &[&str]| run(wt, "git", args);
+            let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+            if git(&common)? != self.git(&common)?
+                || git(&["rev-parse", "--show-toplevel"])?
+                    != wt
+                        .canonicalize()
+                        .map_err(|e| e.to_string())?
+                        .to_string_lossy()
+                || git(&["symbolic-ref", "HEAD"])? != format!("refs/heads/{}", self.source)
+                || git(&["rev-parse", "HEAD"])? != self.proof.sha
+                || !git(&["status", "--porcelain"])?.is_empty()
+            {
+                return Err("派工工作树或提交变化".into());
+            }
+            if !independent
+                && self.git(&["rev-parse", "HEAD"])? != self.proof.sha
+                && !self.automatic(&Settings::default())?
+            {
+                return Err("超出自审范围，需要独立审查".into());
+            }
+            Ok(())
+        };
+        verify()?;
+        run(wt, "cargo", &["check", "--all-targets", "--locked"])?;
+        verify()?;
+        run(wt, "cargo", &["test", "--locked"])?;
+        verify()
+    }
+    /// 核对外部合入和远端状态。
     pub fn reconcile(&self, p: &mut Progress) -> Result<(), String> {
         self.check()?;
         let sha = self.proof.sha.as_str();
@@ -177,6 +224,7 @@ impl Ticket {
             return Ok(false);
         }
         self.check()?;
+        self.git(&["merge-base", "--is-ancestor", "HEAD", &self.proof.sha])?;
         let paths = self.git(&[
             "diff",
             "--no-renames",
@@ -306,6 +354,9 @@ impl Ticket {
 pub struct Ledger {
     /// 全局策略。
     pub settings: Settings,
+    /// 仅桌面验收后记录，绑定完整提案与派工。
+    #[serde(default)]
+    pub accepted: std::collections::BTreeMap<String, String>,
     /// 按任务编号索引。
     pub entries: std::collections::BTreeMap<String, Progress>,
 }
@@ -325,47 +376,6 @@ impl Ledger {
             .and_then(|()| fs::rename(tmp, path))
             .map_err(|e| e.to_string())
     }
-}
-
-pub(crate) fn attest(dir: &Path, i: &BotItemRecord, key: &Path) -> Result<(), String> {
-    use std::io::Write;
-    use std::process::Stdio;
-    let t = Ticket::read(i).ok_or("invalid ticket")?;
-    if !i
-        .id
-        .strip_prefix("item-")
-        .is_some_and(|v| v.parse::<u64>().is_ok())
-        || !key.is_absolute()
-    {
-        return Err("invalid id or key path".into());
-    }
-    let mut child = Command::new("ssh-keygen")
-        .args(["-Y", "sign", "-n", "winc-ade", "-f"])
-        .arg(key)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let sent = child
-        .stdin
-        .take()
-        .is_some_and(|mut w| w.write_all(i.note.as_bytes()).is_ok());
-    let o = child.wait_with_output().map_err(|e| e.to_string())?;
-    if !sent || !o.status.success() {
-        return Err("签署失败".into());
-    }
-    let tmp = format!("{}-{}", i.id, std::process::id());
-    let path = dir.join(format!("{tmp}.sig"));
-    fs::write(&path, o.stdout).map_err(|e| e.to_string())?;
-    let result = t
-        .authenticate(dir, &tmp, &i.to_bot, &i.note)
-        .and_then(|()| {
-            fs::rename(&path, dir.join(format!("{}.sig", i.id))).map_err(|e| e.to_string())
-        });
-    if result.is_err() {
-        let _ = fs::remove_file(path);
-    }
-    result
 }
 
 #[cfg(test)]
@@ -422,39 +432,6 @@ mod tests {
             },
         };
         let mut p = Progress::default();
-        let key = root.join("fixture_key");
-        run(
-            &root,
-            "ssh-keygen",
-            &["-q", "-t", "ed25519", "-N", "", "-f", "fixture_key"],
-        )
-        .unwrap();
-        fs::write(
-            root.join("ade-architects"),
-            format!(
-                "architect {}",
-                fs::read_to_string(key.with_extension("pub")).unwrap()
-            ),
-        )
-        .unwrap();
-        let body = serde_json::to_string(&t).unwrap();
-        fs::write(root.join("item-1"), &body).unwrap();
-        run(
-            &root,
-            "ssh-keygen",
-            &[
-                "-Y",
-                "sign",
-                "-n",
-                "winc-ade",
-                "-f",
-                "fixture_key",
-                "item-1",
-            ],
-        )
-        .unwrap();
-        t.authenticate(&root, "item-1", "architect", &body).unwrap();
-        assert!(t.authenticate(&root, "item-1", "worker", &body).is_err());
         assert!(t.automatic(&Settings::default()).unwrap());
         let mut high = t.clone();
         high.proof.risk = "unknown".into();
@@ -477,6 +454,13 @@ mod tests {
         fs::write(repo.join("dirty"), "").unwrap();
         assert!(t.execute(&mut p, false, &settings, |_| Ok(())).is_err());
         fs::remove_file(repo.join("dirty")).unwrap();
+        // 模拟合入后复测被中断，重试不得再次合入。
+        assert!(
+            t.execute(&mut p, false, &settings, |_| Err("interrupted".into()))
+                .is_err()
+        );
+        assert!(p.merged && !p.tested);
+        assert_eq!(git(&["rev-parse", "HEAD"]), sha);
         t.execute(&mut p, false, &settings, |_| Ok(())).unwrap();
         assert!(p.merged && p.tested && !p.pushed);
         assert!(git(&["ls-remote", "origin"]).is_empty());
