@@ -102,6 +102,8 @@ pub enum MainView {
 /// 当前键盘焦点所在的输入框。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FocusTarget {
+    /// Bot 文件名输入框。
+    HomeName,
     /// 无文本输入焦点。
     #[default]
     None,
@@ -404,6 +406,18 @@ pub enum HitTarget {
     JumpBotItemWorktree(PathBuf),
     /// 在 `Files` 页签内打开指定文件的只读预览。
     OpenBotFile(PathBuf),
+    /// 开始文件或目录操作。
+    HomeEdit(crate::HomeAction, PathBuf),
+    /// 确认文件操作。
+    HomeApply,
+    /// 取消文件操作。
+    HomeCancel,
+    /// 聚焦文件名输入框。
+    HomeInput,
+    /// 刷新 Bot Home。
+    HomeRefresh,
+    /// 在编辑器打开文件。
+    HomeEditor(PathBuf),
     /// 关闭文件只读预览，返回 Bot Home 文件列表。
     CloseBotFilePreview,
     /// 取消处于 `queued` / `running` 状态的派工。

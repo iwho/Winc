@@ -393,6 +393,7 @@ mod tests {
             dispatches: Vec::new(),
             total_open_items: 1,
             files: &[],
+            tree: &Default::default(),
             file_preview: None,
         };
         let next = scheduled_next(&panel);

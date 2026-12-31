@@ -3924,6 +3924,7 @@ dependencies = [
  "cpui-render",
  "winc-ade-runtime",
  "winc-app",
+ "winc-config",
  "winc-theme",
  "winit",
 ]
