@@ -1,0 +1,35 @@
+crates/winc-ade-app/src/home_tree.rs
+  s_41d33aa591ea47::t_c1ca3d35f2ae64 43
+  s_41d33aa591ea47::t_536b7f08416a3a 1-20,23-25,27-42,44-83,85-86,88-89,91-95,97-101,104,107,109-129,131-146,148-153,155-168,170-176,178-182,190,193-248
+  s_41d33aa591ea47::t_c53ffa57521ef9 21-22,26,84,87,90,96,102-103,105-106,108,130,147,154,169,177,183-189,191-192
+crates/winc-ade-app/src/lib.rs
+  s_41d33aa591ea47::t_c1ca3d35f2ae64 10-11,142,148-149,155-162,289,292,674,979,1453-1454,2027-2035,2447-2453,2458-2460,2954-2978,2980,2982-2986,2988,2990-2999,3560,3598-3612,3943-3955,4315-4318,4517,4729,4759-4760,4792,5657-5660,6028-6032,6038-6041,7603-7629,7665-7670,7672-7679,7681-7689,7691-7696,7698-7699
+  s_41d33aa591ea47::t_d7b3be6f4cc1e3 2981,2987,2989,7671,7690,7697,8035-8037,8055-8058,8140-8148,8154-8157
+crates/winc-ade-app/src/layout.rs
+  s_41d33aa591ea47::t_c1ca3d35f2ae64 106,409-420
+  s_41d33aa591ea47::t_9a6bf1cbea9c45 105
+Cargo.lock
+  s_41d33aa591ea47::t_d64685e2f68621 3927
+crates/winc-ade-app/Cargo.toml
+  s_41d33aa591ea47::t_9438a1f94ff8ab 15
+crates/winc-ade-app/src/draw.rs
+  s_41d33aa591ea47::t_7c282345f0f70d 41,1459,5315-5320,6833-6834,6856-6865,6867,6932-6959,6962-6987,7003-7004,7006,7028-7076,7079
+crates/winc-ade-app/src/draw/bot_overview.rs
+  s_41d33aa591ea47::t_6912f55cb39263 396
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "4f678d4d415dafbc768e237baa5dbadf7a68348a",
+  "prompts": {},
+  "sessions": {
+    "s_41d33aa591ea47": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2ca32-1e3f-7fe0-aef0-ecea863fa430",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
