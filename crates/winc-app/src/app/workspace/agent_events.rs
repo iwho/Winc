@@ -392,41 +392,41 @@ impl App {
         build_agent_event_stream(conv.transcript.cards.iter(), conv.running.as_ref(), root)
     }
 
-    /// 点击事件流中的某一行：单击选中，双击优先打开 Git diff（可通过差异栏的打开文件按钮进入编辑），
-    /// 无未提交改动或不在仓库内时直接打开文件。
+    /// 单击优先查看 Git 差异，双击同一行或没有差异时直接打开文件。
     pub(in crate::app) fn press_agent_event_row(&mut self, index: usize, count: u8) {
         let Some((_, key, path, display)) =
             self.panels.sidebar.agent_events.hits.get(index).cloned()
         else {
             return;
         };
+        let double_click =
+            count >= 2 && self.panels.sidebar.agent_events.selected.as_ref() == Some(&key);
         self.panels.sidebar.agent_events.selected = Some(key);
         self.request_redraw();
-        if count >= 2 {
-            let has_git_diff = self.repo_of(&path).is_some_and(|(repo_root, rel)| {
+        let has_git_diff = !double_click
+            && self.repo_of(&path).is_some_and(|(repo_root, rel)| {
                 self.status_in(&repo_root, |s| s.entries.iter().any(|e| e.path == rel))
                     .unwrap_or(false)
             });
-            let opened = if has_git_diff && self.open_changes_now(&path) {
-                true
-            } else if self.may_be_file(&path) {
-                self.open_path(&path);
-                true
-            } else {
-                false
-            };
-            if opened {
-                if self.shell.is_some() {
-                    self.disk.loads.since = None;
-                    self.disk.loads.held = false;
-                    self.tabs.known = Some(self.editor.tabs().iter().map(|d| d.id).collect());
-                    self.tabs.opening.clear();
-                    self.notify_shell_file_opened(ShellFileOpenSource::Tools);
-                    self.set_focus(Focus::Editor);
-                }
-            } else {
-                self.flash(format!("{} ({display})", t!("git-commit-open-deleted")));
+        let opened = if has_git_diff && self.open_changes_now(&path) {
+            true
+        } else if self.may_be_file(&path) {
+            self.open_path(&path);
+            true
+        } else {
+            false
+        };
+        if opened {
+            if self.shell.is_some() {
+                self.disk.loads.since = None;
+                self.disk.loads.held = false;
+                self.tabs.known = Some(self.editor.tabs().iter().map(|d| d.id).collect());
+                self.tabs.opening.clear();
+                self.notify_shell_file_opened(ShellFileOpenSource::Tools);
+                self.set_focus(Focus::Editor);
             }
+        } else {
+            self.flash(format!("{} ({display})", t!("git-commit-open-deleted")));
         }
     }
 
@@ -699,11 +699,11 @@ mod tests {
     }
 
     #[test]
-    fn double_clicking_event_row_opens_file_in_shell_editor() {
+    fn single_clicking_event_row_opens_file_in_shell_editor() {
+        use crate::shell::{FrameMeta, HostContext, ShellFileOpenSource, ShellHost};
         use std::cell::Cell;
         use std::rc::Rc;
         use winit::event::MouseButton;
-        use crate::shell::{FrameMeta, HostContext, ShellFileOpenSource, ShellHost};
 
         struct OpenShell {
             opened: Rc<Cell<Option<ShellFileOpenSource>>>,
@@ -723,12 +723,11 @@ mod tests {
             }
         }
 
-        let dir = std::env::temp_dir().join(format!(
-            "winc-agent-event-dblclick-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("winc-agent-event-dblclick-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
+        let dir = dir.canonicalize().unwrap();
         let file = dir.join("src/demo.rs");
         std::fs::write(&file, "fn main() {}\n").unwrap();
         let git_ok = |args: &[&str]| {
@@ -780,7 +779,10 @@ mod tests {
             ItemKind::FileChange,
             "",
             vec![PathBuf::from("src/demo.rs")],
-            vec![Some(LineChanges { added: 1, removed: 0 })],
+            vec![Some(LineChanges {
+                added: 1,
+                removed: 0,
+            })],
             Some((12, 34)),
         ));
         panel.selected = Some("s1".into());
@@ -798,20 +800,20 @@ mod tests {
         assert_eq!(app.pointer.hover, crate::app::Hover::AgentEventRow(0));
         app.on_mouse_down(MouseButton::Left);
         app.on_mouse_up(MouseButton::Left);
-        assert_eq!(opened.get(), None);
-        app.on_mouse_down(MouseButton::Left);
-        app.on_mouse_up(MouseButton::Left);
         assert_eq!(opened.get(), Some(ShellFileOpenSource::Tools));
-        assert_eq!(app.editor.active().and_then(|d| d.path.as_deref()), Some(file.as_path()));
+        assert_eq!(
+            app.editor.active().and_then(|d| d.path.as_deref()),
+            Some(file.as_path())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn double_clicking_dirty_git_file_opens_diff_tab() {
+    fn dirty_file_single_click_opens_diff_and_double_click_opens_source() {
+        use crate::shell::{FrameMeta, HostContext, ShellFileOpenSource, ShellHost};
         use std::cell::Cell;
         use std::rc::Rc;
         use winit::event::MouseButton;
-        use crate::shell::{FrameMeta, HostContext, ShellFileOpenSource, ShellHost};
 
         struct OpenShell {
             opened: Rc<Cell<Option<ShellFileOpenSource>>>,
@@ -831,12 +833,11 @@ mod tests {
             }
         }
 
-        let dir = std::env::temp_dir().join(format!(
-            "winc-agent-event-gitdiff-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("winc-agent-event-gitdiff-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
+        let dir = dir.canonicalize().unwrap();
         let file = dir.join("src/demo.rs");
         std::fs::write(&file, "fn main() {}\n").unwrap();
         let git_ok = |args: &[&str]| {
@@ -890,7 +891,10 @@ mod tests {
             ItemKind::FileChange,
             "",
             vec![PathBuf::from("src/demo.rs")],
-            vec![Some(LineChanges { added: 1, removed: 0 })],
+            vec![Some(LineChanges {
+                added: 1,
+                removed: 0,
+            })],
             Some((12, 34)),
         ));
         panel.selected = Some("s1".into());
@@ -903,8 +907,6 @@ mod tests {
 
         let row = app.panels.sidebar.agent_events.hits[0].0;
         app.on_mouse_move(row.x + 40.0, row.y + row.h * 0.5);
-        app.on_mouse_down(MouseButton::Left);
-        app.on_mouse_up(MouseButton::Left);
         app.on_mouse_down(MouseButton::Left);
         app.on_mouse_up(MouseButton::Left);
         assert_eq!(opened.get(), Some(ShellFileOpenSource::Tools));
@@ -920,6 +922,11 @@ mod tests {
             app.panels.sidebar.agent_events.hits[0].2,
         );
         assert!(app.agent_events_shown());
+        app.on_mouse_down(MouseButton::Left);
+        app.on_mouse_up(MouseButton::Left);
+        let source = app.editor.active().unwrap();
+        assert!(source.diff.is_none());
+        assert_eq!(source.path.as_deref(), Some(file.as_path()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
