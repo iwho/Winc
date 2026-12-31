@@ -1,0 +1,53 @@
+crates/winc-ade-runtime/src/transport.rs
+  s_2f35df8289024d::t_807d0d0700d9b5 2800-2801,3835-3841,3844-3849,3863-3876,3889
+  s_2f35df8289024d::t_a7e076abba4c8d 2785-2793,2796-2799
+crates/winc-ade-runtime/src/delivery.rs
+  s_10d6bf6040b13f::t_cd53c421c51fac 51-58,60-61,66-68,126-127,129,131-137,142-151,155-164,166-185,187-188,191,193,195-200,202,227,357-359
+  s_14cc86fe0a1c18::t_9a83be29e0af13 130,138-141,153,165,186,189-190,192,457-463
+crates/winc-ade-runtime/src/ipc.rs
+  s_10d6bf6040b13f::t_cd53c421c51fac 1738
+crates/winc-ade-app/src/lib.rs
+  s_14cc86fe0a1c18::t_74922c25d45e80 178-181,1843,1857,1860-1864,1869,2074-2180,2951-2953,2955,3073-3087,3220-3222,3543-3548,3565-3570,4505,7313,7318,7327,7387,7389-7413
+  s_14cc86fe0a1c18::t_cc9c7aa8be84cd 172-177,7338-7342,7472-7482,7484-7503,7574-7578,7593-7601
+  s_2f35df8289024d::t_5008b14999878e 7311-7312,7314-7317,7319-7320,7322-7326,7328-7329,7358-7364,7380,7382-7383,7385-7386,7414-7448
+crates/winc-ade-app/src/draw/bot_overview.rs
+  s_14cc86fe0a1c18::t_7075f6394a2473 522-532,535-537
+crates/winc-ade-app/src/layout.rs
+  s_14cc86fe0a1c18::t_d66ce4ea8d4855 354-355
+crates/winc-ade-runtime/src/bot_home.rs
+  s_14cc86fe0a1c18::t_2fed1044dc6955 1109
+docs/architecture/context-map.md
+  s_14cc86fe0a1c18::t_3c6874ec1f55a8 170-171
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "ebf005839520ad4188d178190eebe635402c4de8",
+  "prompts": {},
+  "sessions": {
+    "s_10d6bf6040b13f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c223-2455-7e31-a39b-2eee71b64695",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    },
+    "s_14cc86fe0a1c18": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2bb3f-6b1f-7ef1-893a-08a97d3d5b61",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    },
+    "s_2f35df8289024d": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2cb49-2c8c-7c92-94ea-f5a5fc7e84ec",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
