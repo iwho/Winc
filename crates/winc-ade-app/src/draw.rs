@@ -1033,7 +1033,7 @@ fn draw_nav_card(
                     list,
                 );
                 if bot.has_repository {
-                    draw_repository_badge(frame, p, tr, list);
+                    draw_repository_badge(frame, p, tr, true, (p.sidebar_bg, None), list);
                 }
                 if let Some(status) =
                     bot_nav_status(&bot.id, state.agent_sessions, state.unread_bots)
@@ -1184,7 +1184,14 @@ fn draw_nav_card(
                 );
 
                 if bot.has_repository {
-                    draw_repository_badge(frame, p, avatar, list);
+                    let badge_backdrop = if is_active_bot {
+                        (p.selected_inactive, None)
+                    } else if hovered {
+                        (p.sidebar_bg, Some(p.hover))
+                    } else {
+                        (p.sidebar_bg, None)
+                    };
+                    draw_repository_badge(frame, p, avatar, false, badge_backdrop, list);
                 }
                 // 右侧展开/收起箭头按钮（默认收起，点击才展开子会话列表）
                 let arrow_rect = Rect::new(row.right() - 24.0, row.y + 12.0, 20.0, 20.0);
@@ -2580,12 +2587,48 @@ fn draw_nav_card(
     wt_picker_anchor
 }
 
-fn draw_repository_badge(frame: &mut Frame<'_>, p: &Palette, avatar: Rect, clip: Rect) {
-    let x = avatar.x - 1.0;
-    let y = avatar.bottom() - 11.0;
-    frame.rect_clipped(Rect::new(x, y, 14.0, 12.0), 3.0, p.group_bg, clip);
-    frame.rect_clipped(Rect::new(x + 2.0, y + 2.0, 5.0, 4.0), 1.0, p.accent, clip);
-    frame.rect_clipped(Rect::new(x + 2.0, y + 4.0, 10.0, 6.0), 1.0, p.accent, clip);
+const REPO_FOLDER_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>"#;
+
+fn repository_badge_geometry(avatar: Rect, compact: bool) -> (Rect, Rect, f32) {
+    if compact {
+        let outer = Rect::new(avatar.x - 2.0, avatar.bottom() - 10.0, 12.0, 12.0);
+        (outer, outer.inset(1.0, 1.0), 6.5)
+    } else {
+        let outer = Rect::new(avatar.x - 3.0, avatar.bottom() - 14.0, 17.0, 17.0);
+        (outer, outer.inset(1.5, 1.5), 9.0)
+    }
+}
+
+fn draw_repository_badge(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    avatar: Rect,
+    compact: bool,
+    backdrop: (Color, Option<Color>),
+    clip: Rect,
+) {
+    let (outer, inner, icon_size) = repository_badge_geometry(avatar, compact);
+    frame.rect_clipped(outer, outer.h * 0.5, backdrop.0, clip);
+    if let Some(overlay) = backdrop.1 {
+        frame.rect_clipped(outer, outer.h * 0.5, overlay, clip);
+    }
+    draw_surface(
+        frame,
+        inner,
+        p.group_bg,
+        p.border.alpha(0.6),
+        inner.h * 0.5,
+        clip,
+    );
+    draw_mono_svg_icon(
+        frame,
+        "ade-bot-repo-folder",
+        REPO_FOLDER_SVG,
+        (inner.x + inner.w * 0.5, inner.y + inner.h * 0.5),
+        icon_size,
+        p.text_muted,
+        clip,
+    );
 }
 
 fn draw_home_icon(frame: &mut Frame<'_>, (cx, cy): (f32, f32), color: Color, clip: Rect) {
@@ -7534,6 +7577,31 @@ pub fn draw_quota_popover_overlay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repository_folder_svg_uses_current_color() {
+        assert!(REPO_FOLDER_SVG.contains("<svg"));
+        assert!(REPO_FOLDER_SVG.contains("currentColor"));
+    }
+
+    #[test]
+    fn repository_badge_scales_at_avatar_bottom_left() {
+        for (compact, size, diameter, core, offset, icon) in [
+            (false, 32.0, 17.0, 14.0, 3.0, 9.0),
+            (true, 22.0, 12.0, 10.0, 2.0, 6.5),
+        ] {
+            let avatar = Rect::new(20.0, 40.0, size, size);
+            let (outer, inner, icon_size) = repository_badge_geometry(avatar, compact);
+            assert_eq!((outer.w, outer.h), (diameter, diameter));
+            assert_eq!((inner.w, inner.h), (core, core));
+            assert_eq!(outer.x, avatar.x - offset);
+            assert_eq!(outer.bottom(), avatar.bottom() + offset);
+            assert_eq!(outer.x + outer.w * 0.5, inner.x + inner.w * 0.5);
+            assert_eq!(outer.y + outer.h * 0.5, inner.y + inner.h * 0.5);
+            assert_eq!(icon_size, icon);
+            assert!(icon_size < inner.w);
+        }
+    }
 
     #[test]
     fn project_badge_colors_avoid_collisions_and_skip_home() {
