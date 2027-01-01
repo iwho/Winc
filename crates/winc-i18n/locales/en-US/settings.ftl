@@ -550,6 +550,7 @@ settings-version = Version
 settings-version-line = Version { $version }
 settings-build-time = Build time { $timestamp }
 settings-legal = © 2026 Chenyme and DEEIX AI · Licensed under { $license }, without warranty
+settings-legal-krabo = Based on Winc · © 2026 Chenyme and DEEIX AI · Licensed under { $license }, without warranty
 settings-website = Website
 settings-sponsor = Sponsor
 settings-license = License

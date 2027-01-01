@@ -550,6 +550,7 @@ settings-version = 版本
 settings-version-line = 版本 { $version }
 settings-build-time = 构建时间 { $timestamp }
 settings-legal = © 2026 Chenyme 和 DEEIX AI · 以 { $license } 发布，不提供任何担保
+settings-legal-krabo = 基于 Winc · © 2026 Chenyme 和 DEEIX AI · 以 { $license } 发布，不提供任何担保
 settings-website = 官网
 settings-sponsor = 赞助
 settings-license = 开源许可
