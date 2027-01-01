@@ -93,6 +93,24 @@ pub trait ProviderFactory: Send + Sync + 'static {
         root: PathBuf,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> std::io::Result<Box<dyn AgentProvider>>;
+
+    /// 在指定工作目录启动对应后端的提供商连接，并按后端隔离策略传递 `skip_permissions`。
+    ///
+    /// 默认忽略 `skip_permissions` 并委派给 [`Self::connect`]，以保持既有自定义工厂兼容。
+    ///
+    /// # Errors
+    ///
+    /// 启动进程或传输线程失败时返回 I/O 错误。
+    fn connect_with_permissions(
+        &self,
+        backend: Backend,
+        root: PathBuf,
+        skip_permissions: bool,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> std::io::Result<Box<dyn AgentProvider>> {
+        let _ = skip_permissions;
+        self.connect(backend, root, wake)
+    }
 }
 
 /// 默认工厂：直接调用 [`Backend::connect_with_path`] 启动真实 Agent 后端。
@@ -106,14 +124,85 @@ impl ProviderFactory for DefaultProviderFactory {
         root: PathBuf,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> std::io::Result<Box<dyn AgentProvider>> {
+        self.connect_with_permissions(backend, root, false, wake)
+    }
+
+    fn connect_with_permissions(
+        &self,
+        backend: Backend,
+        root: PathBuf,
+        skip_permissions: bool,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> std::io::Result<Box<dyn AgentProvider>> {
+        let effective_skip = backend == Backend::Antigravity && skip_permissions;
         backend.connect_with_path(
             root,
             true,
             None,
             || std::env::var_os("PATH"),
-            false,
+            effective_skip,
             move || wake(),
         )
+    }
+}
+
+/// 自动派工入口解析后的有效权限策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResolvedDispatchPermissions {
+    key: &'static str,
+    mode: winc_agent::PermissionMode,
+    skip_permissions: bool,
+}
+
+/// 仅在自动派工链路解析默认权限：
+/// - 未显式指定时，默认为后端完全访问免交互（Antigravity 为 `skip`，其余后端为 `full`）。
+/// - 显式指定 `ask` / `auto` / `full` / `skip` 时严格尊重，不提权。
+/// - `skip_permissions` 始终按 `backend == Backend::Antigravity` 隔离。
+fn resolve_dispatch_permissions(
+    backend: Backend,
+    raw: Option<&str>,
+) -> Result<ResolvedDispatchPermissions, String> {
+    use winc_agent::PermissionMode;
+
+    match raw {
+        None => Ok(if backend == Backend::Antigravity {
+            ResolvedDispatchPermissions {
+                key: "skip",
+                mode: PermissionMode::FullAccess,
+                skip_permissions: true,
+            }
+        } else {
+            ResolvedDispatchPermissions {
+                key: "full",
+                mode: PermissionMode::FullAccess,
+                skip_permissions: false,
+            }
+        }),
+        Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "ask" => Ok(ResolvedDispatchPermissions {
+                key: "ask",
+                mode: PermissionMode::Ask,
+                skip_permissions: false,
+            }),
+            "auto" => Ok(ResolvedDispatchPermissions {
+                key: "auto",
+                mode: PermissionMode::AutoReview,
+                skip_permissions: false,
+            }),
+            "full" => Ok(ResolvedDispatchPermissions {
+                key: "full",
+                mode: PermissionMode::FullAccess,
+                skip_permissions: false,
+            }),
+            "skip" => Ok(ResolvedDispatchPermissions {
+                key: "skip",
+                mode: PermissionMode::FullAccess,
+                skip_permissions: backend == Backend::Antigravity,
+            }),
+            other => Err(format!(
+                "invalid dispatch permissions '{other}': expected ask, auto, full, or skip"
+            )),
+        },
     }
 }
 
@@ -842,7 +931,7 @@ impl Engine {
                 schedule.title, schedule.prompt
             )
         };
-        match self.connect_provider(bot.backend, paths.working_dir, &session_id) {
+        match self.connect_provider(bot.backend, paths.working_dir, &session_id, false) {
             Ok(provider) => {
                 self.conns.insert(
                     session_id.clone(),
@@ -1421,6 +1510,15 @@ impl Engine {
             }
         }
 
+        let resolved_permissions =
+            match resolve_dispatch_permissions(selected_backend, req.permissions.as_deref()) {
+                Ok(perms) => perms,
+                Err(err) => {
+                    self.emit(RuntimeEvent::Error(RuntimeError::Provider(err)));
+                    return;
+                }
+            };
+
         let base_ref = req
             .base_ref
             .as_deref()
@@ -1495,7 +1593,12 @@ impl Engine {
         if host_managed {
             // 宿主托管：由 GUI 在目标工作树创建真实线程，运行时不启动影子 provider。
         } else {
-            match self.connect_provider(selected_backend, worktree_path.clone(), &session_id) {
+            match self.connect_provider(
+                selected_backend,
+                worktree_path.clone(),
+                &session_id,
+                resolved_permissions.skip_permissions,
+            ) {
                 Ok(provider) => {
                     // 握手完成（Ready）后才提交 NewSession，SessionOpened 后再发送 brief。
                     self.conns.insert(
@@ -1507,6 +1610,7 @@ impl Engine {
                             pending_resume_id: None,
                             pending_brief: Some(PendingPrompt {
                                 text: brief.clone(),
+                                permissions: resolved_permissions.mode,
                                 ..Default::default()
                             }),
                         },
@@ -1532,7 +1636,7 @@ impl Engine {
             from_bot: req.from_bot,
             model: req.model,
             effort: req.effort,
-            permissions: req.permissions,
+            permissions: Some(resolved_permissions.key.to_owned()),
             fallback_backends: remaining_fallbacks,
             session_id: session_id.clone(),
             status,
@@ -1664,7 +1768,7 @@ impl Engine {
             updated_at: now,
         };
 
-        match self.connect_provider(backend, worktree_path, &session_id) {
+        match self.connect_provider(backend, worktree_path, &session_id, false) {
             Ok(provider) => {
                 self.conns.insert(
                     session_id.clone(),
@@ -1728,7 +1832,8 @@ impl Engine {
             return;
         }
 
-        match self.connect_provider(backend, worktree_path, session_id) {
+        let skip_permissions = self.resume_skip_permissions(session_id, backend, prompt.as_ref());
+        match self.connect_provider(backend, worktree_path, session_id, skip_permissions) {
             Ok(provider) => {
                 // Resume / NewSession 均在 Ready 之后提交。
                 self.conns.insert(
@@ -1974,18 +2079,42 @@ impl Engine {
         }
     }
 
+    fn resume_skip_permissions(
+        &self,
+        session_id: &str,
+        backend: Backend,
+        prompt: Option<&PendingPrompt>,
+    ) -> bool {
+        if prompt.is_some_and(|p| p.permissions != winc_agent::PermissionMode::FullAccess) {
+            return false;
+        }
+        let Some(dispatch) = self
+            .state
+            .dispatches
+            .iter()
+            .find(|d| d.session_id == session_id)
+        else {
+            return false;
+        };
+        resolve_dispatch_permissions(backend, dispatch.permissions.as_deref())
+            .is_ok_and(|perms| perms.skip_permissions)
+    }
+
     fn connect_provider(
         &self,
         backend: Backend,
         worktree_path: PathBuf,
         session_id: &str,
+        skip_permissions: bool,
     ) -> std::io::Result<Box<dyn AgentProvider>> {
         let tx = self.self_tx.clone();
         let sid = session_id.to_owned();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let _ = tx.send(InternalMsg::ProviderWake(sid.clone()));
         });
-        self.factory.connect(backend, worktree_path, wake)
+        let effective_skip = backend == Backend::Antigravity && skip_permissions;
+        self.factory
+            .connect_with_permissions(backend, worktree_path, effective_skip, wake)
     }
 
     fn drain_session(&mut self, session_id: &str) {
@@ -5740,5 +5869,715 @@ mod tests {
                 1
             );
         }
+    }
+
+    type RecordedConnects = Arc<Mutex<Vec<(Backend, PathBuf, bool)>>>;
+    type RecordedSends = Arc<Mutex<Vec<(Backend, PathBuf, String, PermissionMode)>>>;
+
+    #[derive(Clone)]
+    struct PermissionRecordingFactory {
+        connects: RecordedConnects,
+        sends: RecordedSends,
+    }
+
+    impl PermissionRecordingFactory {
+        fn new() -> Self {
+            Self {
+                connects: Arc::new(Mutex::new(Vec::new())),
+                sends: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    struct PermissionRecordingProvider {
+        backend: Backend,
+        root: PathBuf,
+        queue: VecDeque<AgentEvent>,
+        sends: RecordedSends,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    }
+
+    impl AgentProvider for PermissionRecordingProvider {
+        fn submit(&mut self, command: AgentCommand) -> Result<u64, SubmitError> {
+            match command {
+                AgentCommand::NewSession
+                | AgentCommand::NewBotSession(..)
+                | AgentCommand::Resume(_) => {
+                    let prov_id = match command {
+                        AgentCommand::Resume(id) => id,
+                        _ => format!("p-{}-{}", self.backend.key(), self.root.display()),
+                    };
+                    self.queue.push_back(AgentEvent::SessionOpened(
+                        1,
+                        Session {
+                            id: prov_id,
+                            cwd: self.root.clone(),
+                            title: format!("Session@{}", self.root.display()),
+                            model: None,
+                            effort: None,
+                            updated_at: None,
+                        },
+                        Vec::new(),
+                        None,
+                    ));
+                    (self.wake)();
+                    Ok(1)
+                }
+                AgentCommand::Send {
+                    session,
+                    text,
+                    permissions,
+                    ..
+                } => {
+                    self.sends.lock().unwrap().push((
+                        self.backend,
+                        self.root.clone(),
+                        text.clone(),
+                        permissions,
+                    ));
+                    let key = TurnKey {
+                        session,
+                        turn: "t-1".to_owned(),
+                    };
+                    self.queue
+                        .push_back(AgentEvent::TurnStarted(Some(2), key.clone()));
+                    self.queue.push_back(AgentEvent::Approval(Approval {
+                        id: 1,
+                        turn: key,
+                        item: "i-1".to_owned(),
+                        kind: ApprovalKind::Command,
+                        details: "business approval".to_owned(),
+                        command: Some(CommandApproval {
+                            command: Some(format!("echo {text}")),
+                            ..Default::default()
+                        }),
+                        reviewable: true,
+                        decisions: vec![ApprovalDecision::Accept, ApprovalDecision::Decline],
+                    }));
+                    (self.wake)();
+                    Ok(2)
+                }
+                AgentCommand::Approve { approval, .. } => {
+                    let key = TurnKey {
+                        session: format!("p-{}-{}", self.backend.key(), self.root.display()),
+                        turn: "t-1".to_owned(),
+                    };
+                    self.queue.push_back(AgentEvent::ApprovalResolved(approval));
+                    self.queue
+                        .push_back(AgentEvent::TurnEnded(key, TurnStatus::Completed));
+                    (self.wake)();
+                    Ok(3)
+                }
+                _ => Ok(99),
+            }
+        }
+
+        fn drain(&mut self) -> Vec<AgentEvent> {
+            self.queue.drain(..).collect()
+        }
+    }
+
+    impl ProviderFactory for PermissionRecordingFactory {
+        fn connect(
+            &self,
+            backend: Backend,
+            root: PathBuf,
+            wake: Arc<dyn Fn() + Send + Sync>,
+        ) -> std::io::Result<Box<dyn AgentProvider>> {
+            self.connect_with_permissions(backend, root, false, wake)
+        }
+
+        fn connect_with_permissions(
+            &self,
+            backend: Backend,
+            root: PathBuf,
+            skip_permissions: bool,
+            wake: Arc<dyn Fn() + Send + Sync>,
+        ) -> std::io::Result<Box<dyn AgentProvider>> {
+            self.connects
+                .lock()
+                .unwrap()
+                .push((backend, root.clone(), skip_permissions));
+            let mut queue = VecDeque::new();
+            queue.push_back(AgentEvent::Ready {
+                login_required: false,
+            });
+            Ok(Box::new(PermissionRecordingProvider {
+                backend,
+                root,
+                queue,
+                sends: Arc::clone(&self.sends),
+                wake,
+            }))
+        }
+    }
+
+    #[test]
+    fn resolve_dispatch_permissions_maps_defaults_explicit_limits_and_isolation() {
+        for backend in [Backend::Codex, Backend::Claude, Backend::OpenCode] {
+            let def = resolve_dispatch_permissions(backend, None).expect("default perms");
+            assert_eq!(def.key, "full");
+            assert_eq!(def.mode, PermissionMode::FullAccess);
+            assert!(!def.skip_permissions);
+
+            let skip = resolve_dispatch_permissions(backend, Some("skip")).expect("skip isolated");
+            assert_eq!(skip.key, "skip");
+            assert_eq!(skip.mode, PermissionMode::FullAccess);
+            assert!(!skip.skip_permissions);
+        }
+
+        let agy_def =
+            resolve_dispatch_permissions(Backend::Antigravity, None).expect("agy default");
+        assert_eq!(agy_def.key, "skip");
+        assert_eq!(agy_def.mode, PermissionMode::FullAccess);
+        assert!(agy_def.skip_permissions);
+
+        let agy_full =
+            resolve_dispatch_permissions(Backend::Antigravity, Some("full")).expect("agy full");
+        assert_eq!(agy_full.key, "full");
+        assert_eq!(agy_full.mode, PermissionMode::FullAccess);
+        assert!(!agy_full.skip_permissions);
+
+        let agy_skip =
+            resolve_dispatch_permissions(Backend::Antigravity, Some("SKIP")).expect("agy skip");
+        assert_eq!(agy_skip.key, "skip");
+        assert_eq!(agy_skip.mode, PermissionMode::FullAccess);
+        assert!(agy_skip.skip_permissions);
+
+        for backend in Backend::ALL {
+            let ask = resolve_dispatch_permissions(backend, Some(" Ask ")).expect("ask preserved");
+            assert_eq!(ask.key, "ask");
+            assert_eq!(ask.mode, PermissionMode::Ask);
+            assert!(!ask.skip_permissions);
+
+            let auto = resolve_dispatch_permissions(backend, Some("auto")).expect("auto preserved");
+            assert_eq!(auto.key, "auto");
+            assert_eq!(auto.mode, PermissionMode::AutoReview);
+            assert!(!auto.skip_permissions);
+        }
+
+        for invalid in ["", "   ", "yolo", "fullAccess"] {
+            let err = resolve_dispatch_permissions(Backend::Codex, Some(invalid))
+                .expect_err("invalid permissions must fail");
+            assert!(
+                err.contains("invalid dispatch permissions"),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn dispatch_default_and_explicit_permissions_flow_through_connect_send_and_record() {
+        let dir = temp_dispatch_dir("perm-flow");
+        let wt_codex = dir.join("wt-codex");
+        let wt_agy = dir.join("wt-agy");
+        let wt_agy_ask = dir.join("wt-agy-ask");
+        let wt_agy_full = dir.join("wt-agy-full");
+        let wt_codex_skip = dir.join("wt-codex-skip");
+        for wt in [
+            &wt_codex,
+            &wt_agy,
+            &wt_agy_ask,
+            &wt_agy_full,
+            &wt_codex_skip,
+        ] {
+            std::fs::create_dir_all(wt).unwrap();
+        }
+        let missing_wt = dir.join("wt-invalid");
+
+        let factory = PermissionRecordingFactory::new();
+        let mut rt =
+            InProcessTransport::start(RuntimeConfig::default(), Arc::new(factory.clone()), || {});
+
+        let send_dispatch = |rt: &mut InProcessTransport,
+                             branch: &str,
+                             backend: Backend,
+                             wt: &PathBuf,
+                             brief: &str,
+                             permissions: Option<&str>| {
+            rt.send(RuntimeCommand::DispatchTask(DispatchRequest {
+                repo: dir.clone(),
+                branch: branch.to_owned(),
+                base_ref: None,
+                backend,
+                brief: brief.to_owned(),
+                from_bot: Some("bot-1".to_owned()),
+                worktree_path: Some(wt.clone()),
+                model: None,
+                effort: None,
+                permissions: permissions.map(str::to_owned),
+                fallback_backends: Vec::new(),
+            }))
+            .unwrap();
+        };
+
+        send_dispatch(
+            &mut rt,
+            "feat/codex-def",
+            Backend::Codex,
+            &wt_codex,
+            "codex-def",
+            None,
+        );
+        send_dispatch(
+            &mut rt,
+            "feat/agy-def",
+            Backend::Antigravity,
+            &wt_agy,
+            "agy-def",
+            None,
+        );
+        send_dispatch(
+            &mut rt,
+            "feat/agy-ask",
+            Backend::Antigravity,
+            &wt_agy_ask,
+            "agy-ask",
+            Some("ask"),
+        );
+        send_dispatch(
+            &mut rt,
+            "feat/agy-full",
+            Backend::Antigravity,
+            &wt_agy_full,
+            "agy-full",
+            Some("full"),
+        );
+        send_dispatch(
+            &mut rt,
+            "feat/codex-skip",
+            Backend::Codex,
+            &wt_codex_skip,
+            "codex-skip",
+            Some("skip"),
+        );
+
+        wait_until(|| {
+            let snap = rt.snapshot();
+            snap.dispatches.len() == 5
+                && factory.sends.lock().unwrap().len() == 5
+                && snap
+                    .sessions
+                    .iter()
+                    .all(|s| !s.pending_approvals.is_empty())
+        });
+
+        let connects = factory.connects.lock().unwrap().clone();
+        assert!(connects.contains(&(Backend::Codex, wt_codex.clone(), false)));
+        assert!(connects.contains(&(Backend::Antigravity, wt_agy.clone(), true)));
+        assert!(connects.contains(&(Backend::Antigravity, wt_agy_ask.clone(), false)));
+        assert!(connects.contains(&(Backend::Antigravity, wt_agy_full.clone(), false)));
+        assert!(connects.contains(&(Backend::Codex, wt_codex_skip.clone(), false)));
+
+        let sends = factory.sends.lock().unwrap().clone();
+        assert!(sends.contains(&(
+            Backend::Codex,
+            wt_codex.clone(),
+            "codex-def".to_owned(),
+            PermissionMode::FullAccess
+        )));
+        assert!(sends.contains(&(
+            Backend::Antigravity,
+            wt_agy.clone(),
+            "agy-def".to_owned(),
+            PermissionMode::FullAccess
+        )));
+        assert!(sends.contains(&(
+            Backend::Antigravity,
+            wt_agy_ask.clone(),
+            "agy-ask".to_owned(),
+            PermissionMode::Ask
+        )));
+        assert!(sends.contains(&(
+            Backend::Antigravity,
+            wt_agy_full.clone(),
+            "agy-full".to_owned(),
+            PermissionMode::FullAccess
+        )));
+        assert!(sends.contains(&(
+            Backend::Codex,
+            wt_codex_skip.clone(),
+            "codex-skip".to_owned(),
+            PermissionMode::FullAccess
+        )));
+
+        let snap = rt.snapshot();
+        let perm_for = |branch: &str| {
+            snap.dispatches
+                .iter()
+                .find(|d| d.branch == branch)
+                .and_then(|d| d.permissions.as_deref())
+        };
+        assert_eq!(perm_for("feat/codex-def"), Some("full"));
+        assert_eq!(perm_for("feat/agy-def"), Some("skip"));
+        assert_eq!(perm_for("feat/agy-ask"), Some("ask"));
+        assert_eq!(perm_for("feat/agy-full"), Some("full"));
+        assert_eq!(perm_for("feat/codex-skip"), Some("skip"));
+
+        // Business approval events remain intact and resolvable.
+        let codex_approval = snap
+            .sessions
+            .iter()
+            .find(|s| s.worktree_path == wt_codex)
+            .unwrap()
+            .pending_approvals[0];
+        rt.send(RuntimeCommand::RespondApproval {
+            approval_id: codex_approval,
+            decision: ApprovalDecision::Accept,
+        })
+        .unwrap();
+        wait_until(|| {
+            rt.snapshot()
+                .dispatches
+                .iter()
+                .any(|d| d.branch == "feat/codex-def" && d.status == DispatchStatus::Completed)
+        });
+
+        // Invalid explicit permission is rejected before creating a worktree or dispatch record.
+        let _ = rt.drain_events();
+        send_dispatch(
+            &mut rt,
+            "feat/invalid",
+            Backend::Antigravity,
+            &missing_wt,
+            "should-fail",
+            Some("yolo"),
+        );
+        let mut saw_invalid = false;
+        wait_until(|| {
+            for ev in rt.drain_events() {
+                if let RuntimeEvent::Error(RuntimeError::Provider(msg)) = ev
+                    && msg.contains("invalid dispatch permissions")
+                {
+                    saw_invalid = true;
+                    return true;
+                }
+            }
+            false
+        });
+        assert!(saw_invalid);
+        assert!(!missing_wt.exists());
+        assert_eq!(rt.snapshot().dispatches.len(), 5);
+
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dispatch_quota_fallback_resume_and_retry_preserve_permission_semantics() {
+        let dir = temp_dispatch_dir("perm-resume");
+        let wt_fb = dir.join("wt-fb");
+        let wt_legacy = dir.join("wt-legacy");
+        let wt_ask = dir.join("wt-ask");
+        for wt in [&wt_fb, &wt_legacy, &wt_ask] {
+            std::fs::create_dir_all(wt).unwrap();
+        }
+        let state_path = dir.join("ade-state.json");
+
+        // 1) Quota fallback from Codex (permissions: None) to Antigravity resolves Antigravity default ("skip").
+        let factory1 = PermissionRecordingFactory::new();
+        let mut rt1 = InProcessTransport::start(
+            RuntimeConfig {
+                state_path: Some(state_path.clone()),
+                host_managed_dispatch: false,
+            },
+            Arc::new(factory1.clone()),
+            || {},
+        );
+        let now = now_secs();
+        rt1.send(RuntimeCommand::ReportAgentQuotas(vec![
+            crate::quota::AgentQuotaSnapshot {
+                backend: Backend::Codex,
+                tier: None,
+                buckets: vec![crate::quota::QuotaBucket {
+                    group: "Codex".to_owned(),
+                    label: "5h".to_owned(),
+                    window_minutes: 300,
+                    remaining_pct: 0.0,
+                    resets_at: Some(now + 3600),
+                    note: None,
+                }],
+                updated_at: now,
+                error: None,
+            },
+        ]))
+        .unwrap();
+        rt1.send(RuntimeCommand::DispatchTask(DispatchRequest {
+            repo: dir.clone(),
+            branch: "feat/fb-agy".to_owned(),
+            base_ref: None,
+            backend: Backend::Codex,
+            brief: "fallback-job".to_owned(),
+            from_bot: Some("bot-1".to_owned()),
+            worktree_path: Some(wt_fb.clone()),
+            model: None,
+            effort: None,
+            permissions: None,
+            fallback_backends: vec![Backend::Antigravity],
+        }))
+        .unwrap();
+        rt1.send(RuntimeCommand::DispatchTask(DispatchRequest {
+            repo: dir.clone(),
+            branch: "feat/ask-agy".to_owned(),
+            base_ref: None,
+            backend: Backend::Antigravity,
+            brief: "ask-job".to_owned(),
+            from_bot: Some("bot-1".to_owned()),
+            worktree_path: Some(wt_ask.clone()),
+            model: None,
+            effort: None,
+            permissions: Some("ask".to_owned()),
+            fallback_backends: Vec::new(),
+        }))
+        .unwrap();
+
+        wait_until(|| {
+            rt1.snapshot().dispatches.len() == 2 && factory1.sends.lock().unwrap().len() == 2
+        });
+        assert!(factory1.connects.lock().unwrap().contains(&(
+            Backend::Antigravity,
+            wt_fb.clone(),
+            true
+        )));
+        assert!(factory1.connects.lock().unwrap().contains(&(
+            Backend::Antigravity,
+            wt_ask.clone(),
+            false
+        )));
+        let fb_rec = rt1
+            .snapshot()
+            .dispatches
+            .iter()
+            .find(|d| d.branch == "feat/fb-agy")
+            .unwrap()
+            .clone();
+        assert_eq!(fb_rec.backend, Backend::Antigravity);
+        assert_eq!(fb_rec.permissions.as_deref(), Some("skip"));
+        let ask_rec = rt1
+            .snapshot()
+            .dispatches
+            .iter()
+            .find(|d| d.branch == "feat/ask-agy")
+            .unwrap()
+            .clone();
+        assert_eq!(ask_rec.permissions.as_deref(), Some("ask"));
+        rt1.shutdown();
+
+        // Inject a legacy persisted Antigravity dispatch record with permissions: None.
+        let mut persisted = crate::store::load_state(&state_path).expect("load state");
+        persisted.dispatches.push(DispatchRecord {
+            id: "dispatch-legacy".to_owned(),
+            repo: dir.clone(),
+            branch: "feat/legacy-agy".to_owned(),
+            base_ref: None,
+            worktree: wt_legacy.clone(),
+            backend: Backend::Antigravity,
+            brief: "legacy-job".to_owned(),
+            from_bot: Some("bot-1".to_owned()),
+            model: None,
+            effort: None,
+            permissions: None,
+            fallback_backends: Vec::new(),
+            session_id: "session-legacy".to_owned(),
+            status: DispatchStatus::Failed,
+            summary: None,
+            error_code: None,
+            retry_at: None,
+            requested_backend: None,
+            fallback_reason: None,
+            created_at: now,
+            updated_at: now,
+        });
+        persisted.sessions.push(SessionRecord {
+            id: "session-legacy".to_owned(),
+            backend: Backend::Antigravity,
+            provider_session_id: Some("p-legacy".to_owned()),
+            project_root: dir.clone(),
+            worktree_path: wt_legacy.clone(),
+            title: "legacy".to_owned(),
+            status: SessionStatus::Idle,
+            active_turn: None,
+            last_turn_status: None,
+            last_error: None,
+            pending_approvals: Vec::new(),
+            pending_elicitations: Vec::new(),
+            updated_at: now,
+        });
+        crate::store::save_state(&state_path, &persisted).expect("save legacy state");
+
+        // 2) Restart: verify resume and idle SendPrompt permission behavior.
+        let factory2 = PermissionRecordingFactory::new();
+        let mut rt2 = InProcessTransport::start(
+            RuntimeConfig {
+                state_path: Some(state_path.clone()),
+                host_managed_dispatch: false,
+            },
+            Arc::new(factory2.clone()),
+            || {},
+        );
+
+        // Resume default Antigravity dispatch -> skip_permissions = true.
+        rt2.send(RuntimeCommand::ResumeSession {
+            session_id: fb_rec.session_id.clone(),
+        })
+        .unwrap();
+        // Resume explicit "ask" Antigravity dispatch -> skip_permissions = false.
+        rt2.send(RuntimeCommand::ResumeSession {
+            session_id: ask_rec.session_id.clone(),
+        })
+        .unwrap();
+        // Idle legacy Antigravity dispatch receiving explicit Ask SendPrompt -> NO escalation.
+        rt2.send(RuntimeCommand::SendPrompt {
+            session_id: "session-legacy".to_owned(),
+            text: "follow-up-ask".to_owned(),
+            model: None,
+            effort: None,
+            permissions: PermissionMode::Ask,
+            plan_mode: false,
+        })
+        .unwrap();
+        // Retry legacy dispatch without override -> resolves to Antigravity default ("skip", FullAccess, skip=true).
+        rt2.send(RuntimeCommand::DispatchTask(DispatchRequest {
+            repo: dir.clone(),
+            branch: "feat/legacy-agy".to_owned(),
+            base_ref: None,
+            backend: Backend::Antigravity,
+            brief: "legacy-retry".to_owned(),
+            from_bot: Some("bot-1".to_owned()),
+            worktree_path: Some(wt_legacy.clone()),
+            model: None,
+            effort: None,
+            permissions: None,
+            fallback_backends: Vec::new(),
+        }))
+        .unwrap();
+
+        wait_until(|| {
+            factory2.connects.lock().unwrap().len() == 4
+                && factory2.sends.lock().unwrap().len() == 2
+        });
+
+        let connects2 = factory2.connects.lock().unwrap().clone();
+        assert!(connects2.contains(&(Backend::Antigravity, wt_fb.clone(), true)));
+        assert!(connects2.contains(&(Backend::Antigravity, wt_ask.clone(), false)));
+        // Count connects to wt_legacy: one with false (Ask follow-up), one with true (default retry).
+        let legacy_connects: Vec<bool> = connects2
+            .iter()
+            .filter(|(b, p, _)| *b == Backend::Antigravity && p == &wt_legacy)
+            .map(|(_, _, skip)| *skip)
+            .collect();
+        assert_eq!(legacy_connects.len(), 2);
+        assert!(legacy_connects.contains(&false));
+        assert!(legacy_connects.contains(&true));
+
+        let sends2 = factory2.sends.lock().unwrap().clone();
+        assert!(sends2.contains(&(
+            Backend::Antigravity,
+            wt_legacy.clone(),
+            "follow-up-ask".to_owned(),
+            PermissionMode::Ask
+        )));
+        assert!(sends2.contains(&(
+            Backend::Antigravity,
+            wt_legacy.clone(),
+            "legacy-retry".to_owned(),
+            PermissionMode::FullAccess
+        )));
+
+        rt2.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_session_start_resume_and_send_are_not_escalated() {
+        let dir = temp_dispatch_dir("perm-manual");
+        let wt = dir.join("wt-manual");
+        std::fs::create_dir_all(&wt).unwrap();
+        let state_path = dir.join("ade-state.json");
+
+        let factory1 = PermissionRecordingFactory::new();
+        let mut rt1 = InProcessTransport::start(
+            RuntimeConfig {
+                state_path: Some(state_path.clone()),
+                host_managed_dispatch: false,
+            },
+            Arc::new(factory1.clone()),
+            || {},
+        );
+        rt1.send(RuntimeCommand::StartSession {
+            backend: Backend::Antigravity,
+            project_root: dir.clone(),
+            worktree_path: wt.clone(),
+            title: Some("manual".to_owned()),
+        })
+        .unwrap();
+        wait_until(|| {
+            rt1.snapshot()
+                .sessions
+                .iter()
+                .any(|s| s.provider_session_id.is_some())
+        });
+        let sid = rt1.snapshot().sessions[0].id.clone();
+        rt1.send(RuntimeCommand::SendPrompt {
+            session_id: sid.clone(),
+            text: "manual-ask".to_owned(),
+            model: None,
+            effort: None,
+            permissions: PermissionMode::Ask,
+            plan_mode: false,
+        })
+        .unwrap();
+        wait_until(|| factory1.sends.lock().unwrap().len() == 1);
+        assert_eq!(
+            *factory1.connects.lock().unwrap(),
+            vec![(Backend::Antigravity, wt.clone(), false)]
+        );
+        assert_eq!(
+            *factory1.sends.lock().unwrap(),
+            vec![(
+                Backend::Antigravity,
+                wt.clone(),
+                "manual-ask".to_owned(),
+                PermissionMode::Ask
+            )]
+        );
+        rt1.shutdown();
+
+        // After restart, even a FullAccess follow-up on a manual Antigravity session keeps skip_permissions = false.
+        let factory2 = PermissionRecordingFactory::new();
+        let mut rt2 = InProcessTransport::start(
+            RuntimeConfig {
+                state_path: Some(state_path),
+                host_managed_dispatch: false,
+            },
+            Arc::new(factory2.clone()),
+            || {},
+        );
+        rt2.send(RuntimeCommand::SendPrompt {
+            session_id: sid,
+            text: "manual-followup".to_owned(),
+            model: None,
+            effort: None,
+            permissions: PermissionMode::FullAccess,
+            plan_mode: false,
+        })
+        .unwrap();
+        wait_until(|| factory2.sends.lock().unwrap().len() == 1);
+        assert_eq!(
+            *factory2.connects.lock().unwrap(),
+            vec![(Backend::Antigravity, wt.clone(), false)]
+        );
+        assert_eq!(
+            *factory2.sends.lock().unwrap(),
+            vec![(
+                Backend::Antigravity,
+                wt,
+                "manual-followup".to_owned(),
+                PermissionMode::FullAccess
+            )]
+        );
+
+        rt2.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
