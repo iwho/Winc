@@ -487,38 +487,6 @@ pub(super) fn draw_status(app: &mut App, frame: &mut Frame<'_>) {
     status_hits.clear();
 
     let small = app.fonts.ui_small;
-    // 图标按钮在最右边：内置按钮的顺序见 `STATUS`，其后是插件按钮。
-    let button_hits = super::bar_buttons::draw_status_builtins(app, frame, bar, &mut right);
-    let mut plugin_hits = std::mem::take(&mut app.hits.plugin_status);
-    let _plugin_changed = super::bar_buttons::draw_status_buttons(
-        app,
-        frame,
-        bar,
-        &mut right,
-        ITEM_GAP,
-        bar.x + MIN_RIGHT_X,
-        &mut plugin_hits,
-    );
-    app.hits.plugin_status = plugin_hits;
-    draw_debug_status(app, frame, bar, &mut right, &mut status_hits);
-
-    if app.agent_enabled()
-        && let Some((pill, center)) = icon_slot(bar, &mut right, 1.0)
-    {
-        let item = StatusItem::Agent;
-        let hovered = app.pointer.hover == Hover::Status(item);
-        let open = app.agent.as_ref().is_some_and(|panel| panel.shown);
-        draw_button(frame, p, pill, bar, hovered, false);
-        let color = if open {
-            p.accent
-        } else if hovered {
-            p.text
-        } else {
-            p.text_muted
-        };
-        super::agent::draw_agent_mark(frame, center, color, bar);
-        status_hits.push((pill.intersect(bar), item));
-    }
     let markdown_preview = doc.filter(|doc| {
         doc.preview_mode() == winc_editor::PreviewMode::Visual
             && doc.preview_kind() == Some(winc_editor::PreviewKind::Markdown)
@@ -526,64 +494,11 @@ pub(super) fn draw_status(app: &mut App, frame: &mut Frame<'_>) {
             && !combined
     });
     let lock_doc = shown.filter(|doc| doc.can_lock()).or(markdown_preview);
-    if let Some(doc) = lock_doc
-        && let Some((pill, center)) = icon_slot(bar, &mut right, 1.0)
-    {
-        let item = StatusItem::ReadOnly;
-        let locked = doc.readonly_reason().is_some();
-        let hovered = app.pointer.hover == Hover::Status(item);
-        let pressed = app.overlays.menu_button == Some(MenuButton::Status(item));
-        draw_button(frame, p, pill, bar, hovered || locked, pressed);
-        let color = if locked || hovered {
-            p.text
-        } else {
-            p.text_muted
-        };
-        icons::status_lock(frame, center, !locked, color, bar);
-        status_hits.push((pill.intersect(bar), item));
-    }
-
-    // 启用了 SSH 动态隧道、自定义代理或本地 HTTP 桥接时显示代理状态图标与状态圆点。
     let proxy_status = winc_editor::proxy::status();
     let show_proxy = matches!(
         proxy_status.source,
         winc_editor::proxy::SourceKind::Ssh | winc_editor::proxy::SourceKind::Custom
     ) || proxy_status.bridge_port.is_some();
-    if show_proxy && let Some((pill, center)) = icon_slot(bar, &mut right, 1.0) {
-        use winc_editor::proxy::{SourceKind, TunnelStatus};
-        let item = StatusItem::Proxy;
-        let hovered = app.pointer.hover == Hover::Status(item);
-        let pressed = app.overlays.menu_button == Some(MenuButton::Status(item));
-        draw_button(frame, p, pill, bar, hovered, pressed);
-        let (icon_color, dot_color) = match (&proxy_status.source, &proxy_status.tunnel) {
-            (SourceKind::Ssh, TunnelStatus::Ready { .. }) => (p.accent, Some(p.accent)),
-            (
-                SourceKind::Ssh,
-                TunnelStatus::Connecting { .. } | TunnelStatus::Reconnecting { .. },
-            ) => (p.warning, Some(p.warning)),
-            (SourceKind::Ssh, TunnelStatus::Failed { .. }) => (p.error, Some(p.error)),
-            (SourceKind::Ssh, TunnelStatus::Stopped | TunnelStatus::Disabled) => {
-                (p.text_muted, None)
-            }
-            _ => (if hovered { p.text } else { p.text_muted }, Some(p.accent)),
-        };
-        icons::globe(frame, center, 0.92, icon_color, bar);
-        if let Some(dot) = dot_color {
-            let dot_r = 2.5;
-            let dot_rect = Rect::new(
-                center.0 + 4.5 - dot_r,
-                center.1 + 4.5 - dot_r,
-                dot_r * 2.0,
-                dot_r * 2.0,
-            );
-            frame.rect_clipped(dot_rect, dot_r, dot, bar);
-        }
-        status_hits.push((pill.intersect(bar), item));
-    }
-
-    // 图标区已扣完 `ITEM_GAP`，文字项绘制时 pill 向右扩 `CRUMB_PAD`，这里先让出 `CRUMB_PAD`
-    // 使图标区与左侧文字区之间的 pill 间距同样为 `ITEM_GAP`。
-    right -= CRUMB_PAD;
 
     // 后台检查更新找到了新版本：在终端开关左边放一个更新按钮（见 [`update_button`]）。
     let mut update_items = Vec::new();
@@ -631,7 +546,6 @@ pub(super) fn draw_status(app: &mut App, frame: &mut Frame<'_>) {
             .unwrap_or_default();
         branch_items.push((StatusKey::Branch, label, Some(StatusItem::Branch)));
     }
-    let mut update_items = Vec::new();
     let mut picture_items = Vec::new();
     if let Some(picture) = doc.and_then(|d| d.picture()) {
         if !picture.missing().is_empty() {
@@ -753,7 +667,13 @@ pub(super) fn draw_status(app: &mut App, frame: &mut Frame<'_>) {
         builtin_reserve +=
             frame.measure(Font::ui(small), &label) + super::terminal::STATUS_CHROME + 6.0;
     }
+    if app.agent_enabled() {
+        builtin_reserve += ICON_BUTTON_W + ITEM_GAP;
+    }
     if lock_doc.is_some() {
+        builtin_reserve += ICON_BUTTON_W + ITEM_GAP;
+    }
+    if show_proxy {
         builtin_reserve += ICON_BUTTON_W + ITEM_GAP;
     }
     builtin_reserve += group_reserve(frame, small, &update_items);
@@ -793,6 +713,24 @@ pub(super) fn draw_status(app: &mut App, frame: &mut Frame<'_>) {
     );
     draw_debug_status(app, frame, bar, &mut right, &mut status_hits);
 
+    if app.agent_enabled()
+        && let Some((pill, center)) = icon_slot(bar, &mut right, 1.0)
+    {
+        let item = StatusItem::Agent;
+        let hovered = app.pointer.hover == Hover::Status(item);
+        let open = app.agent.as_ref().is_some_and(|panel| panel.shown);
+        draw_button(frame, p, pill, bar, hovered, false);
+        let color = if open {
+            p.accent
+        } else if hovered {
+            p.text
+        } else {
+            p.text_muted
+        };
+        super::agent::draw_agent_mark(frame, center, color, bar);
+        status_hits.push((pill.intersect(bar), item));
+    }
+
     // 只读开关位于远程/插件按钮左侧；文档因自身的状态而只读时不显示。
     // 只看 Markdown 预览时没有文本，同一个开关也显示（包括开启「全部只读」时，便于关闭）。
     if let Some(doc) = lock_doc
@@ -809,6 +747,39 @@ pub(super) fn draw_status(app: &mut App, frame: &mut Frame<'_>) {
             p.text_muted
         };
         icons::status_lock(frame, center, !locked, color, bar);
+        status_hits.push((pill.intersect(bar), item));
+    }
+
+    // 启用了 SSH 动态隧道、自定义代理或本地 HTTP 桥接时显示代理状态图标与状态圆点。
+    if show_proxy && let Some((pill, center)) = icon_slot(bar, &mut right, 1.0) {
+        use winc_editor::proxy::{SourceKind, TunnelStatus};
+        let item = StatusItem::Proxy;
+        let hovered = app.pointer.hover == Hover::Status(item);
+        let pressed = app.overlays.menu_button == Some(MenuButton::Status(item));
+        draw_button(frame, p, pill, bar, hovered, pressed);
+        let (icon_color, dot_color) = match (&proxy_status.source, &proxy_status.tunnel) {
+            (SourceKind::Ssh, TunnelStatus::Ready { .. }) => (p.accent, Some(p.accent)),
+            (
+                SourceKind::Ssh,
+                TunnelStatus::Connecting { .. } | TunnelStatus::Reconnecting { .. },
+            ) => (p.warning, Some(p.warning)),
+            (SourceKind::Ssh, TunnelStatus::Failed { .. }) => (p.error, Some(p.error)),
+            (SourceKind::Ssh, TunnelStatus::Stopped | TunnelStatus::Disabled) => {
+                (p.text_muted, None)
+            }
+            _ => (if hovered { p.text } else { p.text_muted }, Some(p.accent)),
+        };
+        icons::globe(frame, center, 0.92, icon_color, bar);
+        if let Some(dot) = dot_color {
+            let dot_r = 2.5;
+            let dot_rect = Rect::new(
+                center.0 + 4.5 - dot_r,
+                center.1 + 4.5 - dot_r,
+                dot_r * 2.0,
+                dot_r * 2.0,
+            );
+            frame.rect_clipped(dot_rect, dot_r, dot, bar);
+        }
         status_hits.push((pill.intersect(bar), item));
     }
 

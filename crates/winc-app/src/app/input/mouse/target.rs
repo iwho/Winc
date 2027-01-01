@@ -837,13 +837,12 @@ impl App {
             // 按钮之间的空隙归属于距离较近的一段，否则点击空隙时没有响应。
             let gap = |s: &cpui_render::Rect| (s.x - x).max(x - s.right()).max(0.0);
             if is_md {
-                let segments = winc_layout::preview_segments_4(l.preview);
+                let segments = winc_layout::preview_segments_4(group);
                 let at = (0..4)
                     .min_by(|&a, &b| gap(&segments[a]).total_cmp(&gap(&segments[b])))
                     .unwrap_or(0);
                 return Target::Preview([Source, Split, Visual, Preview][at]);
             }
-            let segments = winc_layout::preview_segments(l.preview);
             let at = (0..3)
                 .min_by(|&a, &b| gap(&segments[a]).total_cmp(&gap(&segments[b])))
                 .unwrap_or(0);

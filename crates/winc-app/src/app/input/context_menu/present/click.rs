@@ -35,7 +35,7 @@ impl App {
             self.open_context_menu(target, (x, y));
             return;
         }
-        if self.settings.open || self.overlays.picker.open || self.blocks_context_menu(x, y) {
+        if self.settings.open || self.overlays.picker.open {
             return;
         }
 
@@ -44,6 +44,17 @@ impl App {
             && !self.name_input_rect().is_some_and(|r| r.contains(x, y))
         {
             self.submit_name_input();
+        }
+
+        // Agent 顶部的工作区标签画在标题栏那一行里，在遮挡判定看来是没有按钮的顶栏：
+        // 先于遮挡判定和标题栏判断，弹出它自己的菜单。
+        if let Some(path) = self.workspace_tab_at(x, y) {
+            self.open_context_menu(MenuTarget::WorkspaceTab(path), (x, y));
+            return;
+        }
+
+        if self.blocks_context_menu(x, y) {
+            return;
         }
 
         // 应用绘制标题栏时，顶栏空白处的右键弹出系统的窗口菜单；窗口系统不支持时没有菜单。

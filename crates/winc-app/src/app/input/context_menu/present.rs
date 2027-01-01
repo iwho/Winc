@@ -906,7 +906,7 @@ impl App {
                 let multi = paths.len() > 1;
                 let all_conflicted = self.all_commit_paths_conflicted(root, paths);
                 let mut menu = if multi {
-                    commit_selection_menu(paths.iter().any(|p| self.may_exist(p)))
+                    commit_selection_menu(paths.iter().any(|p| self.may_exist(p)), all_conflicted)
                 } else {
                     commit_file_menu(
                         self.may_exist(path),

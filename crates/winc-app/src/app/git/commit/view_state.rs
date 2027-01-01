@@ -6,15 +6,6 @@ use super::*;
 pub(crate) const SHELL_AGENT_TAB_OFFSET: f32 = 10.0;
 
 impl App {
-    /// 当前能用的侧栏视图：文件、搜索，Git 模块开着且目录在仓库里时再加提交。
-    pub(crate) fn sidebar_views(&self) -> Vec<winc_layout::SidebarView> {
-        let mut views = winc_layout::BASE_VIEWS.to_vec();
-        if self.git.root.is_some() {
-            views.push(winc_layout::SidebarView::Commit);
-        }
-        views
-    }
-
     /// 宿主右栏独立的「智能体」图标按钮，位于左侧工具组轨道右侧并避开关闭按钮。
     ///
     /// Bots 模式下打开 Bot 面板，工作区模式下打开智能体事件流面板。

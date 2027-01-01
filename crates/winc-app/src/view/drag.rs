@@ -6,6 +6,12 @@ use super::*;
 ///
 /// 底色与文件树中放置目标的颜色相同；拖到文件树上时由文件树标出目标目录。
 pub(super) fn draw_file_drop(app: &App, frame: &mut Frame<'_>) {
+    let (mx, my) = app.mouse();
+    if let Some(area) = agent::drop_rect(app, mx, my) {
+        let area = area.inset(6.0, 6.0);
+        frame.rect_clipped(area, RADIUS_ISLAND - 4.0, app.palette.drop_target, area);
+        return;
+    }
     let target = app
         .file_hover()
         .or(app.tabs.page_into.as_ref())

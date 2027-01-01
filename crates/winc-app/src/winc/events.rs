@@ -19,6 +19,9 @@ impl ApplicationHandler<Envelope> for Winc {
         match envelope.event {
             UserEvent::Launched(launch, answer) => self.launched(event_loop, *launch, answer),
             UserEvent::Opened(targets) => self.opened(event_loop, targets),
+            UserEvent::AgentNotification(notification) => {
+                self.open_agent_notification(event_loop, envelope.to, notification);
+            }
             // 程序坞菜单在别的应用位于前台时也能用，新建后还要把窗口切到前台。
             UserEvent::NewWindow => {
                 let key = self.new_window(event_loop, None, None, true);

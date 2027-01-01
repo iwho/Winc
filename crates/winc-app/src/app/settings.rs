@@ -31,7 +31,7 @@ mod values;
 pub(crate) use lists::{
     agent_client_order_text, exclude_text, fallback_encodings_text, rulers_text,
 };
-use stepper::{step, step_amount};
+use stepper::step_amount;
 pub(in crate::app) use transfer::{EXPORTED_SETTINGS, SETTINGS_EXTENSIONS};
 pub(crate) use values::ProxyMode;
 

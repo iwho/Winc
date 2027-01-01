@@ -685,7 +685,6 @@ fn draw_preview_button(app: &mut App, frame: &mut Frame<'_>) {
         let button = Rect::new(group.right(), group.y, width, group.h);
         icons::up_down(frame, center(button), p.text_muted, button);
     }
-    let segments = winc_layout::preview_segments(group);
     // 分栏按钮的图标随分栏的方向画成左右或上下两半。
     let rows = app.split_position().vertical();
     let hover = app.pointer.hover;

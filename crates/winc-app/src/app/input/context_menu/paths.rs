@@ -373,9 +373,9 @@ impl App {
         if self.input.repeating_key {
             return;
         }
-        let Some(workspace) = &self.editor.workspace else {
+        if self.editor.workspace.is_none() {
             return;
-        };
+        }
         paths.retain(|path| self.can_delete_entry(path));
         if paths.is_empty() {
             return;

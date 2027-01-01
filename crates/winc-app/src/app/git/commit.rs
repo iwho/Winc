@@ -47,9 +47,8 @@ mod press;
 mod staging;
 mod state;
 mod view_state;
-#[cfg(test)]
-pub(crate) use view_state::SHELL_AGENT_TAB_OFFSET;
 pub(crate) use view_state::ContextRow;
+pub(crate) use view_state::SHELL_AGENT_TAB_OFFSET;
 
 use picks::FileSkips;
 use staging::{StageJob, StagePaths};

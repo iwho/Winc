@@ -20,11 +20,6 @@ const WHEEL_SPEED_DIVISIONS: f32 = 4.0;
 /// 设置页中 Agent 无响应超时每次调整的量（秒）。
 const AGENT_STALL_TIMEOUT_STEP: u64 = 30;
 
-/// 把 `value` 加 1（`up` 为 `true`）或减 1，结果限制在 `range` 之内。
-pub(super) fn step(value: f32, up: bool, range: RangeInclusive<f32>) -> f32 {
-    step_amount(value, 1.0, up, range)
-}
-
 /// 设置页中等待模型响应的时间每次调整的量（秒）：取自调参，逐秒调整过细。
 const AI_TIMEOUT_STEP: f32 = 10.0;
 
@@ -520,9 +515,4 @@ impl App {
         self.save_config();
         self.request_redraw();
     }
-}
-
-fn step_u64(value: u64, step: u64, range: std::ops::RangeInclusive<u64>, up: bool) -> u64 {
-    let next = if up { value.saturating_add(step) } else { value.saturating_sub(step) };
-    next.clamp(*range.start(), *range.end())
 }
