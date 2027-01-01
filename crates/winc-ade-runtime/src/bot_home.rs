@@ -26,7 +26,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use winc_config::Json;
 
-use crate::store::ade_state_path;
+// (store helpers accessed via crate::store)
 use crate::types::BotRecord;
 
 /// Default maximum memory lines injected into a Bot session context.
@@ -144,12 +144,12 @@ impl std::fmt::Display for BotMemoryError {
 
 impl std::error::Error for BotMemoryError {}
 
-/// Returns the default root directory for all Bot Homes (`<ade_state_dir>/ade-bots`).
+/// Returns the default root directory for all Bot Homes (`<krabo_state_dir>/bots`).
 #[must_use]
 pub fn default_bots_root() -> PathBuf {
-    ade_state_path()
-        .and_then(|p| p.parent().map(|d| d.join("ade-bots")))
-        .unwrap_or_else(|| std::env::temp_dir().join("winc-ade-bots"))
+    crate::store::krabo_state_dir()
+        .map(|d| d.join(crate::store::KRABO_BOTS_DIR))
+        .unwrap_or_else(|| std::env::temp_dir().join("krabo-bots"))
 }
 
 /// Ensures the Bot Home directory structure and default files exist on disk.
@@ -1053,7 +1053,7 @@ fn render_dispatch_skill_md(rec: &BotRecord) -> String {
          - 派发前会检查已知额度窗口；若默认客户端额度已耗尽，将直接拒绝入队并返回非 0 退出码与结构化错误 JSON：`{{\"error\":\"quota_exceeded\",\"backend\":\"...\",\"retryAt\":\"...\"}}`。\n\
          - 可选 `--model <id>`、`--effort <level>` 与 `--permissions <ask|auto|full|skip>` 用于覆盖 Worker 会话的默认模型、推理强度与权限模式（`skip` 对应免审批跳过权限）。\n\
          - Worker 完成或失败后会先写入 Krabo `Inbox`（即使本会话已关闭也不丢结果）。\n\
-         - 执行前需确保 `krabo`（默认已在单进程内自动启动回环 IPC）或独立 `winc-aded` 正在运行（发现文件位于默认 `winc-aded.json`）。\n\n\
+         - 执行前需确保 `krabo`（默认已在单进程内自动启动回环 IPC）或独立 `winc-aded` 正在运行（发现文件位于默认 `krabo-ipc.json`，兼容旧版 `winc-aded.json`）。\n\n\
          ## 3. 查询派工状态（只读）\n\n\
          ```text\n\
          krabo dispatch status [dispatch-id] [--discovery <path>]\n\
@@ -1232,6 +1232,22 @@ fn read_bounded_utf8(path: &Path) -> Option<String> {
 
 fn ensure_skill_link(link: &Path, target: &Path) {
     if link.exists() || fs::symlink_metadata(link).is_ok() {
+        #[cfg(unix)]
+        {
+            // Repair stale symlinks left behind after migrating from legacy `ade-bots/`.
+            if let Ok(existing) = fs::read_link(link) {
+                let text = existing.to_string_lossy();
+                let is_legacy = text.contains("/ade-bots/") || text.contains("\\ade-bots\\");
+                if existing != target && (is_legacy || !existing.exists()) {
+                    let _ = fs::remove_file(link);
+                } else {
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+        #[cfg(not(unix))]
         return;
     }
     let Some(parent) = link.parent() else {

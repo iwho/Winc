@@ -15,7 +15,7 @@ mod schedules;
 use winc_ade_runtime::BotItemKind;
 use winc_ade_runtime::delivery::{Ledger, Ticket};
 fn delivery_path() -> Option<PathBuf> {
-    ade_state_path().map(|p| p.with_file_name("ade-delivery.json"))
+    winc_ade_runtime::delivery_path()
 }
 fn effective_items(items: &[BotItemRecord], ledger: &Ledger) -> Vec<BotItemRecord> {
     let mut rows = items.to_vec();
@@ -855,9 +855,12 @@ impl WincAdeShell {
     /// 当设置 `WINC_ADE_DAEMON=1` 且存在运行中的独立 `winc-aded` 时，改为连接外部守护进程。
     #[must_use]
     pub fn new(wake: ShellWake) -> Self {
+        if let Err(err) = winc_ade_runtime::migrate_legacy_data() {
+            eprintln!("krabo: legacy data migration failed: {err}");
+        }
         let wake_for_runtime = wake.clone();
         if std::env::var_os("WINC_ADE_DAEMON").is_some_and(|v| v == "1")
-            && let Some(discovery) = default_discovery_path()
+            && let Some(discovery) = winc_ade_runtime::resolve_cli_discovery_path()
             && let Ok(runtime) = RuntimeClient::connect_daemon(&discovery, move || {
                 wake_for_runtime.wake();
             })

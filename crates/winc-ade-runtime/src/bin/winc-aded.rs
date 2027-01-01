@@ -11,6 +11,9 @@ use winc_ade_runtime::{
 };
 
 fn main() {
+    if let Err(err) = winc_ade_runtime::migrate_legacy_data() {
+        eprintln!("winc-aded: legacy data migration failed: {err}");
+    }
     let mut state_path = ade_state_path();
     let mut discovery_path = default_discovery_path();
 

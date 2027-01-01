@@ -35,9 +35,9 @@ pub use bot_home::{
 
 pub use ipc::{
     DISCOVERY_VERSION, DaemonHandle, DaemonServer, DiscoveryRecord, EmbeddedIpcHandle,
-    IpcTransport, default_discovery_path, read_discovery, run_bot_cli, run_dispatch_cancel_cli,
-    run_dispatch_cli, run_dispatch_retry_cli, run_dispatch_status_cli, run_item_cli,
-    run_workspaces_cli,
+    IpcTransport, default_discovery_path, legacy_discovery_path, read_discovery,
+    resolve_cli_discovery_path, run_bot_cli, run_dispatch_cancel_cli, run_dispatch_cli,
+    run_dispatch_retry_cli, run_dispatch_status_cli, run_item_cli, run_workspaces_cli,
 };
 pub use quota::{
     AgentQuotaSnapshot, QuotaBucket, format_countdown, format_window_label, parse_agy_usage_json,
@@ -49,7 +49,13 @@ pub use schedule::{
     collect_due_schedules, format_schedule_cadence, format_schedule_next_hint, load_bot_schedules,
     next_run_after, run_schedule_cli, save_bot_schedules, schedule_run_key, select_due_schedules,
 };
-pub use store::{PersistedState, STATE_SCHEMA_VERSION, ade_state_path, load_state, save_state};
+pub use store::{
+    KRABO_BOTS_DIR, KRABO_DELIVERY_FILE, KRABO_DISCOVERY_FILE, KRABO_NAV_TREE_FILE,
+    KRABO_STATE_FILE, LEGACY_BOTS_DIR, LEGACY_DELIVERY_FILE, LEGACY_DISCOVERY_FILE,
+    LEGACY_NAV_TREE_FILE, LEGACY_STATE_FILE, PersistedState, STATE_SCHEMA_VERSION,
+    ade_state_path, delivery_path, krabo_state_dir, legacy_state_dir, load_state,
+    migrate_legacy_data, migrate_legacy_data_in, save_state,
+};
 pub use transport::{
     DefaultProviderFactory, InProcessTransport, ProviderFactory, RuntimeConfig, RuntimeTransport,
     resolve_dispatch_backend,

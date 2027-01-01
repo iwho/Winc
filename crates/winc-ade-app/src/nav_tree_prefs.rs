@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use winc_ade_runtime::ade_state_path;
+use winc_ade_runtime::{KRABO_NAV_TREE_FILE, krabo_state_dir};
 use winc_config::Json;
 use winc_config::files::{create_temporary, replace_file, sync_dir, sync_file};
 
@@ -30,9 +30,9 @@ pub(crate) const DEFAULT_BOT_COLLAPSED: bool = true;
 #[cfg(test)]
 pub(crate) const DEFAULT_WORKTREE_EXPANDED: bool = false;
 
-/// 返回默认的 `ade-nav-tree.json` 路径（与 `ade-state.json` 同目录）。
+/// 返回默认的 `nav-tree.json` 路径（与 `krabo-state.json` 同目录）。
 pub(crate) fn nav_tree_prefs_path() -> Option<PathBuf> {
-    ade_state_path().map(|p| p.with_file_name("ade-nav-tree.json"))
+    krabo_state_dir().map(|d| d.join(KRABO_NAV_TREE_FILE))
 }
 
 /// 左侧导航树的手动折叠/展开偏好集合。

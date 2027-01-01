@@ -299,6 +299,11 @@ pub fn run_schedule_cli(args: &[String]) -> Result<String, String> {
     } else {
         crate::store::ade_state_path()
             .filter(|path| path.exists())
+            .or_else(|| {
+                crate::store::legacy_state_dir()
+                    .map(|d| d.join(crate::store::LEGACY_STATE_FILE))
+                    .filter(|p| p.exists())
+            })
             .map(|path| crate::store::load_state(&path))
             .transpose()?
             .and_then(|state| state.ui.bots_root)

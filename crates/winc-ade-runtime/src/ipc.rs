@@ -23,7 +23,9 @@ use crate::codec::{
     ClientMessage, MAX_IPC_FRAME, ServerMessage, decode_client_message, decode_server_message,
     encode_client_message, encode_server_message, to_compact_json,
 };
-use crate::store::ade_state_path;
+use crate::store::{
+    KRABO_DISCOVERY_FILE, LEGACY_DISCOVERY_FILE, delivery_path, krabo_state_dir, legacy_state_dir,
+};
 use crate::transport::{InProcessTransport, ProviderFactory, RuntimeConfig, RuntimeTransport};
 use crate::types::{RuntimeCommand, RuntimeError, RuntimeEvent, RuntimeSnapshot};
 
@@ -54,10 +56,30 @@ pub struct DiscoveryRecord {
     pub pid: u32,
 }
 
-/// 返回默认的 `winc-aded.json` 发现文件路径（与 `ade-state.json` 同目录）。
+/// 返回默认的 `krabo-ipc.json` 发现文件路径（与 `krabo-state.json` 同目录）。
 #[must_use]
 pub fn default_discovery_path() -> Option<PathBuf> {
-    Some(ade_state_path()?.parent()?.join("winc-aded.json"))
+    Some(krabo_state_dir()?.join(KRABO_DISCOVERY_FILE))
+}
+
+/// 返回旧版 `winc-aded.json` 发现文件路径（仅作 CLI 兼容回退）。
+#[must_use]
+pub fn legacy_discovery_path() -> Option<PathBuf> {
+    Some(legacy_state_dir()?.join(LEGACY_DISCOVERY_FILE))
+}
+
+/// 解析 CLI 连接使用的发现文件路径：优先 `krabo-ipc.json`，不存在时回退至旧版 `winc-aded.json`。
+#[must_use]
+pub fn resolve_cli_discovery_path() -> Option<PathBuf> {
+    let primary = default_discovery_path();
+    if primary.as_ref().is_some_and(|p| p.exists()) {
+        return primary;
+    }
+    let legacy = legacy_discovery_path();
+    if legacy.as_ref().is_some_and(|p| p.exists()) {
+        return legacy;
+    }
+    primary.or(legacy)
 }
 
 /// 读取并解析本地发现文件。
@@ -946,7 +968,7 @@ fn parse_dispatch_cli_args(
     let mut model: Option<String> = None;
     let mut effort: Option<String> = None;
     let mut permissions: Option<String> = None;
-    let mut discovery_path = default_discovery_path();
+    let mut discovery_path = resolve_cli_discovery_path();
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1125,7 +1147,7 @@ fn run_dispatch_request(
 /// Parses CLI arguments for `dispatch cancel <id> [--discovery <path>]`.
 fn parse_dispatch_cancel_cli_args(args: &[String]) -> Result<(String, Option<PathBuf>), String> {
     let mut id: Option<String> = None;
-    let mut discovery_path = default_discovery_path();
+    let mut discovery_path = resolve_cli_discovery_path();
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1260,7 +1282,7 @@ fn parse_dispatch_retry_cli_args(
 ) -> Result<(String, DispatchRetryOverrides, Option<PathBuf>), String> {
     let mut id: Option<String> = None;
     let mut overrides = DispatchRetryOverrides::default();
-    let mut discovery_path = default_discovery_path();
+    let mut discovery_path = resolve_cli_discovery_path();
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1368,7 +1390,7 @@ fn parse_dispatch_status_cli_args(
     args: &[String],
 ) -> Result<(Option<String>, Option<PathBuf>), String> {
     let mut id: Option<String> = None;
-    let mut discovery_path = default_discovery_path();
+    let mut discovery_path = resolve_cli_discovery_path();
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1512,7 +1534,7 @@ fn parse_item_cli_args(args: &[String]) -> Result<ItemCliAction, String> {
                 (None, None) => Ok(None),
             }
         };
-    let mut discovery = default_discovery_path();
+    let mut discovery = resolve_cli_discovery_path();
 
     match sub {
         "add" => {
@@ -1810,10 +1832,10 @@ pub fn run_item_cli(args: &[String]) -> Result<String, String> {
     if let Some((to_bot, from_bot, status)) = filter {
         let snap = transport.snapshot();
         transport.shutdown();
-        let ledger = if default_discovery_path().as_ref() == Some(&discovery) {
-            crate::ade_state_path().and_then(|p| {
-                crate::delivery::Ledger::load(&p.with_file_name("ade-delivery.json")).ok()
-            })
+        let ledger = if default_discovery_path().as_ref() == Some(&discovery)
+            || legacy_discovery_path().as_ref() == Some(&discovery)
+        {
+            delivery_path().and_then(|p| crate::delivery::Ledger::load(&p).ok())
         } else {
             None
         };
@@ -2046,7 +2068,7 @@ fn parse_bot_cli_args(args: &[String]) -> Result<BotCliAction, String> {
                 i += 1;
             }
             Ok(BotCliAction::List {
-                discovery: discovery.map(PathBuf::from).or_else(default_discovery_path),
+                discovery: discovery.map(PathBuf::from).or_else(resolve_cli_discovery_path),
             })
         }
         "get" => {
@@ -2077,7 +2099,7 @@ fn parse_bot_cli_args(args: &[String]) -> Result<BotCliAction, String> {
             crate::transport::validate_bot_id(&id)?;
             Ok(BotCliAction::Get {
                 id,
-                discovery: discovery.map(PathBuf::from).or_else(default_discovery_path),
+                discovery: discovery.map(PathBuf::from).or_else(resolve_cli_discovery_path),
             })
         }
         "create" => {
@@ -2163,7 +2185,7 @@ fn parse_bot_cli_args(args: &[String]) -> Result<BotCliAction, String> {
                     color,
                     memory_enabled,
                 },
-                discovery: discovery.map(PathBuf::from).or_else(default_discovery_path),
+                discovery: discovery.map(PathBuf::from).or_else(resolve_cli_discovery_path),
             })
         }
         "update" => {
@@ -2302,7 +2324,7 @@ fn parse_bot_cli_args(args: &[String]) -> Result<BotCliAction, String> {
                     color,
                     memory_enabled,
                 },
-                discovery: discovery.map(PathBuf::from).or_else(default_discovery_path),
+                discovery: discovery.map(PathBuf::from).or_else(resolve_cli_discovery_path),
             })
         }
         other => Err(format!(
@@ -2430,8 +2452,8 @@ pub fn run_workspaces_cli(args: &[String]) -> Result<String, String> {
     }
 
     let discovery = discovery_override
-        .or_else(default_discovery_path)
-        .ok_or_else(|| "could not resolve winc-aded discovery path".to_owned())?;
+        .or_else(resolve_cli_discovery_path)
+        .ok_or_else(|| "could not resolve krabo-ipc discovery path".to_owned())?;
     let mut transport = IpcTransport::connect_from_discovery(&discovery, || {}).map_err(|e| {
         format!(
             "failed to connect to winc-aded via {}: {e}",
