@@ -1,0 +1,20 @@
+crates/winc-app/src/app/agent.rs
+  s_39abf093bf9bbc::t_b015a18473c928 1271-1276,1281,1284,1580-1595,1946-1952,1960,1962,1966,2071-2080,2085,2087,2091,3840-3848,3858
+  s_39abf093bf9bbc::t_000495dac7e859 3849
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "004f6ccddaff5931eff3e5574b1c3f65d291d33c",
+  "prompts": {},
+  "sessions": {
+    "s_39abf093bf9bbc": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2cef3-c305-7690-9ee7-b1f4fe810c94",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
