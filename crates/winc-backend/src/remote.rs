@@ -3,20 +3,24 @@
 //! 每个连接目标至多一个连接，登记在进程级的表中，[`fs`](crate::fs) 中的函数遇到虚拟路径时按
 //! 目标取用。连接是一个子进程（通常是 `ssh`）的标准输入输出，对端是服务进程（[`serve`]）。
 //!
-//! 请求是同步的：发出后等待应答。同一连接上可以同时有多个请求，各自等待自己的应答。会等待
-//! 网络的调用不能发生在界面线程上，见 [`forbid_blocking`]。除文件操作外，还可以在远端运行
-//! 命令，见 [`exec`]。
+//! 同一连接允许多个同步请求，各自等待应答。界面线程不得等待网络，见 [`forbid_blocking`]。
+//! 除文件操作外，还可以在远端运行命令，见 [`exec`]。
 
 mod deploy;
 mod docker;
 mod files;
 mod forward;
 mod host;
+mod registry;
 mod running;
+mod schedule;
 mod server;
+mod session;
+mod terminal;
 #[cfg(test)]
 mod tests;
 mod wire;
+mod wsl;
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -30,16 +34,30 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub use deploy::{Abort, ConnectError, Deploy, Program, Stage, encode_powershell};
-pub use docker::{Container, list_containers};
+pub use docker::{Container, list_containers, set_docker_environment};
+pub use files::save_unconfirmed;
 pub use forward::{
     Origin, PortForward, forward_manual, forward_port, is_loopback, open_port, port_forwards,
     stop_port_forward, stop_port_forwards,
 };
 pub use host::{Host, Shell, arch, host};
-pub use running::{Feed, Running, Stopper, spawn};
+pub(crate) use registry::connection;
+use registry::{CONNECTION_EPOCH, CONNECTIONS};
+pub use registry::{
+    Connecting, PATH_REFERENCE, connected, connection_epoch, connection_state, connection_to,
+    disconnect, disconnect_all, env, identity, is_connected, is_save_overdue, is_stalled,
+    probe_after_resume, register, requests, set_default_env, set_envs, set_identity,
+};
+pub use running::{Feed, Running, Stopper, spawn, with_listing};
+pub use schedule::{read_window, with_read_window};
 #[cfg(feature = "test-support")]
 pub use server::{Builtin, register_builtin};
-pub use server::{answer_from_server, serve};
+pub use server::{answer_from_server, serve, serve_with_compression, set_askpass_display};
+pub use session::Session;
+#[cfg(unix)]
+pub use terminal::serve_terminal;
+pub use terminal::{TerminalInput, TerminalSize, open_terminal};
+pub use wire::FILES;
 pub(crate) use wire::MAX_READ;
 use wire::{Frame, Reader, Writer, kind};
 
@@ -55,6 +73,8 @@ pub struct Connection {
     reader: Option<thread::JoinHandle<()>>,
     /// 对端主机的系统和登录 shell；建立在其他字节流上的连接（见 [`Connection::over`]）为 Unix。
     host: Host,
+    /// 用户的主目录，按协议中的绝对路径保存。同一目标重新连接后重新取得。
+    home: std::sync::OnceLock<String>,
     /// 对端主机的处理器架构，写法与 `std::env::consts::ARCH` 相同，未识别时为 `None`。
     arch: Option<&'static str>,
 }
@@ -67,11 +87,20 @@ impl std::fmt::Debug for Connection {
 
 /// 连接中由发出请求的线程和读取应答的线程共用的部分。
 struct Link {
+    serial: u64,
+    /// 仅在握手确认后置位，断线重连使用新 Link。
+    compression: AtomicBool,
     /// 写请求的一端；连接中断后为 `None`。
     output: Mutex<Option<BufWriter<Box<dyn Write + Send>>>>,
     waiting: Mutex<Waiting>,
+    writes: schedule::Turns,
+    reads: std::sync::OnceLock<Arc<schedule::Reads>>,
+    queued: std::sync::OnceLock<mpsc::SyncSender<session::Pending>>,
+    login_env: std::sync::OnceLock<Vec<(String, String)>>,
     /// 承载连接的子进程；连接建立在其他字节流上时（见 [`Connection::over`]）没有。
     child: Mutex<Option<Child>>,
+    /// 登记的目标登录的 `ssh` 主机（见 [`Target::ssh_target`]），尚未登记或不经 `ssh` 时没有。
+    ssh_host: std::sync::OnceLock<Target>,
     /// 本程序是否已开始断开（见 [`Connection::shutdown`]）：此后连接的结束不算意外中断。
     shutting: AtomicBool,
     /// 已发出的请求数（见 [`requests`]）。
@@ -80,6 +109,7 @@ struct Link {
     on_close: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// 最近一次收到对端的帧，或从没有请求变为有请求在等待的时刻：对端没有动静的时间由此算起。
     heard: Mutex<Instant>,
+    writing: Mutex<Option<Instant>>,
     /// 是否有请求在等待而对端迟迟没有动静（见 [`is_stalled`]）。
     stalled: AtomicBool,
     /// 上一项变化时调用的函数（见 [`Connection::on_stall`]）。
@@ -95,11 +125,16 @@ struct Waiting {
     replies: HashMap<u32, mpsc::Sender<Frame>>,
     /// 连接是否已中断：此后的请求立即失败。
     closed: bool,
+    /// 内容已全部发出、超过 [`STALL`] 仍没有结果的保存数（见 [`is_save_overdue`]）。
+    overdue: usize,
 }
 
 impl Link {
-    /// 登记一个新请求并写出，返回请求号和接收其应答的一端。
-    fn send(&self, kind: u8, payload: &[u8]) -> io::Result<(u32, mpsc::Receiver<Frame>)> {
+    fn lock_heard(&self) -> std::sync::MutexGuard<'_, Instant> {
+        self.heard.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn reserve(&self) -> io::Result<(u32, mpsc::Receiver<Frame>)> {
         let (sender, receiver) = mpsc::channel();
         let id = {
             let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
@@ -110,12 +145,18 @@ impl Link {
             waiting.next = waiting.next.wrapping_add(1);
             // 此前没有请求在等待：对端此前的安静不算数，从现在算起。
             if waiting.replies.is_empty() {
-                *self.heard.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+                *self.lock_heard() = Instant::now();
             }
             waiting.replies.insert(id, sender);
             id
         };
         self.sent.fetch_add(1, Ordering::Relaxed);
+        Ok((id, receiver))
+    }
+
+    /// 登记一个新请求并写出，返回请求号和接收其应答的一端。
+    fn send(&self, kind: u8, payload: &[u8]) -> io::Result<(u32, mpsc::Receiver<Frame>)> {
+        let (id, receiver) = self.reserve()?;
         // 放不进一帧的载荷：前面的部分先作为若干 `PART` 发出，对端接在一起。各段之间可以
         // 穿插其他请求的帧。
         let mut rest = payload;
@@ -124,7 +165,7 @@ impl Link {
                 break self.write(kind, id, rest);
             }
             let (part, later) = rest.split_at(wire::MAX_READ as usize);
-            if let Err(error) = self.write(kind::PART, id, part) {
+            if let Err(error) = self.write_frame(kind::PART, id, part, wire::file_write(kind)) {
                 break Err(error);
             }
             rest = later;
@@ -138,15 +179,45 @@ impl Link {
 
     /// 写出一帧；连接已中断时返回 [`io::ErrorKind::BrokenPipe`]。
     fn write(&self, kind: u8, id: u32, payload: &[u8]) -> io::Result<()> {
+        self.write_frame(kind, id, payload, true)
+    }
+
+    fn write_frame(&self, kind: u8, id: u32, payload: &[u8], compress: bool) -> io::Result<()> {
         if self.closed() {
             return Err(unavailable(Unavailable::Lost));
         }
+        let bulk = schedule::bulk_frame(kind, payload.len());
+        let (kind, payload) = wire::encode(
+            compress && self.compression.load(Ordering::Acquire),
+            kind,
+            payload,
+        );
+        let _turn = self.writes.acquire(bulk);
         let mut output = self.output.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(output) = output.as_mut() else {
             return Err(unavailable(Unavailable::Lost));
         };
-        wire::write_frame(output, kind, id, payload)?;
-        output.flush()
+        self.write_locked(output, kind, id, &payload)
+    }
+
+    fn write_locked(
+        &self,
+        mut output: &mut dyn Write,
+        kind: u8,
+        id: u32,
+        payload: &[u8],
+    ) -> io::Result<()> {
+        // 排队期间可能已经断连。另一帧占用写锁时 close 无法取走输出端，
+        // 所以拿到锁并不代表还能继续发送（尤其是提交保存的 SAVE_END）。
+        if self.closed() {
+            return Err(unavailable(Unavailable::Lost));
+        }
+        let writing = || self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        *writing() = Some(Instant::now());
+        let result =
+            wire::write_frame(&mut output, kind, id, payload).and_then(|()| output.flush());
+        *writing() = None;
+        result
     }
 
     /// 在后台线程上通知对端取消请求 `id`，调用方不等待：写入一端可能正被停滞的网络占着，
@@ -164,20 +235,25 @@ impl Link {
     }
 
     /// 不再等待请求 `id` 的应答。
-    fn forget(&self, id: u32) {
+    fn forget(&self, id: u32) -> bool {
         let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-        waiting.replies.remove(&id);
+        waiting.replies.remove(&id).is_some()
     }
 
     /// 读取应答并分发给各请求，直到连接中断；此时所有等待中的请求都以连接中断结束。
     fn receive(&self, mut input: impl io::Read) {
         // 读到不合协议的帧、输入结束、读取出错：都无法继续使用该连接。
         while let Ok(Some(frame)) = wire::read_frame(&mut input) {
-            *self.heard.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
-            self.set_stalled(false);
+            let Ok(frame) = frame.decode(self.compression.load(Ordering::Acquire)) else {
+                break;
+            };
+            *self.lock_heard() = Instant::now();
+            if self.stalled.load(Ordering::Relaxed) && !self.write_blocked(Instant::now()) {
+                self.set_stalled(false);
+            }
             let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-            // 输出的一段、输入请求之后还有后续的帧，保留接收端；其余类型是最后一帧。
-            let sender = if matches!(frame.kind, kind::CHUNK | kind::ASK) {
+            // 输出的一段、输入请求与上传流控额度之后还有后续的帧，保留接收端；其余类型是最后一帧。
+            let sender = if matches!(frame.kind, kind::CHUNK | kind::ASK | kind::CREDIT) {
                 waiting.replies.get(&frame.id).cloned()
             } else {
                 waiting.replies.remove(&frame.id)
@@ -193,14 +269,21 @@ impl Link {
         if !unexpected {
             return;
         }
-        // 对端或 `ssh` 自己结束了：连接已不可用，结束并回收子进程，不留下僵尸进程。
-        if let Some(child) = (self.child.lock())
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_mut()
+        // 对端或 `ssh` 自己结束了：连接已不可用，结束并回收子进程，不留下僵尸进程。别的连接还
+        // 经这个 `ssh` 进行时留着它，断开时再处理。
+        if !self.carries_others()
+            && let Some(child) = (self.child.lock())
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_mut()
         {
             let _ = child.kill();
             let _ = child.wait();
         }
+        self.notify_closed();
+    }
+
+    /// 读取线程与唤醒探测都可能发现连接中断，只通知一次。
+    fn notify_closed(&self) {
         let hook = (self.on_close.lock())
             .unwrap_or_else(PoisonError::into_inner)
             .take();
@@ -214,24 +297,43 @@ impl Link {
         if self.stalled.swap(stalled, Ordering::Relaxed) == stalled {
             return;
         }
+        CONNECTION_EPOCH.fetch_add(1, Ordering::Release);
         let hook = self.on_stall.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(hook) = hook.as_ref() {
             hook();
         }
     }
 
+    fn write_blocked(&self, now: Instant) -> bool {
+        self.writing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some_and(|start| now.saturating_duration_since(start) >= STALL)
+    }
+
+    fn check_progress(&self, now: Instant, probed: &mut Option<Instant>) -> bool {
+        let (stalled, probe) = check(*self.lock_heard(), probed, now);
+        if stalled || self.write_blocked(now) {
+            self.set_stalled(true);
+        }
+        probe
+    }
+
     /// 每隔 [`PROBE`] 检查一次，直到连接中断：有请求在等待而对端没有动静时发出探测，探测
-    /// 之后仍没有动静、达到 [`STALL`] 时记为没有响应（见 [`check`]）。收到任何一帧（包括探测
-    /// 的应答）即恢复。
+    /// 之后仍没有动静、达到 [`STALL`] 时记为没有响应（见 [`check`]）。写入未阻塞时收到一帧即恢复。
     ///
     /// 只持有连接的弱引用：连接被丢弃后下一次检查时退出。
     fn watch(link: std::sync::Weak<Self>) {
         let mut probed = None;
+        let mut ping = None;
         loop {
             thread::sleep(PROBE);
             let Some(link) = link.upgrade() else {
                 return;
             };
+            if let Some(id) = ping.take() {
+                link.forget(id);
+            }
             let waiting = {
                 let waiting = link.waiting.lock().unwrap_or_else(PoisonError::into_inner);
                 if waiting.closed {
@@ -243,18 +345,11 @@ impl Link {
                 probed = None;
                 continue;
             }
-            // 先取当前时刻，再读 `heard`：两次读取之间到达的帧使 `heard` 不早于 `now`，不会
-            // 被当作探测之前收到的帧。
+            // 先取当前时刻再读 `heard`，以免把两次读取之间到达的帧当作探测前收到的帧。
             let now = Instant::now();
-            let heard = *link.heard.lock().unwrap_or_else(PoisonError::into_inner);
-            let (stalled, probe) = check(heard, &mut probed, now);
-            if stalled {
-                link.set_stalled(true);
-            }
-            // 运行很久而没有输出的命令也让对端安静：探测的应答把它与连接停滞区分开。应答
-            // 不必等待，接收端随即丢弃。
-            if probe {
-                let _ = link.send(kind::PING, &[]);
+            // 探测复用有界写入队列，检查线程不等待管道，每轮只保留一次探测。
+            if link.check_progress(now, &mut probed) {
+                ping = link.ping(now + PROBE).map(|(id, _)| id);
             }
         }
     }
@@ -286,22 +381,28 @@ impl Link {
     /// 让所有等待中的请求立即以连接中断结束，并关闭写请求的一端；此后的请求立即失败。
     ///
     /// 不等待正在进行的写入：网络停滞时写入可能长时间不返回，它占着写的一端，这里就不关闭，
-    /// 由随后结束子进程使其失败返回。
+    /// 由 [`Link::shutdown`] 在写入返回后关闭，或由随后结束子进程使其失败返回。
     fn close(&self) {
         {
             let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
             waiting.closed = true;
+            CONNECTION_EPOCH.fetch_add(1, Ordering::Release);
             // 丢弃发送端，等待中的线程从接收端得到「已断开」。
             waiting.replies.clear();
         }
+        if let Some(reads) = self.reads.get() {
+            reads.wake();
+        }
+        self.close_output();
+    }
+
+    /// 关闭写请求的一端。正在写入时不等待，也不关闭。
+    fn close_output(&self) {
         if let Ok(mut output) = self.output.try_lock() {
             *output = None;
         }
     }
 }
-
-/// 读到的一段数据，以及是否已到文件末尾。
-pub(crate) type Chunk = (Vec<u8>, bool);
 
 /// 把最后一帧换成结果：成功时是载荷，失败时是对端报告的错误。
 fn finish(frame: Frame) -> io::Result<Vec<u8>> {
@@ -354,7 +455,7 @@ impl Connection {
         child: Option<Child>,
     ) -> io::Result<Self> {
         let connection = Self::attach(input, output, child);
-        connection.hello()?;
+        connection.hello(None, false)?;
         Ok(connection)
     }
 
@@ -364,13 +465,22 @@ impl Connection {
         output: impl Write + Send + 'static,
         child: Option<Child>,
     ) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         let link = Arc::new(Link {
+            serial: NEXT.fetch_add(1, Ordering::Relaxed),
+            compression: AtomicBool::new(false),
             output: Mutex::new(Some(BufWriter::new(Box::new(output)))),
             waiting: Mutex::default(),
+            writes: Default::default(),
+            reads: Default::default(),
+            queued: Default::default(),
+            login_env: Default::default(),
             child: Mutex::new(child),
+            ssh_host: Default::default(),
             shutting: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             on_close: Mutex::default(),
+            writing: Mutex::default(),
             heard: Mutex::new(Instant::now()),
             stalled: AtomicBool::new(false),
             on_stall: Mutex::default(),
@@ -385,6 +495,7 @@ impl Connection {
             link,
             reader: Some(reader),
             host: Host::Unix,
+            home: Default::default(),
             arch: None,
         }
     }
@@ -394,21 +505,42 @@ impl Connection {
         self.host
     }
 
-    /// 与对端交换协议版本。
-    fn hello(&self) -> io::Result<()> {
-        let hello = Writer::default().u32(wire::VERSION).finish();
-        let reply = self.request(kind::HELLO, &hello)?;
-        let mut reply = Reader::new(&reply);
-        if reply.u32()? != wire::VERSION {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "protocol version mismatch",
-            ));
-        }
-        reply.finish()
+    /// 返回本连接的主目录，不等待远端应答。尚未查询时为 `None`，查询后没有可用路径时为空串。
+    pub fn home(&self) -> Option<&str> {
+        self.home.get().map(String::as_str)
     }
 
-    /// 设置连接意外中断（对端退出、`ssh` 因网络中断结束）时调用的函数，在读取应答的线程上
+    /// 记下解析远端路径时取得的主目录。空字符串表示主机未提供可用的主目录。
+    pub fn remember_home(&self, path: &[u8]) {
+        self.home.get_or_init(|| {
+            let home = std::str::from_utf8(path).unwrap_or_default();
+            if !home.starts_with('/') {
+                return String::new();
+            }
+            let dir = home.trim_end_matches('/');
+            if dir.is_empty() {
+                "/".to_owned()
+            } else {
+                dir.to_owned()
+            }
+        });
+    }
+
+    /// 引导脚本报告启动后，在安装时限内核对随包发布的协议版本。
+    fn hello(&self, deadline: Option<Instant>, compression: bool) -> io::Result<()> {
+        // 服务启动时已传入选项。旧版 v7 忽略该参数，只回版本号，双方继续使用普通帧。
+        let version = wire::VERSION.to_le_bytes();
+        let (_, replies) = self.link.send(kind::HELLO, &version)?;
+        let reply = finish(session::wait_reply(&replies, deadline, None)?)?;
+        if compression && reply.strip_prefix(&version) == Some(&[kind::ZLIB][..]) {
+            self.link.compression.store(true, Ordering::Release);
+        } else if reply != version {
+            return Err(wire::version_mismatch());
+        }
+        Ok(())
+    }
+
+    /// 设置连接意外中断（对端退出、`ssh` 中断、唤醒探测超时）时调用的函数，在后台线程上
     /// 调用一次；本程序主动断开时不调用。已有的函数被替换。
     pub fn on_close(&self, hook: impl FnOnce() + Send + 'static) {
         *(self.link.on_close.lock()).unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
@@ -475,36 +607,57 @@ impl Connection {
         if !may_block() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        command.cwd = b"/".to_vec();
-        self.exec(&command, cancel, &|_| None)
+        command.set_directory(self.host, b"/".to_vec());
+        self.exec(&command, cancel, &|_| None, &|_| {})
+    }
+
+    /// 在本连接的根目录执行查询。多条命令可共用截止时间，只取成功退出的命令的标准输出。
+    pub fn query_at_root(&self, command: Exec, deadline: Instant) -> Option<Vec<u8>> {
+        let output = self
+            .exec_at_root(command, &|| Instant::now() >= deadline)
+            .ok()?;
+        (output.code == Some(0)).then_some(output.stdout)
     }
 
     /// 在远端运行 `exec` 描述的命令并等待它结束，返回退出码和全部输出。
     ///
     /// 等待期间每隔 [`CANCEL_POLL`] 调用 `cancel`：返回真时通知对端强制结束命令（连同它启动的
-    /// 子进程），命令结束后返回 [`io::ErrorKind::Interrupted`]。
+    /// 子进程），命令结束后返回 [`io::ErrorKind::Interrupted`]。对端在 [`CANCEL_WAIT`] 之内没有
+    /// 应答时不再等待，同样返回该错误。
     fn exec(
         &self,
         exec: &Exec,
         cancel: &dyn Fn() -> bool,
         answer: &dyn Fn(&Ask) -> Option<Vec<u8>>,
+        on_output: &dyn Fn(&[u8]),
     ) -> io::Result<Output> {
         let (id, replies) = self.link.send(kind::EXEC, &exec.encode())?;
         let mut output = Output::default();
-        let mut asked = false;
+        let mut cancelled: Option<Instant> = None;
+        let mut checked = Instant::now();
         loop {
-            let frame = match replies.recv_timeout(CANCEL_POLL) {
+            let received = replies.recv_timeout(CANCEL_POLL);
+            // 输出连续到达时等待不会超时，同样按间隔检查。
+            if checked.elapsed() >= CANCEL_POLL {
+                match cancelled {
+                    Some(at) if at.elapsed() >= CANCEL_WAIT => {
+                        self.link.forget(id);
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    None if cancel() => {
+                        cancelled = Some(Instant::now());
+                        self.link.cancel(id);
+                    }
+                    _ => {}
+                }
+                checked = Instant::now();
+            }
+            let frame = match received {
                 Ok(frame) => frame,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(unavailable(Unavailable::Lost));
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if !asked && cancel() {
-                        asked = true;
-                        self.link.write(kind::CANCEL, id, &[])?;
-                    }
-                    continue;
-                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
             };
             // 命令在等用户输入：答复之前它不会继续，也不会有别的输出。
             if frame.kind == kind::ASK {
@@ -542,6 +695,9 @@ impl Connection {
                 kind::STDERR => output.stderr.extend_from_slice(data),
                 _ => return Err(wire::invalid("unknown output stream")),
             }
+            if !data.is_empty() {
+                on_output(data);
+            }
             // 输出超过上限：不再接收，通知对端结束命令。
             if exec
                 .limit
@@ -565,6 +721,9 @@ const SHUTDOWN: Duration = Duration::from_secs(3);
 /// 连接并删除控制套接字，不等待网络。
 const TERMINATE: Duration = Duration::from_secs(1);
 
+/// 等待经同一个 `ssh` 进行的其他连接断开时，检查的间隔（秒）。
+const SHARED_POLL: Duration = Duration::from_secs(1);
+
 /// 请子进程自行结束（`SIGTERM`），返回是否已发出；没有这种信号的系统上返回假。
 // 本函数只有对 `libc::kill` 的一次调用需要 `unsafe`，因此只在此处放开 `unsafe_code`。
 #[cfg(unix)]
@@ -585,34 +744,79 @@ fn terminate(_: &Child) -> bool {
 
 impl Link {
     /// 断开：关闭输入，等待对端结束它启动的命令并退出，最长 [`SHUTDOWN`]，之后强制结束子进程。
+    /// 别的连接还经同一个 `ssh` 进行时，等到它们都断开之后才强制结束。正在建立的连接最多等
+    /// [`STALL`]，网络已中断时它也在等这个 `ssh`。
     ///
     /// 仍在等待应答的请求立即以 [`io::ErrorKind::BrokenPipe`] 结束，不等对端退出。
     fn shutdown(&self) {
         self.shutting.store(true, Ordering::Relaxed);
         self.close();
-        let mut child = (self.child.lock()).unwrap_or_else(PoisonError::into_inner);
-        let Some(child) = child.as_mut() else {
-            return;
-        };
-        // 已退出，或无法查询：不再等待。
-        let exited = |child: &mut Child, wait: Duration| {
+        let exited = |wait: Duration| {
             let deadline = Instant::now() + wait;
             while Instant::now() < deadline {
-                if !matches!(child.try_wait(), Ok(None)) {
+                self.close_output();
+                if !self.with_child(|_| ()) {
                     return true;
                 }
                 thread::sleep(Duration::from_millis(5));
             }
             false
         };
-        if exited(child, SHUTDOWN) {
+        if exited(SHUTDOWN) {
             return;
+        }
+        let started = Instant::now();
+        while self.carries_others() {
+            if started.elapsed() >= STALL {
+                self.stalled.store(true, Ordering::Relaxed);
+            }
+            self.close_output();
+            thread::sleep(SHARED_POLL);
+            if !self.with_child(|_| ()) {
+                return;
+            }
         }
         // 被复用的 `ssh` 在别的会话（终端）结束前不退出：先请它结束，让它删除控制套接字。
-        if terminate(child) && exited(child, TERMINATE) {
+        let mut asked = false;
+        self.with_child(|child| asked = terminate(child));
+        if asked && exited(TERMINATE) {
             return;
         }
-        let _ = child.kill();
+        self.with_child(|child| drop(child.kill()));
+    }
+
+    /// 子进程仍在运行时对它执行 `act` 并返回真，没有子进程、已退出或无法查询时返回假。
+    ///
+    /// 只在执行期间占用子进程：中止连接（见 [`Link::kill`]）可能在界面线程上取用它。
+    fn with_child(&self, act: impl FnOnce(&mut Child)) -> bool {
+        let mut child = (self.child.lock()).unwrap_or_else(PoisonError::into_inner);
+        let Some(child) = child.as_mut() else {
+            return false;
+        };
+        let running = matches!(child.try_wait(), Ok(None));
+        if running {
+            act(child);
+        }
+        running
+    }
+
+    /// 是否可能有别的连接经本连接的 `ssh` 进行：到同一 `ssh` 主机的连接（主机本身和其上的容器）
+    /// 共用最先登录的那一个，它结束时其余的随之中断。正在建立的连接也算。没有响应的连接不算：
+    /// `ssh` 多半已经停滞，留着它会使新的登录也停滞。
+    fn carries_others(&self) -> bool {
+        let Some(host) = self.ssh_host.get().filter(|_| cfg!(unix)) else {
+            return false;
+        };
+        if registry::connecting_to(host) && !self.stalled.load(Ordering::Relaxed) {
+            return true;
+        }
+        let all = CONNECTIONS.lock().unwrap_or_else(PoisonError::into_inner);
+        all.iter().flatten().any(|(target, other)| {
+            other.link.serial != self.serial
+                && !other.link.closed()
+                && !other.link.stalled.load(Ordering::Relaxed)
+                && target.ssh_target().as_ref() == Some(host)
+        })
     }
 }
 
@@ -689,34 +893,7 @@ fn spawn_or_return<F: FnOnce() + Send + 'static>(job: F) -> Result<(), F> {
 /// 每段是一帧，发送期间占用连接的写入一端；取值使其他请求在两段之间最多等待一段的发送时间，
 /// 同时不让 16 MiB 的文档拆成过多的帧（64 帧）。
 const UPLOAD_CHUNK: usize = 256 << 10;
-
-/// 保存的内容的写入端：攒够 [`UPLOAD_CHUNK`] 就作为一帧发出。
-struct Upload<'a> {
-    link: &'a Link,
-    id: u32,
-    pending: Vec<u8>,
-}
-
-impl Write for Upload<'_> {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.pending.extend_from_slice(data);
-        while self.pending.len() >= UPLOAD_CHUNK {
-            let rest = self.pending.split_off(UPLOAD_CHUNK);
-            self.link.write(kind::SAVE_DATA, self.id, &self.pending)?;
-            self.pending = rest;
-        }
-        Ok(data.len())
-    }
-
-    /// 发出尚未攒够一段的内容。
-    fn flush(&mut self) -> io::Result<()> {
-        if !self.pending.is_empty() {
-            self.link.write(kind::SAVE_DATA, self.id, &self.pending)?;
-            self.pending.clear();
-        }
-        Ok(())
-    }
-}
+const UPLOAD_WINDOW: usize = 4;
 
 /// 同一个连接上的两个远端路径：连接、第一个路径、第二个路径。
 pub(crate) type Pair = (Arc<Connection>, Vec<u8>, Vec<u8>);
@@ -773,6 +950,10 @@ fn check(heard: Instant, probed: &mut Option<Instant>, now: Instant) -> (bool, b
 /// 延迟不可察觉；间隔内没有新的输出时线程才被唤醒一次。
 const CANCEL_POLL: Duration = Duration::from_millis(50);
 
+/// 通知对端取消之后等待命令结束的最长时间（秒）。对端强制结束命令后随即应答，正常情况下用时
+/// 不到半秒，超过后判定网络已经停滞。
+const CANCEL_WAIT: Duration = Duration::from_secs(2);
+
 /// 要在远端运行的命令。
 ///
 /// 各部分是远端主机上的原始字节。命令继承服务进程的环境变量，[`Exec::env`] 设置的在其上覆盖。
@@ -808,6 +989,15 @@ pub struct Ask {
 pub const ASKPASS_SOCKET: &str = "WINC_ASKPASS_SOCKET";
 
 impl Exec {
+    /// 在虚拟根运行内部命令时沿用服务进程的工作目录。
+    fn set_directory(&mut self, host: Host, path: Vec<u8>) {
+        if host.is_windows() && path == b"/" && self.program == wire::SELF {
+            self.cwd.clear();
+        } else {
+            self.cwd = path;
+        }
+    }
+
     /// 创建运行程序 `program` 的命令；`program` 不含 `/` 时在远端的 `PATH` 中查找。
     pub fn new(program: impl AsRef<[u8]>) -> Self {
         Self {
@@ -924,12 +1114,28 @@ pub fn exec_asking(
     cancel: &dyn Fn() -> bool,
     answer: &dyn Fn(&Ask) -> Option<Vec<u8>>,
 ) -> io::Result<Output> {
+    exec_watching(dir, exec, cancel, answer, &|_| {})
+}
+
+/// 同 [`exec_asking`]；每收到一段标准输出或标准错误就立即调用 `on_output`。
+///
+/// # Errors
+///
+/// 同 [`exec`]。
+pub fn exec_watching(
+    dir: &Path,
+    exec: &Exec,
+    cancel: &dyn Fn() -> bool,
+    answer: &dyn Fn(&Ask) -> Option<Vec<u8>>,
+    on_output: &dyn Fn(&[u8]),
+) -> io::Result<Output> {
     let Some(at) = crate::locate(dir) else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
     let mut exec = exec.clone();
-    exec.cwd = at.path;
-    connection(&at.target)?.exec(&exec, cancel, answer)
+    let connection = connection(&at.target)?;
+    exec.set_directory(connection.host(), at.path);
+    connection.exec(&exec, cancel, answer, on_output)
 }
 
 /// 连接不可用的情形。
@@ -967,109 +1173,6 @@ pub(crate) fn unavailable(what: Unavailable) -> io::Error {
     io::Error::new(kind, message)
 }
 
-/// 进程中已建立的连接，按连接目标登记。
-static CONNECTIONS: Mutex<Option<HashMap<Target, Arc<Connection>>>> = Mutex::new(None);
-
-/// 登记到 `target` 的连接，此后该目标的虚拟路径经它访问；已有的连接被替换并断开，经它的
-/// 端口转发随之停止。
-/// 返回弱引用，供只属于这条连接的后台任务使用，不延长连接的寿命。
-pub fn register(target: Target, connection: Connection) -> std::sync::Weak<Connection> {
-    forward::stop_forwards(Some(&target));
-    let connection = Arc::new(connection);
-    let registered = Arc::downgrade(&connection);
-    let mut connections = CONNECTIONS.lock().unwrap_or_else(PoisonError::into_inner);
-    let replaced = connections
-        .get_or_insert_with(HashMap::new)
-        .insert(target, connection);
-    drop(connections);
-    if let Some(replaced) = replaced {
-        replaced.shutdown_in_background();
-    }
-    registered
-}
-
-/// 断开到 `target` 的连接并停止它的端口转发；没有连接时没有效果。
-///
-/// 不等待断开完成。正在进行的请求随后以 [`io::ErrorKind::BrokenPipe`] 结束，远端仍在运行的
-/// 命令被强制结束。
-pub fn disconnect(target: &Target) {
-    forward::stop_forwards(Some(target));
-    let mut connections = CONNECTIONS.lock().unwrap_or_else(PoisonError::into_inner);
-    let removed = connections.as_mut().and_then(|all| all.remove(target));
-    drop(connections);
-    if let Some(removed) = removed {
-        removed.shutdown_in_background();
-    }
-}
-
-/// 断开全部连接；其余同 [`disconnect`]。
-pub fn disconnect_all() {
-    forward::stop_forwards(None);
-    let mut connections = CONNECTIONS.lock().unwrap_or_else(PoisonError::into_inner);
-    let removed = connections.take();
-    drop(connections);
-    for connection in removed.into_iter().flat_map(HashMap::into_values) {
-        connection.shutdown_in_background();
-    }
-}
-
-/// 是否有到 `target` 的可用连接：已登记，且没有中断。
-pub fn is_connected(target: &Target) -> bool {
-    let connections = CONNECTIONS.lock().unwrap_or_else(PoisonError::into_inner);
-    (connections.as_ref())
-        .and_then(|all| all.get(target))
-        .is_some_and(|connection| !connection.link.closed())
-}
-
-/// 是否到 `target` 的连接上有请求在等待，而对端已有 20 秒没有任何动静：网络多半已经
-/// 停滞，`ssh` 还没有判定连接中断。连接仍然保留，对端恢复应答后随即为假。
-pub fn is_stalled(target: &Target) -> bool {
-    let connections = CONNECTIONS.lock().unwrap_or_else(PoisonError::into_inner);
-    (connections.as_ref())
-        .and_then(|all| all.get(target))
-        .is_some_and(|connection| {
-            !connection.link.closed() && connection.link.stalled.load(Ordering::Relaxed)
-        })
-}
-
-/// 返回到 `target` 的连接至今发出的请求数；没有连接时为 0。
-///
-/// 每个请求要等一次网络往返，往返次数决定了延迟较高的连接上各项操作的快慢；用于测量和测试。
-pub fn requests(target: &Target) -> u64 {
-    let connections = CONNECTIONS.lock().unwrap_or_else(PoisonError::into_inner);
-    (connections.as_ref())
-        .and_then(|all| all.get(target))
-        .map_or(0, |connection| connection.link.sent.load(Ordering::Relaxed))
-}
-
-/// 返回有可用连接的各个目标，按名字排序。
-pub fn connected() -> Vec<Target> {
-    let connections = CONNECTIONS.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut targets: Vec<Target> = (connections.iter().flatten())
-        .filter(|(_, connection)| !connection.link.closed())
-        .map(|(target, _)| target.clone())
-        .collect();
-    targets.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-    targets
-}
-
-/// 返回到 `target` 的连接。
-///
-/// # Errors
-///
-/// 当前线程不允许等待（见 [`forbid_blocking`]）时返回 [`io::ErrorKind::WouldBlock`]；没有到
-/// 该目标的连接时返回 [`io::ErrorKind::NotConnected`]。
-pub(crate) fn connection(target: &Target) -> io::Result<Arc<Connection>> {
-    if BLOCKING_FORBIDDEN.get() {
-        return Err(io::ErrorKind::WouldBlock.into());
-    }
-    let connections = CONNECTIONS.lock().unwrap_or_else(PoisonError::into_inner);
-    (connections.as_ref())
-        .and_then(|all| all.get(target))
-        .cloned()
-        .ok_or_else(|| unavailable(Unavailable::NotConnected))
-}
-
 thread_local! {
     /// 是否不允许当前线程等待远端的应答。
     static BLOCKING_FORBIDDEN: Cell<bool> = const { Cell::new(false) };
@@ -1099,83 +1202,6 @@ pub fn allow_blocking<R>(work: impl FnOnce() -> R) -> R {
     let result = work();
     BLOCKING_FORBIDDEN.set(forbidden);
     result
-}
-
-/// 各个目标登录时使用的密钥文件，由 [`set_identity`] 登记。
-static IDENTITIES: Mutex<Option<HashMap<Target, String>>> = Mutex::new(None);
-
-/// 登记连接 `target` 时使用的密钥文件 `key`（`ssh -i`）；`None` 或空的路径去掉登记，由用户的
-/// `ssh` 配置和 agent 决定。此后为该目标构造的 `ssh` 命令都带上它。
-///
-/// 路径原样交给 `ssh`，其中开头的 `~` 由 `ssh` 展开；这里不读取文件。
-pub fn set_identity(target: &Target, key: Option<&str>) {
-    let mut keys = IDENTITIES.lock().unwrap_or_else(PoisonError::into_inner);
-    let keys = keys.get_or_insert_default();
-    match key.filter(|key| !key.is_empty()) {
-        Some(key) => keys.insert(target.clone(), key.to_owned()),
-        None => keys.remove(target),
-    };
-}
-
-/// 返回为 `target` 登记的密钥文件（见 [`set_identity`]）。
-pub fn identity(target: &Target) -> Option<String> {
-    let keys = IDENTITIES.lock().unwrap_or_else(PoisonError::into_inner);
-    keys.as_ref()?.get(target).cloned()
-}
-
-/// 各个目标上用户设置的环境变量（变量名和值）。
-type Envs = HashMap<Target, Vec<(String, String)>>;
-
-/// 远端环境变量登记表：所有主机共享的默认变量，以及按主机覆盖的变量。
-#[derive(Default)]
-struct EnvRegistry {
-    default: Vec<(String, String)>,
-    hosts: Envs,
-}
-
-/// 远端环境变量，由 [`set_default_env`] 和 [`set_envs`] 登记。
-static ENVS: Mutex<Option<EnvRegistry>> = Mutex::new(None);
-
-/// [`env()`] 给出的 `PATH` 的值中代表那台主机上原有 `PATH` 的写法，由使用的一方展开。
-pub const PATH_REFERENCE: &str = "$PATH";
-
-/// 改为登记所有远端主机共享的默认环境变量（变量名和值），此前的默认登记全部去掉。
-pub fn set_default_env(env: impl IntoIterator<Item = (String, String)>) {
-    let mut guard = ENVS.lock().unwrap_or_else(PoisonError::into_inner);
-    guard.get_or_insert_with(EnvRegistry::default).default = env.into_iter().collect();
-}
-
-/// 改为登记 `envs` 中各个目标的环境变量（变量名和值），此前的按主机登记全部去掉。
-///
-/// 这里只保存，不加到命令上：启动用户工具（语言服务器、格式化工具、`git`、终端）的一方取得
-/// 它们（见 [`env()`]）再设置，本程序自己在远端运行的命令不受影响。
-pub fn set_envs(envs: impl IntoIterator<Item = (Target, Vec<(String, String)>)>) {
-    let envs: HashMap<_, _> = envs
-        .into_iter()
-        .filter(|(_, env)| !env.is_empty())
-        .collect();
-    let mut guard = ENVS.lock().unwrap_or_else(PoisonError::into_inner);
-    guard.get_or_insert_with(EnvRegistry::default).hosts = envs;
-}
-
-/// 返回为 `target` 生效的环境变量（全局默认与单主机覆盖合并，同名以单主机为准），没有登记时为空。
-/// 值原样返回，`PATH` 中的 [`PATH_REFERENCE`] 没有展开。
-pub fn env(target: &Target) -> Vec<(String, String)> {
-    let guard = ENVS.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(reg) = guard.as_ref() else {
-        return Vec::new();
-    };
-    let mut out = reg.default.clone();
-    if let Some(host) = reg.hosts.get(target) {
-        for (key, value) in host {
-            if let Some(existing) = out.iter_mut().find(|(k, _)| k == key) {
-                existing.1.clone_from(value);
-            } else {
-                out.push((key.clone(), value.clone()));
-            }
-        }
-    }
-    out
 }
 
 /// 套接字地址中路径的最大长度（字节）：取所支持的系统中最小的一个（macOS 的 `sun_path` 为

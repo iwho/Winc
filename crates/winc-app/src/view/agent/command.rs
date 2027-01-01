@@ -397,7 +397,7 @@ pub(super) fn highlight_shell_lines(
         let mut styles = vec![(app.palette.text, false); chars.len()];
         if let Some(line_tokens) = tokens.get(n) {
             for token in line_tokens {
-                let color = app.palette.token(token.kind);
+                let color = app.palette.token(token.kind, Default::default());
                 for slot in &mut styles[token.start.min(chars.len())..token.end.min(chars.len())] {
                     slot.0 = color;
                 }

@@ -21,8 +21,26 @@ impl App {
     /// 状态栏缩进、行尾、编码菜单中当前使用的那一项打勾；「排除的语言」菜单中已被排除的语言打勾；
     /// 格式化工具菜单中当前使用的那一项打勾。窗口内的菜单据此决定是否留出打勾的一列。
     pub(in crate::app) fn menu_check(&self, command: MenuCommand) -> Option<bool> {
-        // 设置中的默认语言：当前的设置打勾。
         let target = self.overlays.context_menu.as_ref().map(|menu| &menu.target);
+        if let Some(MenuTarget::DebugLanguage(id)) = target {
+            let selected = self.config.debug_languages.get(*id).map(String::as_str);
+            return match command {
+                MenuCommand::Debugger(choice) => Some(selected == choice),
+                MenuCommand::ToolDisable => Some(selected == Some(winc_config::NO_TOOL)),
+                _ => None,
+            };
+        }
+        // 设置中的默认语言：当前的设置打勾。
+        if let (Some(MenuTarget::PreviewProviders(_, _, selected)), MenuCommand::PageOption(i)) =
+            (target, command)
+        {
+            return Some(*selected == Some(i));
+        }
+        if let (Some(MenuTarget::PageSelect(.., selected)), MenuCommand::PageOption(i)) =
+            (target, command)
+        {
+            return selected.map(|selected| usize::from(selected) == i);
+        }
         if let Some(&MenuTarget::MarkdownBlock(element, _)) = target {
             return match command {
                 MenuCommand::MarkdownBlock(BlockOp::Convert(want)) => {
@@ -66,6 +84,9 @@ impl App {
         if let MenuCommand::ShowTab(i) = command {
             return Some(self.editor.active == Some(i));
         }
+        if let MenuCommand::ShowTableSheet(i) = command {
+            return Some(self.active_table().is_some_and(|v| v.sheet == i));
+        }
         if let MenuCommand::DebugSelect(i) = command {
             return Some(self.debug_choice(&self.debug_choices()) == Some(i));
         }
@@ -75,7 +96,7 @@ impl App {
         }
         if let MenuCommand::MergeBlame(part) = command {
             let id = self.editor.active()?.id;
-            let panes = self.review_panes(id)?;
+            let panes = self.merge_panes_for(id)?;
             return Some(*panes.blamed.get(part)?);
         }
         if command == MenuCommand::ToggleBlame {
@@ -115,8 +136,14 @@ impl App {
         if command == MenuCommand::CommitAllRepositories {
             return Some(self.commit_all_repositories());
         }
+        if command == MenuCommand::CommitGroupRepositories {
+            return Some(!self.state.commit_ungrouped_repositories);
+        }
         if command == MenuCommand::CommitStagingArea {
             return Some(self.git.commit.staging());
+        }
+        if command == MenuCommand::CommitOtherStaged {
+            return Some(self.commit_together());
         }
         if command == MenuCommand::CommitSignOff {
             return Some(self.commit_signs_off());
@@ -133,8 +160,35 @@ impl App {
         if command == MenuCommand::CommitFix {
             return Some(self.state.commit_fix);
         }
+        if command == MenuCommand::ToggleOpenEditors {
+            return Some(self.open_editors_enabled());
+        }
+        if command == MenuCommand::ToggleHiddenFiles {
+            return Some(!self.state.hide_hidden_files);
+        }
+        if command == MenuCommand::ToggleOutlineSection {
+            return Some(self.config.outline != Some(false));
+        }
         if command == MenuCommand::TerminalMaximize {
-            return Some(self.terminal.dock(self.terminal_action_dock()).maximized);
+            let dock = match &self.overlays.context_menu {
+                Some(ContextMenu {
+                    target: MenuTarget::TerminalMore(dock, _),
+                    ..
+                }) => *dock,
+                _ => self.terminal_action_dock(),
+            };
+            return Some(self.terminal.dock(dock).maximized);
+        }
+        if let MenuCommand::PickTerminal(index, pane) = command {
+            let active = !self.aux_tab_shown_in_group(self.terminal.group_at)
+                && self.terminal.active == index
+                && pane.is_none_or(|at| {
+                    self.terminal
+                        .tabs
+                        .get(index)
+                        .is_some_and(|tab| tab.pane_at() == at)
+                });
+            return Some(active);
         }
         if command == MenuCommand::MarkdownLineNumbers {
             return Some(self.markdown_line_numbers_on());
@@ -167,7 +221,7 @@ impl App {
                             .get(i)
                             .is_some_and(|(e, _)| *e == doc.encoding.choice())
                 }
-                MenuCommand::ReopenHex => doc.hex.is_some(),
+                MenuCommand::ReopenHex => doc.hex.as_deref().is_some_and(|view| !view.paged()),
                 MenuCommand::UseLanguage(i) => (self.editor.languages().get(i))
                     .is_some_and(|l| std::ptr::eq(*l, doc.highlighter.language())),
                 MenuCommand::UsePlainText => doc.highlighter.language().id == "text",
@@ -194,14 +248,15 @@ impl App {
         let configured = configured.as_deref();
         Some(match command {
             MenuCommand::PickSearchHistory(index) => {
-                let current = match target {
-                    Some(MenuTarget::SearchHistory(true)) => self.panels.global.query.text(),
-                    _ => self.bars.find.input.text(),
+                let Some(MenuTarget::SearchHistory(source, queries)) = target else {
+                    return None;
                 };
-                self.state
-                    .search_history
-                    .get(index)
-                    .is_some_and(|q| q == current)
+                let current = match source {
+                    SearchHistorySource::FindBar => self.bars.find.input.text(),
+                    SearchHistorySource::Panel => self.panels.global.query.text(),
+                    SearchHistorySource::Dialog => self.search_dialog.query.text(),
+                };
+                queries.get(index).is_some_and(|q| q == current)
             }
             MenuCommand::PluginPick(index) => return self.discover_checked(index),
             MenuCommand::SkipOnSave(i) => self.editor.languages().get(i).is_some_and(|l| {
@@ -217,6 +272,9 @@ impl App {
                     .is_some_and(|(choice, _)| *choice == current)
             }
             MenuCommand::NamedTheme(dark, i) => self.theme_slot(dark) == i,
+            MenuCommand::PluginCategory(category) => {
+                self.settings.listed.plugin_category == category
+            }
             MenuCommand::PluginChoice(index) => match target {
                 Some(MenuTarget::PluginChoice(row)) => self
                     .plugin_setting(*row)
@@ -245,6 +303,7 @@ impl App {
             }
             MenuCommand::BracketGuides(setting, i) => {
                 let current = match setting {
+                    Setting::IndentGuides => self.indent_guides(),
                     Setting::BracketGuides => self.bracket_pair_guides(),
                     Setting::BracketGuidesHorizontal => self.bracket_pair_guides_horizontal(),
                     _ => return Some(false),
@@ -262,6 +321,9 @@ impl App {
             }
             MenuCommand::StartupView(i) => {
                 winc_config::StartupView::ALL.get(i) == Some(&self.startup_view())
+            }
+            MenuCommand::ToolMode(mode) => {
+                matches!(target, Some(MenuTarget::ToolMode(setting)) if self.tool_mode(*setting) == mode)
             }
             MenuCommand::PullMode(i) => {
                 winc_config::PullMode::ALL.get(i) == Some(&self.config.git_pull.unwrap_or_default())
@@ -327,9 +389,25 @@ impl App {
                     (self.menu_shells().iter()).all(|shell| shell.command != configured)
                 })
             }
+            MenuCommand::MarkdownDefaultView(view) => self.config.markdown_default_view == view,
             MenuCommand::SplitPreviewPosition(position) => self.split_position() == position,
+            MenuCommand::ToggleOutline => self.config.outline != Some(false),
             MenuCommand::OutlinePosition(position) => {
                 self.config.outline_position.unwrap_or_default() == position
+            }
+            MenuCommand::OpenEditorsPosition(position) => {
+                self.config.open_editors_position.unwrap_or_default() == position
+            }
+            MenuCommand::FilesEncoding(i) => {
+                let current = self
+                    .config
+                    .files_encoding
+                    .as_deref()
+                    .and_then(winc_editor::Encoding::from_key)
+                    .unwrap_or(winc_editor::Encoding::Utf8);
+                winc_editor::encoding::CHOICES
+                    .get(i)
+                    .is_some_and(|(enc, _)| *enc == current)
             }
             MenuCommand::TerminalPosition(right) => self.terminal_right() == right,
             MenuCommand::TerminalTabPosition(right) => {

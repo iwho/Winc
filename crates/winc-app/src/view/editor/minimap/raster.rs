@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use cpui_render::{Color, Font, FontSet, Renderer};
+use winc_syntax::TokenScope;
 
 use super::{COLUMN_WIDTH, MinimapGlyph, Palette};
 
@@ -29,13 +30,14 @@ pub(super) struct Raster {
     row: Vec<u32>,
 }
 
-/// 区分字形小块的条件：字符、占用列数、横向的四分之一像素相位和语法类别（决定颜色）。
+/// 区分字形小块的条件：字符、占用列数、横向的四分之一像素相位，以及决定颜色的语法类别和细分类别。
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 struct TileKey {
     ch: char,
     width: u8,
     phase: u8,
     kind: u8,
+    scope: TokenScope,
 }
 
 /// 字形小块中的一个着墨像素：相对笔位的横坐标、行内的纵坐标和预乘透明度的 ARGB 颜色。
@@ -63,7 +65,8 @@ impl Raster {
         })
     }
 
-    /// 按 `geometry` 拼出一行字形 `glyphs` 的位图，返回非预乘透明度的 RGBA 像素。
+    /// 按 `geometry` 拼出一行字形 `glyphs` 的位图，返回非预乘透明度的 RGBA 像素。位图只宽到最右边
+    /// 的着墨像素，没有着墨像素时为空。
     pub fn row(
         &mut self,
         geometry: Geometry,
@@ -78,6 +81,7 @@ impl Raster {
         self.row.resize(geometry.width * geometry.height, 0);
         self.row.fill(0);
         let scale = self.renderer.scale();
+        let mut width = 0;
         for glyph in glyphs {
             // 与 `cell_char` 的字形相位一致，位图可跨整像素位置复用。
             let x = geometry.text_x + f32::from(glyph.column) * COLUMN_WIDTH * scale;
@@ -88,6 +92,12 @@ impl Raster {
                 width: glyph.width,
                 phase: (quarters % 4) as u8,
                 kind: glyph.kind as u8,
+                // 主题没有按细分类别或语言指定颜色时，同类字形共用小块。
+                scope: if palette.has_semantic_colors() {
+                    glyph.scope
+                } else {
+                    TokenScope::PLAIN
+                },
             };
             let ink = self.tiles.entry(key).or_insert_with(|| {
                 tile(
@@ -102,14 +112,19 @@ impl Raster {
             for pixel in ink {
                 let col = (pen + pixel.x) as usize;
                 if col < geometry.width {
+                    width = width.max(col + 1);
                     let dst = &mut self.row[pixel.y * geometry.width + col];
                     *dst = over(pixel.argb, *dst);
                 }
             }
         }
 
-        let mut rgba = vec![0; self.row.len() * 4];
-        for (&argb, pixel) in self.row.iter().zip(rgba.as_chunks_mut::<4>().0) {
+        let mut rgba = vec![0; width * geometry.height * 4];
+        let inked = self
+            .row
+            .chunks(geometry.width)
+            .flat_map(|row| &row[..width]);
+        for (&argb, pixel) in inked.zip(rgba.as_chunks_mut::<4>().0) {
             let [a, r, g, b] = argb.to_be_bytes();
             if a != 0 {
                 let a32 = u32::from(a);

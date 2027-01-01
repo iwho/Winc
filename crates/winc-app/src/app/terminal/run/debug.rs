@@ -7,6 +7,7 @@ use winc_config::RunConfig;
 use super::script::program_word;
 use super::{RunEntry, ShellKind, launch_kind, remote};
 use crate::app::App;
+use crate::app::terminal::TermTab;
 use crate::app::terminal::helper::{Integration, default_shell_applies, launch, os_bytes};
 
 /// 检查环境变量名是否只含 ASCII 字母、数字和下划线，用于安全拼接取消环境变量的 shell 语句。
@@ -17,12 +18,8 @@ fn valid_env_name(name: &str) -> bool {
 /// 返回在目录 `folder` 中运行 `config` 的临时配置，不写入配置文件。
 fn entry(folder: &Path, config: RunConfig) -> RunEntry {
     RunEntry {
-        folder: folder.to_path_buf(),
-        config,
-        detected: false,
-        install: None,
-        plugin: None,
         debug: true,
+        ..RunEntry::new(folder.to_path_buf(), config)
     }
 }
 
@@ -32,9 +29,7 @@ impl App {
         let config = RunConfig {
             name,
             command,
-            args: Vec::new(),
-            cwd: None,
-            env: Vec::new(),
+            ..RunConfig::default()
         };
         self.start_run(entry(folder, config));
     }
@@ -57,7 +52,10 @@ impl App {
             let windows = cfg!(windows);
             let dir = os_bytes(folder.join(&cwd).as_os_str());
             let shell = shell.filter(|_| default_shell_applies(&dir, windows));
-            launch_kind(&launch(shell, dir, windows, Integration::Off), windows)
+            launch_kind(
+                &launch(shell, dir, windows, Integration::Off, false),
+                windows,
+            )
         });
         let mut set = Vec::new();
         let mut unset = Vec::new();
@@ -119,6 +117,7 @@ impl App {
             args,
             cwd: Some(cwd),
             env: set,
+            ..RunConfig::default()
         };
         // 程序在新的终端标签中运行，调试标签原本显示着时保持显示。
         let shown = self.debug_tab_shown();
@@ -128,18 +127,41 @@ impl App {
         }
     }
 
+    /// 在项目 `folder` 所在的主机上打开名为 `name` 的终端标签，供被调试的程序读写。标签的标题给出
+    /// 终端的设备路径，标签中的命令清空屏幕后不读取输入。Windows 主机没有这样的路径，返回 `false`。
+    pub(in crate::app) fn hold_debug_terminal(&mut self, folder: &Path, name: String) -> bool {
+        let windows = match remote::host_kind(folder) {
+            Some(kind) => matches!(kind, ShellKind::PowerShell | ShellKind::Cmd),
+            None => cfg!(windows),
+        };
+        if windows {
+            return false;
+        }
+        let script = r#"printf '\033[H\033[2J\033]0;%s\007' "$(tty)"; exec sleep 2147483647"#;
+        let args = ["sh", "-c", script].map(str::to_owned);
+        self.run_debuggee(folder, name, &args, ".".to_owned(), Vec::new());
+        true
+    }
+
     /// 停止在 `folder` 中运行的名为 `name` 的命令，标签保留，还在等待启动时不再启动。
     pub(in crate::app) fn stop_run_tab(&mut self, folder: &Path, name: &str) {
         let config = RunConfig {
             name: name.to_owned(),
-            command: String::new(),
-            args: Vec::new(),
-            cwd: None,
-            env: Vec::new(),
+            ..RunConfig::default()
         };
         let entry = entry(folder, config);
         (self.terminal.run_queue).retain(|start| !start.entry.matches(&entry));
         self.stop_config(&entry);
+    }
+
+    /// 在 `folder` 中运行的名为 `name` 的命令还在运行或等待启动。
+    pub(in crate::app) fn run_tab_pending(&self, folder: &Path, name: &str) -> bool {
+        let ours = |run: &RunEntry| run.debug && run.folder == folder && run.config.name == name;
+        let t = &self.terminal;
+        let mut panes = t.all_tabs().flat_map(TermTab::panes);
+        (t.run_queue.iter()).any(|start| ours(&start.entry))
+            || !t.crashed
+                && panes.any(|tab| tab.ended.is_none() && tab.run.as_ref().is_some_and(ours))
     }
 
     /// 终端标签 `id` 是在 `folder` 中运行的名为 `name` 的命令，且不是用户停止的。

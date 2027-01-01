@@ -15,6 +15,7 @@ const OPTIONS: EditOptions<'static> = EditOptions {
     line_comment: Some("# "),
     block_comment: None,
     single_quote_string: true,
+    brackets: None,
 };
 
 fn run(
@@ -386,6 +387,7 @@ fn provisional_edits_leave_no_undo_or_redo_entries() {
     assert_eq!(rope.to_string(), "");
     history.redo(&mut rope).unwrap();
     type_at(&mut rope, &mut history, 3, "d");
+    let redo_version = history.version();
     history.undo(&mut rope).unwrap();
     // 撤销栈中是 `abc`，重做栈中是 `d`；临时键入紧接在 `abc` 之后，也不并入该撤销单元。
     let (version, dirty) = (history.version(), history.is_dirty());
@@ -394,6 +396,7 @@ fn provisional_edits_leave_no_undo_or_redo_entries() {
     type_at(&mut rope, &mut history, 3, "x");
     type_at(&mut rope, &mut history, 4, "y");
     assert_eq!(rope.to_string(), "abcxy");
+    assert!(history.holds(redo_version));
     // 撤销不越过开始时的位置。
     history.undo(&mut rope).unwrap();
     assert!(history.undo(&mut rope).is_none());
@@ -497,6 +500,24 @@ fn block_comment_wraps_and_unwraps_the_selection() {
     }
 }
 
+/// 制表符和空格混用时，注释前缀按显示列对齐，不插进缩进中间。
+#[test]
+fn line_comments_align_by_display_column() {
+    let options = EditOptions {
+        line_comment: Some("// "),
+        ..OPTIONS
+    };
+    let toggle = |text: &str| {
+        let end = Rope::from_str(text).len_chars();
+        run(text, Selection::new(0, end), |t, s| {
+            toggle_comment(t, s, &options)
+        })
+        .0
+    };
+    assert_eq!(toggle("\tfoo\n    bar"), "\t// foo\n    // bar");
+    assert_eq!(toggle("\t\tfoo\n    bar"), "\t// \tfoo\n    // bar");
+}
+
 #[test]
 fn consecutive_deletes_undo_as_one_unit() {
     let mut rope = Rope::from_str("abcdefghij\nxyz");
@@ -551,6 +572,55 @@ fn consecutive_deletes_undo_as_one_unit() {
     history.undo(&mut rope).unwrap();
     history.undo(&mut rope).unwrap();
     assert_eq!(rope.to_string(), "abcdefghij\nxyz");
+}
+
+/// 字符串与注释中的括号是普通文字，单独的引号字符不算字符串。
+#[test]
+fn newline_ignores_brackets_in_strings_and_comments() {
+    let options = EditOptions {
+        line_comment: Some("//"),
+        block_comment: Some(("/*", "*/")),
+        single_quote_string: false,
+        ..OPTIONS
+    };
+    // `|` 是光标的位置。
+    let enter = |line: &str| {
+        let at = line.find('|').unwrap();
+        let text = line.replacen('|', "", 1);
+        run(&text, Selection::point(at), |t, s| {
+            Some(newline(t, s, &options))
+        })
+        .0
+    };
+    assert_eq!(enter("let s = \"{|}\";"), "let s = \"{\n}\";");
+    assert_eq!(enter("foo(\"{|}\")"), "foo(\"{\n}\")");
+    assert_eq!(enter("// {|"), "// {\n");
+    assert_eq!(enter("/* { */|"), "/* { */\n");
+    assert_eq!(enter("foo(a, // {|"), "foo(a, // {\n    ");
+    assert_eq!(enter("if x {|}"), "if x {\n    \n}");
+    assert_eq!(enter("if c == '\"' {|}"), "if c == '\"' {\n    \n}");
+    assert_eq!(
+        enter("if c == '\"' {| return \"hi\"; }"),
+        "if c == '\"' {\n     return \"hi\"; }"
+    );
+    assert_eq!(
+        enter(r"if (/^\//.test(x)) {|"),
+        "if (/^\\//.test(x)) {\n    "
+    );
+    // JSX/TSX 等带 `tag_indent` 的语言，字符串或注释内的标签不触发额外缩进。
+    let mut jsx = options;
+    jsx.tag_indent = true;
+    let enter_jsx = |line: &str| {
+        let at = line.find('|').unwrap();
+        let text = line.replacen('|', "", 1);
+        run(&text, Selection::point(at), |t, s| {
+            Some(newline(t, s, &jsx))
+        })
+        .0
+    };
+    assert_eq!(enter_jsx("\"<div>|\""), "\"<div>\n\"");
+    assert_eq!(enter_jsx("// <div>|"), "// <div>\n");
+    assert_eq!(enter_jsx("<div>|"), "<div>\n    ");
 }
 
 #[test]
@@ -624,4 +694,29 @@ fn tab_aligns_to_block_indent_at_line_start() {
     let (out, after, _) = tab(tabs, Selection::point(tab_line3), &tab_opts);
     assert_eq!(out, "function run(ready) {\n\tif (ready) {\n\t\t\n\t}\n}\n");
     assert_eq!(after, Selection::point(tab_line3 + 2));
+}
+
+#[test]
+fn line_operations_keep_the_selection_at_the_next_line_start() {
+    for (input, from, to, down, expected) in [
+        ("A\r\nB\nC", 0, 3, true, (3, 5)),
+        ("A\nB\r\nC", 0, 2, true, (2, 5)),
+        ("B\nA\r\nC", 2, 5, false, (0, 2)),
+        ("B\r\nA\nC", 3, 5, false, (0, 3)),
+    ] {
+        let (_, after, _) = run(input, Selection::new(to, from), |text, sel| {
+            move_lines(text, sel, down)
+        });
+        assert_eq!(after, Selection::new(expected.1, expected.0), "{input:?}");
+    }
+    for (input, end, eol, expected) in [("A\r\nB", 3, "\n", 2), ("A\nB", 2, "\r\n", 3)] {
+        let options = EditOptions {
+            line_ending: eol,
+            ..OPTIONS
+        };
+        let (_, after, _) = run(input, Selection::new(0, end), |text, sel| {
+            Some(copy_lines(text, sel, false, &options))
+        });
+        assert_eq!(after, Selection::new(0, expected));
+    }
 }

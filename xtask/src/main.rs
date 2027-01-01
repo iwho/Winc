@@ -3,6 +3,9 @@
 //! ```text
 //! cargo xtask samples          生成测试样本到 target/samples/
 //! cargo xtask bench [次数]      构建 release，测启动、内存、滚动，对照预算（默认启动测 20 次）
+//! cargo xtask bench --startup 文件 [次数] [--app 路径 | --fresh-app 路径]
+//!                              只测指定文件的首帧分布（默认 100 次）。指定可信的 macOS 应用包
+//!                              则不重新构建。--app 直接执行，--fresh-app 每次测新副本和同副本重开
 //! cargo xtask app [--target 目标] [--no-build]
 //!                              构建 release，组成临时签名的正式本地 macOS 应用
 //!                              bundle-krabo-app/Krabo.app（dev.krabo.app，主程序 krabo）；
@@ -21,6 +24,8 @@
 //! cargo xtask dmg --app 路径    把签好名的 Krabo.app 原样做成 dmg，不重新构建、不重新签名
 //!     [--output 路径]           指定最终 dmg 的路径
 //! cargo xtask icons 目录        从应用的 SVG 生成打包用的 PNG 和 ICO
+//! cargo xtask file-icons [--preview 路径]
+//!                              生成 17 套文档图标 SVG 及 Windows .ico
 //! cargo xtask server [目标…]     构建各个架构的远端服务进程到 target/remote-server/（打包用）；
 //!                              目标可以是 triple 或文件名中的一段（如 darwin），不给时全部构建
 //! cargo xtask test             只测和 HEAD 相比改动涉及的 crate，测完清理过时的目标文件
@@ -48,6 +53,7 @@ mod context;
 mod dev;
 mod dmg;
 mod feed;
+mod file_icons;
 #[cfg(test)]
 mod file_types;
 mod icons;
@@ -90,6 +96,9 @@ fn main() -> ExitCode {
             .and_then(|(app, output)| dmg::dmg(app, output))
             .map(|_| true),
         Some("icons") if args.len() == 2 => icons::write(Path::new(&args[1])).map(|_| true),
+        Some("file-icons") => file_icons_options(&args[1..])
+            .and_then(|preview| file_icons::write(preview))
+            .map(|()| true),
         Some("server") => server::build(&args[1..]).map(|dir| {
             println!("{}", dir.display());
             true
@@ -103,6 +112,9 @@ fn main() -> ExitCode {
         Some("locate") => context::locate(&args[1..]),
         Some("docs") => context::docs(&args[1..]),
         Some("boundary") => boundary::run(&args[1..]),
+        Some("bench") if args.get(1).is_some_and(|s| s == "--startup") => {
+            bench::startup(&args[2..]).map(|()| true)
+        }
         Some("bench") => {
             // 至少测一次，否则没有样本可排序、无法取出中位数。
             let runs = args
@@ -114,7 +126,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "用法：cargo xtask samples | bench [次数] | app [--target 目标] [--no-build] | krabo-icon 输出路径 | krabo-ico 输出路径 | icons 目录 | server [目标…] | sparkle | linux-appcast 目录 地址 AppImage… | windows-appcast 目录 地址 安装包… | dmg [--app 路径] [--output 路径] | test [--all] [--base 提交] [-- 参数] | tidy | vim-fixtures [--check] [--full] [--vim 路径] | syntax [--check] [--bless] [--report] | locate 查询 [--area 区域] | docs --check | boundary --scope agent [--base 提交]"
+                "用法：cargo xtask samples | bench [次数|--startup] | app [--target 目标] [--no-build] | krabo-icon 输出路径 | krabo-ico 输出路径 | icons 目录 | file-icons [--preview 路径] | server [目标…] | sparkle | linux-appcast 目录 地址 AppImage… | windows-appcast 目录 地址 安装包… | dmg [--app 路径] [--output 路径] | test [--all] [--base 提交] [-- 参数] | tidy | vim-fixtures [--check] [--full] [--vim 路径] | syntax [--check] [--bless] [--report] | locate 查询 [--area 区域] | docs --check | boundary --scope agent [--base 提交]"
             );
             return ExitCode::from(2);
         }
@@ -127,6 +139,15 @@ fn main() -> ExitCode {
             eprintln!("xtask：{e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// 解析 `file-icons` 的 `--preview 路径` 参数。
+fn file_icons_options(args: &[String]) -> Result<Option<&Path>, String> {
+    match args {
+        [] => Ok(None),
+        [flag, path] if flag == "--preview" => Ok(Some(Path::new(path))),
+        _ => Err("file-icons 只接受可选的 --preview 路径".to_owned()),
     }
 }
 

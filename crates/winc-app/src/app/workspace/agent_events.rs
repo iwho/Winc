@@ -871,6 +871,7 @@ mod tests {
                 staged: None,
                 unstaged: Some(winc_editor::git::Change::Modified),
                 is_dir: false,
+                is_submodule: false,
             }],
             ..Default::default()
         });

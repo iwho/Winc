@@ -76,7 +76,7 @@ impl ThemeEntry {
 
     /// 返回以此主题为起点、显示名为 `name` 的新主题文件的内容。
     pub fn template(&self, name: &str) -> String {
-        super::custom::theme_file(name, self.base, &self.tokens)
+        super::custom::theme_file(name, self.base, &self.tokens, &self.palette)
     }
 
     /// 返回设置里显示的主题名。
@@ -149,13 +149,16 @@ impl BuiltIn {
             .unwrap_or_else(|| Self::default_for(dark))
     }
 
-    /// 从给定的基本颜色生成配色，再应用此主题的调整。
+    /// 外观一致时沿用内置主题的调整，最后应用文件中明确指定的颜色。
     pub(super) fn build(&self, tokens: Tokens) -> Palette {
-        let palette = Palette::build(tokens);
-        match self.adjust {
-            Some(adjust) => adjust(palette),
-            None => palette,
+        let mut palette = Palette::build(tokens);
+        if tokens.dark == self.tokens.dark
+            && let Some(adjust) = self.adjust
+        {
+            palette = adjust(palette);
         }
+        tokens.overrides.apply(&mut palette);
+        palette
     }
 }
 
@@ -279,8 +282,9 @@ impl Themes {
             if path.extension() != Some("json".as_ref()) {
                 continue;
             }
-            match entry.file_type() {
-                Ok(kind) if kind.is_file() => {}
+            // 跟随链接检查目标类型，主题标识和管理路径仍取自主题目录中的文件名。
+            match fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => {}
                 Ok(_) => continue,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => {

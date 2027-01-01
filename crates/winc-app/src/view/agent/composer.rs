@@ -95,7 +95,7 @@ pub(super) fn draw_composer(
         0.0
     };
     let input_width = (body.w - 2.0 * composer_pad - pet_space).max(0.0);
-    let wrap = wrap_area_field(app, frame, input_width, &mut panel.field, focused);
+    let wrap = wrap_area_field(app, frame, input_width, &mut panel.field, focused, Font::ui(app.fonts.ui));
     let input_h = (wrap.lines().clamp(2, 3) as f32 * fields::AREA_LINE).max(pet_size);
     let has_attachment = !panel.attachments.is_empty();
     let has_context = has_attachment || panel.standalone;
@@ -557,9 +557,9 @@ pub(super) fn draw_composer(
         frame,
         field,
         &mut panel.field,
-        wrap,
-        &t!("agent-placeholder", name = panel.backend.name()),
+        &wrap,
         focused,
+        (Font::ui(app.fonts.ui), &t!("agent-placeholder", name = panel.backend.name()), None, None),
     );
     if focused {
         app.ime.cursor = cursor;

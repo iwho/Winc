@@ -147,15 +147,32 @@ impl TerminalPanel {
             .or_else(|| self.dock_groups(dock).next())
     }
 
-    /// 指定面板是否有现有标签或等候创建的终端标签。
-    pub(in crate::app) fn dock_has_tabs(&self, dock: Dock) -> bool {
+    /// 指定面板是否有已打开的终端标签。
+    fn dock_has_open_tabs(&self, dock: Dock) -> bool {
         self.dock_groups(dock)
             .any(|at| !self.group_tabs(at).is_empty())
-            || self.want.iter().enumerate().any(|(i, _)| {
-                let at = self.want_groups.get(i).copied().unwrap_or(self.group_at);
-                self.editor_at(at).is_none() && self.group_dock(at) == dock
-            })
-            || (dock == Dock::Primary && !self.run_queue.is_empty())
+    }
+
+    /// 指定面板是否有等待创建的终端标签或排队的运行任务。
+    fn dock_has_pending_tabs(&self, dock: Dock) -> bool {
+        self.want.iter().enumerate().any(|(i, _)| {
+            let at = self.want_groups.get(i).copied().unwrap_or(self.group_at);
+            self.editor_at(at).is_none() && self.group_dock(at) == dock
+        }) || (dock == Dock::Primary && !self.run_queue.is_empty())
+    }
+
+    /// 指定面板是否有现有标签或等候创建的终端标签。
+    pub(in crate::app) fn dock_has_tabs(&self, dock: Dock) -> bool {
+        self.dock_has_open_tabs(dock) || self.dock_has_pending_tabs(dock)
+    }
+
+    /// 指定面板是否有可立即显示或正在创建的实时终端内容（排除尚未启动辅助进程的恢复会话）。
+    pub(in crate::app) fn dock_has_live_tabs(&self, dock: Dock) -> bool {
+        self.dock_has_open_tabs(dock)
+            || (self.client.is_some()
+                && self.error.is_none()
+                && dock == Dock::Primary
+                && !self.run_queue.is_empty())
     }
 
     /// 返回第 `at` 栏占所属面板的份额，省略分栏记录时为 1。
@@ -272,7 +289,7 @@ impl TerminalPanel {
                 .min_by_key(nearest)
                 .or_else(|| {
                     (0..self.group_count())
-                        .filter(|&at| !self.group_tabs(at).is_empty())
+                        .filter(|&at| !self.group_tabs(at).is_empty() && !self.is_parked(at))
                         .min_by_key(nearest)
                 });
             if let Some(next) = next {
@@ -324,13 +341,49 @@ impl TerminalPanel {
             _ => (&mut self.tabs, &mut self.active),
         };
         if editor && !tabs.is_empty() {
-            super::insert_pane(tabs, 0, tab);
+            tabs[0].insert_pane(tab, None);
             *active = 0;
         } else {
             let slot = slot.unwrap_or(tabs.len()).min(tabs.len());
             tabs.insert(slot, tab);
             *active = slot;
         }
+    }
+
+    /// 把标签 `tab` 放进第 `at` 栏的末尾，那一栏正在看的标签不变。栏里没有标签时看它。
+    pub(super) fn place_tab_quietly(&mut self, at: usize, tab: TermTab) {
+        while at >= self.group_count() {
+            let n = self.group_count();
+            self.insert_group(n, Dock::Primary);
+        }
+        let (tabs, active) = match self.groups.get_mut(at) {
+            Some(group) if at != self.group_at => (&mut group.tabs, &mut group.active),
+            _ => (&mut self.tabs, &mut self.active),
+        };
+        if tabs.is_empty() {
+            *active = 0;
+        }
+        tabs.push(tab);
+    }
+
+    /// 用 `tab` 换下第 `at` 栏里的终端 `old`，标签的位置和拆分不变，并让那一栏看这个标签。
+    pub(super) fn replace_terminal(&mut self, at: usize, old: u16, mut tab: TermTab) {
+        let (tabs, active) = match self.groups.get_mut(at) {
+            Some(group) if at != self.group_at => (&mut group.tabs, &mut group.active),
+            _ => (&mut self.tabs, &mut self.active),
+        };
+        let index = (tabs.iter()).position(|tab| tab.panes().any(|pane| pane.id == old));
+        let Some(index) = index else {
+            return;
+        };
+        if let Some(split) = &mut tabs[index].split {
+            split.layout.replace(old, tab.id);
+        }
+        if let Some(pane) = Self::find_tab(tabs, old) {
+            tab.split = pane.split.take();
+            *pane = tab;
+        }
+        *active = index;
     }
 
     /// 按保存现场时各 shell 的顺序恢复前台终端，包含编辑器标签中合并恢复的拆分终端。
@@ -352,8 +405,7 @@ impl TerminalPanel {
         if let Some((at, root, pane)) = target {
             self.swap_group(at);
             self.active = root;
-            let (all, _) = self.take_group(root);
-            self.put_group(root, all, pane);
+            self.tabs[root].rotate_pane(pane);
             self.focus_sent = false;
         }
     }
@@ -377,6 +429,9 @@ impl TerminalPanel {
             }
             if i < self.want_outputs.len() {
                 self.want_outputs.remove(i);
+            }
+            if i < self.want_kept.len() {
+                self.want_kept.remove(i);
             }
             if i < self.want_into.len() {
                 self.want_into.remove(i);

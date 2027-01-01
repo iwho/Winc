@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use roxmltree::{Node, NodeId};
@@ -40,6 +40,9 @@ pub use text::{FontMetrics, Glyph, Glyphs};
 ///
 /// 依据 CSS 2.1 对没有固有尺寸的可替换元素的规定：宽取 300 px，高取 150 px。
 const DEFAULT_SIZE: (f32, f32) = (300.0, 150.0);
+
+/// 没有指定颜色时 `currentColor` 的取值：不透明的黑色。
+const BLACK: [u8; 4] = [0, 0, 0, 255];
 /// `<use>` 嵌套引用的最大层数（层，取自调参），防止互相引用造成循环。
 const MAX_DEPTH: usize = 24;
 /// 最多绘制的形状数（个，取自调参）。
@@ -65,6 +68,10 @@ const MAX_EFFECT_WORK: usize = 3_000;
 const MAX_FILTER_WORK: usize = 300;
 /// 图案里最多再嵌套几层图案（层）：图案每层引用十个上一层时，绘制的图块数按层数指数增长。
 const MAX_PATTERN_NESTING: usize = 2;
+/// `<image>` 中内嵌 SVG（`data:image/svg+xml`）的最大嵌套层数。
+const MAX_NESTED_SVG_DEPTH: u8 = 2;
+/// 单个内嵌 SVG 负载的最大字节数（512 KiB）。
+const MAX_NESTED_SVG_BYTES: usize = 512 * 1024;
 /// `XLink` 的命名空间 URI，用于识别 `xlink:href` 属性。
 const XLINK: &str = "http://www.w3.org/1999/xlink";
 
@@ -85,9 +92,61 @@ pub struct Drawing {
     pub missing: Vec<&'static str>,
 }
 
+impl Drawing {
+    /// 返回图元及其附属数据的堆空间上界，共享的资源按引用分别计量。
+    pub fn storage(&self) -> usize {
+        fn bytes<T>(v: &Vec<T>) -> usize {
+            v.capacity() * size_of::<T>()
+        }
+        fn clip(c: &Clip) -> usize {
+            32 + size_of::<Clip>()
+                + bytes(&c.shapes)
+                + c.shapes.iter().map(|(path, ..)| bytes(path)).sum::<usize>()
+                + c.clip.as_deref().map_or(0, clip)
+        }
+        fn mask(m: &MaskRef) -> usize {
+            32 + size_of::<MaskRef>()
+                + items(&m.items)
+                + clip(&m.region)
+                + m.mask.as_deref().map_or(0, mask)
+        }
+        fn paint(p: &Paint) -> usize {
+            match p {
+                Paint::Solid(_) => 0,
+                Paint::Gradient(g) => size_of::<Gradient>() + 64 + size_of_val(&*g.table),
+                Paint::Pattern(p) => size_of::<Pattern>() + 32 + items(&p.items),
+            }
+        }
+        fn items(list: &Vec<Item>) -> usize {
+            bytes(list)
+                + list
+                    .iter()
+                    .map(|item| match item {
+                        Item::Shape(s) => {
+                            bytes(&s.path)
+                                + s.fill.as_ref().map_or(0, |(p, _)| paint(p))
+                                + s.stroke.as_ref().map_or(0, |(p, style)| {
+                                    paint(p) + 32 + size_of_val(&*style.dashes)
+                                })
+                        }
+                        Item::Image(i) => 32 + size_of::<Pixels>() + bytes(&i.pixels.rgba),
+                        Item::Group(g) => {
+                            size_of::<Group>()
+                                + items(&g.items)
+                                + g.clip.as_deref().map_or(0, clip)
+                                + g.mask.as_deref().map_or(0, mask)
+                                + g.filter.as_ref().map_or(0, |f| 32 + f.storage())
+                        }
+                    })
+                    .sum::<usize>()
+        }
+        items(&self.items) + bytes(&self.missing)
+    }
+}
+
 /// 读取一张 SVG 用于预览。
 ///
-/// `base` 是 SVG 文件所在的目录，`<image>` 引用同目录的位图时从这里查找；
+/// `base` 是 SVG 文件所在的目录，未指定时不读取外部文件；
 /// `glyphs` 提供文字所需的字形，为 `None` 时不绘制文字。
 ///
 /// # Errors
@@ -98,16 +157,38 @@ pub fn load(
     base: Option<&Path>,
     glyphs: Option<Arc<dyn Glyphs>>,
 ) -> Result<Picture, String> {
-    let drawing = Drawing::parse(text, base, glyphs)?;
-    Ok(Picture {
+    Ok(picture(Drawing::parse(text, base, glyphs)?, text.len()))
+}
+
+/// 读取 SVG，`currentColor` 取 `current`（RGBA）。未指定目录时不读取外部文件。
+///
+/// `glyphs` 提供文字所需的字形，为 `None` 时不绘制文字。
+///
+/// # Errors
+///
+/// XML 语法错误或根元素不是 `<svg>` 时返回原因。
+pub fn load_tinted(
+    text: &str,
+    base: Option<&Path>,
+    glyphs: Option<Arc<dyn Glyphs>>,
+    current: [u8; 4],
+) -> Result<Picture, String> {
+    Ok(picture(
+        Drawing::parse_tinted(text, base, glyphs, current)?,
+        text.len(),
+    ))
+}
+
+fn picture(drawing: Drawing, bytes: usize) -> Picture {
+    Picture {
         width: drawing.width.round().max(1.0) as u32,
         height: drawing.height.round().max(1.0) as u32,
         format: "SVG",
-        file_size: text.len() as u64,
+        file_size: bytes as u64,
         source: Source::Vector(Arc::new(drawing)),
         transparent: true,
         density: 1,
-    })
+    }
 }
 
 /// `preserveAspectRatio` 的解析结果：`viewBox` 如何放进视口。
@@ -361,11 +442,17 @@ struct Parser<'a, 'input> {
     inside_effect: usize,
     /// 正在展开的图案的层数，见 [`MAX_PATTERN_NESTING`]。
     patterns: usize,
-    base: Option<PathBuf>,
-    external_images: bool,
-    /// 已解码的位图，按 `href` 索引：同一张图被多次引用（`<use>`）时只解码一次，内存中也只
-    /// 保留一个副本。
-    images: HashMap<&'a str, Option<Arc<Pixels>>>,
+    /// 当前 `<image>` 内嵌 SVG 的嵌套层数，见 [`MAX_NESTED_SVG_DEPTH`]。
+    nested_depth: u8,
+    /// 文档内嵌或下载的 SVG 没有所在目录，不能通过绝对路径读取本机文件。
+    base: Option<&'a Path>,
+    /// 页面图片对内嵌位图使用的像素上限。
+    image_limit: Option<u64>,
+    /// 已解码的位图或已校验的内嵌 SVG，按 `href` 索引：同一张图被多次引用时只解码一次。
+    images: HashMap<&'a str, Option<bitmap::LoadedImage>>,
+    /// 调用方预先解码并共享的位图（如 PPTX 多页共用的母版背景图），优先按 `href` 命中，
+    /// 避免 base64 往返与重复解码。
+    preloaded: Option<&'a HashMap<String, Arc<Pixels>>>,
     /// `images` 中已解码的位图合计占用的字节数，上限见 [`Parser::image`]。
     image_bytes: u64,
     /// 已解析的渐变色标，按（含色标的渐变元素，透明度的二进制位，`currentColor`）索引：一个渐变
@@ -379,7 +466,7 @@ struct Parser<'a, 'input> {
 }
 
 impl Drawing {
-    /// 解析 SVG 文本。
+    /// 解析 SVG 文本。未指定所在目录 `base` 时只允许内嵌位图。
     ///
     /// # Errors
     ///
@@ -389,27 +476,64 @@ impl Drawing {
         base: Option<&Path>,
         glyphs: Option<Arc<dyn Glyphs>>,
     ) -> Result<Drawing, String> {
-        Self::parse_with_images(text, base, glyphs, true)
+        Self::parse_with_images(text, base, glyphs, BLACK, None, None)
     }
 
-    /// 解析只允许引用内嵌位图的 SVG 图标。
+    /// 解析 SVG 文本，`<image href="..."/>` 优先复用 `preloaded` 中已解码的位图且不读取外部文件。
+    ///
+    /// # Errors
+    ///
+    /// XML 语法错误或根元素不是 `<svg>` 时返回原因。
+    pub(crate) fn parse_preloaded(
+        text: &str,
+        glyphs: Option<Arc<dyn Glyphs>>,
+        preloaded: &HashMap<String, Arc<Pixels>>,
+    ) -> Result<Drawing, String> {
+        Self::parse_with_images(text, None, glyphs, BLACK, None, Some(preloaded))
+    }
+
+    /// 解析 SVG 图标，允许有界的内嵌位图（最多 256×256 像素），禁止外部资源引用。
     ///
     /// # Errors
     ///
     /// XML 语法错误或根元素不是 `<svg>` 时返回原因。
     pub fn parse_icon(text: &str) -> Result<Drawing, String> {
-        Self::parse_with_images(text, None, None, false)
+        Self::parse_with_images(text, None, None, BLACK, Some(64 * 1024), None)
+    }
+
+    /// 根元素继承的 `color` 取 `current`（RGBA），不指定目录时只允许内嵌位图。
+    ///
+    /// # Errors
+    ///
+    /// XML 语法错误或根元素不是 `<svg>` 时返回原因。
+    fn parse_tinted(
+        text: &str,
+        base: Option<&Path>,
+        glyphs: Option<Arc<dyn Glyphs>>,
+        current: [u8; 4],
+    ) -> Result<Drawing, String> {
+        Self::parse_with_images(
+            text,
+            base,
+            glyphs,
+            current,
+            Some(crate::image::PAGE_PIXELS),
+            None,
+        )
     }
 
     fn parse_with_images(
         text: &str,
         base: Option<&Path>,
         glyphs: Option<Arc<dyn Glyphs>>,
-        external_images: bool,
+        current: [u8; 4],
+        image_limit: Option<u64>,
+        preloaded: Option<&HashMap<String, Arc<Pixels>>>,
     ) -> Result<Drawing, String> {
         // 先展开 DOCTYPE 中的实体，之后的 XML 解析不支持 DTD（见 `dtd`）。
         let text = dtd::expand(text)?;
-        if crate::xml::nesting_exceeds(&text, crate::xml::MAX_NESTING) {
+        // 格式错误的 DOCTYPE 由解析器在读到时报错，其后的元素不会解析。
+        if crate::xml::checked_nesting_exceeds(&text, crate::xml::MAX_NESTING) == Some(true) {
             return Err(winc_i18n::t!(
                 "preview-svg-nesting-too-deep",
                 max = crate::xml::MAX_NESTING
@@ -422,37 +546,8 @@ impl Drawing {
             return Err(winc_i18n::t!("preview-svg-not-svg").to_owned());
         }
 
-        let view_box = view_box(root);
-        // 百分比、无法解析和不大于 0 的宽高都按没写处理。
-        let size = |name: &str| {
-            root.attribute(name)
-                .map(str::trim)
-                .filter(|v| !v.ends_with('%'))
-                .and_then(|v| length(v, 0.0))
-                .filter(|l| *l > 0.0)
-        };
-        let (width, height) = match (size("width"), size("height"), view_box) {
-            (Some(w), Some(h), _) => (w, h),
-            // 只写了宽或高且有 viewBox 时：另一边按 viewBox 的宽高比推算。
-            (Some(w), None, Some(v)) => (w, w * v[3] / v[2]),
-            (None, Some(h), Some(v)) => (h * v[2] / v[3], h),
-            (None, None, Some(v)) => (v[2], v[3]),
-            (w, h, None) => (w.unwrap_or(DEFAULT_SIZE.0), h.unwrap_or(DEFAULT_SIZE.1)),
-        };
-        let view_box = view_box.unwrap_or([0.0, 0.0, width, height]);
-
-        let mut ids = HashMap::new();
-        let mut sheet = css::Sheet::default();
-        let mut unknown_css = false;
-        for node in root.descendants().filter(Node::is_element) {
-            if let Some(id) = node.attribute("id") {
-                ids.entry(id).or_insert(node);
-            }
-            if node.tag_name().name() == "style" {
-                let css: String = node.children().filter_map(|c| c.text()).collect();
-                unknown_css |= sheet.add(&css);
-            }
-        }
+        let (width, height, view_box) = svg_dimensions(root);
+        let (ids, sheet, unknown_css) = collect_ids_and_styles(root);
 
         let mut parser = Parser {
             ids,
@@ -465,9 +560,11 @@ impl Drawing {
             filter_work: 0,
             inside_effect: 0,
             patterns: 0,
-            base: base.map(Path::to_path_buf),
-            external_images,
+            nested_depth: 0,
+            base,
+            image_limit,
             images: HashMap::new(),
+            preloaded,
             image_bytes: 0,
             ramps: HashMap::new(),
             active: Vec::new(),
@@ -478,7 +575,11 @@ impl Drawing {
         }
 
         let mut items = Vec::new();
-        let props = parser.props(root, &Props::default());
+        let inherited = Props {
+            color: current,
+            ..Props::default()
+        };
+        let props = parser.props(root, &inherited);
         let own = parser.own(root);
         parser.children(root, &props, Affine::IDENTITY, &mut items, 0);
         // 根元素上的裁剪、蒙版、滤镜、透明度同样生效。
@@ -501,6 +602,53 @@ fn view_box(node: Node) -> Option<[f32; 4]> {
         .map(numbers)
         .filter(|v| v.len() == 4 && v[2] > 0.0 && v[3] > 0.0)
         .map(|v| [v[0], v[1], v[2], v[3]])
+}
+
+/// 按 `<svg>` 根元素的 `width`、`height` 和 `viewBox` 计算固有宽高与视口框。
+pub(super) fn svg_dimensions(root: Node) -> (f32, f32, [f32; 4]) {
+    let view_box = view_box(root);
+    // 百分比、无法解析和不大于 0 的宽高都按没写处理。
+    let size = |name: &str| {
+        root.attribute(name)
+            .map(str::trim)
+            .filter(|v| !v.ends_with('%'))
+            .and_then(|v| length(v, 0.0))
+            .filter(|l| *l > 0.0)
+    };
+    let (width, height) = match (size("width"), size("height"), view_box) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(w), None, Some(v)) => (w, w * v[3] / v[2]),
+        (None, Some(h), Some(v)) => (h * v[2] / v[3], h),
+        (None, None, Some(v)) => (v[2], v[3]),
+        (w, h, None) => (w.unwrap_or(DEFAULT_SIZE.0), h.unwrap_or(DEFAULT_SIZE.1)),
+    };
+    (width, height, view_box.unwrap_or([0.0, 0.0, width, height]))
+}
+
+/// 只读取无命名空间的属性。`Node::attribute("href")` 按本地名称查找，也会命中 `xlink:href`。
+fn plain_attr<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
+    node.attributes()
+        .find(|a| a.name() == name && a.namespace().is_none())
+        .map(|a| a.value())
+}
+
+/// 收集 SVG 子树内的 `id` 索引与 `<style>` 规则表，并报告是否出现无法解析的选择器。
+fn collect_ids_and_styles<'a, 'input>(
+    root: Node<'a, 'input>,
+) -> (HashMap<&'a str, Node<'a, 'input>>, css::Sheet, bool) {
+    let mut ids = HashMap::new();
+    let mut sheet = css::Sheet::default();
+    let mut unknown_css = false;
+    for node in root.descendants().filter(Node::is_element) {
+        if let Some(id) = plain_attr(node, "id") {
+            ids.entry(id).or_insert(node);
+        }
+        if node.tag_name().name() == "style" {
+            let css: String = node.children().filter_map(|c| c.text()).collect();
+            unknown_css |= sheet.add(&css);
+        }
+    }
+    (ids, sheet, unknown_css)
 }
 
 impl<'a, 'input> Parser<'a, 'input> {
@@ -838,11 +986,16 @@ fn units(
     Some(Affine([b[2], 0.0, 0.0, b[3], b[0], b[1]]))
 }
 
-/// 返回元素的 `href`（或旧写法 `xlink:href`）指向的 id；不是以 `#` 开头的片段引用时返回 `None`。
-fn href<'a>(node: Node<'a, '_>) -> Option<&'a str> {
+/// 先读取 `xlink:href`，没有时读取无命名空间的 `href`。
+fn link_href<'a>(node: Node<'a, '_>) -> Option<&'a str> {
     node.attribute((XLINK, "href"))
-        .or_else(|| node.attribute("href"))
-        .and_then(|h| h.trim().strip_prefix('#'))
+        .or_else(|| plain_attr(node, "href"))
+        .map(str::trim)
+}
+
+/// 返回元素引用的片段 id。
+fn href<'a>(node: Node<'a, '_>) -> Option<&'a str> {
+    link_href(node)?.strip_prefix('#')
 }
 
 /// 解析比例：`0.5` 和 `50%` 都表示一半。

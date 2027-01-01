@@ -13,6 +13,8 @@ mod finder;
 
 /// Cargo 包名（产出 `krabo` 主程序与 CLI）。
 pub(crate) const APP_PACKAGE: &str = "winc-ade";
+/// 默认应用标识（供启动基准脚本等读取）。
+pub(crate) const BUNDLE_ID: &str = "dev.krabo.app";
 
 /// 正式本地与试用 Krabo 的主程序文件名。
 const KRABO_EXECUTABLE: &str = "krabo";
@@ -143,6 +145,7 @@ fn app_with_profile(
     )
     .map_err(io)?;
     std::fs::copy(built.join("winc-pty"), &helper).map_err(io)?;
+
     // 图标必须在签名之前放进去：签名会封存 Resources 里的全部文件。
     let icon = contents
         .join("Resources")
@@ -159,7 +162,8 @@ fn app_with_profile(
     // 应用包。没有记下时（自己构建）放在 Resources 中，由应用的签名一并封存；macOS 的程序由链接器
     // 连同签名一起产出，上传到那台主机后直接运行。也没有构建过（`cargo xtask server`）时不带，这个
     // 应用包不能连接远端主机。
-    let recorded = std::env::var_os("WINC_REMOTE_SERVERS").is_some();
+    // 与应用对空清单的处理一致，避免空环境变量导致已有的离线服务程序被遗漏。
+    let recorded = std::env::var("WINC_REMOTE_SERVERS").is_ok_and(|s| !s.trim().is_empty());
     let mut servers = 0;
     for (_, name) in crate::server::PROGRAMS.iter().filter(|_| !recorded) {
         let built = crate::server::dir().join(name);
@@ -185,8 +189,10 @@ fn app_with_profile(
     run(Command::new("codesign")
         .args(["--verify", "--deep", "--strict"])
         .arg(&app))?;
-    if !recorded && servers < crate::server::PROGRAMS.len() {
-        println!("没有构建远端的服务进程（cargo xtask server）：这个应用包不能连接远端主机");
+    if !recorded && servers == 0 {
+        println!("未附带远端服务程序，连接远端前请运行 cargo xtask server 后重新打包");
+    } else if !recorded && servers < crate::server::PROGRAMS.len() {
+        println!("仅附带 {servers} 个远端服务程序，其他平台需运行 cargo xtask server 后重新打包");
     }
     Ok((app, version.to_owned()))
 }
@@ -731,13 +737,13 @@ fn macos_icon_with_tile(
 /// 把 RGBA 像素（未预乘）写成 PNG。
 fn write_png(path: &Path, pixels: &winc_preview::image::Pixels) -> Result<(), String> {
     let file = File::create(path).map_err(|e| format!("{}：{e}", path.display()))?;
-    let mut encoder = png::Encoder::new(BufWriter::new(file), pixels.width, pixels.height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder
-        .write_header()
-        .and_then(|mut writer| writer.write_image_data(&pixels.rgba))
-        .map_err(|e| format!("{}：{e}", path.display()))
+    super::icons::write_png(
+        BufWriter::new(file),
+        pixels.width,
+        pixels.height,
+        &pixels.rgba,
+    )
+    .map_err(|e| format!("{}：{e}", path.display()))
 }
 
 /// 写入各语言的服务名（`<语言>.lproj/ServicesMenu.strings`），系统按用户的首选语言显示。
@@ -975,6 +981,8 @@ const TEXT_EXTENSIONS: &[&str] = &[
     "py",
     "pyi",
     "pyx",
+    "qml",
+    "qmltypes",
     "r",
     "rake",
     "rb",

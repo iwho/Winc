@@ -1,0 +1,332 @@
+//! 树形列表的绘制。行的样式与文件树共用（见 [`TreeRow`]），只绘制可见的行。
+
+use super::*;
+use crate::app::plugins::code::FileMark;
+use crate::app::plugins::pages::{ItemIcon, TreeItem};
+use crate::plugin_page::{TreeRows, rich_font};
+use crate::view::workspace::panel;
+use crate::view::workspace::sidebar::row::{
+    RowIcon, RowMark, TreeRow, label_overflows, tree_label_x, tree_row_pill,
+};
+use crate::view::workspace::sidebar::{NAME_FADE, git_color};
+
+/// 行的底色比行的两侧各内缩的宽度（逻辑像素），见 [`tree_row_pill`]。
+const PILL_INSET: f32 = 8.0;
+/// 右端的标记离行右边的距离（逻辑像素），与文件树的 Git 状态相同。
+const END_INSET: f32 = 16.0;
+/// 没有标记时文字离行右边的距离（逻辑像素），见 [`label_overflows`]。
+const TEXT_INSET: f32 = 12.0;
+/// 名称与右端的标记、标记与计数之间的间距（逻辑像素）。
+const END_GAP: f32 = 6.0;
+/// 名称与说明之间的间距（逻辑像素），与变更列表中文件名和目录的间距相同。
+const DETAIL_GAP: f32 = 8.0;
+/// 缩进再深也留给名称的宽度（逻辑像素），缩进到此为止不再增加。
+const NAME_MIN: f32 = 48.0;
+/// 剩下的宽度小于这个值（逻辑像素）时不再截短说明，直接略去。
+const DETAIL_MIN: f32 = 24.0;
+
+/// 在 `slot` 中绘制标识为 `id` 的列表的各行 `rows`。
+pub(super) fn draw(
+    app: &mut App,
+    frame: &mut Frame<'_>,
+    paint: &mut RowPaint,
+    (id, rows): (&Arc<str>, &TreeRows),
+    slot: Rect,
+) {
+    let area = paint.area;
+    // 停靠页面中铺到页面两侧，其余的使底色与所在列等宽。
+    let flush = rows.full && paint.docked;
+    let (x, w) = match flush {
+        true => (area.x, area.w),
+        false => (slot.x - PILL_INSET, slot.w + 2.0 * PILL_INSET),
+    };
+    let first = ((area.y - slot.y) / TREE_ROW).floor().max(0.0) as usize;
+    // 选中行的底色与用鼠标还是键盘操作无关，焦点环只在使用键盘时绘制。
+    let focused = paint.focus.as_deref() == Some(&**id) && app.keyboard_page() == Some(paint.doc);
+    let mut ringed = paint.focused(id);
+    if let Some(state) = app
+        .plugin_page_mut(paint.doc)
+        .and_then(|page| page.view.trees.get_mut(id))
+    {
+        ringed &= state.cursor_in(&rows.tree).is_none();
+        if !paint.background && paint.save_offsets {
+            state.view_h = area.h;
+        }
+    }
+    let clip = match flush {
+        true => area,
+        false => area.intersect(Rect::new(slot.x, area.y, slot.w, area.h)),
+    };
+    let own = Rect::new(x, slot.y, w, TREE_ROW);
+    let deepest = match rows.tree.scroll_x {
+        true => usize::MAX,
+        false => ((w - (tree_label_x(own, 0, 0.0) - x) - NAME_MIN - END_INSET) / TREE_INDENT)
+            .max(0.0) as usize,
+    };
+    // 横向滚动使缩进、图标和文字一起左移，右端的标记和底色不动。
+    let ui = app.fonts.ui;
+    let (mut widest, offset) = match app.plugin_page(paint.doc).map(|page| &page.view) {
+        Some(view) if rows.tree.scroll_x => {
+            let kept = view.trees.get(id).map(|state| state.widest);
+            let widest = kept.filter(|kept| kept.1 == ui).map_or(0.0, |kept| kept.0);
+            (widest, view.offsets.get(id).copied().unwrap_or(0.0))
+        }
+        _ => (0.0, 0.0),
+    };
+    let shift = -(offset * frame.scale()).round() / frame.scale();
+
+    // 同一列表的可见行共用分段宽度缓冲，纯文本名称不分配空间。
+    let mut widths = Vec::new();
+    for (row, at, item) in rows.iter_from(first) {
+        let y = slot.y + row as f32 * TREE_ROW;
+        if y >= area.bottom() {
+            break;
+        }
+        let place = TreeRow {
+            rect: Rect::new(x, y, w, TREE_ROW),
+            clip,
+            depth: usize::from(item.depth).min(deepest),
+            shift,
+        };
+        let state = (app.plugin_page(paint.doc)).and_then(|page| page.view.trees.get(id));
+        let look = Look {
+            selected: state.is_some_and(|state| state.marks(&rows.tree, at)),
+            focused,
+            flush,
+            hovered: app.pointer.hover == Hover::PluginPage(app.hits.plugin_page.len()),
+            // 还没有选中的行时，焦点环标出按方向键将要选中的第一行。
+            ringed: ringed && row == 0,
+            open: state.is_some_and(|state| state.is_open(item)),
+        };
+        let (cut, width) = draw_item(app, frame, paint, rows, (item, place), look, &mut widths);
+        widest = widest.max(width);
+
+        let hit = PageHit {
+            tip: item.tip.clone(),
+            ..paint.hit(id.clone(), HitKind::TreeRow(app.hits.page_items.len()))
+        };
+        let bounds = match flush {
+            true => place.rect,
+            false => Rect::new(slot.x, y, slot.w, TREE_ROW),
+        };
+        app.hits.page_items.push((Arc::clone(&item.id), cut));
+        app.hits.plugin_page.push((bounds.intersect(area), hit));
+    }
+    if !rows.tree.scroll_x {
+        return;
+    }
+    let max = (widest - w).max(0.0);
+    // 续排时可能仍在绘制旧列表，不能把它的宽度和偏移写入新列表。
+    if paint.save_offsets
+        && let Some(page) = app.plugin_page_mut(paint.doc)
+    {
+        if let Some(state) = page.view.trees.get_mut(id) {
+            state.widest = (widest, ui);
+        }
+        if offset > max {
+            page.view.sync_offset(id, max, max, false);
+            app.request_redraw();
+        }
+    }
+    let offset = offset.min(max);
+    let track = Rect::new(x, slot.y, w, slot.h).intersect(area);
+    if let Some((thumb, look)) = paint.bars.show_across(app, id, track, (offset, max)) {
+        draw_thumb(frame, &app.palette, thumb, look);
+    }
+}
+
+/// 一行的显示状态。
+#[derive(Debug, Clone, Copy)]
+struct Look {
+    /// 是否选中。
+    selected: bool,
+    /// 键盘焦点是否在列表上。
+    focused: bool,
+    /// 行是否铺到页面边缘，放不下的名称因此一直画到边缘。
+    flush: bool,
+    /// 指针是否在这一行上。
+    hovered: bool,
+    /// 是否画焦点环。
+    ringed: bool,
+    /// 是否展开。
+    open: bool,
+}
+
+/// 在 `place` 处绘制一项，返回名称或说明是否没有完整显示，和完整显示这一项所需的宽度。
+///
+/// 放不下时先截短说明，再让名称在末尾淡出，可以横向滚动的列表不截短说明。右端的标记和计数始终
+/// 完整。
+fn draw_item(
+    app: &App,
+    frame: &mut Frame<'_>,
+    paint: &mut RowPaint,
+    rows: &TreeRows,
+    (item, place): (&TreeItem, TreeRow),
+    look: Look,
+    widths: &mut Vec<f32>,
+) -> (bool, f32) {
+    let p = &*app.palette;
+    let (rect, area) = (place.rect, place.clip);
+    let (size, small) = (app.fonts.ui, app.fonts.ui_small);
+
+    // 从右往左排：标记、计数，名称和说明停在它们之前。
+    let mut end = rect.right() - END_INSET;
+    let change = match item.mark {
+        Some(FileMark::Change(change)) => Some(change),
+        Some(FileMark::Ignored) | None => None,
+    };
+    let mark = change.map(|change| {
+        let mark = RowMark::new(app, frame, change, item.expandable);
+        end -= mark.width;
+        (mark, end)
+    });
+    let count = item.count.map(|count| {
+        let text = count.to_string();
+        if mark.is_some() {
+            end -= END_GAP;
+        }
+        end -= frame.measure(Font::ui(small), &text);
+        (text, end)
+    });
+    let marked = mark.is_some() || count.is_some();
+
+    // 没有图标时名称从图标的位置起。
+    let label_x = match item.icon {
+        Some(_) => tree_label_x(rect, place.depth, place.shift),
+        None => place.icon_at(app).0,
+    };
+    let mut label_end = label_x;
+    if item.spans.is_empty() {
+        label_end += frame.measure(Font::ui(size), &item.text);
+    } else {
+        widths.clear();
+        for (text, style) in item.runs() {
+            let width = frame.measure(rich_font(size, false, style), text);
+            widths.push(width);
+            label_end += width;
+            // 可横向滚动时需要完整宽度，其余列表量到右边缘即可判定溢出。
+            if !rows.tree.scroll_x && label_end >= rect.right() {
+                break;
+            }
+        }
+    }
+    let overflows = look.flush && label_overflows(rect, label_end);
+    let limit = match marked {
+        true => end - END_GAP,
+        false => rect.right() - TEXT_INSET,
+    };
+    let cut = label_end > limit;
+    let right = if overflows && !marked {
+        rect.right()
+    } else {
+        limit
+    };
+
+    let fill = row_color(p, look.selected, look.focused, look.hovered);
+    let (pill, radii) = tree_row_pill(rect, overflows);
+    if let Some(color) = fill {
+        frame.rect_clipped(pill, radii, color, area);
+    }
+    if look.ringed {
+        super::super::dialog::focus_outline(frame, pill, RADIUS_ROW, p.accent, paint.ring);
+    }
+
+    let arrow = item.expandable.then_some(f32::from(u8::from(look.open)));
+    let icon = match &item.icon {
+        Some(ItemIcon::File(name)) => Some(RowIcon::File(name)),
+        Some(ItemIcon::Folder) => Some(RowIcon::Folder {
+            name: &item.text,
+            open: look.open,
+        }),
+        Some(ItemIcon::Image(_)) | None => None,
+    };
+    place.draw_lead(app, frame, arrow, icon);
+    if let Some(ItemIcon::Image(at)) = item.icon
+        && let Some(icon) = rows.tree.icons.get(usize::from(at))
+    {
+        let (x, cy) = place.icon_at(app);
+        let center = (x + icons::FOLDER_WIDTH / 2.0, cy);
+        draw_coloured_icon(app, frame, icon, p.text_muted, area, |_| center);
+    }
+
+    let color = match item.mark {
+        Some(FileMark::Change(change)) => git_color(p, change),
+        Some(FileMark::Ignored) => p.text_dim,
+        None => p.text,
+    };
+    let clip = Rect::new(area.x, area.y, (right - area.x).max(0.0), area.h).intersect(area);
+    if item.spans.is_empty() {
+        ui_text(frame, app, label_x, rect, &item.text, color, clip);
+    } else {
+        let under = fill.map_or(paint.base, |fill| panel::over(paint.base, fill));
+        draw_runs(
+            app,
+            frame,
+            item,
+            widths,
+            (label_x, rect),
+            (color, under),
+            clip,
+        );
+    }
+    let mut content = label_end;
+    if !item.detail.is_empty() {
+        let x = label_end + DETAIL_GAP;
+        let room = limit - x;
+        content = x + frame.measure(Font::ui(small), &item.detail);
+        let fits = content <= limit;
+        if rows.tree.scroll_x {
+            ui_text_small(frame, app, x, rect, &item.detail, p.text_dim, clip);
+        } else if fits || room >= DETAIL_MIN {
+            let shown = clipped_with(&mut paint.labels, frame, &item.detail, (small, room), true);
+            ui_text_small(frame, app, x, rect, shown, p.text_dim, clip);
+        }
+    }
+
+    if cut || rows.tree.scroll_x && content > limit {
+        place.fade_end(app, frame, (right, NAME_FADE), (paint.base, fill));
+    }
+
+    if let Some((text, x)) = &count {
+        ui_text_small(frame, app, *x, rect, text, p.text_dim, area);
+    }
+    if let Some((mark, x)) = &mark {
+        mark.draw(app, frame, *x, &place);
+    }
+    let width = content - place.shift - rect.x + rect.right() - limit;
+    (content > limit || place.shift < 0.0, width)
+}
+
+/// 从 `x` 起在行 `rect` 中依次绘制 `item` 名称的各段。没有指定字色的段用 `color`，`under` 是行的
+/// 底色。
+fn draw_runs(
+    app: &App,
+    frame: &mut Frame<'_>,
+    item: &TreeItem,
+    widths: &[f32],
+    (mut x, rect): (f32, Rect),
+    (color, under): (Color, Color),
+    clip: Rect,
+) {
+    let size = app.fonts.ui;
+    let baseline = ui_baseline(app, rect, size);
+    for ((text, style), &width) in item.runs().zip(widths) {
+        if x >= clip.right() {
+            break;
+        }
+        let band = Rect::new(x, rect.y, width, rect.h);
+        x += width;
+        if x <= clip.x {
+            continue;
+        }
+        let font = rich_font(size, false, style);
+        let behind = style.bg.map_or(under, |bg| bg.color(&app.palette));
+        if style.bg.is_some() {
+            frame.rect(band.intersect(clip), behind);
+        }
+        let fg = rich::span_color(app, style, color, behind);
+        frame.text(font, (band.x, baseline), text, fg, clip);
+        let rules = (style.underline, style.strike);
+        rich::draw_rules(frame, band, (baseline, size), rules, fg, clip);
+    }
+}

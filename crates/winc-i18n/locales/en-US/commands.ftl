@@ -20,6 +20,7 @@ cmd-jump-history = Show Jump History
 cmd-settings = Settings
 cmd-export-settings = Export Settings…
 cmd-open-config = Open Global Config File
+cmd-open-project-config = Open Project Config File
 cmd-import-settings = Import Settings…
 cmd-release-notes = Release Notes
 cmd-recent-notices = Recent Notices
@@ -60,12 +61,15 @@ cmd-split-down = Split Down
 cmd-move-to-split-right = Move to New Split Right
 cmd-move-to-split-down = Move to New Split Below
 cmd-move-to-new-window = Move to New Window
+cmd-copy-to-new-window = Copy to New Window
 cmd-move-to-other-window = Move to Other Window…
 cmd-unsplit = Join All Splits
 cmd-next-pane = Next Split
 cmd-previous-pane = Previous Split
 cmd-toggle-expanded-pane = Toggle Expanded Split
 cmd-split-terminal = Split Terminal
+cmd-split-terminal-right = Split Terminal Right
+cmd-split-terminal-down = Split Terminal Down
 cmd-move-terminal-to-group = Terminal: Move to New Group
 cmd-move-terminal-to-other-dock = Terminal: Move to Other Panel
 cmd-move-terminal-to-editor = Terminal: Move to Editor Area
@@ -85,6 +89,7 @@ cmd-tab-6 = Go to Tab 6
 cmd-tab-7 = Go to Tab 7
 cmd-tab-8 = Go to Tab 8
 cmd-tab-9 = Go to Tab 9
+cmd-tab-last = Go to Last Tab
 cmd-switch-tab = Switch to Recent Tab
 cmd-switch-tab-back = Switch to Recent Tab in Reverse
 cmd-close-folder = Close Folder
@@ -93,6 +98,8 @@ cmd-copy-path = Copy Path
 cmd-copy-relative-path = Copy Relative Path
 cmd-copy-file-name = Copy File Name
 cmd-copy-reference = Copy Code Reference
+cmd-copy-git-web-link = Copy Repository Link
+cmd-open-git-web-link = Open in Repository
 cmd-copy-absolute-reference = Copy Code Reference (Absolute Path)
 cmd-copy-active-path = Copy Path of Current File
 cmd-copy-key-path = Copy Key Path
@@ -158,12 +165,15 @@ cmd-insert-line-break = Insert Line Break After Cursor
 cmd-insert-line-below = Insert Line Below
 cmd-insert-line-above = Insert Line Above
 cmd-scroll-to-center = Scroll Cursor Line to Center
+cmd-scroll-line-up = Scroll Line Up
+cmd-scroll-line-down = Scroll Line Down
 cmd-indent-lines = Indent Line
 cmd-outdent-lines = Outdent Line
 cmd-move-lines-up = Move Line Up
 cmd-move-lines-down = Move Line Down
 cmd-copy-lines-up = Copy Line Up
 cmd-copy-lines-down = Copy Line Down
+cmd-duplicate-line-or-selection = Duplicate Line or Selection
 cmd-join-lines = Join Lines
 cmd-expand-selection = Expand Selection
 cmd-shrink-selection = Shrink Selection
@@ -223,9 +233,11 @@ cmd-list-bookmarks = List Bookmarks
 cmd-clear-bookmarks = Clear All Bookmarks
 cmd-format = Format Document
 cmd-format-selection = Format Selection
+cmd-format-selection-with = Format Selection With...
 cmd-fix = Fix Problems
 cmd-compare-with-clipboard = Compare with Clipboard
 cmd-compare-with-saved = Compare with Saved Version
+cmd-compare-open-tabs = Compare Open Tabs
 cmd-find = Find
 cmd-replace = Replace
 cmd-find-next = Find Next
@@ -252,9 +264,11 @@ cmd-open-selected = Open
 cmd-preview-selected = Open (Keep Focus in File Tree)
 cmd-find-in-folder = Find in Folder…
 cmd-collapse-all-folders = Collapse All Folders
+cmd-toggle-hidden-files = Show or Hide Hidden Files
 cmd-toggle-sidebar = Show or Hide Sidebar
 cmd-focus-sidebar = Focus Sidebar
-cmd-show-files = Show Files
+cmd-show-files = Show or Hide Files
+cmd-show-open-editors = Show or Hide Open Editors
 cmd-show-outline = Show or Hide Outline
 cmd-toggle-problems = Show or Hide Problems
 cmd-open-in-browser = Open in Browser
@@ -317,6 +331,7 @@ cmd-git-switch-worktree = Git: Switch Worktree…
 cmd-git-new-worktree = Git: New Worktree…
 cmd-git-switch-branch = Git: Switch Branch…
 cmd-git-new-branch = Git: New Branch…
+cmd-git-merge-branch = Git: Merge Branch…
 cmd-git-fetch = Git: Fetch
 cmd-git-pull = Git: Pull
 cmd-git-pull-rebase = Git: Pull with Rebase
@@ -356,6 +371,7 @@ cmd-toggle-breakpoint = Toggle Breakpoint
 cmd-show-debug-panel = Show Debug Panel
 cmd-send-http-request = Send Request
 cmd-clear-terminal = Terminal: Clear
+cmd-terminal-recent-dirs = Terminal: Go to Recent Directory
 cmd-terminal-copy = Terminal: Copy
 cmd-terminal-paste = Terminal: Paste
 cmd-new-terminal = New Terminal
@@ -399,6 +415,10 @@ cmd-show-preview-source = Show Source Only
 cmd-show-preview-split = Show Source and Preview
 cmd-show-preview-visual = Visual Edit
 cmd-show-preview-only = Show Preview Only
+cmd-preview-with = Preview With…
+cmd-preview-reveal = Reveal in Preview
+cmd-preview-source = Go to Source
+cmd-preview-builtin = Winc built-in preview
 
 ## Command feedback
 
@@ -424,8 +444,8 @@ cmd-cli-usage =
       winc ssh://host/folder [ssh://host/file:line[:col]]
                             Open a folder on a remote host and files in it (needs the Remote module)
       winc -                Read standard input (e.g. cargo build 2>&1 | winc -)
-      winc plugin new plugin-id [-o folder]
-                            Create a plugin folder with a sample command, toolbar button and translations (named after the ID by default)
+      winc plugin new [--code] plugin-id [-o folder]
+                            Create a plugin folder with a sample command, toolbar button and translations (named after the ID by default). With --code, create a code plugin instead: a page drawn by a Python script, with a tab bar button, an option and a keyboard action
       winc plugin check [folder]
                             Check a plugin folder (the current folder by default) and list its problems
       winc plugin pack [folder] [-o file.zip]
@@ -482,6 +502,8 @@ cmd-cli-plugin-summary =
 cmd-cli-plugin-pack-stopped = The plugin has errors and wasn’t packed
 cmd-cli-plugin-pack-several = The folder contains several plugins. Pack each plugin folder separately
 cmd-cli-plugin-checking = Checking { $path }
+cmd-cli-plugin-entry-uncertain = Winc could not identify the script after an unfamiliar option in main.command. If the plugin needs “{ $file }”, list it in main.files.
+cmd-cli-plugin-entry-file = “{ $file }” must name a regular file inside the plugin folder. Use an explicit script path in main.command and list dependencies in main.files.
 cmd-cli-plugin-pack-unpackable = Can’t pack “{ $file }”: dot files, symbolic links and files outside the plugin folder are left out
 cmd-cli-plugin-pack-case = “{ $file }” and “{ $other }” differ only in case, which the installer rejects
 cmd-cli-plugin-pack-too-large = The plugin is too large for a zip package
@@ -525,7 +547,7 @@ cmd-cli-plugin-import-converted =
 ## Keyboard Shortcuts page: command scopes and groups
 
 cmd-when-editor = Editor
-cmd-when-markdown = Markdown preview
+cmd-when-markdown = Markdown editing
 cmd-when-editor-or-find = Editor, Find Bar
 cmd-when-replace-input = Replace Field
 cmd-when-panel = Search View
@@ -550,6 +572,7 @@ cmd-clear-recent = Clear Recent
 
 cmd-insert-snippet = Insert Snippet…
 cmd-new-plugin = Plugins: New Plugin…
+cmd-new-code-plugin = Plugins: New Code Plugin…
 cmd-edit-snippets = Edit Snippets
 cmd-edit-project-snippets = Edit Project Snippets
 completion-kind-snippet = Snippet

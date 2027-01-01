@@ -18,6 +18,7 @@ const MAX_LISTED_DIRECTORIES: usize = 256;
 pub struct RootEntries {
     root: PathBuf,
     requested: Instant,
+    next: Instant,
     matched: HashSet<String>,
     found: CandidateMatches,
     listed: HashSet<PathBuf>,
@@ -26,7 +27,10 @@ pub struct RootEntries {
 }
 
 impl WindowInterface {
-    pub(super) fn root_names(&self, root: Option<&Path>) -> Option<&HashSet<String>> {
+    pub(in crate::app::plugins) fn root_names(
+        &self,
+        root: Option<&Path>,
+    ) -> Option<&HashSet<String>> {
         let entries = self.root.as_ref()?;
         (root == Some(entries.root.as_path())).then_some(&entries.matched)
     }
@@ -154,11 +158,11 @@ impl App {
         let Some(root) = self.editor.root() else {
             return;
         };
-        let listed = self
-            .plugins
-            .as_ref()
-            .and_then(|plugins| plugins.interface.root.as_ref())
-            .map(|entries| &entries.listed);
+        let Some(plugins) = &mut self.plugins else {
+            return;
+        };
+        let ui = &mut plugins.interface;
+        let listed = ui.root.as_ref().map(|entries| &entries.listed);
         let touches = |path: &PathBuf| {
             path == root
                 || path.parent() == Some(root)
@@ -167,8 +171,32 @@ impl App {
                 })
         };
         if rescan || paths.iter().any(touches) {
-            self.load_plugin_root();
+            if self.link.proxy.is_some()
+                && ui
+                    .root_requested
+                    .as_ref()
+                    .is_some_and(|(dir, _)| dir == root)
+            {
+                ui.root_pending = true;
+            } else {
+                self.load_plugin_root();
+            }
         }
+    }
+
+    /// 上一次检查已完成且间隔已过时处理暂存的变化。
+    pub(in crate::app) fn plugin_root_tick(&mut self, now: Instant) -> Option<Instant> {
+        let ui = &self.plugins.as_ref()?.interface;
+        if !ui.root_pending {
+            return None;
+        }
+        let (_, requested) = ui.root_requested.as_ref()?;
+        let entries = ui.root.as_ref().filter(|e| e.requested == *requested)?;
+        if now < entries.next {
+            return Some(entries.next);
+        }
+        self.load_plugin_root();
+        None
     }
 
     pub(in crate::app) fn load_plugin_root(&mut self) {
@@ -176,6 +204,7 @@ impl App {
             return;
         };
         let ui = &mut plugins.interface;
+        ui.root_pending = false;
         let patterns = plugins.active.interface.project_files.clone();
         let candidates = plugins.active.interface.candidates.clone();
         let git_hosts = plugins.active.interface.git_hosts;
@@ -201,11 +230,14 @@ impl App {
         ui.root_git_hosts = git_hosts;
         let root = root.to_path_buf();
         let load = move || {
+            let start = Instant::now();
             let (matched, found, listed) = scan(&root, &patterns, &candidates);
             let git_hosts = git_hosts.then(|| winc_editor::git::remote_hosts(&root));
+            let rest = winc_editor::rest_after(start.elapsed()).unwrap_or_default();
             RootEntries {
                 root,
                 requested,
+                next: Instant::now() + rest,
                 matched,
                 found,
                 listed,
@@ -230,8 +262,12 @@ impl App {
             *root == entries.root && *requested == entries.requested
         }) && self.editor.root() == Some(entries.root.as_path())
         {
+            let changed = (ui.root.as_ref()).is_none_or(|old| old.matched != entries.matched);
             ui.root = Some(entries);
             ui.invalidate_buttons();
+            if changed {
+                self.sidebar_pages_changed();
+            }
             self.request_redraw();
         }
     }

@@ -8,35 +8,6 @@ const BLOBS_TIMEOUT: Duration = PLUGIN_HEAD_TIMEOUT;
 /// `git cat-file --batch` 每个对象的头部行（对象号、类型与大小）至多占用的字节数。
 const BATCH_HEADER: usize = 128;
 
-/// 返回从只含目录树的插件仓库下载对象使用的命令行参数，协议限制与 [`plugin_clone_args`] 相同。
-///
-/// 对象号由标准输入给出。不协商已有对象，不写 `FETCH_HEAD`，不拉取标签与子模块。
-fn plugin_fetch_args(allow_file: bool) -> Vec<&'static str> {
-    let mut args = vec![
-        "-c",
-        "protocol.allow=never",
-        "-c",
-        "protocol.https.allow=always",
-        "-c",
-        "submodule.recurse=false",
-        "-c",
-        "fetch.negotiationAlgorithm=noop",
-    ];
-    if allow_file {
-        args.extend(["-c", "protocol.file.allow=always"]);
-    }
-    args.extend([
-        "fetch",
-        "--no-tags",
-        "--no-write-fetch-head",
-        "--recurse-submodules=no",
-        "--filter=blob:none",
-        "--stdin",
-        "origin",
-    ]);
-    args
-}
-
 /// 从 `git ls-tree -z` 的输出中取出文件的路径与对象号。
 fn parse_blobs(stdout: &[u8]) -> Vec<(String, String)> {
     stdout
@@ -122,17 +93,6 @@ impl Git {
         limit: usize,
         cancel: &Cancel,
     ) -> Result<Vec<(String, Vec<u8>)>, String> {
-        self.plugin_remote_blobs_inner(repo, blobs, limit, false, cancel)
-    }
-
-    pub(super) fn plugin_remote_blobs_inner(
-        &self,
-        repo: &Path,
-        blobs: &[String],
-        limit: usize,
-        allow_file: bool,
-        cancel: &Cancel,
-    ) -> Result<Vec<(String, Vec<u8>)>, String> {
         if !self.local || !locate::runs_here(repo) {
             return Err(Unavailable::NotInstalled.to_string());
         }
@@ -150,9 +110,18 @@ impl Git {
             text.into_bytes()
         };
         let all: Vec<&String> = blobs.iter().collect();
-        let mut command = git.command(repo);
-        crate::proxy::apply(&mut command);
-        command.args(plugin_fetch_args(allow_file));
+        let mut command = git.command_with(repo, true);
+        command.args([
+            "-c",
+            "fetch.negotiationAlgorithm=noop",
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--recurse-submodules=no",
+            "--filter=blob:none",
+            "--stdin",
+            "origin",
+        ]);
         git.run_input(&mut command, input(&all), usize::MAX, cancel)?;
 
         // 已下载的对象在本地读取，仍缺少的对象不再从远端补取。

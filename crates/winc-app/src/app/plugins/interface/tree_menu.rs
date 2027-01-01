@@ -67,7 +67,7 @@ impl App {
         &self,
         all: &Contributions,
         targets: &TreeTargets,
-        items: &mut Vec<MenuEntry>,
+        items: &mut Vec<usize>,
     ) {
         let at = targets.command_target();
         let inputs = targets.inputs(self, self.plugin_command_context_at(at).platform());
@@ -76,7 +76,7 @@ impl App {
                 .multiple_plugin_menu_command(all, menu, targets, &inputs)
                 .is_some()
             {
-                items.push(MenuEntry::Item(MenuCommand::PluginContribution(menu), true));
+                items.push(menu);
             }
         }
     }
@@ -99,7 +99,7 @@ impl App {
         targets: &TreeTargets,
         inputs: &[MatchInput<'_>],
     ) -> Option<usize> {
-        let entry = all.interface.menus.get(menu)?;
+        let entry = &all.interface.menus.get(menu)?.entry;
         let Target::Command(command) = entry.target else {
             return None;
         };

@@ -20,6 +20,14 @@ pub enum Content {
 }
 
 impl Content {
+    /// 保留当前版本供撤销或后台读取。共享未改动的文本和行索引，复制大文件句柄失败时返回 `None`。
+    pub fn snapshot(&self) -> Option<Self> {
+        Some(match self {
+            Self::Rope(rope) => Self::Rope(rope.clone()),
+            Self::Large(large) => Self::Large(Box::new(large.try_clone().ok()?)),
+        })
+    }
+
     /// 返回普通文档的 `Rope`；大文件返回 `None`。
     pub fn rope(&self) -> Option<&Rope> {
         match self {
@@ -186,6 +194,19 @@ impl Lines for Content {
         match self {
             Content::Rope(rope) => rope.visit_lines(from, max_bytes, f),
             Content::Large(large) => large.visit_lines(from, max_bytes, f),
+        }
+    }
+
+    fn visit_lines_filtered(
+        &self,
+        from: usize,
+        max_bytes: usize,
+        skip_chunk: impl FnMut(usize, usize, &str) -> ControlFlow<(), bool>,
+        f: impl FnMut(usize, usize, &str) -> ControlFlow<()>,
+    ) -> Option<usize> {
+        match self {
+            Content::Rope(rope) => rope.visit_lines_filtered(from, max_bytes, skip_chunk, f),
+            Content::Large(large) => large.visit_lines_filtered(from, max_bytes, skip_chunk, f),
         }
     }
 

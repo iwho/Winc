@@ -1,7 +1,7 @@
 //! 多仓库时改动列表中各仓库的标题行，以及其他仓库的分组行、文件行。
 
 use super::*;
-use crate::app::{OtherGroup, OtherRow};
+use crate::app::{OtherGroup, OtherRow, OtherRows};
 use crate::view::git::track;
 
 /// 绘制多仓库时当前仓库改动列表以外的各行，记下可点击的位置。
@@ -62,8 +62,7 @@ pub(super) fn draw_other_rows(
                 }
                 OtherRow::Dir(repo, group, ref dir, ref label, depth) => {
                     let target = CommitTarget::OtherDir(i);
-                    let staged = (app.git.commit.staging()).then_some(group == OtherGroup::Staged);
-                    let actions = other_dir_actions(i, staged);
+                    let actions = other_dir_actions(i, group, app.git.commit.staging());
                     let hovered = app.pointer.hover == Hover::Commit(target)
                         || matches!(app.pointer.hover, Hover::Commit(t) if actions.holds(t));
                     if hovered {
@@ -82,13 +81,11 @@ pub(super) fn draw_other_rows(
                         list,
                     );
                     let icon_x = arrow + check_gap(app) + ICON;
-                    icons::folder(
-                        frame,
-                        (icon_x, (cy - 6.0).round()),
-                        open,
-                        app.palette.folder,
-                        list,
-                    );
+                    let name = dir
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or(label);
+                    draw_directory_icon(frame, app, (icon_x, cy), name, open, list);
                     let text_x = icon_x + icons::FOLDER_WIDTH + LABEL_GAP;
                     let strip = hovered.then(|| actions_home(band, actions.len(), 0.0));
                     let end = strip.map_or(band.right() - 6.0, |s| s.first.x - 4.0);
@@ -122,7 +119,7 @@ pub(super) fn draw_other_rows(
 /// 那一版排：子行位置不动、只露出已露出的一段，其后各行随之移动。
 pub(super) struct OtherLayout {
     /// 要画的各行：动画期间是行数较多的那一版。
-    pub rows: Vec<OtherRow>,
+    pub rows: OtherRows,
     list: Rect,
     scroll: f32,
     /// 当前仓库标题行及其上方的行数。
@@ -487,6 +484,7 @@ fn draw_other_group(
 ) {
     let p = &*app.palette;
     let staging = app.git.commit.staging();
+    let show_stats = app.git_line_counts_shown();
     let summary = app.other_status(repo, |root, status| {
         let mut count = 0usize;
         let (mut added, mut removed) = (0usize, 0usize);
@@ -496,8 +494,9 @@ fn draw_other_group(
             .filter(|e| app.git.commit.other_group_holds(root, group, e))
         {
             count += 1;
-            if let Some((a, r)) =
-                file_line_stats(status, entry, staging, group == OtherGroup::Staged)
+            if show_stats
+                && let Some((a, r)) =
+                    file_line_stats(status, entry, staging, group == OtherGroup::Staged)
             {
                 added += a;
                 removed += r;
@@ -577,12 +576,16 @@ fn draw_other_file(
     let p = &*app.palette;
     let read = |root: &Path, status: &Status| {
         let entry = status.entries.get(entry)?;
-        let name = entry.path.file_name()?.to_string_lossy().into_owned();
-        let dir = entry.path.parent().and_then(|d| d.strip_prefix(root).ok());
-        let dir = dir.map(|d| d.to_string_lossy().into_owned());
+        let name = winc_editor::display_name(&entry.path).into_owned();
+        let dir = (entry.path.parent()).and_then(|d| winc_backend::relative_lossy(d, root));
         let change = file_change(entry, side);
-        let stats = file_line_stats(status, entry, side.is_some(), side == Some(true));
+        let stats = if app.git_line_counts_shown() {
+            file_line_stats(status, entry, side.is_some(), side == Some(true))
+        } else {
+            None
+        };
         let fixed = entry.conflicted();
+        let untracked = entry.untracked();
         let selected = app.other_file_selected(root, entry, side);
         let diag = (!entry.is_dir && change != Change::Deleted)
             .then(|| app.file_diagnostics(&entry.path).severity())
@@ -594,11 +597,12 @@ fn draw_other_file(
             stats,
             entry.is_dir,
             fixed,
+            untracked,
             selected,
             diag,
         ))
     };
-    let Some((name, dir, change, stats, is_dir, fixed, selected, diag)) =
+    let Some((name, dir, change, stats, is_dir, fixed, untracked, selected, diag)) =
         app.other_status(repo, read).flatten()
     else {
         return;
@@ -607,7 +611,7 @@ fn draw_other_file(
         Some(true) => CommitTarget::OtherStagedFile(repo, entry),
         _ => CommitTarget::OtherFile(repo, entry),
     };
-    let actions = other_file_actions((repo, entry), side, fixed);
+    let actions = other_file_actions((repo, entry), side, fixed, untracked);
     let hover = app.pointer.hover;
     let hovered =
         hover == Hover::Commit(target) || matches!(hover, Hover::Commit(t) if actions.holds(t));
@@ -639,13 +643,12 @@ fn draw_other_file(
         icons::folder(frame, (icon_x, (cy - 6.0).round()), false, p.folder, list);
     } else {
         let inset = (icons::FOLDER_WIDTH - icons::FILE_WIDTH) / 2.0;
-        draw_file_icon(frame, p, (icon_x + inset, cy), &name, list);
+        draw_file_icon(frame, app, (icon_x + inset, cy), &name, list);
     }
     let letter = change.letter().to_string();
     let letter_w = frame.measure(Font::ui(app.fonts.ui_small), &letter);
     let letter_x = band.right() - END_CENTER - letter_w / 2.0;
-    let stat = strip
-        .is_none()
+    let stat = (strip.is_none() && stats.is_some())
         .then(|| {
             let min_room = frame
                 .measure(Font::ui(app.fonts.ui), &name)

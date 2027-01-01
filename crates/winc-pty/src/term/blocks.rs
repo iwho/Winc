@@ -13,7 +13,7 @@ use crate::protocol::{Block, Marks};
 /// 一条命令行记录的最大长度（字节，64 KiB）。
 ///
 /// 块每次变化时所有块连同命令行整体发给主程序，数兆字节的命令留在回滚缓冲里会让消息超过协议
-/// 上限、连接断开，超出该长度的部分截断。
+/// 上限、连接断开。超长命令不记录，避免重新运行时执行不完整的命令。
 const MAX_TEXT: usize = 64 * 1024;
 
 /// 一次发送的块编码后的总大小上限（字节，[`Block::encoded_len`] 之和，8 MiB）。
@@ -93,19 +93,15 @@ impl Blocks {
 
     /// 记录命令开始运行（`C`）。
     ///
-    /// `text` 是 shell 报告的命令行，超过 [`MAX_TEXT`] 的部分截断；为 `None`（没有报告或不可信）
-    /// 时保留已记录的命令行。
+    /// `text` 是 shell 报告的命令行，为 `None`（没有报告或不可信）时保留已记录的命令行。
     pub fn output(&mut self, text: Option<String>) {
         if let Some(info) = self.current.and_then(|id| self.infos.get_mut(&id)) {
-            if let Some(mut text) = text {
-                if text.len() > MAX_TEXT {
-                    let mut end = MAX_TEXT;
-                    while !text.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    text.truncate(end);
-                }
-                info.text = text;
+            if let Some(text) = text {
+                info.text = if text.len() <= MAX_TEXT {
+                    text
+                } else {
+                    String::new()
+                };
             }
             info.cwd = Rc::clone(&self.cwd);
             info.started = Some(Instant::now());
@@ -114,6 +110,19 @@ impl Blocks {
         // 该参数只对发送它的提示符有效：命令运行期间可能进入其他 shell（如 ssh），它们不会重画。
         self.redraw = Redraw::None;
         self.dirty = true;
+    }
+
+    /// 块 `id` 的命令行和当前目录。
+    pub fn info(&self, id: u32) -> Option<(&str, &[u8])> {
+        let info = self.infos.get(&id)?;
+        Some((&info.text, &info.cwd))
+    }
+
+    /// 清除各命令的开始时刻和运行时长。
+    pub fn forget_times(&mut self) {
+        for info in self.infos.values_mut() {
+            (info.started, info.duration) = (None, None);
+        }
     }
 
     /// 当前命令块的命令是否还在运行。

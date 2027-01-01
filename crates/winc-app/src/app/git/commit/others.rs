@@ -9,6 +9,11 @@ use std::sync::PoisonError;
 use super::*;
 use crate::app::NoticeKind;
 
+/// 仓库是否有本地更改，或存在领先/落后于上游的提交。
+fn status_active(status: &winc_editor::git::Status) -> bool {
+    !status.entries.is_empty() || status.ahead > 0 || status.behind > 0
+}
+
 /// 多仓库时其他仓库一节里的一组。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum OtherGroup {
@@ -44,7 +49,26 @@ impl OtherGroup {
     }
 }
 
+/// 其他仓库中勾上的文件，以及其中取消勾选的各处改动。
+pub(super) type OtherChecks = (HashSet<PathBuf>, HashMap<PathBuf, FileSkips>);
+
 impl CommitState {
+    /// 其他仓库现在的勾选，以及只勾上一个文件之前的勾选（如果有）。
+    fn other_checks(
+        &mut self,
+    ) -> impl Iterator<Item = (&mut HashSet<PathBuf>, &mut HashMap<PathBuf, FileSkips>)> {
+        let kept = self.other_kept.as_mut().map(|(c, s)| (c, s));
+        std::iter::once((&mut self.other_checked, &mut self.other_skipped)).chain(kept)
+    }
+
+    /// 其他仓库的勾选回到只勾上一个文件之前的样子。
+    pub(super) fn restore_other_checks(&mut self) {
+        if let Some((checked, skipped)) = self.other_kept.take() {
+            self.other_checked = checked;
+            self.other_skipped = skipped;
+        }
+    }
+
     /// 返回其他仓库 `root` 在当前视图下的各组顺序。
     pub(crate) fn other_groups_for(&self, root: &Path) -> Vec<OtherGroup> {
         if self.staging {
@@ -124,6 +148,18 @@ pub(crate) enum OtherRow {
     TreeFile(usize, usize, OtherGroup, usize),
 }
 
+/// 绘制和折叠动画共用的行快照。不列出其他仓库时无需分配。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OtherRows(Option<Rc<Vec<OtherRow>>>);
+
+impl Deref for OtherRows {
+    type Target = [OtherRow];
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
+}
+
 /// 决定 [`App::commit_other_rows`] 的各项：都没变时各行也不变。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OtherRowsKey {
@@ -143,6 +179,8 @@ pub(crate) struct OtherRowsKey {
     current_changed: bool,
     /// 用户选定的「没有更改的仓库」一组的展开状态；未选过时为 `None`。
     quiet_open: Option<bool>,
+    /// 是否一律按仓库列表的顺序排列。
+    ungrouped: bool,
 }
 
 /// `entry` 暂存的内容是否随提交写入：暂存区中有内容，并且不在冲突中。暂存区视图中据此把其他
@@ -214,15 +252,59 @@ fn push_other_level<'a>(
 }
 
 impl App {
-    /// 「显示全部仓库」是否开着：没有选过时勾选式开着，暂存区视图关着。
-    pub(crate) fn commit_all_repositories(&self) -> bool {
-        let chosen = self.state.commit_all_repositories;
-        chosen.unwrap_or(!self.git.commit.staging())
+    /// 两种布局默认都列出工作区中已发现的仓库。
+    pub(in crate::app) fn commit_all_repositories(&self) -> bool {
+        self.state.commit_all_repositories != Some(false)
     }
 
     /// 是否在当前仓库的更改之后列出其他仓库：开着「显示全部仓库」，打开的目录中有多个仓库。
     pub(crate) fn commit_shows_others(&self) -> bool {
         self.commit_all_repositories() && self.git.repositories.len() >= 2
+    }
+
+    /// 勾选式按文件选择；暂存区布局只有显式开启一并提交后才共用草稿。
+    pub(in crate::app) fn commit_shares_draft(&self) -> bool {
+        self.commit_shows_others()
+            && (!self.git.commit.staging() || self.state.commit_all_repositories == Some(true))
+    }
+
+    /// 并入历史提交只针对目标仓库，退出后仍沿用之前的草稿。
+    pub(in crate::app) fn commit_together(&self) -> bool {
+        self.commit_shares_draft() && self.git.commit.into.is_none()
+    }
+
+    /// 切换提交范围时收起旧范围的草稿，再恢复新范围的草稿。仅改变列表可见性时保留输入。
+    pub(in crate::app) fn switch_commit_draft(&mut self, was_shared: bool) {
+        if self.commit_shares_draft() == was_shared {
+            return;
+        }
+        // 切换范围后按钮应立即显示新的提交目标，不延续上一次的成功提示。
+        self.git.commit.committed = None;
+        self.git.commit.generating = std::mem::take(&mut self.git.commit.generating).carried();
+        let Some(root) = self.git.root.clone() else {
+            return;
+        };
+        let (from, to) = if was_shared {
+            (None, Some(root))
+        } else {
+            (Some(root), None)
+        };
+        self.git.commit.keep_draft(from);
+        self.git.commit.restore_draft(to);
+    }
+
+    /// 设置仓库的显示和提交范围，所有窗口共用，下次启动沿用。
+    pub(super) fn set_commit_repositories(&mut self, choice: Option<bool>) {
+        let shared = self.commit_shares_draft();
+        self.update_state(move |state| state.commit_all_repositories = choice);
+        self.switch_commit_draft(shared);
+    }
+
+    /// 修改上一次提交、合并或变基时只提交当前仓库。
+    pub(super) fn commit_includes_others(&self) -> bool {
+        self.commit_together()
+            && !self.git.commit.amend
+            && (self.git.status.as_ref()).is_some_and(|s| s.operation.is_none())
     }
 
     /// 返回多仓库时当前仓库那一节以外的各行，按仓库列表的顺序；当前仓库的位置是一行
@@ -232,44 +314,58 @@ impl App {
     /// 折叠的仓库、组只有标题行。没有更改的仓库只有一行，状态尚未读到的仓库只有标题行。
     ///
     /// 每帧要用多次，按决定它的各项缓存（[`OtherRowsKey`]），没变时不再锁各仓库的状态重排。
-    pub(crate) fn commit_other_rows(&self) -> Vec<OtherRow> {
+    pub(crate) fn commit_other_rows(&self) -> OtherRows {
         if !self.commit_shows_others() {
-            return Vec::new();
+            return OtherRows::default();
         }
-        let key = OtherRowsKey {
-            version: self.git.summaries_version(),
-            root: self.git.root.clone(),
-            staging: self.git.commit.staging(),
-            layout: self.git.commit.layout,
-            repositories: self.git.repositories.clone(),
-            folds: self.git.commit.other_folds.clone(),
-            current_changed: self.current_changed(),
-            quiet_open: self.git.commit.quiet_open,
-        };
-        let mut cache = self.git.commit.other_rows.borrow_mut();
-        if let Some((cached, rows)) = cache.as_ref()
-            && *cached == key
+        let commit = &self.git.commit;
+        let version = self.git.summaries_version();
+        let staging = commit.staging();
+        let current_changed = self.current_active();
+        let mut cache = commit.other_rows.borrow_mut();
+        if let Some((key, rows)) = cache.as_ref()
+            && key.version == version
+            && key.layout == commit.layout
+            && key.staging == staging
+            && key.current_changed == current_changed
+            && key.quiet_open == commit.quiet_open
+            && key.ungrouped == self.state.commit_ungrouped_repositories
+            && key.root == self.git.root
+            && key.repositories == self.git.repositories
+            && key.folds == commit.other_folds
         {
             return rows.clone();
         }
-        let rows = self.build_other_rows();
+        let key = OtherRowsKey {
+            version,
+            root: self.git.root.clone(),
+            staging,
+            layout: commit.layout,
+            repositories: self.git.repositories.clone(),
+            folds: commit.other_folds.clone(),
+            current_changed,
+            quiet_open: commit.quiet_open,
+            ungrouped: self.state.commit_ungrouped_repositories,
+        };
+        let rows = OtherRows(Some(Rc::new(self.build_other_rows())));
         *cache = Some((key, rows.clone()));
         rows
     }
 
-    /// 当前仓库是否有更改。
-    fn current_changed(&self) -> bool {
-        (self.git.status.as_ref()).is_some_and(|status| !status.entries.is_empty())
+    /// 当前仓库是否有本地更改，或存在领先/落后于上游的提交。
+    fn current_active(&self) -> bool {
+        (self.git.status.as_ref()).is_some_and(status_active)
     }
 
-    /// 「没有更改的仓库」一组是否展开：没有选过时，只在所有仓库都没有更改时展开。
-    pub(crate) fn quiet_repositories_open(&self, any_changed: bool) -> bool {
-        self.git.commit.quiet_open.unwrap_or(!any_changed)
+    /// 「没有更改的仓库」一组是否展开：没有选过时，只在所有仓库都没有更改且均已同步时展开。
+    pub(crate) fn quiet_repositories_open(&self, any_active: bool) -> bool {
+        self.git.commit.quiet_open.unwrap_or(!any_active)
     }
 
-    /// 排出 [`App::commit_other_rows`] 的各行：先是有更改的仓库，之后是没有更改的仓库一组。
+    /// 排出 [`App::commit_other_rows`] 的各行：先是有更改或待同步的仓库，之后是没有更改的仓库一组。
     ///
-    /// 状态尚未读到的仓库暂时排在没有更改的一组里。
+    /// 状态尚未读到的仓库暂时排在没有更改的一组里。关闭「按更改状态分组」时没有这一组，各仓库都按
+    /// 仓库列表的顺序排列。
     pub(super) fn build_other_rows(&self) -> Vec<OtherRow> {
         let root = self.git.root.as_deref();
         let staging = self.git.commit.staging();
@@ -277,18 +373,31 @@ impl App {
         let folded = &self.git.commit.other_folds;
         let mut rows = Vec::new();
         let mut quiet = Vec::new();
+        let grouped = !self.state.commit_ungrouped_repositories;
         let mut listed = false;
+        let mut any_active = false;
         for (i, repo) in self.git.repositories.iter().enumerate() {
-            if Some(repo.as_path()) == root {
-                listed = true;
-                match self.current_changed() {
-                    true => rows.push(OtherRow::Current),
-                    false => quiet.push(OtherRow::Current),
+            let current = Some(repo.as_path()) == root;
+            listed |= current;
+            let status = if current {
+                self.git.status.as_ref()
+            } else {
+                summaries.get(repo)
+            };
+            let active = status.is_some_and(status_active);
+            any_active |= active;
+            // 当前仓库的文件在标题下另行绘制。其余仓库只有存在更改时才在这里展开。
+            let Some(status) = status.filter(|s| !current && !s.entries.is_empty()) else {
+                let row = if current {
+                    OtherRow::Current
+                } else {
+                    OtherRow::Quiet(i)
+                };
+                if grouped && !active {
+                    quiet.push(row);
+                } else {
+                    rows.push(row);
                 }
-                continue;
-            }
-            let Some(status) = summaries.get(repo).filter(|s| !s.entries.is_empty()) else {
-                quiet.push(OtherRow::Quiet(i));
                 continue;
             };
             rows.push(OtherRow::Repository(i));
@@ -341,27 +450,25 @@ impl App {
         if !listed {
             rows.insert(0, OtherRow::Current);
         }
-        let others = rows.iter().any(|r| matches!(r, OtherRow::Repository(_)));
-        let any_changed = others || self.current_changed();
         if !quiet.is_empty() {
             rows.push(OtherRow::QuietGroup);
-            if self.quiet_repositories_open(any_changed) {
+            if self.quiet_repositories_open(any_active) {
                 rows.extend(quiet);
             }
         }
         rows
     }
 
-    /// 返回没有更改的仓库数，以及是否另有仓库有更改。
+    /// 返回没有更改且无需同步的仓库数，以及是否另有仓库有更改或待同步。
     pub(crate) fn quiet_repositories(&self) -> (usize, bool) {
         let root = self.git.root.as_deref();
         let summaries = (self.git.summaries.lock()).unwrap_or_else(PoisonError::into_inner);
-        let changed = |repo: &PathBuf| match Some(repo.as_path()) == root {
-            true => self.current_changed(),
-            false => summaries.get(repo).is_some_and(|s| !s.entries.is_empty()),
+        let active = |repo: &PathBuf| match Some(repo.as_path()) == root {
+            true => self.current_active(),
+            false => summaries.get(repo).is_some_and(status_active),
         };
-        let changed = self.git.repositories.iter().filter(|r| changed(r)).count();
-        (self.git.repositories.len() - changed, changed > 0)
+        let active = self.git.repositories.iter().filter(|r| active(r)).count();
+        (self.git.repositories.len() - active, active > 0)
     }
 
     /// 其他仓库中是否有仓库有更改。
@@ -602,16 +709,39 @@ impl App {
         summaries.get(root).map(|status| read(root, status))
     }
 
+    /// 按绘制时的行号、文件下标查路径时，在摘要锁内核对版本，避免读到刷新后的同一位置。
+    /// 直接指定仓库或分组的操作不依赖文件下标。
+    pub(super) fn other_hit_status<R>(
+        &self,
+        repo: usize,
+        indexed: bool,
+        read: impl FnOnce(&Path, &Status) -> R,
+    ) -> Option<R> {
+        self.other_status(repo, |root, status| {
+            (!indexed || self.git.commit.hits_summaries == self.git.summaries_version())
+                .then(|| read(root, status))
+        })?
+    }
+
     /// 打开或关闭「显示全部仓库」；所有窗口共用，下次启动沿用。
     pub(in crate::app) fn toggle_all_repositories(&mut self) {
-        let on = !self.commit_all_repositories();
-        self.update_state(move |state| state.commit_all_repositories = Some(on));
+        // 重新显示仓库只恢复可见性，不扩大暂存区的提交范围。
+        let hide = self.commit_all_repositories();
+        self.set_commit_repositories(hide.then_some(false));
         if self.git.commit.selection_root.is_some() {
             self.git.commit.clear_selection();
         }
-        if on {
+        if !hide {
             self.git_read_summaries();
         }
+        self.git.commit.scroll = self.git.commit.scroll.min(self.commit_max_scroll());
+        self.request_redraw();
+    }
+
+    /// 打开或关闭「按更改状态分组」，所有窗口共用，下次启动沿用。
+    pub(super) fn toggle_repository_groups(&mut self) {
+        let ungrouped = !self.state.commit_ungrouped_repositories;
+        self.update_state(move |state| state.commit_ungrouped_repositories = ungrouped);
         self.git.commit.scroll = self.git.commit.scroll.min(self.commit_max_scroll());
         self.request_redraw();
     }
@@ -641,12 +771,19 @@ impl App {
         self.request_redraw();
     }
 
-    /// 处理其他仓库各行行尾的「打开文件」「回滚」和目录行的「＋」「−」：作用于该仓库，不切换
-    /// 当前仓库。
+    /// 其他仓库各行行尾的打开、回滚、暂存和取消暂存。先把行号解析成路径，再处理对应文件。
     pub(super) fn press_other_action(&mut self, target: CommitTarget) {
         let (repo, pick) = match target {
-            CommitTarget::OtherOpen(repo, entry) | CommitTarget::OtherRevert(repo, entry) => {
-                (repo, Pick::Entry(entry))
+            CommitTarget::OtherOpen(repo, entry)
+            | CommitTarget::OtherRevert(repo, entry)
+            | CommitTarget::OtherStage(repo, entry, _) => (repo, Pick::Entry(entry)),
+            CommitTarget::OtherGroupStage(repo, on) => {
+                let group = match (self.git.commit.staging(), on) {
+                    (false, true) => OtherGroup::Untracked,
+                    (_, true) => OtherGroup::Changes,
+                    (_, false) => OtherGroup::Staged,
+                };
+                (repo, Pick::Group(group))
             }
             CommitTarget::OtherGroupRevert(repo, group) => (repo, Pick::Group(group)),
             CommitTarget::OtherDirRevert(row) | CommitTarget::OtherDirStage(row, _) => {
@@ -658,7 +795,8 @@ impl App {
             }
             _ => return,
         };
-        let paths = self.other_status(repo, |root, status| {
+        let indexed = !matches!(pick, Pick::Group(_));
+        let paths = self.other_hit_status(repo, indexed, |root, status| {
             let entries = status.entries.iter().enumerate();
             let wanted = entries.filter(|&(i, e)| pick.holds(&self.git.commit, root, i, e));
             wanted.map(|(_, e)| e.path.clone()).collect::<Vec<_>>()
@@ -675,7 +813,13 @@ impl App {
                     self.flash(t!("git-commit-open-deleted"));
                 }
             }
-            CommitTarget::OtherDirStage(_, on) => self.stage_other_paths(repo, &paths, on),
+            CommitTarget::OtherStage(_, _, on)
+            | CommitTarget::OtherGroupStage(_, on)
+            | CommitTarget::OtherDirStage(_, on) => {
+                if let Some(root) = self.git.repositories.get(repo).cloned() {
+                    self.stage_other_paths(&root, &paths, on);
+                }
+            }
             _ => self.confirm_commit_rollback(paths),
         }
         self.request_redraw();
@@ -703,76 +847,110 @@ impl App {
         }
     }
 
-    /// 其他仓库中勾上并且仍然有更改的文件数。
+    /// 其他仓库中勾上并且仍然有更改的文件数，含因正在合并等原因不能提交的文件。
     pub(crate) fn other_checked_count(&self) -> usize {
-        self.count_other_checked(false)
-    }
-
-    /// 其他仓库中勾上、会随这次提交写进去的文件数：有合并、变基等操作进行中的仓库不一并提交，
-    /// 不算在内。提交按钮、确认框上的文件数和能不能提交都按它。
-    pub(crate) fn other_committed_count(&self) -> usize {
-        self.count_other_checked(true)
-    }
-
-    /// 会随这次提交一并提交（「提交并推送」时也一并推送）的其他仓库，写成仓库列表里的名字。
-    pub(crate) fn other_commit_names(&self) -> Vec<String> {
-        if self.git.commit.amend || !self.commit_shows_others() {
-            return Vec::new();
-        }
-        let roots: Vec<PathBuf> = match self.git.commit.staging() {
-            true => self
-                .other_staged_roots()
-                .into_iter()
-                .map(|(r, _)| r)
-                .collect(),
-            false => {
-                let root = self.git.root.as_deref();
-                let summaries = self.git.summaries.lock();
-                let summaries = summaries.unwrap_or_else(PoisonError::into_inner);
-                let others = (self.git.repositories.iter()).filter(|r| Some(r.as_path()) != root);
-                let taken = others.filter(|repo| {
-                    summaries.get(*repo).is_some_and(|s| {
-                        s.operation.is_none()
-                            && s.entries.iter().any(|e| self.other_checked(&e.path))
-                    })
-                });
-                taken.cloned().collect()
-            }
-        };
-        let index = |root: &PathBuf| self.git.repositories.iter().position(|r| r == root);
-        roots
-            .iter()
-            .filter_map(index)
-            .map(|i| self.git_repository_name(i))
-            .collect()
-    }
-
-    /// 其他仓库中勾上的文件数；`committable` 时跳过有操作进行中的仓库。
-    fn count_other_checked(&self, committable: bool) -> usize {
         if self.git.commit.other_checked.is_empty() || !self.commit_shows_others() {
             return 0;
         }
         let root = self.git.root.as_deref();
         let summaries = (self.git.summaries.lock()).unwrap_or_else(PoisonError::into_inner);
         let others = (self.git.repositories.iter()).filter(|repo| Some(repo.as_path()) != root);
-        let entries = (others.filter_map(|repo| summaries.get(repo)))
-            .filter(|s| !committable || s.operation.is_none())
-            .flat_map(|s| &s.entries);
+        let entries = (others.filter_map(|repo| summaries.get(repo))).flat_map(|s| &s.entries);
         entries.filter(|e| self.other_checked(&e.path)).count()
+    }
+
+    /// 其他仓库的冲突要切换过去处理。两种布局的计数、检查和提交都跳过它们。
+    pub(super) fn other_entry_committed(&self, entry: &Entry) -> bool {
+        if self.git.commit.staging() {
+            commits_staged(entry)
+        } else {
+            !entry.conflicted() && self.other_checked(&entry.path)
+        }
+    }
+
+    /// 按列表顺序访问可一并提交的仓库。回调在摘要锁内运行，只读传入的状态。
+    pub(super) fn each_other_commit_repository(&self, mut visit: impl FnMut(&Path, &Status)) {
+        if !self.commit_includes_others()
+            || (!self.git.commit.staging() && self.git.commit.other_checked.is_empty())
+        {
+            return;
+        }
+        let root = self.git.root.as_ref();
+        let summaries = (self.git.summaries.lock()).unwrap_or_else(PoisonError::into_inner);
+        for repo in &self.git.repositories {
+            if Some(repo) != root
+                && let Some(status) = summaries.get(repo).filter(|s| s.operation.is_none())
+            {
+                visit(repo, status);
+            }
+        }
+    }
+
+    /// 一并提交的其他仓库及文件的数量。绘制按钮时无需复制路径。
+    pub(super) fn other_commit_counts(&self) -> (usize, usize) {
+        self.count_other_commits(|_, _| {})
+    }
+
+    /// 确认框的数量和目标取自同一次摘要读取，避免刷新后两者不一致。
+    pub(super) fn count_other_commits(
+        &self,
+        mut include: impl FnMut(&Path, &Status),
+    ) -> (usize, usize) {
+        let mut repositories = 0;
+        let mut files = 0;
+        self.each_other_commit_repository(|root, status| {
+            let count = status
+                .entries
+                .iter()
+                .filter(|e| self.other_entry_committed(e))
+                .count();
+            if count > 0 {
+                include(root, status);
+                repositories += 1;
+                files += count;
+            }
+        });
+        (repositories, files)
+    }
+
+    /// 一并提交的其他仓库，按列表顺序排列。
+    pub(super) fn other_commit_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        self.each_other_commit_repository(|repo, status| {
+            if status.entries.iter().any(|e| self.other_entry_committed(e)) {
+                roots.push(repo.to_path_buf());
+            }
+        });
+        roots
+    }
+
+    /// 用仓库列表里的名字显示已经选定的仓库，确认时不再重读摘要。
+    pub(super) fn other_commit_names_for<'a>(
+        &self,
+        roots: impl Iterator<Item = &'a PathBuf>,
+    ) -> Vec<String> {
+        let index = |root: &PathBuf| self.git.repositories.iter().position(|r| r == root);
+        roots
+            .filter_map(index)
+            .map(|i| self.git_repository_name(i))
+            .collect()
+    }
+
+    /// 提交按钮的提示里列出一并提交的仓库。
+    pub(crate) fn other_commit_names(&self) -> Vec<String> {
+        self.other_commit_names_for(self.other_commit_roots().iter())
     }
 
     /// 其他仓库的状态重读以后，去掉已经没有更改的文件的勾选。
     pub(in crate::app) fn prune_other_checked(&mut self) {
-        if self.git.commit.other_checked.is_empty() {
+        if self.git.commit.other_checked.is_empty() && self.git.commit.other_kept.is_none() {
             return;
         }
         let summaries = (self.git.summaries.lock()).unwrap_or_else(PoisonError::into_inner);
-        let changed = |path: &PathBuf| {
-            summaries
-                .values()
-                .any(|s| s.entries.iter().any(|e| e.path == *path))
-        };
-        self.git.commit.other_checked.retain(changed);
+        let changed: HashSet<&PathBuf> = (summaries.values())
+            .flat_map(|s| &s.entries)
+            .map(|e| &e.path)
+            .collect();
         // 那个仓库的 `HEAD` 变了（在别处提交、切换了分支）：按处取消勾选的记录对不上了，作废，
         // 这些文件按整个文件勾选（与当前仓库的 `CommitState::head_is` 相同）。
         let commit = &mut self.git.commit;
@@ -780,16 +958,16 @@ impl App {
             .filter(|(repo, head)| summaries.get(*repo).is_some_and(|s| s.oid != **head))
             .map(|(repo, _)| repo.clone())
             .collect();
-        for repo in moved {
-            commit.other_heads.remove(&repo);
-            for entry in summaries.get(&repo).iter().flat_map(|s| &s.entries) {
-                commit.other_skipped.remove(&entry.path);
-            }
+        for repo in &moved {
+            commit.other_heads.remove(repo);
         }
-        let checked = &commit.other_checked;
-        commit
-            .other_skipped
-            .retain(|path, _| checked.contains(path));
+        for (checked, skipped) in commit.other_checks() {
+            checked.retain(|path| changed.contains(path));
+            for entry in (moved.iter().filter_map(|r| summaries.get(r))).flat_map(|s| &s.entries) {
+                skipped.remove(&entry.path);
+            }
+            skipped.retain(|path, _| checked.contains(path));
+        }
     }
 
     /// 勾选式下其他仓库中文件 `entry` 的勾选框：`Some(true)` 整个提交，`Some(false)` 只提交一部分
@@ -798,7 +976,7 @@ impl App {
         let commit = &self.git.commit;
         let partial = commit.other_skipped.get(&entry.path);
         self.other_checked(&entry.path)
-            .then(|| partial.is_none_or(Vec::is_empty))
+            .then(|| partial.is_none_or(FileSkips::is_empty))
     }
 
     /// 多仓库的勾选式下换仓库之前：当前仓库各文件的勾选（连同取消勾选的各处改动）改记成其他仓库
@@ -814,19 +992,26 @@ impl App {
         if let Some(root) = self.git.root.clone() {
             commit.other_heads.insert(root, status.oid.clone());
         }
-        for entry in &status.entries {
-            let path = &entry.path;
-            if !commit.picked(entry) {
-                commit.other_checked.remove(path);
-                commit.other_skipped.remove(path);
-                continue;
+        let mut own = std::mem::take(&mut commit.picks);
+        let mut kept = own.kept.take();
+        let picks = std::iter::once(&mut own).chain(kept.as_deref_mut());
+        for (picks, (checked, skipped)) in picks.zip(commit.other_checks()) {
+            for entry in &status.entries {
+                let path = &entry.path;
+                if !picks.picked(entry) {
+                    checked.remove(path);
+                    skipped.remove(path);
+                    continue;
+                }
+                checked.insert(path.clone());
+                match picks.take_skips(path).filter(|s| !s.is_empty()) {
+                    Some(skips) => skipped.insert(path.clone(), skips),
+                    None => skipped.remove(path),
+                };
             }
-            commit.other_checked.insert(path.clone());
-            match commit.picks.take_skips(path).filter(|s| !s.is_empty()) {
-                Some(skipped) => commit.other_skipped.insert(path.clone(), skipped),
-                None => commit.other_skipped.remove(path),
-            };
         }
+        own.kept = kept;
+        commit.picks = own;
     }
 
     /// 在多仓库的列表里换到的仓库第一次读到状态时：它在其他仓库里的勾选改记成当前仓库的勾选
@@ -846,31 +1031,42 @@ impl App {
             return;
         }
         let commit = &mut self.git.commit;
-        for entry in &status.entries {
-            let path = &entry.path;
-            let on = commit.other_checked.remove(path);
-            let skips = commit.other_skipped.remove(path);
-            commit.picks.restore(path, (entry.untracked(), on), skips);
+        let mut kept = commit
+            .other_kept
+            .is_some()
+            .then(Box::<picks::Checks>::default);
+        let mut own = std::mem::take(&mut commit.picks);
+        let picks = std::iter::once(&mut own).chain(kept.as_deref_mut());
+        for (picks, (checked, skipped)) in picks.zip(commit.other_checks()) {
+            for entry in &status.entries {
+                let path = &entry.path;
+                let on = checked.remove(path);
+                let skips = skipped.remove(path);
+                picks.restore(path, (entry.untracked(), on), skips);
+            }
         }
+        own.kept = kept;
+        commit.picks = own;
     }
 
     /// 其他仓库中勾上或暂存了、但不随这次提交写入的文件数：`committed` 是一并提交的仓库。
     pub(super) fn others_left(&self, committed: &[PathBuf]) -> usize {
         let staging = self.git.commit.staging();
         let total = match staging {
-            true => self.other_staged_count(),
+            true => self.other_commit_counts().1,
             false => self.other_checked_count(),
         };
         let root = self.git.root.as_deref();
         let summaries = (self.git.summaries.lock()).unwrap_or_else(PoisonError::into_inner);
-        let taken = |e: &Entry| match staging {
-            true => commits_staged(e),
-            false => self.other_checked(&e.path),
-        };
         let going: usize = (committed.iter())
             .filter(|repo| Some(repo.as_path()) != root)
             .filter_map(|repo| summaries.get(repo))
-            .map(|s| s.entries.iter().filter(|e| taken(e)).count())
+            .map(|s| {
+                s.entries
+                    .iter()
+                    .filter(|e| self.other_entry_committed(e))
+                    .count()
+            })
             .sum();
         total.saturating_sub(going)
     }
@@ -881,9 +1077,14 @@ impl App {
         let summaries = (self.git.summaries.lock()).unwrap_or_else(PoisonError::into_inner);
         let commit = &mut self.git.commit;
         for status in committed.iter().filter_map(|repo| summaries.get(repo)) {
-            for entry in &status.entries {
-                commit.other_checked.remove(&entry.path);
-                commit.other_skipped.remove(&entry.path);
+            for path in status.entries.iter().map(|e| &e.path) {
+                if !commit.other_checked.contains(path) {
+                    continue;
+                }
+                for (checked, skipped) in commit.other_checks() {
+                    checked.remove(path);
+                    skipped.remove(path);
+                }
             }
         }
     }
@@ -899,7 +1100,7 @@ impl App {
         let Some(root) = self.git.repositories.get(repo).cloned() else {
             return;
         };
-        let Some(mut paths) = self.other_status(repo, |root, status| {
+        let Some(mut paths) = self.other_hit_status(repo, entry.is_some(), |root, status| {
             status
                 .entries
                 .iter()
@@ -928,155 +1129,107 @@ impl App {
             return self.set_commit_checked(paths, on);
         }
         if self.git.commit.staging() {
-            return self.stage_other_entries(root, |_, e| paths.contains(&e.path), on);
+            return self.stage_other_paths(root, paths, on);
         }
-        let commit = &mut self.git.commit;
-        for path in paths {
-            commit.other_skipped.remove(path);
-            if on {
-                commit.other_checked.insert(path.clone());
-            } else {
-                commit.other_checked.remove(path);
+        for (checked, skipped) in self.git.commit.other_checks() {
+            for path in paths {
+                skipped.remove(path);
+                if on {
+                    checked.insert(path.clone());
+                } else {
+                    checked.remove(path);
+                }
             }
         }
         self.request_redraw();
     }
 
-    /// 暂存区视图中各个其他仓库里随当前仓库一并提交的文件数：仓库的根目录和已暂存的文件数。
-    ///
-    /// 不列出其他仓库时为空；有合并、变基等操作进行中的仓库不在这里提交。
-    fn other_staged(&self) -> Vec<(PathBuf, usize)> {
-        if !self.git.commit.staging() || !self.commit_shows_others() {
-            return Vec::new();
-        }
-        let root = self.git.root.as_deref();
-        let summaries = (self.git.summaries.lock()).unwrap_or_else(PoisonError::into_inner);
-        let others = (self.git.repositories.iter()).filter(|repo| Some(repo.as_path()) != root);
-        let counted = others.filter_map(|repo| {
-            let status = summaries.get(repo).filter(|s| s.operation.is_none())?;
-            let count = status.entries.iter().filter(|e| commits_staged(e)).count();
-            (count > 0).then(|| (repo.clone(), count))
-        });
-        counted.collect()
-    }
-
-    /// 提交前格式化时其他仓库里要格式化的文件和所在仓库：会整个写进这次提交的文件（勾选式下
-    /// 勾上、没有按处取消勾选的；暂存区视图中暂存了、工作区里没有另外改动的）。修改上一次提交、
-    /// 有合并或变基进行中的仓库不一并提交，也不格式化。
+    /// 其他仓库中会整个提交的文件及其所在仓库。只暂存或勾选了一部分的文件不格式化。
     pub(super) fn other_reformat_paths(&self) -> Vec<(PathBuf, PathBuf)> {
-        if !self.commit_shows_others() || self.git.commit.amend {
-            return Vec::new();
-        }
-        let root = self.git.root.as_deref();
-        let staging = self.git.commit.staging();
-        let summaries = (self.git.summaries.lock()).unwrap_or_else(PoisonError::into_inner);
         let mut paths = Vec::new();
-        for repo in (self.git.repositories.iter()).filter(|r| Some(r.as_path()) != root) {
-            let Some(status) = summaries.get(repo).filter(|s| s.operation.is_none()) else {
-                continue;
-            };
+        self.each_other_commit_repository(|repo, status| {
             for e in &status.entries {
                 let gone =
                     [e.staged, e.unstaged].contains(&Some(winc_editor::git::Change::Deleted));
-                if gone || e.is_dir || e.conflicted() {
+                if gone || e.is_dir || !self.other_entry_committed(e) {
                     continue;
                 }
-                let taken = match staging {
-                    true => commits_staged(e) && e.unstaged.is_none(),
-                    false => {
-                        let partial = self.git.commit.other_skipped.contains_key(&e.path);
-                        self.other_checked(&e.path) && !partial
-                    }
+                let whole = match self.git.commit.staging() {
+                    true => e.unstaged.is_none(),
+                    false => !self.git.commit.other_skipped.contains_key(&e.path),
                 };
-                if taken {
-                    paths.push((e.path.clone(), repo.clone()));
+                if whole {
+                    paths.push((e.path.clone(), repo.to_path_buf()));
                 }
             }
-        }
+        });
         paths
     }
 
-    /// 暂存区视图中其他仓库里随当前仓库一并提交的文件数。
-    pub(crate) fn other_staged_count(&self) -> usize {
-        self.other_staged().iter().map(|(_, count)| count).sum()
-    }
-
-    /// 暂存区视图中有内容随当前仓库一并提交的其他仓库：根目录，是否附加签署行。
-    pub(super) fn other_staged_roots(&self) -> Vec<(PathBuf, bool)> {
-        let roots = self.other_staged().into_iter();
-        roots
-            .map(|(root, _)| {
-                let sign_off = self.state.sign_off_repos.contains(&root);
-                (root, sign_off)
-            })
-            .collect()
-    }
-
-    /// 当前按下「提交」不会提交的原因（见 [`CommitState::blocker`]），计入其他仓库暂存的内容。
+    /// 当前按下「提交」不会提交的原因（见 [`CommitState::blocker`]），计入一并提交的文件。
     pub(crate) fn commit_blocker(&self, status: &Status) -> Option<String> {
-        let others = match self.git.commit.staging() {
-            true => self.other_staged_count(),
-            false => self.other_committed_count(),
-        };
-        self.git.commit.blocker(status, others)
+        self.git
+            .commit
+            .blocker(status, self.other_commit_counts().1)
     }
 
-    /// 点击其他仓库文件行或分组行行尾的「＋」「−」：界面立即变化，命令在后台按顺序执行。
-    ///
-    /// 冲突中的文件不在这里处理：切换到该仓库解决后再暂存。
-    pub(super) fn press_other_stage(&mut self, target: CommitTarget) {
-        let (repo, entry, on) = match target {
-            CommitTarget::OtherStage(repo, entry, on) => (repo, Some(entry), on),
-            CommitTarget::OtherGroupStage(repo, on) => (repo, None, on),
-            _ => return,
-        };
-        let Some(root) = self.git.repositories.get(repo).cloned() else {
-            return;
-        };
-        self.stage_other_entries(&root, |i, _| entry.is_none_or(|n| n == i), on);
-    }
-
-    /// 暂存（`on` 为真）或取消暂存第 `repo` 个仓库中的文件 `paths`。
-    fn stage_other_paths(&mut self, repo: usize, paths: &[PathBuf], on: bool) {
-        let Some(root) = self.git.repositories.get(repo).cloned() else {
-            return;
-        };
-        self.stage_other_entries(&root, |_, e| paths.contains(&e.path), on);
-    }
-
-    /// 暂存（`on` 为真）或取消暂存仓库 `root` 中 `wanted` 选出的文件：界面立即变化，命令在后台
-    /// 按顺序执行。冲突中的文件不处理。
-    fn stage_other_entries(
+    /// 暂存或取消暂存其他仓库中选出的文件。暂存前先保存文件；冲突留到切换仓库后处理。
+    pub(in crate::app::git) fn stage_other_paths(
         &mut self,
         root: &Path,
-        wanted: impl Fn(usize, &Entry) -> bool,
+        paths: &[PathBuf],
         on: bool,
     ) {
-        let root = root.to_path_buf();
-        let mut touched = Vec::new();
-        {
-            let mut summaries = (self.git.summaries.lock()).unwrap_or_else(PoisonError::into_inner);
-            let Some(status) = summaries.get_mut(&root) else {
+        let paths: HashSet<&PathBuf> = paths.iter().collect();
+        if on {
+            let unsaved = self.status_in(root, |status| {
+                status
+                    .entries
+                    .iter()
+                    .filter(|e| {
+                        paths.contains(&e.path)
+                            && !e.conflicted()
+                            && staging::stages_disk_content(e)
+                    })
+                    .map(|e| e.path.clone())
+                    .collect::<Vec<_>>()
+            });
+            let Some(unsaved) = unsaved else {
                 return;
             };
-            let entries = status.entries.iter_mut().enumerate();
-            let wanted = entries.filter(|(i, e)| wanted(*i, e) && !e.conflicted());
-            for (_, e) in wanted {
+            if !self.save_dirty_documents(&unsaved) {
+                return;
+            }
+        }
+        let mut touched = StagePaths::default();
+        {
+            let mut summaries = (self.git.summaries.lock()).unwrap_or_else(PoisonError::into_inner);
+            let Some(status) = summaries.get_mut(root) else {
+                return;
+            };
+            let entries = status.entries.iter_mut();
+            for e in entries.filter(|e| paths.contains(&e.path) && !e.conflicted()) {
                 staging::flip_staged(e, on, &mut touched);
+            }
+            // 进行中的读取可能开始于暂存之前，不采用其结果，暂存写完后重新读取。
+            if !touched.is_empty()
+                && let Some(cancel) = self.git.summaries_running.take()
+            {
+                cancel.cancel();
             }
         }
         self.git.summaries_changed();
         if touched.is_empty() {
             return;
         }
-        (self.git.commit.other_stage_queue).push_back((root, on, touched));
+        (self.git.commit.other_stage_queue).push_back((root.to_path_buf(), on, touched));
         self.pump_other_staging();
         self.request_redraw();
     }
 
     /// 队列中有等待的操作、且没有操作正在执行时，在后台执行下一步。
     fn pump_other_staging(&mut self) {
-        if self.git.commit.other_stage_running || self.git.root.is_none() {
+        if self.git.commit.other_stage_running {
             return;
         }
         let Some((other, on, paths)) = self.git.commit.other_stage_queue.pop_front() else {
@@ -1084,10 +1237,10 @@ impl App {
         };
         self.git.commit.other_stage_running = true;
         let sender = self.git.commit.results.0.clone();
-        self.run_git_job(move |git, _| {
-            let result = git.and_then(|git| match on {
-                true => git.stage(&other, &paths).map(drop),
-                false => git.unstage(&other, &paths),
+        self.spawn_git(UserEvent::GitCommit, move |tool| {
+            let result = tool.as_ref().map_err(unusable).and_then(|git| match on {
+                true => paths.stage(git, &other),
+                false => git.unstage(&other, &paths.files),
             });
             let _ = sender.send(Outcome::OtherStaged(result));
         });
@@ -1101,7 +1254,7 @@ impl App {
             // 界面已按成功的结果显示：放弃其余的操作，按各仓库的实际状态重新显示。
             self.git.commit.other_stage_queue.clear();
             self.git.commit.commit_queued = false;
-            self.git.commit.drop_push_intent();
+            self.git.commit.cancel_commit_attempt();
             self.notify(NoticeKind::Error, t!("git-stage-failed", error = e));
         }
         if !self.git.commit.other_stage_queue.is_empty() {

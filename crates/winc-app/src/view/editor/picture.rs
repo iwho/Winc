@@ -56,6 +56,10 @@ fn draw_split_content(app: &mut App, frame: &mut Frame<'_>, divider: Rect) {
     let active = app.split_divider_active();
     let line = if active { p.accent } else { p.border };
     frame.rect(divider, line);
+    if let Some(tab) = app.preview_page() {
+        crate::view::plugin_page::draw_panel(app, frame, tab, area);
+        return;
+    }
     if kind == Some(winc_editor::PreviewKind::Latex) {
         crate::view::preview::latex::draw(app, frame, area);
         return;
@@ -255,13 +259,9 @@ pub(in crate::view) fn picture_checker(frame: &mut Frame<'_>, p: &Palette, rect:
     frame.checker(rect, CHECKER, (tinted, base), clip);
 }
 
-/// 把位图 `pixels` 绘制到 `rect`（逻辑像素）：大小相同时逐像素绘制，否则取最近的像素缩放。
-fn blit(frame: &mut Frame<'_>, rect: Rect, size: (u32, u32), pixels: &Pixels, clip: Rect) {
-    if size == (pixels.width, pixels.height) {
-        frame.pixels((rect.x, rect.y), size.0, size.1, &pixels.rgba, clip);
-    } else {
-        frame.pixels_scaled(rect, pixels.width, pixels.height, &pixels.rgba, clip);
-    }
+/// 位置和大小已对齐物理像素，等尺寸时由渲染器直接贴图。
+fn blit(frame: &mut Frame<'_>, rect: Rect, pixels: &Pixels, clip: Rect) {
+    frame.pixels_scaled(rect, pixels.width, pixels.height, &pixels.rgba, clip);
 }
 
 /// 绘制位图；`shown` 是这一帧的位置，`goal` 是缩放过渡结束后的位置。
@@ -289,7 +289,7 @@ fn draw_raster(
     // 造成闪烁，同时省去逐帧分配缩放缓存和后台线程开销；暂停后立即恢复高质量插值缓存。
     if animating || size == (width, height) || inspected {
         app.preview.picture_cache = None;
-        return blit(frame, shown.whole(), shown.size, pixels, shown.clip);
+        return blit(frame, shown.whole(), pixels, shown.clip);
     }
     let Some(seen) = goal.seen() else {
         return;
@@ -323,21 +323,10 @@ fn draw_raster(
     // 原图只画在插值后的位图之外：半透明的内容叠画两次会变深。
     let visible = shown.whole().intersect(shown.clip);
     for strip in outside(visible, sharp.as_ref().map(|(_, at)| *at)) {
-        blit(frame, shown.whole(), shown.size, pixels, strip);
+        blit(frame, shown.whole(), pixels, strip);
     }
     if let Some((raster, at)) = sharp {
-        draw_part(frame, shown, raster, at);
-    }
-}
-
-/// 把缓存的位图 `raster` 画到它在这一帧的位置 `at`：按这一帧的大小绘制的逐像素绘制，缩放
-/// 过渡中沿用的旧位图取最近的像素缩放。
-fn draw_part(frame: &mut Frame<'_>, shown: &Placed, raster: &Raster, at: Rect) {
-    let px = &raster.pixels;
-    if raster.size == shown.size {
-        frame.pixels((at.x, at.y), px.width, px.height, &px.rgba, shown.clip);
-    } else {
-        frame.pixels_scaled(at, px.width, px.height, &px.rgba, shown.clip);
+        blit(frame, at, &raster.pixels, shown.clip);
     }
 }
 
@@ -422,12 +411,11 @@ fn draw_vector(
     if let Some(base) = &cache.base {
         // 只画在清晰的位图之外：半透明的内容叠画两次会变深。
         for strip in outside(visible, sharp.as_ref().map(|(_, at)| *at)) {
-            let whole = shown.whole();
-            frame.pixels_scaled(whole, base.width, base.height, &base.rgba, strip);
+            blit(frame, shown.whole(), base, strip);
         }
     }
     if let Some((raster, at)) = sharp {
-        draw_part(frame, shown, raster, at);
+        blit(frame, at, &raster.pixels, shown.clip);
     }
 }
 

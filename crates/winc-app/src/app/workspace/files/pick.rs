@@ -12,8 +12,8 @@ const KEYMAP_EXTENSIONS: &[&str] = &["xml", "json", "jsonc"];
 pub enum PickField {
     /// 插件对话框中的第几个字段。
     Input(usize),
-    /// 插件设置页中的一项设置。
-    Setting(Box<winc_layout::Setting>),
+    /// 插件的一项设置，依次为它的行、插件标识和设置标识。
+    Setting(Box<(winc_layout::Setting, String, String)>),
 }
 
 /// 系统文件对话框的用途。
@@ -135,6 +135,11 @@ impl Pick {
         self.mode() == PickMode::OpenFolder
     }
 
+    /// 是否选一个文件或项目文件直接打开。
+    pub(in crate::app) fn opens_file(&self) -> bool {
+        matches!(self, Pick::Open | Pick::OpenProject)
+    }
+
     /// 对话框标题（Linux 桌面门户与 Windows 系统对话框共用，末尾省略号由调用方去除）。
     #[cfg(not(target_os = "macos"))]
     fn title(&self) -> &'static str {
@@ -200,16 +205,32 @@ impl App {
     /// macOS 和 Windows 使用系统对话框，其他 Unix 平台使用 XDG 桌面门户。
     /// 门户不可用时由 `App::pick_failed` 说明原因。
     pub(in crate::app) fn pick(&mut self, kind: Pick) {
+        self.try_pick(kind);
+    }
+
+    /// 返回是否已受理请求。未受理时不会回送选择结果。
+    pub(in crate::app) fn try_pick(&mut self, kind: Pick) -> bool {
+        if matches!(kind, Pick::SaveAs(_)) && self.closing.continuation.is_some() {
+            #[cfg(windows)]
+            self.window.file_dialog.raise();
+            return self.dialog_shown(false);
+        }
         let Some(proxy) = self.link.proxy.clone() else {
-            return;
+            // 无窗口测试直接交回选择结果。
+            return cfg!(test);
         };
         // 另存为从原目录开始。新文件使用所用语言的扩展名，从已打开的目录开始。
         let (name, dir) = match &kind {
             Pick::SaveAs(id) => {
                 let doc = self.editor.document(*id);
-                let name = self.save_name(*id);
-                let dir = doc
-                    .and_then(|d| d.path.as_ref()?.parent().map(Path::to_path_buf))
+                let page = self.plugin_page_file(*id);
+                let name = page.map_or_else(
+                    || self.save_name(*id),
+                    |p| winc_editor::display_name(p).into_owned(),
+                );
+                let dir = page
+                    .or_else(|| doc.and_then(|d| d.path.as_deref()))
+                    .and_then(|path| path.parent().map(Path::to_path_buf))
                     .or_else(|| self.editor.root().map(Path::to_path_buf));
                 (name, dir)
             }
@@ -247,7 +268,7 @@ impl App {
             use crate::macos::{Panel, show_panel};
 
             let Some(window) = self.window.handle.clone() else {
-                return;
+                return false;
             };
             let types = filter.as_ref().map_or(&[][..], |(_, exts)| exts.as_slice());
             let panel = match mode {
@@ -272,10 +293,7 @@ impl App {
             let shown = show_panel(&window, panel, move |path| {
                 let _ = proxy.send_event(UserEvent::Picked(callback_kind.clone(), path));
             });
-            // 没有弹出时按取消处理：关闭流程里等这次另存为的部分随之放弃，不一直等下去。
-            if !self.dialog_shown(shown) {
-                self.on_picked(kind, None);
-            }
+            self.dialog_shown(shown)
         }
 
         #[cfg(all(unix, not(target_os = "macos")))]
@@ -283,11 +301,7 @@ impl App {
             use crate::portal::{Choose, ParentWindow};
 
             if self.window.file_dialog.is_some() {
-                self.dialog_shown(false);
-                if matches!(kind, Pick::SaveAs(_)) {
-                    self.closing.continuation = None;
-                }
-                return;
+                return self.dialog_shown(false);
             }
             let types = filter
                 .as_ref()
@@ -322,57 +336,46 @@ impl App {
                 };
                 let _ = proxy.send_event(event);
             });
+            true
         }
 
         #[cfg(windows)]
         {
-            // 对话框标题不带省略号；打开前先在界面线程防重入并禁用主窗口，避免重复弹窗竞态。
             let mut dialog = rfd::FileDialog::new().set_title(kind.title().trim_end_matches('…'));
-            let main = if let Some(window) = self.window.handle.as_deref() {
-                let Some(main) = crate::windows::begin_file_dialog(window) else {
-                    return;
-                };
-                Some(main)
-            } else {
-                None
-            };
             if let Some(dir) = &dir {
                 dialog = dialog.set_directory(dir);
             }
             if let Some((label, exts)) = &filter {
                 dialog = dialog.add_filter(*label, exts);
             }
-            // 对话框在常驻的后台 STA 线程上运行，事件循环正常运行且不反复卸载 COM。
-            let dispatched = crate::windows::run_file_dialog(move || {
-                // 最先构造 `DialogOwner`，确保即便后续准备目录阶段提前退出或 panic，也会经 `Drop` 恢复主窗口。
-                let owner = main.and_then(crate::windows::DialogOwner::new);
-                // 从发行版内用户的主目录开始，查不到时从根目录开始。查询可能要等发行版启动，
-                // 不在界面线程上进行。
-                if let Pick::WslFolder(distro) = &kind {
-                    let root = winc_editor::wsl::distro_root(distro);
-                    let home = winc_editor::wsl::home_dir(&root);
-                    dialog = dialog.set_directory(home.unwrap_or(root));
-                }
-                if let Some(owner) = &owner {
-                    dialog = dialog.set_parent(owner);
-                }
-                let path = match mode {
-                    PickMode::OpenFile => dialog.pick_file(),
-                    PickMode::OpenFolder => dialog.pick_folder(),
-                    PickMode::SaveFile => dialog.set_file_name(&name).save_file(),
-                };
-                drop(owner);
-                let _ = proxy.send_event(UserEvent::Picked(kind, path));
-            });
-            if !dispatched && let Some(window) = self.window.handle.as_deref() {
-                crate::windows::restore_after_file_dialog(window);
-            }
+            let distro = match &kind {
+                Pick::WslFolder(distro) => Some(distro.clone()),
+                _ => None,
+            };
+            self.window.file_dialog.show(
+                self.window.handle.as_deref(),
+                move |owner| {
+                    let mut dialog = dialog.set_parent(owner);
+                    if let Some(distro) = distro {
+                        dialog = dialog.set_directory(winc_editor::wsl::distro_root(&distro));
+                    }
+                    match mode {
+                        PickMode::OpenFile => dialog.pick_file(),
+                        PickMode::OpenFolder => dialog.pick_folder(),
+                        PickMode::SaveFile => dialog.set_file_name(&name).save_file(),
+                    }
+                },
+                move |path| {
+                    let _ = proxy.send_event(UserEvent::Picked(kind, path));
+                },
+            )
         }
 
         #[cfg(not(any(unix, windows)))]
         {
             let _ = (kind, name, dir, proxy);
             self.flash(t!("workspace-drop-to-open"));
+            false
         }
     }
 
@@ -380,9 +383,9 @@ impl App {
     /// 没有桌面门户时给出替代方法。
     #[cfg(all(unix, not(target_os = "macos")))]
     pub(in crate::app) fn pick_failed(&mut self, kind: Pick, error: Option<&str>) {
-        self.window.file_dialog = None;
-        // 选目录时系统的面板不可用：在应用内的面板中选（见 `App::browse_local_folders`）。
-        if error.is_none() && kind.chooses_folder() {
+        // 选目录、打开文件或项目时系统的面板不可用：在应用内的面板中选（见
+        // `App::browse_local_folders`）。
+        if error.is_none() && (kind.chooses_folder() || kind.opens_file()) {
             self.browse_local_folders(kind);
             return;
         }
@@ -396,46 +399,26 @@ impl App {
         );
     }
 
-    /// 处理系统面板的选择结果：`path` 为选中的路径，用户取消时为 `None`。
+    /// 处理系统面板或应用内目录选择的结果：`path` 为选中的路径，用户取消时为 `None`。
     pub(in crate::app) fn on_picked(&mut self, kind: Pick, path: Option<PathBuf>) {
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            self.window.file_dialog = None;
-        }
-        // Windows 上在界面线程兜底恢复窗口可用态和前台焦点（含取消关闭弹窗的情形）。
-        #[cfg(windows)]
-        if let Some(window) = self.window.handle.as_deref() {
-            crate::windows::restore_after_file_dialog(window);
-        }
-        // 关闭时等待另存为完成。保存成功后继续处理其余文档，取消或失败时停止关闭。
-        let continuation = match kind {
-            Pick::SaveAs(_) => self.closing.continuation.take(),
-            Pick::Open
-            | Pick::OpenFolder
-            | Pick::FolderOf(_)
-            | Pick::WslFolder(_)
-            | Pick::WorktreeFolder
-            | Pick::AddFolder
-            | Pick::BackgroundImage
-            | Pick::KeyFile
-            | Pick::RemoteServer(_)
-            | Pick::Download(_)
-            | Pick::SaveProject
-            | Pick::ProjectIcon
-            | Pick::OpenProject
-            | Pick::ExportSettings
-            | Pick::ImportTheme
-            | Pick::PluginFolder
-            | Pick::DevelopmentPluginFolder
-            | Pick::PluginArchive
-            | Pick::ImportSettings
-            | Pick::ImportKeymapFile
-            | Pick::PluginInputFile { .. }
-            | Pick::PluginInputFolder { .. }
-            | Pick::PluginInputSaveFile { .. } => None,
+        // 关闭只等待队首文档的另存为，其他文档的结果不能消费这次关闭。
+        let continuation = if let Pick::SaveAs(id) = &kind {
+            if let Some(prompt) = &self.closing.continuation
+                && prompt.dirty.first().is_none_or(|(doc, _)| doc != id)
+            {
+                return;
+            }
+            self.closing.continuation.take()
+        } else {
+            None
         };
 
-        let Some(path) = path else { return };
+        let Some(path) = path else {
+            if let Some(prompt) = continuation {
+                self.cancel_save_as(prompt);
+            }
+            return;
+        };
 
         match kind {
             Pick::Open => self.open_picked_file(&path),
@@ -463,10 +446,14 @@ impl App {
                 PickField::Setting(setting) => self.plugin_setting_picked(*setting, path),
             },
             Pick::SaveAs(id) => {
-                if self.save_picked(id, path)
-                    && let Some(prompt) = continuation
-                {
-                    self.save_then_close(prompt);
+                if self.editable_page(id) {
+                    self.save_page(id, Some(path), continuation);
+                } else if self.save_picked(id, path) {
+                    if let Some(prompt) = continuation {
+                        self.save_then_close(prompt);
+                    }
+                } else if let Some(prompt) = continuation {
+                    self.cancel_save_as(prompt);
                 }
             }
         }

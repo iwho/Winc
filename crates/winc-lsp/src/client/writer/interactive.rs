@@ -11,8 +11,11 @@ pub(super) fn encode(out: &mut String, id: RequestId, uri: &str, request: &Inter
         Q::Format(options) if options.range.is_some() => "textDocument/rangeFormatting",
         Q::Format(_) => "textDocument/formatting",
         Q::Symbols => "textDocument/documentSymbol",
+        Q::Folding => "textDocument/foldingRange",
         Q::PrepareRename(_) => "textDocument/prepareRename",
         Q::Highlights(_) => "textDocument/documentHighlight",
+        Q::SelectionRanges(_) => "textDocument/selectionRange",
+        Q::LinkedEditing(_) => "textDocument/linkedEditingRange",
         Q::Rename { .. } => "textDocument/rename",
         Q::Actions { .. } => "textDocument/codeAction",
         Q::Signature(_) => "textDocument/signatureHelp",
@@ -22,12 +25,18 @@ pub(super) fn encode(out: &mut String, id: RequestId, uri: &str, request: &Inter
         Q::InlayHints(_) => "textDocument/inlayHint",
         Q::Diagnostics(_) => "textDocument/diagnostic",
         Q::PrepareTypeHierarchy(_) => "textDocument/prepareTypeHierarchy",
+        Q::PrepareCallHierarchy(_) => "textDocument/prepareCallHierarchy",
+        Q::Calls { incoming, item } => {
+            let method = if *incoming {
+                "callHierarchy/incomingCalls"
+            } else {
+                "callHierarchy/outgoingCalls"
+            };
+            hierarchy(out, id, method, &item.original);
+            return;
+        }
         Q::TypeHierarchySupertypes(item) => {
-            let _ = write!(
-                out,
-                r#"{{"jsonrpc":"2.0","id":{id},"method":"typeHierarchy/supertypes","params":{{"item":{}}}}}"#,
-                item.original
-            );
+            hierarchy(out, id, "typeHierarchy/supertypes", &item.original);
             return;
         }
         Q::WorkspaceSymbols(query) => {
@@ -116,8 +125,17 @@ pub(super) fn encode(out: &mut String, id: RequestId, uri: &str, request: &Inter
                 range(out, span);
             }
         }
-        Q::PrepareRename(pos) | Q::Highlights(pos) | Q::PrepareTypeHierarchy(pos) => {
-            named_position(out, *pos)
+        Q::PrepareRename(pos)
+        | Q::Highlights(pos)
+        | Q::LinkedEditing(pos)
+        | Q::PrepareCallHierarchy(pos)
+        | Q::PrepareTypeHierarchy(pos) => named_position(out, *pos),
+        Q::SelectionRanges(positions) => {
+            for (i, pos) in positions.iter().enumerate() {
+                out.push_str(if i == 0 { r#","positions":["# } else { "," });
+                position(out, *pos);
+            }
+            out.push(']');
         }
         Q::Rename {
             position: pos,
@@ -130,6 +148,8 @@ pub(super) fn encode(out: &mut String, id: RequestId, uri: &str, request: &Inter
         Q::Actions {
             range: span,
             diagnostics,
+            only,
+            automatic,
         } => {
             out.push_str(r#","range":"#);
             range(out, *span);
@@ -148,7 +168,12 @@ pub(super) fn encode(out: &mut String, id: RequestId, uri: &str, request: &Inter
                 }
                 if let Some(code) = &item.code {
                     out.push_str(r#","code":"#);
-                    json::string(out, code);
+                    match code {
+                        crate::DiagnosticCode::Number(number) => {
+                            let _ = write!(out, "{number}");
+                        }
+                        crate::DiagnosticCode::String(text) => json::string(out, text),
+                    }
                 }
                 if let Some(severity) = item.severity {
                     use crate::Severity::*;
@@ -172,9 +197,20 @@ pub(super) fn encode(out: &mut String, id: RequestId, uri: &str, request: &Inter
                     }
                     out.push(']');
                 }
+                if let Some(data) = &item.data {
+                    out.push_str(r#","data":"#);
+                    out.push_str(data);
+                }
                 out.push('}');
             }
-            out.push_str("]}");
+            out.push(']');
+            if let Some(kind) = only {
+                out.push_str(r#","only":["#);
+                json::string(out, kind);
+                out.push(']');
+            }
+            let trigger = if *automatic { 2 } else { 1 };
+            let _ = write!(out, r#","triggerKind":{trigger}}}"#);
         }
         Q::Signature(query) => {
             named_position(out, query.position);
@@ -247,6 +283,13 @@ pub(super) fn edit_reply(out: &mut String, id: ServerRequestId, result: Result<(
         json::string(out, &reason);
     }
     out.push_str("}}");
+}
+
+fn hierarchy(out: &mut String, id: RequestId, method: &str, item: &str) {
+    let _ = write!(
+        out,
+        r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{{"item":{item}}}}}"#
+    );
 }
 
 #[cfg(test)]

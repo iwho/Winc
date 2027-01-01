@@ -5,7 +5,7 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use winc_core::text::{CellRule, Gaps, MAX_CONTROL_CELLS, RowX, SUB};
+use winc_core::text::{BidiParagraph, CellRule, Gaps, MAX_CONTROL_CELLS, RowX, SUB};
 
 use crate::LargeText;
 use crate::document::content::Content;
@@ -97,89 +97,125 @@ pub(crate) fn wrapped_lines(
     rule: CellRule,
     limits: Limits<'_>,
 ) -> WrapRows {
-    wrapped_lines_with(text, lines, width, rule, limits, false, None)
+    wrapped_lines_with(text, lines, width, rule, limits, None, None)
 }
 
 fn wrapped_lines_with(
     text: &impl Lines,
-    lines: std::ops::Range<usize>,
+    lines: Range<usize>,
     width: usize,
     rule: CellRule,
     limits: Limits<'_>,
-    index_truncated: bool,
+    mut preview: Option<usize>,
     cancel: Option<&AtomicBool>,
 ) -> WrapRows {
     let mut rows = WrapRows::default();
-    if lines.start >= text.line_count() {
+    if lines.is_empty() || lines.start >= text.line_count() || preview == Some(0) {
         return rows;
     }
-    text.visit_lines(lines.start, limits.cap(), |line, _, content| {
-        if line >= lines.end || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+    // 预排只启动一次顺序读取。按剩余显示行逐行收紧断行上限，多读一个字符辨别截断。
+    let budget = |remaining: usize| {
+        remaining
+            .saturating_mul(width.max(1))
+            .saturating_mul(2)
+            .clamp(MAX_LINE_CHARS, PREVIEW_MAX_CHARS)
+    };
+    let cap = limits
+        .cap()
+        .min(preview.map_or(usize::MAX, |n| (budget(n) + 1) * 4));
+    text.visit_lines(lines.start, cap, |line, _, content| {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return ControlFlow::Break(());
         }
-        let limit = limits.of(line);
-        let gaps = limits.gaps(line);
-        // 普通字符占的显示列数不超过它的 UTF-8 字节数（Tab 与按标签显示的控制字符除外），
-        // 按上界可容纳的行无需逐字符测量。
-        let tabs = content.bytes().filter(|&b| b == b'\t').count();
-        let control_extra = if rule.controls {
-            // C0/DEL（1 字节）最多多占 `MAX_CONTROL_CELLS - 1` 列，C1（首字节 0xC2，2 字节）
-            // 最多多占 1 列，统一按 `MAX_CONTROL_CELLS - 1` 计上界。
-            let controls = content
-                .bytes()
-                .filter(|&b| (b < 0x20 && b != b'\t') || b == 0x7f || b == 0xc2)
-                .count();
-            controls * (MAX_CONTROL_CELLS - 1)
-        } else {
-            0
-        };
-        let cells = content.len()
-            + tabs * rule.tab_width.saturating_sub(1)
-            + control_extra
-            + gaps.before(usize::MAX);
-        if cells <= width {
-            return ControlFlow::Continue(());
+        let count = rows.wrap_line(line, content, (width, rule), limits, preview.map(budget));
+        if let Some(left) = &mut preview {
+            *left = left.saturating_sub(count);
         }
-        // 有内联提示的行不超过 `MAX_LINE_CHARS` 个字符，按整行的字符表断开。
+        if line + 1 == lines.end || preview == Some(0) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    rows
+}
+
+impl WrapRows {
+    /// 记录一行的断点索引，返回实际占用的显示行数。
+    fn wrap_line(
+        &mut self,
+        line: usize,
+        content: &str,
+        (width, rule): (usize, CellRule),
+        limits: Limits<'_>,
+        preview: Option<usize>,
+    ) -> usize {
+        let limit = limits.of(line);
+        let full = limit == usize::MAX;
+        let limit = preview.map_or(limit, |cap| cap.min(limit));
+        let gaps = limits.gaps(line, rule.advance);
+        if content.len() <= width {
+            // 普通字符占的显示列数不超过它的 UTF-8 字节数（Tab 与按标签显示的控制字符除外），
+            // 按上界可容纳的行无需逐字符测量。
+            let tabs = content.bytes().filter(|&b| b == b'\t').count();
+            let control_extra = if rule.controls {
+                // C0/DEL（1 字节）最多多占 `MAX_CONTROL_CELLS - 1` 列，C1（首字节 0xC2，2 字节）
+                // 最多多占 1 列，统一按 `MAX_CONTROL_CELLS - 1` 计上界。
+                let controls = content
+                    .bytes()
+                    .filter(|&b| (b < 0x20 && b != b'\t') || b == 0x7f || b == 0xc2)
+                    .count();
+                controls * (MAX_CONTROL_CELLS - 1)
+            } else {
+                0
+            };
+            let cells = content.len()
+                + tabs * rule.tab_width.saturating_sub(1)
+                + control_extra
+                + gaps.before(usize::MAX)
+                + gaps.spacing_units().div_ceil(SUB);
+            if cells <= width {
+                return 1;
+            }
+        }
+        // 有内联提示或自动间距的行不超过 `MAX_LINE_CHARS` 个字符，按整行的字符表断开。
         if !gaps.is_empty() {
             let chars: Vec<char> = content.chars().take(limit).collect();
             let count = wrap::breaks_gapped(&chars, width, rule, gaps).rows();
             if count > 1 {
-                rows.extra.push((line, count - 1));
+                self.extra.push((line, count - 1));
             }
-            return ControlFlow::Continue(());
+            return count;
         }
         // 只统计段数并记录行内索引需要的断点，不为整行建立字符表和全部断点。
-        let whole = limit == usize::MAX;
-        let text = match whole {
-            true => content,
-            false => {
-                (content.char_indices().nth(limit)).map_or(content, |(end, _)| &content[..end])
-            }
+        let text = if content.len() <= limit {
+            content
+        } else {
+            content
+                .char_indices()
+                .nth(limit)
+                .map_or(content, |(end, _)| &content[..end])
         };
-        let truncated = !whole && text.len() < content.len();
-        let record_long = whole || (index_truncated && truncated);
         let (mut count, mut stops) = (1, Vec::new());
         let indent = wrap::each_break(text, width, rule, |start| {
-            if record_long && count % ROW_STRIDE == 0 {
+            if full && count % ROW_STRIDE == 0 {
                 stops.push(start);
             }
             count += 1;
         });
         if count > 1 {
-            rows.extra.push((line, count - 1));
+            self.extra.push((line, count - 1));
         }
-        if (whole && count > ROW_STRIDE) || (index_truncated && truncated && count > 1) {
-            rows.long.push(LongRows {
+        if full && (count > ROW_STRIDE || (count > 1 && text.len() < content.len())) {
+            self.long.push(LongRows {
                 line,
                 len: text.chars().count(),
                 indent,
                 stops,
             });
         }
-        ControlFlow::Continue(())
-    });
-    rows
+        count
+    }
 }
 
 /// 后台断行的设置：结果只在文档仍按同一设置换行、版本与布局计数也未变时采用。
@@ -235,7 +271,7 @@ impl WrapSource {
     ) -> WrapRows {
         match self {
             Self::Large(text) => {
-                wrapped_lines_with(text, range, width, rule, WHOLE, false, Some(cancel))
+                wrapped_lines_with(text, range, width, rule, WHOLE, None, Some(cancel))
             }
             Self::Rope {
                 rope,
@@ -248,7 +284,7 @@ impl WrapSource {
                     whole: Some(whole),
                     inlays: Some(inlays),
                 };
-                wrapped_lines_with(rope, range, width, rule, limits, false, Some(cancel))
+                wrapped_lines_with(rope, range, width, rule, limits, None, Some(cancel))
             }
         }
     }
@@ -372,7 +408,7 @@ const WRAP_JOB_LINES: usize = 64;
 ///
 /// 预先断开在界面线程上进行，每 MB 文字约需 4 ms。短行时该行数足以覆盖两屏；
 /// 长行时通常一至两行即可填满所需的显示行。
-const PREVIEW_LINES: usize = 256;
+pub(crate) const PREVIEW_LINES: usize = 256;
 
 /// 主线程预断行单行最多扫描的字符数，避免超级长行（如数 MB 的 SQL INSERT）卡死界面主线程。
 const PREVIEW_MAX_CHARS: usize = 64 * 1024;
@@ -409,14 +445,39 @@ impl LineWindow {
         (range, self.breaks.indent_units(local))
     }
 
+    /// 按逻辑顺序计算段内范围的末尾坐标，计入缩进和内联提示。
+    fn end_units(
+        &self,
+        range: std::ops::Range<usize>,
+        indent: usize,
+        rule: CellRule,
+        gaps: Gaps<'_>,
+    ) -> usize {
+        let offset = self.col + range.start;
+        winc_core::text::Units { rule, gaps }.end_units(
+            self.chars[range].iter().copied(),
+            indent,
+            offset,
+        )
+    }
+
     /// 是否第 `part` 段为该行的最后一段。
     pub fn is_last(&self, part: usize) -> bool {
         self.ends && part + 1 >= self.part + self.breaks.rows()
     }
 }
 
-/// 行内窗口缓存的键：（行号，版本号，断行宽度，列宽规则，第一块，最后一块）。
-pub(crate) type WindowKey = (usize, u64, usize, CellRule, usize, usize);
+/// 行内窗口缓存的键：（行号，版本号，断行宽度，列宽规则，第一块，最后一块，索引的字符数）。
+///
+/// 预先断行时只索引长行的开头，与完整结果的字符数不同。没有行内索引的行，字符数为 0。
+pub(crate) type WindowKey = (usize, u64, usize, CellRule, usize, usize, usize);
+
+/// 软换行处的插入点也是下段起点。找指针下的字符或上下移动时，位置须留在目标段内。
+enum RowHit {
+    Boundary,
+    Character,
+    Vertical,
+}
 
 impl Document {
     /// 当前文档的全文断行是否改走后台任务（大文件或行数达到 [`WRAP_ASYNC_LINES`] 的 `Rope` 文档）。
@@ -520,7 +581,8 @@ impl Document {
     /// 为每个版本各启动一个任务会使多个任务同时读取整个文件。上一个任务完成
     /// （[`Document::finish_wrap`]）后，下一次调用按最新的设置和版本返回新的任务。
     pub fn take_wrap_job(&mut self) -> Option<WrapJob> {
-        if self.wrap_pending.is_some() {
+        // 间距改变会使全文断行失效。等索引就绪后只断一次，视口仍由 preview_wrap 先行排版。
+        if self.wrap_pending.is_some() || self.spacing_pending.is_some() {
             return None;
         }
         let key = self
@@ -564,6 +626,7 @@ impl Document {
             rule: result.key.rule,
             limit,
             extra: result.rows.extra,
+            parked_rows: None,
             long: result.rows.long,
             partial: false,
             revision: result.key.revision,
@@ -596,52 +659,32 @@ impl Document {
         let Some(key) = self.wrap_wanted else {
             return false;
         };
-        let same = |w: &Wrap| {
-            (w.width, w.rule, w.revision, w.epoch) == (key.width, key.rule, key.revision, key.epoch)
-        };
-        if self
-            .folds
-            .wrap()
-            .is_some_and(|w| (!w.partial && w.rule.advance == key.rule.advance) || same(w))
-        {
+        let same = |w: &Wrap| (w.width, w.rule, w.revision) == (key.width, key.rule, key.revision);
+        if self.folds.wrap().is_some_and(|w| {
+            w.epoch == key.epoch && ((!w.partial && w.rule.advance == key.rule.advance) || same(w))
+        }) {
             return false;
         }
-        let end = (first + PREVIEW_LINES).min(self.text.line_count());
-        let mut preview = WrapRows::default();
-        let mut shown = 0;
-        for line in first..end {
-            if shown >= rows {
-                break;
-            }
-            let remaining = rows.saturating_sub(shown).max(1);
-            let cap = remaining
-                .saturating_mul(key.width.max(1))
-                .saturating_mul(2)
-                .clamp(4096, PREVIEW_MAX_CHARS);
-            let line_limit = self.wrap_limit_of(line);
-            let limits = Limits {
-                base: cap.min(line_limit),
-                whole: None,
-                inlays: Some(&self.inlays),
-            };
-            let part = wrapped_lines_with(
-                &self.text,
-                line..line + 1,
-                key.width,
-                key.rule,
-                limits,
-                line_limit == usize::MAX,
-                None,
-            );
-            shown += 1 + part.extra.first().map_or(0, |&(_, extra)| extra);
-            preview.extra.extend(part.extra);
-            preview.long.extend(part.long);
-        }
+        let limits = Limits {
+            base: self.wrap_limit(),
+            whole: Some(&self.whole),
+            inlays: Some(&self.inlays),
+        };
+        let preview = wrapped_lines_with(
+            &self.text,
+            first..first + PREVIEW_LINES,
+            key.width,
+            key.rule,
+            limits,
+            Some(rows),
+            None,
+        );
         self.folds.install_wrap(Wrap {
             width: key.width,
             rule: key.rule,
             limit: self.wrap_limit(),
             extra: preview.extra,
+            parked_rows: None,
             long: preview.long,
             partial: true,
             revision: key.revision,
@@ -667,7 +710,11 @@ impl Document {
         parts: std::ops::Range<usize>,
     ) -> Option<Arc<LineWindow>> {
         let wrap = self.folds.wrap().filter(|w| w.revision == self.revision)?;
-        if self.wrap_limit_of(line) != usize::MAX || !wrap.breaks_line(line) {
+        // 虚拟宽度只在短行中出现，按整行的提示和间距断开，不能复用只按原文建立的窗口。
+        if self.wrap_limit_of(line) != usize::MAX
+            || !wrap.breaks_line(line)
+            || !self.inlay_gaps(line).is_empty()
+        {
             return None;
         }
         let long = wrap.long_rows(line);
@@ -675,7 +722,8 @@ impl Document {
         let blocks = stops.len();
         let last = (parts.end.max(parts.start + 1) - 1) / ROW_STRIDE;
         let (first, last) = ((parts.start / ROW_STRIDE).min(blocks), last.min(blocks));
-        let key = (line, self.revision, wrap.width, wrap.rule, first, last);
+        let len = long.map_or(0, |l| l.len);
+        let key = (line, self.revision, wrap.width, wrap.rule, first, last, len);
         let mut cache = self
             .windows
             .lock()
@@ -824,13 +872,6 @@ impl Document {
         }
     }
 
-    /// 第 `line` 行是否为有行内索引的长行（见 [`Document::line_window`]）。
-    pub fn is_long_line(&self, line: usize) -> bool {
-        (self.folds.wrap())
-            .filter(|w| w.revision == self.revision)
-            .is_some_and(|w| w.long_rows(line).is_some())
-    }
-
     /// 返回第 `line` 行占用的显示行数。
     pub fn rows_of(&self, line: usize) -> usize {
         self.folds.rows_of(line)
@@ -866,31 +907,66 @@ impl Document {
         let rule = self
             .cell_rule(tab_width)
             .with_advance(winc_core::text::Advance::GRID);
-        let units = RowX::segment(
-            &window.chars[range.start..end],
-            indent,
-            rule,
-            self.inlay_gaps(line),
-            window.col + range.start,
-        )
-        .end();
+        let units = self.wrapped_x(line, &window, range, end, indent, rule);
         let last = self.row_count().saturating_sub(1);
         let row = (self.folds.row_of(line) + part)
             .saturating_add_signed(delta)
             .min(last);
-        Some(self.row_hit(row, units, rule, false))
+        let row = self
+            .folds
+            .skip_ghost_row(row as isize, delta)
+            .clamp(0, last as isize) as usize;
+        Some(self.row_hit(row, units, rule, RowHit::Vertical))
     }
 
     /// 返回字符在显示行内的定点位置，长行只读取所在窗口。
     pub fn x_in_row_units(&self, line: usize, col: usize, tab_width: usize) -> usize {
         if self.rows_of(line) == 1 {
-            return self.col_to_x(line, col, tab_width);
+            return self
+                .visual_row(line, tab_width)
+                .map_or_else(|| self.col_to_x(line, col, tab_width), |row| row.x_of(col));
         }
         let part = self.part_of(line, col);
         let window = self.window_at(line, part);
         let (range, indent) = window.row(part);
         let end = col.saturating_sub(window.col).clamp(range.start, range.end);
-        self.row_units(line, &window, range.start..end, indent, tab_width)
+        self.wrapped_x(line, &window, range, end, indent, self.cell_rule(tab_width))
+    }
+
+    /// 普通行窗口在显示上限处截断时 `ends` 仍为真。此时和绘制一样使用逻辑顺序。
+    fn bidi_paragraph(
+        &self,
+        line: usize,
+        window: &LineWindow,
+        gaps: Gaps<'_>,
+    ) -> Option<BidiParagraph> {
+        if !self.has_non_ascii_text()
+            || !gaps.is_empty()
+            || window.col != 0
+            || !window.ends
+            || (window.chars.len() >= MAX_LINE_CHARS && self.text.line_len(line) > MAX_LINE_CHARS)
+        {
+            return None;
+        }
+        BidiParagraph::new(&window.chars)
+    }
+
+    /// 双向文本的光标位置取决于整段方向，不能只测量前缀。
+    fn wrapped_x(
+        &self,
+        line: usize,
+        window: &LineWindow,
+        range: std::ops::Range<usize>,
+        end: usize,
+        indent: usize,
+        rule: CellRule,
+    ) -> usize {
+        let gaps = self.inlay_gaps(line);
+        if let Some(para) = self.bidi_paragraph(line, window, gaps) {
+            let col = end - range.start;
+            return para.row(&window.chars, range, indent, rule).x_of(col);
+        }
+        window.end_units(range.start..end, indent, rule, gaps)
     }
 
     /// 返回位置 `pos`（字符偏移）所在的显示行号（从 0 起）。
@@ -899,45 +975,45 @@ impl Document {
         self.folds.row_of(line) + self.part_of(line, col)
     }
 
-    /// 返回第 `row` 个显示行中距行首 `cell` 个显示列处的位置（字符偏移）；
-    /// 落在一个字符中间时取较近的一侧。
-    ///
-    /// 不是该行最后一段时，结果最多取到该段最后一个字符之前，否则光标会绘制在下一段的开头。
-    pub fn pos_in_row(&self, row: usize, cell: usize, tab_width: usize) -> usize {
-        self.row_hit(
-            row,
-            cell * SUB,
-            self.cell_rule(tab_width)
-                .with_advance(winc_core::text::Advance::GRID),
-            false,
-        )
-    }
-
-    /// 返回显示行内距离定点位置最近的光标位置。
+    /// 返回显示行内距离定点位置最近的光标位置，软换行的段尾和下一段开头是同一位置。
     pub fn pos_in_row_x(&self, row: usize, x: usize, tab_width: usize) -> usize {
-        self.row_hit(row, x, self.cell_rule(tab_width), false)
+        self.row_hit(row, x, self.cell_rule(tab_width), RowHit::Boundary)
     }
 
     /// 返回显示行内覆盖定点位置的字符位置。
     pub fn pos_under_x(&self, row: usize, x: usize, tab_width: usize) -> usize {
-        self.row_hit(row, x, self.cell_rule(tab_width), true)
+        self.row_hit(row, x, self.cell_rule(tab_width), RowHit::Character)
     }
 
-    fn row_hit(&self, row: usize, x: usize, rule: CellRule, under: bool) -> usize {
+    fn row_hit(&self, row: usize, x: usize, rule: CellRule, hit: RowHit) -> usize {
+        if self
+            .folds
+            .ghost_rows()
+            .is_some_and(|range| range.contains(&row))
+        {
+            if let Some(ghost) = self.ghost() {
+                return ghost.at;
+            }
+            if let Some(shown) = self.edit_suggestion() {
+                return self.text.line_start(shown.anchor) + self.text.line_len(shown.anchor);
+            }
+        }
         let (line, part) = self.line_and_part(row);
         let window = self.window_at(line, part);
         let (range, indent) = window.row(part);
-        let last = window.is_last(part);
         let gaps = self.inlay_gaps(line);
         let offset = window.col + range.start;
-        let layout = RowX::segment(&window.chars[range.clone()], indent, rule, gaps, offset);
+        let layout = if let Some(para) = self.bidi_paragraph(line, &window, gaps) {
+            para.row(&window.chars, range.clone(), indent, rule)
+        } else {
+            RowX::segment(&window.chars[range.clone()], indent, rule, gaps, offset)
+        };
         let mut col = range.start
-            + if under {
-                layout.col_under(x)
-            } else {
-                layout.segment_col(x, gaps, offset)
+            + match hit {
+                RowHit::Character => layout.col_under(x),
+                RowHit::Boundary | RowHit::Vertical => layout.segment_col(x, gaps, offset),
             };
-        if !last {
+        if !matches!(hit, RowHit::Boundary) && !window.is_last(part) {
             col = col.min(range.end.saturating_sub(1)).max(range.start);
         }
         let pos = self.text.line_col_to_pos(line, window.col + col);
@@ -946,7 +1022,7 @@ impl Document {
 
     /// 将段内定点位置换算为行号和整行内的定点位置，供列选择使用。
     ///
-    /// 与 [`Self::pos_in_row`] 不同，行的最后一段中超出行尾的列予以保留。
+    /// 与 [`Self::pos_in_row_x`] 不同，行的最后一段中超出行尾的列予以保留。
     pub fn column_in_row_units(&self, row: usize, x: usize, tab_width: usize) -> (usize, usize) {
         let (line, col) = self
             .text
@@ -958,7 +1034,12 @@ impl Document {
             return (line, at);
         }
         let (range, indent) = window.row(part);
-        let end = self.row_units(line, &window, range, indent, tab_width);
+        let end = window.end_units(
+            range,
+            indent,
+            self.cell_rule(tab_width),
+            self.inlay_gaps(line),
+        );
         (line, at + x.saturating_sub(end))
     }
 
@@ -973,31 +1054,23 @@ impl Document {
         let goal = self
             .goal_cell
             .unwrap_or_else(|| self.x_in_row_units(line, col, tab_width));
-        let row = self.folds.row_of(line) as isize + part as isize + delta;
+        let row = self.folds.skip_ghost_row(
+            self.folds.row_of(line) as isize + part as isize + delta,
+            delta,
+        );
         if row < 0 {
             return Some((0, goal));
         }
         if row as usize >= self.row_count() {
             return Some((self.text.end_pos(), goal));
         }
-        Some((self.pos_in_row_x(row as usize, goal, tab_width), goal))
-    }
-
-    /// 返回段内指定范围的末尾定点位置，包含缩进和内联提示。
-    fn row_units(
-        &self,
-        line: usize,
-        window: &LineWindow,
-        chars: std::ops::Range<usize>,
-        indent: usize,
-        tab_width: usize,
-    ) -> usize {
-        let offset = window.col + chars.start;
-        let layout = winc_core::text::Units {
-            rule: self.cell_rule(tab_width),
-            gaps: self.inlay_gaps(line),
-        };
-        layout.end_units(window.chars[chars].iter().copied(), indent, offset)
+        let pos = self.row_hit(
+            row as usize,
+            goal,
+            self.cell_rule(tab_width),
+            RowHit::Vertical,
+        );
+        Some((pos, goal))
     }
 
     /// 返回自动换行时「行首」「行尾」命令（`end` 为 `true` 时是行尾）的目标位置（字符偏移）。
@@ -1051,6 +1124,72 @@ mod tests {
     }
 
     #[test]
+    fn soft_wrap_click_reaches_the_break_while_up_stays_on_the_target_row() {
+        let mut doc = Document::from_text(DocumentId(1), "http://example");
+        doc.ensure_wrap(Some(9), 4);
+        assert_eq!(doc.pos_in_row_x(0, 8 * SUB, 4), 7);
+        assert_eq!(doc.pos_in_row_x(1, 0, 4), 7);
+        assert_eq!(doc.pos_under_x(0, 8 * SUB, 4), 6);
+        doc.execute(crate::Command::DocEnd { extend: false }, 10, 4);
+        doc.execute(crate::Command::MoveUp { extend: false }, 10, 4);
+        assert_eq!(doc.selection.head, 6);
+    }
+
+    #[test]
+    fn markdown_spacing_wraps_only_between_visible_neighbors() {
+        let mut doc = Document::from_text(DocumentId(1), "A中A\n中 AI 文\n`中AI文` [中AI文](link)");
+        doc.set_language("notes.md");
+        assert!(doc.sync_markdown_spacing(true).is_none());
+        assert!(doc.inlay_gaps(1).is_empty() && doc.inlay_gaps(2).is_empty());
+
+        // 汉字宽 102 时刚好占满四格；加一个定点单位后，最后一个 A 换行且段首无间距。
+        doc.set_advance(winc_core::text::Advance::measured(102., 64., 1.));
+        doc.ensure_wrap(Some(4), 4);
+        assert_eq!(doc.rows_of(0), 1);
+        assert_eq!(doc.x_in_row_units(0, 3, 4), 4 * SUB);
+        doc.set_advance(winc_core::text::Advance::measured(103., 64., 1.));
+        doc.show_whole_lines(true);
+        assert_eq!(doc.rows_of(0), 2);
+        assert_eq!(doc.x_in_row_units(0, 3, 4), SUB);
+        assert_eq!(doc.pos_in_row_x(1, SUB / 2 + 1, 4), 3);
+
+        // 在文首粘贴整行触发后台解析，原文换行位置跟着行号移动。其间再打开代码围栏，
+        // 先返回的旧结果不能重新排版已经变成代码的正文。
+        doc.show_whole_lines(false);
+        let paste = format!("<!--{}-->\n", "x".repeat(64 * 1024));
+        doc.execute(crate::Command::Insert(paste), 10, 4);
+        let stale = doc.sync_markdown_spacing(true).unwrap();
+        doc.ensure_wrap(Some(4), 4);
+        assert!(doc.inlay_gaps(0).is_empty());
+        assert_eq!(doc.rows_of(1), 2);
+        doc.execute(crate::Command::Insert("```\n".into()), 10, 4);
+        assert!(doc.sync_markdown_spacing(true).is_none());
+        stale();
+        let latest = doc.sync_markdown_spacing(true).unwrap();
+        assert!(doc.inlay_gaps(1).is_empty());
+        latest();
+        assert!(doc.sync_markdown_spacing(true).is_none());
+        doc.ensure_wrap(Some(4), 4);
+        assert!(doc.inlay_gaps(2).is_empty());
+        assert_eq!(doc.rows_of(2), 1);
+    }
+
+    #[test]
+    fn truncated_bidi_line_keeps_logical_hit_targets_with_and_without_wrap() {
+        let body = "س".repeat(MAX_LINE_CHARS + 1);
+        let mut doc = Document::from_text(DocumentId(1), &body);
+        doc.ensure_wrap(Some(40), 4);
+        // 被截断的行按原文顺序显示，点第一格不能把光标放到本段末尾。
+        assert_eq!(doc.pos_under_x(0, SUB / 2, 4), 0);
+        assert_eq!(doc.x_in_row_units(0, 1, 4), SUB);
+        doc.ensure_wrap(None, 4);
+        doc.show_whole_line(0);
+        assert!(doc.visual_row(0, 4).is_none());
+        assert_eq!(doc.col_under(0, SUB / 2, 4), 0);
+        assert_eq!(doc.col_to_x(0, MAX_LINE_CHARS, 4), MAX_LINE_CHARS * SUB);
+    }
+
+    #[test]
     fn wrap_job_cancels_when_width_changes() {
         let line = "x".repeat(200);
         let body = format!("{line}\n").repeat(200);
@@ -1077,9 +1216,10 @@ mod tests {
 
     #[test]
     fn preview_wrap_caps_super_long_line_and_keeps_unwrapped_lines_single_row() {
-        let long_line = "a".repeat(200_000);
-        let tail = format!("{}\n", "c".repeat(400)).repeat(160);
-        let body = format!("{long_line}\n{tail}");
+        // 四字节字符恰好填满预排读取上限时，也要识别出截断并建立行内索引。
+        let long_line = "🦀".repeat(50_000);
+        let tail = format!("{}\n", "c".repeat(400)).repeat(5);
+        let body = format!("{long_line}\n{}\n{tail}", "a".repeat(6000));
         let (mut doc, dir) = large_doc("wrap-preview-cap", &body);
 
         doc.ensure_wrap(Some(40), 4);
@@ -1090,18 +1230,27 @@ mod tests {
             .wrap()
             .and_then(|w| w.long_rows(0))
             .expect("truncated super-long line should record LongRows");
-        assert!(long.len <= PREVIEW_MAX_CHARS);
-        assert!(long.len < 200_000);
+        assert!(long.len < 50_000);
 
         let window = doc.line_window(0, 0..1).expect("bounded window");
         assert!(window.chars.len() <= long.len);
 
         // 视口外尚未预断行的长行保持单行显示，即使版本号变化也不返回多段断点。
-        assert_eq!(doc.rows_of(150), 1);
-        assert_eq!(doc.line_breaks(150).rows(), 1);
+        assert_eq!(doc.rows_of(5), 1);
+        assert_eq!(doc.line_breaks(5).rows(), 1);
         doc.revision += 1;
-        assert_eq!(doc.rows_of(150), 1);
-        assert_eq!(doc.line_breaks(150).rows(), 1);
+        assert_eq!(doc.rows_of(5), 1);
+        assert_eq!(doc.line_breaks(5).rows(), 1);
+
+        // 未超过着色上限的行不使用行内窗口，预排段数必须与正文一致。
+        doc.ensure_wrap(Some(40), 4);
+        assert!(doc.preview_wrap(1, 30));
+        assert_eq!(doc.rows_of(1), doc.line_breaks(1).rows());
+
+        // 顺序预排按显示行而非逻辑行停止，下一行不得被提前折叠。
+        doc.ensure_wrap(Some(50), 4);
+        assert!(doc.preview_wrap(2, 16));
+        assert_eq!((doc.rows_of(2), doc.rows_of(3), doc.rows_of(4)), (8, 8, 1));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

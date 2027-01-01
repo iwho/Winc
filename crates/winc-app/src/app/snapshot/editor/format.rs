@@ -54,6 +54,49 @@ fn use_reindent(app: &mut App, dir: &Path) {
 }
 
 #[test]
+fn helix_formats_disjoint_lines_in_one_undo_step() {
+    use winc_core::Selection;
+
+    let dir = format_folder("format-helix");
+    let path = dir.join("src/main.rs");
+    let original = "a0\na1\na2";
+    std::fs::write(&path, original).unwrap();
+    std::fs::create_dir_all(dir.join(".winc")).unwrap();
+    std::fs::write(
+        dir.join(".winc/config.json"),
+        r#"{"format":{"onSave":true}}"#,
+    )
+    .unwrap();
+    let mut app = app_with(&dir, false);
+    app.open_path(&path);
+    app.config
+        .format_commands
+        .insert("rust".to_owned(), "sed p".to_owned());
+    app.config.vim_enabled = Some(true);
+    app.config.vim_helix = Some(true);
+    app.vim_apply_config();
+    let points = vec![Selection::point(0), Selection::point(6)];
+    app.editor
+        .active_mut()
+        .unwrap()
+        .set_selections(points.clone(), 1);
+    assert!(app.vim_press(winc_vim::Key::char('=')));
+    let id = app.editor.active().unwrap().id;
+    app.format_then_save(id);
+    app.wait_formatting();
+    app.wait_for_save(id);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "a0\na0\na1\na2\na2"
+    );
+    assert_eq!(text(&app), "a0\na0\na1\na2\na2");
+    assert!(app.vim_press(winc_vim::Key::char('u')));
+    assert_eq!(text(&app), original);
+    assert_eq!(app.editor.active().unwrap().selections(), (points, 1));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn edits_made_while_formatting_win() {
     let dir = format_folder("format-stale");
     let mut app = app_with(&dir, false);
@@ -76,6 +119,72 @@ fn edits_made_while_formatting_win() {
         app.status.message.as_deref(),
         Some("文件在格式化期间被修改，未应用结果")
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unsaved_text_is_not_replaced_by_a_command_that_reads_the_disk() {
+    let dir = format_folder("format-disk");
+    let mut app = app_with(&dir, false);
+    app.open_path(&dir.join("src/main.rs"));
+    let on_disk = || std::fs::read_to_string(dir.join("src/main.rs")).unwrap();
+    let saved = on_disk();
+    app.config.format_commands.insert(
+        "rust".to_owned(),
+        r"sed 's/^  \([^ ]\)/    \1/' {file}".to_owned(),
+    );
+    app.select(0, 0);
+    app.run(Command::Insert("// x\n".into()));
+    let formatted = "// x\nfn main() {\n    run();\n    stop();\n}\n";
+
+    // 工具读到的是未保存的内容，原文件不变。
+    app.format_active();
+    app.wait_formatting();
+    assert_eq!(text(&app), formatted);
+    assert_eq!(on_disk(), saved);
+
+    // 保存时格式化同样处理未保存的内容。
+    app.config.format_on_save = Some(true);
+    app.select(0, 0);
+    app.run(Command::Insert("// y\n  // z\n".into()));
+    app.save_active();
+    app.wait_formatting();
+    assert_eq!(on_disk(), format!("// y\n    // z\n{formatted}"));
+    assert_eq!(std::fs::read_dir(dir.join("src")).unwrap().count(), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn commands_reading_the_file_may_rewrite_it_or_only_report() {
+    let dir = format_folder("format-rewrite");
+    let mut app = app_with(&dir, false);
+    app.open_path(&dir.join("src/main.rs"));
+    let on_disk = || std::fs::read_to_string(dir.join("src/main.rs")).unwrap();
+    let saved = on_disk();
+    // 只改写两格缩进的行，改好之后只打印处理情况。
+    let body = r#"[ -n "$1" ] || exit 0
+sed 's/^  \([^ ]\)/    \1/' "$1" > "$1.new"
+if cmp -s "$1" "$1.new"; then rm "$1.new"; else mv "$1.new" "$1"; fi
+echo 'Formatted 1 file in 0.01 seconds.'"#;
+    let tool = fake_tool(&dir.join("bin"), "rewrite", body);
+    warm_up(&tool);
+    let command = format!("'{}' {{file}}", tool.display());
+    app.config
+        .format_commands
+        .insert("rust".to_owned(), command);
+    let formatted = "fn main() {\n    run();\n    stop();\n}\n";
+
+    // 有无未保存修改，原文件都不被工具改写。
+    for round in 0..2 {
+        app.format_active();
+        app.wait_formatting();
+        assert_eq!(text(&app), formatted, "第 {round} 轮");
+        assert_eq!(on_disk(), saved, "第 {round} 轮");
+    }
+    assert_eq!(app.status.message.as_deref(), Some("格式正确，无需更改"));
+    assert_eq!(std::fs::read_dir(dir.join("src")).unwrap().count(), 1);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

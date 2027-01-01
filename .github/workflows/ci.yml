@@ -1,7 +1,8 @@
 # Build checks: rustfmt, and clippy (warnings fail), the tests, and the documentation build
-# (warnings fail) on macOS, Linux, and Windows, for pull requests into `main` or `dev` and for every
-# push to `main` or `dev`. Pull requests that change only documentation or repository templates skip
-# the builds.
+# (warnings fail) on macOS, Linux, and Windows, for pull requests into `main` or `dev` and for
+# every push to `main` or `dev`. Pull requests that change no Rust crates skip the builds; pull
+# requests that change a subset of crates check and test only the changed crates and their reverse
+# dependencies, while pushes to `main` or `dev` always build and test the whole workspace.
 #
 # `main` is Krabo's daily mainline; `dev` remains covered for compatibility with upstream mirror and
 # legacy branches.
@@ -18,11 +19,11 @@
 # "CI" collects the results. It is the check to require in the branch rules, because skipped jobs
 # do not report the names that a rule expects.
 #
-# macOS jobs run on GitHub's runner. A maintainer can move the macOS lint and tests of a pull
-# request to an Avrea runner by adding the label "ci: macOS runner", for when GitHub's macOS runners
-# are backed up; adding or removing a label starts the checks again, so the change takes effect at
-# once. The runner is named here rather than in a repository variable: pull requests from forks
-# receive no variables.
+# macOS tests run on GitHub's runner (`lint (macOS)` cross-checks on Ubuntu with
+# macos-cross-action). A maintainer can move the macOS tests of a pull request to an Avrea runner
+# by adding the label "ci: macOS runner", for when GitHub's macOS runners are backed up; adding or
+# removing a label starts the checks again, so the change takes effect at once. The runner is named
+# here rather than in a repository variable: pull requests from forks receive no variables.
 #
 # Other labels also start a run, since a trigger cannot filter by label name. Such a run takes its
 # own concurrency group, so it does not cancel the checks in progress, and all its jobs are skipped.
@@ -65,9 +66,13 @@ jobs:
       || github.event.label.name == 'ci: macOS runner'
     runs-on: ubuntu-24.04
     outputs:
+      format: ${{ steps.diff.outputs.format }}
       code: ${{ steps.diff.outputs.code }}
+      packages: ${{ steps.diff.outputs.packages }}
+      linux_packages: ${{ steps.diff.outputs.linux_packages }}
+      pty: ${{ steps.diff.outputs.pty }}
       remote: ${{ steps.diff.outputs.remote }}
-      # The runner for the macOS lint and tests; see the top of this file.
+      # The runner for the macOS tests; see the top of this file.
       macos: >-
         ${{ contains(github.event.pull_request.labels.*.name, 'ci: macOS runner')
         && 'avrea-macos-26-8-vcpu' || 'macos-26' }}
@@ -76,35 +81,179 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Any change outside the paths listed below counts as code. Pushes to `main` or `dev` and
-      # manual runs always build, so that the cache stays current. "remote" marks a pull request
-      # that changes how the client reaches a remote host or the server it starts there.
+      # Compute affected workspace crates and reverse dependencies from Cargo.toml manifests.
+      # Pushes to `main` or `dev` and manual runs always build the full workspace so that caches stay current.
       - name: Changed files
         id: diff
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
-            echo "remote=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          remote="$(git diff --name-only "${BASE}...${HEAD}" -- \
-            crates/winc-backend/src/remote.rs crates/winc-backend/src/remote/ crates/winc-server/ \
-            .github/workflows/ci.yml)"
-          echo "remote=$([[ -n "${remote}" ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-          code="$(git diff --name-only "${BASE}...${HEAD}" -- . \
-            ':!*.md' ':!LICENSE' ':!NOTICE' ':!.github/ISSUE_TEMPLATE/' \
-            ':!.github/workflows/pull-requests.yml' ':!.github/workflows/pull-request-checks.yml' \
-            ':!.github/scripts/')"
-          echo "code=$([[ -n "${code}" ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          python3 - <<'PY'
+          import os, pathlib, re, subprocess
+          try:
+              import tomllib
+          except ModuleNotFoundError:
+              tomllib = None
+
+          out_path = os.environ["GITHUB_OUTPUT"]
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+
+          def emit(**kv):
+              with open(out_path, "a", encoding="utf-8") as f:
+                  for k, v in kv.items():
+                      f.write(f"{k}={v}\n")
+
+          if os.environ.get("GITHUB_EVENT_NAME") != "pull_request":
+              emit(
+                  format="true",
+                  code="true",
+                  packages="--workspace",
+                  linux_packages="true",
+                  pty="true",
+                  remote="false",
+              )
+              raise SystemExit(0)
+
+          base, head = os.environ["BASE"], os.environ["HEAD"]
+          changed = [
+              line for line in subprocess.check_output(
+                  ["git", "diff", "-z", "--name-only", f"{base}...{head}"], text=True
+              ).split("\0") if line
+          ]
+
+          manifests = sorted(pathlib.Path("crates").glob("*/Cargo.toml")) + [
+              pathlib.Path("xtask/Cargo.toml")
+          ]
+          dir_to_pkg = {}
+          raw_deps = {}
+          for mf in manifests:
+              text = mf.read_text(encoding="utf-8")
+              if tomllib is not None:
+                  data = tomllib.loads(text)
+                  name = data["package"]["name"]
+                  deps = set()
+                  tables = [data] + list(data.get("target", {}).values())
+                  for tbl in tables:
+                      for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                          for key, spec in tbl.get(section, {}).items():
+                              deps.add(spec.get("package", key) if isinstance(spec, dict) else key)
+              else:
+                  m = re.search(r'(?m)^\s*name\s*=\s*"([a-z0-9-]+)"', text)
+                  assert m, f"missing package name in {mf}"
+                  name = m.group(1)
+                  deps = {
+                      line.split("#", 1)[0].split("=", 1)[0].split(".", 1)[0].strip()
+                      for line in text.splitlines()
+                      if not line.lstrip().startswith(("#", "[")) and "=" in line
+                  }
+              assert re.fullmatch(r"[a-z0-9-]+", name), f"unexpected package name: {name}"
+              dir_to_pkg[mf.parent.as_posix()] = name
+              raw_deps[name] = deps
+
+          all_pkgs = set(dir_to_pkg.values())
+          rev_deps = {name: set() for name in all_pkgs}
+          for pkg, deps in raw_deps.items():
+              for dep in deps & all_pkgs:
+                  if dep != pkg:
+                      rev_deps[dep].add(pkg)
+
+          GLOBAL_FILES = {
+              "Cargo.toml",
+              "Cargo.lock",
+              "rust-toolchain.toml",
+              "clippy.toml",
+              ".gitattributes",
+              ".github/workflows/ci.yml",
+          }
+          NON_CODE_FILES = {"LICENSE", "NOTICE", ".gitignore"}
+          NON_CODE_PREFIXES = (".github/", "release/", ".winc/")
+
+          all_workspace = False
+          fmt_only = False
+          remote = False
+          seed = set()
+
+          for path in changed:
+              if (
+                  path in {"crates/winc-backend/src/remote.rs", ".github/workflows/ci.yml"}
+                  or path.startswith(("crates/winc-backend/src/remote/", "crates/winc-server/"))
+              ):
+                  remote = True
+
+              if path in GLOBAL_FILES or path.startswith(".cargo/"):
+                  all_workspace = True
+                  continue
+              if path == "rustfmt.toml":
+                  fmt_only = True
+                  continue
+              if path == "VERSION":
+                  seed.add("winc-version")
+                  continue
+              if path == "release/windows/installer.nsi":
+                  seed.add("xtask")
+                  continue
+              if path == "release/windows/conpty.ps1":
+                  seed.add("winc-pty")
+                  continue
+
+              matched = False
+              for pkg_dir, pkg_name in dir_to_pkg.items():
+                  if path.startswith(f"{pkg_dir}/"):
+                      seed.add(pkg_name)
+                      matched = True
+                      break
+              if matched:
+                  continue
+
+              if path in NON_CODE_FILES or path.endswith(".md") or path.startswith(NON_CODE_PREFIXES):
+                  continue
+
+              # Fail-safe: any unrecognized top-level path triggers a full workspace check.
+              all_workspace = True
+
+          if all_workspace:
+              affected = set(all_pkgs)
+          else:
+              affected = set(seed)
+              queue = list(seed)
+              while queue:
+                  cur = queue.pop()
+                  for nxt in rev_deps.get(cur, ()):
+                      if nxt not in affected:
+                          affected.add(nxt)
+                          queue.append(nxt)
+
+          has_code = bool(affected)
+          if not has_code:
+              pkg_args = ""
+          elif all_workspace or len(affected) == len(all_pkgs):
+              pkg_args = "--workspace"
+          else:
+              pkg_args = " ".join(f"-p {name}" for name in sorted(affected))
+
+          linux_pkgs = bool(affected & {"winc-app", "winc-preview", "winc-pty"})
+          pty = "winc-pty" in affected
+
+          emit(
+              format="true" if (has_code or fmt_only) else "false",
+              code="true" if has_code else "false",
+              packages=pkg_args,
+              linux_packages="true" if linux_pkgs else "false",
+              pty="true" if pty else "false",
+              remote="true" if remote else "false",
+          )
+          if summary_path:
+              label = pkg_args if has_code else ("(format only)" if fmt_only else "(skipped — no Rust changes)")
+              with open(summary_path, "a", encoding="utf-8") as f:
+                  f.write(f"Checked targets: `{label}`\n")
+          PY
 
   # Formatting is the same on every platform, so it is checked once, on Linux.
   format:
     name: Format
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.format == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -127,7 +276,8 @@ jobs:
       matrix:
         include:
           - name: macOS
-            os: ${{ needs.changes.outputs.macos }}
+            os: ubuntu-24.04
+            target: aarch64-apple-darwin
           - name: Linux
             os: ubuntu-24.04
           - name: Windows
@@ -144,15 +294,37 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install
 
+      - name: Install cross target
+        if: matrix.target != ''
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Restore macOS SDK cache
+        if: matrix.target != ''
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/macos-cross-sdk-cache
+          key: macos-cross-sdk-a4c4c3e8
+
+      - name: Setup macOS cross toolchain
+        if: matrix.target != ''
+        uses: ShintoKosei/macos-cross-action/actions/setup@a4c4c3e84a9d6df1bd506a610ba6386792dfc956 # v1.2.0
+        with:
+          accept-apple-sdk-license: "true"
+          deployment-target: "11.0"
+          install-codesign-shim: "false"
+          sdk-cache-dir: ${{ runner.temp }}/macos-cross-sdk-cache
+          work-dir: ${{ runner.temp }}/macos-cross
+
       - uses: Swatinem/rust-cache@v2
         with:
+          key: ${{ matrix.name }}
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy ${{ needs.changes.outputs.packages }} ${{ matrix.target && format('--target {0}', matrix.target) || '' }} --all-targets --locked -- -D warnings
 
       - name: Docs
-        run: cargo doc --workspace --no-deps --locked
+        run: cargo doc ${{ needs.changes.outputs.packages }} ${{ matrix.target && format('--target {0}', matrix.target) || '' }} --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
 
@@ -195,12 +367,12 @@ jobs:
       # mirror at times serves it at about 100 kB/s, which held this step for ten minutes. With the
       # files restored, nothing is downloaded.
       - name: Runner image version
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && needs.changes.outputs.linux_packages == 'true'
         id: image
         run: echo "version=${ImageVersion}" >> "$GITHUB_OUTPUT"
 
       - name: Restore Linux packages
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && needs.changes.outputs.linux_packages == 'true'
         id: packages
         uses: actions/cache@v6
         with:
@@ -213,7 +385,7 @@ jobs:
       # that no longer install (they are missing a dependency, say) are replaced by a fresh
       # download.
       - name: Install Linux packages
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && needs.changes.outputs.linux_packages == 'true'
         env:
           RESTORED: ${{ steps.packages.outputs.cache-hit }}
           PACKAGES: zsh fish fonts-dejavu-core fonts-noto-cjk poppler-utils
@@ -232,12 +404,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends ${PACKAGES}
 
       - name: Test
-        run: cargo test --workspace --locked --no-fail-fast
+        run: cargo test ${{ needs.changes.outputs.packages }} --locked --no-fail-fast
 
       # The step above runs on the system's ConPTY; this one repeats the end-to-end tests on the
       # version the installers ship. The files are removed so the build cache never holds them.
       - name: Test the bundled console host
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && needs.changes.outputs.pty == 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -287,7 +459,7 @@ jobs:
               Remove-ItemProperty $settings -Name DefaultShell -ErrorAction SilentlyContinue
             }
             Write-Host "::group::Login shell: $name"
-            cargo test --workspace --test windows_host --locked -- --ignored
+            cargo test ${{ needs.changes.outputs.packages }} --test windows_host --locked -- --ignored
             if ($LASTEXITCODE -ne 0) {
               $failed += $name
               # What reached the host: a partial upload is left as winc-server.exe.<pid>.

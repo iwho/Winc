@@ -14,9 +14,9 @@ use crate::field::TextField;
 pub(crate) const TAB_STANDARD: f32 = 120.0;
 /// 标签最宽宽度（逻辑像素）：名字再长也不超过它。
 pub(crate) const TAB_MAX: f32 = 220.0;
-/// 标签多、面板窄时一起变窄，最窄多少：还看得见两三个字和关闭按钮。名字本来就更短的标签保持
-/// 原宽。
-pub(crate) const TAB_SQUEEZED: f32 = 72.0;
+/// 标签多、面板窄时一起变窄，最窄多少：保证标签名（含拆分图标与关闭按钮）仍清晰可读，不再截成单字。
+/// 名字本来就更短的标签保持原宽。
+pub(crate) const TAB_SQUEEZED: f32 = 96.0;
 /// 横向标签之间的间距（逻辑像素）。
 pub(crate) const TAB_GAP: f32 = 4.0;
 /// 竖向终端条目之间的间距（逻辑像素）。
@@ -34,6 +34,8 @@ pub(crate) struct Ghost {
     pub at: usize,
     /// 标签上的文字。
     pub label: String,
+    /// 关闭前的图标与状态点。
+    pub icon: super::TabIcon,
     /// 收起前沿排列方向的长度（逻辑像素）。
     pub size: f32,
     /// 关掉时是否是正在看的标签。
@@ -229,11 +231,22 @@ impl App {
             return;
         }
         let ids: Vec<u16> = self.terminal.tabs.iter().map(|t| t.id).collect();
+        let all_panes: Vec<u16> = self
+            .terminal
+            .tabs
+            .iter()
+            .flat_map(super::TermTab::panes)
+            .map(|pane| pane.id)
+            .collect();
+        // 拆分的标签切换焦点或关闭单个分屏时，前台 `tab.id` 会换成另一个窗格的编号；
+        // 按标签内全部窗格编号判断是否为新建标签，避免切换分屏焦点时误触发标签展开动画。
         let new: Vec<u16> = match &self.terminal.strip.known {
-            Some(known) => ids
+            Some(known) => self
+                .terminal
+                .tabs
                 .iter()
-                .filter(|id| !known.contains(id))
-                .copied()
+                .filter(|tab| !tab.panes().any(|pane| known.contains(&pane.id)))
+                .map(|tab| tab.id)
                 .collect(),
             None => Vec::new(),
         };
@@ -245,7 +258,7 @@ impl App {
         let strip = &mut self.terminal.strip;
         strip.opening.retain(|(id, _)| ids.contains(id));
         strip.slides.retain(|s| ids.contains(&s.0));
-        strip.known = Some(ids);
+        strip.known = Some(all_panes);
     }
 
     /// 关闭第 `index` 个标签前记录动画：在原位淡出、收起，后续标签沿排列方向补位。
@@ -262,8 +275,9 @@ impl App {
             return;
         };
         let clock = fade.then(TAB_SLIDE);
+        let icon = self.terminal.tabs[index].tab_icon(self, self.terminal_group_right());
         let t = &mut self.terminal;
-        let label = t.tabs[index].label().to_owned();
+        let label = t.tabs[index].tab_label().into_owned();
         for ghost in &mut t.strip.closing {
             if ghost.at > index {
                 ghost.at -= 1;
@@ -272,6 +286,7 @@ impl App {
         t.strip.closing.push(Ghost {
             at: index,
             label,
+            icon,
             size,
             active: index == t.active,
             fade,

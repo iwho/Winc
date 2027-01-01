@@ -2,17 +2,23 @@
 //!
 //! 服务器经 `client/registerCapability` 登记 `workspace/didChangeWatchedFiles` 的模式。系统通知
 //! （经由 `notify` crate）在监视线程合并 [`SETTLE`] 后，按文件此刻是否存在判定变化类型，再按模式
-//! 和监视类型筛选，合成一条通知交给写入线程。
+//! 和监视类型筛选，合成一条通知交给写入线程。服务器在远端主机上时，通知来自那台主机（见
+//! [`RemoteFiles`]），其余相同。
+
+mod remote;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use globset::{GlobBuilder, GlobMatcher};
 use notify::event::{EventKind, ModifyKind};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
+
+pub use remote::{RemoteChange, RemoteFiles, RemoteReport, RemoteWatch};
 
 use super::{Input, Sender, Shared, lock};
 use crate::json::{self, Value};
@@ -23,10 +29,45 @@ use crate::json::{self, Value};
 /// 变化越晚。
 const SETTLE: Duration = Duration::from_millis(100);
 
+/// 等待远端监视发出开始信号的最长时间（5 秒）。
+///
+/// 避免远端连接停滞或超大目录遍历长期阻塞 `client/registerCapability` 应答；超时后仍保留尚未
+/// 失败的远端监视，待其启动完成后继续报告变化。
+const REMOTE_START_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 远端监视启动等待与停机唤醒的共享状态。
+#[derive(Default)]
+struct RemoteWait {
+    stopped: bool,
+    epoch: u64,
+    pending: usize,
+}
+
+/// 远端监视启动完成或提前结束时递减等待计数并标记启动结束。
+struct StartGuard {
+    wait: Arc<(Mutex<RemoteWait>, Condvar)>,
+    epoch: u64,
+    done: Arc<AtomicBool>,
+}
+
+impl Drop for StartGuard {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
+        let mut state = lock(&self.wait.0);
+        if state.epoch == self.epoch && state.pending > 0 {
+            state.pending -= 1;
+            if state.pending == 0 {
+                self.wait.1.notify_all();
+            }
+        }
+    }
+}
+
 /// `WatchKind` 中新建、修改、删除的位，取值依据 LSP 规范。
 const CREATE: u8 = 1;
 const CHANGE: u8 = 2;
 const DELETE: u8 = 4;
+const ALL_KINDS: u8 = CREATE | CHANGE | DELETE;
 
 /// 报告给服务器的变化类型，取值依据 LSP 规范的 `FileChangeType`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,11 +88,79 @@ impl Change {
     }
 }
 
+/// 监视路径保留主机上的写法；仅 Windows 另存忽略大小写的比较键。
+///
+/// 比较仍由 `Path` 按段进行，避免把同名开头的相邻目录当成子目录。登记的目录和每条变化都只
+/// 转换一次，匹配多个模式时复用。
+#[derive(Debug, Clone)]
+struct WatchPath {
+    original: PathBuf,
+    folded: Option<PathBuf>,
+}
+
+impl WatchPath {
+    fn new(path: PathBuf, windows: bool) -> Self {
+        let folded = windows.then(|| Self::windows_key(&path));
+        Self {
+            original: path,
+            folded,
+        }
+    }
+
+    /// 按单个字符转大写，避免词尾 Σ 的上下文规则，也不把一个字符展开成多个字符。
+    /// 例如 `İ` 和 `i` 后接组合点仍是两个不同的名字。
+    fn windows_key(path: &Path) -> PathBuf {
+        let Some(text) = path.to_str().filter(|text| !text.is_ascii()) else {
+            return path.as_os_str().to_ascii_uppercase().into();
+        };
+        let mut key = String::with_capacity(text.len());
+        for c in text.chars() {
+            let mut upper = c.to_uppercase();
+            key.push(match (upper.next(), upper.next()) {
+                (Some(one), None) => one,
+                _ => c,
+            });
+        }
+        key.into()
+    }
+
+    fn key(&self) -> &Path {
+        self.folded.as_deref().unwrap_or(&self.original)
+    }
+
+    fn starts_with(&self, base: &Self) -> bool {
+        self.key().starts_with(base.key())
+    }
+
+    /// 保留相对路径的原始写法。前缀大小写不一致时按段跳过，转换大小写可能改变字节数。
+    fn strip_prefix(&self, base: &Self) -> Option<&Path> {
+        if let Ok(relative) = self.original.strip_prefix(&base.original) {
+            return Some(relative);
+        }
+        if self.folded.is_none() || !self.starts_with(base) {
+            return None;
+        }
+        let mut parts = self.original.components();
+        for _ in &base.original {
+            parts.next()?;
+        }
+        Some(parts.as_path())
+    }
+}
+
+impl PartialEq for WatchPath {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for WatchPath {}
+
 /// 一条监视模式：起点目录、相对于起点的 glob 和要报告的变化类型。
 #[derive(Clone)]
 struct Rule {
     /// 起点目录。
-    base: PathBuf,
+    base: WatchPath,
     /// 相对于起点、以 `/` 分隔的路径要匹配的 glob。
     glob: GlobMatcher,
     /// glob 是否涉及起点以下的子目录。
@@ -62,26 +171,30 @@ struct Rule {
 
 impl Rule {
     /// 解码一个 `FileSystemWatcher`。字符串模式不是绝对路径时以服务器根目录 `root` 为起点。
-    fn parse(watcher: Value<'_>, root: &Path) -> Option<Rule> {
-        let kinds = (watcher.field("kind").and_then(Value::number::<u8>))
-            .unwrap_or(CREATE | CHANGE | DELETE);
+    /// `remote` 为服务器所在的远端主机，本机时为 `None`。
+    fn parse(watcher: Value<'_>, root: &Path, remote: Option<&dyn RemoteFiles>) -> Option<Rule> {
+        let kinds = (watcher.field("kind").and_then(Value::number::<u8>)).unwrap_or(ALL_KINDS);
         let pattern = watcher.field("globPattern")?;
         let (base, glob) = match pattern.string() {
-            Some(text) => split(&text, root),
+            Some(text) => split(&text, root, remote),
             None => {
                 let uri = pattern.field("baseUri")?;
                 let uri = uri.string().or_else(|| uri.field("uri")?.string())?;
-                (crate::file_path(&uri)?, pattern.field("pattern")?.text()?)
+                (
+                    remote::path(remote, &uri)?,
+                    pattern.field("pattern")?.text()?,
+                )
             }
         };
+        let windows = remote::windows(remote);
         let matcher = GlobBuilder::new(&glob)
             .literal_separator(true)
-            .case_insensitive(cfg!(windows))
+            .case_insensitive(windows)
             .build()
             .ok()?
             .compile_matcher();
         Some(Rule {
-            base,
+            base: WatchPath::new(base, windows),
             recursive: glob.contains('/') || glob.contains("**"),
             glob: matcher,
             kinds,
@@ -89,24 +202,33 @@ impl Rule {
     }
 
     /// `path` 是否落在起点以下且与 glob 匹配。
-    fn matches(&self, path: &Path) -> bool {
-        let Ok(relative) = path.strip_prefix(&self.base) else {
+    fn matches(&self, path: &WatchPath) -> bool {
+        let Some(relative) = path.strip_prefix(&self.base) else {
             return false;
         };
-        let parts: Vec<_> = relative.iter().map(|part| part.to_string_lossy()).collect();
-        !parts.is_empty() && self.glob.is_match(parts.join("/"))
+        !relative.as_os_str().is_empty() && self.glob.is_match(relative)
     }
 }
 
 /// 把字符串模式拆成起点目录和其余的 glob。
 ///
 /// 相对模式以 `root` 为起点。绝对模式取不含通配符的前几段为起点，至少留最后一段作 glob。
-fn split(pattern: &str, root: &Path) -> (PathBuf, String) {
-    let pattern = match cfg!(windows) {
+fn split(pattern: &str, root: &Path, remote: Option<&dyn RemoteFiles>) -> (PathBuf, String) {
+    let windows = remote::windows(remote);
+    let mut pattern = match windows {
         true => pattern.replace('\\', "/"),
         false => pattern.to_owned(),
     };
-    if !Path::new(&pattern).is_absolute() {
+    // 远端路径中盘符是第一段。
+    if remote.is_some() && windows && pattern.get(1..3) == Some(":/") {
+        pattern[..1].make_ascii_uppercase();
+        pattern.insert(0, '/');
+    }
+    let absolute = match remote {
+        None => Path::new(&pattern).is_absolute(),
+        Some(_) => pattern.starts_with('/'),
+    };
+    if !absolute {
         return (root.to_path_buf(), pattern);
     }
     let parts: Vec<&str> = pattern.split('/').collect();
@@ -122,15 +244,18 @@ fn split(pattern: &str, root: &Path) -> (PathBuf, String) {
     (PathBuf::from(base), parts[literal..].join("/"))
 }
 
-/// 一个受系统监视的目录。
+/// 本机和远端按相同的目录与递归范围复用监视。
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Watched {
-    /// 模式中写的目录。
-    base: PathBuf,
-    /// 解析符号链接后的真实路径，与 `base` 相同时为 `None`。系统按真实路径报告变化。
-    real: Option<PathBuf>,
-    /// 是否连同子目录一起监视。
+struct Target {
+    base: WatchPath,
     recursive: bool,
+}
+
+/// 一个受系统监视的目录。
+struct Watched {
+    target: Target,
+    /// 解析符号链接后的真实路径，与模式中的目录相同时为 `None`。系统按真实路径报告变化。
+    real: Option<PathBuf>,
 }
 
 /// 各登记的模式和据此监视的目录，供读取线程与监视线程共用。
@@ -145,22 +270,31 @@ struct Rules {
 impl Rules {
     /// 把系统报告的真实路径换回模式中写的路径。
     fn local(&self, path: PathBuf) -> PathBuf {
+        #[cfg(target_os = "macos")]
         for watched in &self.watched {
+            let base = &watched.target.base.original;
             if let Some(real) = &watched.real
-                && !path.starts_with(&watched.base)
+                && !path.starts_with(base)
                 && let Ok(rest) = path.strip_prefix(real)
             {
-                return watched.base.join(rest);
+                return base.join(rest);
             }
         }
         path
     }
 
     /// 返回与 `path` 匹配的各模式要报告的 `WatchKind` 位之并。
-    fn kinds(&self, path: &Path) -> u8 {
-        (self.registered.iter().flat_map(|(_, rules)| rules))
-            .filter(|rule| rule.matches(path))
-            .fold(0, |kinds, rule| kinds | rule.kinds)
+    fn kinds(&self, path: &WatchPath) -> u8 {
+        let mut kinds = 0;
+        for rule in self.registered.iter().flat_map(|(_, rules)| rules) {
+            if rule.kinds & !kinds != 0 && rule.matches(path) {
+                kinds |= rule.kinds;
+                if kinds == ALL_KINDS {
+                    break;
+                }
+            }
+        }
+        kinds
     }
 }
 
@@ -168,22 +302,28 @@ impl Rules {
 ///
 /// 包含服务器根目录 `root` 的上级目录只监视这一层：递归监视会把根目录之外的整棵上级目录树都登记
 /// 到系统，有的系统按目录计数，会占满监视名额。
-fn plan(rules: &[(String, Vec<Rule>)], root: &Path) -> Vec<(PathBuf, bool)> {
-    let mut wanted: Vec<(PathBuf, bool)> = (rules.iter().flat_map(|(_, rules)| rules))
+fn plan(rules: &[(String, Vec<Rule>)], root: &WatchPath) -> Vec<Target> {
+    let mut wanted: Vec<_> = (rules.iter().flat_map(|(_, rules)| rules))
         .map(|rule| {
-            let above = root.starts_with(&rule.base) && rule.base != root;
-            (rule.base.clone(), rule.recursive && !above)
+            let above = root != &rule.base && root.starts_with(&rule.base);
+            Target {
+                base: rule.base.clone(),
+                recursive: rule.recursive && !above,
+            }
         })
         .collect();
     // 同一目录递归的排在前面，去重时保留它。
-    wanted.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-    wanted.dedup_by(|next, kept| next.0 == kept.0);
-    let covered = |(dir, _): &(PathBuf, bool), all: &[(PathBuf, bool)]| {
-        all.iter()
-            .any(|(other, recursive)| *recursive && other != dir && dir.starts_with(other))
-    };
-    let all = wanted.clone();
-    wanted.retain(|item| !covered(item, &all));
+    wanted.sort_by(|a, b| {
+        a.base
+            .key()
+            .cmp(b.base.key())
+            .then(b.recursive.cmp(&a.recursive))
+    });
+    // 按路径段排序后，递归目录覆盖的子目录连续，始终与最后保留的目录比较。
+    wanted.dedup_by(|next, kept| match kept.recursive {
+        true => next.base.starts_with(&kept.base),
+        false => next.base == kept.base,
+    });
     wanted
 }
 
@@ -209,6 +349,8 @@ fn real_path(_base: &Path) -> Option<PathBuf> {
 enum Work {
     /// 一条系统通知。
     Event(notify::Result<notify::Event>),
+    /// 远端主机报告的一项变化。
+    Remote(RemoteChange),
     /// 按当前登记的模式调整监视的目录，完成后把附带的应答交给写入线程。
     Rewatch(String),
     /// 停止监视并结束线程。
@@ -220,6 +362,8 @@ enum Work {
 pub(super) struct FileWatch {
     /// 服务器根目录，相对模式的起点。
     root: PathBuf,
+    /// 服务器所在的远端主机，本机时为 `None`。
+    remote: Option<Arc<dyn RemoteFiles>>,
     /// 登记的模式和正在监视的目录。
     rules: Arc<Mutex<Rules>>,
     /// 向写入线程提交应答和通知的通道。
@@ -228,17 +372,37 @@ pub(super) struct FileWatch {
     shared: Arc<Shared>,
     /// 向监视线程提交工作的通道，首次登记模式时创建。
     worker: Option<mpsc::Sender<Work>>,
+    /// 远端监视启动等待与停机通知，释放时立即唤醒阻塞中的 `adjust_remote`。
+    wait: Arc<(Mutex<RemoteWait>, Condvar)>,
 }
 
 impl FileWatch {
-    /// 为根目录为 `root` 的服务器准备监视，此时尚不监视任何目录。
-    pub(super) fn new(root: PathBuf, send: Sender<Input>, shared: Arc<Shared>) -> Self {
+    /// 服务器所在主机是否为 Windows。
+    pub(super) fn windows(&self) -> bool {
+        remote::windows(self.remote.as_deref())
+    }
+
+    /// 为服务器准备监视，此时尚不监视任何目录。`uri` 为服务器根目录的 URI，`root` 为本机上的
+    /// 根目录，服务器在远端主机 `remote` 上时改用 `uri` 中的路径。
+    pub(super) fn new(
+        root: PathBuf,
+        uri: &str,
+        remote: Option<Arc<dyn RemoteFiles>>,
+        send: Sender<Input>,
+        shared: Arc<Shared>,
+    ) -> Self {
+        let root = match remote.as_deref() {
+            Some(files) => remote::path(Some(files), uri).unwrap_or(root),
+            None => root,
+        };
         Self {
             root,
+            remote,
             rules: Arc::default(),
             send,
             shared,
             worker: None,
+            wait: Arc::default(),
         }
     }
 
@@ -261,7 +425,7 @@ impl FileWatch {
             let rules = watchers
                 .into_iter()
                 .flatten()
-                .filter_map(|watcher| Rule::parse(watcher, &self.root))
+                .filter_map(|watcher| Rule::parse(watcher, &self.root, self.remote.as_deref()))
                 .collect();
             added.push((id, rules));
         }
@@ -308,12 +472,15 @@ impl FileWatch {
     fn start(&self) -> Option<mpsc::Sender<Work>> {
         let (work, inbox) = mpsc::channel();
         let mut worker = Worker {
-            root: self.root.clone(),
+            root: WatchPath::new(self.root.clone(), self.windows()),
+            remote: self.remote.clone(),
             rules: Arc::clone(&self.rules),
             send: self.send.clone(),
             shared: Arc::clone(&self.shared),
             work: work.clone(),
+            wait: Arc::clone(&self.wait),
             watcher: None,
+            far: Vec::new(),
         };
         std::thread::Builder::new()
             .name("winc-lsp-files".into())
@@ -325,16 +492,34 @@ impl FileWatch {
 
 impl Drop for FileWatch {
     fn drop(&mut self) {
+        lock(&self.wait.0).stopped = true;
+        self.wait.1.notify_all();
         if let Some(worker) = &self.worker {
             let _ = worker.send(Work::Stop);
         }
     }
 }
 
+/// 远端主机上的一项活跃或启动中的目录监视。
+struct FarWatch {
+    target: Target,
+    watch: Box<dyn RemoteWatch>,
+    done: Arc<AtomicBool>,
+}
+
+impl FarWatch {
+    /// 监视仍在运行或尚未结束启动阶段时返回 `true`。
+    fn active(&self) -> bool {
+        self.watch.live() || !self.done.load(Ordering::Relaxed)
+    }
+}
+
 /// 监视线程的状态：系统监视器及合并变化所需的共享数据。
 struct Worker {
     /// 服务器根目录。
-    root: PathBuf,
+    root: WatchPath,
+    /// 服务器所在的远端主机，本机时为 `None`。
+    remote: Option<Arc<dyn RemoteFiles>>,
     /// 登记的模式和正在监视的目录。
     rules: Arc<Mutex<Rules>>,
     /// 向写入线程提交应答和通知的通道。
@@ -343,8 +528,12 @@ struct Worker {
     shared: Arc<Shared>,
     /// 本线程的工作通道，交给系统监视器投递通知。
     work: mpsc::Sender<Work>,
+    /// 远端监视启动等待与停机唤醒。
+    wait: Arc<(Mutex<RemoteWait>, Condvar)>,
     /// 系统监视器，有要监视的目录时才创建。
     watcher: Option<RecommendedWatcher>,
+    /// 远端主机上监视的目录及是否递归，与各自的监视和启动状态。
+    far: Vec<FarWatch>,
 }
 
 impl Worker {
@@ -354,8 +543,11 @@ impl Worker {
             let mut batch = Batch::default();
             match first {
                 Work::Event(event) => batch.add(event),
+                Work::Remote(change) => batch.add_remote(change),
                 Work::Rewatch(reply) => {
-                    self.rewatch(reply);
+                    if !self.rewatch(reply) {
+                        return;
+                    }
                     continue;
                 }
                 Work::Stop => return,
@@ -364,7 +556,12 @@ impl Worker {
             loop {
                 match inbox.recv_timeout(until.saturating_duration_since(Instant::now())) {
                     Ok(Work::Event(event)) => batch.add(event),
-                    Ok(Work::Rewatch(reply)) => self.rewatch(reply),
+                    Ok(Work::Remote(change)) => batch.add_remote(change),
+                    Ok(Work::Rewatch(reply)) => {
+                        if !self.rewatch(reply) {
+                            return;
+                        }
+                    }
                     Ok(Work::Stop) | Err(RecvTimeoutError::Disconnected) => return,
                     Err(RecvTimeoutError::Timeout) => break,
                 }
@@ -372,7 +569,7 @@ impl Worker {
             if batch.lost {
                 super::reader::warn(&self.shared, "Some file changes could not be reported");
             }
-            if let Some(message) = notification(&lock(&self.rules), batch)
+            if let Some(message) = notification(&self.rules, batch, self.remote.as_deref())
                 && self.send.send(Input::Watched(message)).is_err()
             {
                 return;
@@ -381,18 +578,25 @@ impl Worker {
     }
 
     /// 让系统监视跟上登记的模式：停止多余的目录，开始新增的目录；之后发出应答 `reply`。
-    fn rewatch(&mut self, reply: String) {
-        self.adjust();
+    /// 期间收到停机信号时返回 `false`，由调用方尽快退出并释放监视。
+    fn rewatch(&mut self, reply: String) -> bool {
+        if !self.adjust() {
+            return false;
+        }
         let _ = self.send.send(Input::Reply(reply));
+        true
     }
 
-    /// 停止多余的目录，开始新增的目录。
-    fn adjust(&mut self) {
+    /// 停止多余的目录，开始新增的目录；收到停机信号时返回 `false`。
+    fn adjust(&mut self) -> bool {
         let wanted = plan(&lock(&self.rules).registered, &self.root);
+        if let Some(remote) = self.remote.clone() {
+            return self.adjust_remote(remote.as_ref(), &wanted);
+        }
         if wanted.is_empty() {
             self.watcher = None;
             lock(&self.rules).watched.clear();
-            return;
+            return true;
         }
         if self.watcher.is_none() {
             let work = self.work.clone();
@@ -407,39 +611,101 @@ impl Worker {
             self.watcher = watcher.ok();
         }
         let Some(watcher) = &mut self.watcher else {
-            return;
+            return true;
         };
         let old = std::mem::take(&mut lock(&self.rules).watched);
         let mut kept = Vec::new();
         for watched in old {
-            if wanted.contains(&(watched.base.clone(), watched.recursive)) {
+            if wanted.contains(&watched.target) {
                 kept.push(watched);
             } else {
-                let _ = watcher.unwatch(watched.real.as_ref().unwrap_or(&watched.base));
+                let base = &watched.target.base.original;
+                let _ = watcher.unwatch(watched.real.as_ref().unwrap_or(base));
             }
         }
-        for (base, recursive) in wanted {
-            if kept
-                .iter()
-                .any(|w| w.base == base && w.recursive == recursive)
-            {
+        for target in wanted {
+            if kept.iter().any(|w| w.target == target) {
                 continue;
             }
-            let real = real_path(&base);
-            let mode = match recursive {
-                true => RecursiveMode::Recursive,
-                false => RecursiveMode::NonRecursive,
+            let base = &target.base.original;
+            let real = real_path(base);
+            let dir = real.as_ref().unwrap_or(base);
+            let watched = match target.recursive {
+                true => winc_watch::watch_tree(watcher, dir),
+                false => watcher.watch(dir, RecursiveMode::NonRecursive),
             };
             // 不存在的目录监视不了；之后再有登记变化时重试。
-            if watcher.watch(real.as_ref().unwrap_or(&base), mode).is_ok() {
-                kept.push(Watched {
-                    base,
-                    real,
-                    recursive,
-                });
+            if watched.is_ok() {
+                kept.push(Watched { target, real });
             }
         }
         lock(&self.rules).watched = kept;
+        true
+    }
+
+    /// 让远端主机 `remote` 上的监视跟上 `wanted`，在时限 [`REMOTE_START_TIMEOUT`] 内等待新增的
+    /// 目录开始监视或启动失败；期间收到停机信号时立即返回 `false`。
+    ///
+    /// 先开始新增的再停止多余的：启动要往返一次并遍历目录，期间原有的监视继续报告。没能开始或
+    /// 已经结束的监视丢弃，之后再有登记变化时重试；超时后仍在启动中的监视予以保留。
+    fn adjust_remote(&mut self, remote: &dyn RemoteFiles, wanted: &[Target]) -> bool {
+        self.far.retain(FarWatch::active);
+        let epoch = {
+            let mut state = lock(&self.wait.0);
+            if state.stopped {
+                return false;
+            }
+            state.epoch += 1;
+            state.pending = 0;
+            state.epoch
+        };
+        for item in wanted {
+            if self.far.iter().any(|kept| kept.target == *item) {
+                continue;
+            }
+            let done = Arc::new(AtomicBool::new(false));
+            {
+                let mut state = lock(&self.wait.0);
+                if state.stopped {
+                    return false;
+                }
+                state.pending += 1;
+            }
+            let work = self.work.clone();
+            let mut guard = Some(StartGuard {
+                wait: Arc::clone(&self.wait),
+                epoch,
+                done: Arc::clone(&done),
+            });
+            let report = Box::new(move |change| match change {
+                RemoteChange::Started => drop(guard.take()),
+                change => {
+                    let _ = work.send(Work::Remote(change));
+                }
+            });
+            if let Ok(watch) = remote.watch(&item.base.original, item.recursive, report) {
+                self.far.push(FarWatch {
+                    target: item.clone(),
+                    watch,
+                    done,
+                });
+            }
+        }
+        let (state, _) = self
+            .wait
+            .1
+            .wait_timeout_while(lock(&self.wait.0), REMOTE_START_TIMEOUT, |state| {
+                !state.stopped && state.pending > 0
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        let stopped = state.stopped;
+        drop(state);
+        if stopped {
+            return false;
+        }
+        self.far
+            .retain(|entry| wanted.contains(&entry.target) && entry.active());
+        true
     }
 }
 
@@ -462,13 +728,26 @@ impl Batch {
                 return;
             }
         };
-        let arrived = match event.kind {
-            EventKind::Access(_) => return,
-            EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_)) => true,
-            _ => false,
-        };
-        for path in event.paths {
-            *self.paths.entry(path).or_default() |= arrived;
+        if matches!(event.kind, EventKind::Access(_)) {
+            return;
+        }
+        // 同批内连续改名时，以最后一次改名的方向为准，普通修改保留先前的新建标记。
+        let rename = matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)));
+        for (index, path) in event.paths.into_iter().enumerate() {
+            let arrived = self.paths.entry(path).or_default();
+            *arrived = winc_watch::arrived(&event.kind, index) || (!rename && *arrived);
+        }
+    }
+
+    /// 记下远端主机报告的一项变化。
+    fn add_remote(&mut self, change: RemoteChange) {
+        match change {
+            RemoteChange::Started => {}
+            RemoteChange::Path { path, arrived } => {
+                // 远端同批消息无序，普通变化也可能来自改名前的路径。
+                *self.paths.entry(path).or_default() |= arrived;
+            }
+            RemoteChange::Lost => self.lost = true,
         }
     }
 }
@@ -476,23 +755,59 @@ impl Batch {
 /// 把一批变化编码为 `workspace/didChangeWatchedFiles` 通知；没有要报告的变化时返回 `None`。
 ///
 /// 文件此刻不存在记为删除；存在且其间新建或改名到这里的记为新建，其余记为修改。先按模式筛选再
-/// 读取文件信息：构建目录中大量不匹配的变化不必逐个访问磁盘。
-fn notification(rules: &Rules, batch: Batch) -> Option<String> {
-    let mut paths: Vec<_> = batch.paths.into_iter().collect();
-    paths.sort();
+/// 读取文件信息：构建目录中大量不匹配的变化不必逐个访问磁盘。远端主机 `remote` 上的文件一次
+/// 查询整批，查询期间不占用 `rules`，读取线程仍可登记。
+fn notification(
+    rules: &Mutex<Rules>,
+    batch: Batch,
+    remote: Option<&dyn RemoteFiles>,
+) -> Option<String> {
+    let windows = remote::windows(remote);
+    let mut paths: Vec<(WatchPath, bool, u8)> = {
+        let rules = lock(rules);
+        (batch.paths.into_iter())
+            .filter_map(|(path, arrived)| {
+                let path = WatchPath::new(rules.local(path), windows);
+                let kinds = rules.kinds(&path);
+                (kinds != 0).then_some((path, arrived, kinds))
+            })
+            .collect()
+    };
+    if paths.is_empty() {
+        return None;
+    }
+    // 多项监视可能以不同大小写报告同一文件。新建或改名到这里的路径优先，保留其原始写法。
+    paths.sort_unstable_by(|a, b| {
+        a.0.key()
+            .cmp(b.0.key())
+            .then(b.1.cmp(&a.1))
+            .then_with(|| a.0.original.cmp(&b.0.original))
+    });
+    let names = paths.iter().map(|(path, ..)| path.original.as_path());
+    let exist = match remote {
+        Some(remote) => remote.exist(&names.collect::<Vec<_>>()),
+        None => names
+            .map(|path| std::fs::symlink_metadata(path).is_ok())
+            .collect(),
+    };
     let mut out = String::new();
-    for (path, arrived) in paths {
-        let path = rules.local(path);
-        let kinds = rules.kinds(&path);
-        if kinds == 0 {
+    let mut created = None;
+    for (&(ref path, arrived, kinds), exists) in paths.iter().zip(exist) {
+        let change = match exists {
+            false => Change::Deleted,
+            true if arrived => {
+                created = Some(path);
+                Change::Created
+            }
+            // 只改大小写时，原路径仍能访问。已收到目标的通知就不再把原路径当成修改。
+            // 两条都标为新建时（如旧版远端的改名通知）无法判定方向，保留两个原始路径。
+            true if created == Some(path) => continue,
+            true => Change::Changed,
+        };
+        if kinds & change.kind() == 0 {
             continue;
         }
-        let change = match std::fs::symlink_metadata(&path) {
-            Err(_) => Change::Deleted,
-            Ok(_) if arrived => Change::Created,
-            Ok(_) => Change::Changed,
-        };
-        let Some(uri) = crate::file_uri(&path).filter(|_| kinds & change.kind() != 0) else {
+        let Some(uri) = remote::uri(remote, &path.original) else {
             continue;
         };
         out.push_str(if out.is_empty() { "" } else { "," });
@@ -507,6 +822,5 @@ fn notification(rules: &Rules, batch: Batch) -> Option<String> {
     })
 }
 
-// 测试中的路径按 Unix 写法。
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests;

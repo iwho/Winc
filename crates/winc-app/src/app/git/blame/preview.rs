@@ -5,13 +5,12 @@ use std::collections::VecDeque;
 
 use super::*;
 use winc_editor::git::{BlameFile, BlamePatch, BlamePreview};
-use winc_theme::BLAME_HOVER_DELAY;
 
 /// 行尾追溯标注上过滤点击/切行后微抖的最小移动距离（逻辑像素）。
 const BLAME_HOVER_MOVE: f32 = 4.0;
 
-/// 本帧画出的行尾追溯卡片，供指针命中测试使用。
-#[derive(Debug, Clone, Copy)]
+/// 本帧画出的行尾追溯卡片，供指针命中测试和右键菜单使用。
+#[derive(Debug, Clone)]
 pub(crate) struct BlameCardHit {
     /// 卡片所属的行。
     pub(crate) line: usize,
@@ -21,12 +20,21 @@ pub(crate) struct BlameCardHit {
     pub(crate) bridge: Rect,
     /// 卡片中的「查看提交」。
     pub(crate) open: Rect,
+    /// 卡片中可点击的网址链接。
+    pub(crate) links: Vec<(Rect, String)>,
+    /// 卡片显示的提交说明文本。
+    pub(crate) message: String,
 }
 
 impl BlameCardHit {
     /// (`x`, `y`) 是否在卡片或它与标注之间的空隙上。
     pub(crate) fn holds(&self, x: f32, y: f32) -> bool {
         self.card.contains(x, y) || self.bridge.contains(x, y)
+    }
+
+    /// 返回 (`x`, `y`) 处的链接地址。
+    pub(crate) fn link_at(&self, x: f32, y: f32) -> Option<&str> {
+        crate::app::hits::link_at(&self.links, x, y)
     }
 }
 
@@ -104,16 +112,11 @@ impl PreviewCache {
 
 impl App {
     fn inline_blame_preview_location(&self, line: usize) -> Option<(&Path, &str, &BlameFile, u32)> {
-        let doc = self.editor.active()?;
-        if !self.inline_blame_on(doc.id)
-            || self.hits.inline_blame?.1 != line
-            || doc.text().line_of(doc.selection.head) != line
-            || !doc.selection.is_empty()
-            || !doc.extra_selections().is_empty()
-        {
+        let (key, cursor_line) = self.active_inline_blame_key()?;
+        if cursor_line != line || self.hits.inline_blame?.1 != line {
             return None;
         }
-        let entry = self.git.blame.data.get(&BlameKey::Doc(doc.id))?;
+        let entry = self.git.blame.data.get(&key)?;
         let commit = entry
             .blame
             .commits
@@ -122,22 +125,19 @@ impl App {
         (!commit.uncommitted).then_some((&entry.source.root, &commit.oid, file, original))
     }
 
-    /// 鼠标在行尾追溯标注上移动：主动移入标注时立即开始计时；标注在静止鼠标下出现或刚被关闭后，
-    /// 须移动超过 [`BLAME_HOVER_MOVE`] 才开始计时，过滤点击后的微抖。
+    /// 鼠标在行尾追溯标注上移动：主动移入标注时立即开始计时；同一条标注内继续移动时保持原有
+    /// 计时不重置；标注在静止鼠标下出现或刚被关闭后，须移动超过 [`BLAME_HOVER_MOVE`] 才开始计时，
+    /// 过滤点击后的微抖。
     pub(in crate::app) fn restart_blame_hover(&mut self, entered: bool) {
         if !matches!(self.pointer.hover, Hover::InlineBlame(_)) {
             return;
         }
         let (x, y) = self.mouse();
         let tip = &mut self.overlays.tooltip;
-        if tip
-            .since
-            .is_some_and(|since| since.elapsed() >= BLAME_HOVER_DELAY)
-        {
+        if tip.since.is_some() {
             return;
         }
-        if tip.since.is_none()
-            && !entered
+        if !entered
             && let Some((ax, ay)) = tip.blame_anchor
             && (x - ax).hypot(y - ay) < BLAME_HOVER_MOVE
         {
@@ -153,11 +153,12 @@ impl App {
         let Hover::InlineBlame(line) = self.pointer.hover else {
             return;
         };
+        let delay = self.inline_blame_hover_delay();
         if !self
             .overlays
             .tooltip
             .since
-            .is_some_and(|since| now >= since + BLAME_HOVER_DELAY)
+            .is_some_and(|since| now >= since + delay)
         {
             return;
         }

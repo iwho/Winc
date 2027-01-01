@@ -166,6 +166,13 @@ pub(super) fn collect_languages<'a>(
                 None
             }
         };
+        // 内置语言只改用词法规则，规则无效时仍使用内置的规则。
+        if let Some(language) = winc_syntax::by_id(id) {
+            if resolved.is_some() {
+                owners.insert(language.id, index);
+            }
+            continue;
+        }
         let metadata = resolved
             .as_deref()
             .or_else(|| grammar.map(ParsedLanguage::definition));
@@ -270,6 +277,25 @@ impl WindowSyntax {
 impl App {
     pub(in crate::app) fn plugin_registry(&self) -> Option<&LanguageRegistry> {
         Some(&self.plugins.as_ref()?.syntax.as_ref()?.registry)
+    }
+
+    /// 插件和项目的插件设置都已加载时，按本窗口可用的语言重新判断配置中的语言。
+    pub(super) fn refresh_config_languages(&mut self) {
+        let languages = match &self.plugins {
+            None => winc_syntax::languages(),
+            Some(plugins)
+                if plugins.catalog.is_some()
+                    && plugins
+                        .project
+                        .as_ref()
+                        .is_none_or(|project| project.loaded) =>
+            {
+                plugins.active.files.languages()
+            }
+            Some(_) => return,
+        };
+        let ids = languages.iter().map(|language| language.id).collect();
+        self.config_languages_changed(ids);
     }
 
     pub(in crate::app) fn plugin_syntax_changed(&mut self) {

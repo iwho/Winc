@@ -116,6 +116,7 @@ impl App {
         self.format.running.push(Running {
             id,
             task: Task::Format,
+            code_action: None,
             source: RunningSource::Large {
                 revision,
                 line_ending,
@@ -123,10 +124,12 @@ impl App {
                 transform,
             },
             save,
-            partial: false,
+            sections: None,
             started: Instant::now(),
             shown: false,
             cancel: cancel.clone(),
+            call: None,
+            lsp: None,
         });
         let sender = self.format.sender.clone();
         let proxy = self.link.proxy.clone();
@@ -141,5 +144,37 @@ impl App {
             }
         });
         Ok(())
+    }
+
+    /// 用流式格式化生成的新 [`LargeText`] 替换大文档 `id` 的内容并回到顶部。
+    pub(super) fn apply_formatted_large(
+        &mut self,
+        id: DocumentId,
+        expected_revision: u64,
+        formatted: LargeText,
+        line_ending: LineEnding,
+        use_indent: Option<bool>,
+    ) -> bool {
+        let tab_width = self.editor.tab_width;
+        let Some(index) = self.editor.index_of(id) else {
+            return false;
+        };
+        let doc = &mut self.editor.documents[index];
+        if !doc.apply_formatted_large(expected_revision, formatted, line_ending) {
+            return false;
+        }
+        if let Some(to_tabs) = use_indent {
+            doc.use_indent(to_tabs, tab_width);
+        }
+        set_scroll_line(doc, 0.0);
+        // 流式转换不留撤销记录，保存后也要保留修改过的预览标签。
+        self.keep_tab(index);
+        if self.editor.active == Some(index) {
+            self.relayout();
+            self.clamp_scroll();
+            self.reset_blink();
+        }
+        self.request_redraw();
+        true
     }
 }

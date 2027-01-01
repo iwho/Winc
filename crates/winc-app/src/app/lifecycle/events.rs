@@ -18,14 +18,18 @@ impl ApplicationHandler<UserEvent> for App {
         if self.window.handle.is_some() {
             return;
         }
+        let startup_trace = self.frame.bench.startup_trace();
+        startup_trace("resume");
 
         // 背景图层在创建窗口的同时生成，第一帧绘制时通常已经就绪。窗口大小按上次的估计，
         // 缩放系数按主屏幕的估计，图层的大小允许与实际所需的有出入。
         let expected =
             (self.state.window).map_or((DEFAULT_WIDTH, DEFAULT_HEIGHT), |w| (w.width, w.height));
-        let screen = event_loop.primary_monitor();
-        let scale = screen.map_or(1.0, |screen| screen.scale_factor() as f32);
-        self.request_wallpaper(((expected.0 as f32, expected.1 as f32), scale));
+        self.request_wallpaper(|| {
+            let screen = event_loop.primary_monitor();
+            let scale = screen.map_or(1.0, |screen| screen.scale_factor() as f32);
+            ((expected.0 as f32, expected.1 as f32), scale)
+        });
 
         let (title, saved, frame, width, height, min_w, min_h) = if self.is_settings_window() {
             let zoom = self.zoom();
@@ -60,12 +64,14 @@ impl ApplicationHandler<UserEvent> for App {
             let cascade = self.opening.cascade.take().map(|(at, scale)| WindowFrame {
                 position: Some(at),
                 scale,
+                fullscreen: false,
                 ..saved.unwrap_or(WindowFrame {
                     position: None,
                     width: DEFAULT_WIDTH,
                     height: DEFAULT_HEIGHT,
                     scale,
                     maximized: false,
+                    fullscreen: false,
                 })
             });
             let frame = cascade.or(saved);
@@ -85,13 +91,18 @@ impl ApplicationHandler<UserEvent> for App {
         let theme = forced_theme(&self.appearance.theme_choice).or_else(|| self.system_theme());
         let mut attributes = Window::default_attributes()
             .with_title(&title)
+            .with_window_level(self.window.level())
             .with_inner_size(LogicalSize::new(width, height))
             .with_min_inner_size(LogicalSize::new(min_w, min_h))
             .with_theme(theme)
             .with_visible(false);
+        let enter_fullscreen = std::mem::take(&mut self.opening.fullscreen)
+            || (!self.is_settings_window() && frame.is_some_and(|(frame, _)| frame.fullscreen));
+        let restore_maximized = frame.is_some_and(|(frame, _)| frame.maximized);
         if let Some((frame, position)) = frame {
             // Windows 上窗口在遮蔽之后最大化（见下文 `show_cloaked`）。
-            attributes = attributes.with_maximized(frame.maximized && cfg!(not(windows)));
+            attributes = attributes
+                .with_maximized(restore_maximized && !enter_fullscreen && cfg!(not(windows)));
             if let Some(at) = position {
                 attributes = attributes.with_position(window_position(at, frame.scale));
             }
@@ -110,10 +121,15 @@ impl ApplicationHandler<UserEvent> for App {
         {
             use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
             // 图标由构建脚本嵌入可执行文件；窗口类没有默认图标，需要在此处指定。
-            if let Ok(icon) = winit::window::Icon::from_resource(1, None) {
-                attributes = attributes
-                    .with_window_icon(Some(icon.clone()))
-                    .with_taskbar_icon(Some(icon));
+            // 小图标（ICON_SMALL）与任务栏图标（ICON_BIG）按各自系统尺寸分别加载，避免任务管理器拉伸。
+            let small = crate::windows::small_icon_size()
+                .and_then(|size| winit::window::Icon::from_resource(1, Some(size)).ok());
+            let large = winit::window::Icon::from_resource(1, None).ok();
+            if let Some(icon) = small.or_else(|| large.clone()) {
+                attributes = attributes.with_window_icon(Some(icon));
+            }
+            if let Some(icon) = large {
+                attributes = attributes.with_taskbar_icon(Some(icon));
             }
             // 文件由窗口自己的放下目标接收（见 `crate::windows::FileDrop`）。
             attributes = attributes.with_drag_and_drop(false);
@@ -147,6 +163,7 @@ impl ApplicationHandler<UserEvent> for App {
                 .with_fullsize_content_view(true);
         }
 
+        startup_trace("before_window");
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(e) => {
@@ -156,6 +173,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
         };
 
+        startup_trace("window_created");
         #[cfg(target_os = "macos")]
         {
             crate::macos::keep_title_bar_drags(&window);
@@ -190,8 +208,8 @@ impl ApplicationHandler<UserEvent> for App {
             // 同时把窗口的圆角偏好设为圆角：标题栏由应用绘制时，系统默认不一定绘制圆角。
             self.window.corners_supported = crate::windows::request_round_corners(&window);
             crate::windows::keep_shadow(&window, self.window.controls);
-            let maximized = frame.is_some_and(|(frame, _)| frame.maximized);
-            self.window.cloaked = crate::windows::show_cloaked(&window, maximized);
+            self.window.cloaked =
+                crate::windows::show_cloaked(&window, restore_maximized && !enter_fullscreen);
         }
 
         // 窗口初始即为最大化时无法测量还原后的大小，先使用记录的大小。
@@ -250,14 +268,18 @@ impl ApplicationHandler<UserEvent> for App {
         let renderer = FrameRenderer::unpooled(renderer);
         self.frame.renderer = Some(renderer);
         self.window.handle = Some(window.clone());
-        // 默认的款式就是可执行文件和应用包自带的图标，窗口上不必再设置。
-        if self.app_icon() != winc_config::AppIcon::default() {
-            self.apply_window_icon();
-        }
-        // 快捷方式上还留着以前选的款式时，换回默认的图标。
         #[cfg(windows)]
-        if self.app_icon() == winc_config::AppIcon::default() {
-            self.sync_shortcut_icons();
+        self.window.file_dialog.attach(window.as_ref());
+        // 独立设置窗口在创建系统窗口前已列出设置，此时才能确定实际的显示后端。
+        if self.settings.open && self.waits_for_callback() {
+            self.settings.listed.frame_callback = true;
+            self.settings.cache = None;
+        }
+        startup_trace("renderer_ready");
+        // 同步快捷方式的 `System.AppUserModel.ID`，并清理旧版自定义图标残留。
+        #[cfg(windows)]
+        if let Some(dir) = self.store.state_path.as_deref().and_then(Path::parent) {
+            crate::windows::sync_shortcut_icon(dir);
         }
         self.start_setup_intro();
         self.note_window_frame();
@@ -281,36 +303,36 @@ impl ApplicationHandler<UserEvent> for App {
         self.sync_zoom();
         self.sync_window_corners();
         self.place_traffic_lights();
-        // 在窗口显示后询问：提示框依附于窗口。
-        #[cfg(target_os = "macos")]
-        if let Some(proxy) = &self.link.proxy {
-            let _ = proxy.send_event(UserEvent::OfferMoveToApplications);
-        }
-        self.install_system_hooks();
-        // 启动时恢复的目录在事件循环创建之前打开，此时才能开始监视、读取运行配置和恢复终端、
-        // 辅助栏、侧栏。
-        self.refresh_exclude();
-        self.watch_folder();
-        self.watch_extra_folders();
-        self.load_run_configs_for_window();
-        self.restore_terminal_for_window();
-        self.restore_aux_for_window();
-        self.restore_sidebar_for_window();
+        if std::mem::take(&mut self.window.destroyed) {
+            // 只换系统窗口，现有目录监视、终端和窗格仍在。
+            self.resume_window();
+        } else {
+            self.install_system_hooks();
+            // 启动时恢复的目录在事件循环创建之前打开，此时才能开始监视、读取运行配置和恢复终端、
+            // 辅助栏、侧栏。
+            self.refresh_exclude();
+            self.watch_folder();
+            self.watch_extra_folders();
+            self.load_run_configs_for_window();
+            self.restore_terminal_for_window();
+            self.restore_aux_for_window();
+            self.restore_sidebar_for_window();
 
-        // 开启「保存时格式化」时，启动后在后台预先读取用户 shell 的环境，避免第一次 `⌘S` 时等待；
-        // 读取耗时取决于用户 shell 初始化脚本的速度。测量时不读取，避免干扰启动测量。
-        if self.config.format_on_save == Some(true) && !self.frame.bench.silent() {
-            self.format.formatter.prepare(|| {});
-        }
+            // 开启「保存时格式化」时，启动后在后台预先读取用户 shell 的环境，避免第一次 `⌘S` 时等待；
+            // 读取耗时取决于用户 shell 初始化脚本的速度。测量时不读取，避免干扰启动测量。
+            if self.config.format_on_save == Some(true) && !self.frame.bench.silent() {
+                self.format.formatter.prepare(|| {});
+            }
 
-        if self.editor.active.is_none()
-            && self.editor.workspace.is_some()
-            && self.panels.sidebar.visible
-        {
-            self.set_focus(Focus::Tree);
-        }
+            if self.editor.active.is_none()
+                && self.editor.workspace.is_some()
+                && self.panels.sidebar.visible
+            {
+                self.set_focus(Focus::Tree);
+            }
 
-        self.announce_readonly();
+            self.announce_readonly();
+        }
 
         if !missing.is_empty() {
             let fonts = missing.join(winc_i18n::t!("workspace-list-separator"));
@@ -327,6 +349,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.clamp_scroll();
 
         // 先在尚未显示（Windows 上为遮蔽）的窗口上绘制第一帧，再显示窗口，避免出现一帧白屏。
+        startup_trace("before_first_draw");
         self.redraw();
         #[cfg(windows)]
         self.sync_window_input();
@@ -340,7 +363,17 @@ impl ApplicationHandler<UserEvent> for App {
         }
         #[cfg(not(target_os = "macos"))]
         window.set_visible(true);
-        if std::mem::take(&mut self.opening.fullscreen) {
+        startup_trace("window_shown");
+        // X11 上有的窗口管理器忽略窗口显示之前的最大化请求，显示之后再请求一次。
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if restore_maximized && !enter_fullscreen {
+            window.set_maximized(true);
+        }
+        if enter_fullscreen {
+            #[cfg(windows)]
+            if restore_maximized {
+                self.window.fullscreen_was_maximized = true;
+            }
             self.enter_fullscreen();
         }
 
@@ -353,9 +386,10 @@ impl ApplicationHandler<UserEvent> for App {
         }
         #[cfg(windows)]
         {
+            let shown = window.clone();
             let redraw = window.clone();
             self.frame.display_link = crate::windows::DisplayLink::new(
-                super::window::frame_interval(&window),
+                move || super::window::frame_interval(&shown),
                 move || {
                     redraw.request_redraw();
                 },
@@ -379,7 +413,13 @@ impl ApplicationHandler<UserEvent> for App {
         window.request_redraw();
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        // 菜单命令可能立即打开系统文件面板。只为用户操作恢复宿主，不因后台通知重开窗口。
+        if matches!(event, UserEvent::CommandMenu(_) | UserEvent::MenuCommand(_))
+            && !self.restore_window(event_loop)
+        {
+            return;
+        }
         self.handle_event(event);
         self.finish_input_event();
     }
@@ -391,6 +431,14 @@ impl ApplicationHandler<UserEvent> for App {
 }
 
 impl App {
+    /// 只恢复已销毁的宿主。创建失败时会话仍在，但本次操作不能继续。
+    pub(crate) fn restore_window(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        if self.window.destroyed && !event_loop.exiting() {
+            self.resumed(event_loop);
+        }
+        !self.window.destroyed
+    }
+
     /// 事件处理完后更新焦点及输入法上下文，供下一次按键查询。
     fn finish_input_event(&mut self) {
         self.settle_focus();
@@ -400,6 +448,21 @@ impl App {
 
     /// 处理窗口事件 `event`。
     fn handle_window_event(&mut self, event: WindowEvent) {
+        if self.disk.loads.launch_prefix.is_some()
+            && !matches!(
+                event,
+                WindowEvent::RedrawRequested
+                    | WindowEvent::Focused(_)
+                    | WindowEvent::Occluded(true)
+                    | WindowEvent::Moved(_)
+                    | WindowEvent::CursorEntered { .. }
+                    | WindowEvent::CursorLeft { .. }
+                    | WindowEvent::Resized(_)
+                    | WindowEvent::ScaleFactorChanged { .. }
+            )
+        {
+            self.disk.loads.launch_prefix = None;
+        }
         if matches!(
             event,
             WindowEvent::KeyboardInput { .. }
@@ -610,6 +673,7 @@ impl App {
         }
         match event {
             WindowEvent::CloseRequested => self.request_close_window(),
+            WindowEvent::Destroyed => self.window_destroyed(),
             WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::Moved(_) => {
                 // 窗口移动后，此前的按下不再参与顶栏双击的判定。触摸拖动窗口时系统接管输入，
@@ -627,6 +691,16 @@ impl App {
                 if self.note_minimized() {
                     return;
                 }
+                // 缩放比例改变时窗口的大小仍是原来的，winit 随后设定新的大小并发出 `Resized`，等到
+                // 两者一致时再排版。最大化和全屏的窗口大小不变，没有随后的 `Resized`。
+                #[cfg(windows)]
+                if matches!(event, WindowEvent::ScaleFactorChanged { .. })
+                    && self.window.handle.as_ref().is_some_and(|window| {
+                        !window.is_maximized() && window.fullscreen().is_none()
+                    })
+                {
+                    return;
+                }
                 // 按过小的尺寸画出的一帧会在新的大小生效前被系统拉伸到整个窗口，等新的大小再画。
                 #[cfg(windows)]
                 if restoring && self.ensure_restored_size() {
@@ -641,11 +715,17 @@ impl App {
                 if rescaled {
                     self.measure_fonts();
                 }
-                let next_w = self
+                let next_size = self
                     .frame
                     .renderer
                     .as_ref()
-                    .map_or(prev_w, |renderer| renderer.logical_size().0);
+                    .map_or((prev_w, self.layout.window.h), |renderer| {
+                        renderer.logical_size()
+                    });
+                let next_w = next_size.0;
+                if rescaled || next_size != (prev_w, self.layout.window.h) {
+                    self.disk.loads.launch_prefix = None;
+                }
                 self.note_window_resize(prev_w, next_w, Instant::now());
                 self.sync_fullscreen();
                 self.sync_window_corners();
@@ -668,8 +748,8 @@ impl App {
             WindowEvent::Focused(focused) => {
                 // 窗口在文件对话框打开期间被激活（任务栏、Alt+Tab）：对话框回到前台。
                 #[cfg(windows)]
-                if focused && let Some(window) = &self.window.handle {
-                    crate::windows::raise_file_dialog(window);
+                if focused {
+                    self.window.file_dialog.raise();
                 }
                 #[cfg(all(unix, not(target_os = "macos")))]
                 if let Some(window) = &self.window.handle {
@@ -689,7 +769,7 @@ impl App {
             // 窗口被完全遮挡、最小化或移到其他桌面时同样视为后台，恢复时按焦点状态处理。
             // 完全不可见时不绘制，并将呈现缓冲标记为可清除（打开多个窗口时只有可见窗口占用缓冲）；
             // 重新可见时立即重绘一帧。测量时窗口透明，系统将其视为不可见，此时仍然绘制。
-            WindowEvent::Occluded(occluded) => {
+            WindowEvent::Occluded(occluded) if !self.window.hidden => {
                 if occluded {
                     self.cancel_touch();
                 }
@@ -738,7 +818,7 @@ impl App {
             } => {
                 #[cfg(all(unix, not(target_os = "macos")))]
                 if let Some(window) = self.window.handle.clone() {
-                    let forwarded = crate::x11::xim::key(&window, &event);
+                    let forwarded = crate::x11::xim::key(&window, &event, self.pointer.modifiers);
                     self.poll_xim();
                     if forwarded {
                         return;
@@ -746,7 +826,15 @@ impl App {
                 }
                 // 以输入法在按键时直接提交的文字（如拼音输入法下的中文标点）代替按键本身的字符。
                 #[cfg(target_os = "macos")]
-                let event = crate::macos::with_inserted_text(event);
+                let event = {
+                    let Some((event, modifiers)) = crate::macos::with_inserted_text(event) else {
+                        return;
+                    };
+                    if let Some(state) = modifiers {
+                        self.modifiers_changed(state);
+                    }
+                    event
+                };
                 self.on_key(&event);
             }
             WindowEvent::Ime(ime) => self.on_ime(ime),
@@ -831,7 +919,10 @@ impl App {
                 state: ElementState::Pressed,
                 button,
                 ..
-            } => self.on_mouse_down(button),
+            } => {
+                self.clear_tab_number_hints();
+                self.on_mouse_down(button);
+            }
             WindowEvent::MouseInput {
                 state: ElementState::Released,
                 button,
@@ -856,6 +947,17 @@ impl App {
     ///
     /// `App` 的实际焦点只在这里改写，绘制后台窗格时临时隐藏。
     pub(in crate::app) fn set_focus(&mut self, focus: Focus) {
+        // 焦点交还正文时结束查找对选区的管理。切换标签时，查找条可能仍属于上一个文档。
+        if focus == Focus::Editor {
+            self.bars.find.selected_match = None;
+        } else if self.focus == Focus::Editor {
+            // 离开正文后，迟到的引用查询不能用符号名覆盖用户正在输入的搜索词。
+            self.cancel_pending_navigation();
+            self.vim_commit_insert_prefix();
+        }
+        if self.focus == Focus::PageField && focus != Focus::PageField {
+            self.vim_commit_insert_prefix();
+        }
         self.focus = focus;
         self.settle_focus();
     }
@@ -895,6 +997,7 @@ impl App {
             self.focus = Focus::Editor;
         }
         self.settle_command_popup();
+        self.sync_ime_focus_change();
     }
 
     /// 按下的修饰键变为 `state`：按下新的修饰键时收起悬停卡片，指针在语言提示卡片上或其中有
@@ -904,19 +1007,15 @@ impl App {
             self.dismiss_hover_card();
         }
         self.pointer.modifiers = state;
+        self.update_tab_number_hints();
     }
 
     /// 窗口获得或失去焦点时的处理：光标闪烁、检查磁盘上的改动、自动保存等。
     pub(in crate::app) fn focus_changed(&mut self, focused: bool) {
         self.window.focused = focused;
+        // 其他窗口可能改过候选窗的位置，下一帧重新设置。
+        self.ime.last_area = None;
         self.update_foreground(focused);
-        // 离开窗口时停止录制按键，菜单项的快捷键随之恢复，不影响别的窗口和应用。
-        if !focused {
-            self.cancel_touch();
-            self.set_recording(false);
-            self.frame.after_paint = None;
-        }
-
         if focused {
             self.window.unread_agent_completion = false;
             self.check_disk();
@@ -926,16 +1025,20 @@ impl App {
             self.reload_state();
             self.refresh_plugin_secrets();
         } else {
-            self.cancel_chord();
+            self.release_window_input();
+            self.frame.after_paint = None;
+            if self.editing_stepper() {
+                self.settings_leave_field();
+            }
+            self.vim_commit_insert_prefix();
             self.dismiss_command_popup();
             // 离开窗口时关掉窗口内画出来的菜单：回来时它已经不对应当前看到的位置。
             self.dismiss_popup();
             self.close_tab_switch();
             self.auto_save_all();
-            #[cfg(target_os = "macos")]
-            self.withdraw_selection();
             // Vim 的历史与大写标记随之写入状态文件，进程意外中止时不丢失本次运行的内容。
             self.vim_persist();
+            self.window.session_due = true;
             self.hand_tree_drag_out();
             self.drop_drags();
         }
@@ -963,8 +1066,29 @@ impl App {
             UserEvent::ShellWake => {
                 self.with_shell(|shell, ctx| shell.on_wake(ctx));
             }
+            UserEvent::Loaded => {
+                // 已经显示只读开头时，全文就绪的通知可能在两次进度更新之间到达。
+                // 只在同一标签确实完成交接时直接画一帧，避免再等一轮窗口调度。
+                let visible = self.disk.loads.drew_prefix;
+                self.poll_loads();
+                if let Some(id) = visible
+                    && self.frame.presented >= 2
+                    && self.frame.dirty
+                    && self
+                        .editor
+                        .active()
+                        .is_some_and(|d| d.id == id && !d.is_pending())
+                    && !self.unseen()
+                    && !self.waits_for_callback()
+                {
+                    self.disk.loads.held = false;
+                    self.redraw();
+                }
+            }
             UserEvent::ThemeImportReady => self.finish_theme_import(),
+            UserEvent::FontSamplesRead => self.request_redraw(),
             UserEvent::Picked(kind, path) => {
+                self.window.finish_file_dialog();
                 if self.shell.is_some()
                     && matches!(kind, crate::app::workspace::files::Pick::OpenFolder)
                 {
@@ -977,11 +1101,29 @@ impl App {
                     self.on_picked(kind, path);
                 }
             }
+            UserEvent::PluginFiles(ask, result) => {
+                self.window.finish_file_dialog();
+                self.code_files_picked(&ask, result);
+                self.request_redraw();
+            }
             UserEvent::ProjectIconSaved(result) => self.project_icon_saved(result),
             UserEvent::BrowserOpened(result, dirty) => self.browser_opened(result, dirty),
+            UserEvent::TerminalLinkResolved(path, is_dir) => {
+                self.open_terminal_resolved(path, is_dir);
+            }
             #[cfg(all(unix, not(target_os = "macos")))]
-            UserEvent::PickFailed(kind, error) => self.pick_failed(kind, error.as_deref()),
-            UserEvent::Searched => self.poll_global(),
+            UserEvent::PickFailed(kind, error) => {
+                self.window.finish_file_dialog();
+                self.pick_failed(kind, error.as_deref());
+            }
+            UserEvent::Searched => {
+                self.poll_global();
+                if self.search_dialog.preview.is_loading()
+                    || self.overlays.picker.preview.0.is_loading()
+                {
+                    self.request_redraw();
+                }
+            }
             UserEvent::Agent(event) => self.on_agent_event(event),
             UserEvent::Definitions => {
                 self.poll_definitions();
@@ -991,6 +1133,7 @@ impl App {
             UserEvent::LspTask(task) => self.lsp_task(*task),
             UserEvent::LspInstallChecked(result) => self.lsp_installed(&result),
             UserEvent::ConfigChecked(id, checked) => self.config_checked(id, checked, false),
+            UserEvent::ConfigReread(reread) => self.config_reread(*reread),
             UserEvent::FilesChanged => self.files_changed(),
             UserEvent::GitQuestion => self.poll_git_questions(),
             UserEvent::RemoteQuestion => self.poll_remote_questions(),
@@ -998,7 +1141,7 @@ impl App {
             UserEvent::RemoteStage => self.remote_stage_changed(),
             UserEvent::RemoteHealth => self.request_redraw(),
             UserEvent::ProxyStatusChanged => self.on_proxy_status_changed(),
-            UserEvent::RemoteClosed(target) => self.remote_closed(&target),
+            UserEvent::RemoteClosed(target) => self.check_remote(Some(&target)),
             UserEvent::PortForwarded(done) => self.port_forwarded(*done),
             UserEvent::RemoteShells => {
                 self.relayout();
@@ -1014,6 +1157,7 @@ impl App {
             | UserEvent::TerminalEnvironment
             | UserEvent::RemoteConnected
             | UserEvent::RemoteListed
+            | UserEvent::VimPathsListed
             | UserEvent::FolderListed
             | UserEvent::LinkFolderListed
             | UserEvent::WatcherStarted
@@ -1032,11 +1176,13 @@ impl App {
             | UserEvent::TabsResolved(..)
             | UserEvent::TabsPrepared
             | UserEvent::Saved
-            | UserEvent::Loaded
             | UserEvent::HexCopied
             | UserEvent::Counted
             | UserEvent::BackedUp
             | UserEvent::Replaced
+            | UserEvent::FindReplaced
+            | UserEvent::SearchExported
+            | UserEvent::MarkdownSpaced
             | UserEvent::Wrapped
             | UserEvent::Compared
             | UserEvent::FilesCompared
@@ -1045,6 +1191,9 @@ impl App {
             UserEvent::HexFetched => self.request_redraw(),
             UserEvent::Outline => self.poll_outline(),
             UserEvent::GitRollback(paths, to) => self.git_rollback(paths, to),
+            UserEvent::GitResolveConflicts(root, paths, side) => {
+                self.resolve_conflicts(root, paths, side);
+            }
             UserEvent::GitDiscardChecked(paths) => self.git_discard_checked(paths),
             UserEvent::GitSkip => {
                 self.run_branch_command(crate::app::input::context_menu::MenuCommand::GitSkip);
@@ -1054,24 +1203,31 @@ impl App {
             }
             UserEvent::GitSwitchBranch(branch, stash) => self.switch_branch(branch, stash),
             UserEvent::GitForcePush => self.run_git_sync(true),
+            UserEvent::GitPullAndPush(push, rebase) => self.pull_and_push(push, rebase),
+            UserEvent::GitPushCanceled(message) => {
+                self.notify_with(NoticeKind::Error, message, NoticeAction::GitOutput);
+            }
             UserEvent::GitForcePushDialog => self.submit_forced_push(),
             UserEvent::GitCommitTodo(ok) => self.todo_confirmed(ok),
-            UserEvent::GitPushConfirmed(intent, never) => self.push_confirmed(intent, never),
+            UserEvent::GitSyncConfirmed(never) => self.sync_confirmed(never),
             UserEvent::GitShowLog => self.git_show_log(),
             UserEvent::GitOutput => self.refresh_git_output(),
             UserEvent::GitProgress => self.clone_progressed(),
             UserEvent::GitCommitStageAll(ok, never) => self.stage_all_confirmed(ok, never),
-            UserEvent::GitCommitAndPush(stages) => {
-                self.agree_stage_all(stages);
-                self.git_commit_and_push();
-            }
-            UserEvent::GitCommitAndSync(stages) => {
-                self.agree_stage_all(stages);
-                self.git_commit_and_sync();
-            }
+            UserEvent::GitCommitUnmarked(agreed) => self.unmarked_confirmed(agreed),
+            UserEvent::GitCommitPushConfirmed(ok) => self.commit_push_confirmed(ok),
             UserEvent::GitUndoCommit => self.undo_last_commit(),
-            UserEvent::ReplaceAllConfirmed(total) => self.replace_all_confirmed(total),
-            UserEvent::RunApproved(config) => self.approved_run(*config),
+            UserEvent::ReplaceAllConfirmed(version, replacement) => {
+                self.replace_all_confirmed(version, replacement)
+            }
+            UserEvent::FindReplaceConfirmed(confirmation) => {
+                self.replace_find_confirmed(Some(&confirmation))
+            }
+            UserEvent::JsonConfirmed(confirmation) => self.json_confirmed(&confirmation),
+            UserEvent::ClearListedBookmarks(first, digest) => {
+                self.clear_listed_bookmarks(first, digest)
+            }
+            UserEvent::RunApproved(plan) => self.approved_run(plan.0, plan.1),
             UserEvent::Debug => self.poll_debug(),
             UserEvent::DebugApproved(entry) => self.approved_debug(*entry),
             UserEvent::DebugDrafted(drafted) => self.debug_drafted(&drafted),
@@ -1088,7 +1244,7 @@ impl App {
                 self.request_redraw();
             }
             UserEvent::TerminalPaste(id, text) => self.confirmed_terminal_paste(id, text),
-            UserEvent::TerminalUploaded(id, result) => self.terminal_uploaded(id, result),
+            UserEvent::TerminalUploaded(result) => self.terminal_uploaded(result),
             UserEvent::TerminalImageSaved(id, result) => self.terminal_image_saved(id, result),
             UserEvent::TerminalQuit(ok) => match self.closing.confirming.take() {
                 Some(request) if ok => self.request_close(request),
@@ -1098,6 +1254,11 @@ impl App {
             UserEvent::AgentQuit(ok) => self.agent_quit_confirmed(ok),
             UserEvent::CloseConfirmed(ok) => self.close_confirmed(ok),
             UserEvent::ClearRecent => self.clear_recent(),
+            UserEvent::RecentChecked(change) => self.change_recent(change),
+            #[cfg(target_os = "macos")]
+            UserEvent::DockChecked(version, folders, files) => {
+                crate::macos::apply_recent_documents(version, folders, files);
+            }
             UserEvent::StateStored(request, state, lsp_ticket) => {
                 self.state_stored(request, *state, lsp_ticket);
             }
@@ -1111,6 +1272,7 @@ impl App {
                 }
             }
             UserEvent::Experiment(step) => self.experiment_step(*step),
+            UserEvent::GitRestoreFile(root, rev, path) => self.restore_file_from(root, rev, path),
             UserEvent::GitRemoveWorktree(path, branch) => self.remove_worktree_now(&path, branch),
             UserEvent::GitOpenWorktree(path, new, remember) => {
                 self.open_worktree_chosen(&path, new, remember);
@@ -1137,9 +1299,9 @@ impl App {
             UserEvent::FileDrag(drag) => match drag {
                 crate::windows::FileDrag::Hovered => self.hover_file(),
                 crate::windows::FileDrag::Cancelled => self.end_file_hover(),
-                crate::windows::FileDrag::Dropped(paths) => {
+                crate::windows::FileDrag::Dropped(paths, at) => {
                     if self.shell.is_some() {
-                        let (x, y) = self.drop_point();
+                        let (x, y) = at.unwrap_or_else(|| self.drop_point());
                         let drop_on_composer = self
                             .shell_meta
                             .agent_rect
@@ -1155,9 +1317,7 @@ impl App {
                             return;
                         }
                     }
-                    for path in &paths {
-                        self.drop_file(path);
-                    }
+                    self.drop_files(&paths, at);
                 }
             },
             #[cfg(windows)]
@@ -1188,14 +1348,19 @@ impl App {
             | UserEvent::WindowControlsChanged(_)
             | UserEvent::ThemesLoaded(..)
             | UserEvent::PluginsLoaded(..)
+            | UserEvent::PluginOperation(..)
+            | UserEvent::PluginFsOperation(..)
+            | UserEvent::OfficialPlugin(..)
             | UserEvent::RefreshPlugins => {}
             UserEvent::PluginRootEntries(entries) => self.receive_plugin_root(*entries),
             UserEvent::PluginLargeSelection(selection) => {
                 self.receive_large_plugin_selection(selection)
             }
-            UserEvent::PluginIcons(icons) => self.receive_plugin_icons(icons),
+            UserEvent::PluginIcons(icons) => self.receive_plugin_icons(*icons),
             UserEvent::PluginCommandFinished(done) => self.finish_background_plugin_command(*done),
             UserEvent::PluginCommandOutput => self.drain_plugin_output(),
+            UserEvent::CodePlugin(plugin) => self.code_wake(&plugin),
+            UserEvent::CodePluginStarted(started) => self.code_started(*started),
             UserEvent::PluginSecrets(done) => self.receive_plugin_secrets(*done),
             UserEvent::ProjectPlugins(project) => self.project_plugins_loaded(*project),
             UserEvent::SnippetFiles(files) => self.snippet_files_loaded(*files),
@@ -1204,7 +1369,6 @@ impl App {
             UserEvent::PluginPrepared(prepared) => self.plugin_found(*prepared),
             UserEvent::PluginReplace(prepared) => self.install_plugin(*prepared),
             UserEvent::PluginRemove(folder) => self.remove_plugin(folder),
-            UserEvent::PluginOperation(result) => self.plugin_operation(*result),
             UserEvent::PluginRegistryLoaded(id, outcome) => {
                 self.plugin_registry_loaded(id, *outcome)
             }
@@ -1212,6 +1376,9 @@ impl App {
             UserEvent::PluginUpdatesChecked(report) => self.plugin_updates_checked(*report),
             UserEvent::PluginUpdateNext => self.next_plugin_update(),
             UserEvent::PluginDoc(event) => self.plugin_doc_event(*event),
+            UserEvent::RiskFeedLoaded => self.risk_feed_loaded(),
+            UserEvent::PluginReportFinished(result) => self.plugin_report_finished(result),
+            UserEvent::PluginRiskConfirmed(proceed) => self.confirm_plugin_risk(*proceed),
             UserEvent::InstallDeprecated(id, commit) => self.install_deprecated(&id, &commit),
             UserEvent::CommunityPluginsAllowed => self.allow_community_plugins(),
             UserEvent::CommunityPluginsLoaded(id, outcome) => {
@@ -1238,20 +1405,27 @@ impl App {
             }
             UserEvent::Reopen => self.reopen_window(),
             #[cfg(target_os = "macos")]
-            UserEvent::OfferMoveToApplications => self.offer_move_to_applications(),
-            #[cfg(target_os = "macos")]
-            UserEvent::MoveToApplications(accept, never) => {
-                self.answer_move_to_applications(accept, never);
+            UserEvent::OfferMoveToApplications(location) => {
+                self.offer_move_to_applications(location)
             }
-            // 只有 macOS 发出这两个事件。
-            #[cfg(not(target_os = "macos"))]
-            UserEvent::OfferMoveToApplications | UserEvent::MoveToApplications(..) => {}
+            #[cfg(target_os = "macos")]
+            UserEvent::MoveToApplications(location, accept, never) => {
+                self.answer_move_to_applications(&location, accept, never);
+            }
             #[cfg(target_os = "macos")]
             UserEvent::RepositionTrafficLights => {
                 if let Some(lights) = &self.link.traffic_lights
                     && lights.windowed()
                 {
                     self.place_traffic_lights();
+                }
+            }
+            #[cfg(target_os = "macos")]
+            UserEvent::ApplicationVisibilityChanged => {
+                // 被遮挡的窗口隐藏后可回收最后一帧，恢复后系统预览又需要它。
+                // 渲染器在处理事件时查询窗口的当前可见性，快速隐藏再恢复也不使用过时状态。
+                if self.window.occluded {
+                    self.set_occluded(true);
                 }
             }
             UserEvent::TrafficLightsMoved => {
@@ -1279,9 +1453,16 @@ impl App {
                 ));
             }
             #[cfg(target_os = "macos")]
-            UserEvent::NativeText(text) => {
-                if self.takes_text() {
-                    self.on_ime(winit::event::Ime::Commit(text));
+            UserEvent::NativeText(text) => self.insert_native_text(text),
+            #[cfg(target_os = "macos")]
+            UserEvent::DirectTouch(touch) => self.on_touch(touch),
+            #[cfg(target_os = "macos")]
+            UserEvent::LookUp => {
+                if let (Some((text, (x, y), size)), Some(window)) =
+                    (self.look_up_target(), &self.window.handle)
+                {
+                    let zoom = self.zoom();
+                    crate::macos::show_definition(window, &text, (x * zoom, y * zoom), size * zoom);
                 }
             }
             UserEvent::InstallShellCommand => self.install_shell_command(),
@@ -1299,11 +1480,7 @@ impl App {
             }
             #[cfg(target_os = "macos")]
             UserEvent::NativeMenuClosed(id) => {
-                if self.overlays.native_menu == Some(id) {
-                    self.overlays.native_menu = None;
-                    if self.popup().is_none() {
-                        self.overlays.menu_button = None;
-                    }
+                if self.overlays.end_native_menu(id) {
                     // 系统跟踪菜单时收走了这次按下的松开：它保持的布局到此结束。
                     self.end_pane_hold_after_press();
                     self.request_redraw();
@@ -1313,7 +1490,12 @@ impl App {
             UserEvent::CommandMenu(tag) => self.run_command_menu(tag),
             #[cfg(not(target_os = "macos"))]
             UserEvent::CommandMenu(_) => {}
-            UserEvent::Delete(paths, permanent) => self.delete_entries(&paths, permanent),
+            UserEvent::Delete(paths, permanent) => {
+                // 询问期间工作区可能发生变化，不能再删除已移出工作区或成为根目录的项目。
+                if paths.iter().all(|p| self.can_delete_entry(p)) {
+                    self.delete_entries(paths, permanent);
+                }
+            }
             UserEvent::DeleteTheme(path) => self.delete_theme(&path),
             UserEvent::Formatted => self.poll_formatting(),
             UserEvent::HttpDone => self.poll_http(),
@@ -1321,14 +1503,23 @@ impl App {
             UserEvent::GitTrust(root, fingerprint, trusted) => {
                 self.answer_git_trust(&root, fingerprint, trusted);
             }
-            UserEvent::FormatterReady => self.formatter_ready(),
+            UserEvent::FormatterReady => {
+                // Windows 上打开设置时环境连同 `PATH` 一起重新读取，按旧的 `PATH` 所做的检查作废。
+                if cfg!(windows) && self.settings.open {
+                    self.reset_lsp_settings();
+                }
+                self.formatter_ready();
+            }
             UserEvent::ToolsProbed => self.tools_probed(),
-            UserEvent::StdinRead => self.poll_stdin(),
+            UserEvent::StdinRead(id) => self.poll_stdin(id),
             UserEvent::ReopenEncoding(id, encoding) => self.reopen_with_encoding(id, encoding),
             UserEvent::ShowHex(id) => self.show_hex_now(id),
             UserEvent::ImageReady => self.poll_images(),
             // 帧由定时处理统一接收，暂停期间无需重绘。
             UserEvent::GifReady => {}
+            // 输入法的消息由定时处理统一接收。
+            #[cfg(all(unix, not(target_os = "macos")))]
+            UserEvent::InputMethod => {}
             UserEvent::Terminal => self.poll_terminal(),
         }
     }
@@ -1406,11 +1597,17 @@ impl App {
             }
         }
         earliest(&mut wake, self.reading_tick(now));
+        let files = self.visible_files_tick(now);
+        earliest(&mut wake, files);
         earliest(&mut wake, self.terminal_settle_tick(now));
+        earliest(&mut wake, self.hold_terminal_preedit(now));
         earliest(&mut wake, self.auto_save_tick(now));
         earliest(&mut wake, self.agent_timer_tick(now));
+        earliest(&mut wake, self.tab_number_hints_tick(now));
         let copying = self.copy_tick(now);
         earliest(&mut wake, copying);
+        earliest(&mut wake, self.code_tick(now));
+        earliest(&mut wake, self.picker_source_tick(now));
         if self.git_trust_due() {
             self.check_git_trust();
         }
@@ -1433,15 +1630,19 @@ impl App {
         let delay = self.tooltip_delay();
         let tooltip_at = self.overlays.tooltip.since.map(|since| since + delay);
 
-        if self.pointer.hover.has_tooltip() && !self.overlays.tooltip.shown {
-            let show = tooltip_at.is_none_or(|at| now >= at);
-
-            if show {
+        let tipped = self.pointer.hover.has_tooltip() || self.page_tip().is_some();
+        if tipped
+            && !self.overlays.tooltip.shown
+            && self.popup().is_none()
+            && !self.overlays.has_native_menu()
+            && let Some(at) = tooltip_at
+        {
+            if now >= at {
                 self.overlays.tooltip.shown = true;
                 self.request_inline_blame_preview(now);
                 self.request_redraw();
             } else {
-                earliest(&mut wake, tooltip_at);
+                earliest(&mut wake, Some(at));
             }
         }
 
@@ -1524,6 +1725,8 @@ impl App {
         earliest(&mut wake, self.xim_tick(now));
 
         earliest(&mut wake, self.file_hover_tick(now));
+        self.flush_page_drop();
+        self.flush_terminal_drop();
 
         earliest(&mut wake, self.window_frame_tick(now));
         earliest(&mut wake, self.window_resize_tick(now));
@@ -1594,13 +1797,15 @@ impl App {
     /// 在事件循环结束前收尾：等待后台保存完成，停止格式化，补写同意退出后的修改，记录会话状态。
     pub(crate) fn prepare_exit(&mut self) {
         self.close_agent();
-        // 等待后台保存的大文件写完，避免留下写入不完整的临时文件。
+        self.preserve_prefixes(None);
+        self.overlays.picker.source = None;
+        self.stop_code_plugins();
         self.wait_for_saves();
         self.cancel_all_formatting();
         // 同意退出后不再定时写备份，但其他窗口仍在询问期间本窗口的文档可能再被修改，因此按当前
         // 内容再写一次备份，使下次启动恢复最新内容。未经询问直接退出时（未保存的内容均已有
         // 备份，或系统注销、关机）同样按当前内容写一次，不丢失最近的修改。
-        if self.backup_pending() {
+        if self.backup.job.is_some() || self.backup_pending() {
             self.back_up_for_quit();
         }
         self.remember_window();
@@ -1609,28 +1814,12 @@ impl App {
         self.shutdown_debugging();
     }
 
-    /// 退出前是否需要询问用户：开了关闭前确认，存在退出时不会写入备份的未保存文档
-    /// （[`App::kept_on_quit`]），或有 Agent 任务、终端程序在运行。
-    ///
-    /// macOS 上为假时 `⌘Q`、注销和关机直接退出，退出前在 [`App::prepare_exit`] 中写入备份；为真时
-    /// 取消本次退出，回到事件循环询问，注销和关机也随之中断。
-    pub(crate) fn asks_before_quit(&self) -> bool {
-        self.config.confirm_close == Some(true)
-            || self.agent_busy_on_quit()
-            || self.terminal_busy()
-            || !self.unsaved_on_quit().is_empty()
-    }
+}
 
     /// 返回退出后会丢失的修改：有未保存的修改、退出时又不写入备份的各个文档，及其内容的
     /// 版本号。
     ///
     /// 应用层在窗口同意退出时记下，退出前再比较：其间又修改过的文档需要重新询问。
-    pub(crate) fn unsaved_on_quit(&self) -> Vec<(DocumentId, u64)> {
-        let lost = |d: &&winc_editor::Document| d.is_dirty() && !self.kept_on_quit(d);
-        let documents = self.editor.documents.iter().filter(lost);
-        documents.map(|d| (d.id, d.revision)).collect()
-    }
-}
 
 /// 将 `at` 并入下一次唤醒的时间，取两者中较早的一个；`at` 为 `None` 时不变。
 fn earliest(wake: &mut Option<Instant>, at: Option<Instant>) {

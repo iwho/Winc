@@ -4,8 +4,8 @@
 //! 提示中的 `用户@主机`：目标改为指向其他主机或用户时不填入。主机密钥仍由 `ssh` 按 `known_hosts`
 //! 核对，主机被冒充时 `ssh` 在发送密码之前中止连接。只在连接成功之后保存。
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::app::App;
 use crate::askpass::{Prompt, Question};
@@ -17,19 +17,23 @@ pub(super) struct Passwords {
     target: String,
     /// 是否允许记住密码：设置开着，并且系统有可用的凭据存储。
     enabled: bool,
-    /// 本次连接是否已经自动填入过保存的密码。
-    filled: AtomicBool,
+    /// 本次登录是否已经自动填入过保存的密码。一次连接需要再次登录时由连接一方清除。
+    pub(super) filled: Arc<AtomicBool>,
+    /// 切换 SSH 登录账户重连时预填的一次性 `(账户, 密码)`；只答复匹配的首次询问。
+    prefilled: Mutex<Option<(String, String)>>,
 }
 
 impl Passwords {
-    /// 创建连接目标 `target` 的处理；`allowed` 表示设置允许记住密码。
+    /// 创建连接目标 `target` 的处理；`allowed` 表示设置允许记住密码，`prefilled` 为切换账户
+    /// 重连时带过的一次性 `(账户, 密码)`。
     ///
     /// 检查系统的凭据存储是否可用（Linux 上经 D-Bus）：应在后台线程调用。
-    pub(super) fn new(target: &str, allowed: bool) -> Self {
+    pub(super) fn new(target: &str, allowed: bool, prefilled: Option<(String, String)>) -> Self {
         Self {
             target: target.to_owned(),
             enabled: allowed && credentials::available(),
-            filled: AtomicBool::new(false),
+            filled: Arc::default(),
+            prefilled: Mutex::new(prefilled),
         }
     }
 
@@ -40,13 +44,28 @@ impl Passwords {
 
     /// 处理一次输入请求：已用保存的密码答复时返回 `None`，否则返回交给用户的请求。
     ///
-    /// 每次连接只自动填入一次：填入后 `ssh` 再次询问，说明服务器拒绝了这个密码，删除保存的
+    /// 每次登录只自动填入一次：填入后 `ssh` 再次询问，说明服务器拒绝了这个密码，删除保存的
     /// 密码后交给用户。交给用户的登录密码请求提供「记住密码」（[`Question::remember`]）。访问
     /// 系统的凭据存储：在接收请求的后台线程上调用。
     pub(super) fn screen(&self, mut question: Question) -> Option<Question> {
         let Prompt::SshPassword { account, host } = &question.prompt else {
             return Some(question);
         };
+        {
+            let mut prefilled = self
+                .prefilled
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if prefilled.as_ref().is_some_and(|(user, _)| user == account) {
+                if !self.filled.swap(true, Ordering::Relaxed)
+                    && let Some((_, password)) = prefilled.as_ref()
+                {
+                    let _ = question.reply.send(password.clone());
+                    return None;
+                }
+                *prefilled = None;
+            }
+        }
         if !self.enabled {
             return Some(question);
         }

@@ -147,7 +147,7 @@ impl Cx<'_, '_> {
         let mut piece = self.isolated(|cx, out| cx.code_line(line, Some(source), tokens, row, out));
         piece.source = source;
         let piece = Arc::new(piece);
-        self.memo.lines.insert(key, Arc::clone(&piece));
+        self.memo.remember(key, &piece, true);
         piece
     }
 
@@ -169,7 +169,7 @@ impl Cx<'_, '_> {
         // 每个字的颜色：按语法高亮。
         let mut colors = vec![text_color; chars.len()];
         for token in tokens {
-            let color = (self.token)(token.kind);
+            let color = (self.token)(token.kind, token.scope);
             for c in &mut colors[token.start.min(chars.len())..token.end.min(chars.len())] {
                 *c = color;
             }

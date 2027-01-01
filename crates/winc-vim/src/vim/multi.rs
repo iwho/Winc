@@ -50,13 +50,14 @@ fn per_cursor(command: Command) -> bool {
 impl Vim {
     /// 宿主有多个选区且命令逐个光标执行时返回全部选区与主选区的下标。
     ///
-    /// 按块的可视模式下，选区仍是状态机给出的块时不算：命令作用于块。
+    /// 按块的可视模式下，选区仍是状态机给出的块时不算：命令作用于块。块的行数超过宿主的上限
+    /// 时，宿主的选区是块中连续的一段。
     pub(super) fn cursors(
         &self,
         host: &impl Host,
         command: Command,
     ) -> Option<(Vec<Selection>, usize)> {
-        let all = host.selections();
+        let (all, primary) = super::selections(host);
         if all.len() < 2 || !per_cursor(command) {
             return None;
         }
@@ -64,13 +65,17 @@ impl Vim {
             && visual.kind == VisualKind::Block
         {
             let to_end = self.want == Want::End;
-            if super::block::selections(host, visual, to_end).0 == all {
+            let mut block = super::block::selections(host, visual, to_end).0;
+            if all.len() == host.max_selections() {
+                let kept = block.iter().position(|s| *s == all[0]).unwrap_or(0);
+                block.drain(..kept);
+                block.truncate(all.len());
+            }
+            if block == all {
                 return None;
             }
         }
-        let primary = host.selection();
-        let index = all.iter().position(|s| *s == primary).unwrap_or(0);
-        Some((all, index))
+        Some((all, primary))
     }
 
     /// 在 `all` 的每个选区上各执行一次命令 `command`；`primary` 是主选区的下标。
@@ -85,7 +90,7 @@ impl Vim {
         let linewise = self.visual.is_some_and(|v| v.kind == VisualKind::Line);
         let visual = self.visual.is_some();
         // 寄存器的内容由同样个数的光标写入时，粘贴逐个对应。
-        let pieces: Option<Vec<String>> = match command.body {
+        let pieces = match command.body {
             Body::Action {
                 action:
                     Action::PasteAfter
@@ -93,17 +98,36 @@ impl Vim {
                     | Action::PasteAfterMove
                     | Action::PasteBeforeMove,
                 ..
-            } => Self::read_register(shared, host, command.register).and_then(|content| {
-                (shared.pieces.clone())
-                    .filter(|pieces| pieces.len() == all.len() && pieces.join("\n") == content.text)
-            }),
+            } => Self::read_register(shared, host, command.register)
+                .filter(|content| content.piece_count() == all.len()),
             _ => None,
         };
 
+        // 各选区在执行之前覆盖的首末行。
+        let lines: Vec<(usize, usize)> = (all.iter())
+            .map(|s| {
+                let last = s.to().saturating_sub(1).max(s.from());
+                let text = host.text();
+                (text::line_of(text, s.from()), text::line_of(text, last))
+            })
+            .collect();
+        shared.by_line = None;
         shared.capture = Some(Vec::new());
         let mut results: Vec<Selection> = Vec::with_capacity(all.len());
         let mut session = None;
+        let mut moved_caret = false;
         for (index, selection) in all.iter().enumerate().rev() {
+            // 按整行作用的命令在同样的行上只执行一次，这些光标随后停在同一处。作用的行不含光标
+            // 所在的行时各自执行。执行后文本长度与光标都不变时（如复制），各光标留在原处。
+            if let Some((first, last)) = shared.by_line
+                && (first..=last).contains(&lines[index].0)
+                && lines.get(index + 1) == Some(&lines[index])
+                && let Some(&result) = results.last()
+            {
+                results.push(if moved_caret { result } else { *selection });
+                continue;
+            }
+            shared.by_line = None;
             self.mode = Mode::Normal;
             self.visual = None;
             self.insert = None;
@@ -118,13 +142,13 @@ impl Vim {
                 let pos = text::on_char(host.text(), selection.head);
                 self.settle(host, pos);
             }
-            shared.piece = pieces.as_ref().map(|pieces| Content {
-                kind: Kind::Charwise,
-                text: pieces[index].clone(),
-            });
+            shared.piece = pieces
+                .as_ref()
+                .map(|content| Content::new(Kind::Charwise, content.piece(index).to_owned()));
             let before = host.text().end_pos();
             self.execute(shared, host, command);
             let after = host.text().end_pos();
+            moved_caret = after != before || host.selection().head != selection.head;
             // 已得到的结果都在这次修改之后。
             let moved = |pos: usize| {
                 if after >= before {
@@ -146,24 +170,20 @@ impl Vim {
 
         // 各光标写入寄存器的文本合成一份。
         let captured = shared.capture.take().unwrap_or_default();
-        if let Some((_, source)) = captured.first().cloned() {
-            let texts: Vec<Content> = captured.into_iter().rev().map(|(c, _)| c).collect();
-            let all_lines = texts.iter().all(|c| c.kind == Kind::Linewise);
-            let kind = if all_lines {
+        if let Some(&(_, source)) = captured.first() {
+            let kind = if captured.iter().all(|(c, _)| c.kind == Kind::Linewise) {
                 Kind::Linewise
             } else {
                 Kind::Charwise
             };
-            let texts: Vec<String> = texts.into_iter().map(|c| c.text).collect();
-            let text = texts.join("\n");
+            let texts = captured.into_iter().rev().map(|(c, _)| c.text);
             Self::write_register(
                 shared,
                 host,
                 command.register,
-                Content { kind, text },
+                Content::join(kind, texts),
                 source,
             );
-            shared.pieces = Some(texts);
         }
 
         let inserting = session.is_some();

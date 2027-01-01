@@ -12,12 +12,9 @@ use crate::Token;
 fn await_ready(registry: &LanguageRegistry, id: &str, highlighter: &mut Highlighter, text: &Rope) {
     let until = Instant::now() + Duration::from_secs(4);
     loop {
-        highlighter.prepare(text, 0);
+        let ready = highlighter.prepare(text, 0);
         match registry.status(id) {
-            LanguageStatus::Ready => {
-                highlighter.prepare(text, 0);
-                return;
-            }
+            LanguageStatus::Ready if ready => return,
             LanguageStatus::Error(error) => panic!("{error}"),
             _ => assert!(Instant::now() < until, "{id}"),
         }
@@ -67,6 +64,27 @@ fn runtime_replaces_removes_and_inherits_only_in_its_window() {
     assert!(first.remove("child"));
     assert!(read(&mut local, &text, 0).is_empty());
     assert_eq!(read(&mut other, &text, 0)[0].kind, TokenKind::Number);
+}
+
+#[test]
+fn embedded_grammar_survives_a_failed_override_and_a_reload() {
+    let registry = LanguageRegistry::new();
+    let mut highlighter = registry.highlighter("d");
+    let text = Rope::from_str("return");
+    register(&registry, "language d\nmode code\n  /x*/ text");
+    assert!(registry.select_now("d").is_none());
+    await_ready(builtin(), "d", &mut highlighter, &text);
+    assert_eq!(read(&mut highlighter, &text, 0)[0].kind, TokenKind::Keyword);
+
+    // 首次读取只启动新规则的编译，当前帧仍沿用内嵌的 D 规则。
+    register(&registry, "language d\nmode code\n  /return/ number");
+    assert_eq!(read(&mut highlighter, &text, 0)[0].kind, TokenKind::Keyword);
+    await_ready(&registry, "d", &mut highlighter, &text);
+    assert_eq!(read(&mut highlighter, &text, 0)[0].kind, TokenKind::Number);
+    assert!(highlighter.has_runtime_grammar());
+    registry.remove("d");
+    assert_eq!(read(&mut highlighter, &text, 0)[0].kind, TokenKind::Keyword);
+    assert!(!highlighter.has_runtime_grammar());
 }
 
 #[test]

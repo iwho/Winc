@@ -34,3 +34,65 @@ fn large_gb18030_search_uses_decoded_columns_after_an_ascii_header() {
     assert_eq!((matches[0].line, matches[0].cols.clone()), (1, 6..10));
     std::fs::remove_file(path).unwrap();
 }
+
+/// 同一行多处匹配以及跨不同缩进行的多处匹配，缓存行尾与缩进后仍保持精确的预览与高亮范围。
+#[test]
+fn cached_line_bounds_and_indent_preserve_previews_across_lines() {
+    let source = "    foo bar foo\n  baz foo\n\t\tfoo";
+    let multiline = Matcher::new(
+        r"foo|\n\z",
+        Options {
+            case_sensitive: true,
+            whole_word: false,
+            regex: true,
+        },
+    )
+    .unwrap();
+    assert!(multiline.is_multiline());
+    let (joined, starts) = joined_text(source);
+    let multi = joined_matches(&multiline, &joined, &starts, 10);
+
+    let single = Matcher::new(
+        "foo",
+        Options {
+            case_sensitive: true,
+            whole_word: false,
+            regex: false,
+        },
+    )
+    .unwrap();
+    let mut plain = Vec::new();
+    let _ = for_each_line(source, 0, true, |index, line| {
+        collect(&single, index, line, &mut plain, 10)
+    });
+
+    assert_eq!(multi, plain);
+    let previews: Vec<(&str, &str)> = multi
+        .iter()
+        .map(|m| (m.preview.as_str(), &m.preview[m.highlight.clone()]))
+        .collect();
+    assert_eq!(
+        previews,
+        [
+            ("foo bar foo", "foo"),
+            ("foo bar foo", "foo"),
+            ("baz foo", "foo"),
+            ("foo", "foo"),
+        ]
+    );
+}
+
+#[test]
+fn whole_file_search_rechecks_the_limit_while_the_file_grows() {
+    let size = LARGE_FILE as usize;
+    let mut bytes = vec![0; size - 1];
+    read_whole(&b"x"[..], &mut bytes, LARGE_FILE, || panic!("exact limit")).unwrap();
+    assert_eq!(bytes.len(), size);
+
+    bytes.truncate(size - 1);
+    let mut skipped = false;
+    let mut appended = &b"xyz"[..];
+    assert!(read_whole(&mut appended, &mut bytes, LARGE_FILE, || skipped = true).is_none());
+    assert!(skipped);
+    assert_eq!(appended, b"z");
+}

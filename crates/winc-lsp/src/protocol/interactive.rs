@@ -3,7 +3,7 @@
 use super::*;
 
 /// 服务器支持的交互功能。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct InteractiveOptions {
     /// 是否支持整份文档格式化。
     pub formatting: bool,
@@ -11,14 +11,24 @@ pub struct InteractiveOptions {
     pub range_formatting: bool,
     /// 是否支持文档符号。
     pub symbols: bool,
+    /// 是否支持折叠范围（`foldingRangeProvider`）。
+    pub folding: bool,
     /// 是否支持重命名。
     pub rename: bool,
     /// 是否可以先验证重命名位置。
     pub prepare_rename: bool,
     /// 是否支持查找文档内同一符号的其他出现。
     pub highlights: bool,
+    /// 是否支持查询位置所在的各层语法结构。
+    pub selection_ranges: bool,
     /// 是否支持代码操作。
     pub code_actions: bool,
+    /// 是否声明了全文自动修复（`codeActionKinds` 含 `source.fixAll` 或其子类别）。
+    pub fix_all: bool,
+    /// 是否声明了整理导入（`codeActionKinds` 含 `source.organizeImports` 或其子类别）。
+    pub organize_imports: bool,
+    /// 服务器在 `codeActionProvider.codeActionKinds` 中显式声明的类别；未声明该字段时为 `None`。
+    pub code_action_kinds: Option<Vec<String>>,
     /// 是否可以延迟获取代码操作内容。
     pub resolve_action: bool,
     /// 是否允许执行服务器命令。
@@ -35,10 +45,61 @@ pub struct InteractiveOptions {
     pub diagnostic: Option<DiagnosticOptions>,
     /// 是否支持类型层次结构（`typeHierarchyProvider`）。
     pub type_hierarchy: bool,
+    /// 是否支持调用层级（`callHierarchyProvider`）。
+    pub call_hierarchy: bool,
+    /// 是否支持联动编辑范围（`linkedEditingRangeProvider`）。
+    pub linked_editing: bool,
     /// 是否支持工作区符号（`workspaceSymbolProvider`）。
     pub workspace_symbols: bool,
     /// 是否可以延迟获取工作区符号的位置范围（`workspaceSymbol/resolve`）。
     pub resolve_workspace_symbol: bool,
+}
+
+impl InteractiveOptions {
+    /// 是否可以只查询类别 `kind` 的代码操作。
+    ///
+    /// 全文修复和整理导入在未列出 `codeActionKinds` 时仍需显式声明；服务器显式列出
+    /// `codeActionKinds` 时按前缀层级匹配。
+    pub fn offers_action(&self, kind: &str) -> bool {
+        if self.code_action_kinds.is_some() {
+            return self.offers_configured_action(kind);
+        }
+        if !self.code_actions {
+            return false;
+        }
+        if code_action_kind_within(kind, "source.fixAll") {
+            self.fix_all
+        } else if code_action_kind_within(kind, "source.organizeImports") {
+            self.organize_imports
+        } else {
+            true
+        }
+    }
+
+    /// 对于用户在 `codeActionsOnSave` 中显式配置的类别 `kind`，服务器是否可能支持该类别。
+    ///
+    /// 服务器显式列出了 `codeActionKinds` 时按层级校验；只声明 `codeActionProvider: true`
+    /// （未列出具体类别）时允许尝试请求。
+    pub fn offers_configured_action(&self, kind: &str) -> bool {
+        if !self.code_actions {
+            return false;
+        }
+        match &self.code_action_kinds {
+            Some(kinds) => kinds.iter().any(|declared| {
+                code_action_kind_within(kind, declared) || code_action_kind_within(declared, kind)
+            }),
+            None => true,
+        }
+    }
+}
+
+/// 一组联动编辑的范围：其中任一处的修改应同步到其余各处。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedRanges {
+    /// 各处范围。
+    pub ranges: Vec<Range>,
+    /// 范围内文字必须匹配的正则表达式，服务器未给出时为 `None`。
+    pub word_pattern: Option<String>,
 }
 
 /// 服务器声明的拉取诊断选项。
@@ -182,6 +243,15 @@ pub struct DocumentSymbol {
     pub children: Vec<DocumentSymbol>,
 }
 
+/// 服务器给出的折叠范围，只保留整行折叠所需的起止行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FoldingRange {
+    /// 范围的第一行（从 0 起）。
+    pub start_line: usize,
+    /// 范围的最后一行（从 0 起），折叠后与第一行之间的各行及此行不显示。
+    pub end_line: usize,
+}
+
 /// 工作区内的一个命名符号。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceSymbol {
@@ -284,10 +354,36 @@ pub struct CodeAction {
     pub(crate) original: Option<String>,
 }
 
+/// 协议操作类别 `kind` 是否是 `base` 或其子类别（`base.xxx`）。
+pub fn code_action_kind_within(kind: &str, base: &str) -> bool {
+    kind.strip_prefix(base)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
 impl CodeAction {
     /// 是否仍需解析才能应用。
     pub fn needs_resolve(&self) -> bool {
         self.edit.is_none() && self.command.is_none() && self.original.is_some()
+    }
+
+    /// 是否为指定类别或其子类别中可用的操作。只有命令时须由调用方明确授权。
+    pub fn can_apply_within(
+        &self,
+        kind: &str,
+        can_resolve: bool,
+        allow_command: impl FnOnce(&str) -> bool,
+    ) -> bool {
+        self.disabled.is_none()
+            && self
+                .kind
+                .as_deref()
+                .is_some_and(|k| code_action_kind_within(k, kind))
+            && (self.edit.is_some()
+                || can_resolve && self.needs_resolve()
+                || self
+                    .command
+                    .as_ref()
+                    .is_some_and(|cmd| allow_command(&cmd.name)))
     }
 }
 
@@ -345,16 +441,28 @@ pub(super) fn options(caps: Value<'_>, provider: impl Fn(&str) -> bool) -> Inter
             .and_then(|field| list(field, Value::text))
             .unwrap_or_default()
     };
+    let declared_action_kinds = caps
+        .field("codeActionProvider")
+        .and_then(|v| v.field("codeActionKinds"))
+        .and_then(|field| list(field, Value::text));
+    let action_kinds = declared_action_kinds.as_deref().unwrap_or(&[]);
+    let declares =
+        |base| (action_kinds.iter()).any(|kind: &String| code_action_kind_within(kind, base));
     InteractiveOptions {
         formatting: provider("documentFormattingProvider"),
         range_formatting: provider("documentRangeFormattingProvider"),
         symbols: provider("documentSymbolProvider"),
+        folding: provider("foldingRangeProvider"),
         rename: provider("renameProvider"),
         prepare_rename: caps
             .field("renameProvider")
             .is_some_and(|v| flag(v, "prepareProvider")),
         highlights: provider("documentHighlightProvider"),
+        selection_ranges: provider("selectionRangeProvider"),
         code_actions: provider("codeActionProvider"),
+        fix_all: declares("source.fixAll"),
+        organize_imports: declares("source.organizeImports"),
+        code_action_kinds: declared_action_kinds,
         resolve_action: caps
             .field("codeActionProvider")
             .is_some_and(|v| flag(v, "resolveProvider")),
@@ -382,6 +490,8 @@ pub(super) fn options(caps: Value<'_>, provider: impl Fn(&str) -> bool) -> Inter
                 inter_file: flag(v, "interFileDependencies"),
             }),
         type_hierarchy: provider("typeHierarchyProvider"),
+        call_hierarchy: provider("callHierarchyProvider"),
+        linked_editing: provider("linkedEditingRangeProvider"),
         workspace_symbols: provider("workspaceSymbolProvider"),
         resolve_workspace_symbol: caps
             .field("workspaceSymbolProvider")
@@ -413,7 +523,7 @@ pub(crate) fn text_edits(value: Value<'_>) -> Option<Vec<TextEdit>> {
 }
 
 /// 解码统一或逐文档的工作区修改。
-pub(crate) fn workspace_edit(value: Value<'_>) -> Option<WorkspaceEdit> {
+pub(crate) fn workspace_edit(value: Value<'_>, windows: bool) -> Option<WorkspaceEdit> {
     if !value.0.starts_with('{') {
         return None;
     }
@@ -426,7 +536,7 @@ pub(crate) fn workspace_edit(value: Value<'_>) -> Option<WorkspaceEdit> {
                 continue;
             };
             documents.push(DocumentEdit {
-                uri: doc.field("uri")?.text()?,
+                uri: crate::server::canonical_uri(&doc.field("uri")?.text()?, windows),
                 // 部分服务器（如 gopls）在未跟踪版本或未打开文件上发送 `version: 0`（Go 零值），
                 // 而客户端打开文档从 1 开始计数，0 按无版本处理。
                 version: doc
@@ -439,7 +549,7 @@ pub(crate) fn workspace_edit(value: Value<'_>) -> Option<WorkspaceEdit> {
     } else if let Some(changes) = value.field("changes").filter(|v| !v.is_null()) {
         for (uri, edits) in changes.object()? {
             documents.push(DocumentEdit {
-                uri: uri.text()?,
+                uri: crate::server::canonical_uri(&uri.text()?, windows),
                 version: None,
                 edits: text_edits(edits)?,
             });
@@ -463,10 +573,10 @@ pub(super) fn command(value: Value<'_>) -> Option<ServerCommand> {
 }
 
 /// 解码包含修改的操作或独立命令。
-pub(crate) fn code_action(value: Value<'_>) -> Option<CodeAction> {
+pub(crate) fn code_action(value: Value<'_>, windows: bool) -> Option<CodeAction> {
     let edit = match value.field("edit") {
-        Some(edit) => Some(workspace_edit(edit)?),
-        None => None,
+        Some(edit) if !edit.is_null() => Some(workspace_edit(edit, windows)?),
+        _ => None,
     };
     let command = value.field("command").and_then(|v| {
         if v.0.starts_with('{') {
@@ -491,11 +601,11 @@ pub(crate) fn code_action(value: Value<'_>) -> Option<CodeAction> {
 }
 
 /// 解码操作数组。空值表示当前没有可用的操作。
-pub(crate) fn code_actions(value: Value<'_>) -> Option<Vec<CodeAction>> {
+pub(crate) fn code_actions(value: Value<'_>, windows: bool) -> Option<Vec<CodeAction>> {
     if value.is_null() {
         Some(Vec::new())
     } else {
-        list(value, code_action)
+        list(value, |v| code_action(v, windows))
     }
 }
 
@@ -511,13 +621,80 @@ pub(crate) fn prepare_rename(value: Value<'_>) -> Option<RenameTarget> {
     }
 }
 
-/// 解码同一符号在文档内的各处出现，只保留范围；空值表示没有出现。
-pub(crate) fn highlights(value: Value<'_>) -> Option<Vec<Range>> {
+/// 文档高亮的访问种类（LSP `DocumentHighlightKind`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HighlightKind {
+    /// 普通文本匹配或未指定种类。
+    #[default]
+    Text,
+    /// 读取访问。
+    Read,
+    /// 写入访问。
+    Write,
+}
+
+/// 符号在当前文档中的一处引用高亮及其读写种类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DocumentHighlight {
+    /// 引用所在的范围。
+    pub range: Range,
+    /// 访问种类。
+    pub kind: HighlightKind,
+}
+
+/// 解码文档内其他出现的范围与读写种类。空值表示没有结果。
+pub(crate) fn highlights(value: Value<'_>) -> Option<Vec<DocumentHighlight>> {
     if value.is_null() {
         Some(Vec::new())
     } else {
-        list(value, |item| range(item.field("range")?))
+        list(value, |item| {
+            let kind = match item.field("kind").and_then(Value::number::<u64>) {
+                Some(2) => HighlightKind::Read,
+                Some(3) => HighlightKind::Write,
+                _ => HighlightKind::Text,
+            };
+            Some(DocumentHighlight {
+                range: range(item.field("range")?)?,
+                kind,
+            })
+        })
     }
+}
+
+/// 解码各位置所在的语法结构，每个位置的范围由内到外排列。空值表示没有结果。
+pub(crate) fn selection_ranges(value: Value<'_>) -> Option<Vec<Vec<Range>>> {
+    if value.is_null() {
+        return Some(Vec::new());
+    }
+    let chain = |item: Value<'_>| {
+        let mut chain = Vec::new();
+        let mut next = Some(item);
+        while let Some(item) = next.filter(|item| !item.is_null()) {
+            chain.push(range(item.field("range")?)?);
+            next = item.field("parent");
+        }
+        Some(chain)
+    };
+    Some(
+        value
+            .array()?
+            .map(|item| chain(item).unwrap_or_default())
+            .collect(),
+    )
+}
+
+/// 解码联动编辑的范围，空值或没有范围表示该处没有联动。
+pub(crate) fn linked_ranges(value: Value<'_>) -> Option<LinkedRanges> {
+    if value.is_null() {
+        return Some(LinkedRanges {
+            ranges: Vec::new(),
+            word_pattern: None,
+        });
+    }
+    Some(LinkedRanges {
+        ranges: list(value.field("ranges")?, range)?,
+        word_pattern: value.field("wordPattern").and_then(Value::text),
+    })
 }
 
 /// 解码签名并把以 UTF-16 表示的参数范围转换为字符串字节范围。
@@ -598,6 +775,8 @@ pub(crate) fn symbols(value: Value<'_>) -> Option<Vec<DocumentSymbol>> {
 
 /// 把扁平的符号排成层级，范围落在其他符号范围之内的记为其中最内层者的下级。
 fn nest(mut items: Vec<DocumentSymbol>) -> Vec<DocumentSymbol> {
+    // 层级会被递归处理，层数不设上限时可能耗尽调用栈。
+    const MAX_DEPTH: usize = 64;
     items.sort_by_key(|item| (item.range.start, std::cmp::Reverse(item.range.end)));
     let mut roots = Vec::new();
     let mut open: Vec<DocumentSymbol> = Vec::new();
@@ -611,7 +790,9 @@ fn nest(mut items: Vec<DocumentSymbol>) -> Vec<DocumentSymbol> {
     };
     for item in items {
         while open.last().is_some_and(|parent| {
-            item.range.start >= parent.range.end || item.range.end > parent.range.end
+            item.range.start >= parent.range.end
+                || item.range.end > parent.range.end
+                || open.len() >= MAX_DEPTH
         }) {
             close(&mut open, &mut roots);
         }
@@ -619,6 +800,24 @@ fn nest(mut items: Vec<DocumentSymbol>) -> Vec<DocumentSymbol> {
     }
     while close(&mut open, &mut roots).is_some() {}
     roots
+}
+
+/// 解码折叠范围，无法解码的项略过。
+fn folding_ranges(value: Value<'_>) -> Option<Vec<FoldingRange>> {
+    if value.is_null() {
+        return Some(Vec::new());
+    }
+    Some(
+        value
+            .array()?
+            .filter_map(|item| {
+                Some(FoldingRange {
+                    start_line: item.field("startLine")?.number()?,
+                    end_line: item.field("endLine")?.number()?,
+                })
+            })
+            .collect(),
+    )
 }
 
 /// 解码全文、可见范围或增量的整数数组。
@@ -677,10 +876,16 @@ pub enum InteractiveRequest {
     Format(Formatting),
     /// 读取文档符号。
     Symbols,
+    /// 读取文档的折叠范围。
+    Folding,
     /// 验证改名位置。
     PrepareRename(Position),
     /// 查找该位置的符号在文档内的各处出现。
     Highlights(Position),
+    /// 查询各位置所在的各层语法结构。
+    SelectionRanges(Vec<Position>),
+    /// 查询该位置的联动编辑范围，例如成对的标签名。
+    LinkedEditing(Position),
     /// 请求修改名称。
     Rename {
         /// 要改名的位置。
@@ -694,6 +899,10 @@ pub enum InteractiveRequest {
         range: Range,
         /// 适用于查询范围的诊断。
         diagnostics: Vec<Diagnostic>,
+        /// 限定返回的操作类别（如 `"source.fixAll"`）；`None` 表示不限定。
+        only: Option<String>,
+        /// 是否由编辑器自动触发（对应协议 `triggerKind`：假为 1 显式调用，真为 2 自动触发）。
+        automatic: bool,
     },
     /// 取得代码操作所需的修改或命令。
     ResolveAction(Box<CodeAction>),
@@ -715,6 +924,15 @@ pub enum InteractiveRequest {
     Diagnostics(DiagnosticQuery),
     /// 准备该位置的类型层次结构项（`textDocument/prepareTypeHierarchy`）。
     PrepareTypeHierarchy(Position),
+    /// 准备光标处的调用层级。
+    PrepareCallHierarchy(Position),
+    /// 查询调用该项或被该项调用的符号。
+    Calls {
+        /// 为真时查询调用者，否则查询被调用者。
+        incoming: bool,
+        /// 准备或上次展开时收到的符号。
+        item: std::sync::Arc<CallItem>,
+    },
     /// 查询类型层次结构项的父级类型与接口（`typeHierarchy/supertypes`）。
     TypeHierarchySupertypes(TypeHierarchyItem),
     /// 切换 C/C++/Objective-C 头文件与源文件（clangd 扩展 `textDocument/switchSourceHeader`）。
@@ -734,6 +952,47 @@ pub struct TypeHierarchyItem {
     pub(crate) original: String,
 }
 
+/// 调用层级中的符号及其与上级的调用关系。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallItem {
+    /// 服务器报告的符号名。
+    pub name: String,
+    /// 与文档大纲相同的 LSP 符号类别。
+    pub kind: Option<u32>,
+    /// 符号的定义位置。
+    pub location: Location,
+    /// 调用方文档中的调用点。查询被调用者时，调用方是上级。
+    sites: Vec<Range>,
+    /// 仅将原始符号原样回传给来源服务器，保留其私有字段。
+    pub(crate) original: String,
+}
+
+impl CallItem {
+    /// 每个调用点对应一个跳转目标。根节点或服务器未提供调用点时，跳到符号的声明。
+    ///
+    /// `fromRanges` 始终属于调用方：查调用者时是返回的符号，查被调用者时是上级符号。
+    pub fn targets<'a>(
+        &'a self,
+        parent: Option<&'a Self>,
+        incoming: bool,
+    ) -> impl Iterator<Item = Location> + 'a {
+        let caller = if incoming {
+            self
+        } else {
+            parent.unwrap_or(self)
+        };
+        self.sites
+            .iter()
+            .map(move |&range| Location {
+                uri: caller.location.uri.clone(),
+                range,
+                selection: range,
+                origin: None,
+            })
+            .chain(self.sites.is_empty().then(|| self.location.clone()))
+    }
+}
+
 /// 其他交互请求的应答。
 #[derive(Debug)]
 pub enum InteractiveResponse {
@@ -741,10 +1000,16 @@ pub enum InteractiveResponse {
     Format(Vec<TextEdit>),
     /// 文档符号。
     Symbols(Vec<DocumentSymbol>),
+    /// 文档的折叠范围。
+    Folding(Vec<FoldingRange>),
     /// 服务器认可的改名位置。
     PrepareRename(Option<RenameTarget>),
     /// 同一符号在文档内各处出现的范围。
-    Highlights(Vec<Range>),
+    Highlights(Vec<DocumentHighlight>),
+    /// 各位置所在的语法结构，由内到外排列。
+    SelectionRanges(Vec<Vec<Range>>),
+    /// 联动编辑的范围。
+    LinkedEditing(LinkedRanges),
     /// 重命名带来的工作区修改。
     Rename(Option<WorkspaceEdit>),
     /// 当前可用的操作。
@@ -769,6 +1034,8 @@ pub enum InteractiveResponse {
     Diagnostics(DiagnosticReport),
     /// 准备得到的类型层次结构项，供后续 `supertypes` 请求回传。
     TypeHierarchyItems(Vec<TypeHierarchyItem>),
+    /// 调用层级的根或一层相邻符号。
+    Calls(Vec<CallItem>),
     /// 父级类型与接口的位置列表。
     Locations(Vec<Location>),
     /// 对应的头文件或源文件 URI，未找到时为 `None`。
@@ -790,10 +1057,16 @@ pub(crate) enum InteractiveKind {
     Format,
     /// 文档符号。
     Symbols,
+    /// 折叠范围。
+    Folding,
     /// 改名位置。
     PrepareRename,
     /// 符号的各处出现。
     Highlights,
+    /// 各层语法结构。
+    SelectionRanges,
+    /// 联动编辑的范围。
+    LinkedEditing,
     /// 重命名。
     Rename,
     /// 代码操作列表。
@@ -818,6 +1091,10 @@ pub(crate) enum InteractiveKind {
     Diagnostics,
     /// 准备类型层次结构。
     PrepareTypeHierarchy,
+    /// 准备调用层级。
+    PrepareCallHierarchy,
+    /// 查询直接调用关系，布尔值表示是否查询调用者。
+    Calls(bool),
     /// 查询父级类型。
     TypeHierarchySupertypes,
     /// 切换头文件与源文件。
@@ -835,8 +1112,11 @@ impl InteractiveRequest {
         match self {
             Self::Format(_) => K::Format,
             Self::Symbols => K::Symbols,
+            Self::Folding => K::Folding,
             Self::PrepareRename(_) => K::PrepareRename,
             Self::Highlights(_) => K::Highlights,
+            Self::SelectionRanges(_) => K::SelectionRanges,
+            Self::LinkedEditing(_) => K::LinkedEditing,
             Self::Rename { .. } => K::Rename,
             Self::Actions { .. } => K::Actions,
             Self::ResolveAction(_) => K::ResolvedAction,
@@ -849,6 +1129,8 @@ impl InteractiveRequest {
             Self::ResolveInlay(_) => K::ResolvedInlay,
             Self::Diagnostics(_) => K::Diagnostics,
             Self::PrepareTypeHierarchy(_) => K::PrepareTypeHierarchy,
+            Self::PrepareCallHierarchy(_) => K::PrepareCallHierarchy,
+            Self::Calls { incoming, .. } => K::Calls(*incoming),
             Self::TypeHierarchySupertypes(_) => K::TypeHierarchySupertypes,
             Self::SwitchSourceHeader => K::SwitchSourceHeader,
             Self::WorkspaceSymbols(_) => K::WorkspaceSymbols,
@@ -862,9 +1144,15 @@ impl InteractiveRequest {
             Self::Format(options) if options.range.is_some() => caps.range_formatting,
             Self::Format(_) => caps.formatting,
             Self::Symbols => caps.symbols,
+            Self::Folding => caps.folding,
             Self::PrepareRename(_) => caps.prepare_rename,
             Self::Highlights(_) => caps.highlights,
+            Self::SelectionRanges(_) => caps.selection_ranges,
+            Self::LinkedEditing(_) => caps.linked_editing,
             Self::Rename { .. } => caps.rename,
+            Self::Actions {
+                only: Some(kind), ..
+            } => caps.offers_configured_action(kind),
             Self::Actions { .. } => caps.code_actions,
             Self::ResolveAction(action) => caps.resolve_action && action.original.is_some(),
             Self::Execute(_) => caps.execute_command,
@@ -879,6 +1167,7 @@ impl InteractiveRequest {
             Self::ResolveInlay(hint) => caps.inlay_hints == Some(true) && hint.resolvable(),
             Self::Diagnostics(_) => caps.diagnostic.is_some(),
             Self::PrepareTypeHierarchy(_) | Self::TypeHierarchySupertypes(_) => caps.type_hierarchy,
+            Self::PrepareCallHierarchy(_) | Self::Calls { .. } => caps.call_hierarchy,
             Self::SwitchSourceHeader => true,
             Self::WorkspaceSymbols(_) => caps.workspace_symbols,
             Self::ResolveWorkspaceSymbol(symbol) => {
@@ -892,19 +1181,23 @@ impl InteractiveRequest {
 pub(crate) fn interactive_response(
     value: Value<'_>,
     kind: InteractiveKind,
+    windows: bool,
 ) -> Option<InteractiveResponse> {
     use InteractiveKind as K;
     use InteractiveResponse as R;
     Some(match kind {
         K::Format => R::Format(text_edits(value)?),
         K::Symbols => R::Symbols(symbols(value)?),
+        K::Folding => R::Folding(folding_ranges(value)?),
         K::PrepareRename if value.is_null() => R::PrepareRename(None),
         K::PrepareRename => R::PrepareRename(Some(prepare_rename(value)?)),
         K::Highlights => R::Highlights(highlights(value)?),
+        K::SelectionRanges => R::SelectionRanges(selection_ranges(value)?),
+        K::LinkedEditing => R::LinkedEditing(linked_ranges(value)?),
         K::Rename if value.is_null() => R::Rename(None),
-        K::Rename => R::Rename(Some(workspace_edit(value)?)),
-        K::Actions => R::Actions(code_actions(value)?),
-        K::ResolvedAction => R::ResolvedAction(Box::new(code_action(value)?)),
+        K::Rename => R::Rename(Some(workspace_edit(value, windows)?)),
+        K::Actions => R::Actions(code_actions(value, windows)?),
+        K::ResolvedAction => R::ResolvedAction(Box::new(code_action(value, windows)?)),
         K::Executed => R::Executed,
         K::Signature => R::Signature(signature(value)),
         K::SemanticFull => R::SemanticFull(semantic(value)?),
@@ -915,13 +1208,15 @@ pub(crate) fn interactive_response(
         K::ResolvedInlay => R::ResolvedInlay(Box::new(inlay_hint(value)?)),
         K::Diagnostics => R::Diagnostics(report(value)?),
         K::PrepareTypeHierarchy => R::TypeHierarchyItems(type_hierarchy_items(value)?),
+        K::PrepareCallHierarchy => R::Calls(call_items(value, None)?),
+        K::Calls(incoming) => R::Calls(call_items(value, Some(incoming))?),
         K::TypeHierarchySupertypes => R::Locations(type_hierarchy_locations(value)?),
         K::SwitchSourceHeader if value.is_null() => R::SwitchSourceHeader(None),
         K::SwitchSourceHeader => R::SwitchSourceHeader(
             value
                 .text()
                 .filter(|uri| !uri.is_empty())
-                .map(|uri| crate::server::canonical_uri(&uri)),
+                .map(|uri| crate::server::canonical_uri(&uri, windows)),
         ),
         K::WorkspaceSymbols => R::WorkspaceSymbols(workspace_symbols(value)?),
         K::ResolvedWorkspaceSymbol => {
@@ -975,22 +1270,47 @@ fn type_hierarchy_locations(value: Value<'_>) -> Option<Vec<Location>> {
     if value.is_null() {
         return Some(Vec::new());
     }
-    Some(
-        value
-            .array()?
-            .filter_map(|item| {
-                let uri = item.field("uri")?.text()?;
-                let span = range(item.field("range")?)?;
-                let selection = item.field("selectionRange").and_then(range).unwrap_or(span);
-                Some(Location {
-                    uri,
-                    range: span,
-                    selection,
-                    origin: None,
-                })
-            })
-            .collect(),
-    )
+    Some(value.array()?.filter_map(hierarchy_location).collect())
+}
+
+fn hierarchy_location(item: Value<'_>) -> Option<Location> {
+    let uri = item.field("uri")?.text()?;
+    let span = range(item.field("range")?)?;
+    let selection = item.field("selectionRange").and_then(range).unwrap_or(span);
+    Some(Location {
+        uri,
+        range: span,
+        selection,
+        origin: None,
+    })
+}
+
+fn call_items(value: Value<'_>, incoming: Option<bool>) -> Option<Vec<CallItem>> {
+    if value.is_null() {
+        return Some(Vec::new());
+    }
+    let decode = |edge: Value<'_>| {
+        let item = match incoming {
+            Some(true) => edge.field("from")?,
+            Some(false) => edge.field("to")?,
+            None => edge,
+        };
+        let sites = edge
+            .field("fromRanges")
+            .and_then(|v| v.array())
+            .into_iter()
+            .flatten()
+            .filter_map(range)
+            .collect();
+        Some(CallItem {
+            name: item.field("name")?.text()?,
+            kind: item.field("kind").and_then(Value::number),
+            location: hierarchy_location(item)?,
+            sites,
+            original: item.0.to_owned(),
+        })
+    };
+    Some(value.array()?.filter_map(decode).collect())
 }
 
 /// 解码文档诊断结果。`relatedDocuments` 不解码：客户端没有声明支持。

@@ -264,7 +264,7 @@ fn p0_plan_mode_and_review_flows() {
         ));
     }
     app.git.root = app.agent.as_ref().unwrap().git_repo.clone();
-    app.git.branches = vec![
+    app.git.branches = std::sync::Arc::new(vec![
         winc_editor::git::Branch {
             name: "feature".into(),
             remote: false,
@@ -289,7 +289,7 @@ fn p0_plan_mode_and_review_flows() {
             ahead: 0,
             behind: 0,
         },
-    ];
+    ]);
 
     paint(&mut app);
     assert!(

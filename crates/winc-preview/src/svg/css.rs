@@ -5,9 +5,12 @@
 //! `@media` 等以 `@` 开头的规则块整体跳过。
 
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use roxmltree::Node;
+
+use super::plain_attr;
 
 /// 一个样式表：文件中所有 `<style>` 里的规则，以及按最右边一段简单选择器建立的索引。
 ///
@@ -19,6 +22,8 @@ use roxmltree::Node;
 pub(super) struct Sheet {
     /// 按在样式表中的先后顺序排列的规则；优先级相同时，下标大的优先。
     rules: Vec<Rule>,
+    /// 每个声明块只保存一份，块内各项为小写的属性名及其值。
+    declarations: Vec<Vec<(String, String)>>,
     by_id: HashMap<String, Vec<usize>>,
     by_class: HashMap<String, Vec<usize>>,
     by_tag: HashMap<String, Vec<usize>>,
@@ -32,8 +37,8 @@ struct Rule {
     selector: Vec<(Combinator, Compound)>,
     /// 优先级（id 数，类、属性和伪类数，标签数），按元组字典序比较。
     specificity: (usize, usize, usize),
-    /// （属性名，值）列表，属性名为小写。
-    declarations: Vec<(String, String)>,
+    /// 选择器所在声明块的序号。
+    declarations: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -88,16 +93,19 @@ impl Sheet {
             if selectors.starts_with('@') || selectors.is_empty() {
                 continue;
             }
-            let declarations: Vec<(String, String)> = declarations(body)
-                .into_iter()
-                .map(|(k, v)| (k.into_owned(), v.to_owned()))
-                .collect();
+            let block = self.declarations.len();
+            self.declarations.push(
+                declarations(body)
+                    .into_iter()
+                    .map(|(k, v)| (k.into_owned(), v.to_owned()))
+                    .collect(),
+            );
             for selector in selectors.split(',') {
                 match parse_selector(selector.trim()) {
                     Some(selector) => self.push(Rule {
                         specificity: specificity(&selector),
                         selector,
-                        declarations: declarations.clone(),
+                        declarations: block,
                     }),
                     None => unknown = true,
                 }
@@ -129,10 +137,10 @@ impl Sheet {
         let mut candidates: Vec<usize> = Vec::new();
         if !self.rules.is_empty() {
             candidates.extend(&self.universal);
-            if let Some(bucket) = node.attribute("id").and_then(|id| self.by_id.get(id)) {
+            if let Some(bucket) = plain_attr(node, "id").and_then(|id| self.by_id.get(id)) {
                 candidates.extend(bucket);
             }
-            for class in node.attribute("class").unwrap_or("").split_whitespace() {
+            for class in plain_attr(node, "class").unwrap_or("").split_whitespace() {
                 if let Some(bucket) = self.by_class.get(class) {
                     candidates.extend(bucket);
                 }
@@ -140,15 +148,18 @@ impl Sheet {
             if let Some(bucket) = self.by_tag.get(node.tag_name().name()) {
                 candidates.extend(bucket);
             }
-            // 元素的 `class` 里同一个类可以写两次，同一个桶就会取到两次。
-            candidates.sort_unstable();
-            candidates.dedup();
             candidates.retain(|&i| matches(&self.rules[i].selector, node));
+            // 同一声明块有多个选择器匹配，或元素的 `class` 里同一个类写了两次时，只按最高优先级
+            // 应用一次。
+            candidates.sort_unstable_by_key(|&i| {
+                let rule = &self.rules[i];
+                (rule.declarations, Reverse(rule.specificity))
+            });
+            candidates.dedup_by_key(|i| self.rules[*i].declarations);
             candidates.sort_by_key(|&i| (self.rules[i].specificity, i));
         }
         candidates.into_iter().flat_map(move |i| {
-            self.rules[i]
-                .declarations
+            self.declarations[self.rules[i].declarations]
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
         })
@@ -330,12 +341,12 @@ fn matches_compound(c: &Compound, node: Node) -> bool {
     }
     if c.id
         .as_deref()
-        .is_some_and(|id| node.attribute("id") != Some(id))
+        .is_some_and(|id| plain_attr(node, "id") != Some(id))
     {
         return false;
     }
     if !c.classes.is_empty() {
-        let classes = node.attribute("class").unwrap_or("");
+        let classes = plain_attr(node, "class").unwrap_or("");
         if !c
             .classes
             .iter()
@@ -345,7 +356,7 @@ fn matches_compound(c: &Compound, node: Node) -> bool {
         }
     }
     for (name, value, word) in &c.attributes {
-        let Some(have) = node.attribute(name.as_str()) else {
+        let Some(have) = plain_attr(node, name) else {
             return false;
         };
         match value {

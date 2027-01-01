@@ -38,6 +38,7 @@ fn to_helper() -> Vec<ToHelper> {
         width: 1280,
         height: 768,
     };
+    let remote = |event| ToHelper::Remote { tab: 9, event };
     vec![
         ToHelper::Spawn {
             tab: 7,
@@ -52,6 +53,7 @@ fn to_helper() -> Vec<ToHelper> {
             banner: Vec::new(),
             replay: b"\x1b[0;1mok\x1b[0m\r\n".to_vec(),
             record: Some("/tmp/记录/1".into()),
+            keep: Some("/tmp/记录/2".into()),
         },
         ToHelper::Spawn {
             tab: 8,
@@ -66,6 +68,7 @@ fn to_helper() -> Vec<ToHelper> {
             banner: b"\x1b[2m> run\x1b[0m\r\n".to_vec(),
             replay: Vec::new(),
             record: None,
+            keep: None,
         },
         ToHelper::Input {
             tab: 1,
@@ -100,10 +103,42 @@ fn to_helper() -> Vec<ToHelper> {
             cursor: [7, 8, 9],
             palette: [[10, 11, 12]; 16],
         }),
+        ToHelper::SpawnRemote {
+            tab: 9,
+            command: b"cd '/srv' && exec $SHELL -l".to_vec(),
+            scrollback: 10_000,
+            size,
+            banner: Vec::new(),
+            replay: b"ok\r\n".to_vec(),
+            record: Some("/tmp/记录/2".into()),
+        },
+        remote(RemoteEvent::Output(vec![0xff, 0])),
+        remote(RemoteEvent::Written(1 << 20)),
+        remote(RemoteEvent::End(Some(-1))),
+        remote(RemoteEvent::End(None)),
+        remote(RemoteEvent::Attached {
+            size,
+            nonces: [Some("ab".into()), None, Some("cd".into())],
+            repaints: true,
+            program: b"/bin/zsh".to_vec(),
+            screen: b"\x1b[0m$ ".to_vec(),
+        }),
+        remote(RemoteEvent::Process("vim".into())),
+        ToHelper::Keep {
+            tab: 1,
+            endpoint: Some("/tmp/记录/2".into()),
+        },
     ]
 }
 
 fn from_helper() -> Vec<FromHelper> {
+    let size = Size {
+        cols: 100,
+        rows: 30,
+        width: 1000,
+        height: 600,
+    };
+    let remote = |request| FromHelper::Remote { tab: 9, request };
     vec![
         FromHelper::Hello {
             magic: MAGIC,
@@ -276,11 +311,35 @@ fn from_helper() -> Vec<FromHelper> {
                 col: 0,
             },
         },
+        FromHelper::Event {
+            tab: 3,
+            event: Event::OpenUrl("http://localhost:5000/".into()),
+        },
+        FromHelper::Event {
+            tab: 4,
+            event: Event::OpenStdin(b"/tmp/\xff/winc.aB09xz67Yt/stdin".to_vec()),
+        },
+        FromHelper::Event {
+            tab: 4,
+            event: Event::OpenWait {
+                fifo: b"/tmp/winc.aB09xz67Yt/wait".to_vec(),
+                files: vec![(b"/srv/COMMIT_EDITMSG".to_vec(), 3, 5)],
+            },
+        },
         FromHelper::Process {
             tab: 1,
             name: "cargo".into(),
         },
-        FromHelper::Exited { tab: 1, code: 130 },
+        FromHelper::Exited {
+            tab: 1,
+            code: 130,
+            signal: None,
+        },
+        FromHelper::Exited {
+            tab: 1,
+            code: 143,
+            signal: Some(15),
+        },
         FromHelper::Disconnected { tab: 1 },
         FromHelper::Failed {
             tab: 1,
@@ -294,6 +353,16 @@ fn from_helper() -> Vec<FromHelper> {
             program: "sh".into(),
             error: "Permission denied".into(),
         },
+        remote(RemoteRequest::Start {
+            command: b"exec $SHELL -l".to_vec(),
+            size,
+        }),
+        remote(RemoteRequest::Input(b"ls\r".to_vec())),
+        remote(RemoteRequest::Resize(size)),
+        remote(RemoteRequest::Read(7)),
+        remote(RemoteRequest::Close),
+        remote(RemoteRequest::Clear),
+        FromHelper::Kept { tab: 3, on: true },
     ]
 }
 

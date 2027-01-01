@@ -10,6 +10,10 @@ use std::time::{Duration, Instant};
 
 use super::*;
 
+/// 只有加载图标在转动时两帧的最短间隔，约每秒 30 帧。
+///
+/// 每帧重绘整个窗口，而操作可能持续数分钟：低于刷新率可以减少占用，转动仍然连贯。
+const SPIN_INTERVAL: Duration = Duration::from_millis(33);
 /// 侧栏展开、收起的动画时长（取自调参）。
 pub(super) const SIDEBAR_ANIMATION: Duration = Duration::from_millis(200);
 /// 目录展开、收起的动画时长（取自调参）。
@@ -393,7 +397,7 @@ impl App {
 
     /// 是否播放过渡动画：以设置（`ui.animations`）为准，没有设置时跟随系统的「减弱动态效果」。
     ///
-    /// 系统的设置只在 macOS 上读取，测试中视为未开启，使结果不随运行测试的机器变化。
+    /// 系统的设置只在 macOS 和 Windows 上读取，测试中视为未开启，使结果不随运行测试的机器变化。
     pub(crate) fn animations_on(&self) -> bool {
         let reduced = !cfg!(test) && system_reduces_motion();
         self.config.ui_animations.unwrap_or(!reduced)
@@ -413,6 +417,7 @@ impl App {
         }
 
         settle(&mut self.panels.sidebar.motion, |m| m.clock);
+        self.settle_plugin_panel();
         settle(&mut self.panels.tree.motion, |m| m.clock);
         self.panels.tree.labels.settle();
         self.git.commit.names.settle();
@@ -422,6 +427,7 @@ impl App {
         settle(&mut self.git.commit.motion, |m| m.clock);
         settle(&mut self.git.log.branches_motion, |m| m.1);
         settle(&mut self.git.log.details_motion, |m| m.1);
+        settle(&mut self.git.log.commit_info_motion, |m| m.1);
         settle(&mut self.git.log.branch_fold, |m| m.clock);
         settle(&mut self.git.log.details_fold, |m| m.clock);
         settle(&mut self.git.log.panel_fold, |m| m.clock);
@@ -440,6 +446,8 @@ impl App {
         settle(&mut self.panels.outline.motion, |m| m.1);
         settle(&mut self.panels.outline.fold, |f| f.clock);
         settle(&mut self.panels.sidebar.project_motion, |m| m.1);
+        settle(&mut self.panels.open_editors.motion, |m| m.1);
+        self.panels.sections.settle();
         settle(&mut self.preview.markdown.toc_fade, |c| *c);
         settle(&mut self.preview.markdown.toc_close, |c| *c);
         settle(&mut self.preview.markdown.toc_glow, |g| g.1);
@@ -450,6 +458,8 @@ impl App {
         settle(&mut self.git.commit.card.motion, |m| m.1);
         settle(&mut self.git.commit.undo.motion, |m| m.1);
         settle(&mut self.panels.global.field_motion, |m| m.2);
+        let find = &mut self.bars.find;
+        find.replace_fx.track(find.replace_open, None);
         settle(&mut self.panels.global.motion, |m| m.clock);
         settle(&mut self.motion.fold_motion, |m| m.clock);
         if let Some(motion) = &mut self.motion.caret_motion {
@@ -463,7 +473,7 @@ impl App {
         settle(&mut self.preview.pdf.zoom_motion, |m| m.clock);
         settle(&mut self.preview.picture_view.zoom_motion, |m| m.clock);
         settle(&mut self.preview.pdf.strip_motion, |m| m.1);
-        settle(&mut self.preview.latex.status_motion, |m| m.2);
+        settle(&mut self.preview.pdf.status_motion, |m| m.2);
         if let Some(dialog) = &mut self.overlays.form_dialog {
             settle(&mut dialog.confirm_motion, |m| m.2);
         }
@@ -503,6 +513,7 @@ impl App {
             bar.settle();
         }
         settle(&mut self.settings.switch_slide, |s| s.1);
+        settle(&mut self.settings.fold, |s| s.clock);
         settle(&mut self.settings.key_slide, |s| s.1);
         settle(&mut self.motion.setup_intro, |c| *c);
         settle(&mut self.motion.setup_outro, |c| *c);
@@ -529,19 +540,38 @@ impl App {
         }
     }
 
-    /// 一帧绘制完成后，如果仍有动画在进行，则安排下一帧。
+    /// 一帧绘制完成后，如果仍有动画在进行，则安排下一帧。只有加载图标在转动时按计时器每隔
+    /// [`SPIN_INTERVAL`] 绘制一帧。
     ///
-    /// 存在显示链接时，由显示链接在下一次屏幕刷新时唤醒界面；否则按计时器，
-    /// 在本帧开始时刻 `started` 之后经过一个 `frame_interval` 唤醒。
+    /// 优先跟随显示链接或 Wayland 合成器的帧回调，其余窗口按计时器唤醒。
     pub(super) fn schedule_frame(&mut self, started: Instant) {
         let animating = self.animating();
+        let interval = self.frame.frame_interval;
+        self.frame.next_frame =
+            (!animating && self.spinning()).then(|| started + interval.max(SPIN_INTERVAL));
         #[cfg(any(target_os = "macos", windows))]
         if let Some(link) = &mut self.frame.display_link {
             link.set_running(animating);
-            self.frame.next_frame = None;
             return;
         }
-        self.frame.next_frame = animating.then(|| started + self.frame.frame_interval);
+        if animating {
+            if self.waits_for_callback() {
+                // 呈现前已请求帧回调，winit 会等到回调后才派发下一次重绘。
+                self.request_redraw();
+            } else {
+                self.frame.next_frame = Some(started + interval);
+            }
+        }
+    }
+
+    /// 绘制插件页面时调用：页面中的过渡没有结束，按显示器的刷新率绘制下一帧。
+    pub(crate) fn keep_page_moving(&mut self) {
+        self.frame.page_moving = true;
+    }
+
+    /// 正在绘制的页面或对话框中有加载图标或加载条，每隔 [`SPIN_INTERVAL`] 绘制一帧。
+    pub(crate) fn keep_page_spinning(&mut self) {
+        self.frame.page_spinning = true;
     }
 
     /// 本帧未能绘制时（呈现缓冲均被合成器占用，见 `Renderer::draw`）安排重绘。
@@ -559,9 +589,25 @@ impl App {
         self.frame.next_frame = Some(started + self.frame.frame_interval);
     }
 
-    /// 是否有动画正在进行，包括滚动条的淡入、淡出和变色。
+    /// 是否有加载图标在转动，或有插件市场的加载占位在闪动。持续到操作结束，时长没有上限，与
+    /// [`Self::animating`] 中的过渡分开判断。
+    pub(super) fn spinning(&self) -> bool {
+        self.frame.page_spinning
+            || self.notices.spinning()
+            || self.http_animating()
+            || self.plugin_buttons_spinning()
+            || self.plugin_settings_spinning()
+            || ((self.git.branch.running.is_some()
+                || self.commit_refreshing()
+                || self.git.commit.generating.running())
+                && self.commit_shown())
+    }
+
+    /// 是否有过渡动画正在进行，包括滚动条的淡入、淡出和变色。
     pub(super) fn animating(&self) -> bool {
-        self.panels.sidebar.motion.is_some()
+        self.frame.page_moving
+            || self.panels.sidebar.motion.is_some()
+            || self.plugin_panel_moving()
             || self.panels.tree.motion.is_some()
             || self.panes.motion.is_some()
             || self.panels.tree.labels.moving()
@@ -571,6 +617,7 @@ impl App {
             || self.git.commit.motion.is_some()
             || self.git.log.branches_motion.is_some()
             || self.git.log.details_motion.is_some()
+            || self.git.log.commit_info_motion.is_some()
             || self.git.log.branch_fold.is_some()
             || self.git.log.details_fold.is_some()
             || self.git.log.panel_fold.is_some()
@@ -590,6 +637,8 @@ impl App {
             || self.panels.outline.motion.is_some()
             || self.panels.outline.fold.is_some()
             || self.panels.sidebar.project_motion.is_some()
+            || self.panels.open_editors.motion.is_some()
+            || self.panels.sections.moving()
             || self.preview.markdown.toc_fade.is_some()
             || self.preview.markdown.toc_close.is_some()
             || self.preview.markdown.toc_glow.is_some()
@@ -604,6 +653,7 @@ impl App {
             || self.panels.global.motion.is_some()
             || self.drag_autoscrolling()
             || self.panels.global.rows_moving()
+            || self.bars.find.replace_fx.moving()
             || self.motion.fold_motion.is_some()
             || self.motion.diff_fold.is_some()
             || self.git.combined.as_ref().is_some_and(|t| t.folding())
@@ -617,7 +667,7 @@ impl App {
             || self.preview.pdf.zoom_motion.is_some()
             || self.preview.picture_view.zoom_motion.is_some()
             || self.preview.pdf.strip_motion.is_some()
-            || self.preview.latex.status_motion.is_some()
+            || self.preview.pdf.status_motion.is_some()
             || (self.overlays.form_dialog.as_ref()).is_some_and(|d| d.confirm_motion.is_some())
             || self.preview.pdf.tools.motion.is_some()
             || self.overlays.picker.fold.is_some()
@@ -637,6 +687,7 @@ impl App {
             || self.motion.plugin_card.motion.is_some()
             || self.settings.mode_slide.is_some()
             || self.settings.switch_slide.is_some()
+            || self.settings.fold.is_some()
             || self.settings.key_slide.is_some()
             || self.motion.setup_intro.is_some()
             || self.motion.setup_outro.is_some()
@@ -671,15 +722,12 @@ impl App {
             || self.tooltip_fading_in()
             || (self.disk.loads.bar).is_some_and(|b| b.clock.is_some())
             || self.http_animating()
+            || self.http_finishing()
             || self.agent_animating()
             || (self.animations_on() && self.shell.as_ref().is_some_and(|shell| shell.animating()))
             || self.plugin_buttons_spinning()
             || self.plugin_settings_animating()
-            || ((self.git.branch.running.is_some()
-                || self.git.branch.finished.is_some()
-                || self.commit_refreshing()
-                || self.git.commit.generating.running())
-                && self.commit_shown())
+            || (self.git.branch.finished.is_some() && self.commit_shown())
     }
 }
 
@@ -694,11 +742,22 @@ pub use presence::*;
 pub(crate) enum TipPlace {
     /// 按钮下方居中（下方放不下时在上方）。
     Below,
+    /// 对准名称区域末尾的图标，向上弹出，顶部空间不足时翻到下方。
+    AboveEnd,
     /// 按钮左侧、与按钮同高：概览标尺紧靠窗口右边缘。
     Beside,
     /// 列表的一行：文字从鼠标的横坐标开始，放在这一行下方（放不下时在上方）。
     Pointer,
 }
+
+/// 悬停提示第一行文字之前的图标及其颜色。
+pub(crate) type TipIcon = (
+    crate::app::plugins::sidebar_pages::PageTabSymbol,
+    cpui_render::Color,
+);
+
+/// 画出的提示：对着的范围、文字、位置和图标。
+pub(crate) type DrawnTip = (Rect, String, TipPlace, Option<TipIcon>);
 
 /// 工具栏按钮悬停提示的计时状态。
 #[derive(Default)]
@@ -709,10 +768,10 @@ pub struct Tooltip {
     pub(crate) shown: bool,
     /// 开始悬停时鼠标的横坐标：对着列表一行的提示从这里开始（见 [`TipPlace::Pointer`]）。
     pub(crate) pointer_x: f32,
-    /// 最近一次画出的提示：对着的范围、文字和位置（见 `view::draw_tip`）。
-    pub(crate) last: std::cell::RefCell<Option<(Rect, String, TipPlace)>>,
-    /// 鼠标离开后正在淡出的提示和淡出的时钟。
-    pub(crate) leaving: Option<(Rect, String, TipPlace, Clock)>,
+    /// 最近一次画出的提示：对着的范围、文字、位置（见 `view::draw_tip`）和图标。
+    pub(crate) last: std::cell::RefCell<Option<DrawnTip>>,
+    /// 鼠标离开后正在淡出的提示、淡出的时钟和提示的图标。
+    pub(crate) leaving: Option<(Rect, String, TipPlace, Clock, Option<TipIcon>)>,
     /// 输入后暂停诊断提示，直到鼠标再次移动。
     pub(in crate::app) lsp_dismissed: bool,
     /// 行尾追溯刚进入或刚被关闭时的鼠标位置：过滤点击/切行后的微小抖动，位移达阈值才开始计时。
@@ -723,10 +782,20 @@ pub struct Tooltip {
 pub(crate) const TOOLTIP_FADE: Duration = DETAILS_FADE;
 
 impl App {
-    /// 当前悬停目标对应的提示延迟：行尾 Git Blame 卡片更长，普通提示用 [`TOOLTIP_DELAY`]。
+    /// 行尾 Git Blame 悬浮卡片的显示延迟（毫秒，默认 900 ms，可在配置中调整）。
+    pub(crate) fn inline_blame_hover_delay(&self) -> Duration {
+        Duration::from_millis(
+            self.config
+                .git_inline_blame_hover_delay
+                .unwrap_or(winc_config::Config::GIT_INLINE_BLAME_HOVER_DELAY),
+        )
+    }
+
+    /// 当前悬停目标对应的提示延迟：行尾 Git Blame 卡片使用 [`Self::inline_blame_hover_delay`]，
+    /// 普通提示用 [`TOOLTIP_DELAY`]。
     pub(crate) fn tooltip_delay(&self) -> Duration {
         if matches!(self.pointer.hover, Hover::InlineBlame(_)) {
-            winc_theme::BLAME_HOVER_DELAY
+            self.inline_blame_hover_delay()
         } else {
             winc_theme::TOOLTIP_DELAY
         }
@@ -775,9 +844,9 @@ impl App {
         ) {
             return;
         }
-        if let (true, Some((rect, label, place))) = (self.overlays.tooltip.shown, last) {
+        if let (true, Some((rect, label, place, icon))) = (self.overlays.tooltip.shown, last) {
             let clock = self.clock(TOOLTIP_FADE);
-            self.overlays.tooltip.leaving = clock.map(|c| (rect, label, place, c));
+            self.overlays.tooltip.leaving = clock.map(|c| (rect, label, place, c, icon));
         }
     }
 }
@@ -799,13 +868,18 @@ impl Default for Blink {
     }
 }
 
-/// 系统是否开启了「减弱动态效果」；没有读取该设置的平台上为否。
+/// 系统是否开启了「减弱动态效果」，在 Windows 上为关闭了「动画效果」。没有读取该设置的平台上
+/// 为否。
 fn system_reduces_motion() -> bool {
     #[cfg(target_os = "macos")]
     {
         crate::macos::reduce_motion()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        !crate::windows::client_area_animation()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         false
     }

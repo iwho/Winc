@@ -15,8 +15,11 @@ use crate::app::{
 use winc_layout::PickerParts;
 
 mod notice;
+mod plugin_rows;
+mod project_icon;
 
 use notice::draw_notice;
+pub(super) use project_icon::draw_project_icon_dialog;
 
 /// 绘制跳转条（⌃G）：样式与查找条相同，浮在编辑区顶部居中，右端显示总行数。
 pub(super) fn draw_goto(app: &mut App, frame: &mut Frame<'_>) {
@@ -64,6 +67,9 @@ pub(super) fn draw_goto(app: &mut App, frame: &mut Frame<'_>) {
                 t!("workspace-rename-branch-placeholder"),
                 t!("workspace-rename-branch-hint").to_owned(),
             ),
+            crate::app::PromptKind::RenameSymbol { .. } => {
+                (t!("cmd-lsp-rename"), "", t!("lsp-rename-hint").to_owned())
+            }
             crate::app::PromptKind::NewChangelist { .. } => (
                 t!("git-changelist-new-title"),
                 t!("git-changelist-new-placeholder"),
@@ -75,9 +81,9 @@ pub(super) fn draw_goto(app: &mut App, frame: &mut Frame<'_>) {
                 t!("git-changelist-rename-hint").to_owned(),
             ),
             // Vim 模式的命令行与查找画在状态栏所在的一行，不经此处。
-            crate::app::PromptKind::VimSearch { .. } | crate::app::PromptKind::VimCommand => {
-                ("", "", String::new())
-            }
+            crate::app::PromptKind::VimSearch { .. }
+            | crate::app::PromptKind::VimCommand
+            | crate::app::PromptKind::VimFilter(_) => ("", "", String::new()),
         };
         // 右侧的说明最多占一半宽度，保证输入框留有空间。
         let (size, max) = (app.fonts.ui_small, bar.w / 2.0);
@@ -98,24 +104,71 @@ pub(super) fn draw_goto(app: &mut App, frame: &mut Frame<'_>) {
     }
 }
 
-/// 绘制面板中第 `i` 条结果所在行 `row` 的底色：选中的那一行铺选中色，鼠标悬停的那一行铺
-/// 悬停色。
-fn draw_pick_row(app: &App, frame: &mut Frame<'_>, row: Rect, i: usize, clip: Rect) {
+/// 绘制选择器行底色，返回是否选中或悬停。鼠标移到行内按钮时保留整行的悬停色。
+fn draw_pick_row(app: &App, frame: &mut Frame<'_>, row: Rect, i: usize, clip: Rect) -> bool {
     let p = &*app.palette;
-    let hovered = app.pointer.hover == Hover::PickerRow(i)
-        || matches!(
-            app.pointer.hover,
-            Hover::PickerPart(crate::app::PickerPart::ConfigureShortcut(hit))
-                if app.overlays.picker.hits.get(i) == Some(&hit)
-        );
+    let hovered = match app.pointer.hover {
+        Hover::PickerRow(r)
+        | Hover::PickerPart(PickerPart::ForgetFolder(r) | PickerPart::ForgetRemote(r)) => r == i,
+        Hover::PickerPart(PickerPart::ConfigureShortcut(hit)) => {
+            app.overlays.picker.hits.get(i) == Some(&hit)
+        }
+        _ => false,
+    };
     let color = if i == app.overlays.picker.selected {
         p.selected_inactive
     } else if hovered {
         p.hover
     } else {
-        return;
+        return false;
     };
     frame.rect_clipped(row.inset(6.0, 1.0), RADIUS_ROW, color, clip);
+    true
+}
+
+/// 选中或悬停时在行尾绘制移除按钮。始终为按钮留出空间，避免文字随鼠标移动。
+/// 返回行内文字的右边界。
+pub(super) fn draw_picker_remove(
+    app: &App,
+    frame: &mut Frame<'_>,
+    row: Rect,
+    clip: Rect,
+    part: PickerPart,
+    show: bool,
+    hits: &mut Vec<(Rect, PickerPart)>,
+) -> f32 {
+    let close = Rect::new(
+        row.right() - 8.0 - BUTTON_SMALL,
+        row.y + 2.0,
+        BUTTON_SMALL,
+        row.h - 4.0,
+    );
+    if show {
+        let over = app.pointer.hover == Hover::PickerPart(part);
+        let p = &*app.palette;
+        draw_button(frame, p, close, clip, over, false);
+        icons::close(frame, center(close), 6.5, p.text_muted, clip);
+        hits.push((close.intersect(clip), part));
+    }
+    close.x - 8.0
+}
+
+/// 绘制放大镜和右侧的数量或提示，返回与下方文件名对齐的输入区域。
+pub(super) fn picker_input_area(app: &App, frame: &mut Frame<'_>, bar: Rect, hint: &str) -> Rect {
+    let p = &*app.palette;
+    let x = bar.x + PICKER_ICON_X + icons::FILE_WIDTH / 2.0;
+    icons::magnifier(frame, (x, center(bar).1), p.text_dim, bar);
+
+    let start = bar.x + PICKER_TEXT_X;
+    let mut end = bar.right() - 14.0;
+    // 窄窗口中优先保留输入文字。
+    let room = end - 12.0 - start - 80.0;
+    if room > 0.0 && !hint.is_empty() {
+        let text = ellipsize(frame, hint, app.fonts.ui_small, room);
+        end -= frame.measure(Font::ui(app.fonts.ui_small), &text);
+        ui_text_small(frame, app, end, bar, &text, p.text_dim, bar);
+    }
+    Rect::new(start, bar.y, (end - 12.0 - start).max(0.0), bar.h)
 }
 
 /// 绘制快速打开卡片（⌘P）：上方是输入框，下方是结果列表。
@@ -144,58 +197,58 @@ fn draw_picker_card(app: &mut App, frame: &mut Frame<'_>) {
         return;
     }
 
-    if app.overlays.picker.places.is_some() {
+    if app.overlays.picker.places().is_some() {
         if let Some(caret) = super::editor::places::draw_live(app, frame, rect) {
             app.ime.cursor = Some(caret);
         }
-        let bar = crate::app::workspace::picker::picker_parts(app, rect).bar;
-        let dock = crate::app::workspace::picker::places_dock_button(bar);
-        app.hits.picker_parts = vec![(dock, crate::app::PickerPart::DockPlaces)];
         return;
     }
 
-    let parts = PickerParts::new(rect);
+    let parts = crate::app::workspace::picker::picker_parts(app, rect);
     let (bar, list) = (parts.bar, parts.list);
 
-    let hint_x = {
+    let text_area = {
         let app_mut = &mut *app;
         let p = &*app_mut.palette;
 
         draw_card(frame, p, rect, RADIUS_BAR, p.popup_bg);
 
-        // 输入框一行：左侧是放大镜，中间是输入区，右侧显示条目总数。放大镜与下方各行的文件
-        // 图标处于同一条竖直轴线上。
-        let x = bar.x + PICKER_ICON_X + icons::FILE_WIDTH / 2.0;
-        let cy = bar.y + bar.h / 2.0;
-        icons::magnifier(frame, (x, cy), p.text_dim, bar);
-
-        let total = if app_mut.overlays.picker.folders {
+        let total = if app_mut.overlays.picker.folders() {
             t!("workspace-picker-folders-new-window").to_owned()
-        } else if app_mut.overlays.picker.recent_files {
+        } else if app_mut.overlays.picker.recent_files() {
             t!(
                 "workspace-picker-recent-files",
                 count = app_mut.overlays.picker.hits.len()
             )
-        } else if app_mut.overlays.picker.remote.is_some() {
+        } else if app_mut.overlays.picker.remote().is_some() {
             // 目录阶段在右端显示正在浏览的主机。
             app_mut.remote_picker_host().unwrap_or_default().to_owned()
-        } else if app_mut.overlays.picker.vim_list.is_some()
+        } else if app_mut.overlays.picker.vim_list().is_some()
             || app_mut.overlays.picker.tab_windows.is_some()
         {
             String::new()
-        } else if app_mut.overlays.picker.snippets {
+        } else if let Some(list) = &app_mut.overlays.picker.source {
+            plugin_rows::source_hint(app_mut, frame, list, bar)
+        } else if let Some(pick) = app_mut.overlays.picker.plugin() {
+            // 插件的标题和名称最多占输入框一行的 40%，其余留给筛选的文字。
+            let size = app_mut.fonts.ui_small;
+            ellipsize(frame, &pick.hint, size, bar.w * 0.4).into_owned()
+        } else if app_mut.overlays.picker.snippets() {
             let count = app_mut.overlays.picker.hits.len();
             t!("workspace-picker-snippets", count = count)
-        } else if app_mut.overlays.picker.languages {
+        } else if app_mut.overlays.picker.languages() {
             let count = app_mut.editor.languages().len();
             t!("workspace-picker-languages", count = count)
-        } else if app_mut.overlays.picker.wsl_distros {
+        } else if app_mut.overlays.picker.wsl_distros() {
             let count = crate::system::wsl_distributions().len();
             t!("workspace-picker-wsl", count = count)
-        } else if let Some(list) = &app_mut.overlays.picker.python {
+        } else if let Some(list) = app_mut.overlays.picker.python() {
             let count = list.found.len();
             t!("terminal-python-count", count = count)
-        } else if app_mut.overlays.picker.notices {
+        } else if app_mut.overlays.picker.terminal_dirs().is_some() {
+            let count = app_mut.overlays.picker.hits.len();
+            t!("terminal-recent-dirs-count", count = count)
+        } else if app_mut.overlays.picker.notices() {
             let count = app_mut.notices.history().len();
             t!("workspace-picker-notices", count = count)
         } else if app_mut.picker_lists_commands() {
@@ -216,52 +269,61 @@ fn draw_picker_card(app: &mut App, frame: &mut Frame<'_>) {
             String::new()
         } else {
             // 有查询时写成「命中数 / 总数」，否则只显示总数，无法看出筛选后的数量。
-            let total = app_mut.overlays.picker.index.quick_open_len();
-            match app_mut.overlays.picker.index.matches() {
+            let index = &app_mut.overlays.picker.index;
+            let total = index.quick_open_len();
+            let files = match index.matches() {
                 Some(n) => t!("workspace-picker-files-matched", matched = n, total = total),
                 None => t!("workspace-picker-files", count = total),
+            };
+            if index.truncated() {
+                t!("workspace-picker-files-incomplete", files = files)
+            } else {
+                files
             }
         };
-        let hint_w = frame.measure(Font::ui(app_mut.fonts.ui_small), &total);
-        let hint_x = bar.right() - 14.0 - hint_w;
-        ui_text_small(frame, app_mut, hint_x, bar, &total, p.text_dim, bar);
-        hint_x
+        let mut area = picker_input_area(app_mut, frame, bar, &total);
+        area.w = area.w.min((bar.w - PICKER_TEXT_X - 100.0).max(0.0));
+        area
     };
 
-    // 输入文本与下方各行的名称从同一个 x 位置开始，右端不伸到输入框右端的文字下面。
-    let text_x = bar.x + PICKER_TEXT_X;
-    let text_w = (hint_x - 12.0 - text_x).min(bar.w - PICKER_TEXT_X - 100.0);
-    let text_area = Rect::new(text_x, bar.y, text_w.max(0.0), bar.h);
-
-    let placeholder = if app.overlays.picker.folders {
+    let plugin_placeholder = (app.overlays.picker.plugin()).map(|p| p.placeholder.clone());
+    let placeholder = if let Some(text) = &plugin_placeholder {
+        text.as_str()
+    } else if app.overlays.picker.source.is_some() {
+        t!("plugin-pick-placeholder")
+    } else if app.overlays.picker.folders() {
         t!("workspace-picker-folders-placeholder")
-    } else if app.overlays.picker.recent_files {
+    } else if app.overlays.picker.recent_files() {
         t!("workspace-picker-recent-files-placeholder")
-    } else if app.overlays.picker.snippets {
+    } else if app.overlays.picker.snippets() {
         t!("workspace-picker-snippets-placeholder")
-    } else if app.overlays.picker.languages {
+    } else if app.overlays.picker.language_pick()
+        == Some(crate::app::workspace::picker::LanguagePick::FormatSelection)
+    {
+        t!("workspace-picker-format-languages-placeholder")
+    } else if app.overlays.picker.languages() {
         t!("workspace-picker-languages-placeholder")
-    } else if app.overlays.picker.wsl_distros {
+    } else if app.overlays.picker.wsl_distros() {
         t!("workspace-picker-wsl-placeholder")
     } else if app.overlays.picker.tab_windows.is_some() {
         t!("cmd-move-to-other-window")
-    } else if app.overlays.picker.python.is_some() {
+    } else if app.overlays.picker.python().is_some() {
         t!("terminal-python-placeholder")
-    } else if app.overlays.picker.notices {
+    } else if app.overlays.picker.terminal_dirs().is_some() {
+        t!("terminal-recent-dirs-placeholder")
+    } else if app.overlays.picker.notices() {
         t!("workspace-picker-notices-placeholder")
-    } else if app.overlays.picker.remote.is_some() {
+    } else if app.overlays.picker.remote().is_some() {
         if app.remote_picker_containers() {
             t!("workspace-picker-remote-containers-placeholder")
+        } else if app.remote_picker_browsing() {
+            t!("workspace-picker-remote-folders-placeholder")
+        } else if app.remote_picker_for_terminal() {
+            t!("workspace-picker-remote-terminal-placeholder")
         } else {
-            match app.remote_picker_host() {
-                Some(_) => t!("workspace-picker-remote-folders-placeholder"),
-                None if app.remote_picker_for_terminal() => {
-                    t!("workspace-picker-remote-terminal-placeholder")
-                }
-                None => t!("workspace-picker-remote-hosts-placeholder"),
-            }
+            t!("workspace-picker-remote-hosts-placeholder")
         }
-    } else if let Some(list) = &app.overlays.picker.vim_list {
+    } else if let Some(list) = app.overlays.picker.vim_list() {
         match list.kind {
             winc_vim::Listing::Registers => t!("workspace-picker-vim-registers"),
             winc_vim::Listing::Marks => t!("workspace-picker-vim-marks"),
@@ -295,35 +357,46 @@ fn draw_picker_card(app: &mut App, frame: &mut Frame<'_>) {
         rect,
     );
 
-    if app.overlays.picker.folders {
+    if app.overlays.picker.folders() {
         app.hits.picker_parts = draw_folder_rows(app, frame, &parts);
         return;
     }
-    if app.overlays.picker.remote.is_some() {
+    if app.overlays.picker.remote().is_some() {
         app.hits.picker_parts = draw_remote_rows(app, frame, &parts);
         return;
     }
-    if app.overlays.picker.vim_list.is_some() || app.overlays.picker.tab_windows.is_some() {
+    if app.overlays.picker.vim_list().is_some() || app.overlays.picker.tab_windows.is_some() {
         draw_name_rows(app, frame, &parts);
         return;
     }
-    if app.overlays.picker.languages {
+    if let Some(list) = &app.overlays.picker.source {
+        return plugin_rows::draw_source_rows(app, frame, &parts, list);
+    }
+    if app.overlays.picker.plugin().is_some() {
+        plugin_rows::draw_plugin_pick_rows(app, frame, &parts);
+        return;
+    }
+    if app.overlays.picker.languages() {
         draw_language_rows(app, frame, &parts);
         return;
     }
-    if app.overlays.picker.wsl_distros {
+    if app.overlays.picker.wsl_distros() {
         draw_wsl_rows(app, frame, &parts);
         return;
     }
-    if app.overlays.picker.python.is_some() {
+    if app.overlays.picker.python().is_some() {
         draw_python_rows(app, frame, &parts);
         return;
     }
-    if app.overlays.picker.notices {
+    if app.overlays.picker.terminal_dirs().is_some() {
+        draw_terminal_dir_rows(app, frame, &parts);
+        return;
+    }
+    if app.overlays.picker.notices() {
         draw_notice_rows(app, frame, &parts);
         return;
     }
-    if app.picker_lists_commands() || app.overlays.picker.snippets {
+    if app.picker_lists_commands() || app.overlays.picker.snippets() {
         app.hits.picker_parts = draw_palette_rows(app, frame, &parts);
         return;
     }
@@ -335,32 +408,24 @@ fn draw_picker_card(app: &mut App, frame: &mut Frame<'_>) {
         draw_workspace_symbol_rows(app, frame, &parts);
         return;
     }
-    // 没有打开目录、也没有写出存在的文件：说明可以输入完整路径或命令。
-    if app.editor.root().is_none() && app.overlays.picker.hits.is_empty() {
+    let draw_empty = |frame: &mut Frame<'_>, message: &str| {
         let row = Rect::new(list.x, list.y, list.w, list.h.min(PICKER_ROW));
         let x = list.x + PICKER_TEXT_X;
         let room = (list.right() - PICKER_TEXT_X - x).max(0.0);
-        let message = t!("workspace-picker-no-folder");
         let message = truncate_end(frame, message, app.fonts.ui, room);
         ui_text(frame, app, x, row, &message, p.text_dim, list);
+    };
+    // 没有打开目录、也没有写出存在的文件：说明可以输入完整路径或命令。
+    if app.editor.root().is_none() && app.overlays.picker.hits.is_empty() {
+        draw_empty(frame, t!("workspace-picker-no-folder"));
         return;
     }
     if app.picker_indexing() {
-        let row = Rect::new(list.x, list.y, list.w, list.h.min(PICKER_ROW));
-        ui_text(
-            frame,
-            app,
-            list.x + PICKER_TEXT_X,
-            row,
-            t!("workspace-picker-indexing"),
-            p.text_dim,
-            list,
-        );
+        draw_empty(frame, t!("workspace-picker-indexing"));
         return;
     }
 
     if app.overlays.picker.hits.is_empty() {
-        let row = Rect::new(list.x, list.y, list.w, list.h.min(PICKER_ROW));
         let message = match app.overlays.picker.goto {
             _ if !picker_goes_to_line(app) => None,
             Some(goto) => Some(goto_message(goto)),
@@ -368,27 +433,21 @@ fn draw_picker_card(app: &mut App, frame: &mut Frame<'_>) {
         };
         let message = match message {
             Some(message) => message,
-            _ if app.overlays.picker.recent_files => {
+            _ if app.overlays.picker.recent_files() => {
                 match app.overlays.picker.input.text().trim() {
                     "" => t!("workspace-picker-no-recent-files").to_owned(),
                     _ => t!("workspace-picker-no-matching-recent-files").to_owned(),
                 }
             }
             _ if app.overlays.picker.index.failed() => t!("workspace-picker-unlisted").to_owned(),
+            _ if !app.workspace_watch_enabled() => t!("workspace-picker-watch-disabled").to_owned(),
+            _ if app.index_deferred() => t!("workspace-picker-no-folder").to_owned(),
             _ if app.overlays.picker.index.quick_open_len() == 0 => {
                 t!("workspace-picker-folder-empty").to_owned()
             }
             _ => t!("workspace-picker-no-matching-files").to_owned(),
         };
-        ui_text(
-            frame,
-            app,
-            list.x + PICKER_TEXT_X,
-            row,
-            &message,
-            p.text_dim,
-            list,
-        );
+        draw_empty(frame, &message);
         return;
     }
 
@@ -412,10 +471,10 @@ fn draw_picker_card(app: &mut App, frame: &mut Frame<'_>) {
         };
 
         let cy = icon_center_y(app, row, app.fonts.ui);
-        draw_file_icon(frame, p, (row.x + PICKER_ICON_X, cy), name, clip);
+        draw_file_icon(frame, app, (row.x + PICKER_ICON_X, cy), name, clip);
 
         // 查询命中的字用强调色标出，文件名和目录名分别标注。
-        let matched = app.picker_matched(i);
+        let matched = app.overlays.picker.index.matched(file);
         let dir_len = file.path.chars().count() - name.chars().count();
         let in_name: Vec<usize> = matched
             .iter()
@@ -465,7 +524,7 @@ fn draw_remote_rows(
     let p = &*app.palette;
     let list = parts.list;
     let mut hits = Vec::new();
-    let Some(rows) = app.overlays.picker.remote.as_ref().map(|shown| &shown.rows) else {
+    let Some(rows) = app.overlays.picker.remote().map(|shown| &shown.rows) else {
         return hits;
     };
     let scroll = drawn_scroll(app.overlays.picker.scroll);
@@ -476,25 +535,21 @@ fn draw_remote_rows(
         };
         let row = parts.row(i, scroll);
         let clip = row.intersect(list);
-        let forget = PickerPart::ForgetRemote(i);
         let selected = i == app.overlays.picker.selected;
-        draw_pick_row(app, frame, row, i, clip);
-        if !selected && app.pointer.hover == Hover::PickerPart(forget) {
-            frame.rect_clipped(row.inset(6.0, 1.0), RADIUS_ROW, p.hover, clip);
-        }
+        let active = draw_pick_row(app, frame, row, i, clip);
         let cy = icon_center_y(app, row, app.fonts.ui);
         // 各种图标的中心与文件图标的中心对齐。
         let middle = row.x + PICKER_ICON_X + icons::FILE_WIDTH / 2.0;
         match item.icon {
             RowIcon::Host => icons::server(frame, (middle, cy), p.text_muted, clip),
             RowIcon::Config => icons::gear(frame, (middle, cy), p.text_muted, clip),
-            RowIcon::Project => {
-                draw_file_icon(frame, p, (row.x + PICKER_ICON_X, cy), &item.title, clip);
+            RowIcon::File => {
+                draw_file_icon(frame, app, (row.x + PICKER_ICON_X, cy), &item.title, clip);
             }
             RowIcon::Folder | RowIcon::Open => {
                 let x = middle - icons::FOLDER_WIDTH / 2.0;
                 let open = item.icon == RowIcon::Open;
-                icons::folder(frame, (x, cy - 6.0), open, p.folder, clip);
+                draw_directory_icon(frame, app, (x, cy), &item.title, open, clip);
             }
         }
         let x = ui_text(
@@ -506,25 +561,19 @@ fn draw_remote_rows(
             p.text,
             clip,
         );
-        // 可以移除的行在行尾有「✕」，只在选中或悬停时显示，位置同最近目录面板中的一样。
-        let mut right = row.right() - 14.0;
-        if item.removable {
-            let close = Rect::new(
-                row.right() - 8.0 - BUTTON_SMALL,
-                row.y + 2.0,
-                BUTTON_SMALL,
-                row.h - 4.0,
-            );
-            let hovered = matches!(app.pointer.hover,
-                Hover::PickerRow(r) | Hover::PickerPart(PickerPart::ForgetRemote(r)) if r == i);
-            if selected || hovered {
-                let over = app.pointer.hover == Hover::PickerPart(forget);
-                draw_button(frame, p, close, clip, over, false);
-                icons::close(frame, center(close), 6.5, p.text_muted, clip);
-                hits.push((close, forget));
-            }
-            right = close.x - 8.0;
-        }
+        let mut right = if item.removable {
+            draw_picker_remove(
+                app,
+                frame,
+                row,
+                clip,
+                PickerPart::ForgetRemote(i),
+                active,
+                &mut hits,
+            )
+        } else {
+            row.right() - 14.0
+        };
         // 选中的一行在右端提示可用的按键，说明文字让出相应的位置。
         if let Some(hint) = item.hint.filter(|_| selected) {
             right -= frame.measure(Font::ui(app.fonts.ui_small), hint);
@@ -538,18 +587,17 @@ fn draw_remote_rows(
         }
     }
     if let Some(message) = app.remote_picker_message() {
-        let y = list.y + count as f32 * PICKER_ROW - scroll;
-        let row = Rect::new(list.x, y, list.w, PICKER_ROW);
-        if row.intersect(list).h > 0.0 {
-            ui_text(
-                frame,
-                app,
-                list.x + PICKER_TEXT_X,
-                row,
-                &message,
-                p.text_dim,
-                list,
-            );
+        let row = Rect::new(list.x, list.bottom(), list.w, PICKER_ROW);
+        let x = list.x + PICKER_TEXT_X;
+        let room = (row.right() - 14.0 - x).max(0.0);
+        if room > 0.0 {
+            let line = if message.contains(['\r', '\n']) {
+                Cow::Owned(message.split_whitespace().collect::<Vec<_>>().join(" "))
+            } else {
+                Cow::Borrowed(message.as_str())
+            };
+            let text = truncate_end(frame, &line, app.fonts.ui, room);
+            ui_text(frame, app, x, row, &text, p.text_dim, row);
         }
     }
     hits
@@ -565,7 +613,7 @@ fn draw_name_rows(app: &App, frame: &mut Frame<'_>, parts: &PickerParts) {
             let (_, label) = windows.rows.get(index)?;
             return Some((label.as_str(), ""));
         }
-        let row = picker.vim_list.as_ref()?.rows.get(index)?;
+        let row = picker.vim_list()?.rows.get(index)?;
         Some((row.label.as_str(), row.text.as_str()))
     };
     if app.overlays.picker.hits.is_empty() {
@@ -607,7 +655,7 @@ fn draw_palette_rows(
     parts: &PickerParts,
 ) -> Vec<(Rect, crate::app::PickerPart)> {
     let p = &*app.palette;
-    let snippets = app.overlays.picker.snippets;
+    let snippets = app.overlays.picker.snippets();
     let list = parts.list;
     let mut hit_parts = Vec::new();
     if app.overlays.picker.hits.is_empty() {
@@ -680,21 +728,22 @@ fn draw_palette_rows(
             }
             right = btn.x - 8.0;
         }
+        let small_row = baseline_aligned_small(app, row);
         if let Some(label) = source {
             let label = ellipsize(frame, label, app.fonts.ui_small, row.w * 0.25);
             right -= frame.measure(Font::ui(app.fonts.ui_small), &label);
-            ui_text_small(frame, app, right, row, &label, p.text_dim, clip);
+            ui_text_small(frame, app, right, small_row, &label, p.text_dim, clip);
             right -= 16.0;
         }
         if let Some(shortcut) = action.and_then(winc_keymap::shortcut) {
             right -= frame.measure(Font::ui(app.fonts.ui_small), &shortcut);
-            ui_text_small(frame, app, right, row, &shortcut, p.text_dim, clip);
+            ui_text_small(frame, app, right, small_row, &shortcut, p.text_dim, clip);
             right -= 16.0;
         }
         if !snippets && i == 0 && app.overlays.picker.recent > 0 {
             let label = t!("workspace-picker-recently-used");
             right -= frame.measure(Font::ui(app.fonts.ui_small), label);
-            ui_text_small(frame, app, right, row, label, p.text_dim, clip);
+            ui_text_small(frame, app, right, small_row, label, p.text_dim, clip);
             right -= 16.0;
         }
 
@@ -710,11 +759,17 @@ fn draw_palette_rows(
             } else {
                 Vec::new()
             };
-            let (at, size) = ((x + 8.0, row), app.fonts.ui_small);
+            let (at, size) = ((x + 8.0, small_row), app.fonts.ui_small);
             marked_label(frame, app, size, at, &english, &marked, p.text_dim, clip);
         }
     }
     hit_parts
+}
+
+/// 把同行并排的小字号文本与主字号（`app.fonts.ui`）对齐到同一基线，避免副标题与快捷键相对主标题偏高。
+fn baseline_aligned_small(app: &App, row: Rect) -> Rect {
+    let dy = ui_baseline(app, row, app.fonts.ui) - ui_baseline(app, row, app.fonts.ui_small);
+    Rect::new(row.x, row.y + dy, row.w, row.h)
 }
 
 /// 绘制语言列表：每行开头是这种语言的文件的图标，名字中命中查询的字标出，右侧淡色写出
@@ -737,7 +792,10 @@ fn draw_language_rows(app: &App, frame: &mut Frame<'_>, parts: &PickerParts) {
         );
         return;
     }
-    let current = app.editor.active().map(|d| d.highlighter.language().id);
+    let current = (app.overlays.picker.language_pick()
+        == Some(crate::app::workspace::picker::LanguagePick::Document))
+    .then(|| app.editor.active().map(|d| d.highlighter.language().id))
+    .flatten();
     let scroll = drawn_scroll(app.overlays.picker.scroll);
     let languages = app.editor.languages();
     for i in parts.visible(scroll, app.overlays.picker.hits.len()) {
@@ -815,13 +873,84 @@ fn draw_wsl_rows(app: &App, frame: &mut Frame<'_>, parts: &PickerParts) {
     }
 }
 
+/// 绘制终端最近访问过的目录列表。
+fn draw_terminal_dir_rows(app: &App, frame: &mut Frame<'_>, parts: &PickerParts) {
+    let p = &*app.palette;
+    let list = parts.list;
+    let Some(dirs) = app.overlays.picker.terminal_dirs() else {
+        return;
+    };
+    if app.overlays.picker.hits.is_empty() {
+        let row = Rect::new(list.x, list.y, list.w, list.h.min(PICKER_ROW));
+        let message = t!("workspace-picker-no-matching-folders");
+        ui_text(
+            frame,
+            app,
+            list.x + PICKER_TEXT_X,
+            row,
+            message,
+            p.text_dim,
+            list,
+        );
+        return;
+    }
+    let scroll = drawn_scroll(app.overlays.picker.scroll);
+    for i in parts.visible(scroll, app.overlays.picker.hits.len()) {
+        let Some((name, parent, in_name, in_parent)) = app.terminal_dir_row(i) else {
+            continue;
+        };
+        let row = parts.row(i, scroll);
+        let clip = row.intersect(list);
+        draw_pick_row(app, frame, row, i, clip);
+        let cy = icon_center_y(app, row, app.fonts.ui);
+        let icon_x = row.x + PICKER_ICON_X + (icons::FILE_WIDTH - icons::FOLDER_WIDTH) / 2.0;
+        if dirs.remote {
+            icons::server(
+                frame,
+                (icon_x + icons::FOLDER_WIDTH / 2.0, cy),
+                p.text_muted,
+                clip,
+            );
+        } else {
+            icons::folder(frame, (icon_x, cy - 6.0), false, p.folder, clip);
+        }
+        let right = row.right() - 14.0;
+        let width = (right - (row.x + PICKER_TEXT_X)).max(0.0);
+        let parent_room = if parent.is_empty() {
+            0.0
+        } else {
+            (frame.measure(Font::ui(app.fonts.ui_small), &parent) + 8.0).min(width * 0.55)
+        };
+        let name_room = (width - parent_room).max(0.0);
+        let shown = ellipsize(frame, &name, app.fonts.ui, name_room);
+        let marks = if shown.len() == name.len() {
+            &in_name[..]
+        } else {
+            &[]
+        };
+        let at = (row.x + PICKER_TEXT_X, row);
+        let x = marked_label(frame, app, app.fonts.ui, at, &shown, marks, p.text, clip);
+        let room = right - (x + 8.0);
+        if !parent.is_empty() && room > 20.0 {
+            let shown_parent = ellipsize(frame, &parent, app.fonts.ui_small, room);
+            let marks = if shown_parent == parent {
+                &in_parent[..]
+            } else {
+                &[]
+            };
+            let (at, size) = ((x + 8.0, row), app.fonts.ui_small);
+            marked_label(frame, app, size, at, &shown_parent, marks, p.text_dim, clip);
+        }
+    }
+}
+
 /// 绘制 Python 解释器：每行开头是 Python 的图标（「自动选择」没有），名字中命中查询的字标出，
 /// 右侧淡色写出路径，当前的选择后面打勾。路径过长时从中间截短，最多占行宽的一半。
 fn draw_python_rows(app: &App, frame: &mut Frame<'_>, parts: &PickerParts) {
     use crate::app::terminal::python::picker::PythonRow;
     let p = &*app.palette;
     let list = parts.list;
-    let Some(python) = app.overlays.picker.python.as_ref() else {
+    let Some(python) = app.overlays.picker.python() else {
         return;
     };
     if app.overlays.picker.hits.is_empty() {
@@ -901,7 +1030,7 @@ fn draw_notice_rows(app: &App, frame: &mut Frame<'_>, parts: &PickerParts) {
     let now = std::time::Instant::now();
     let scroll = drawn_scroll(app.overlays.picker.scroll);
     for i in parts.visible(scroll, app.overlays.picker.hits.len()) {
-        let Some(logged) = app.notices.history().get(app.overlays.picker.hits[i]) else {
+        let Some(logged) = app.notice_history_row(i) else {
             continue;
         };
         let row = parts.row(i, scroll);
@@ -1115,14 +1244,16 @@ fn draw_folder_rows(
         };
         let row = parts.row(i, scroll);
         let clip = row.intersect(list);
-        let forget = PickerPart::ForgetFolder(i);
-        let selected = i == app.overlays.picker.selected;
-        let hovered = matches!(app.pointer.hover,
-            Hover::PickerRow(r) | Hover::PickerPart(PickerPart::ForgetFolder(r)) if r == i);
-        draw_pick_row(app, frame, row, i, clip);
-        if !selected && app.pointer.hover == Hover::PickerPart(forget) {
-            frame.rect_clipped(row.inset(6.0, 1.0), RADIUS_ROW, p.hover, clip);
-        }
+        let active = draw_pick_row(app, frame, row, i, clip);
+        let right = draw_picker_remove(
+            app,
+            frame,
+            row,
+            clip,
+            PickerPart::ForgetFolder(i),
+            active,
+            &mut hits,
+        );
 
         // 目录图标与文件列表的文件图标、输入框的放大镜在同一条竖直轴线上。
         let cy = icon_center_y(app, row, app.fonts.ui);
@@ -1145,24 +1276,10 @@ fn draw_folder_rows(
             }
             Recent::File(file) => {
                 let name = winc_editor::display_name(file).into_owned();
-                draw_file_icon(frame, p, (row.x + PICKER_ICON_X, cy), &name, clip);
+                draw_file_icon(frame, app, (row.x + PICKER_ICON_X, cy), &name, clip);
                 name
             }
         };
-
-        // 「✕」只在选中或悬停时显示，但位置始终预留，名称和上级目录不会因它出现而移动。
-        let close = Rect::new(
-            row.right() - 8.0 - BUTTON_SMALL,
-            row.y + 2.0,
-            BUTTON_SMALL,
-            row.h - 4.0,
-        );
-        if selected || hovered {
-            let over = app.pointer.hover == Hover::PickerPart(forget);
-            draw_button(frame, p, close, clip, over, false);
-            icons::close(frame, center(close), 6.5, p.text_muted, clip);
-            hits.push((close, forget));
-        }
 
         // 查询命中的字用强调色标出；截短了的文字下标对不上，不标。上级目录放不下时截短，同名
         // 目录保留区分彼此的部分（见 `fit_parent`）。
@@ -1172,7 +1289,7 @@ fn draw_folder_rows(
             Recent::File(_) => None,
         };
         let tag_w = tag.map_or(0.0, |tag| 6.0 + frame.measure(Font::ui(app.fonts.ui), tag));
-        let width = close.x - 8.0 - (row.x + PICKER_TEXT_X);
+        let width = right - (row.x + PICKER_TEXT_X);
         let parent_w = recent_parent_space(frame, parent, app.fonts.ui_small, width);
         let room = (width - tag_w - parent_w).max(0.0);
         let shown = ellipsize(frame, &name, app.fonts.ui, room);
@@ -1186,7 +1303,7 @@ fn draw_folder_rows(
         if let Some(tag) = tag {
             x = ui_text(frame, app, x + 6.0, row, tag, p.text_muted, clip);
         }
-        let room = close.x - 8.0 - (x + 8.0);
+        let room = right - (x + 8.0);
         if !parent.text.is_empty() && room > 20.0 {
             let shown = fit_parent(frame, parent, app.fonts.ui_small, room);
             let marks = if shown == parent.text {
@@ -1320,14 +1437,7 @@ pub(super) fn draw_conflict(
 
 /// 快速打开是否只写了位置（`:行`）：在当前文件中跳转，不列出文件。
 fn picker_goes_to_line(app: &App) -> bool {
-    app.picker_in_text_mode()
-        && app
-            .overlays
-            .picker
-            .input
-            .text()
-            .trim_start()
-            .starts_with(':')
+    app.picker_in_text_mode() && app.overlays.picker.position_query().is_some()
 }
 
 /// 快速打开中只写位置时的说明：转到哪一处，或选中哪一段。

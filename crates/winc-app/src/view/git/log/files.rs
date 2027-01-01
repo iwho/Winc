@@ -312,10 +312,7 @@ pub(in crate::view) fn draw_files_title(
         let at = (button.x + button.w / 2.0, button.y + button.h / 2.0);
         let ink = ink(TitlePart::FoldAll);
         // 图标是点击以后的样子，同搜索结果的标题行。
-        match open {
-            Some(true) => icons::collapse_all(frame, at, ink, area),
-            _ => icons::expand_all(frame, at, ink, area),
-        }
+        icons::fold_all(frame, at, open != Some(true), ink, area);
     }
     FilesTitle { layout, fold }
 }
@@ -569,8 +566,7 @@ fn draw_file_row(
     let dir = file
         .path
         .parent()
-        .and_then(|d| list.root.and_then(|r| d.strip_prefix(r).ok()))
-        .map(|d| d.to_string_lossy().into_owned())
+        .and_then(|d| winc_backend::relative_lossy(d, list.root?))
         .filter(|d| !d.is_empty());
     // 树里所在的目录已经是上级的目录行，不再写；改过名时写原来的名字。
     let after = match (&file.from, file.change) {
@@ -601,7 +597,7 @@ fn draw_file_row(
     let place = (row, depth.unwrap_or(0), laid.end);
     let spill = row_base(app, frame, &list.lane, place, color, [RADIUS_ROW; 4], clip);
     let label_clip = label_clip(&list.lane, clip);
-    draw_file_icon(frame, p, (icon, cy), &name, label_clip);
+    draw_file_icon(frame, app, (icon, cy), &name, label_clip);
     draw_laid(app, frame, (&text, &laid, row), color, label_clip);
     if !laid.over {
         draw_stat(app, frame, file.lines, (stat_x, row), clip);

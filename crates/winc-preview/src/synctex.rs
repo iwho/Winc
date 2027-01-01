@@ -3,6 +3,8 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
+use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
+
 /// 1 个 PostScript 点（bp）是多少 TeX 的 sp。
 const SP_PER_BP: f64 = 65781.76;
 /// 读入的对照最大的字节数（解压后）。
@@ -26,6 +28,8 @@ pub struct Synctex {
     /// 输入文件的编号和路径（按编译时的工作目录解析）。
     inputs: Vec<(u32, PathBuf)>,
     records: Vec<Record>,
+    /// 按输入文件、记录类型和行号排列的下标，每行只保留最靠前的位置。
+    by_line: Vec<usize>,
 }
 
 impl Synctex {
@@ -68,8 +72,7 @@ impl Synctex {
                     && let Ok(tag) = tag.parse()
                     && !path.is_empty()
                 {
-                    let path = Path::new(path.strip_prefix("./").unwrap_or(path));
-                    out.inputs.push((tag, normalize(&dir.join(path))));
+                    out.inputs.push((tag, resolve_input(dir, path)));
                 }
                 continue;
             }
@@ -109,31 +112,80 @@ impl Synctex {
                 _ => {}
             }
         }
+        let records = &out.records;
+        let key = |i: usize| {
+            let r = &records[i];
+            (r.input, r.content, r.line)
+        };
+        out.by_line = (0..records.len()).collect();
+        out.by_line.sort_unstable_by_key(|&i| key(i));
+        out.by_line.dedup_by(|a, b| {
+            if key(*a) != key(*b) {
+                return false;
+            }
+            let position = |i: usize| (records[i].page, records[i].v, i);
+            if position(*a) < position(*b) {
+                *b = *a;
+            }
+            true
+        });
+        out.by_line.shrink_to_fit();
         out
+    }
+
+    /// 将位于 `from` 下的输入文件路径改写到 `to` 下（用于远端符号链接目录的真实路径回映）。
+    pub fn rebase_inputs(&mut self, from: &Path, to: &Path) {
+        if from == to {
+            return;
+        }
+        for (_, path) in &mut self.inputs {
+            if let Ok(rel) = path.strip_prefix(from) {
+                *path = to.join(rel);
+            }
+        }
     }
 
     /// 返回文件 `file` 第 `line` 行（从 1 起）的位置：（页，从 0 起；横，纵）。
     pub fn forward(&self, file: &Path, line: usize) -> Option<(usize, f32, f32)> {
-        let file = normalize(file);
-        let tags: Vec<u32> = (self.inputs.iter())
-            .filter(|(_, path)| *path == file)
-            .map(|(tag, _)| *tag)
-            .collect();
+        let file = normalize_file(file);
+        let groups = || {
+            self.inputs
+                .iter()
+                .filter(|(_, path)| *path == file)
+                .map(|&(tag, _)| {
+                    let start = self
+                        .by_line
+                        .partition_point(|&i| self.records[i].input < tag);
+                    let end = self
+                        .by_line
+                        .partition_point(|&i| self.records[i].input <= tag);
+                    &self.by_line[start..end]
+                })
+        };
         let line = line as u32;
         // 盒子的行号不可靠，有内容的记录时只看内容。
-        let content = (self.records.iter()).any(|r| r.content && tags.contains(&r.input));
-        let ours = || {
-            (self.records.iter())
-                .filter(|r| tags.contains(&r.input) && r.line > 0 && (r.content || !content))
+        let content = groups().any(|ids| ids.last().is_some_and(|&i| self.records[i].content));
+        let rank = |i: usize| {
+            let r = &self.records[i];
+            (r.line > line, r.line.abs_diff(line), r.page, r.v, i)
         };
-        let before = ours().filter(|r| r.line <= line).map(|r| r.line).max();
-        let after = || ours().filter(|r| r.line > line).map(|r| r.line).min();
-        let target = before.or_else(after)?;
-        let first = ours().filter(|r| r.line == target).min_by(|a, b| {
-            (a.page, a.v)
-                .partial_cmp(&(b.page, b.v))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })?;
+        let best = groups()
+            .filter_map(|ids| {
+                let start = ids.partition_point(|&i| {
+                    let r = &self.records[i];
+                    (content && !r.content) || r.line == 0
+                });
+                let lines = &ids[start..];
+                // 取不超过目标行的最后一行，目标行之前没有记录时取首行。
+                let end = lines.partition_point(|&i| self.records[i].line <= line);
+                lines.get(end.saturating_sub(1)).copied()
+            })
+            .min_by(|&a, &b| {
+                rank(a)
+                    .partial_cmp(&rank(b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })?;
+        let first = &self.records[best];
         Some((first.page.saturating_sub(1) as usize, first.h, first.v))
     }
 
@@ -174,19 +226,33 @@ fn record(body: &str) -> Option<(u32, u32, f64, f64)> {
     ))
 }
 
-/// 去掉路径里的 `.` 和 `..`，使 `Input:` 中的 `/./` 等写法与编辑器路径一致。
-fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for part in path.components() {
-        match part {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other),
+/// 按编译工作目录 `dir` 解析 `Input:` 记录中的路径，保留远端虚拟路径前缀。
+fn resolve_input(dir: &Path, raw: &str) -> PathBuf {
+    if winc_backend::is_remote(dir) {
+        let normalized = if raw.as_bytes().get(1) == Some(&b':') {
+            winc_backend::host_path::from_windows_text(raw)
+                .map(|wire| String::from_utf8_lossy(&wire).into_owned())
+        } else if raw.contains('\\') {
+            Some(raw.replace('\\', "/"))
+        } else {
+            None
+        };
+        let text = normalized.as_deref().unwrap_or(raw);
+        let text = text.strip_prefix("./").unwrap_or(text);
+        if let Some(resolved) = winc_backend::resolve(dir, text) {
+            return resolved;
         }
     }
-    out
+    let path = Path::new(raw.strip_prefix("./").unwrap_or(raw));
+    winc_backend::fs::lexical_normalize(&dir.join(path))
+}
+
+/// 规范化文件路径；远端路径经 `locate` 折叠 `.` 与 `..` 并保持虚拟路径前缀。
+fn normalize_file(file: &Path) -> PathBuf {
+    match winc_backend::locate(file) {
+        Some(at) => winc_backend::virtual_path(&at.target, &at.path),
+        None => winc_backend::fs::lexical_normalize(file),
+    }
 }
 
 /// 常见 Windows ANSI 代码页对应的编码。
@@ -232,15 +298,14 @@ fn non_ascii_inputs(bytes: &[u8]) -> Vec<&[u8]> {
         .collect()
 }
 
-/// 返回工作目录 `dir` 中含非 ASCII 字符的各段目录名。
-fn dir_non_ascii_parts(dir: &Path) -> Vec<&str> {
-    dir.to_str()
-        .map(|s| {
-            s.split(['/', '\\'])
-                .filter(|part| !part.is_empty() && !part.is_ascii())
-                .collect()
-        })
-        .unwrap_or_default()
+/// 返回工作目录 `dir` 中含非 ASCII 字符的各段目录名（远端路径仅取主机侧路径）。
+fn dir_non_ascii_parts(dir: &Path) -> Vec<String> {
+    let native = winc_backend::native_lossy(dir);
+    native
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && !part.is_ascii())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// 非 ASCII 的 `Input:` 路径按 UTF-8 解读时是否已包含工作目录 `dir` 的非 ASCII 目录段。
@@ -250,7 +315,7 @@ fn utf8_inputs_match_dir(inputs: &[&[u8]], dir: &Path) -> bool {
         return true;
     }
     inputs.iter().any(|raw| {
-        std::str::from_utf8(raw).is_ok_and(|s| parts.iter().all(|part| s.contains(part)))
+        std::str::from_utf8(raw).is_ok_and(|s| parts.iter().all(|part| s.contains(part.as_str())))
     })
 }
 
@@ -267,7 +332,7 @@ fn encoding_from_dir(inputs: &[&[u8]], dir: &Path) -> Option<&'static encoding_r
             else {
                 return false;
             };
-            if parts.iter().all(|part| decoded.contains(part)) {
+            if parts.iter().all(|part| decoded.contains(part.as_str())) {
                 matched = true;
             }
         }
@@ -277,12 +342,12 @@ fn encoding_from_dir(inputs: &[&[u8]], dir: &Path) -> Option<&'static encoding_r
 
 /// 用 `chardetng` 对非 ASCII 的 `Input:` 路径猜测本地编码。
 fn guess_encoding(inputs: &[&[u8]], region: Option<&str>) -> &'static encoding_rs::Encoding {
-    let mut detector = chardetng::EncodingDetector::new();
+    let mut detector = EncodingDetector::new(Iso2022JpDetection::Allow);
     for (i, path) in inputs.iter().enumerate() {
         detector.feed(path, false);
         detector.feed(b"\n", i + 1 == inputs.len());
     }
-    let guess = detector.guess(region.map(str::as_bytes), false);
+    let guess = detector.guess(region.map(str::as_bytes), Utf8Detection::Deny);
     if guess == encoding_rs::GBK {
         encoding_rs::GB18030
     } else {

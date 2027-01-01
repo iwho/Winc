@@ -7,9 +7,12 @@ use crate::app::scroll::set_scroll_line;
 
 impl App {
     /// 是否可以在当前标签中替换：右侧没有对应工作区文件的差异（例如从 Git 日志打开的提交）、
-    /// 「未提交的更改」和只读的表格预览不能替换。
+    /// 「未提交的更改」、只读的表格预览和插件页面不能替换。
     pub(crate) fn can_replace(&self) -> bool {
-        if self.table_find_subject() {
+        if self.editor.active().is_some_and(|d| d.is_pending())
+            || self.table_find_subject()
+            || self.searches_page()
+        {
             return false;
         }
         let snapshot = (self.editor.active())
@@ -22,7 +25,7 @@ impl App {
                 )
                 .is_none()
             });
-        !snapshot && !self.combined_active()
+        !snapshot && !self.combined_active() && !self.preview_has_focus()
     }
 
     /// 当前标签是否为可编辑的差异：替换在右侧对应的工作区文件中进行（见
@@ -105,8 +108,15 @@ impl App {
         let text = &view.side(side).text;
         let (line, col) = text.pos_to_line_col(start);
         let last_line = text.line_of(end.saturating_sub(1).max(start));
-        let share = self.diff.split_share;
-        let parts = diff_parts(self.layout.editor, view, self.metrics.cell, share);
+        let layout = DiffLayout::for_view(
+            self.metrics.cell,
+            self.diff.split_share,
+            self.config.line_numbers != Some(false),
+            view,
+            self.git.status.as_ref(),
+            self.git.commit.staging(),
+        );
+        let parts = diff_parts(self.layout.editor, view, layout);
         let pane = parts.panes[side].text;
         let at = |col| {
             self.metrics
@@ -135,7 +145,7 @@ impl App {
         view.reveal_line(side, line);
         view.reveal_line(side, last_line);
         let row = view.row_of_col(side, line, col) as f64;
-        let (row, top) = if view.is_unified() {
+        let (row, top) = if view.shares_scroll() {
             (view.pos_of(side, row), doc.scroll_line)
         } else {
             (row, view.side_scroll(side, doc.scroll_line, visible))
@@ -143,7 +153,7 @@ impl App {
         let wrapping = view.is_wrapping();
         if row < top + covered.max(sticky) || row + 1.0 > top + visible {
             let top = (row - visible / 2.0).max(0.0);
-            let row = if view.is_unified() {
+            let row = if view.shares_scroll() {
                 top
             } else {
                 view.pos_of_top(side, top, visible)
@@ -198,18 +208,59 @@ impl App {
         self.in_diff_source(f)
     }
 
-    /// 返回差异 `index` 右侧文件已打开的文档下标，且差异右侧显示的正是该文档当前的内容。
-    fn diff_shown_source(&self, index: usize, side: usize) -> Option<usize> {
-        let view = self.editor.documents.get(index)?.diff.as_deref()?;
-        let doc = self.file_compare_document(view.editable_path(side)?)?;
+    /// 返回差异 `view` 第 `side` 侧当前对应的已打开文档下标，且该侧显示的文本与该文档的当前版本一致。
+    ///
+    /// 只读快照（Git `HEAD`、暂存区、历史版本）或后台重新比较尚未完成时返回 `None`，
+    /// 避免把工作区文档的语义标记或插件着色错套到其他版本上。
+    pub(crate) fn diff_shown_index(&self, view: &DiffView, side: usize) -> Option<usize> {
+        let index = self.file_compare_index(view.editable_path(side)?)?;
+        let doc = &self.editor.documents[index];
         let shown = match &view.file_pair {
             Some(pair) => pair.versions[side] == Some((doc.id, doc.revision)),
             None => view.source == Some(doc.revision),
         };
-        if shown {
-            self.editor.index_of(doc.id)
-        } else {
-            None
+        shown.then_some(index)
+    }
+
+    /// 返回差异 `view` 第 `side` 侧当前对应的已打开文档，版本校验规则同 [`Self::diff_shown_index`]。
+    pub(crate) fn diff_shown_document(&self, view: &DiffView, side: usize) -> Option<&Document> {
+        self.diff_shown_index(view, side)
+            .map(|i| &self.editor.documents[i])
+    }
+
+    /// 返回标签 `tab_id` 中当前正在显示的源文档 `id`（含普通编辑区、普通差异双侧和合并差异段）。
+    pub(in crate::app) fn tab_displayed_document(
+        &self,
+        tab_id: DocumentId,
+        id: DocumentId,
+    ) -> Option<&Document> {
+        if tab_id == id {
+            return self.editor.document(id);
         }
+        if let Some(view) = self
+            .editor
+            .document(tab_id)
+            .and_then(|doc| doc.diff.as_deref())
+        {
+            return [LEFT, RIGHT]
+                .into_iter()
+                .find_map(|side| self.diff_shown_document(view, side).filter(|d| d.id == id));
+        }
+        self.combined_tab()
+            .filter(|tab| tab.doc == tab_id)?
+            .sections
+            .iter()
+            .find_map(|s| {
+                let crate::app::git::combined::Body::Ready(view) = &s.body else {
+                    return None;
+                };
+                self.diff_shown_document(view, RIGHT).filter(|d| d.id == id)
+            })
+    }
+
+    /// 返回差异 `index` 右侧文件已打开的文档下标，且差异右侧显示的正是该文档当前的内容。
+    fn diff_shown_source(&self, index: usize, side: usize) -> Option<usize> {
+        let view = self.editor.documents.get(index)?.diff.as_deref()?;
+        self.diff_shown_index(view, side)
     }
 }

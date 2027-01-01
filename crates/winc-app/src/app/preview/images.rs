@@ -9,6 +9,7 @@ use std::sync::{Arc, OnceLock, mpsc};
 use cpui_render::{FontSpec, FontWeight, GenericFamily, OutlineFont};
 
 use winc_editor::DocumentId;
+use winc_editor::panes::PaneId;
 use winc_editor::{PictureState, PreviewKind, PreviewMode};
 use winc_preview::image::{self, Picture, Pixels, Source};
 use winc_preview::svg;
@@ -19,7 +20,7 @@ mod copy;
 mod playback;
 mod viewport;
 pub(crate) use copy::is_picture_file;
-pub(crate) use viewport::PictureView;
+pub(crate) use viewport::{PictureView, ZOOMS};
 
 /// 图片标签的首帧和可选的 GIF 播放状态。
 type Loaded = Result<(Picture, Option<image::Gif>), String>;
@@ -28,10 +29,6 @@ type Done = (DocumentId, u64, Result<Picture, String>);
 /// 后台绘制完成的图片：文档、源图片、光栅化的结果，以及结果是否为整张图的低分辨率位图
 /// （[`PictureCache::base`]）。
 type Rendered = (DocumentId, Arc<Picture>, Raster, bool);
-
-/// 一次图片后台绘制：（文档，图片的 `Arc` 指针地址，整张图的大小，绘制的部分，是否为低分辨率
-/// 位图），大小和位置的单位为物理像素。
-type Drawing = (DocumentId, usize, (u32, u32), [u32; 4], bool);
 
 /// 图片与 SVG 的后台任务状态：任务结果的通道，以及进行中的任务记录。
 pub(crate) struct ImageJobs {
@@ -49,8 +46,8 @@ pub(crate) struct ImageJobs {
     pending: HashSet<(DocumentId, u64)>,
     rendered_sender: mpsc::Sender<Rendered>,
     rendered: mpsc::Receiver<Rendered>,
-    /// 正在后台绘制的图片；完成前不提交新的绘制（见 [`App::render_picture`]）。
-    drawing: Option<Drawing>,
+    /// 提交后台绘制的窗格，完成前不提交新的绘制。
+    drawing: Option<PaneId>,
     split_sender: mpsc::Sender<Done>,
     split_done: mpsc::Receiver<Done>,
     copied_sender: mpsc::Sender<copy::Copied>,
@@ -196,6 +193,7 @@ impl App {
     /// 拆分后画其他窗格之前也调用：每个窗格有自己的预览状态。
     pub(crate) fn advance_previews(&mut self) {
         self.poll_markdown();
+        self.poll_page_images();
         self.poll_pdf();
         self.poll_latex();
         self.advance_split();
@@ -328,7 +326,7 @@ impl App {
         if self.preview.images.drawing.is_some() {
             return;
         }
-        self.preview.images.drawing = Some((id, Arc::as_ptr(picture) as usize, size, region, base));
+        self.preview.images.drawing = Some(self.editor.panes.focused);
         let (sender, proxy, picture) = (
             self.preview.images.rendered_sender.clone(),
             self.link.proxy.clone(),
@@ -361,7 +359,13 @@ impl App {
             self.offer_to_panes(done, Self::accept_split);
         }
         while let Ok(rendered) = self.preview.images.rendered.try_recv() {
-            self.offer_to_panes(rendered, Self::accept_rendered);
+            if let Some(pane) = self.preview.images.drawing.take() {
+                self.with_pane(pane, |app| {
+                    if app.editor.panes.focused == pane {
+                        app.accept_rendered(rendered);
+                    }
+                });
+            }
             // 即使结果属于已经切走的标签，也要让新标签提交先前因后台繁忙而推迟的绘制。
             self.request_redraw();
         }
@@ -370,6 +374,7 @@ impl App {
             self.request_redraw();
         }
         self.poll_copied_images();
+        self.poll_page_images();
         self.poll_markdown();
         self.poll_pdf();
         self.poll_tables();
@@ -389,20 +394,8 @@ impl App {
         }
     }
 
-    /// 收下后台绘制好的图片区域；不是前台窗格正在显示的图时原样交回。
-    fn accept_rendered(&mut self, (id, picture, raster, base): Rendered) -> Option<Rendered> {
-        let px = &raster.pixels;
-        let region = [raster.origin.0, raster.origin.1, px.width, px.height];
-        let key = (
-            id,
-            Arc::as_ptr(&picture) as usize,
-            raster.size,
-            region,
-            base,
-        );
-        if self.preview.images.drawing == Some(key) {
-            self.preview.images.drawing = None;
-        }
+    /// 在请求绘制的窗格中收下后台绘制好的图片区域。
+    fn accept_rendered(&mut self, (id, picture, raster, base): Rendered) {
         // 文档或图片已经切换时丢弃结果。大小或位置与最新的显示不符的结果仍先使用，
         // 其清晰度高于拉伸旧图；下一帧会按新的大小和位置重新提交绘制。
         let split = self
@@ -417,7 +410,7 @@ impl App {
             .filter(|d| d.id == id)
             .and_then(|d| d.picture().or(split));
         if !current.is_some_and(|p| Arc::ptr_eq(p, &picture)) {
-            return Some((id, picture, raster, base));
+            return;
         }
         let cache = self
             .preview
@@ -436,7 +429,6 @@ impl App {
             cache.sharp = Some(raster);
         }
         self.preview.picture_cache = Some(cache);
-        None
     }
 
     fn accept_image(&mut self, (id, revision, result): (DocumentId, u64, Loaded)) {
@@ -464,43 +456,69 @@ impl App {
 
     /// 切换源代码与纯预览；当前文件不能预览时在状态栏提示。
     pub(in crate::app) fn toggle_preview(&mut self) {
-        let Some(doc) = self.editor.active() else {
+        let Some(current) = self.display_mode() else {
             return;
         };
-        let mode = match doc.preview_mode() {
+        let mode = match current {
             PreviewMode::Preview | PreviewMode::Visual => PreviewMode::Source,
             PreviewMode::Source | PreviewMode::Split => PreviewMode::Preview,
         };
         self.choose_preview_mode(mode);
     }
 
+    /// 指定初始视图后，Markdown 标签的实际视图独立于其他标签及预览提供者的历史记录。
+    pub(in crate::app) fn has_fixed_markdown_view(&self, doc: &winc_editor::Document) -> bool {
+        self.config.markdown_default_view.is_some()
+            && doc.preview_kind() == Some(PreviewKind::Markdown)
+    }
+
     /// 用户选择以 `mode` 显示当前标签（标签栏右端模式切换、切换预览的命令）：切换成功时
-    /// 为同类文件记住该方式，之后打开的同类文件按它显示，下次启动沿用。
+    /// 为同类文件记住该方式。指定了 Markdown 默认视图时只改当前标签，保留之前记住的选择。
     pub(in crate::app) fn choose_preview_mode(&mut self, mode: PreviewMode) {
-        self.set_preview_mode(mode);
-        let Some(doc) = self.editor.active().filter(|d| d.preview_mode() == mode) else {
+        self.prepare_preview();
+        let page = self.set_plugin_preview_mode(mode);
+        if page.is_none() {
+            self.set_preview_mode(mode);
+        }
+        let Some(doc) = self.editor.active() else {
             return;
         };
-        let Some(kind) = doc.preview_kind() else {
+        if self.has_fixed_markdown_view(doc) || self.display_mode() != Some(mode) {
             return;
-        };
-        self.editor.preview_defaults[kind as usize] = mode;
+        }
+        // 插件按文件匹配条件记录。Markdown 还要让没有扩展名的新文档跟随上次选择。
+        let kind = doc
+            .preview_kind()
+            .filter(|k| page.is_none() || *k == PreviewKind::Markdown);
+        if let Some(kind) = kind {
+            self.editor.preview_defaults[kind as usize] = mode;
+        } else if page.is_none() {
+            return;
+        }
         let saved = match mode {
-            PreviewMode::Source => (kind == PreviewKind::Markdown).then_some("source"),
-            PreviewMode::Split => Some("split"),
-            PreviewMode::Visual => Some("visual"),
-            PreviewMode::Preview => Some("preview"),
+            PreviewMode::Source => "source",
+            PreviewMode::Split => "split",
+            PreviewMode::Visual => "visual",
+            PreviewMode::Preview => "preview",
         };
-        let key = preview_key(kind).to_owned();
-        self.update_state(move |state| match saved {
-            Some(mode) => _ = state.preview_modes.insert(key, mode.to_owned()),
-            None => _ = state.preview_modes.remove(&key),
+        self.update_state(move |state| {
+            if let Some((pattern, provider)) = page {
+                state.set_preview_default(pattern, provider, saved);
+            }
+            if let Some(key) = kind.map(preview_key) {
+                if mode == PreviewMode::Source {
+                    state.preview_modes.remove(key);
+                } else {
+                    state.preview_modes.insert(key.to_owned(), saved.to_owned());
+                }
+            }
         });
     }
 
-    /// 按 `state.json` 记下的方式设定之后打开的各类能预览的文件的显示方式（新开窗口时）。
+    /// 只更新之后打开和新建文档的视图，不切换已有标签。
     pub(crate) fn apply_preview_state(&mut self) {
-        self.editor.preview_defaults = preview_defaults(&self.state);
+        self.editor.preview_defaults =
+            preview_defaults(&self.state, self.config.markdown_default_view);
     }
 
     /// 当前标签换成 `mode` 显示（标签栏右端的三段切换）。
@@ -551,6 +569,8 @@ impl App {
         // 从只看预览换回来：文字滚到预览顶上的那一处，不回到换走之前的位置。
         if let Some(line) = top {
             self.scroll_text_to(line);
+        } else {
+            self.clamp_text_scroll();
         }
         self.request_redraw();
     }
@@ -594,11 +614,22 @@ pub(crate) struct PictureCache {
     pub(crate) base: Option<Pixels>,
 }
 
-/// 返回 `state` 中记下的各类能预览的文件的显示方式，按 [`PreviewKind::ALL`] 的顺序。
+/// 返回各类文档的初始视图，Markdown 显式设置优先于上次选择，按 [`PreviewKind::ALL`] 的顺序。
 pub(crate) fn preview_defaults(
     state: &winc_config::State,
+    markdown: Option<winc_config::MarkdownView>,
 ) -> [PreviewMode; PreviewKind::ALL.len()] {
+    use winc_config::MarkdownView;
     PreviewKind::ALL.map(|kind| {
+        if kind == PreviewKind::Markdown
+            && let Some(view) = markdown
+        {
+            return match view {
+                MarkdownView::Code => PreviewMode::Source,
+                MarkdownView::Split => PreviewMode::Split,
+                MarkdownView::Preview => PreviewMode::Preview,
+            };
+        }
         match state
             .preview_modes
             .get(preview_key(kind))
@@ -608,10 +639,20 @@ pub(crate) fn preview_defaults(
             Some("split") => PreviewMode::Split,
             Some("visual") if kind == PreviewKind::Markdown => PreviewMode::Visual,
             Some("preview") => PreviewMode::Preview,
-            _ if kind == PreviewKind::Markdown => PreviewMode::Preview,
-            _ => PreviewMode::Source,
+            Some(saved) => saved_preview_mode(saved),
+            None if kind == PreviewKind::Markdown => PreviewMode::Preview,
+            None => PreviewMode::Source,
         }
     })
+}
+
+/// 内置视图和插件预览使用相同的状态文件取值。
+pub(in crate::app) fn saved_preview_mode(saved: &str) -> PreviewMode {
+    match saved {
+        "split" => PreviewMode::Split,
+        "preview" => PreviewMode::Preview,
+        _ => PreviewMode::Source,
+    }
 }
 
 /// 返回 `state.json` 中记录种类 `kind` 显示方式的键。

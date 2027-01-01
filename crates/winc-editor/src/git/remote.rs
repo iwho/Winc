@@ -153,48 +153,49 @@ fn parse_remotes(text: &str) -> (Vec<String>, Vec<Remote>) {
     (names, remotes)
 }
 
-/// 返回克隆插件仓库使用的命令行参数。
-///
-/// 只允许 `https` 协议，浅克隆默认分支，不拉取标签与子模块。
-fn plugin_clone_args<'a>(url: &'a str, dir: &'a str) -> Vec<&'a str> {
-    plugin_clone_args_with(url, dir, false)
+/// 插件只接受 HTTPS 地址。Git 在协议检查前应用用户的 `url.*.insteadOf`，改写后也可用 SSH。
+pub(super) fn plugin_transport(command: &mut Command) {
+    unattended(command);
+    // 单独的 protocol.<name>.allow 优先于 protocol.allow，限制改写后的最终协议。
+    // 若启动环境已有更窄的白名单，取交集。
+    const ALLOW: &str = "GIT_ALLOW_PROTOCOL";
+    let inherited = command.get_envs().find_map(|(key, value)| {
+        key.to_str()
+            .filter(|name| name.eq_ignore_ascii_case(ALLOW))
+            .and(value)
+    });
+    let protocols = inherited.map(|list| {
+        list.to_string_lossy()
+            .split(':')
+            .filter(|name| matches!(*name, "https" | "ssh"))
+            .collect::<Vec<_>>()
+            .join(":")
+    });
+    command
+        .env(ALLOW, protocols.as_deref().unwrap_or("https:ssh"))
+        .args(["-c", "submodule.recurse=false"]);
 }
 
-fn plugin_clone_args_with<'a>(url: &'a str, dir: &'a str, allow_file: bool) -> Vec<&'a str> {
-    let mut args = vec![
-        "-c",
-        "protocol.allow=never",
-        "-c",
-        "protocol.https.allow=always",
-        "-c",
-        "submodule.recurse=false",
-    ];
-    if allow_file {
-        args.extend(["-c", "protocol.file.allow=always"]);
+fn check_plugin_url(url: &str) -> Result<(), String> {
+    if winc_config::plugin::valid_git_url(url) {
+        Ok(())
+    } else {
+        Err(winc_i18n::t!("git-remote-url-invalid").to_owned())
     }
-    args.extend([
+}
+
+/// 浅克隆默认分支，不拉取标签与子模块。
+fn plugin_clone_args<'a>(url: &'a str, dir: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec![
         "clone",
         "--progress",
         "--depth=1",
         "--single-branch",
         "--no-tags",
         "--no-recurse-submodules",
-        "--",
-        url,
-        dir,
-    ]);
-    args
-}
-
-/// 返回只读取插件仓库目录树使用的命令行参数：浅克隆为裸仓库，不下载文件内容，协议限制与
-/// [`plugin_clone_args`] 相同。
-fn plugin_tree_args<'a>(url: &'a str, dir: &'a str, allow_file: bool) -> Vec<&'a str> {
-    let mut args = plugin_clone_args_with(url, dir, allow_file);
-    let end = args
-        .iter()
-        .position(|arg| *arg == "--")
-        .unwrap_or(args.len());
-    args.splice(end..end, ["--bare", "--filter=blob:none"]);
+    ];
+    args.extend_from_slice(extra);
+    args.extend(["--", url, dir]);
     args
 }
 
@@ -211,20 +212,6 @@ fn parse_trees(stdout: &[u8]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// 返回读取插件仓库远端 `HEAD` 使用的命令行参数，协议限制与 [`plugin_clone_args`] 相同。
-fn plugin_head_args(url: &str) -> [&str; 8] {
-    [
-        "-c",
-        "protocol.allow=never",
-        "-c",
-        "protocol.https.allow=always",
-        "ls-remote",
-        "--",
-        url,
-        "HEAD",
-    ]
-}
-
 /// 从 `git ls-remote <url> HEAD` 的输出中取出 `HEAD` 的完整提交号。
 fn parse_remote_head(text: &str) -> Option<String> {
     text.lines().find_map(|line| {
@@ -232,6 +219,27 @@ fn parse_remote_head(text: &str) -> Option<String> {
         (name.trim() == "HEAD" && matches!(commit.len(), 40 | 64) && is_commit_hash(commit))
             .then(|| commit.to_owned())
     })
+}
+
+/// 禁止 Git 和 SSH 交互提示，已保存的凭据照常使用。
+///
+/// 发行版中的 `git` 可以把 Windows 的程序用作凭据助手，它只收到 `WSLENV` 中列出的变量。
+pub(super) fn unattended(command: &mut Command) {
+    const NAME: &str = "GCM_INTERACTIVE";
+    command
+        .env("GIT_ASKPASS", "false")
+        .env("SSH_ASKPASS", "false")
+        .env("SSH_ASKPASS_REQUIRE", "force")
+        .env(NAME, "never");
+    let mut vars = command.get_envs();
+    let list = vars.find_map(|(name, list)| list?.to_str().filter(|_| name == "WSLENV"));
+    if let Some(list) = list {
+        let list = match list {
+            "" => NAME.to_owned(),
+            _ => format!("{list}:{NAME}"),
+        };
+        command.env("WSLENV", list);
+    }
 }
 
 impl Git {
@@ -262,7 +270,7 @@ impl Git {
             .filter(|(_, metadata)| metadata.is_ok())
             .map(|(name, _)| name);
         let text = starter_ignore(&present.collect::<Vec<_>>());
-        winc_backend::fs::write(&file, text).is_ok()
+        winc_backend::fs::create_new(&file, text.as_bytes()).is_ok()
     }
 
     /// 把 `url` 克隆到目录 `parent` 下的 `dir`（相对路径），返回 `git` 的结论。
@@ -300,7 +308,8 @@ impl Git {
 
     /// 浅克隆本机插件仓库到 `parent` 下的 `dir`，返回克隆得到的 `HEAD` 完整提交号。
     ///
-    /// 只在本机执行，只允许 `https` 协议，禁用终端交互提示与 LFS 过滤，不拉取标签与子模块。
+    /// 只在本机执行，接受 HTTPS 地址和用户将其改写为 SSH 的配置。禁用交互提示与 LFS 过滤，
+    /// 不拉取标签与子模块。
     /// 由 `cancel` 取消时终止 `git` 并清理目标目录。
     ///
     /// # Errors
@@ -346,11 +355,11 @@ impl Git {
         if !self.local || !locate::runs_here(parent) {
             return Err(Unavailable::NotInstalled.to_string());
         }
-        let args = if allow_file {
-            plugin_clone_args_with(url, dir, true)
-        } else {
-            plugin_clone_args(url, dir)
-        };
+        let file = allow_file && url.starts_with("file://");
+        if !file {
+            check_plugin_url(url)?;
+        }
+        let args = plugin_clone_args(url, dir, &[]);
         let git = self.clone().for_plugin();
         git.run_clone(
             parent,
@@ -358,9 +367,10 @@ impl Git {
             &args,
             cancel,
             |command| {
-                command
-                    .env("GIT_TERMINAL_PROMPT", "0")
-                    .env("GIT_LFS_SKIP_SMUDGE", "1");
+                command.env("GIT_LFS_SKIP_SMUDGE", "1");
+                if file {
+                    command.env("GIT_ALLOW_PROTOCOL", "file");
+                }
             },
             progress,
         )?;
@@ -392,10 +402,10 @@ impl Git {
         if !self.local || !locate::runs_here(dir) {
             return Err(Unavailable::NotInstalled.to_string());
         }
+        check_plugin_url(url)?;
         let git = self.clone().for_plugin();
-        let mut command = git.command(dir);
-        crate::proxy::apply(&mut command);
-        command.args(plugin_head_args(url));
+        let mut command = git.command_with(dir, true);
+        command.args(["ls-remote", "--", url, "HEAD"]);
         let stdout = git.run(&mut command, PLUGIN_HEAD_TIMEOUT, cancel)?;
         parse_remote_head(&String::from_utf8_lossy(&stdout))
             .ok_or_else(|| winc_i18n::t!("git-remote-head-missing").to_owned())
@@ -436,38 +446,12 @@ impl Git {
         dir: &str,
         cancel: &Cancel,
     ) -> Result<PluginTrees, String> {
-        self.plugin_remote_trees_inner(parent, url, dir, false, cancel)
-    }
-
-    /// 与 [`Git::plugin_remote_trees`] 相同，但在测试中额外允许 `file` 协议。
-    ///
-    /// # Errors
-    ///
-    /// 与 [`Git::plugin_remote_trees`] 相同。
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn plugin_remote_trees_allowing_file(
-        &self,
-        parent: &Path,
-        url: &str,
-        dir: &str,
-        cancel: &Cancel,
-    ) -> Result<PluginTrees, String> {
-        self.plugin_remote_trees_inner(parent, url, dir, true, cancel)
-    }
-
-    fn plugin_remote_trees_inner(
-        &self,
-        parent: &Path,
-        url: &str,
-        dir: &str,
-        allow_file: bool,
-        cancel: &Cancel,
-    ) -> Result<PluginTrees, String> {
         if !self.local || !locate::runs_here(parent) {
             return Err(Unavailable::NotInstalled.to_string());
         }
+        check_plugin_url(url)?;
         let git = self.clone().for_plugin();
-        let args = plugin_tree_args(url, dir, allow_file);
+        let args = plugin_clone_args(url, dir, &["--bare", "--filter=blob:none"]);
         let control = Control {
             cancel: cancel.clone(),
             watch: None,
@@ -506,7 +490,7 @@ impl Git {
         prepare: impl FnOnce(&mut Command),
         progress: impl Fn(u8) + Send + Sync + 'static,
     ) -> Result<String, String> {
-        let target = parent.join(dir);
+        let target = winc_backend::join(parent, dir);
         let before =
             winc_backend::fs::read_dir(&target).map(|mut entries| entries.next().is_none());
         let absent = !winc_backend::fs::exists(&target);
@@ -543,10 +527,29 @@ impl Git {
         root: &Path,
         cancel: &Cancel,
     ) -> Result<(Vec<String>, Vec<Remote>), String> {
+        let stdout = self.remote_details(root, cancel)?;
+        Ok(parse_remotes(&String::from_utf8_lossy(&stdout)))
+    }
+
+    fn remote_details(&self, root: &Path, cancel: &Cancel) -> Result<Vec<u8>, String> {
         let mut command = self.command(root);
         command.args(["remote", "--verbose"]);
-        let stdout = self.run(&mut command, STATUS_TIMEOUT, cancel)?;
-        Ok(parse_remotes(&String::from_utf8_lossy(&stdout)))
+        self.run(&mut command, STATUS_TIMEOUT, cancel)
+    }
+
+    /// 一并比对获取地址和全部推送地址。地址可能含凭据，等待用户确认期间只保留指纹。
+    pub(super) fn remote_fingerprint(&self, root: &Path, remote: &str) -> Option<u64> {
+        let details = self.remote_details(root, &Cancel::default()).ok()?;
+        let mut fingerprint = Fnv::new();
+        let mut found = false;
+        for line in details.split(|&b| b == b'\n') {
+            if line.split(|&b| b == b'\t').next() == Some(remote.as_bytes()) {
+                fingerprint.write(line);
+                fingerprint.push(0);
+                found = true;
+            }
+        }
+        found.then(|| fingerprint.finish())
     }
 
     /// 把标签 `name` 推送到默认的远程仓库，返回 `git` 的结论。
@@ -634,6 +637,15 @@ impl Git {
         origin
             .cloned()
             .ok_or_else(|| winc_i18n::t!("git-no-remote").to_owned())
+    }
+
+    /// 列出仓库 `root` 配置的所有远程名称与地址。
+    ///
+    /// # Errors
+    ///
+    /// `git` 执行失败或被取消时返回说明。
+    pub fn remote_urls(&self, root: &Path, cancel: &Cancel) -> Result<Vec<Remote>, String> {
+        self.remote_list(root, cancel).map(|(_, remotes)| remotes)
     }
 }
 

@@ -67,8 +67,10 @@ impl App {
             || self.settings.logo_brand != Some(brand)
         {
             let rgba = match brand {
-                winc_layout::AboutBrand::Krabo => super::app_icon::render_svg(KRABO_ICON, size),
-                winc_layout::AboutBrand::Winc => super::app_icon::render(self.app_icon(), size),
+                winc_layout::AboutBrand::Krabo => {
+                    crate::app::setup::render_svg(KRABO_ICON, size)
+                }
+                winc_layout::AboutBrand::Winc => crate::app::setup::render_svg(crate::app::setup::ICON, size),
             };
             self.settings.logo = Some((size, rgba));
             self.settings.logo_brand = Some(brand);
@@ -397,16 +399,15 @@ mod tests {
 
         // 经典模式使用配置的 AppIcon，并缓存结果。
         let classic = app.product_logo(size).to_vec();
-        let expected_classic = super::app_icon::render(app.app_icon(), size);
+        let expected_classic = crate::app::setup::render_svg(crate::app::setup::ICON, size);
         assert_eq!(classic, expected_classic);
 
         // 切换到 Krabo（含不同 AppIcon 设置）必须立即失效经典缓存并渲染 01 图标。
         app.brand = AboutBrand::Krabo;
-        app.config.app_icon = Some(winc_config::AppIcon::Blue);
         let krabo = app.product_logo(size).to_vec();
         assert_eq!(krabo.len(), (size * size * 4) as usize);
         assert_ne!(krabo, classic);
-        assert_ne!(krabo, super::app_icon::render(winc_config::AppIcon::Blue, size));
+        assert_ne!(krabo, crate::app::setup::render_svg(crate::app::setup::ICON, size));
         // 外部圆角留白应为透明，内部几何与颜色匹配 xtask/assets/krabo/icon.svg。
         let alpha_at = |svg_x: f32, svg_y: f32| {
             let x = (svg_x * size as f32 / 1024.0).round() as usize;
@@ -428,7 +429,7 @@ mod tests {
         // 切回经典模式必须恢复经典图标。
         app.brand = AboutBrand::Winc;
         let restored = app.product_logo(size).to_vec();
-        assert_eq!(restored, super::app_icon::render(winc_config::AppIcon::Blue, size));
+        assert_eq!(restored, crate::app::setup::render_svg(crate::app::setup::ICON, size));
     }
 
     #[test]
@@ -473,7 +474,6 @@ mod tests {
         // 1. Classic 模式保留逐层动画与 AppIcon 设置。
         let mut classic = crate::app::snapshot::blank_app(false);
         let scale = classic.frame.renderer.as_ref().unwrap().scale();
-        classic.config.app_icon = Some(winc_config::AppIcon::GraphiteOrange);
         classic.open_settings_local(crate::winc::SettingsTarget::Page(
             winc_layout::SettingsPage::About,
         ));
@@ -493,7 +493,6 @@ mod tests {
         // 2. Krabo 模式（含动画时钟强行置入 build < 1.0）均绘制 01 图标，绝不闪旧标。
         let mut krabo = crate::app::snapshot::blank_app(false);
         krabo.brand = AboutBrand::Krabo;
-        krabo.config.app_icon = Some(winc_config::AppIcon::Blue);
         krabo.open_settings_local(crate::winc::SettingsTarget::Page(
             winc_layout::SettingsPage::About,
         ));

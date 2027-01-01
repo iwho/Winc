@@ -5,14 +5,14 @@ use std::path::PathBuf;
 use winc_syntax::{LanguageDefinition, definition::Def};
 
 use super::issue::{Expected, Issue, Reason, optional_bool, strings, text_field, unknown_keys};
-use super::keys::{LANGUAGE_DEFINITION_FIELDS, LANGUAGE_FILE_FIELDS};
+use super::keys::{BUILT_IN_LANGUAGE_FIELDS, LANGUAGE_DEFINITION_FIELDS, LANGUAGE_FILE_FIELDS};
 use super::{FileTypes, Json, file_types, language_field, plugin_path, valid_language_id};
 
 mod editor;
 
 pub use editor::EditorDefaults;
 
-/// 插件定义的一种语言及其词法规则文件。
+/// 插件定义的一种语言及其词法规则文件。内置语言的条目只改用词法规则，编辑元数据不生效。
 #[derive(Debug, Clone)]
 pub struct PluginLanguage {
     /// 清单给出的编辑元数据。
@@ -132,27 +132,40 @@ pub(super) fn parse(item: &Json, notes: &mut Vec<Issue>) -> Result<Entry, Issue>
         let language = language_field(item, "language")?;
         return Ok(Entry::Files(file_types(item, language, notes)?));
     }
-    notes.extend(unknown_keys(item, LANGUAGE_DEFINITION_FIELDS));
     let id = text_field(item, "id")?;
     if !valid_language_id(&id) {
         return Err(Issue::from(Reason::BadLanguage(id)).at("id"));
     }
-    if winc_syntax::by_id(&id).is_some() {
-        return Err(Issue::from(Reason::BuiltInLanguage(id)).at("id"));
-    }
     if item.get("language").is_some() {
         return Err(Issue::from(Reason::Exclusive("id")).at("language"));
     }
+    let grammar = item
+        .get("grammar")
+        .map(|value| plugin_path(value).map_err(|issue| issue.at("grammar").text()));
+    let base = extends(item, grammar.is_some())?;
+    if let Some(language) = winc_syntax::by_id(&id) {
+        if grammar.is_none() || !language.has_highlighting() {
+            return Err(Issue::from(Reason::BuiltInLanguage(id)).at("id"));
+        }
+        notes.extend(unknown_keys(item, BUILT_IN_LANGUAGE_FIELDS));
+        return Ok(Entry::Definition(Box::new(PluginLanguage {
+            definition: LanguageDefinition {
+                id,
+                name: language.name.to_owned(),
+                ..LanguageDefinition::default()
+            },
+            grammar,
+            editor: EditorDefaults::default(),
+            provided: Vec::new(),
+        })));
+    }
+    notes.extend(unknown_keys(item, LANGUAGE_DEFINITION_FIELDS));
     let FileTypes {
         language: id,
         extensions,
         file_names,
         editor,
     } = file_types(item, id, notes)?;
-    let grammar = item
-        .get("grammar")
-        .map(|value| plugin_path(value).map_err(|issue| issue.at("grammar").text()));
-    let base = extends(item, grammar.is_some())?;
     let name = if grammar.is_some() && item.get("name").is_none() {
         id.clone()
     } else {

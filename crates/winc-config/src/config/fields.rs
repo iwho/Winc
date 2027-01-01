@@ -145,13 +145,15 @@ macro_rules! path_separator_field {
 }
 
 /// 配置文件中的各节（顶层值为对象的键）和其中的设置，按写出的顺序排列。
-pub(super) const SECTIONS: &[(&str, &[Field])] = &[
+/// 三张表使用静态存储，让解析和补全共用各字段的读写函数。
+pub(super) static SECTIONS: &[(&str, &[Field])] = &[
     ("editor", EDITOR),
     ("ui", UI),
     ("tree", TREE),
     ("markdown", MARKDOWN),
     ("latex", LATEX),
     ("update", UPDATE),
+    ("telemetry", TELEMETRY),
     ("terminal", TERMINAL),
     ("agent", AGENT),
     ("vim", VIM),
@@ -167,20 +169,24 @@ pub(super) const SECTIONS: &[(&str, &[Field])] = &[
     ("plugins", super::plugins::PLUGINS),
 ];
 
-pub(super) const PROJECT_SECTIONS: &[(&str, &[Field])] = &[
+pub(super) static PROJECT_SECTIONS: &[(&str, &[Field])] = &[
     ("format", FORMAT),
     ("files", FILES),
+    ("git", PROJECT_GIT),
     ("plugins", super::plugins::PROJECT_PLUGINS),
     ("lsp", PROJECT_LSP),
     ("window", WINDOW),
 ];
 
 pub(super) fn user_only(key: &str) -> bool {
-    matches!(key, "command" | "commands" | "args" | "env" | "lspCommands")
+    matches!(
+        key,
+        "command" | "commands" | "args" | "env" | "lspCommands" | "commandsOnSave"
+    )
 }
 
 /// 顶层的单值设置，写在各节之后。
-pub(super) const TOP_LEVEL: &[Field] = &[
+pub(super) static TOP_LEVEL: &[Field] = &[
     Field {
         key: "theme",
         hint: Hint::String,
@@ -203,17 +209,6 @@ pub(super) const TOP_LEVEL: &[Field] = &[
             };
             Some(Json::String(theme.to_owned()))
         },
-    },
-    Field {
-        key: "appIcon",
-        hint: Hint::String,
-        read: |config, value, name, problems| {
-            config.app_icon = value.as_str().and_then(AppIcon::from_key);
-            if config.app_icon.is_none() {
-                problems.push(t!("config-app-icon-invalid", name = name));
-            }
-        },
-        write: |config| Some(Json::String(config.app_icon?.key().into())),
     },
     string_field!("lightTheme", light_theme),
     string_field!("darkTheme", dark_theme),
@@ -312,10 +307,12 @@ const UI: &[Field] = &[
 /// `tree` 一节。
 const TREE: &[Field] = &[
     bool_field!("confirmDragAndDrop", confirm_drag_and_drop),
+    bool_field!("confirmDelete", confirm_delete),
     bool_field!("compactFolders", compact_folders),
     bool_field!("previewOnClick", preview_on_click),
     bool_field!("autoReveal", tree_auto_reveal),
     bool_field!("showDetails", tree_show_details),
+    bool_field!("showGitStatus", tree_show_git_status),
     bool_field!("stickyScroll", tree_sticky_scroll),
     bool_field!("showIndentGuides", tree_show_indent_guides),
     path_separator_field!("copyPathSeparator", copy_path_separator),
@@ -327,6 +324,7 @@ const TREE: &[Field] = &[
             config.tree_sort_order = match value.as_str() {
                 Some("name") => Some(TreeSortOrder::Name),
                 Some("modified") => Some(TreeSortOrder::Modified),
+                Some("type") => Some(TreeSortOrder::Type),
                 _ => {
                     problems.push(t!("config-tree-sort-order-invalid", name = name));
                     None
@@ -337,87 +335,11 @@ const TREE: &[Field] = &[
             let value = match config.tree_sort_order? {
                 TreeSortOrder::Name => "name",
                 TreeSortOrder::Modified => "modified",
+                TreeSortOrder::Type => "type",
             };
             Some(Json::String(value.to_owned()))
         },
     },
-];
-
-/// `markdown` 一节。
-const MARKDOWN: &[Field] = &[
-    Field {
-        key: "splitPreviewPosition",
-        hint: Hint::String,
-        read: |config, value, name, problems| {
-            config.split_preview_position = match value.as_str() {
-                Some("right") => Some(SplitPosition::Right),
-                Some("left") => Some(SplitPosition::Left),
-                Some("bottom") => Some(SplitPosition::Bottom),
-                Some("top") => Some(SplitPosition::Top),
-                _ => {
-                    problems.push(t!("config-split-preview-position-invalid", name = name));
-                    None
-                }
-            };
-        },
-        write: |config| {
-            let value = match config.split_preview_position? {
-                SplitPosition::Right => "right",
-                SplitPosition::Left => "left",
-                SplitPosition::Bottom => "bottom",
-                SplitPosition::Top => "top",
-            };
-            Some(Json::String(value.into()))
-        },
-    },
-    bool_field!("remoteImages", markdown_remote_images),
-    string_field!("font", markdown_font),
-    Field {
-        key: "size",
-        hint: Hint::Number,
-        read: |config, value, name, problems| {
-            let label = t!("config-label-font-size");
-            config.markdown_size =
-                read_number(value, name, Config::EDITOR_SIZE_RANGE, label, problems)
-        },
-        write: |config| config.markdown_size.map(number),
-    },
-    bool_field!("lineNumbers", markdown_line_numbers),
-    bool_field!("strictLineBreaks", markdown_strict_breaks),
-    bool_field!("frontVertical", markdown_front_vertical),
-    bool_field!("outline", markdown_outline),
-    bool_field!("numberHeadings", markdown_number_headings),
-    bool_field!("drag", markdown_drag),
-    bool_field!("shortcuts", markdown_shortcuts),
-    bool_field!("focusMode", markdown_focus),
-    bool_field!("typewriterMode", markdown_typewriter),
-    bool_field!("selectionToolbar", markdown_selection_toolbar),
-    string_field!("imageFolder", markdown_image_folder),
-    string_field!("imageName", markdown_image_name),
-    Field {
-        key: "textWidth",
-        hint: Hint::String,
-        read: |config, value, name, problems| {
-            config.markdown_text_width = match value.as_str() {
-                Some("standard") => Some(TextWidth::Standard),
-                Some("wide") => Some(TextWidth::Wide),
-                Some("full") => Some(TextWidth::Full),
-                _ => {
-                    problems.push(t!("config-text-width-invalid", name = name));
-                    None
-                }
-            };
-        },
-        write: |config| {
-            let value = match config.markdown_text_width? {
-                TextWidth::Standard => "standard",
-                TextWidth::Wide => "wide",
-                TextWidth::Full => "full",
-            };
-            Some(Json::String(value.into()))
-        },
-    },
-    bool_field!("fitTablesToTextWidth", markdown_fit_tables),
 ];
 
 /// `latex` 一节。
@@ -429,9 +351,13 @@ const LATEX: &[Field] = &[
 /// `update` 一节。
 const UPDATE: &[Field] = &[bool_field!("autoCheck", update_auto_check)];
 
+/// `telemetry` 一节。
+const TELEMETRY: &[Field] = &[bool_field!("enabled", telemetry_enabled)];
+
 /// `vim` 一节。
 const VIM: &[Field] = &[
     bool_field!("enabled", vim_enabled),
+    bool_field!("helix", vim_helix),
     Field {
         key: "clipboard",
         hint: Hint::String,
@@ -761,161 +687,46 @@ const AGENT: &[Field] = &[
     string_field!("executable", agent_executable),
 ];
 
-/// `terminal` 一节。
-const TERMINAL: &[Field] = &[
-    Field {
-        key: "external",
-        hint: Hint::String,
-        // 只有空白视为没写，使用系统默认的终端程序，不报告。
-        read: |config, value, name, problems| match value.as_str() {
-            Some(app) => {
-                let app = app.trim();
-                config.external_terminal = (!app.is_empty()).then(|| app.to_owned());
-            }
-            None => problems.push(t!("config-not-string", name = name)),
-        },
-        write: |config| config.external_terminal.clone().map(Json::String),
+
+/// 读取字符串数组；不是数组或含非字符串项时记录诊断。
+fn read_string_array(value: &Json, name: &str, problems: &mut Problems<'_>) -> Option<Vec<String>> {
+    let Some(items) = value.as_array() else {
+        problems.push(t!("config-not-array", name = name));
+        return None;
+    };
+    let strings = items.iter().enumerate().filter_map(|(index, item)| {
+        let problems = &mut problems.index(index);
+        let text = item.as_str();
+        if text.is_none() {
+            problems.push(t!("config-item-not-string", name = name));
+        }
+        text.map(str::to_owned)
+    });
+    Some(strings.collect())
+}
+
+/// 把字符串列表转为 JSON 数组。
+fn string_array_json(items: &[String]) -> Json {
+    Json::Array(items.iter().cloned().map(Json::String).collect())
+}
+
+/// 项目配置中允许的 `git` 一节字段。
+const PROJECT_GIT: &[Field] = &[GIT_IGNORED_REPOSITORIES];
+
+/// `git.ignoredRepositories` 字段，用户配置和项目配置共用。
+const GIT_IGNORED_REPOSITORIES: Field = Field {
+    key: "ignoredRepositories",
+    hint: Hint::Array,
+    read: |config, value, name, problems| {
+        if let Some(items) = read_string_array(value, name, problems) {
+            config.git_ignored_repositories = items;
+        }
     },
-    bool_field!("enabled", terminal_enabled),
-    string_field!("font", terminal_font),
-    Field {
-        key: "size",
-        hint: Hint::Number,
-        read: |config, value, name, problems| {
-            let label = t!("config-label-font-size");
-            config.terminal_size =
-                read_number(value, name, Config::EDITOR_SIZE_RANGE, label, problems)
-        },
-        write: |config| config.terminal_size.map(number),
+    write: |config| {
+        (!config.git_ignored_repositories.is_empty())
+            .then(|| string_array_json(&config.git_ignored_repositories))
     },
-    Field {
-        key: "lineHeight",
-        hint: Hint::Number,
-        read: |config, value, name, problems| {
-            let label = t!("config-label-line-height");
-            config.terminal_line_height =
-                read_number(value, name, Config::LINE_HEIGHT_RANGE, label, problems)
-        },
-        write: |config| config.terminal_line_height.map(number),
-    },
-    weight_field!(terminal_font_weight),
-    string_field!("fontFeatures", terminal_font_features),
-    Field {
-        key: "theme",
-        hint: Hint::String,
-        read: |config, value, name, problems| {
-            config.terminal_theme = match value.as_str() {
-                Some("auto") => Some(ThemeChoice::Auto),
-                Some("light") => Some(ThemeChoice::Light),
-                Some("dark") => Some(ThemeChoice::Dark),
-                _ => {
-                    problems.push(t!("config-theme-invalid", name = name));
-                    None
-                }
-            }
-        },
-        write: |config| {
-            let value = match config.terminal_theme? {
-                ThemeChoice::Auto => "auto",
-                ThemeChoice::Light => "light",
-                ThemeChoice::Dark => "dark",
-            };
-            Some(Json::String(value.into()))
-        },
-    },
-    cursor_style_field!(terminal_cursor_style),
-    bool_field!("cursorBlinking", terminal_cursor_blinking),
-    string_field!("shell", terminal_shell),
-    string_field!("startFolder", terminal_start_folder),
-    bool_field!("shellIntegration", terminal_shell_integration),
-    bool_field!("markErrors", terminal_mark_errors),
-    bool_field!("confirmClose", terminal_confirm_close),
-    bool_field!("restoreSession", terminal_restore_session),
-    bool_field!("restoreOutput", terminal_restore_output),
-    bool_field!("prompt", terminal_prompt),
-    bool_field!("gitEditor", terminal_git_editor),
-    bool_field!("copyOnSelect", terminal_copy_on_select),
-    Field {
-        key: "rightClick",
-        hint: Hint::String,
-        read: |config, value, name, problems| {
-            config.terminal_right_click = match value.as_str() {
-                Some("menu") => Some(TerminalRightClick::Menu),
-                Some("copyOrPaste") => Some(TerminalRightClick::CopyOrPaste),
-                _ => {
-                    problems.push(t!("config-right-click-invalid", name = name));
-                    None
-                }
-            }
-        },
-        write: |config| {
-            let value = match config.terminal_right_click? {
-                TerminalRightClick::Menu => "menu",
-                TerminalRightClick::CopyOrPaste => "copyOrPaste",
-            };
-            Some(Json::String(value.to_owned()))
-        },
-    },
-    bool_field!("boldIsBright", terminal_bold_is_bright),
-    bool_field!("verticalTabs", terminal_vertical_tabs),
-    bool_field!("applicationPriority", terminal_application_priority),
-    Field {
-        // `position` 在配置里是字符串，读入后只保留是否在右边。
-        key: "position",
-        hint: Hint::String,
-        read: |config, value, name, problems| match value.as_str() {
-            Some("bottom") => config.terminal_right = Some(false),
-            Some("right") => config.terminal_right = Some(true),
-            _ => problems.push(t!("config-terminal-position-invalid", name = name)),
-        },
-        write: |config| {
-            let right = config.terminal_right?;
-            Some(Json::String(if right { "right" } else { "bottom" }.into()))
-        },
-    },
-    Field {
-        key: "scrollback",
-        hint: Hint::Number,
-        read: |config, value, name, problems| {
-            let label = t!("config-label-lines");
-            config.terminal_scrollback =
-                read_number(value, name, Config::SCROLLBACK_RANGE, label, problems)
-                    .map(|n| n.round() as u32);
-        },
-        write: |config| config.terminal_scrollback.map(|n| number(n as f32)),
-    },
-    Field {
-        key: "minimumContrast",
-        hint: Hint::Number,
-        read: |config, value, name, problems| {
-            let label = t!("config-label-contrast");
-            config.terminal_minimum_contrast =
-                read_number(value, name, Config::CONTRAST_RANGE, label, problems);
-        },
-        write: |config| config.terminal_minimum_contrast.map(number),
-    },
-    Field {
-        key: "optionAsMeta",
-        hint: Hint::String,
-        read: |config, value, name, problems| {
-            config.option_as_meta = match value.as_str() {
-                Some("left") => Some(OptionAsMeta::Left),
-                Some("right") => Some(OptionAsMeta::Right),
-                Some("both") => Some(OptionAsMeta::Both),
-                Some("none") => Some(OptionAsMeta::None),
-                _ => {
-                    problems.push(t!("config-option-as-meta-invalid", name = name));
-                    None
-                }
-            }
-        },
-        write: |config| {
-            config
-                .option_as_meta
-                .map(|o| Json::String(o.name().to_owned()))
-        },
-    },
-];
+};
 
 /// `git` 一节。
 const GIT: &[Field] = &[
@@ -924,6 +735,25 @@ const GIT: &[Field] = &[
     bool_field!("rememberCredentials", git_remember_credentials),
     bool_field!("trustAllRepositories", git_trust_all_repositories),
     bool_field!("inlineBlame", git_inline_blame),
+    Field {
+        key: "inlineBlameHoverDelay",
+        hint: Hint::Number,
+        read: |config, value, name, problems| {
+            let label = t!("config-label-git-inline-blame-hover-delay");
+            config.git_inline_blame_hover_delay = read_u64(
+                value,
+                name,
+                Config::GIT_INLINE_BLAME_HOVER_DELAY_RANGE,
+                label,
+                problems,
+            );
+        },
+        write: |config| {
+            config
+                .git_inline_blame_hover_delay
+                .map(|ms| Json::Number(ms as f64))
+        },
+    },
     bool_field!("commitHistory", git_commit_history),
     bool_field!("lineCounts", git_line_counts),
     bool_field!("autoFetch", git_auto_fetch),
@@ -973,6 +803,7 @@ const GIT: &[Field] = &[
                 .map(|depth| Json::Number(depth as f64))
         },
     },
+    GIT_IGNORED_REPOSITORIES,
     string_field!("path", git_path),
     string_field!("worktreeRoot", git_worktree_root),
     Field {
@@ -1062,8 +893,7 @@ const GIT: &[Field] = &[
         },
         write: |config| {
             let globs = &config.git_worktree_copy;
-            (!globs.is_empty())
-                .then(|| Json::Array(globs.iter().cloned().map(Json::String).collect()))
+            (!globs.is_empty()).then(|| string_array_json(globs))
         },
     },
 ];
@@ -1076,12 +906,18 @@ use commands::{DEBUG, commands_json, read_commands, read_server_commands, server
 use editor::EDITOR;
 pub(super) mod hosts;
 use hosts::{hosts_json, read_env, read_hosts, read_trimmed};
+mod keyboard;
+use keyboard::KEYBOARD;
+mod markdown;
+use markdown::MARKDOWN;
 mod network;
 use network::NETWORK;
+mod terminal;
+use terminal::TERMINAL;
 mod window;
 use window::WINDOW;
 pub(super) mod servers;
-pub use servers::set_settings_sections;
+pub use servers::add_settings_sections;
 use servers::{LSP, PROJECT_LSP, string_map};
 
 /// 挪过位置或改名的设置：（旧的节，旧的键，新的节，新的键）。旧的位置仍然读入，写回时只写新的
@@ -1161,6 +997,23 @@ const REMOTE: &[Field] = &[
             read_hosts(value, name, &mut config.remote_hosts, problems)
         },
         write: |config| hosts_json(&config.remote_hosts),
+    },
+    Field {
+        key: "ignoreRecentHosts",
+        hint: Hint::Array,
+        read: |config, value, name, problems| {
+            if let Some(items) = read_string_array(value, name, problems) {
+                config.remote_ignore_recent_hosts = items
+                    .into_iter()
+                    .map(|item| item.trim().to_owned())
+                    .filter(|item| !item.is_empty())
+                    .collect();
+            }
+        },
+        write: |config| {
+            (!config.remote_ignore_recent_hosts.is_empty())
+                .then(|| string_array_json(&config.remote_ignore_recent_hosts))
+        },
     },
 ];
 
@@ -1245,68 +1098,6 @@ fn remote_folder_key(key: &str) -> Option<String> {
     Some(format!("{}:/{}", target.as_str(), segments.join("/")))
 }
 
-/// `keyboard` 一节：键位方案和改过的快捷键；命令名和按键写法由应用检查。
-const KEYBOARD: &[Field] = &[
-    Field {
-        key: "keymap",
-        hint: Hint::String,
-        read: |config, value, name, problems| {
-            config.keymap = match value.as_str() {
-                Some(key @ ("idea" | "vscode" | "eclipse")) => Some(key.to_owned()),
-                _ => {
-                    problems.push(t!("config-keymap-invalid", name = name));
-                    None
-                }
-            }
-        },
-        write: |config| config.keymap.clone().map(Json::String),
-    },
-    Field {
-        key: "shortcuts",
-        hint: Hint::Object,
-        read: |config, value, name, problems| {
-            let Some(object) = value.as_object() else {
-                problems.push(t!("config-shortcuts-invalid", name = name));
-                return;
-            };
-            let mut entries = BTreeMap::new();
-            let mut valid = true;
-            for (command, keys) in object {
-                let problems = &mut problems.key(command);
-                let Some(keys) = keys.as_array() else {
-                    problems.push(t!("config-not-array", name = command.as_str()));
-                    valid = false;
-                    continue;
-                };
-                let mut list = Vec::new();
-                for (index, key) in keys.iter().enumerate() {
-                    if let Some(key) = key.as_str() {
-                        list.push(key.to_owned());
-                    } else {
-                        problems
-                            .index(index)
-                            .push(t!("config-not-string", name = command.as_str()));
-                        valid = false;
-                    }
-                }
-                entries.insert(command.clone(), list);
-            }
-            if valid {
-                config.shortcuts = entries;
-            }
-        },
-        write: |config| {
-            (!config.shortcuts.is_empty()).then(|| {
-                let keys = |keys: &Vec<String>| {
-                    Json::Array(keys.iter().cloned().map(Json::String).collect())
-                };
-                let object = config.shortcuts.iter().map(|(k, v)| (k.clone(), keys(v)));
-                Json::Object(object.collect())
-            })
-        },
-    },
-];
-
 /// `files` 一节，用户配置和项目配置共用。
 pub(super) const FILES: &[Field] = &[
     bool_field!("trimTrailingWhitespace", files_trim_trailing_whitespace),
@@ -1315,25 +1106,56 @@ pub(super) const FILES: &[Field] = &[
         key: "exclude",
         hint: Hint::Array,
         read: |config, value, name, problems| {
+            if let Some(items) = read_string_array(value, name, problems) {
+                config.files_exclude = Some(items);
+            }
+        },
+        write: |config| config.files_exclude.as_deref().map(string_array_json),
+    },
+    Field {
+        key: "encoding",
+        hint: Hint::String,
+        read: |config, value, name, problems| match value
+            .as_str()
+            .and_then(crate::canonical_encoding)
+        {
+            Some(encoding) => config.files_encoding = Some(encoding.to_owned()),
+            None => problems.push(t!("config-encoding-invalid", name = name)),
+        },
+        write: |config| config.files_encoding.clone().map(Json::String),
+    },
+    Field {
+        key: "fallbackEncodings",
+        hint: Hint::Array,
+        read: |config, value, name, problems| {
             let Some(items) = value.as_array() else {
                 problems.push(t!("config-not-array", name = name));
                 return;
             };
-            let strings = items.iter().enumerate().filter_map(|(index, item)| {
+            let mut out = Vec::new();
+            for (index, item) in items.iter().enumerate() {
                 let problems = &mut problems.index(index);
-                let text = item.as_str();
-                if text.is_none() {
+                let Some(raw) = item.as_str() else {
                     problems.push(t!("config-item-not-string", name = name));
+                    continue;
+                };
+                match crate::canonical_fallback_encoding(raw) {
+                    Some(canonical) => {
+                        let s = canonical.to_owned();
+                        if !out.contains(&s) {
+                            out.push(s);
+                        }
+                    }
+                    None => problems.push(t!("config-fallback-encoding-invalid", name = name)),
                 }
-                text.map(str::to_owned)
-            });
-            config.files_exclude = Some(strings.collect());
+            }
+            config.files_fallback_encodings = Some(out);
         },
         write: |config| {
-            let patterns = config.files_exclude.as_ref()?;
-            Some(Json::Array(
-                patterns.iter().cloned().map(Json::String).collect(),
-            ))
+            config
+                .files_fallback_encodings
+                .as_deref()
+                .map(string_array_json)
         },
     },
 ];
@@ -1378,6 +1200,15 @@ pub(super) const FORMAT: &[Field] = &[
         write: |config| commands_json(&config.format_commands),
     },
     bool_field!("fixOnSave", fix_on_save),
+    bool_field!("organizeImportsOnSave", organize_imports_on_save),
+    Field {
+        key: "codeActionsOnSave",
+        hint: Hint::Object,
+        read: |config, value, name, problems| {
+            read_code_actions_on_save(value, name, &mut config.code_actions_on_save, problems)
+        },
+        write: |config| write_code_actions_on_save(&config.code_actions_on_save),
+    },
     Field {
         key: "fixCommands",
         hint: Hint::Object,
@@ -1440,11 +1271,10 @@ pub(super) fn read_section(
     }
 }
 
-/// 把「扩展名 → 语言」的对象（`editor.extensionLanguages`）读入 `out`，无法理解的地方记入
+/// 把「文件类型 → 语言」的对象（`editor.extensionLanguages`）读入 `out`，无法理解的地方记入
 /// `problems`，文案中用 `name` 指代这一项。
 ///
-/// 扩展名去掉开头的点并转成小写；带其他点或路径分隔符的不是扩展名。语言写 id 或名字都可以，
-/// 存成 id。
+/// 扩展名去掉开头的点并转成小写，文件名和模式保留原样。语言写 id 或名字都可以，存成 id。
 fn read_extension_languages(
     value: &Json,
     name: &str,
@@ -1457,8 +1287,14 @@ fn read_extension_languages(
     };
     for (key, language) in pairs {
         let problems = &mut problems.key(key);
-        let extension = key.trim().trim_start_matches('.').to_ascii_lowercase();
-        if extension.is_empty() || extension.contains(['.', '/', '\\']) {
+        let pattern = key.trim();
+        let extension = pattern.trim_start_matches('.');
+        if extension.is_empty()
+            || pattern.contains('\\')
+            || pattern
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".."))
+        {
             problems.on_key(t!(
                 "config-invalid-extension",
                 name = name,
@@ -1471,13 +1307,20 @@ fn read_extension_languages(
             continue;
         };
         if let Some(id) = language_id(language, name, false, problems) {
-            out.insert(extension, id);
+            let key = if extension.contains(['.', '*', '?', '/']) {
+                pattern.to_owned()
+            } else {
+                extension.to_ascii_lowercase()
+            };
+            out.insert(key, id);
         }
     }
 }
 
-/// 把用户写的语言（id 或名字）转成语言的 id，无法识别时记入 `problems` 并返回 `None`。
+/// 把用户写的语言（id 或名字）转成语言的 id，不是内置语言时记入 `problems`。
 ///
+/// 符合插件语言 id 格式的原样保留：读取设置时插件语言尚未加载，是否有插件提供由窗口判断，见
+/// [`ConfigProblem::language`](crate::ConfigProblem::language)。其他写法返回 `None`。
 /// 文案中用 `name` 指代所在的设置。
 fn language_id(
     language: &str,
@@ -1485,23 +1328,20 @@ fn language_id(
     on_key: bool,
     problems: &mut Problems,
 ) -> Option<String> {
-    let id = winc_syntax::find(language).map(|l| l.id.to_owned());
-    if id.is_none() {
-        let ids = winc_syntax::languages().iter().map(|l| l.id);
-        let message = match crate::plugin::issue::suggestion(language, ids) {
-            Some(suggestion) => t!(
-                "config-language-suggest",
-                language = language,
-                suggestion = suggestion
-            ),
-            None => t!("config-unknown-language", name = name, language = language),
-        };
-        if on_key {
-            problems.on_key(message);
-        } else {
-            problems.with_value(message);
-        }
+    if let Some(found) = winc_syntax::find(language) {
+        return Some(found.id.to_owned());
     }
+    let ids = winc_syntax::languages().iter().map(|l| l.id);
+    let message = match crate::plugin::issue::suggestion(language, ids) {
+        Some(suggestion) => t!(
+            "config-language-suggest",
+            language = language,
+            suggestion = suggestion
+        ),
+        None => t!("config-unknown-language", name = name, language = language),
+    };
+    let id = crate::plugin::valid_language_id(language).then(|| language.to_owned());
+    problems.language(message, on_key, id.clone());
     id
 }
 
@@ -1604,4 +1444,83 @@ fn bracket_guides_json(guides: BracketGuides) -> Json {
         BracketGuides::Active => Json::String("active".to_owned()),
         BracketGuides::All => Json::Bool(true),
     }
+}
+
+/// 解析 `format.codeActionsOnSave`：
+/// - 值为字符串（`explicit` / `always` / `never`）时，键为全局 LSP 代码操作类别；
+/// - 值为对象时，键为语言 id（或显示名），内部为该语言的代码操作类别映射。
+fn read_code_actions_on_save(
+    value: &Json,
+    name: &str,
+    target: &mut CodeActionsOnSave,
+    problems: &mut Problems,
+) {
+    let Some(map) = value.as_object() else {
+        problems.push(t!("config-not-object", name = name));
+        return;
+    };
+    let read_mode = |val: &Json, full: &str, problems: &mut Problems| -> Option<CodeActionOnSave> {
+        match val.as_str().and_then(CodeActionOnSave::parse) {
+            Some(mode) => Some(mode),
+            None => {
+                problems.push(t!("config-code-action-on-save-invalid", name = full));
+                None
+            }
+        }
+    };
+    for (key, entry) in map {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let child_problems = &mut problems.key(key);
+        let full = format!("{name}.{key}");
+        match entry {
+            Json::Object(lang_map) => {
+                let Some(lang_id) = language_id(trimmed, name, true, child_problems) else {
+                    continue;
+                };
+                let bucket = target.languages.entry(lang_id).or_default();
+                for (kind, mode_val) in lang_map {
+                    let kind_trimmed = kind.trim();
+                    if kind_trimmed.is_empty() {
+                        continue;
+                    }
+                    let kind_problems = &mut child_problems.key(kind);
+                    let kind_full = format!("{full}.{kind}");
+                    if let Some(mode) = read_mode(mode_val, &kind_full, kind_problems) {
+                        bucket.insert(kind_trimmed.to_owned(), mode);
+                    }
+                }
+            }
+            other => {
+                if let Some(mode) = read_mode(other, &full, child_problems) {
+                    target.global.insert(trimmed.to_owned(), mode);
+                }
+            }
+        }
+    }
+    target.languages.retain(|_, actions| !actions.is_empty());
+}
+
+/// 把 `format.codeActionsOnSave` 写回配置。
+fn write_code_actions_on_save(actions: &CodeActionsOnSave) -> Option<Json> {
+    if actions.is_empty() {
+        return None;
+    }
+    let mut out = BTreeMap::new();
+    for (kind, &mode) in &actions.global {
+        out.insert(kind.clone(), Json::String(mode.as_str().to_owned()));
+    }
+    for (lang, entries) in &actions.languages {
+        if entries.is_empty() {
+            continue;
+        }
+        let mut inner = BTreeMap::new();
+        for (kind, &mode) in entries {
+            inner.insert(kind.clone(), Json::String(mode.as_str().to_owned()));
+        }
+        out.insert(lang.clone(), Json::Object(inner));
+    }
+    (!out.is_empty()).then_some(Json::Object(out))
 }

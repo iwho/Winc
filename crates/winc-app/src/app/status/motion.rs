@@ -36,7 +36,7 @@ pub enum StatusKey {
     PictureFormat,
     /// PDF 的当前页和总页数。
     PdfPage,
-    /// Markdown 文档的字数，有选区时另有选中部分的字数。
+    /// 纯文本和 Markdown 文档的字数，有选区时另有选中部分的字数。
     Words,
     /// 光标位置、选中的字符数或多光标的选区个数。
     Position,
@@ -277,8 +277,8 @@ impl<K: Copy> Row<K> {
         if let Presence::Leaving(c) = self.presence {
             let started = clock();
             self.width.from *= 1.0 - stage(c.linear(), FADE_OUT, 1.0);
-            self.width.clock = None;
-            self.width.retarget(entry.width, started);
+            self.width.to = entry.width;
+            self.width.clock = started;
             self.presence = started.map_or(Presence::Shown, Presence::Entering);
         } else if (entry.width - self.width.to).abs() >= STILL {
             let started = clock();

@@ -2,6 +2,16 @@
 
 use super::*;
 
+impl super::super::TerminalPanel {
+    /// 测试用：返回等待启动的运行配置列表。
+    pub(crate) fn queued_run_configs(&self) -> Vec<&RunConfig> {
+        self.run_queue
+            .iter()
+            .map(|start| &start.entry.config)
+            .collect()
+    }
+}
+
 fn config() -> RunConfig {
     RunConfig {
         name: "api".into(),
@@ -9,6 +19,7 @@ fn config() -> RunConfig {
         args: vec!["--release".into(), "a b".into(), "it's".into()],
         cwd: Some("crates/api".into()),
         env: vec![("RUST_LOG".into(), "debug info".into())],
+        ..RunConfig::default()
     }
 }
 

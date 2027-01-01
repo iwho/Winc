@@ -28,6 +28,7 @@ use winc_pty::protocol::{Block, Line};
 use winc_pty::width::cells as char_cells;
 
 use super::locate::{block_cwd, locations};
+use super::tab::logical_text;
 use super::{App, Request};
 
 /// 一条命令最多变成诊断的位置数（处）。
@@ -132,12 +133,10 @@ impl App {
         };
         // 运行配置的块没有 shell 报告的目录和命令行，取自配置。
         let (cwd, command) = match &tab.run {
-            Some(entry) => {
-                let config = &entry.config;
-                let cwd = config.cwd.as_ref().map(|cwd| entry.folder.join(cwd));
-                let cwd = cwd.unwrap_or_else(|| entry.folder.clone());
-                (Some(cwd), config.command.clone())
-            }
+            Some(entry) => (
+                Some(entry.working_directory()),
+                entry.config.command.clone(),
+            ),
             None => (
                 block_cwd(root.as_deref(), &block.cwd),
                 block.text.trim().to_owned(),
@@ -228,7 +227,7 @@ impl App {
         let found = scan(&lines, root.as_deref(), pending.run.cwd.as_deref());
 
         let command = &pending.run.command;
-        let source = program(command);
+        let source = super::shells::command_program(command);
         let short: String = command.chars().take(COMMAND_CHARS).collect();
         let fallback = t!("terminal-run-failed-diagnostic", command = short);
         // 不是文件的位置不算。同一个文件通常报很多处，每个文件只查一次。
@@ -264,9 +263,10 @@ impl App {
                     },
                     severity: Some(found.severity),
                     message: message.chars().take(MESSAGE_CHARS).collect(),
-                    source: source.clone(),
+                    source: source.map(str::to_owned),
                     code: None,
                     tags: Default::default(),
+                    data: None,
                 },
             });
             if spots.len() == SPOT_LIMIT {
@@ -367,9 +367,9 @@ fn joined(rows: &[&Line]) -> Vec<Line> {
     let mut continued = false;
     for row in rows {
         match lines.last_mut().filter(|_| continued) {
-            Some(line) => line.text.push_str(&row.text),
+            Some(line) => line.text.push_str(logical_text(row)),
             None => lines.push(Line {
-                text: row.text.clone(),
+                text: logical_text(row).to_owned(),
                 ..Line::default()
             }),
         }
@@ -577,15 +577,6 @@ fn byte_at(text: &str, cell: usize) -> usize {
         col += width;
     }
     text.len()
-}
-
-/// 命令行中程序的名字（不含目录），用作诊断的来源，跳过开头的环境变量赋值。
-fn program(command: &str) -> Option<String> {
-    let word = command
-        .split_whitespace()
-        .find(|word| !word.contains('='))?;
-    let name = word.rsplit(['/', '\\']).next()?.trim_matches(['"', '\'']);
-    (!name.is_empty()).then(|| name.to_owned())
 }
 
 /// 返回第 `line` 行上报错位置的范围（列按 Unicode 标量计）：写了列时从该列到所在词的末尾（至少

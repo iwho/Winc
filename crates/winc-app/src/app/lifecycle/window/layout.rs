@@ -5,13 +5,37 @@ use winc_config::plugin::ButtonLocation;
 use super::*;
 use crate::app::bar_buttons::PLACED;
 
+/// 分栏时每一边的最小宽度或高度（逻辑像素，取自调参）。
+const SPLIT_MIN: f32 = 240.0;
+
 impl App {
+    /// 查找条避开差异标题栏和合并视图的段头，前后台窗格使用相同的偏移。
+    pub(in crate::app) fn offset_diff_find_bar(&mut self) {
+        if self.layout.search.h == 0.0 {
+            return;
+        }
+        let doc = self.editor.active().map(|d| d.id);
+        let top = if self.combined_tab().is_some_and(|t| Some(t.doc) == doc) {
+            Some(crate::app::diff::DIFF_HEADER + crate::app::git::combined::SECTION_ROW)
+        } else {
+            let diff = self.editor.active().and_then(|d| d.diff.as_deref());
+            diff.map(crate::app::diff::diff_top)
+        };
+        if let Some(top) = top {
+            self.layout.search.y += top;
+        }
+    }
+
     /// 重新计算各区域的矩形。
     ///
     /// 窗口尺寸、面板宽度、标签或预览状态变化后调用；面板跟着焦点关闭也在这一步完成。
     pub(crate) fn relayout(&mut self) {
         if self.snippet.is_some() {
             self.sync_snippet();
+        }
+        self.sync_document_find();
+        if !self.bars.find.open && matches!(self.focus, Focus::Search | Focus::Replace) {
+            self.set_focus(Focus::Editor);
         }
         self.sync_editor_terminal_focus();
         self.track_recent_tabs();
@@ -33,6 +57,19 @@ impl App {
         if self.overlays.picker.open && self.focus != Focus::Picker {
             self.close_picker();
             return;
+        }
+        // 插件和 Git 的对话框关闭后焦点回到查找对话框，其间查找对话框不关闭。
+        if self.search_dialog.open
+            && !matches!(
+                self.focus,
+                Focus::SearchDialog
+                    | Focus::SearchMask
+                    | Focus::SearchExclude
+                    | Focus::PluginInput
+                    | Focus::Dialog
+            )
+        {
+            self.close_search_dialog();
         }
         if self.bars.goto_input.is_some() && self.focus != Focus::Prompt {
             self.bars.goto_input = None;
@@ -60,10 +97,7 @@ impl App {
         } else {
             ISLAND_MARGIN
         };
-        let rows = match self.bars.find.open && self.editor.active.is_some() {
-            true => self.bars.find.row_heights(),
-            false => (0.0, 0.0),
-        };
+        let rows = self.bars.find.row_heights();
         let (panel, shown) = (self.panels.sidebar.width, self.sidebar_shown());
         self.layout = Layout::compute(
             w,
@@ -73,58 +107,42 @@ impl App {
             rows,
             self.gutter_width(),
             status_height,
-            self.left_end(),
+            (self.left_end(), self.sidebar_view_count()),
         );
         // 缩略图的行高取整到物理像素，行与行之间不出现半个像素的接缝；至少两个物理像素，微缩
         // 字形才有笔画可见。
         self.layout.minimap_row_height = (MINIMAP_ROW * scale).floor().max(2.0) / scale;
+        self.layout.scrollbar_extra = self.scrollbar_width() - SCROLLBAR_THUMB;
+        self.layout.search =
+            Layout::search_rect(self.layout.editor, rows, self.layout.scrollbar_hit());
 
-        self.place_git_panel();
+        self.place_git_and_plugin_panels();
         self.layout_agent();
         // 审阅锁按侧边栏实际画出来的结果决定，放在 `layout_agent` 之后。
         self.sync_agent_guard();
         self.place_terminal();
         self.place_docked_outline();
+        self.place_docked_open_editors();
         self.place_window_controls();
         self.place_panes();
         // 编辑区宽度已定：合并提交的审阅按它决定显示三栏还是两栏差异，之后的排布按结果进行。
         self.fit_merge_review();
-        // 查找条放在差异标题栏下面，「未提交的更改」（含换进某一段期间）放在工具栏和段头下面，
-        // 不遮住按钮。拆分时窗格会重新放置查找条，因此在窗格之后下移。
-        let doc = self.editor.active().map(|d| d.id);
-        let top = if self.combined_tab().is_some_and(|t| Some(t.doc) == doc) {
-            Some(crate::app::diff::DIFF_HEADER + crate::app::git::combined::SECTION_ROW)
-        } else {
-            let diff = self.editor.active().and_then(|d| d.diff.as_deref());
-            diff.map(crate::app::diff::diff_top)
-        };
-        if let Some(top) = top.filter(|_| self.layout.search.h > 0.0) {
-            self.layout.search.y += top;
-        }
+        self.offset_diff_find_bar();
         self.sync_plugin_selection();
         self.sync_plugin_buttons();
-        if !self.showing_background_pane()
-            && (self.toolbar_has_builtin()
-                || !self
-                    .visible_plugin_buttons(ButtonLocation::Toolbar)
-                    .is_empty())
-        {
-            self.layout.reserve_plugin_toolbar();
-        }
         // 快速打开面板至少显示一行，最多显示 `PICKER_MAX_ROWS` 行，且不能延伸到状态栏。
         if self.overlays.picker.open {
-            let bar = self.layout.plugin_toolbar;
-            let top = if bar.y == TOP_BAR_END {
-                bar.bottom()
-            } else {
-                TOP_BAR_END
-            };
+            let top = TOP_BAR_END;
             let room = (h - status_height - top - BAR_HEIGHT - 2.0 * PICKER_PAD - 16.0).max(0.0);
             let most = ((room / PICKER_ROW).floor() as usize).clamp(1, PICKER_MAX_ROWS);
-            self.layout
-                .place_picker(self.overlays.picker.hits.len().clamp(1, most), top);
+            let message = usize::from(self.remote_picker_message().is_some());
+            let rows = self.overlays.picker.hits.len() + message;
+            self.layout.place_picker(rows.clamp(1, most), top);
         }
         self.place_editor_parts();
+        if let Some(y) = self.document_search_top() {
+            self.layout.search.y = y;
+        }
         // 依附于触发位置的浮层在终端、窗格都排好以后再放。
         self.place_places();
         self.place_git_picker();
@@ -133,11 +151,16 @@ impl App {
             self.layout.picker.y = bottom - self.layout.picker.h;
         }
 
+        self.place_sections();
         self.place_outline();
         self.place_project_windows();
+        self.place_open_editors();
         self.place_tree_filter();
-        // 搜索有自己的列表，不能命中工作区文件树原来的区域。
-        if self.panels.sidebar.view == SidebarView::Search {
+        // 搜索和插件页面有自己的内容，不能命中工作区文件树原来的区域。
+        if matches!(
+            self.panels.sidebar.view,
+            SidebarView::Search | SidebarView::Plugin(_)
+        ) {
             let tree = self.layout.tree;
             self.layout.tree = Rect::new(tree.x, tree.y, 0.0, 0.0);
         }
@@ -156,13 +179,18 @@ impl App {
 
     /// 在编辑区里放置随当前标签变化的部分：标签栏右端的按钮、分栏预览、合并的两侧、缩略图。
     pub(in crate::app) fn place_editor_parts(&mut self) {
+        self.select_document_pane();
+        self.prepare_preview();
         self.place_terminal_return();
+        self.place_toolbar_capsule();
+        self.place_plugin_buttons();
         self.place_preview_button();
         self.place_bar_buttons();
-        self.place_plugin_buttons();
         self.place_split();
+        self.place_preview_page();
         self.place_merge_panes();
         self.place_minimap();
+        self.place_find_gap(self.bars.find.top_gap);
     }
 
     /// 当前标签是终端或日志时，在标签栏右端留出「移至面板」按钮；终端自己的标签栏不绘制。
@@ -192,15 +220,16 @@ impl App {
     /// 在可预览与不可预览的文件之间切换时，按钮组按比例从右侧展开或收起，标签栏随之让出或
     /// 收回空间。
     fn place_preview_button(&mut self) {
-        let present = self.editor.active().is_some_and(|d| d.can_preview());
+        let present = self.can_show_preview();
         let is_md = self
             .editor
             .active()
             .is_some_and(|d| d.preview_kind() == Some(winc_editor::PreviewKind::Markdown));
+        let extra = self.provider_width();
         let share = self.motion.module_fx.preview.share(present);
         let l = &mut self.layout;
         l.preview = Rect::default();
-        let full = winc_layout::preview_group_width(is_md);
+        let full = winc_layout::preview_group_width(is_md) + extra;
         if share <= 0.0 || l.tabs.w < full * 2.0 {
             return;
         }
@@ -214,24 +243,16 @@ impl App {
         l.tabs.w -= (full + TAB_GAP) * share;
     }
 
-    /// 在标签栏和工具栏的右端放置内置按钮（[`PLACED`]），标签栏让出按钮所占的宽度。出现、消失的
-    /// 动画同预览切换。
+    /// 在标签栏右端放置标签栏内置按钮（[`PLACED`]），标签栏让出按钮所占的宽度；工具栏内置按钮
+    /// 已在 `place_toolbar_capsule` 中排入最右端胶囊，这里保持不变。
     fn place_bar_buttons(&mut self) {
-        let bar = self.layout.plugin_toolbar.inset(TAB_GAP, 0.0);
-        let mut right = bar.right();
-        self.layout.bar_buttons = std::array::from_fn(|i| {
-            let (share, _) = PLACED[i].reveal(self);
-            if PLACED[i].bar != ButtonLocation::Toolbar {
-                return self.take_tab_button(share);
+        for (i, button) in PLACED.iter().enumerate() {
+            if button.bar == ButtonLocation::Toolbar {
+                continue;
             }
-            if share <= 0.0 || right - bar.x < BUTTON {
-                return Rect::default();
-            }
-            let h = BUTTON_SMALL.min(bar.h);
-            let rect = Rect::new(right - BUTTON, bar.y + (bar.h - h) / 2.0, BUTTON, h);
-            right = rect.x - TAB_GAP;
-            rect
-        });
+            let (share, _) = button.reveal(self);
+            self.layout.bar_buttons[i] = self.take_tab_button(share);
+        }
     }
 
     /// 在标签栏右端按出现的比例 `share`（0 到 1）留出一个按钮，标签栏让出该处，返回按钮的位置；
@@ -268,15 +289,15 @@ impl App {
                 && doc.diff.is_none()
                 && doc.log.is_none()
                 && !matches!(
-                    doc.preview_mode(),
-                    winc_editor::PreviewMode::Preview | winc_editor::PreviewMode::Visual
+                    self.display_mode(),
+                    Some(winc_editor::PreviewMode::Preview | winc_editor::PreviewMode::Visual)
                 )
         }) && !self.combined_active();
         let l = &mut self.layout;
         if self.config.minimap != Some(true) || !shows_code || l.editor.w < MINIMAP_MIN {
             return;
         }
-        l.text.w = (l.text.w - MINIMAP_W).max(0.0);
+        l.text.w = (l.text.w - MINIMAP_W - l.scrollbar_extra).max(0.0);
         l.minimap = Rect::new(
             l.text.right(),
             l.editor.y,
@@ -285,28 +306,37 @@ impl App {
         );
     }
 
+    /// 分栏时两侧都须容纳最小宽度或高度。
+    pub(in crate::app) fn preview_fits(&self, area: Rect) -> bool {
+        let span = if self.split_position().vertical() {
+            area.h
+        } else {
+            area.w
+        };
+        span >= SPLIT_MIN * 2.0
+    }
+
     /// 分栏预览：编辑区按 [`App::split_position`] 左右或上下分开，一边是行号栏和文字，另一边
     /// 画预览，中间一道分隔线。
     ///
     /// 在前的一边（左边或上边）占的比例按 `split_share`（默认各占一半），两边都至少留
     /// `SPLIT_MIN`。编辑区太窄（上下分栏时太矮）、两边都放不下 `SPLIT_MIN` 时不分，只显示源代码。
     fn place_split(&mut self) {
-        // 分栏时每一边的最小宽度或高度（逻辑像素，取自调参）。
-        const SPLIT_MIN: f32 = 240.0;
         // 分隔线两侧各放宽的可拖动范围（逻辑像素，取自调参）。
         const GRIP: f32 = 4.0;
         let share = self.preview.split_share.unwrap_or(0.5);
         let position = self.split_position();
+        let split = self.display_mode();
+        let fits = self.preview_fits(self.layout.editor);
         let l = &mut self.layout;
         l.split = Rect::default();
         l.split_divider = Rect::default();
-        let split = self.editor.active().map(|d| d.preview_mode());
         let total = if position.vertical() {
             l.editor.h
         } else {
             l.editor.w
         };
-        if split != Some(winc_editor::PreviewMode::Split) || total < SPLIT_MIN * 2.0 {
+        if split != Some(winc_editor::PreviewMode::Split) || !fits {
             return;
         }
         let first = (total * share).round().clamp(SPLIT_MIN, total - SPLIT_MIN);
@@ -479,7 +509,9 @@ fn place_split_columns(l: &mut Layout, preview_left: bool, first: f32) {
         l.text.x += shift;
         if l.search.h > 0.0 {
             // 编辑区右边缘不变，横向空间不足时收窄查找条。
-            let search_width = l.search.w.min(width - SCROLLBAR_HIT - 16.0);
+            let search_width = l.search.w.min(width - l.scrollbar_hit() - 16.0);
+            l.search.h += winc_layout::SearchParts::toolbar_height(search_width)
+                - winc_layout::SearchParts::toolbar_height(l.search.w);
             l.search.x += l.search.w - search_width;
             l.search.w = search_width;
         }

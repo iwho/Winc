@@ -1,10 +1,13 @@
 //! 用户主题的 JSONC 解析和配色构建。
 
+use std::sync::Arc;
+
 use winc_config::Json;
 use winc_i18n::t;
 
 use super::list::BuiltIn;
-use super::{Color, Palette, Tokens};
+use super::semantic::{Rule, SemanticColors};
+use super::{Color, Palette, TokenStyle, Tokens};
 
 /// 用户主题的标识、显示名、外观及配色。
 #[derive(Debug)]
@@ -65,9 +68,10 @@ const SYNTAX_KEYS: [&str; super::SYNTAX_COUNT] = [
     "attribute",
     "escape",
     "macro",
+    "variant",
 ];
 /// `colors.ansi` 的键，顺序同 `Tokens::ansi`。
-pub(super) const ANSI_KEYS: [&str; 16] = [
+pub const ANSI_KEYS: [&str; 16] = [
     "black",
     "red",
     "green",
@@ -86,6 +90,123 @@ pub(super) const ANSI_KEYS: [&str; 16] = [
     "brightWhite",
 ];
 
+struct ColorGroup {
+    name: &'static str,
+    keys: &'static [&'static str],
+    fields: &'static [ColorField],
+}
+
+struct ColorField {
+    value: fn(&mut Overrides) -> &mut Option<Color>,
+    resolved: fn(&Palette) -> Color,
+    sources: &'static [&'static str],
+}
+
+/// 同一份对照表用于解析、导入和生成主题文件，字段顺序也是文件中的顺序。
+macro_rules! color_groups {
+    ($($group:literal { $($key:literal => $field:ident [$($source:literal),*],)+ })+) => {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        pub(super) struct Overrides {
+            $($( $field: Option<Color>, )+)+
+            pub(super) syntax_styles: [TokenStyle; super::SYNTAX_COUNT],
+        }
+
+        impl Overrides {
+            pub(super) const NONE: Self = Self {
+                $($( $field: None, )+)+
+                syntax_styles: [TokenStyle::PLAIN; super::SYNTAX_COUNT],
+            };
+
+            fn apply_fields(&self, p: &mut Palette) {
+                $($( if let Some(color) = self.$field { p.$field = color; } )+)+
+            }
+        }
+
+        const GROUPS: &[ColorGroup] = &[$(ColorGroup {
+            name: $group,
+            keys: &[$($key),+],
+            fields: &[$(ColorField {
+                value: |o| &mut o.$field,
+                resolved: |p| p.$field,
+                sources: &[$($source),*],
+            }),+],
+        }),+];
+    };
+}
+
+color_groups! {
+    "find" {
+        "match" => search_match ["editor.findMatchHighlightBackground"],
+        "current" => search_current ["editor.findMatchBackground"],
+        "ruler" => search_ruler ["editorOverviewRuler.findMatchForeground"],
+    }
+    "terminal" {
+        "foreground" => terminal_fg ["terminal.foreground"],
+        "background" => terminal_bg ["terminal.background"],
+        "cursor" => terminal_cursor ["terminalCursor.foreground"],
+        "cursorText" => terminal_cursor_text ["terminalCursor.background"],
+        "selection" => terminal_selection ["terminal.selectionBackground"],
+    }
+    "editor" {
+        "caret" => caret ["editorCursor.foreground"],
+        "currentLine" => current_line ["editor.lineHighlightBackground"],
+        "selectionInactive" => selection_inactive ["editor.inactiveSelectionBackground"],
+        "occurrence" => occurrence ["editor.wordHighlightBackground"],
+        "occurrenceWrite" => occurrence_write ["editor.wordHighlightStrongBackground"],
+        "matchBrace" => match_brace ["editorBracketMatch.background"],
+        "indentGuide" => indent_guide [
+            "editorIndentGuide.background1", "editorIndentGuide.background"
+        ],
+        "indentGuideActive" => indent_guide_active [
+            "editorIndentGuide.activeBackground1", "editorIndentGuide.activeBackground"
+        ],
+    }
+}
+
+impl Overrides {
+    pub(super) fn apply(&self, p: &mut Palette) {
+        self.apply_fields(p);
+        p.syntax_styles = self.syntax_styles;
+        if let Some(bg) = self.terminal_bg {
+            p.terminal_bg = super::opaque(bg, p.editor_bg);
+            p.terminal_cursor_text = self.terminal_cursor_text.unwrap_or(p.terminal_bg);
+        }
+        // 未指定终端颜色时，光标沿用编辑区光标，组字沿用界面文字颜色，失焦选区沿用列表失焦底色。
+        p.terminal_cursor = self.terminal_cursor.unwrap_or(p.caret);
+        p.terminal_preedit = self.terminal_fg.unwrap_or(p.text);
+        p.terminal_selection_inactive = self.terminal_selection.unwrap_or(p.selected_inactive);
+        for (alpha, color) in p
+            .search_overlay_alpha
+            .iter_mut()
+            .zip([self.search_match, self.search_current])
+        {
+            if let Some(color) = color
+                && color.a < 1.0
+            {
+                *alpha = color.a;
+            }
+        }
+    }
+
+    /// 叠加色保留透明度。完全透明的标记没有可见内容，继续查找后备颜色。
+    pub(super) fn import(
+        &mut self,
+        lookup: impl Fn(&str) -> Result<Option<Color>, String>,
+    ) -> Result<(), String> {
+        for field in GROUPS.iter().flat_map(|group| group.fields) {
+            for &key in field.sources {
+                if let Some(color) = lookup(key)?
+                    && color.a > 0.0
+                {
+                    *(field.value)(self) = Some(color);
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// 解析用户主题，返回配色和被忽略的设置所对应的提示。
 ///
 /// # Errors
@@ -102,6 +223,7 @@ pub(super) fn parse_theme(id: &str, text: &str) -> Result<(UserTheme, Vec<String
     let mut base = None;
     let mut dark = None;
     let mut tinted_tab = None;
+    let mut tinted_rows = None;
 
     for (key, value) in fields {
         match key.as_str() {
@@ -118,12 +240,13 @@ pub(super) fn parse_theme(id: &str, text: &str) -> Result<(UserTheme, Vec<String
                 }
                 None => problems.push(t!("config-not-string", name = key.as_str())),
             },
-            "dark" | "tintedTab" => match value.as_bool() {
+            "dark" | "tintedTab" | "tintedRows" => match value.as_bool() {
                 Some(value) if key == "dark" => dark = Some(value),
-                Some(value) => tinted_tab = Some(value),
+                Some(value) if key == "tintedTab" => tinted_tab = Some(value),
+                Some(value) => tinted_rows = Some(value),
                 None => problems.push(t!("config-not-bool", name = key.as_str())),
             },
-            "colors" => {}
+            "colors" | "syntaxStyles" | "semanticTokenColors" => {}
             _ => problems.push(t!("config-unknown-key", key = key.as_str())),
         }
     }
@@ -135,15 +258,20 @@ pub(super) fn parse_theme(id: &str, text: &str) -> Result<(UserTheme, Vec<String
     if let Some(tinted_tab) = tinted_tab {
         tokens.tinted_tab = tinted_tab;
     }
+    if let Some(tinted_rows) = tinted_rows {
+        tokens.tinted_rows = tinted_rows;
+    }
     if let Some(colors) = fields.get("colors") {
         apply_colors(&mut tokens, colors, &mut problems);
     }
+    if let Some(styles) = fields.get("syntaxStyles") {
+        apply_syntax_styles(&mut tokens.overrides.syntax_styles, styles, &mut problems);
+    }
 
-    let palette = if dark == base.tokens.dark {
-        base.build(tokens)
-    } else {
-        Palette::build(tokens)
-    };
+    let mut palette = base.build(tokens);
+    if let Some(rules) = fields.get("semanticTokenColors") {
+        palette.semantic = semantic_colors(rules, &mut problems).map(Arc::new);
+    }
     Ok((
         UserTheme {
             id: id.to_owned(),
@@ -189,6 +317,11 @@ fn apply_colors(tokens: &mut Tokens, value: &Json, problems: &mut Vec<String>) {
             "ansi" => apply_group(&ANSI_KEYS, value, &path, problems, |i, c| {
                 tokens.ansi[i] = c;
             }),
+            key if let Some(group) = GROUPS.iter().find(|group| group.name == key) => {
+                apply_group(group.keys, value, &path, problems, |i, c| {
+                    *(group.fields[i].value)(&mut tokens.overrides) = Some(c);
+                });
+            }
             key => match color_mut(tokens, key) {
                 Some(target) => apply_color(target, value, &path, problems),
                 None => problems.push(t!("config-unknown-key", key = path)),
@@ -218,12 +351,17 @@ fn color_mut<'a>(tokens: &'a mut Tokens, key: &str) -> Option<&'a mut Color> {
 /// 返回新建主题文件的内容：写出 `tokens` 的全部颜色，用户改哪种就改哪一行。
 ///
 /// `base` 是推算后做调整的内置主题；颜色都已写出，`base` 只保留该主题对配色的调整。
-pub(super) fn theme_file(name: &str, base: &str, tokens: &Tokens) -> String {
+pub(super) fn theme_file(name: &str, base: &str, tokens: &Tokens, palette: &Palette) -> String {
     let mut tokens = *tokens;
     let hex = |color: Color| {
         let byte = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
         let (r, g, b) = (byte(color.r), byte(color.g), byte(color.b));
-        format!("\"#{r:02X}{g:02X}{b:02X}\"")
+        let a = byte(color.a);
+        if a == 255 {
+            format!("\"#{r:02X}{g:02X}{b:02X}\"")
+        } else {
+            format!("\"#{r:02X}{g:02X}{b:02X}{a:02X}\"")
+        }
     };
     let group = |keys: &[&str], colors: &[Color]| {
         let lines: Vec<String> = (keys.iter().zip(colors))
@@ -258,6 +396,30 @@ pub(super) fn theme_file(name: &str, base: &str, tokens: &Tokens) -> String {
         ),
     };
     colors.push(format!("    \"diff\": {diff_block}"));
+    // 只写入来源主题显式指定的颜色，其余行注释掉，保留随基本色变化的推算规则。
+    for group in GROUPS {
+        let entries: Vec<_> = group
+            .keys
+            .iter()
+            .zip(group.fields)
+            .map(|(key, field)| (*key, *(field.value)(&mut tokens.overrides), field))
+            .collect();
+        let last_active = entries.iter().rposition(|(_, value, _)| value.is_some());
+        let mut lines = Vec::with_capacity(entries.len());
+        for (i, (key, value, field)) in entries.into_iter().enumerate() {
+            let prefix = if value.is_some() { "" } else { "// " };
+            let comma = if last_active == Some(i) || (value.is_none() && i + 1 == group.keys.len())
+            {
+                ""
+            } else {
+                ","
+            };
+            let color = value.unwrap_or_else(|| (field.resolved)(palette));
+            lines.push(format!("      {prefix}\"{key}\": {}{comma}", hex(color)));
+        }
+        let name = group.name;
+        colors.push(format!("    \"{name}\": {{\n{}\n    }}", lines.join("\n")));
+    }
     let syntax = tokens.resolved_syntax();
     for (key, keys, values) in [
         ("syntax", &SYNTAX_KEYS[..], &syntax[..]),
@@ -265,17 +427,90 @@ pub(super) fn theme_file(name: &str, base: &str, tokens: &Tokens) -> String {
     ] {
         colors.push(format!("    \"{key}\": {}", group(keys, values)));
     }
-    let lines = [
+    let mut lines = vec![
         "{".to_owned(),
         format!("  // {}", t!("settings-theme-file-hint")),
         format!("  \"name\": {},", Json::String(name.to_owned()).compact()),
         format!("  \"base\": \"{base}\","),
         format!("  \"dark\": {},", tokens.dark),
         format!("  \"tintedTab\": {},", tokens.tinted_tab),
-        format!("  \"colors\": {{\n{}\n  }}", colors.join(",\n")),
-        "}\n".to_owned(),
+        format!("  \"tintedRows\": {},", tokens.tinted_rows),
     ];
+    let style_lines: Vec<String> = SYNTAX_KEYS
+        .iter()
+        .zip(tokens.overrides.syntax_styles)
+        .filter(|(_, style)| *style != TokenStyle::PLAIN)
+        .map(|(key, style)| format!("    \"{key}\": \"{}\"", style.flags()))
+        .collect();
+    let semantic_lines: Vec<String> = palette
+        .semantic
+        .iter()
+        .flat_map(|semantic| &semantic.rules)
+        .map(|rule| format!("    {}", rule.json(hex)))
+        .collect();
+    let groups: Vec<String> = [
+        ("colors", colors),
+        ("syntaxStyles", style_lines),
+        ("semanticTokenColors", semantic_lines),
+    ]
+    .into_iter()
+    .filter(|(_, entries)| !entries.is_empty())
+    .map(|(key, entries)| format!("  \"{key}\": {{\n{}\n  }}", entries.join(",\n")))
+    .collect();
+    lines.push(groups.join(",\n"));
+    lines.push("}\n".to_owned());
     lines.join("\n")
+}
+
+/// 读取 `semanticTokenColors`，不认识的选择器和无效的值记入 `problems`。
+fn semantic_colors(value: &Json, problems: &mut Vec<String>) -> Option<SemanticColors> {
+    let Some(fields) = value.as_object() else {
+        problems.push(t!("config-not-object", name = "semanticTokenColors"));
+        return None;
+    };
+    let mut rules = Vec::with_capacity(fields.len());
+    for (selector, value) in fields {
+        let path = format!("semanticTokenColors.{selector}");
+        match Rule::new(selector, value) {
+            Some(rule) if rule.is_empty() => {
+                problems.push(t!("config-custom-theme-invalid-color", name = path));
+            }
+            Some(rule) => rules.push(rule),
+            None => problems.push(t!("config-unknown-key", key = path)),
+        }
+    }
+    SemanticColors::new(rules)
+}
+
+fn apply_syntax_styles(
+    styles: &mut [TokenStyle; super::SYNTAX_COUNT],
+    value: &Json,
+    problems: &mut Vec<String>,
+) {
+    let Some(fields) = value.as_object() else {
+        problems.push(t!("config-not-object", name = "syntaxStyles"));
+        return;
+    };
+    for (key, value) in fields {
+        let path = format!("syntaxStyles.{key}");
+        let Some(index) = SYNTAX_KEYS.iter().position(|&name| name == key) else {
+            problems.push(t!("config-unknown-key", key = path));
+            continue;
+        };
+        match value.as_str().and_then(parse_style) {
+            Some(style) => styles[index] = style,
+            None => problems.push(t!("config-custom-theme-invalid-style", name = path)),
+        }
+    }
+}
+
+fn parse_style(text: &str) -> Option<TokenStyle> {
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case("plain") {
+        return Some(TokenStyle::PLAIN);
+    }
+    let (style, unknown) = TokenStyle::parse_flags(trimmed);
+    (!unknown).then_some(style)
 }
 
 fn apply_group(
@@ -311,7 +546,7 @@ fn apply_color(target: &mut Color, value: &Json, path: &str, problems: &mut Vec<
     }
 }
 
-fn parse_color(text: &str) -> Option<Color> {
+pub(super) fn parse_color(text: &str) -> Option<Color> {
     let digits = text.strip_prefix('#')?;
     if !digits.bytes().all(|digit| digit.is_ascii_hexdigit()) {
         return None;
@@ -536,5 +771,131 @@ mod tests {
         assert_eq!(theme.palette.syntax_parameter, Color::hex(0x111111));
         assert_eq!(theme.palette.syntax_constant, Color::hex(0x555555));
         assert_eq!(theme.palette.syntax_operator, Color::hex(0x666666));
+    }
+
+    #[test]
+    fn extended_theme_overrides_roundtrip_and_fallbacks() {
+        // 未指定 terminal.cursor 时跟随 editor.caret；指定 terminal.background 且未指定 cursorText 时跟随背景色。
+        let text = r##"{
+            "base": "winc-night",
+            "colors": {
+                "find": {
+                    "match": "#FFEE88",
+                    "current": "#FF990080"
+                },
+                "terminal": {
+                    "background": "#101820",
+                    "foreground": "#E0E6ED"
+                },
+                "editor": {
+                    "caret": "#55AAFF"
+                }
+            }
+        }"##;
+        let (theme, problems) = parse_theme("extended", text).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(theme.palette.caret, Color::hex(0x55AAFF));
+        assert_eq!(theme.palette.terminal_cursor, Color::hex(0x55AAFF));
+        assert_eq!(theme.palette.terminal_bg, Color::hex(0x101820));
+        assert_eq!(theme.palette.terminal_cursor_text, Color::hex(0x101820));
+        assert_eq!(theme.palette.terminal_fg, Color::hex(0xE0E6ED));
+        assert_eq!(theme.palette.terminal_preedit, Color::hex(0xE0E6ED));
+        // 不透明查找匹配在图块叠层时降至 0.4 不透明度，半透明颜色保留原有不透明度。
+        assert!((theme.palette.search_overlay(false).a - 0.4).abs() < 1e-4);
+        assert!((theme.palette.search_overlay(true).a - (0x80 as f32 / 255.0)).abs() < 1e-4);
+
+        // 生成的模板文件不包含内部 `ui` 分组、不产生活跃字段尾随逗号，且再次解析得到完全一致的配色且无警告。
+        let file = theme_file("Extended", theme.base, &theme.tokens, &theme.palette);
+        assert!(!file.contains("\"ui\":"));
+        assert!(file.contains("\"current\": \"#FF990080\"\n"));
+        assert!(file.contains("\"foreground\": \"#E0E6ED\",\n"));
+        assert!(file.contains("\"background\": \"#101820\"\n"));
+        let (reloaded, problems) = parse_theme("extended-2", &file).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(reloaded.palette, theme.palette);
+    }
+
+    #[test]
+    fn syntax_styles_roundtrip_and_report_invalid_entries() {
+        let base = BuiltIn::by_id("winc-night").unwrap();
+        let plain_file = theme_file("Plain", base.id, &base.tokens, &base.build(base.tokens));
+        assert!(!plain_file.contains("\"syntaxStyles\""));
+
+        let text = r##"{
+            "base": "winc-night",
+            "syntaxStyles": {
+                "keyword": "bold italic",
+                "type": "bold",
+                "comment": "italic",
+                "string": "plain",
+                "number": ""
+            }
+        }"##;
+        let (theme, problems) = parse_theme("styled", text).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(
+            theme.palette.kind_style(winc_syntax::TokenKind::Keyword),
+            TokenStyle {
+                italic: true,
+                bold: true
+            }
+        );
+        assert_eq!(
+            theme.palette.kind_style(winc_syntax::TokenKind::Type),
+            TokenStyle {
+                italic: false,
+                bold: true
+            }
+        );
+        assert_eq!(
+            theme.palette.kind_style(winc_syntax::TokenKind::Comment),
+            TokenStyle {
+                italic: true,
+                bold: false
+            }
+        );
+        assert_eq!(
+            theme.palette.kind_style(winc_syntax::TokenKind::String),
+            TokenStyle::PLAIN
+        );
+        assert_eq!(
+            theme.palette.kind_style(winc_syntax::TokenKind::Number),
+            TokenStyle::PLAIN
+        );
+
+        let file = theme_file("Styled", theme.base, &theme.tokens, &theme.palette);
+        assert!(file.contains("\"syntaxStyles\": {"));
+        let (reloaded, problems) = parse_theme("styled-2", &file).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(reloaded.palette, theme.palette);
+
+        let bad = r##"{
+            "base": "winc-night",
+            "syntaxStyles": {
+                "keyword": "italic",
+                "comment": "underline",
+                "unknown": "italic"
+            }
+        }"##;
+        let (theme, problems) = parse_theme("bad", bad).unwrap();
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(
+            problems[0].contains("syntaxStyles.comment")
+                || problems[1].contains("syntaxStyles.comment")
+        );
+        assert!(
+            problems[0].contains("syntaxStyles.unknown")
+                || problems[1].contains("syntaxStyles.unknown")
+        );
+        assert_eq!(
+            theme.palette.kind_style(winc_syntax::TokenKind::Keyword),
+            TokenStyle {
+                italic: true,
+                bold: false
+            }
+        );
+
+        let (_, problems) = parse_theme("bad-type", r#"{"syntaxStyles": []}"#).unwrap();
+        assert_eq!(problems.len(), 1, "{problems:?}");
     }
 }

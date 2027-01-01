@@ -101,12 +101,24 @@ impl App {
         match target {
             ScrollTarget::Editor(_) => {
                 let doc = self.editor.active()?;
-                Some((doc.scroll_line, f64::from(doc.scroll_x)))
+                Some((
+                    doc.scroll_line - f64::from(self.bars.find.top_gap / self.fonts.line_height),
+                    f64::from(doc.scroll_x),
+                ))
             }
             ScrollTarget::Tree => Some((
                 f64::from(self.panels.tree.scroll),
                 f64::from(self.panels.tree.scroll_x),
             )),
+            ScrollTarget::Search => {
+                let search = &self.search_dialog;
+                let x = search.preview.x.unwrap_or(0.0);
+                Some((f64::from(search.scroll), f64::from(x)))
+            }
+            ScrollTarget::Page(id) => {
+                let page = self.plugin_page(id)?;
+                Some((f64::from(page.scroll), page.view.geometry as f64))
+            }
             ScrollTarget::Pdf => Some((
                 f64::from(self.preview.pdf.scroll),
                 f64::from(self.preview.pdf.scroll_x),

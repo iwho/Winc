@@ -8,10 +8,11 @@ use std::cell::Ref;
 use std::ops::Range;
 
 use cpui_render::Rect;
-use winc_core::movement::word_class;
+use unicode_segmentation::UnicodeSegmentation;
 use winit::event::{MouseButton, MouseScrollDelta};
 
 use super::*;
+use crate::field::class_of;
 
 /// 滚轮转动一格时卡片滚动的距离（逻辑像素，54）：三行说明，每行 18 逻辑像素（`TIP_LINE`）。
 ///
@@ -273,8 +274,8 @@ impl TextMap {
             .map_or(0, str::len)
     }
 
-    /// 返回段落 `para` 中包含字节偏移 `byte` 的词的字节范围：连续的同类字符（见
-    /// [`word_class`]）。`byte` 位于段落末尾时取前一个字符所在的词。
+    /// 返回段落 `para` 中包含字节偏移 `byte` 的词的字节范围：连续的同类字素（见
+    /// [`class_of`]）。`byte` 位于段落末尾时取前一个字素所在的词。
     pub(crate) fn word(&self, para: usize, byte: usize) -> Range<usize> {
         let text = self
             .paras
@@ -282,28 +283,28 @@ impl TextMap {
             .and_then(Option::as_deref)
             .unwrap_or("");
         let byte = byte.min(text.len());
-        let Some(c) = text[byte..]
-            .chars()
+        let Some(g) = text[byte..]
+            .graphemes(true)
             .next()
-            .or_else(|| text[..byte].chars().next_back())
+            .or_else(|| text[..byte].graphemes(true).next_back())
         else {
             return byte..byte;
         };
         let at = if byte < text.len() {
             byte
         } else {
-            byte - c.len_utf8()
+            byte - g.len()
         };
-        let class = word_class(c);
+        let class = class_of(g);
         let start = text[..at]
-            .char_indices()
+            .grapheme_indices(true)
             .rev()
-            .take_while(|&(_, c)| word_class(c) == class)
+            .take_while(|&(_, g)| class_of(g) == class)
             .last()
             .map_or(at, |(i, _)| i);
         let end = text[at..]
-            .char_indices()
-            .find(|&(_, c)| word_class(c) != class)
+            .grapheme_indices(true)
+            .find(|&(_, g)| class_of(g) != class)
             .map_or(text.len(), |(i, _)| at + i);
         start..end
     }
@@ -400,12 +401,16 @@ impl App {
     /// 选择）。有选区时指针离开卡片后仍可复制；在别处按下鼠标或按键时选区清除。
     pub(in crate::app) fn lsp_tip_holds(&self, card: TipCard) -> bool {
         let (x, y) = self.mouse();
-        let tips = &self.lsp.tips;
-        let selected = tips.select.is_some_and(|select| {
-            select.card == card && (select.anchor != select.head || tips.drag.is_some())
-        });
-        selected
+        self.lsp_tip_selecting(card)
             || (self.hits.lsp_tips.iter()).any(|hit| hit.card == card && hit.zone.contains(x, y))
+    }
+
+    /// 卡片中已有选区或正在拖动选择。
+    pub(super) fn lsp_tip_selecting(&self, card: TipCard) -> bool {
+        let tips = &self.lsp.tips;
+        tips.select.is_some_and(|select| {
+            select.card == card && (select.anchor != select.head || tips.drag.is_some())
+        })
     }
 
     /// 返回卡片 `card` 在内容为 `stamp` 时的滚动距离（逻辑像素），尚未滚动时为 0。
@@ -666,10 +671,17 @@ impl App {
     }
 
     /// 按滚轮位移滚动已命中且内容超出视口的卡片。
-    pub(in crate::app) fn lsp_tip_wheel(&mut self, index: usize, delta: MouseScrollDelta) {
+    pub(in crate::app) fn lsp_tip_wheel(
+        &mut self,
+        index: usize,
+        delta: MouseScrollDelta,
+        continuous: bool,
+    ) {
         let hit = &self.hits.lsp_tips[index];
         let dy = match delta {
-            MouseScrollDelta::LineDelta(_, lines) => lines * WHEEL_STEP,
+            MouseScrollDelta::LineDelta(_, lines) => {
+                lines * WHEEL_STEP * self.wheel_sensitivity(continuous)
+            }
             MouseScrollDelta::PixelDelta(p) => {
                 let scale = (self.frame.renderer.as_ref()).map_or(1.0, |renderer| renderer.scale());
                 p.y as f32 / scale

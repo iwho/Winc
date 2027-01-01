@@ -79,10 +79,9 @@ impl App {
                     });
                 self.set_commit_checked(&paths, !all);
             }
-            CommitTarget::OtherStage(..) | CommitTarget::OtherGroupStage(..) => {
-                self.press_other_stage(target);
-            }
-            CommitTarget::OtherOpen(..)
+            CommitTarget::OtherStage(..)
+            | CommitTarget::OtherGroupStage(..)
+            | CommitTarget::OtherOpen(..)
             | CommitTarget::OtherRevert(..)
             | CommitTarget::OtherGroupRevert(..)
             | CommitTarget::OtherDirRevert(_)
@@ -108,7 +107,9 @@ impl App {
                 self.git.commit.refreshed = Some(Instant::now());
                 self.git_refresh();
             }
-            CommitTarget::CollapseAll => self.set_all_commit_collapsed(true),
+            CommitTarget::CollapseAll => {
+                self.set_all_commit_collapsed(!self.commit_all_collapsed());
+            }
             CommitTarget::More => {
                 let tools = self.commit_parts().tools;
                 let more = tools.iter().find(|(_, t)| *t == CommitTarget::More);
@@ -242,7 +243,7 @@ impl App {
                     self.request_redraw();
                     return;
                 }
-                // 双击打开文件本身，单击选中并预览差异。同一个文件在两组各有一行时，记下点的是
+                // 双击打开文件本身，单击选中并预览。同一个文件在两组各有一行时，记下点的是
                 // 哪一行：预览按它所在的组比较，之后用键盘也从这一行移动。
                 let preview = conflicted && self.config.git_combined_diff != Some(true);
                 if self.click_count(x, y) >= 2 && self.may_be_file(&path) {
@@ -255,16 +256,11 @@ impl App {
                     }
                     self.set_focus(Focus::Editor);
                 } else {
-                    // 勾选式且存在自定义变更列表时，按住拖动可将文件移至其他列表；
-                    // 按在多选中的某一行上时暂缓缩窄选区，松开未拖动再按单击选中。
-                    let deferred = !conflicted && self.begin_commit_drag(i, row);
-                    if !deferred {
-                        self.set_commit_cursor(&path, row);
-                        if preview {
-                            self.remember_conflict_preview(path.clone());
-                        }
-                        self.select_commit_file(path);
+                    self.set_commit_cursor(&path, row);
+                    if preview {
+                        self.remember_conflict_preview(path.clone());
                     }
+                    self.select_commit_file(path);
                 }
             }
             CommitTarget::Sticky(row, level) => {
@@ -325,7 +321,11 @@ impl App {
                 let Some(status) = self.git.status.as_ref() else {
                     return;
                 };
-                let held = status.entries.iter().filter(|e| group.holds(e, true));
+                let root = self.git.root.as_deref();
+                let held = status
+                    .entries
+                    .iter()
+                    .filter(|e| self.git.commit.group_holds(root, group, e));
                 let paths: Vec<PathBuf> = held.map(|e| e.path.clone()).collect();
                 self.stage_paths(&paths, group != CommitGroup::Staged);
             }

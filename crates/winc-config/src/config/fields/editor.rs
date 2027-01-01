@@ -31,6 +31,7 @@ pub(super) const EDITOR: &[Field] = &[
     bool_field!("italicComments", editor_italic_comments),
     bool_field!("wheelZoom", wheel_zoom),
     bool_field!("httpResponseBeside", http_split_response),
+    bool_field!("openPlacesBeside", open_places_beside),
     Field {
         key: "rulers",
         hint: Hint::Array,
@@ -242,6 +243,7 @@ pub(super) const EDITOR: &[Field] = &[
         },
     },
     bool_field!("stickyScroll", sticky_scroll),
+    bool_field!("scrollBeyondLastLine", scroll_beyond_last_line),
     bool_field!("dragAndDrop", drag_and_drop),
     auto_pair_field!(Brackets),
     auto_pair_field!(Quotes),
@@ -250,6 +252,16 @@ pub(super) const EDITOR: &[Field] = &[
     bool_field!("alignColumns", align_columns),
     bool_field!("wholeLines", whole_lines),
     bool_field!("minimap", minimap),
+    Field {
+        key: "scrollbarWidth",
+        hint: Hint::Number,
+        read: |config, value, name, problems| {
+            let label = t!("settings-scrollbar-width");
+            config.scrollbar_width =
+                read_number(value, name, Config::SCROLLBAR_WIDTH_RANGE, label, problems)
+        },
+        write: |config| config.scrollbar_width.map(number),
+    },
     bool_field!("markUnsavedChanges", mark_unsaved_changes),
     bool_field!("renderLineEndings", render_line_endings),
     bool_field!("renderControlCharacters", render_control_characters),
@@ -259,6 +271,14 @@ pub(super) const EDITOR: &[Field] = &[
     bool_field!("colorDecorators", color_decorators),
     bool_field!("bracketPairColorization", bracket_pair_colorization),
     string_field!("wordSeparators", word_separators),
+    Field {
+        key: "indentGuides",
+        hint: Hint::Bool,
+        read: |config, value, name, problems| {
+            config.indent_guides = read_bracket_guides(value, name, problems);
+        },
+        write: |config| config.indent_guides.map(bracket_guides_json),
+    },
     Field {
         key: "bracketPairGuides",
         hint: Hint::Bool,
@@ -281,6 +301,16 @@ pub(super) const EDITOR: &[Field] = &[
     },
     bool_field!("highlightActiveBracketPair", highlight_active_bracket_pair),
     bool_field!("smoothScrolling", smooth_scrolling),
+    Field {
+        key: "mouseWheelScrollSensitivity",
+        hint: Hint::Number,
+        read: |config, value, name, problems| {
+            let label = t!("settings-mouse-wheel-speed");
+            config.mouse_wheel_scroll_sensitivity =
+                read_number(value, name, Config::WHEEL_SPEED_RANGE, label, problems)
+        },
+        write: |config| config.mouse_wheel_scroll_sensitivity.map(number),
+    },
     Field {
         key: "smoothCaretMovement",
         hint: Hint::String,
@@ -309,6 +339,20 @@ pub(super) const EDITOR: &[Field] = &[
             }
         },
         write: |config| Some(Json::String(config.outline_position?.key().into())),
+    },
+    bool_field!("openEditors", open_editors),
+    Field {
+        key: "openEditorsPosition",
+        hint: Hint::String,
+        read: |config, value, name, problems| {
+            let found = (OutlinePosition::ALL.into_iter())
+                .find(|position| value.as_str() == Some(position.key()));
+            match found {
+                Some(position) => config.open_editors_position = Some(position),
+                None => problems.push(t!("config-outline-position-invalid", name = name)),
+            }
+        },
+        write: |config| Some(Json::String(config.open_editors_position?.key().into())),
     },
     Field {
         key: "renderWhitespace",
@@ -342,11 +386,14 @@ pub(super) const EDITOR: &[Field] = &[
     cursor_style_field!(cursor_style),
     bool_field!("cursorBlinking", cursor_blinking),
     bool_field!("diffInline", diff_inline),
+    bool_field!("diffAlignUnchanged", diff_align_unchanged),
     bool_field!("diffCollapseUnchanged", diff_collapse_unchanged),
     bool_field!("diffIndentHeuristic", diff_indent_heuristic),
     bool_field!("lineNumbers", line_numbers),
     bool_field!("statusBar", status_bar),
     bool_field!("fullTabNames", full_tab_names),
+    bool_field!("tabBarNavigation", tab_bar_navigation),
+    bool_field!("tabActionCloseVisibility", tab_action_close_visibility),
     bool_field!("closeTabOnDoubleClick", close_tab_on_double_click),
     bool_field!("renameOnTabClick", rename_on_tab_click),
     bool_field!("newFileOnDoubleClick", new_file_on_double_click),

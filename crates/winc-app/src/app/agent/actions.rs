@@ -227,7 +227,7 @@ impl App {
 
         let mut candidates: Vec<String> = Vec::new();
         if self.git.root.is_some() && self.git.root == panel.git_repo {
-            for branch in &self.git.branches {
+            for branch in self.git.branches.iter() {
                 if !branch.remote && Some(branch.name.as_str()) != current {
                     candidates.push(branch.name.clone());
                 }

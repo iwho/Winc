@@ -7,12 +7,14 @@
 //!
 //! 没有记下清单的构建（开发时）沿用安装位置中的程序，连接时读出它们的内容。
 
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use sha2::{Digest, Sha256};
 use winc_backend::remote::Program;
 use winc_i18n::t;
+
+use crate::digest::sha256;
 
 /// 远端服务程序下载进度回调（百分比 `0..=99`）。
 pub(super) type Progress = Arc<dyn Fn(u8) + Send + Sync>;
@@ -63,6 +65,20 @@ impl Listed {
     fn matches(&self, content: &[u8]) -> bool {
         content.len() as u64 == self.size && sha256(content) == self.sha256
     }
+
+    /// 读出本机文件 `path`，大小或内容不是这个程序时返回 `None`，大小不同的文件不读内容。
+    fn load(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
+        winc_backend::ensure_local(path)?;
+        let mut file = winc_backend::fs::open(path, 0)?;
+        if file.metadata.len != self.size {
+            return Ok(None);
+        }
+        let mut content = Vec::with_capacity(self.size as usize);
+        file.reader()?
+            .take(self.size.saturating_add(1))
+            .read_to_end(&mut content)?;
+        Ok(self.matches(&content).then_some(content))
+    }
 }
 
 /// 解析清单 `text`（写法见 [`MANIFEST`]）；有一项写错时整个清单无效，返回空。
@@ -85,14 +101,6 @@ fn parse_manifest(text: &str) -> Vec<Listed> {
         .map(entry)
         .collect::<Option<_>>()
         .unwrap_or_default()
-}
-
-/// 返回内容 `bytes` 的 SHA-256，小写十六进制。
-fn sha256(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 
 /// `name` 是否为「系统-架构」的写法（如 `Linux-x86_64`）：目录中名字相近的其他文件不算
@@ -236,10 +244,6 @@ fn fetch(
 /// # Errors
 ///
 /// 无法读取文件、校验不匹配或写入缓存失败时返回给用户看的说明。
-#[allow(
-    clippy::disallowed_methods,
-    reason = "只访问本机：读取用户手动选择的服务程序并写入本机缓存"
-)]
 pub(super) fn import_server(system: &str, source: &Path) -> Result<PathBuf, String> {
     let listed = parse_manifest(MANIFEST.unwrap_or_default());
     let Some(entry) = listed.iter().find(|entry| entry.system == system) else {
@@ -249,23 +253,19 @@ pub(super) fn import_server(system: &str, source: &Path) -> Result<PathBuf, Stri
 }
 
 /// [`import_server`] 的可测试核心：校验 `source` 是否匹配 `entry` 并写入 `root` 下的缓存路径。
-#[allow(
-    clippy::disallowed_methods,
-    reason = "只访问本机：读取用户手动选择的服务程序并写入本机缓存"
-)]
 fn import_listed(entry: &Listed, source: &Path, root: Option<&Path>) -> Result<PathBuf, String> {
-    let content = std::fs::read(source).map_err(|error| {
+    let Some(content) = entry.load(source).map_err(|error| {
         t!(
             "workspace-remote-import-read-failed",
             error = error.to_string()
         )
-    })?;
-    if !entry.matches(&content) {
+    })?
+    else {
         return Err(t!(
             "workspace-remote-import-mismatch",
             system = entry.system.as_str()
         ));
-    }
+    };
     let name = format!("{SERVER_PREFIX}{}", entry.system);
     let Some(dest) = root.map(|root| root.join(entry.digest()).join(&name)) else {
         return Err(t!(
@@ -313,7 +313,7 @@ fn describe_failure(failure: &crate::web::Failure) -> String {
         Failure::NotFound => t!("workspace-remote-error-not-found").to_owned(),
         Failure::RateLimited => t!("workspace-remote-error-rate-limited").to_owned(),
         Failure::Invalid => t!("workspace-remote-error-checksum").to_owned(),
-        Failure::Server | Failure::Other(_) => failure.message(),
+        Failure::Server | Failure::Tls | Failure::Other(_) => failure.message(),
     }
 }
 
@@ -334,13 +334,8 @@ pub(crate) fn maintain(prefetch: bool) {
 }
 
 /// 读出 `path` 处的程序；不存在或不是 `listed` 时返回 `None`。
-#[allow(
-    clippy::disallowed_methods,
-    reason = "只访问本机：服务进程在安装位置和本机缓存中"
-)]
 fn read(path: &Path, listed: &Listed) -> Option<Vec<u8>> {
-    let content = std::fs::read(path).ok()?;
-    listed.matches(&content).then_some(content)
+    listed.load(path).ok().flatten()
 }
 
 /// 从更新通道下载 `listed`，核对字节数和 SHA-256；提供 `on_progress` 时实时汇报下载百分比。

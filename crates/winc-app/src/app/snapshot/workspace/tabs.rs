@@ -180,6 +180,35 @@ fn pinned_previews_survive_mixed_tab_drags() {
 }
 
 #[test]
+fn history_reuses_the_preview_tab_and_preserves_edits() {
+    let dir = sample_folder("history-preview");
+    let mut app = app_with(&dir, false);
+    app.config.preview_on_click = Some(true);
+    app.preview_path(&dir.join("a.txt"));
+    app.select(6, 6);
+    app.track_navigation();
+    app.preview_path(&dir.join("short.rs"));
+    app.select(9, 9);
+
+    app.navigate(false);
+    assert_eq!(app.editor.tab_count(), 1);
+    let first = app.editor.active().unwrap();
+    assert_eq!(first.name(), "a.txt");
+    assert_eq!(first.selection.head, 6);
+    let id = first.id;
+
+    // 没有撤销记录的未保存内容也不能被下一次导航替换。
+    app.editor.active_mut().unwrap().history.mark_unsaved();
+    app.navigate(true);
+    assert!(app.editor.document(id).unwrap().is_dirty());
+    assert_eq!(app.preview_index(), app.editor.active);
+    let second = app.editor.active().unwrap();
+    assert_eq!(second.name(), "short.rs");
+    assert_eq!(second.selection.head, 9);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn each_pane_reuses_its_own_preview_tab() {
     use winc_editor::panes::Axis;
     let dir = sample_folder("preview-per-pane");
@@ -257,4 +286,100 @@ fn related_file_results_require_the_original_pane_and_document() {
     assert_eq!(app.editor.active().unwrap().name(), "short.css");
     assert!(superseded.send(Some(path)).is_err());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// 启用预览标签时，文件树中按空格依次打开的文件共用预览标签，焦点留在文件树。
+#[test]
+fn preview_selected_reuses_the_preview_tab() {
+    let dir = sample_folder("tree-space-preview");
+    let mut app = app_with(&dir, true);
+    app.config.preview_on_click = Some(true);
+    app.focus = Focus::Tree;
+    for name in ["a.txt", "Cargo.toml"] {
+        let row = row_of(&app, name);
+        app.editor.workspace.as_mut().unwrap().select(Some(row));
+        assert!(app.run_action(winc_keymap::Action::PreviewSelected));
+    }
+    assert_eq!(app.editor.tab_count(), 1);
+    assert_eq!(app.preview_index(), app.editor.active);
+    assert_eq!(app.focus, Focus::Tree);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn tab_number_hints_follow_bound_modifier_delay_and_cancel_on_other_keys() {
+    use crate::app::workspace::files::tab_number_hints_in;
+    use winc_keymap::{Mods, Os, Preset};
+    use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
+
+    let win_vscode = Preset::VsCode.bindings(Os::Windows);
+    let mac_vscode = Preset::VsCode.bindings(Os::Mac);
+    let win_idea = Preset::Idea.bindings(Os::Windows);
+
+    let expected: [Option<char>; 9] = ['1', '2', '3', '4', '5', '6', '7', '8', '9'].map(Some);
+    assert_eq!(tab_number_hints_in(&win_vscode, Mods::ALT), Some(expected));
+    assert_eq!(tab_number_hints_in(&win_vscode, Mods::CTRL), None);
+    assert_eq!(
+        tab_number_hints_in(&win_vscode, Mods::ALT | Mods::SHIFT),
+        None
+    );
+    assert_eq!(tab_number_hints_in(&mac_vscode, Mods::CTRL), Some(expected));
+    assert_eq!(tab_number_hints_in(&mac_vscode, Mods::ALT), None);
+    assert_eq!(tab_number_hints_in(&win_idea, Mods::ALT), None);
+
+    let dir = sample_folder("tab-number-hints");
+    let mut app = app_with(&dir.join("a.txt"), false);
+    app.open_path(&dir.join("short.rs"));
+    app.open_path(&dir.join("Cargo.toml"));
+    app.window.focused = true;
+
+    let t0 = Instant::now();
+    app.pointer.modifiers = ModifiersState::ALT;
+    app.update_tab_number_hints_with(&win_vscode, t0);
+    assert_eq!(app.tab_number_hint(0), None);
+    let due = app.tab_number_hints_tick(t0).unwrap();
+    assert_eq!(app.tab_number_hint(0), None);
+
+    // 到期后显示 1..=3；Option/输入法改写逻辑键时仍按物理键保留显示。
+    assert_eq!(app.tab_number_hints_tick(due), None);
+    assert_eq!(app.tab_number_hint(0), Some('1'));
+    assert_eq!(app.tab_number_hint(1), Some('2'));
+    assert_eq!(app.tab_number_hint(2), Some('3'));
+    app.tab_number_hints_key(
+        &Key::Character("™".into()),
+        PhysicalKey::Code(KeyCode::Digit2),
+    );
+    assert_eq!(app.tab_number_hint(1), Some('2'));
+
+    // 按下无关按键立即隐藏。
+    app.tab_number_hints_key(
+        &Key::Character("c".into()),
+        PhysicalKey::Code(KeyCode::KeyC),
+    );
+    assert_eq!(app.tab_number_hint(0), None);
+
+    // 延迟期间按下非修饰键会取消本次显示。
+    let t1 = due + Duration::from_millis(20);
+    app.update_tab_number_hints_with(&win_vscode, t1);
+    app.tab_number_hints_key(
+        &Key::Character("r".into()),
+        PhysicalKey::Code(KeyCode::KeyR),
+    );
+    assert_eq!(
+        app.tab_number_hints_tick(t1 + Duration::from_millis(200)),
+        None
+    );
+    assert_eq!(app.tab_number_hint(0), None);
+
+    // 显示后松开修饰键立即清除。
+    let t2 = t1 + Duration::from_millis(250);
+    app.update_tab_number_hints_with(&win_vscode, t2);
+    let due2 = app.tab_number_hints_tick(t2).unwrap();
+    app.tab_number_hints_tick(due2);
+    assert_eq!(app.tab_number_hint(0), Some('1'));
+    app.pointer.modifiers = ModifiersState::empty();
+    app.update_tab_number_hints_with(&win_vscode, due2);
+    assert_eq!(app.tab_number_hint(0), None);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

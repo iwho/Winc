@@ -103,7 +103,7 @@ impl App {
             right: panel.right,
             ..ProblemsPanel::default()
         };
-        if shown || open && !self.terminal.dock_has_tabs(dock) {
+        if shown || open && !self.dock_has_terminal_content(dock) {
             self.after_aux_tab_closed(dock);
         }
     }

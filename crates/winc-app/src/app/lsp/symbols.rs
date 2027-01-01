@@ -4,11 +4,12 @@ use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use ropey::Rope;
+use winc_editor::ByteEdit;
 use winc_editor::scopes::Scope;
 use winc_editor::symbols::{Symbol, SymbolKind};
 use winc_lsp::{DocumentSymbol, InteractiveRequest, PositionEncoding, Request};
 
-use super::features::Feature;
+use super::features::{Failures, Feature, Lane, Pending};
 use super::*;
 
 /// 编辑后重新查询符号的等待时间（毫秒，240）。
@@ -28,9 +29,9 @@ struct Block {
 }
 
 /// 某一文档版本的符号结果。
-struct Entry {
-    /// 最近一次请求的版本。
-    requested: u64,
+pub(in crate::app) struct Entry {
+    /// 最近一次请求的版本，请求未得到应答时为 `None`。
+    requested: Option<u64>,
     /// 下列结果所属的版本；新结果到达之前保留上一版本的结果。
     revision: u64,
     /// 结果所属版本的行数，用于按编辑平移范围。
@@ -39,10 +40,35 @@ struct Entry {
     symbols: Vec<Symbol>,
     /// 按起点排序的块。
     blocks: Vec<Block>,
+    /// 各函数与类型的种类和完整范围（字节偏移）。
+    ranges: Vec<(winc_vim::Symbols, usize, usize)>,
 }
 
 impl Entry {
-    /// 返回平移到 `doc` 当前版本的范围；改动日志不足以确定改动位置时返回 `None`。
+    /// 返回 `doc` 当前版本中各个 `kind` 的起止位置（字符偏移），改动涉及其端点的略去。没有符号，或
+    /// 改动日志不足以确定改动位置时返回 `None`。
+    pub(in crate::app) fn ranges_in(
+        &self,
+        doc: &Document,
+        kind: winc_vim::Symbols,
+    ) -> Option<Vec<(usize, usize)>> {
+        if self.symbols.is_empty() {
+            return None;
+        }
+        let rope = doc.text().rope()?;
+        let edit = if self.revision == doc.revision {
+            None
+        } else {
+            Some(doc.byte_span_since(self.revision)?)
+        };
+        let ranges = (self.ranges.iter())
+            .filter(|(of, ..)| *of == kind)
+            .filter_map(|&(_, from, to)| symbol_range(rope, edit.as_ref(), from, to));
+        Some(ranges.collect())
+    }
+
+    /// 返回平移到 `doc` 当前版本的范围；改动日志不足以确定改动位置，或某次改动有多处且行数有
+    /// 变化时返回 `None`。
     ///
     /// 首个改动行之后的范围按行数差平移，该行上开始的范围保持起点。
     fn blocks_in(&self, doc: &Document) -> Option<Cow<'_, [Block]>> {
@@ -53,6 +79,10 @@ impl Entry {
         let edit = doc.byte_span_since(self.revision)?;
         let kept = rope.try_byte_to_line(edit.new.start).ok()?;
         let delta = rope.len_lines() as isize - self.lines as isize;
+        if delta == 0 {
+            return Some(Cow::Borrowed(&self.blocks));
+        }
+        doc.byte_edit_since(self.revision)?;
         let shift = |line: usize| line.saturating_add_signed(delta);
         let mut blocks: Vec<Block> = (self.blocks.iter())
             .filter_map(|&block| {
@@ -79,6 +109,27 @@ impl Entry {
     }
 }
 
+/// 将缓存的符号范围从字节偏移换算为当前文本的字符偏移，略去端点落在改动内的范围。
+fn symbol_range(
+    rope: &Rope,
+    edit: Option<&ByteEdit>,
+    from: usize,
+    to: usize,
+) -> Option<(usize, usize)> {
+    // 符号范围不含终点。在两个符号之间插入文本，只平移后一个符号。
+    let edit = edit.filter(|edit| edit.old.start < to);
+    let place = |byte: usize| {
+        let byte = match edit {
+            Some(edit) if byte >= edit.old.end => byte - edit.old.end + edit.new.end,
+            Some(edit) if byte > edit.old.start => return None,
+            _ => byte,
+        };
+        rope.try_byte_to_char(byte).ok()
+    };
+    let (from, to) = (place(from)?, place(to)?);
+    (from < to).then_some((from, to))
+}
+
 /// 将范围按起点排序（外层在前），并记录各项之前的最大结束行。
 fn index(blocks: &mut [Block]) {
     blocks.sort_by_key(|block| (block.start, std::cmp::Reverse(block.end)));
@@ -91,19 +142,43 @@ fn index(blocks: &mut [Block]) {
 
 /// 各文档缓存以及当前文档的查询计时。
 #[derive(Default)]
-pub(super) struct Symbols {
+pub(in crate::app) struct Symbols {
     /// 最近观察到的文档和版本。
     source: Option<(DocumentId, u64)>,
     /// 重新查询的时间。
     due: Option<Instant>,
+    /// 最近一次失败的查询。
+    failures: Failures,
     /// 当前版本或等待替换的旧版本缓存。
     cache: HashMap<DocumentId, Entry>,
 }
 
+impl Symbols {
+    /// 返回文档 `id` 的符号结果。
+    pub(in crate::app) fn of(&self, id: DocumentId) -> Option<&Entry> {
+        self.cache.get(&id)
+    }
+
+    /// 重新查询 `docs` 中没有符号的文档。服务器加载项目期间可能以空列表应答。
+    pub(super) fn retry_empty(&mut self, docs: &[DocumentId]) {
+        for id in docs {
+            if self
+                .cache
+                .get(id)
+                .is_some_and(|entry| entry.symbols.is_empty())
+            {
+                self.cache.remove(id);
+                self.source = None;
+            }
+        }
+    }
+}
+
 impl App {
-    /// 粘滞滚动或大纲可见时，停稳后查询当前文档的符号。
+    /// 粘滞滚动、大纲或 Helix 键位用到符号时，停稳后查询当前文档的符号。
     pub(super) fn lsp_symbols_tick(&mut self, now: Instant) -> Option<Instant> {
-        if self.config.sticky_scroll == Some(false) && !self.outline_shown() {
+        let helix = self.config.vim_enabled == Some(true) && self.config.vim_helix == Some(true);
+        if self.config.sticky_scroll == Some(false) && !self.outline_shown() && !helix {
             return None;
         }
         let doc = self.editor.active()?;
@@ -113,6 +188,8 @@ impl App {
             self.lsp.symbols.due = Some(now + SYMBOL_DELAY);
         }
         let due = self.lsp.symbols.due?;
+        let retry = self.lsp.symbols.failures.until(source.0, source.1);
+        let due = retry.map_or(due, |until| until.max(due));
         if now < due {
             return Some(due);
         }
@@ -135,9 +212,19 @@ impl App {
             .symbols
             .cache
             .get(&id)
-            .is_some_and(|entry| entry.requested == revision)
+            .is_some_and(|entry| entry.requested == Some(revision))
+            || (self.lsp.symbols.failures.until(id, revision))
+                .is_some_and(|until| Instant::now() < until)
         {
             return;
+        }
+        // 新查询取消其他文档尚未应答的查询，该文档再次显示时重新查询。
+        for session in self.lsp.sessions.values() {
+            if let Some(pending) = session.requests.get(&Lane::Symbols)
+                && let Some(entry) = self.lsp.symbols.cache.get_mut(&pending.doc)
+            {
+                entry.requested = None;
+            }
         }
         if self.request_lsp(Feature::Symbols, |_, caps| {
             (caps.interactive.symbols).then_some(Request::Interactive(InteractiveRequest::Symbols))
@@ -149,13 +236,30 @@ impl App {
             self.lsp.symbols.source = Some((id, revision));
             self.lsp.symbols.due = None;
             let entry = self.lsp.symbols.cache.entry(id).or_insert(Entry {
-                requested: revision,
+                requested: None,
                 revision,
                 lines: 0,
                 symbols: Vec::new(),
                 blocks: Vec::new(),
+                ranges: Vec::new(),
             });
-            entry.requested = revision;
+            entry.requested = Some(revision);
+        }
+    }
+
+    /// 查询被服务器拒绝或超时后，安排稍后重新查询。
+    pub(super) fn lsp_symbols_failed(&mut self, pending: &Pending) {
+        let state = &mut self.lsp.symbols;
+        let Some(entry) = (state.cache.get_mut(&pending.doc))
+            .filter(|entry| entry.requested == Some(pending.revision))
+        else {
+            return;
+        };
+        if state.failures.retry(pending) {
+            entry.requested = None;
+            if state.source == Some((pending.doc, pending.revision)) {
+                state.due = state.failures.until(pending.doc, pending.revision);
+            }
         }
     }
 
@@ -186,11 +290,12 @@ impl App {
             return;
         };
         let mut entry = Entry {
-            requested: revision,
+            requested: Some(revision),
             revision,
             lines: rope.len_lines(),
             symbols: Vec::new(),
             blocks: Vec::new(),
+            ranges: Vec::new(),
         };
         collect(&mut entry, rope, encoding, symbols, 0, None);
         entry
@@ -260,6 +365,7 @@ impl App {
     /// 文档离开服务器后清除缓存和查询条件。
     pub(super) fn forget_symbols(&mut self, id: DocumentId) {
         self.lsp.symbols.cache.remove(&id);
+        self.lsp.symbols.failures.forget(id);
         if self.lsp.symbols.source.is_some_and(|source| source.0 == id) {
             self.lsp.symbols.source = None;
         }
@@ -309,6 +415,18 @@ fn collect(
                 max_end: end,
             });
         }
+        let named = match item.kind {
+            6 | 9 | 12 => Some(winc_vim::Symbols::Function),
+            5 | 10 | 11 | 19 | 23 => Some(winc_vim::Symbols::Type),
+            _ => None,
+        };
+        if let Some(named) = named
+            && let Some(from) = encoding.offset(rope, item.range.start)
+            && let Some(to) = encoding.offset(rope, item.range.end)
+        {
+            let ends = (rope.char_to_byte(from), rope.char_to_byte(to));
+            entry.ranges.push((named, ends.0, ends.1));
+        }
         entry.symbols.push(Symbol {
             name: item.name.clone(),
             kind,
@@ -327,4 +445,17 @@ fn collect(
             Some(&item.name),
         );
     }
+}
+
+/// 在相邻函数之间插入的新函数不属于任一旧函数的编辑范围。
+#[cfg(test)]
+#[test]
+fn inserted_function_is_outside_both_cached_ranges() {
+    let rope = Rope::from_str("fn a() {}fn 乙() {}fn c() {}");
+    let edit = ByteEdit {
+        old: 9..9,
+        new: 9..20,
+    };
+    assert_eq!(symbol_range(&rope, Some(&edit), 0, 9), Some((0, 9)));
+    assert_eq!(symbol_range(&rope, Some(&edit), 9, 18), Some((18, 27)));
 }

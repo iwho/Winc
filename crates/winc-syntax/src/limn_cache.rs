@@ -5,7 +5,8 @@ use std::ops::{ControlFlow, Range};
 
 use winc_core::text::{Lines, MAX_LINE_BYTES, MAX_LINE_CHARS};
 
-use crate::{Language, Token, TokenKind, limn_tokens};
+use crate::scope::from_flags;
+use crate::{Language, LanguageKey, Token, TokenKind, limn_tokens};
 
 /// 单次读取的字节上限，用于限制跳转时的工作量。
 pub(crate) const EXACT_LIMIT: usize = 512 * 1024;
@@ -19,8 +20,10 @@ const REPAIR_AHEAD: usize = 16;
 const LOOKAHEAD: usize = 256;
 /// 行起始条目中表示该行从字面量内部开始的标志。
 const QUOTED: u32 = 1 << 31;
-/// 保留相邻窗口以供同一帧中的编辑区和粘滞行复用。
+/// 正文、粘滞行和缩略图共用的近似窗口。超长行拆散了行块时允许多保留小窗口，
+/// 额外窗口受着色数组容量约束，密集代码仍只保留原有的四个窗口。
 const WINDOWS: usize = 4;
+const WINDOW_TOKEN_BYTES: usize = WINDOWS * EXACT_LIMIT;
 
 /// 一段行内着色范围，起点与终点以字符计。
 #[derive(Clone, Debug)]
@@ -28,7 +31,7 @@ struct Compact {
     start: u16,
     end: u16,
     kind: TokenKind,
-    /// 保存正则范围及其括号是否参与配对。
+    /// 保存代码分析中的字符串范围、括号是否参与配对和细分类别。
     flags: u8,
 }
 
@@ -446,7 +449,7 @@ impl Rows {
         if first >= lines.len() {
             return None;
         }
-        let (mut row, mut cursor, mut col) = (first, lines[first].bytes.start, lines[first].column);
+        let (mut row, mut cursor, mut col) = (first, lines[first].bytes.start, 0);
         self.starts
             .push(self.tokens.len() as u32 | if initial.quoted { QUOTED } else { 0 });
         let mut checkpoints = Vec::new();
@@ -459,11 +462,16 @@ impl Rows {
         let mut block = matches!(language.id, "ruby" | "yaml").then(BlockLiteral::default);
         let first_byte = cursor - base;
         let emit = |span: Range<usize>, kind, flags| {
-            last_literal.set(is_literal(kind));
+            let host_kind = if flags & limn_tokens::AS_STRING != 0 {
+                Some(TokenKind::String)
+            } else {
+                kind
+            };
+            last_literal.set(is_literal(host_kind));
 
             let block_start = block
                 .as_mut()
-                .and_then(|block| block.first_payload(language.id, source, &span, kind))
+                .and_then(|block| block.first_payload(language.id, source, &span, host_kind))
                 .map(|start| start + base);
             pending_payload.set(block.as_ref().is_some_and(|block| block.body.is_some()));
             if span.end <= first_byte {
@@ -474,7 +482,7 @@ impl Rows {
                 if block_start == Some(line.bytes.start)
                     || (span.start < line.bytes.start
                         && span.end > line.bytes.start
-                        && (is_literal(kind) || flags & limn_tokens::REGEX != 0))
+                        && is_literal(host_kind))
                 {
                     self.starts[row - first + offset] |= QUOTED;
                 }
@@ -503,7 +511,7 @@ impl Rows {
                 row += 1;
                 if let Some(next) = lines.get(row) {
                     cursor = next.bytes.start;
-                    col = next.column;
+                    col = 0;
                     self.starts.push(self.tokens.len() as u32);
                 }
             }
@@ -639,79 +647,107 @@ impl BlockLiteral {
 
 struct Row {
     bytes: Range<usize>,
-    column: usize,
     color: bool,
     skipped: bool,
 }
 
-/// 暂存本次分析的代码及其行边界。嵌入代码另存起始列，用于还原行内位置。
+/// 暂存本次分析的代码及其行边界。
 #[derive(Default)]
-pub(crate) struct Buffer {
+struct Buffer {
     source: String,
     lines: Vec<Row>,
     from: usize,
 }
 
 impl Buffer {
-    /// 记录一行的内容。超长行只提供词法上下文，缺失的行隔开分析段。
-    pub(crate) fn push(
-        &mut self,
-        content: Option<&str>,
-        column: usize,
-        ending: bool,
-        limit: usize,
-    ) -> bool {
-        let line = content.unwrap_or_default();
-        if self.source.len() + line.len() + usize::from(ending) > limit {
-            return false;
-        }
-        let start = self.source.len();
-        self.source.push_str(line);
-        self.lines.push(Row {
-            bytes: start..self.source.len(),
-            column,
-            color: short(line),
-            skipped: content.is_none(),
-        });
-        if ending {
-            self.source.push('\n');
-        }
-        true
-    }
-
     fn reset(&mut self, from: usize) {
         self.from = from;
         self.source.clear();
         self.lines.clear();
     }
 
-    /// 在总字节上限内读取指定范围，保留跨行注释所需的超长行。
+    /// 在总字节上限内读取指定范围。超限时返回能容纳首个未读行的最早起点，
+    /// 供近似窗口收缩回看范围。读完时返回范围末端。
     fn read(
         &mut self,
         text: &impl Lines,
         language: &Language,
         range: Range<usize>,
         limit: usize,
-    ) -> bool {
+    ) -> usize {
+        self.reset(range.start);
+        if range.is_empty() {
+            return range.end;
+        }
+        let mut next = range.end;
         let scan_long = scan_long_lines(language);
         let cap = if scan_long {
             limit.min(EXACT_LIMIT)
         } else {
             MAX_LINE_BYTES
         };
+        let count = text.line_count();
         text.visit_short_lines(range.start, cap, |line, _, content| {
+            let ending = line + 1 < count;
             let content = if scan_long {
-                content
+                // 正文刚好占满预算时还需容纳换行符。单行本身超限才隔开词法状态。
+                content.filter(|s| s.len() + usize::from(ending) <= cap)
             } else {
                 Some(content.filter(|line| short(line)).unwrap_or_default())
             };
-            if line >= range.end || !self.push(content, 0, line + 1 < text.line_count(), limit) {
+            let value = content.unwrap_or_default();
+            let start = self.source.len();
+            let size = start + value.len() + usize::from(ending);
+            if size > limit {
+                // 至少丢掉溢出的字节数。更早的起点一定还会在这里超限。
+                next = range.start
+                    + self
+                        .lines
+                        .partition_point(|row| row.bytes.start < size - limit);
+                return ControlFlow::Break(());
+            }
+            self.source.push_str(value);
+            self.lines.push(Row {
+                bytes: start..self.source.len(),
+                color: short(value),
+                skipped: content.is_none(),
+            });
+            if ending {
+                self.source.push('\n');
+            }
+            if line + 1 == range.end {
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(())
             }
         });
-        self.lines.len() == range.len()
+        next
+    }
+
+    /// 近似窗口尽量保留前一块的词法上下文。读到目标即可复用已读的前缀，
+    /// 只有前一行与目标行合起来仍超限时，才从目标行本身开始。
+    fn read_window(&mut self, text: &impl Lines, language: &Language, line: usize) -> usize {
+        let end = window_end(line, text.line_count());
+        let mut width = LIMN_WINDOW;
+        let mut earliest = 0;
+        loop {
+            let start = window_start(line, width);
+            let from = start.saturating_sub(width);
+            if from >= earliest {
+                earliest = self.read(text, language, from..end, EXACT_LIMIT);
+                if from + self.lines.len() > line {
+                    for row in &mut self.lines[..start - from] {
+                        row.color = false;
+                    }
+                    return start;
+                }
+            }
+            if width == 1 {
+                self.read(text, language, line..end, EXACT_LIMIT);
+                return line;
+            }
+            width /= 2;
+        }
     }
 }
 
@@ -741,8 +777,8 @@ impl Cache {
             return false;
         }
         BUFFER.with_borrow_mut(|buffer| {
-            buffer.reset(from);
-            if !buffer.read(text, language, from..line + 1, EXACT_LIMIT)
+            buffer.read(text, language, from..line + 1, EXACT_LIMIT);
+            if buffer.lines.len() != line + 1 - from
                 || buffer.lines.iter().any(|row| row.skipped)
                 || column >= buffer.lines[line - from].bytes.len()
             {
@@ -833,8 +869,10 @@ impl Cache {
             self.exact.invalidate(first, suffix);
         }
         self.windows.retain_mut(|window| {
-            if line <= window.origin {
-                return suffix.is_some_and(|s| s.old == s.new && s.old <= window.origin);
+            // 预算不足时回看范围会缩小。前文缩短后原先放不下的上下文可能重新可用。
+            let earliest = window_start(window.visible, LIMN_WINDOW).saturating_sub(LIMN_WINDOW);
+            if line <= window.origin || window.origin > earliest && line < window.valid {
+                return suffix.is_some_and(|s| s.old == s.new && s.old <= earliest);
             }
             if first >= window.valid && window.suffix.is_none() {
                 return true;
@@ -849,17 +887,6 @@ impl Cache {
             true
         });
         exact
-    }
-
-    pub(crate) fn prepare(&mut self, language: &Language, text: &impl Lines, line: usize) {
-        self.prepare_with(
-            language,
-            line,
-            0..text.line_count(),
-            LIMN_WINDOW,
-            |line| text.line_byte_end(line),
-            |buffer, range, limit| buffer.read(text, language, range, limit),
-        );
     }
 
     pub(crate) fn repaired_range(&self) -> Option<Range<usize>> {
@@ -879,35 +906,41 @@ impl Cache {
         Some(state.conversion.comment_language(host))
     }
 
-    /// 补齐所需的行。字节偏移以该段代码起点为基准。
-    pub(crate) fn prepare_with(
-        &mut self,
-        language: &Language,
-        line: usize,
-        bounds: Range<usize>,
-        window_width: usize,
-        bytes: impl Fn(usize) -> Option<usize>,
-        mut read: impl FnMut(&mut Buffer, Range<usize>, usize) -> bool,
-    ) {
-        if !bounds.contains(&line) || self.exact.cached(line).is_some() {
+    /// 第 `line` 行行首是否已知位于 JSX 标签之间的文字中。
+    ///
+    /// 嵌在表达式中的标签没有续扫状态，此时看行首的缩进：标签之间的文字是唯一不着色又不参与
+    /// 括号配对的范围。
+    pub(crate) fn in_jsx_text(&self, line: usize) -> bool {
+        let Some(rows) = self.rows(line) else {
+            return false;
+        };
+        match rows.checkpoint(line) {
+            Some(state) => state.conversion.in_jsx_text(),
+            None => (rows.row(line).and_then(|(_, row)| row.first())).is_some_and(|span| {
+                span.start == 0
+                    && span.kind == TokenKind::Text
+                    && span.flags == limn_tokens::NO_BRACKETS
+            }),
+        }
+    }
+
+    /// 优先从精确缓存接续，远处跳转时只分析目标附近的窗口。
+    pub(crate) fn prepare(&mut self, language: &Language, text: &impl Lines, line: usize) {
+        let count = text.line_count();
+        if line >= count || self.exact.cached(line).is_some() {
             return;
         }
-        if self.exact.pages.is_empty() {
-            self.exact.origin = bounds.start;
-            self.exact.valid = self.exact.valid.max(bounds.start);
-        }
-        let anchor = self
-            .exact
-            .pages
-            .last()
-            .map_or(bounds.start, Rows::end)
-            .max(bounds.start);
-        let base = if anchor > bounds.start {
+        let bytes = |n| text.line_byte_end(n);
+        let anchor = self.exact_end();
+        let base = if anchor > 0 {
             bytes(anchor - 1).unwrap_or_default()
         } else {
             0
         };
         let near = bytes(line).is_some_and(|n| n <= base.saturating_add(EXACT_LIMIT));
+        if !near && self.rows(line).is_some() {
+            return;
+        }
         BUFFER.with_borrow_mut(|buffer| {
             if near {
                 while self.exact.cached(line).is_none() {
@@ -920,7 +953,7 @@ impl Cache {
                     };
                     let (from, checkpoint) = track.restart(previous);
                     let before =
-                        |line: usize| line.checked_sub(1).and_then(&bytes).unwrap_or_default();
+                        |line: usize| line.checked_sub(1).and_then(bytes).unwrap_or_default();
                     let limit =
                         EXACT_LIMIT.saturating_add(before(previous).saturating_sub(before(from)));
                     let ahead = lookahead(language);
@@ -929,27 +962,26 @@ impl Cache {
                     } else {
                         WINDOW_AHEAD
                     };
-                    let needed = (target + 1 + prefetch).min(bounds.end);
+                    let needed = (target + 1 + prefetch).min(count);
                     let end = if let Some(ahead) = ahead {
                         let cap = bytes(needed - 1).map(|n| n.saturating_add(ahead));
-                        cap.map_or((needed + ahead).min(bounds.end), |cap| {
-                            exact_end(needed..bounds.end, &bytes, cap)
+                        cap.map_or((needed + ahead).min(count), |cap| {
+                            exact_end(needed..count, bytes, cap)
                         })
                     } else {
-                        bounds.end
+                        count
                     };
-                    buffer.reset(from);
-                    read(buffer, from..end, limit);
+                    buffer.read(text, language, from..end, limit);
                     let available = from + buffer.lines.len();
                     let keep = if let Some(ahead) = ahead
-                        && available < bounds.end
+                        && available < count
                     {
                         let cap = available
                             .checked_sub(1)
-                            .and_then(&bytes)
+                            .and_then(bytes)
                             .map(|n| n.saturating_sub(ahead));
                         cap.map_or(available.saturating_sub(ahead), |cap| {
-                            exact_end(from..available, &bytes, cap)
+                            exact_end(from..available, bytes, cap)
                         })
                         .max((target + 1).min(available))
                     } else {
@@ -961,63 +993,81 @@ impl Cache {
                     }
                 }
             }
-            if self.exact.cached(line).is_none()
-                && let Some(window) = self
-                    .windows
-                    .iter_mut()
-                    .find(|window| window.visible <= line && line < window.limit)
-                && window.cached(line).is_none()
+            // 顺序绘制跨过字节上限时，从当前行块的检查点续扫，避免一再读入相同的前缀。
+            if self.rows(line).is_none()
+                && let Some(window) = self.windows.iter_mut().find(|w| {
+                    w.visible <= line
+                        && (line < w.limit
+                            || (line == w.valid && !line.is_multiple_of(LIMN_WINDOW)))
+                })
             {
                 let (from, checkpoint) = window.restart(window.valid);
-                let end = window.limit.min(bounds.end);
-                buffer.reset(from);
-                read(buffer, from..end, EXACT_LIMIT);
-                window.fill(language, buffer, &checkpoint, end, self.runtime.as_ref());
+                let repair = line < window.limit;
+                if repair || from > window.origin {
+                    let end = if repair {
+                        window.limit.min(count)
+                    } else {
+                        window_end(line, count)
+                    };
+                    buffer.read(text, language, from..end, EXACT_LIMIT);
+                    if repair || from + buffer.lines.len() > line {
+                        window.fill(language, buffer, &checkpoint, end, self.runtime.as_ref());
+                        window.limit = window.limit.max(window.valid);
+                    }
+                }
             }
             if self.rows(line).is_none() {
-                let mut width = window_width;
-                loop {
-                    let start = window_start(line, width);
-                    let from = start.saturating_sub(width).max(bounds.start);
-                    let end = (start + width).min(bounds.end);
-                    buffer.reset(from);
-                    let complete = read(buffer, from..end, EXACT_LIMIT);
-                    if complete || width == 1 {
-                        if self.windows.len() == WINDOWS {
-                            self.windows.remove(0);
-                        }
-                        let lookback = start.saturating_sub(from).min(buffer.lines.len());
-                        for row in &mut buffer.lines[..lookback] {
-                            row.color = false;
-                        }
-                        let mut window = Track {
-                            origin: from,
-                            visible: start.max(bounds.start),
-                            limit: end,
-                            valid: from,
-                            ..Track::default()
-                        };
-                        window.fill(
-                            language,
-                            buffer,
-                            &Resume::default(),
-                            end,
-                            self.runtime.as_ref(),
-                        );
-                        self.windows.push(window);
-                        break;
-                    }
-                    width /= 2;
-                }
+                let visible = buffer.read_window(text, language, line);
+                let end = buffer.from + buffer.lines.len();
+                let mut window = Track {
+                    origin: buffer.from,
+                    visible,
+                    limit: end,
+                    valid: buffer.from,
+                    ..Track::default()
+                };
+                window.fill(
+                    language,
+                    buffer,
+                    &Resume::default(),
+                    end,
+                    self.runtime.as_ref(),
+                );
+                // 回看更完整的新窗口可以取代先前只覆盖一部分的结果。
+                self.windows.retain(|old| {
+                    old.origin < window.origin
+                        || old.visible < window.visible
+                        || old.limit > window.valid
+                });
+                self.windows.push(window);
             }
             buffer.reset(0);
         });
+        self.trim_windows();
+    }
+
+    fn trim_windows(&mut self) {
         self.windows.retain(|window| {
             window
                 .pages
                 .last()
                 .is_some_and(|page| page.end() > self.exact.valid)
         });
+        if self.windows.len() <= WINDOWS {
+            return;
+        }
+        let mut bytes = 0;
+        let mut keep = 0;
+        for track in self.windows.iter().rev().take(2 * WINDOWS) {
+            for page in &track.pages {
+                bytes += page.tokens.capacity() * std::mem::size_of::<Compact>();
+            }
+            if keep >= WINDOWS && bytes > WINDOW_TOKEN_BYTES {
+                break;
+            }
+            keep += 1;
+        }
+        self.windows.drain(..self.windows.len() - keep);
     }
 
     pub(crate) fn prepare_exact_range(
@@ -1038,15 +1088,27 @@ impl Cache {
             .or_else(|| self.windows.iter().find_map(|window| window.cached(line)))
     }
 
-    pub(crate) fn read(&self, line: usize, out: &mut Vec<Token>, read: Read) -> Option<bool> {
+    /// 将一行的着色范围写入 `out`，各范围记为属于语言 `key`。返回该行是否从字面量内部开始。
+    pub(crate) fn read(
+        &self,
+        line: usize,
+        out: &mut Vec<Token>,
+        read: Read,
+        key: LanguageKey,
+    ) -> Option<bool> {
         let (quoted, row) = self.rows(line)?.row(line)?;
         if read != Read::Brackets {
             out.reserve(row.len());
         }
         out.extend(row.iter().filter_map(|span| {
+            let scope = from_flags(span.flags);
             let kind = match read {
-                Read::Code if span.flags & limn_tokens::REGEX != 0 => TokenKind::String,
-                Read::Color | Read::Code if span.kind != TokenKind::Text => span.kind,
+                Read::Code if span.flags & limn_tokens::AS_STRING != 0 => TokenKind::String,
+                Read::Color | Read::Code
+                    if span.kind != TokenKind::Text || scope.is_punctuation() =>
+                {
+                    span.kind
+                }
                 Read::Brackets if span.flags & limn_tokens::NO_BRACKETS != 0 => TokenKind::String,
                 _ => return None,
             };
@@ -1054,6 +1116,7 @@ impl Cache {
                 start: span.start.into(),
                 end: span.end.into(),
                 kind,
+                scope: scope.in_language(key),
             })
         }));
         Some(quoted)
@@ -1093,13 +1156,18 @@ pub(crate) fn window_start(line: usize, width: usize) -> usize {
     line / width * width
 }
 
+fn window_end(line: usize, count: usize) -> usize {
+    (window_start(line, LIMN_WINDOW) + LIMN_WINDOW).min(count)
+}
+
 /// 返回文档中精确分析的结束行，不含该行。
 pub(crate) fn document_exact_end(text: &impl Lines, end: usize) -> usize {
-    exact_end(
-        0..end.min(text.line_count()),
-        |line| text.line_byte_end(line),
-        EXACT_LIMIT,
-    )
+    let end = end.min(text.line_count());
+    match end.checked_sub(1).and_then(|line| text.line_byte_end(line)) {
+        None => 0,
+        Some(bytes) if bytes <= EXACT_LIMIT => end,
+        Some(_) => exact_end(0..end, |line| text.line_byte_end(line), EXACT_LIMIT),
+    }
 }
 
 /// 按字节上限找出最后一个可读取行之后的位置。
@@ -1172,6 +1240,7 @@ pub(crate) fn clip_to_chars(
 
 /// 分析代码块，结果按行排列。
 pub fn highlight_block(language: &'static Language, source: &str) -> Vec<Vec<Token>> {
+    let key = LanguageKey::of(language.id);
     let language = language.rules();
     let text = ropey::Rope::from_str(source);
     let count = text.len_lines();
@@ -1180,7 +1249,6 @@ pub fn highlight_block(language: &'static Language, source: &str) -> Vec<Vec<Tok
         .flatten();
     if language.limn.is_some() || runtime.is_some() {
         BUFFER.with_borrow_mut(|buffer| {
-            buffer.reset(0);
             buffer.read(&text, language, 0..count, usize::MAX);
             let mut rows = Rows::default();
             rows.fill(
@@ -1201,7 +1269,7 @@ pub fn highlight_block(language: &'static Language, source: &str) -> Vec<Vec<Tok
             let result = (0..count)
                 .map(|line| {
                     let mut out = Vec::new();
-                    cache.read(line, &mut out, Read::Color);
+                    cache.read(line, &mut out, Read::Color, key);
                     out
                 })
                 .collect();

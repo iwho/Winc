@@ -79,7 +79,6 @@ impl App {
         self.forget_git_document(id, path.as_deref());
         self.caches.sticky_cache.clear();
         self.caches.brace_cache.clear();
-        self.caches.max_scroll_x = None;
         true
     }
 }

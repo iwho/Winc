@@ -6,12 +6,13 @@
 //!   清理阶段，导致主窗口一直停留在 `WS_DISABLED` 无法拖动、滚动和点击。常驻 STA 线程在启动时
 //!   初始化一次 COM 且不反复卸载，关闭对话框后可立即恢复主窗口。
 
-// Win32 调用；句柄只在创建它们的线程上使用，主窗口的句柄只用于跨线程安全的调用。
+// Win32 调用；主窗口的句柄只在界面线程使用，隐藏窗口在 STA 线程创建和销毁。
 #![allow(unsafe_code)]
 
 use std::num::NonZeroIsize;
 use std::ptr::{null, null_mut};
-use std::sync::{OnceLock, mpsc};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
 
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
@@ -20,81 +21,111 @@ use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, DispatchMessageW, EnumThreadWindows, GetPropW, GetWindowRect,
-    IsWindowVisible, MSG, PM_REMOVE, PeekMessageW, RemovePropW, SetForegroundWindow, SetPropW,
-    TranslateMessage, WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DestroyWindow, DispatchMessageW, EnumThreadWindows, GetWindowRect,
+    IsWindowVisible, MSG, PM_REMOVE, PeekMessageW, SetForegroundWindow, TranslateMessage,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use winit::raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawWindowHandle,
     Win32WindowHandle, WindowHandle,
 };
-use winit::window::Window;
 
-/// 主窗口上记录对话框所在线程编号的窗口属性名。
-const DIALOG_THREAD: &str = "WincFileDialogThread";
-/// 界面线程已受理弹窗、后台 STA 线程尚未登记真实线程号时的占位标记（Win32 线程 ID 为 4 的倍数）。
-const DIALOG_PENDING: usize = 1;
+const EMPTY_RECT: RECT = RECT {
+    left: 0,
+    top: 0,
+    right: 0,
+    bottom: 0,
+};
 
-/// 以 NUL 结尾的 UTF-16 字符串。
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
+/// 一次只能为同一编辑窗口打开一个面板。直到界面线程收到结果才释放占位，
+/// 即使期间主窗口被重建。线程号为 0 表示面板尚未显示或已结束。
+#[derive(Default)]
+pub struct FileDialog {
+    thread: Option<Arc<AtomicU32>>,
 }
 
-/// 主窗口的句柄，可以交给运行对话框的后台线程。
-#[derive(Debug, Clone, Copy)]
-pub struct MainWindow(isize);
-
-impl MainWindow {
-    /// 返回 `window` 的句柄；不是 Win32 窗口时返回 `None`。
-    pub fn of(window: &Window) -> Option<Self> {
-        let RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw() else {
-            return None;
-        };
-        Some(MainWindow(handle.hwnd.get()))
-    }
-
-    fn hwnd(self) -> HWND {
-        self.0 as HWND
-    }
-}
-
-/// 在界面线程上为 `window` 登记一次文件对话框并立即禁用主窗口，防止重复触发产生竞态。
-///
-/// 已有对话框打开或正在启动时，将已有对话框切到前台并返回 `None`。
-pub fn begin_file_dialog(window: &Window) -> Option<MainWindow> {
-    let main = MainWindow::of(window)?;
-    let name = wide(DIALOG_THREAD);
-    // SAFETY: `name` 以 NUL 结尾；句柄来自当前界面线程的窗口。
-    let existing = unsafe { GetPropW(main.hwnd(), name.as_ptr()) } as usize;
-    if existing != 0 {
-        raise_file_dialog(window);
+fn hwnd(window: &impl HasWindowHandle) -> Option<HWND> {
+    let RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw() else {
         return None;
-    }
-    // SAFETY: `name` 以 NUL 结尾；占位标记不是指针；在界面线程禁用自身不会触发跨线程消息阻塞。
-    unsafe {
-        SetPropW(main.hwnd(), name.as_ptr(), DIALOG_PENDING as _);
-        EnableWindow(main.hwnd(), 0);
-    }
-    Some(main)
+    };
+    Some(handle.hwnd.get() as HWND)
 }
 
-/// 撤销 `main` 上的对话框标记并恢复其可用状态与前台焦点。
-fn restore_main(main: MainWindow) {
-    let name = wide(DIALOG_THREAD);
-    // SAFETY: `name` 以 NUL 结尾；`RemovePropW`/`IsWindowEnabled`/`EnableWindow`/`SetForegroundWindow` 均允许对主窗口句柄调用。
-    unsafe {
-        RemovePropW(main.hwnd(), name.as_ptr());
-        if IsWindowEnabled(main.hwnd()) == 0 {
-            EnableWindow(main.hwnd(), 1);
+impl FileDialog {
+    /// 在 STA 线程上显示面板，交给它主窗口的屏幕位置，不跨线程传递可能失效的 HWND。
+    /// 已受理时，取消或无法显示也会以 `None` 回送一次结果。
+    pub fn show<T>(
+        &mut self,
+        window: Option<&impl HasWindowHandle>,
+        choose: impl FnOnce(&DialogOwner) -> Option<T> + Send + 'static,
+        done: impl FnOnce(Option<T>) + Send + 'static,
+    ) -> bool {
+        if self.thread.is_some() {
+            self.raise();
+            return false;
         }
-        SetForegroundWindow(main.hwnd());
+        let Some(main) = window.and_then(hwnd) else {
+            return false;
+        };
+        let mut rect = EMPTY_RECT;
+        // SAFETY: 主窗口属于当前界面线程，rect 是可写的栈变量。
+        if unsafe { GetWindowRect(main, &mut rect) } == 0 {
+            return false;
+        }
+        let thread = Arc::new(AtomicU32::new(0));
+        let active = Arc::clone(&thread);
+        let queued = run_file_dialog(move || {
+            // SAFETY: 只读取当前 STA 线程的编号。
+            active.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let owner = DialogOwner::new(rect)?;
+                choose(&owner)
+            }));
+            active.store(0, Ordering::Relaxed);
+            done(result.unwrap_or(None));
+        });
+        if queued {
+            self.thread = Some(thread);
+            // SAFETY: 当前主窗口在调用期间有效；未受理的请求不改变它的状态。
+            unsafe { EnableWindow(main, 0) };
+        }
+        queued
     }
-}
 
-/// 在界面线程上兜底恢复 `window` 的可用状态与前台焦点（包含用户取消关闭对话框的情形）。
-pub fn restore_after_file_dialog(window: &Window) {
-    if let Some(main) = MainWindow::of(window) {
-        restore_main(main);
+    /// 重建主窗口时，已有的面板继续独占原来的编辑会话。
+    pub fn attach(&self, window: &impl HasWindowHandle) {
+        if self.thread.is_some()
+            && let Some(main) = hwnd(window)
+        {
+            // SAFETY: 新主窗口在当前界面线程上创建，还未交给用户。
+            unsafe { EnableWindow(main, 0) };
+        }
+    }
+
+    /// 只在界面线程接收结果时恢复窗口。关闭的窗口不再有句柄。
+    pub fn finish(&mut self, window: Option<&impl HasWindowHandle>) {
+        if self.thread.take().is_some()
+            && let Some(main) = window.and_then(hwnd)
+        {
+            // SAFETY: 只操作当前编辑会话仍持有的主窗口。
+            unsafe {
+                if IsWindowEnabled(main) == 0 {
+                    EnableWindow(main, 1);
+                }
+                SetForegroundWindow(main);
+            }
+        }
+    }
+
+    /// 主窗口被激活时，把面板切到前台。
+    pub fn raise(&self) {
+        if let Some(active) = &self.thread {
+            let thread = active.load(Ordering::Relaxed);
+            if thread != 0 {
+                // SAFETY: 回调只读取窗口句柄，不保存。
+                unsafe { EnumThreadWindows(thread, Some(raise_visible), 0) };
+            }
+        }
     }
 }
 
@@ -102,7 +133,7 @@ pub fn restore_after_file_dialog(window: &Window) {
 ///
 /// 线程启动时初始化一次 COM 且不反复 `CoUninitialize`，避免 `rfd` 内部配对调用在关闭弹窗后触发
 /// 第三方 Shell 扩展卸载卡死。
-pub fn run_file_dialog(task: impl FnOnce() + Send + 'static) -> bool {
+fn run_file_dialog(task: impl FnOnce() + Send + 'static) -> bool {
     type Job = Box<dyn FnOnce() + Send>;
     static WORKER: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
     let tx = WORKER.get_or_init(|| {
@@ -136,32 +167,16 @@ fn drain_thread_messages() {
     }
 }
 
-/// 对话框的拥有者：当前线程上与主窗口重合的隐藏窗口。存在期间主窗口被禁用。
-///
-/// 释放时恢复并激活主窗口，再销毁隐藏窗口；必须在创建它的线程上释放。
-#[derive(Debug)]
-pub struct DialogOwner {
-    main: MainWindow,
-    owner: NonZeroIsize,
-}
+/// 与主窗口重合的隐藏窗口，只在 STA 线程上用作对话框的拥有者。
+pub struct DialogOwner(NonZeroIsize);
 
 impl DialogOwner {
-    /// 在当前线程上为主窗口 `main` 创建拥有者并确保主窗口处于禁用状态；创建失败时返回 `None`。
-    pub fn new(main: MainWindow) -> Option<Self> {
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        let class = wide("STATIC");
-        // SAFETY: `rect` 是可写的栈变量，`class` 以 NUL 结尾且在调用期间有效；主窗口已销毁时
-        // `GetWindowRect` 失败，隐藏窗口放在原点。
+    fn new(rect: RECT) -> Option<Self> {
+        // SAFETY: 窗口类使用系统内置的 STATIC，位置取自主窗口的快照。
         let owner = unsafe {
-            GetWindowRect(main.hwnd(), &mut rect);
             CreateWindowExW(
                 WS_EX_TOOLWINDOW,
-                class.as_ptr(),
+                windows_sys::w!("STATIC"),
                 null(),
                 WS_POPUP,
                 rect.left,
@@ -174,36 +189,22 @@ impl DialogOwner {
                 null(),
             )
         };
-        let owner = NonZeroIsize::new(owner as isize)?;
-        let name = wide(DIALOG_THREAD);
-        // SAFETY: `name` 以 NUL 结尾且在调用期间有效；属性值是线程编号，不是指针。
-        unsafe {
-            SetPropW(
-                main.hwnd(),
-                name.as_ptr(),
-                GetCurrentThreadId() as usize as _,
-            );
-            if IsWindowEnabled(main.hwnd()) != 0 {
-                EnableWindow(main.hwnd(), 0);
-            }
-        }
-        Some(DialogOwner { main, owner })
+        NonZeroIsize::new(owner as isize).map(Self)
     }
 }
 
 impl Drop for DialogOwner {
     fn drop(&mut self) {
-        restore_main(self.main);
         // SAFETY: `owner` 由本线程创建且只销毁一次。
         unsafe {
-            DestroyWindow(self.owner.get() as HWND);
+            DestroyWindow(self.0.get() as HWND);
         }
     }
 }
 
 impl HasWindowHandle for DialogOwner {
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-        let raw = RawWindowHandle::Win32(Win32WindowHandle::new(self.owner));
+        let raw = RawWindowHandle::Win32(Win32WindowHandle::new(self.0));
         // SAFETY: 隐藏窗口在 `self` 释放之前一直存在。
         Ok(unsafe { WindowHandle::borrow_raw(raw) })
     }
@@ -213,21 +214,6 @@ impl HasDisplayHandle for DialogOwner {
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
         Ok(DisplayHandle::windows())
     }
-}
-
-/// 窗口 `window` 有打开的文件对话框时，把对话框切到前台。
-pub fn raise_file_dialog(window: &Window) {
-    let Some(main) = MainWindow::of(window) else {
-        return;
-    };
-    let name = wide(DIALOG_THREAD);
-    // SAFETY: `name` 以 NUL 结尾且在调用期间有效；属性值是线程编号或占位标记。
-    let thread = unsafe { GetPropW(main.hwnd(), name.as_ptr()) } as usize;
-    if thread <= DIALOG_PENDING {
-        return;
-    }
-    // SAFETY: 回调只读取窗口句柄，不保存。
-    unsafe { EnumThreadWindows(thread as u32, Some(raise_visible), 0) };
 }
 
 /// 把第一个可见的窗口（对话框）切到前台并停止枚举。
@@ -245,51 +231,24 @@ unsafe extern "system" fn raise_visible(hwnd: HWND, _: LPARAM) -> BOOL {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
 
     #[test]
-    fn the_owner_disables_the_main_window_until_it_is_dropped() {
-        let class = wide("STATIC");
-        // SAFETY: `class` 以 NUL 结尾且在调用期间有效；窗口在测试结束前销毁。
-        let main = unsafe {
-            CreateWindowExW(
-                0,
-                class.as_ptr(),
-                null(),
-                WS_POPUP,
-                0,
-                0,
-                100,
-                100,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null(),
-            )
-        };
-        assert!(!main.is_null());
-        let main_window = MainWindow(main as isize);
-        let name = wide(DIALOG_THREAD);
-
-        let owner = DialogOwner::new(main_window).unwrap();
-        let hidden = owner.owner.get() as HWND;
-        let RawWindowHandle::Win32(handle) = owner.window_handle().unwrap().as_raw() else {
-            panic!("不是 Win32 窗口");
-        };
-        assert_eq!(handle.hwnd, owner.owner);
-        // SAFETY: 两个窗口都由本线程创建且尚未销毁；`name` 以 NUL 结尾。
-        unsafe {
-            assert_eq!(IsWindowEnabled(main), 0);
-            assert!(!GetPropW(main, name.as_ptr()).is_null());
-        }
-
-        drop(owner);
-        // SAFETY: `main` 尚未销毁；`IsWindow` 接受已销毁的句柄并返回 0。
-        unsafe {
-            assert_ne!(IsWindowEnabled(main), 0);
-            assert!(GetPropW(main, name.as_ptr()).is_null());
-            assert_eq!(IsWindow(hidden), 0);
-            DestroyWindow(main);
-        }
+    fn a_recreated_window_waits_for_the_original_dialog_result() {
+        let mut dialog = FileDialog::default();
+        let main = DialogOwner::new(EMPTY_RECT).unwrap();
+        let (tx, rx) = mpsc::channel();
+        assert!(dialog.show(Some(&main), |_| Some(42), move |v| tx.send(v).unwrap()));
+        drop(main);
+        let replacement = DialogOwner::new(EMPTY_RECT).unwrap();
+        dialog.attach(&replacement);
+        // 即使 STA 已经结束，结果还在界面线程的队列中时也不能插入第二个面板。
+        assert_eq!(rx.recv().unwrap(), Some(42));
+        assert!(!dialog.show(Some(&replacement), |_| Some(0), |_| {}));
+        let main = hwnd(&replacement).unwrap();
+        // SAFETY: replacement 在本次测试内持有这个窗口。
+        assert_eq!(unsafe { IsWindowEnabled(main) }, 0);
+        dialog.finish(Some(&replacement));
+        // SAFETY: 同上。
+        assert_ne!(unsafe { IsWindowEnabled(main) }, 0);
     }
 }

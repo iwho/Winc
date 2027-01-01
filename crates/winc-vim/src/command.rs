@@ -424,6 +424,8 @@ pub enum Action {
     InsertOutdent,
     /// 插入模式的 `Ctrl-R {寄存器}`：插入寄存器的内容。
     InsertRegister,
+    /// 插入模式的 `Ctrl-G u`：之后的输入另起一个撤销单元。
+    InsertBreakUndo,
     /// 插入模式的 `Ctrl-O`：执行一条普通模式的命令之后回到插入模式。
     InsertNormal,
     /// 插入模式的 `Ctrl-E`：插入下一行同一显示列上的字符。
@@ -442,6 +444,8 @@ pub enum Action {
     RepeatSubstituteAll,
     /// `gd`：转到光标处名字的定义。
     Definition,
+    /// `grn`：重命名光标处的名字。
+    Rename,
     /// `g/`：在打开的目录中查找。
     SearchFiles,
     /// `gf`：打开光标处的路径。
@@ -468,7 +472,7 @@ pub enum Action {
     Later,
     /// `Q`：进入 Ex 模式。
     ExMode,
-    /// `K`：查询光标处的关键字。
+    /// `K`、`gh`：查询光标处的关键字。
     Keyword,
     /// `U`：撤销最近对一行的全部修改。
     UndoLine,

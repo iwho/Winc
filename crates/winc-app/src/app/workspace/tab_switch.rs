@@ -33,6 +33,13 @@ pub(crate) struct SwitchList {
     held: ModifiersState,
 }
 
+impl TabSwitch {
+    /// 返回各文档最近一次成为当前标签页的先后，最近的在前，其中可能有已关闭的文档。
+    pub(in crate::app) fn recent(&self) -> &[DocumentId] {
+        &self.recent
+    }
+}
+
 impl App {
     /// 当前标签页的最近使用顺序，最近使用的在前。
     pub(super) fn tab_access_order(&self) -> Vec<DocumentId> {
@@ -126,6 +133,7 @@ impl App {
             (false, _) => n - 1,
         };
         let held = self.pointer.modifiers - ModifiersState::SHIFT;
+        self.clear_tab_number_hints();
         self.tab_switch.list = Some(SwitchList {
             rows,
             selected,

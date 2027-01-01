@@ -5,14 +5,17 @@
 //! 提交发生在按键以外（离开窗口、点选候选词）时复位输入状态；按键中提交以后，带 `⌘` 或 `⌃` 的
 //! 按键仍作为快捷键派发。
 
+mod touch;
+
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use objc2::runtime::Bool;
 use ropey::Rope;
 use winc_core::Selection;
+use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, KeyEvent};
-use winit::keyboard::Key;
+use winit::keyboard::{Key, ModifiersState};
 
 use super::files::{ns_string, rust_string};
 use super::*;
@@ -44,9 +47,34 @@ pub struct InputContext {
     window: objc2::rc::Weak<AnyObject>,
     proxy: Option<WindowProxy>,
     editor: RefCell<Option<(Rope, Selection)>>,
+    /// 首次查询前只保存视图坐标，窗口跨屏移动后仍以查询时所在的屏幕为准。
+    initial_area: Cell<Option<CGRect>>,
+    use_native_area: Cell<bool>,
+    touches: RefCell<Vec<Retained<AnyObject>>>,
 }
 
 impl InputContext {
+    /// `winit` 设置候选框位置会同步取得 `AppKit` 输入上下文并通知它重新查询位置。
+    /// 首次查询由 `first_rect` 直接应答，避免首次绘制正文时就创建输入上下文。
+    /// 已经查询过、正在组字或未能安装钩子时，仍由 `winit` 通知位置变化。
+    pub fn defer_initial_area(
+        &self,
+        position: LogicalPosition<f64>,
+        size: LogicalSize<f64>,
+        idle_editor: bool,
+    ) -> bool {
+        if !idle_editor || self.use_native_area.get() {
+            self.use_native_area.set(true);
+            self.initial_area.set(None);
+            return false;
+        }
+        self.initial_area.set(Some(CGRect::new(
+            CGPoint::new(position.x, position.y),
+            CGSize::new(size.width, size.height),
+        )));
+        true
+    }
+
     /// 按事件更新，连续按键之间可能还没有重绘。
     pub fn update(&self, editor: Option<(&Rope, Selection)>) {
         let mut current = self.editor.borrow_mut();
@@ -63,29 +91,66 @@ impl InputContext {
 thread_local! {
     /// 内容视图地址对应的输入上下文，窗口关闭后自动失效。
     static WINDOWS: RefCell<Vec<(usize, Weak<InputContext>)>> = const { RefCell::new(Vec::new()) };
-    /// 当前按键中输入法直接提交、尚未用于按键事件的文字。
-    static INSERTED: RefCell<Option<String>> = const { RefCell::new(None) };
-    /// 正在处理的按键的修饰键标志；不在按键过程中时为 `None`。
-    static KEY_FLAGS: Cell<Option<usize>> = const { Cell::new(None) };
-    /// 当前按键中输入法是否提交了标记文本。
-    static COMMITTED: Cell<bool> = const { Cell::new(false) };
+    static KEY: RefCell<Option<KeyInput>> = const { RefCell::new(None) };
 }
 
-/// `NSEventModifierFlagControl` 与 `NSEventModifierFlagCommand`（`<AppKit/NSEvent.h>`）。
-const SHORTCUT_FLAGS: usize = 1 << 18 | 1 << 20;
+/// 一次 `keyDown:` 内输入法的处理结果。嵌套派发时各次按键分别保存。
+#[derive(Default)]
+struct KeyInput {
+    modifiers: ModifiersState,
+    inserted: String,
+    committed: bool,
+    command: bool,
+}
+
+impl KeyInput {
+    /// 按当前原生按键的修饰键状态派发，触控板拖选结束时修饰键事件可能尚未到达。
+    fn new(flags: usize) -> Self {
+        let mut modifiers = ModifiersState::empty();
+        for (bit, key) in [
+            (17, ModifiersState::SHIFT),
+            (18, ModifiersState::CONTROL),
+            (19, ModifiersState::ALT),
+            (20, ModifiersState::SUPER),
+        ] {
+            modifiers.set(key, flags & (1 << bit) != 0);
+        }
+        Self {
+            modifiers,
+            ..Self::default()
+        }
+    }
+
+    fn shortcut(&self) -> bool {
+        self.modifiers.control_key() || self.modifiers.super_key()
+    }
+}
 
 /// 在窗口接收按键之前接入内容视图的输入法消息。
 pub fn hook_text_input(window: &Window, proxy: Option<WindowProxy>) -> Option<Rc<InputContext>> {
-    Some(register(ns_view(window)?, ns_window(window)?, proxy))
+    let view = ns_view(window)?;
+    let context = register(view, ns_window(window)?, proxy);
+    if context.proxy.is_some() {
+        touch::enable(view);
+    }
+    Some(context)
 }
 
 fn register(view: &AnyObject, window: &AnyObject, proxy: Option<WindowProxy>) -> Rc<InputContext> {
     install(view.class());
+    // SAFETY: `look_up` 的参数依次为 self、_cmd 与 NSEvent，没有返回值，与编码一致。
+    unsafe {
+        let look_up = std::mem::transmute::<KeyDown, Imp>(look_up);
+        add_raw_method(view.class(), sel!(quickLookWithEvent:), look_up, c"v@:@");
+    }
     let view = std::ptr::from_ref(view) as usize;
     let context = Rc::new(InputContext {
         window: objc2::rc::Weak::new(window),
         proxy,
         editor: RefCell::default(),
+        initial_area: Cell::default(),
+        use_native_area: Cell::new(!matches!(ORIGINALS.get(), Some(Some(_)))),
+        touches: RefCell::default(),
     });
     WINDOWS.with_borrow_mut(|windows| {
         windows.retain(|(id, client)| *id != view && client.strong_count() != 0);
@@ -250,7 +315,20 @@ extern "C-unwind" fn first_rect(
     range: NSRange,
     actual: *mut NSRange,
 ) -> CGRect {
-    if let Some(_window) = client(this).and_then(|context| context.window.load()) {
+    if let Some(context) = client(this)
+        && let Some(window) = context.window.load()
+    {
+        context.use_native_area.set(true);
+        // 同一帧可能连续查询。下次更改位置、交给 winit 之前始终用最新的视图坐标。
+        if let Some(area) = context.initial_area.get() {
+            // SAFETY: 主线程调用。this 是内容视图，window 在转换期间保持存活。
+            // 与 winit 相同，先转到所属窗口坐标，再由窗口转换为屏幕坐标。
+            unsafe {
+                let rect: CGRect =
+                    msg_send![this, convertRect: area, toView: std::ptr::null::<AnyObject>()];
+                return msg_send![&*window, convertRectToScreen: rect];
+            }
+        }
         return (originals().first_rect)(this, cmd, range, actual);
     }
     // SAFETY: AppKit 传入的 actual 为空或可写。窗口已关闭，没有对应的文字范围。
@@ -265,6 +343,65 @@ extern "C-unwind" fn first_rect(
     CGRect::ZERO
 }
 
+/// 实现 `- quickLookWithEvent:`：由应用查找指针处的词。默认实现经 `characterIndexForPoint:` 定位，
+/// `winit` 对它总是返回 0，查到的是文档开头的词。
+extern "C-unwind" fn look_up(this: *mut AnyObject, _: Sel, _: *mut AnyObject) {
+    if let Some(client) = client(this)
+        && let Some(proxy) = &client.proxy
+    {
+        let _ = proxy.send_event(UserEvent::LookUp);
+    }
+}
+
+/// 返回 `text` 中第 `at` 个字符所在的词的字符范围，由系统按语言分词。只有 ASCII 字符时返回
+/// `None`。
+pub fn system_word_at(text: &str, at: usize) -> Option<std::ops::Range<usize>> {
+    if text.is_ascii() {
+        return None;
+    }
+    let string = ns_string(text)?;
+    let index: usize = text.chars().take(at).map(char::len_utf16).sum();
+    // SAFETY: 主线程调用公开的 AppKit 方法，参数和返回类型与声明一致，`index` 小于文字的长度。
+    let range: NSRange = unsafe {
+        let words: objc2::rc::Allocated<AnyObject> = msg_send![class!(NSAttributedString), alloc];
+        let words: Retained<AnyObject> = msg_send![words, initWithString: &*string];
+        msg_send![&*words, doubleClickAtIndex: index]
+    };
+    let chars_before = |end: usize| {
+        let mut units = 0;
+        text.chars()
+            .take_while(|c| {
+                units += c.len_utf16();
+                units <= end
+            })
+            .count()
+    };
+    Some(chars_before(range.location)..chars_before(range.location + range.length))
+}
+
+/// 在窗口中显示 `text` 的系统释义浮窗：`x`、`y` 是文字起点与基线（AppKit 点），`size` 是字号。
+pub fn show_definition(window: &Window, text: &str, (x, y): (f32, f32), size: f32) {
+    let (Some(view), Some(text), Some(key)) =
+        (ns_view(window), ns_string(text), ns_string("NSFont"))
+    else {
+        return;
+    };
+    // SAFETY: 主线程调用，均为公开的 AppKit 方法，参数类型与声明一致；字体判空后再使用。
+    // 内容视图的坐标以左上角为原点，与界面一致。
+    unsafe {
+        let font: *mut AnyObject =
+            msg_send![class!(NSFont), userFixedPitchFontOfSize: f64::from(size)];
+        let Some(font) = font.as_ref() else { return };
+        let attributes: *mut AnyObject =
+            msg_send![class!(NSDictionary), dictionaryWithObject: font, forKey: &*key];
+        let string: objc2::rc::Allocated<AnyObject> = msg_send![class!(NSAttributedString), alloc];
+        let string: Retained<AnyObject> =
+            msg_send![string, initWithString: &*text, attributes: attributes];
+        let point = CGPoint::new(x.into(), y.into());
+        let () = msg_send![view, showDefinitionForAttributedString: &*string, atPoint: point];
+    }
+}
+
 /// 实现 `- keyDown:`：记录按键的修饰键，再调用原实现。
 extern "C-unwind" fn key_down(this: *mut AnyObject, cmd: Sel, event: *mut AnyObject) {
     // SAFETY: `AppKit` 在主线程调用本方法，`event` 是有效的 NSEvent 或空指针，判空后再使用。
@@ -274,10 +411,24 @@ extern "C-unwind" fn key_down(this: *mut AnyObject, cmd: Sel, event: *mut AnyObj
             flags
         })
     };
-    let outer = (KEY_FLAGS.replace(Some(flags)), COMMITTED.replace(false));
+    let outer = KEY.replace(Some(KeyInput::new(flags)));
     (originals().key_down)(this, cmd, event);
-    KEY_FLAGS.set(outer.0);
-    COMMITTED.set(outer.1);
+    // 组字结束后同一按键还可能直接插入标点，此时 winit 不一定派发键盘事件。
+    if let Some(key) = KEY.replace(outer)
+        && !key.inserted.is_empty()
+        && !key.shortcut()
+        && !key.command
+    {
+        send_text(this, key.inserted);
+    }
+}
+
+fn send_text(view: *mut AnyObject, text: String) {
+    if let Some(client) = client(view)
+        && let Some(proxy) = &client.proxy
+    {
+        let _ = proxy.send_event(UserEvent::NativeText(text));
+    }
 }
 
 /// 实现 `- insertText:replacementRange:`。
@@ -304,26 +455,25 @@ extern "C-unwind" fn insert_text(
         });
         (marked.as_bool(), string)
     };
-    let in_key = KEY_FLAGS.get().is_some();
-    if !marked && in_key {
-        INSERTED.with_borrow_mut(|slot| *slot = string.clone());
-    }
     (originals().insert_text)(this, cmd, text, range);
     let Some(text) = string.filter(|text| !text.is_empty() && !text.starts_with(char::is_control))
     else {
         return;
     };
-    // 字符面板在按键过程外插入未标记的文字，原实现不会为这类文字派发提交事件。
-    if !marked
-        && !in_key
-        && let Some(client) = client(this)
-        && let Some(proxy) = &client.proxy
-    {
-        let _ = proxy.send_event(UserEvent::NativeText(text));
+    if KEY.with_borrow_mut(|slot| {
+        let Some(key) = slot else { return false };
+        if marked {
+            key.committed = true;
+        } else {
+            key.inserted.push_str(&text);
+        }
+        true
+    }) {
+        return;
     }
-    if marked && in_key {
-        COMMITTED.set(true);
-    } else if marked {
+    if !marked {
+        send_text(this, text);
+    } else {
         // SAFETY: `this` 是有效的内容视图，`unmarkText` 是 `NSTextInputClient` 的方法。
         unsafe {
             let _: () = msg_send![this, unmarkText];
@@ -335,10 +485,12 @@ extern "C-unwind" fn insert_text(
 ///
 /// 同一次按键中刚提交标记文本、按键带 `⌘` 或 `⌃` 时，先复位输入状态，使按键作为快捷键派发。
 extern "C-unwind" fn do_command(this: *mut AnyObject, cmd: Sel, selector: Sel) {
-    let shortcut = KEY_FLAGS
-        .get()
-        .is_some_and(|flags| flags & SHORTCUT_FLAGS != 0);
-    if shortcut && COMMITTED.replace(false) {
+    if KEY.with_borrow_mut(|slot| {
+        slot.as_mut().is_some_and(|key| {
+            key.command = true;
+            key.shortcut() && std::mem::take(&mut key.committed)
+        })
+    }) {
         // SAFETY: `this` 是有效的内容视图，`unmarkText` 是 `NSTextInputClient` 的方法。
         unsafe {
             let _: () = msg_send![this, unmarkText];
@@ -347,25 +499,32 @@ extern "C-unwind" fn do_command(this: *mut AnyObject, cmd: Sel, selector: Sel) {
     (originals().do_command)(this, cmd, selector);
 }
 
-/// 返回以输入法直接提交的文字替换后的按键事件 `event`。
-///
-/// 按下的键产生文字且与输入法提交的文字不同时，`text` 和 `logical_key` 替换为提交的文字；其他
-/// 情况原样返回。每次按下都取出保存的文字，不保留到下一次按键。
-pub fn with_inserted_text(mut event: KeyEvent) -> KeyEvent {
-    if event.state != ElementState::Pressed {
-        return event;
-    }
-    let inserted = INSERTED.with_borrow_mut(Option::take);
-    if let Some(inserted) = inserted
-        && let Some(text) = &event.text
-        && text.as_str() != inserted
-        && !inserted.chars().any(char::is_control)
-    {
-        let text = winit::keyboard::SmolStr::new(inserted);
-        event.logical_key = Key::Character(text.clone());
-        event.text = Some(text);
-    }
-    event
+/// 返回当前原生按键的修饰键及输入法处理后的事件。组字提交后即使输入法清空标记，
+/// 同一次按键的普通字符也不能再次插入。命令和快捷键仍交给应用。
+pub fn with_inserted_text(mut event: KeyEvent) -> Option<(KeyEvent, Option<ModifiersState>)> {
+    KEY.with_borrow_mut(|slot| {
+        let Some(key) = slot
+            .as_mut()
+            .filter(|_| event.state == ElementState::Pressed)
+        else {
+            return Some((event, None));
+        };
+        if !key.command && !key.shortcut() {
+            if key.inserted.is_empty() && key.committed {
+                return None;
+            }
+            if !key.inserted.is_empty()
+                && !key.inserted.chars().any(char::is_control)
+                && event.text.as_deref() != Some(&key.inserted)
+            {
+                let text = winit::keyboard::SmolStr::new(&key.inserted);
+                event.logical_key = Key::Character(text.clone());
+                event.text = Some(text);
+            }
+        }
+        key.inserted.clear();
+        Some((event, Some(key.modifiers)))
+    })
 }
 
 #[cfg(test)]

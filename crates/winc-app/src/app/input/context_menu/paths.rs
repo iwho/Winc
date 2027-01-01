@@ -1,8 +1,39 @@
 //! 对文件和目录的操作：复制路径与引用、在目录中查找、改名、删除。菜单、快捷键和文件树共用。
 
+use winc_core::{Lines, Selection};
+use winc_editor::diff_view::{DiffView, LEFT, RIGHT};
 use winc_i18n::t;
 
 use super::*;
+
+/// 返回文档 `doc` 的路径，以及选区的第一行和最后一行。文档没有路径时返回 `None`。
+fn document_reference(
+    doc: &winc_editor::Document,
+    selection: Selection,
+) -> Option<(PathBuf, (usize, usize))> {
+    Some((
+        doc.path.clone()?,
+        selected_lines(doc.text(), (selection.anchor, selection.head)),
+    ))
+}
+
+/// 返回选区 `(a, b)` 的第一行和最后一行，选区停在下一行行首时不算那一行。
+fn selected_lines(text: &impl Lines, (a, b): (usize, usize)) -> (usize, usize) {
+    let (start, end) = (a.min(b), a.max(b));
+    let (first, last) = (text.line_of(start), text.line_of(end));
+    if last > first && text.line_start(last) == end {
+        (first, last - 1)
+    } else {
+        (first, last)
+    }
+}
+
+/// 混选不同来源的路径时，只要有一项无法恢复就必须提醒。
+fn has_unrecoverable(paths: &[PathBuf]) -> bool {
+    paths
+        .iter()
+        .any(|path| crate::system::has_no_trash(path, cfg!(windows)))
+}
 
 impl App {
     /// Git 模块开着、`path` 在某个已知仓库里（见 [`App::repo_of`]），不一定是当前仓库。
@@ -34,18 +65,9 @@ impl App {
             Setting::CopyPathSeparator
         });
         let lines: Vec<String> = if relative {
-            paths
-                .iter()
-                .filter_map(|p| {
-                    let path = self.relative_path(p)?;
-                    // 默认的分隔符下，WSL 发行版中的路径与发行版内的写法一致，用 `/`。
-                    let wsl = separator == winc_config::PathSeparator::Auto
-                        && winc_editor::wsl::locate_here(p).is_some();
-                    Some(if wsl { path.replace('\\', "/") } else { path })
-                })
-                .collect()
+            paths.iter().filter_map(|p| self.relative_path(p)).collect()
         } else {
-            paths.iter().map(|p| path_to_copy(p)).collect()
+            paths.iter().map(|p| winc_backend::host_text(p)).collect()
         };
         let lines = lines.iter().map(|line| separator.apply(line)).collect();
         let notice = if relative {
@@ -70,69 +92,144 @@ impl App {
             return;
         }
 
-        self.set_clipboard(lines.join("\n"), false);
-        self.flash(notice);
+        if self.try_copy_text(lines.join("\n")) {
+            self.flash(notice);
+        }
+    }
+
+    /// 返回当前活动文档（含差异视图）对应的文件路径和 0-based 行范围 `(first, last)`。
+    pub(in crate::app) fn active_file_reference(&self) -> Option<(PathBuf, (usize, usize))> {
+        let doc = self.editor.active()?;
+        match doc.diff.as_deref() {
+            Some(view) => self.diff_reference(view),
+            None => document_reference(doc, doc.selection),
+        }
+    }
+
+    /// 返回代码引用使用的路径：位于工作区文件夹内且非绝对路径时使用 `Workspace::labelled_path`
+    /// （根目录保持相对路径，附加目录带上唯一前缀），否则使用完整主机路径；并应用对应的分隔符设置。
+    fn reference_path(&self, path: &Path, absolute: bool) -> String {
+        let workspace = (!absolute)
+            .then_some(self.editor.workspace.as_ref())
+            .flatten()
+            .filter(|ws| ws.folder_of(path).is_some());
+        let (raw, setting) = match workspace {
+            Some(ws) => (ws.labelled_path(path), Setting::CopyRelativePathSeparator),
+            None => (winc_backend::host_text(path), Setting::CopyPathSeparator),
+        };
+        self.path_separator_of(setting).apply(&raw)
     }
 
     /// 复制代码引用：路径加行号，如 `src/app.rs:12`；选了几行时是 `src/app.rs:12-18`，选区停在
     /// 下一行行首时不算那一行。
     ///
-    /// `absolute` 为 `true`（`⌘L`）时用完整路径，否则用相对于已打开目录的路径，文件不在目录里时
-    /// 仍用完整路径。
+    /// `absolute` 为 `true`（`⌘L`）时用完整路径，否则在多目录窗口中附加目录的文件带上目录前缀，
+    /// 根目录保持相对路径，文件不在任何目录里时仍用完整路径。
     pub(in crate::app) fn copy_reference(&mut self, absolute: bool) {
-        let Some(doc) = self.editor.active() else {
+        if (self.in_combined_current(|app| app.copy_reference(absolute))).is_some() {
             return;
+        }
+        if self.markdown_focused() && self.editor.active().is_some_and(|doc| doc.path.is_some()) {
+            // 转换得到的预览和已过期的排版没有可用的位置，不回退到源码窗格上次的选区。
+            if let Some(selection) = self.markdown_reference_selection(None) {
+                self.copy_reference_from(absolute, Some(selection));
+            }
+        } else {
+            self.copy_reference_from(absolute, None);
+        }
+    }
+
+    /// 预览提供映射到源码的选区，其余视图使用自身的选区。
+    pub(super) fn copy_reference_from(&mut self, absolute: bool, selection: Option<Selection>) {
+        let reference = match selection {
+            Some(s) => self
+                .editor
+                .active()
+                .and_then(|doc| document_reference(doc, s)),
+            None => self.active_file_reference(),
         };
-        let Some(path) = doc.path.clone() else {
+        let Some((path, (first, last))) = reference else {
             self.flash(t!("menu-copy-reference-unsaved"));
             return;
         };
-        let text = doc.text();
-        let s = doc.selection;
-        let (start, end) = (s.anchor.min(s.head), s.anchor.max(s.head));
-        let first = text.line_of(start);
-        let mut last = text.line_of(end);
-        if last > first && text.line_start(last) == end {
-            last -= 1;
-        }
-        let path = (!absolute)
-            .then(|| self.relative_path(&path))
-            .flatten()
-            .unwrap_or_else(|| path_to_copy(&path));
+        let path = self.reference_path(&path, absolute);
         let reference = if last > first {
             format!("{path}:{}-{}", first + 1, last + 1)
         } else {
             format!("{path}:{}", first + 1)
         };
-        self.flash(t!("menu-copied-reference", reference = reference.as_str()));
-        self.set_clipboard(reference, false);
+        let notice = t!("menu-copied-reference", reference = reference.as_str());
+        if self.try_copy_text(reference) {
+            self.flash(notice);
+        }
+    }
+
+    /// 返回差异 `view` 中的选区对应的文件，以及第一行和最后一行。
+    ///
+    /// 左侧是 Git 中的旧版本时，行号换算为右侧对应的行，与引用的文件一致。尚未放置光标时取右侧
+    /// 第一行。
+    fn diff_reference(&self, view: &DiffView) -> Option<(PathBuf, (usize, usize))> {
+        if let Some(source) = self.diff_editing_doc(view) {
+            return document_reference(source, source.selection);
+        }
+        let (side, range) = (view.read_selection).map_or((RIGHT, (0, 0)), |s| (s.side, s.range));
+        let lines = selected_lines(&view.side(side).text, range);
+        if let Some(path) = view.editable_path(side) {
+            return Some((path.to_path_buf(), lines));
+        }
+        let path = view.file_path()?.to_path_buf();
+        Some(if side == LEFT {
+            (path, (view.new_line_of(lines.0), view.new_line_of(lines.1)))
+        } else {
+            (path, lines)
+        })
     }
 
     /// 让全局搜索只搜索 `path` 所在的目录（`path` 是文件时取该文件所在的目录）。
     ///
-    /// 把「包含」填成 `./相对路径`，并展开过滤条件。Windows 上路径中的 `\` 换成 `/`：规则按 glob
-    /// 解析，各系统上填入的写法相同。
+    /// 单目录使用 `./相对路径`。多目录必须带上所在根目录，包括在根目录本身上发起的搜索。
     pub(in crate::app) fn find_in_folder(&mut self, path: &Path) {
         let dir = self.folder_of(path);
         if self.search_style() == winc_config::SearchStyle::Dialog {
             self.open_search_dialog_in_dir(dir);
             return;
         }
-        let include = self
-            .relative_path(&dir)
-            .map(|relative| match cfg!(windows) {
-                true => format!("./{}", relative.replace('\\', "/")),
-                false => format!("./{relative}"),
-            })
-            .unwrap_or_default();
+        let mask_root = if self.has_extra_folders() {
+            let Some(root) = self
+                .editor
+                .workspace
+                .as_ref()
+                .and_then(|ws| ws.folder_of(&dir))
+            else {
+                return;
+            };
+            Some(root.to_owned())
+        } else {
+            None
+        };
+        let include = if mask_root.is_some() {
+            winc_editor::ProjectSearch::folder_mask(&dir)
+        } else {
+            self.relative_path(&dir)
+                .map(|relative| {
+                    winc_editor::ProjectSearch::folder_mask(&Path::new(".").join(relative))
+                })
+                .unwrap_or_default()
+        };
 
+        self.panels.global.engine.mask_root = mask_root;
         if include != self.panels.global.include.text() {
             self.panels.global.include.set_text(&include);
         }
+        self.panels.global.mask_off &= include.is_empty();
         self.panels.global.details_open |= !include.is_empty();
+        self.remember_session();
+        // 打开面板时，若选中的文字覆盖了查询，面板已用新掩码启动过搜索。
+        let version = self.panels.global.engine.version();
         self.open_global_search(false);
-
-        if !self.panels.global.query.text().is_empty() {
+        if self.panels.global.engine.version() == version
+            && !self.panels.global.query.text().is_empty()
+        {
             self.global_changed(true);
         }
     }
@@ -214,12 +311,12 @@ impl App {
         &mut self,
         mut entry: NameInput,
         path: &Path,
-        renamed: std::io::Result<PathBuf>,
+        renamed: std::io::Result<winc_backend::fs::Destination>,
     ) {
         match renamed {
             Ok(target) => {
                 self.renamed_on_disk(path, &target);
-                if self.name_input_holds_focus() {
+                if self.name_input_resumable() {
                     self.set_focus(Focus::Tree);
                 }
                 if let Some(index) = self.editor.workspace.as_ref().and_then(|w| w.selected) {
@@ -227,7 +324,7 @@ impl App {
                 }
             }
             // 焦点已移到别处：放弃这次输入，只提示原因。
-            Err(e) if !self.name_input_holds_focus() => self.flash(e.to_string()),
+            Err(e) if !self.name_input_resumable() => self.flash(e.to_string()),
             Err(e) => {
                 entry.error = Some(e.to_string());
                 self.panels.name_input = Some(entry);
@@ -240,18 +337,29 @@ impl App {
     }
 
     /// 磁盘上的 `path` 已改名为 `target`：文件树和已打开的文档换成新路径。
-    pub(in crate::app) fn renamed_on_disk(&mut self, path: &Path, target: &Path) {
+    pub(in crate::app) fn renamed_on_disk(
+        &mut self,
+        path: &Path,
+        destination: &winc_backend::fs::Destination,
+    ) {
+        let target = destination.path.as_path();
         if target != path
             && let Some(ws) = &mut self.editor.workspace
         {
             ws.relocated(path, target);
         }
-        self.paths_moved(path, target);
+        self.paths_moved(path, destination);
     }
 
-    /// 删除前先确认（[`App::show_confirm`]），确认后移到废纸篓。
-    pub(in crate::app) fn ask_delete(&mut self, path: &Path) {
-        self.ask_delete_all(vec![path.to_path_buf()], false);
+    /// 只删除工作区里的项目。附加目录可能经过符号链接，还要保护它的各级上级目录。
+    pub(in crate::app) fn can_delete_entry(&self, path: &Path) -> bool {
+        self.editor.workspace.as_ref().is_some_and(|workspace| {
+            workspace.folder_of(path).is_some()
+                && !path
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+                && !workspace.folders().any(|root| root.starts_with(path))
+        })
     }
 
     /// 一次删除 `paths` 里的各项（文件树里多选时）；`permanent` 时不经废纸篓，确认时说明无法恢复。
@@ -261,35 +369,52 @@ impl App {
         if self.agent_guard_blocks() {
             return;
         }
-        let Some(workspace) = &self.editor.workspace else {
+        // 删除完成后文件树会选中下一行，长按不能继续删除新的选中项。
+        if self.input.repeating_key {
             return;
-        };
-        paths.retain(|path| (workspace.folder_of(path)).is_some_and(|folder| folder != path));
+        }
+        if self.editor.workspace.is_none() {
+            return;
+        }
+        paths.retain(|path| self.can_delete_entry(path));
         if paths.is_empty() {
             return;
         }
 
-        // 远端主机上和 WSL 发行版中的文件同样不经过废纸篓。
-        let permanent = permanent || crate::system::has_no_trash(&paths[0], cfg!(windows));
-        if self.window.handle.is_some() {
-            let (message, detail, button) = self.delete_prompt(&paths, permanent);
-            self.show_confirm(&message, &detail, &button, move |ok| {
-                ok.then(|| UserEvent::Delete(paths.clone(), permanent))
-            });
+        // 远端和 WSL 路径不经过废纸篓。混选时同样警示，但本机文件仍交给废纸篓。
+        let unrecoverable = permanent || has_unrecoverable(&paths);
+        if !unrecoverable && self.focus == Focus::Tree && self.config.confirm_delete == Some(false)
+        {
+            self.delete_entries(paths, false);
             return;
         }
 
-        // 没有窗口（测试中）时直接删除。
-        self.delete_entries(&paths, permanent);
+        let message = self.delete_prompt(&paths, unrecoverable);
+        let (detail, action) = if unrecoverable {
+            (
+                t!("common-delete-confirm-detail"),
+                AlertButton::destructive(t!("common-delete-button")),
+            )
+        } else {
+            (
+                t!("common-trash-confirm-detail"),
+                AlertButton::new(t!("common-trash-move")),
+            )
+        };
+        // 在应用内处理回车，避免按住回车选择菜单项时顺带确认删除。
+        self.show_in_app_alert(
+            &message,
+            detail,
+            vec![action, AlertButton::cancel(t!("common-cancel"))],
+            None,
+            false,
+            move |i, _| (i == 0).then(|| UserEvent::Delete(paths.clone(), permanent)),
+        );
     }
 
-    /// 返回删除 `paths` 前确认框的问题、说明和按钮；`permanent` 时说明无法恢复。
-    pub(in crate::app) fn delete_prompt(
-        &self,
-        paths: &[PathBuf],
-        permanent: bool,
-    ) -> (String, String, String) {
-        let message = match paths {
+    /// 删除前说明对象和是否可恢复，远端路径的类型取自文件树。
+    fn delete_prompt(&self, paths: &[PathBuf], permanent: bool) -> String {
+        match paths {
             [path] => {
                 let name = winc_editor::display_name(path);
                 // 类别取自文件树：远端的路径不能在界面线程上查询。
@@ -303,24 +428,15 @@ impl App {
             }
             many if permanent => t!("common-delete-confirm-items", count = many.len()),
             many => t!("common-trash-confirm-items", count = many.len()),
-        };
-        let (detail, button) = if permanent {
-            (
-                t!("common-delete-confirm-detail"),
-                t!("common-delete-button"),
-            )
-        } else {
-            (t!("common-trash-confirm-detail"), t!("common-trash-move"))
-        };
-        (message, detail.to_string(), button.to_string())
+        }
     }
 
     /// 把 `paths` 里的各项删除：`permanent` 时直接删除，否则移到废纸篓（远端的路径总是直接
     /// 删除）。
     ///
-    /// 其中文件对应的标签：没有修改的关闭，有修改的保留，内容仍在，保存时会重新创建文件。
-    /// 某一项删除失败时提示原因，其余各项仍然删除。
-    pub(in crate::app) fn delete_entries(&mut self, paths: &[PathBuf], permanent: bool) {
+    /// 删除在后台线程上执行。其中文件对应的标签：没有修改的关闭，有修改的保留，内容仍在，保存时
+    /// 会重新创建文件。某一项删除失败时提示原因，其余各项仍然删除。
+    pub(in crate::app) fn delete_entries(&mut self, mut paths: Vec<PathBuf>, permanent: bool) {
         if self.agent_guard_blocks() {
             return;
         }
@@ -328,21 +444,42 @@ impl App {
         if !paths.iter().any(|path| winc_backend::is_remote(path)) {
             self.wait_for_saves();
         }
-        let Some(first) = paths.first().cloned() else {
-            return;
-        };
-        let (trash, paths) = (self.trash, paths.to_vec());
+        let changes = Some(paths.clone());
+        let trash = self.trash;
         let delete = move || {
+            // 先排队的删除已经删掉的路径不再删除，也不算失败。
+            paths.retain(|path| !crate::system::is_gone(path));
             if !permanent {
                 return crate::system::trash_many(paths, trash).into_iter().unzip();
             }
-            let results: Vec<std::io::Result<()>> =
-                paths.iter().map(winc_backend::fs::remove_all).collect();
-            (paths, results)
+            crate::system::remove_many(paths).into_iter().unzip()
         };
-        self.file_work(&first, delete, move |app, (paths, results)| {
+        self.file_work_in_background(changes, delete, move |app, (paths, results)| {
             app.entries_deleted(paths, results, permanent);
         });
+    }
+
+    /// 提示删除失败的各项 `failed`：只有一项时提示 `one` 以名称和原因给出的说明，多项时合为
+    /// 一条，举出第一项。
+    pub(in crate::app) fn notify_delete_failed(
+        &mut self,
+        failed: &[(PathBuf, std::io::Error)],
+        one: impl FnOnce(String, String) -> String,
+    ) {
+        let Some((path, e)) = failed.first() else {
+            return;
+        };
+        let (name, error) = (winc_editor::display_name(path).into_owned(), e.to_string());
+        let message = match failed.len() {
+            1 => one(name, error),
+            count => t!(
+                "common-trash-delete-failed-many",
+                count = count,
+                name = name,
+                error = error
+            ),
+        };
+        self.notify(NoticeKind::Error, message);
     }
 
     /// 删除完成：关闭对应的标签，更新文件树并提示；`results` 是 `paths` 中各项的结果，
@@ -353,29 +490,22 @@ impl App {
         results: Vec<std::io::Result<()>>,
         permanent: bool,
     ) {
-        let mut deleted = Vec::new();
+        let (mut deleted, mut failed) = (Vec::new(), Vec::new());
         for (path, result) in paths.into_iter().zip(results) {
             match result {
                 Ok(()) => deleted.push(path),
-                Err(e) => {
-                    let name = winc_editor::display_name(&path);
-                    let error = e.to_string();
-                    self.notify(
-                        NoticeKind::Error,
-                        t!("common-trash-delete-failed", name = name, error = error),
-                    );
-                }
+                Err(e) => failed.push((path, e)),
             }
         }
+        self.notify_delete_failed(&failed, |name, error| {
+            t!("common-trash-delete-failed", name = name, error = error)
+        });
         if deleted.is_empty() {
             return;
         }
 
-        let in_deleted = |d: &winc_editor::Document| {
-            d.path
-                .as_ref()
-                .is_some_and(|p| deleted.iter().any(|q| p.starts_with(q)))
-        };
+        let removed = |path: &Path| deleted.iter().any(|p| path.starts_with(p));
+        let in_deleted = |d: &winc_editor::Document| d.path.as_deref().is_some_and(removed);
         let ids: Vec<DocumentId> = self
             .editor
             .documents
@@ -384,6 +514,7 @@ impl App {
             .map(|d| d.id)
             .collect();
         self.close_documents(&ids);
+        self.close_deleted_pages(&deleted);
         // 有未保存修改的已打开文件未随删除关闭：立刻标记磁盘已删除，标签栏显示删除线。
         for doc in &mut self.editor.documents {
             if in_deleted(doc) {
@@ -391,22 +522,32 @@ impl App {
             }
         }
 
-        // 选中原位置上的下一行，便于继续用 `⌘⌫` 连续删除。
-        if let Some(ws) = &self.editor.workspace {
-            let was = ws.rows().iter().position(|e| {
-                deleted.contains(&e.path) || e.chain().iter().any(|p| deleted.contains(p))
-            });
+        if let Some(ws) = &mut self.editor.workspace {
+            // 先取消已删除的选中项，避免刷新时选中其上级目录。期间另选了目标就保留新选区。
+            let was = if ws.current_path().is_some_and(removed) {
+                ws.select(None);
+                let gone: std::collections::HashSet<_> = deleted.iter().collect();
+                ws.rows().iter().position(|e| {
+                    gone.contains(&e.path) || e.chain().iter().any(|p| gone.contains(p))
+                })
+            } else {
+                None
+            };
             self.rescan_tree(move |app| {
-                if let Some(ws) = &mut app.editor.workspace {
-                    let count = ws.rows().len();
-                    ws.select(was.filter(|_| count > 0).map(|i| i.min(count - 1)));
+                if let Some(i) = was
+                    && let Some(ws) = &mut app.editor.workspace
+                    && ws.selected.is_none()
+                    && !ws.rows().is_empty()
+                {
+                    ws.select(Some(i.min(ws.rows().len() - 1)));
+                    app.panels.tree.motion = None;
                 }
-                app.panels.tree.motion = None;
                 app.clamp_tree_scroll();
                 app.request_redraw();
             });
         }
 
+        let permanent = permanent || has_unrecoverable(&deleted);
         let message = match deleted.as_slice() {
             [path] if permanent => t!(
                 "common-deleted-item",
@@ -420,11 +561,47 @@ impl App {
             many => t!("common-trash-moved-items", count = many.len()),
         };
         self.forget_recent(&deleted);
+        self.result_paths_changed(&deleted, true);
         self.picker_touched(deleted);
-        self.files_changed_under_results();
         self.flash(message);
         self.relayout();
         self.request_redraw();
+    }
+
+    /// 文件树里选中的文件（不含目录），按显示顺序。
+    pub(in crate::app) fn tree_selected_files(&self) -> Vec<PathBuf> {
+        let Some(ws) = self.editor.workspace.as_ref() else {
+            return Vec::new();
+        };
+        ws.rows()
+            .iter()
+            .enumerate()
+            .filter(|&(i, e)| e.kind == EntryKind::File && ws.is_selected(i))
+            .map(|(_, e)| e.path.clone())
+            .collect()
+    }
+
+    /// 在编辑区打开文件树里选中的各个文件（目录跳过），最后一个成为当前标签；焦点留在文件树。
+    pub(in crate::app) fn open_tree_selection(&mut self) {
+        let selection = self.editor.workspace.as_ref().map(|w| w.selection());
+        let files = self.tree_selected_files();
+        for path in &files {
+            self.editor.choose_spelling(path);
+            self.open_path(path);
+        }
+        if files.is_empty() {
+            return;
+        }
+        // 打开时文件树会跟着定位到当前文件，选区随之收成一行；打开完再选回去。
+        if let (Some(ws), Some(selection)) = (&mut self.editor.workspace, selection) {
+            ws.select_paths(&selection);
+        }
+        if self.shell.is_some() {
+            self.notify_shell_file_opened(crate::shell::ShellFileOpenSource::Tools);
+            self.set_focus(Focus::Editor);
+        } else {
+            self.set_focus(Focus::Tree);
+        }
     }
 
     /// 返回文件树里选中的各项（去掉上级目录也选中了的，见 `Workspace::selection_roots`）；没有
@@ -461,11 +638,55 @@ impl App {
     }
 }
 
-/// 返回复制路径时给出的文字：WSL 发行版中的路径给出发行版内的写法（`/home/…`），拿到那个
-/// 发行版的终端里可以直接使用；其余路径照所在系统的写法。
-fn path_to_copy(path: &Path) -> String {
-    match winc_editor::wsl::locate_here(path) {
-        Some(place) => place.path,
-        None => winc_backend::native_lossy(path).into_owned(),
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winc_config::PathSeparator;
+
+    #[test]
+    fn copy_reference_prefixes_extra_folders_and_respects_separator() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = winc_config::files::canonicalize(dir.path()).unwrap();
+        let app_root = base.join("app");
+        let lib_root = base.join("lib");
+        let outside = base.join("outside.rs");
+        std::fs::create_dir_all(app_root.join("src")).unwrap();
+        std::fs::create_dir_all(lib_root.join("src")).unwrap();
+        let app_file = app_root.join("src/lib.rs");
+        let lib_file = lib_root.join("src/lib.rs");
+        for file in [&app_file, &lib_file, &outside] {
+            std::fs::write(file, "line1\nline2\nline3\n").unwrap();
+        }
+
+        let mut app = App::for_test(Editor::default(), Config::default());
+        app.open_folder(&app_root);
+        app.editor
+            .workspace
+            .as_mut()
+            .unwrap()
+            .add_folder(&lib_root)
+            .unwrap();
+
+        let copy_at = |app: &mut App, path: &Path, start_line: usize, end_line: usize| {
+            app.open_path(path);
+            let doc = app.editor.active_mut().unwrap();
+            let text = doc.text();
+            let a = text.line_start(start_line);
+            let b = text.line_start(end_line);
+            doc.selection = Selection::new(a, b);
+            app.copy_reference(false);
+            app.clipboard.copied.clone().unwrap()
+        };
+
+        assert_eq!(copy_at(&mut app, &app_file, 1, 1), "src/lib.rs:2");
+        assert_eq!(copy_at(&mut app, &app_file, 1, 3), "src/lib.rs:2-3");
+        assert_eq!(copy_at(&mut app, &lib_file, 1, 1), "lib/src/lib.rs:2");
+        assert_eq!(
+            copy_at(&mut app, &outside, 1, 1),
+            format!("{}:2", winc_backend::host_text(&outside))
+        );
+
+        app.config.copy_relative_path_separator = Some(PathSeparator::Backslash);
+        assert_eq!(copy_at(&mut app, &lib_file, 1, 1), r"lib\src\lib.rs:2");
     }
 }

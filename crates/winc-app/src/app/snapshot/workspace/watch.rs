@@ -99,6 +99,23 @@ fn outside_changes_reach_the_tree_the_index_and_open_files() {
 }
 
 #[test]
+fn moving_a_parent_folder_marks_the_open_file_deleted_without_losing_edits() {
+    let dir = search_folder("watch-moved-folder");
+    let mut app = app_with(&dir, false);
+    app.open_path(&dir.join("src/main.rs"));
+    app.run(Command::Insert("// draft\n".into()));
+    let draft = app.editor.active().unwrap().text().rope().unwrap().clone();
+
+    std::fs::rename(dir.join("src"), dir.join("old-src")).unwrap();
+    app.apply_changes(changes(&dir, &["src", "old-src"]));
+
+    let doc = app.editor.active().unwrap();
+    assert!(doc.is_deleted_on_disk());
+    assert_eq!(doc.text().rope().unwrap(), &draft);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn no_save_path_overwrites_a_conflict() {
     let dir = sample_folder("watch-no-overwrite");
     let dir = winc_config::files::canonicalize(&dir).unwrap();
@@ -174,6 +191,29 @@ fn background_rereads_keep_only_the_latest_and_skip_edited_documents() {
     app.poll_rereads();
     assert!(text(&app).starts_with("mine fn second"));
     assert_eq!(app.active_conflict().as_deref(), Some("short.rs"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn keeping_mine_drops_a_disk_version_still_being_read() {
+    let dir = sample_folder("watch-keep-mine");
+    let dir = winc_config::files::canonicalize(&dir).unwrap();
+    let mut app = app_with(&dir, false);
+    app.open_path(&dir.join("short.rs"));
+    let index = app.editor.active.unwrap();
+    let id = app.editor.documents[index].id;
+    app.run(Command::Insert("mine ".into()));
+
+    let ticket = app.disk.rereads.reencodes.issue(id);
+    let take = app.editor.documents[index].begin_take_disk_version();
+    let taken = DiskBack::Taken(take.unwrap().read());
+    app.resolve_conflict(crate::app::ConflictAction::KeepMine);
+    let sender = app.disk.rereads.results.0.clone();
+    sender.send((id, ticket, taken)).unwrap();
+    app.poll_rereads();
+    let text = app.editor.documents[index].text().rope().unwrap();
+    assert!(text.to_string().starts_with("mine "));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

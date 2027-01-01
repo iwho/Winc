@@ -8,7 +8,12 @@ impl Setting {
     pub fn is_text_field(self) -> bool {
         matches!(
             self,
-            Setting::GitPath
+            Setting::EditorFontFeatures
+                | Setting::TerminalFontFeatures
+                | Setting::ExternalTerminal
+                | Setting::GitWorktreeRoot
+                | Setting::VimLeader
+                | Setting::GitPath
                 | Setting::LatexPath
                 | Setting::DebugAdapter(_)
                 | Setting::TerminalStartFolder
@@ -19,7 +24,9 @@ impl Setting {
                 | Setting::AgentClientOrder
                 | Setting::WordSeparators
                 | Setting::FilesExclude
+                | Setting::FilesFallbackEncodings
                 | Setting::AiHeader(_)
+                | Setting::AiApiKey
                 | Setting::GithubToken
                 | Setting::RemoteServerDir
                 | Setting::RemoteEnv(_)
@@ -32,7 +39,8 @@ impl Setting {
                 _,
                 winc_config::plugin::SettingType::String
                     | winc_config::plugin::SettingType::Number
-                    | winc_config::plugin::SettingType::Secret
+                    | winc_config::plugin::SettingType::Secret,
+                _
             )
         ) || self.is_plugin_path()
             || self.is_ai_text()
@@ -49,6 +57,9 @@ impl Setting {
                     | Setting::WordSeparators
                     | Setting::NoProxy
                     | Setting::SshProxyHost
+                    | Setting::ExternalTerminal
+                    | Setting::GitWorktreeRoot
+                    | Setting::VimLeader
             )
     }
 
@@ -59,7 +70,8 @@ impl Setting {
             Setting::PluginValue(
                 _,
                 _,
-                winc_config::plugin::SettingType::File | winc_config::plugin::SettingType::Folder
+                winc_config::plugin::SettingType::File | winc_config::plugin::SettingType::Folder,
+                _
             )
         )
     }
@@ -69,6 +81,23 @@ impl Setting {
         matches!(
             self,
             Setting::MarkdownImageFolder | Setting::MarkdownImageName
+        )
+    }
+
+    /// 在 Git 页由「生成提交信息」开关展开的设置。
+    pub fn is_ai_detail(self) -> bool {
+        matches!(
+            self,
+            Setting::AiCommitPrompt
+                | Setting::AiBaseUrl
+                | Setting::AiApiKey
+                | Setting::AiProtocol
+                | Setting::AiModel
+                | Setting::AiReasoningEffort
+                | Setting::AiTimeout
+                | Setting::AiVerifyCertificate
+                | Setting::AiHeader(_)
+                | Setting::AddAiHeader
         )
     }
 
@@ -92,7 +121,7 @@ impl Setting {
         )
     }
 
-    /// 是否为调用模型的一项文本设置：接口地址、模型名、推理强度或密钥。
+    /// 是否为调用模型的一项文本设置：接口地址、模型名或推理强度。
     pub fn is_ai_text(self) -> bool {
         matches!(
             self,
@@ -111,7 +140,7 @@ impl Setting {
     /// 返回设置项右侧的控件种类。
     pub fn control(self) -> SettingControl {
         match self {
-            Setting::PluginValue(_, _, kind) => match kind {
+            Setting::PluginValue(_, _, kind, _) => match kind {
                 winc_config::plugin::SettingType::Boolean => SettingControl::Switch,
                 winc_config::plugin::SettingType::Choice => SettingControl::Choice,
                 winc_config::plugin::SettingType::Flags => SettingControl::Checks,
@@ -123,6 +152,8 @@ impl Setting {
             | Setting::MarkdownFont => SettingControl::Font,
             Setting::EditorSize
             | Setting::EditorLineHeight
+            | Setting::MouseWheelSpeed
+            | Setting::ScrollbarWidth
             | Setting::EditorFontWeight
             | Setting::UiSize
             | Setting::FontWeight
@@ -132,16 +163,21 @@ impl Setting {
             | Setting::TerminalFontWeight
             | Setting::MarkdownSize
             | Setting::TabWidth
+            | Setting::TerminalScrollback
+            | Setting::TerminalMinimumContrast
+            | Setting::VimScrollOff
+            | Setting::VimTimeoutLen
+            | Setting::VimYankHighlight
             | Setting::MaxTabs
             | Setting::AgentUserMessagePreviewLines
             | Setting::AgentStallTimeout
             | Setting::AgentContentMaxWidth
             | Setting::GitScanDepth
+            | Setting::GitInlineBlameHoverDelay
             | Setting::LspInitializeTimeout
             | Setting::AiTimeout => SettingControl::Stepper,
             Setting::Theme => SettingControl::Themes,
             Setting::LightTheme | Setting::DarkTheme => SettingControl::ThemeList,
-            Setting::AppIcon => SettingControl::AppIcons,
             Setting::SystemTitleBar
             | Setting::HotExit
             | Setting::CloseWithoutSaving
@@ -156,17 +192,23 @@ impl Setting {
             | Setting::AutoPair(_)
             | Setting::CompactFolders
             | Setting::TreeDetails
+            | Setting::TreeGitStatus
             | Setting::TreeStickyScroll
             | Setting::TreeIndentGuides
             | Setting::ExpandLongNames
             | Setting::AutoReveal
             | Setting::ConfirmDragAndDrop
+            | Setting::ConfirmDelete
             | Setting::PreviewOnClick
             | Setting::StickyScroll
+            | Setting::ScrollBeyondLastLine
+            | Setting::TerminalBoldIsBright
+            | Setting::VimIgnoreCase
+            | Setting::VimSmartCase
             | Setting::VimMode
+            | Setting::VimHelix
             | Setting::VimFindBar
             | Setting::VimRelativeNumber
-            | Setting::VimYankHighlight
             | Setting::InsertSpaces
             | Setting::WordWrap
             | Setting::AlignColumns
@@ -186,13 +228,18 @@ impl Setting {
             | Setting::ItalicComments
             | Setting::WheelZoom
             | Setting::HttpResponseBeside
+            | Setting::OpenPlacesBeside
             | Setting::Outline
+            | Setting::OpenEditors
             | Setting::LineNumbers
             | Setting::DiffInline
+            | Setting::DiffAlign
             | Setting::DiffCollapse
             | Setting::DiffIndentHeuristic
             | Setting::StatusBar
             | Setting::FullTabNames
+            | Setting::TabBarNavigation
+            | Setting::TabActionCloseVisibility
             | Setting::CloseTabOnDoubleClick
             | Setting::RenameOnTabClick
             | Setting::NewFileOnDoubleClick
@@ -202,6 +249,7 @@ impl Setting {
             | Setting::SmoothScrolling
             | Setting::RemoteImages
             | Setting::MarkdownFitTables
+            | Setting::MarkdownAutoSpacing
             | Setting::MarkdownLineNumbers
             | Setting::MarkdownStrictBreaks
             | Setting::MarkdownFrontVertical
@@ -220,6 +268,7 @@ impl Setting {
             | Setting::InsertFinalNewline
             | Setting::FormatOnSave
             | Setting::FixOnSave
+            | Setting::OrganizeImportsOnSave
             | Setting::LspAutoStart
             | Setting::LspInlayHints
             | Setting::LspProblems
@@ -231,6 +280,7 @@ impl Setting {
             | Setting::SocksToHttp
             | Setting::SshProxyEnabled
             | Setting::SshProxyAutoStart
+            | Setting::Telemetry
             | Setting::GitConfirmPush
             | Setting::GitRememberCredentials
             | Setting::GitTrustAllRepositories
@@ -250,12 +300,12 @@ impl Setting {
             | Setting::AgentExpandProcess
             | Setting::AgentShowPet
             | Setting::RemoteModule
-            | Setting::LspModule
             | Setting::PluginsModule
-            | Setting::DebugModule
             | Setting::PluginCheckUpdates
             | Setting::Plugin(_)
             | Setting::PluginHeader(_)
+            | Setting::PluginFilePage(..)
+            | Setting::PluginOwnSettings(_)
             | Setting::RemoteRememberPasswords
             | Setting::RemoteGitIdentity
             | Setting::TerminalCursorBlinking
@@ -271,11 +321,17 @@ impl Setting {
             Setting::FormatCommand(_)
             | Setting::FixCommand(_)
             | Setting::LspCommand(..)
+            | Setting::DebugLanguage(_)
             | Setting::TerminalShell
             | Setting::Proxy
             | Setting::NoProxy
             | Setting::SshProxyHost
             | Setting::SshProxyPort
+            | Setting::EditorFontFeatures
+            | Setting::TerminalFontFeatures
+            | Setting::ExternalTerminal
+            | Setting::GitWorktreeRoot
+            | Setting::VimLeader
             | Setting::GitPath
             | Setting::LatexPath
             | Setting::DebugAdapter(_)
@@ -286,6 +342,7 @@ impl Setting {
             | Setting::AgentClientOrder
             | Setting::WordSeparators
             | Setting::FilesExclude
+            | Setting::FilesFallbackEncodings
             | Setting::AiBaseUrl
             | Setting::AiModel
             | Setting::AiReasoningEffort
@@ -304,12 +361,16 @@ impl Setting {
             | Setting::Language
             | Setting::BackgroundImage
             | Setting::BackgroundFit
+            | Setting::MarkdownDefaultView
             | Setting::TextWidth
             | Setting::SplitPreviewPosition
             | Setting::OutlinePosition
+            | Setting::OpenEditorsPosition
+            | Setting::FilesEncoding
             | Setting::DefaultLanguage
             | Setting::Zoom
             | Setting::RenderWhitespace
+            | Setting::IndentGuides
             | Setting::BracketGuides
             | Setting::BracketGuidesHorizontal
             | Setting::VimClipboard
@@ -329,6 +390,8 @@ impl Setting {
             | Setting::TerminalRightClick
             | Setting::GitOpenWorktree
             | Setting::GitLogPlacement
+            | Setting::LspEnabled
+            | Setting::DebugEnabled
             | Setting::GitPullMode
             | Setting::StartupView
             | Setting::CopyPathSeparator
@@ -338,7 +401,8 @@ impl Setting {
             | Setting::Keymap => SettingControl::Choice,
             Setting::AddLanguage
             | Setting::AddFixLanguage
-            | Setting::AddLspLanguage
+            | Setting::AddDebugAdapter
+            | Setting::AddDebugLanguage
             | Setting::AddAiHeader
             | Setting::AddRemoteEnv
             | Setting::AddHostEnv
@@ -380,6 +444,7 @@ impl Setting {
             Setting::Updates
             | Setting::KeyMatches
             | Setting::InstallPlugin
+            | Setting::PluginCategory
             | Setting::CommunityLoad
             | Setting::CommunityRefresh
             | Setting::CommunityRetry
@@ -388,7 +453,10 @@ impl Setting {
             | Setting::PluginRun(..)
             | Setting::PluginLog(_)
             | Setting::CommunityPlugin(_) => SettingControl::Button,
-            Setting::OpenConfig
+            Setting::ConfigKey(_)
+            | Setting::ProjectConfigKey(_)
+            | Setting::OpenConfig
+            | Setting::OpenProjectConfig
             | Setting::DefaultApps
             | Setting::ExportSettings
             | Setting::ImportSettings
@@ -404,14 +472,12 @@ impl Setting {
 pub enum SettingControl {
     /// 字体名输入框。
     Font,
-    /// 加减数值。
+    /// 可直接输入或用加减按钮调整的数值。
     Stepper,
     /// 外观（跟随系统、浅色、深色）的缩略图，在名称右边。
     Themes,
     /// 一排主题缩略图，在名称下面。
     ThemeList,
-    /// 应用图标的各个款式，在名称下面。
-    AppIcons,
     /// 开关。
     Switch,
     /// 默认 shell、代理及工具命令的菜单，选择自定义项后显示输入框。
@@ -507,13 +573,18 @@ pub(super) fn segmented_width() -> f32 {
 
 /// 返回一行中控件的位置：靠右、垂直居中；主题缩略图占满控件区的高度。
 pub(super) fn control_rect(setting: Setting, row: Rect, editing: bool) -> Rect {
+    // 插件的文本值始终显示为输入框，编辑前后保持相同的位置和宽度。
+    let plugin_input = matches!(setting, Setting::PluginValue(..)) && setting.is_text_field();
     let (w, h) = match setting.control() {
         // 「添加请求头…」「添加变量…」输入时排在组内，换成与命令同宽的输入框。
         SettingControl::Action
             if editing
                 && matches!(
                     setting,
-                    Setting::AddAiHeader | Setting::AddRemoteEnv | Setting::AddHostEnv
+                    Setting::AddAiHeader
+                        | Setting::AddRemoteEnv
+                        | Setting::AddHostEnv
+                        | Setting::AddDebugAdapter
                 ) =>
         {
             (SETTINGS_COMMAND_W, SETTINGS_CONTROL_H)
@@ -527,17 +598,19 @@ pub(super) fn control_rect(setting: Setting, row: Rect, editing: bool) -> Rect {
         }
         // 需要填写参数或地址的命令项在编辑时换成较宽的输入框。
         SettingControl::Command
-            if editing
-                && matches!(
-                    setting,
-                    Setting::FormatCommand(_)
-                        | Setting::FixCommand(_)
-                        | Setting::LspCommand(..)
-                        | Setting::DebugAdapter(_)
-                        | Setting::Proxy
-                        | Setting::NoProxy
-                        | Setting::SshProxyHost
-                ) =>
+            if plugin_input
+                || editing
+                    && matches!(
+                        setting,
+                        Setting::FormatCommand(_)
+                            | Setting::FixCommand(_)
+                            | Setting::LspCommand(..)
+                            | Setting::DebugLanguage(_)
+                            | Setting::DebugAdapter(_)
+                            | Setting::Proxy
+                            | Setting::NoProxy
+                            | Setting::SshProxyHost
+                    ) =>
         {
             (SETTINGS_COMMAND_W, SETTINGS_CONTROL_H)
         }
@@ -563,13 +636,18 @@ pub(super) fn control_rect(setting: Setting, row: Rect, editing: bool) -> Rect {
         }
         SettingControl::Button => (SETTINGS_BUTTON_W, SETTINGS_CONTROL_H),
         SettingControl::Switch => (SETTINGS_SWITCH_W, SETTINGS_SWITCH_H),
-        SettingControl::Stepper => (SETTINGS_STEP_W * 2.0 + SETTINGS_VALUE_W, SETTINGS_CONTROL_H),
+        SettingControl::Stepper => {
+            // 回滚行数最多七位，按键映射超时和对比度最多五个字符。
+            let width = match setting {
+                Setting::TerminalScrollback => SETTINGS_VALUE_W * 2.0,
+                Setting::VimTimeoutLen | Setting::TerminalMinimumContrast => SETTINGS_VALUE_W * 1.5,
+                _ => SETTINGS_VALUE_W,
+            };
+            (SETTINGS_STEP_W * 2.0 + width, SETTINGS_CONTROL_H)
+        }
         // 没有名称（组标题就是名称），缩略图排满整行。
         SettingControl::ThemeList => {
             return row.inset(SETTINGS_INSET, THEME_GRID_PAD);
-        }
-        SettingControl::AppIcons => {
-            return row.inset(SETTINGS_INSET, ICON_GRID_PAD);
         }
         SettingControl::Themes => (segmented_width(), SETTINGS_CONTROL_H),
     };
@@ -580,7 +658,9 @@ pub(super) fn control_rect(setting: Setting, row: Rect, editing: bool) -> Rect {
         SettingControl::Choice | SettingControl::Link | SettingControl::Stepper => {
             SETTINGS_GLYPH_PAD
         }
-        SettingControl::Font | SettingControl::Command if !editing => SETTINGS_GLYPH_PAD,
+        SettingControl::Font | SettingControl::Command if !editing && !plugin_input => {
+            SETTINGS_GLYPH_PAD
+        }
         // 已安装插件行和插件设置页标题行的开关左移，行末留给操作菜单「⋯」。
         _ if matches!(setting, Setting::Plugin(_) | Setting::PluginHeader(_)) => {
             -(SETTINGS_CONTROL_H + SETTINGS_INSET)
@@ -684,57 +764,6 @@ pub fn theme_thumb(tile: Rect) -> Rect {
     Rect::new(tile.x, tile.y, tile.w, tile.h - THEME_NAME_H)
 }
 
-/// 应用图标缩略图的边长（逻辑像素），含图标四周的透明边。
-const ICON_THUMB: f32 = 60.0;
-/// 应用图标 SVG 中底板四周的透明边占边长的比例（52 / 1024）。
-pub const ICON_MARGIN: f32 = 52.0 / 1024.0;
-/// 应用图标下面一行名称的高度（逻辑像素，含与图标之间的空）。
-const ICON_NAME_H: f32 = 22.0;
-/// 应用图标两排之间的间距（逻辑像素）。
-const ICON_ROW_GAP: f32 = 8.0;
-/// 应用图标一组上下的留白（逻辑像素）。
-const ICON_GRID_PAD: f32 = 12.0;
-
-/// 应用图标全部款式排成每排 [`THEME_COLUMNS`] 个时整组的高度（逻辑像素），含上下的留白。
-pub(super) fn icon_grid_height() -> f32 {
-    let rows = winc_config::AppIcon::ALL.len().div_ceil(THEME_COLUMNS) as f32;
-    rows * (ICON_THUMB + ICON_NAME_H) + (rows - 1.0) * ICON_ROW_GAP + ICON_GRID_PAD * 2.0
-}
-
-/// 返回应用图标一行中 `(x, y)` 处的款式。
-pub(super) fn icon_part(row: &SettingRow, x: f32, y: f32) -> Option<SettingsPart> {
-    winc_config::AppIcon::ALL
-        .into_iter()
-        .enumerate()
-        .find(|&(i, _)| icon_tile(row.control, i).contains(x, y))
-        .map(|(_, icon)| SettingsPart::AppIcon(icon))
-}
-
-/// 返回应用图标格子 `control` 里第 `index` 个款式（连同下方的名称）占的区域：每排均分，
-/// 图标和名称在其中水平居中。
-pub fn icon_tile(control: Rect, index: usize) -> Rect {
-    let w = (control.w / THEME_COLUMNS as f32).floor();
-    let left = ((control.w - w * THEME_COLUMNS as f32) / 2.0).floor();
-    let col = (index % THEME_COLUMNS) as f32;
-    let row = (index / THEME_COLUMNS) as f32;
-    Rect::new(
-        control.x + left + col * w,
-        control.y + row * (ICON_THUMB + ICON_NAME_H + ICON_ROW_GAP),
-        w,
-        ICON_THUMB + ICON_NAME_H,
-    )
-}
-
-/// 返回款式的图标本身（含四周的透明边）的区域：在 `tile` 上部水平居中。
-pub fn icon_thumb(tile: Rect) -> Rect {
-    Rect::new(
-        (tile.x + (tile.w - ICON_THUMB) / 2.0).round(),
-        tile.y,
-        ICON_THUMB,
-        ICON_THUMB,
-    )
-}
-
 /// 返回「模式」分段控件 `control` 里第 `index` 段的区域；底槽四周留 2 像素，相邻两段隔
 /// `SEGMENT_SPACING`。
 ///
@@ -756,8 +785,26 @@ pub fn description_room(row: Rect, control: Rect) -> f32 {
     (control.x - row.x - SETTINGS_INSET - 16.0).max(0.0)
 }
 
-/// 把 `setting` 的说明 `text` 按宽度 `room` 折成多行，最多 [`SETTINGS_DESC_LINES`] 行。
-/// 放不下时最后一行是剩下的全部文字，由绘制时在末尾截短。
+/// 名称和说明的左缘与可用宽度。搜索结果中的插件配置项缩进一级，右侧控件保持对齐。
+pub fn setting_text_column(
+    setting: Setting,
+    row: Rect,
+    control: Rect,
+    searching: bool,
+) -> (f32, f32) {
+    const PLUGIN_SETTING_INDENT: f32 = 12.0;
+    let indent = if searching && matches!(setting, Setting::PluginValue(.., SettingsPage::Plugins))
+    {
+        PLUGIN_SETTING_INDENT
+    } else {
+        0.0
+    };
+    let room = (description_room(row, control) - indent).max(0.0);
+    (row.x + SETTINGS_INSET + indent, room)
+}
+
+/// 把 `setting` 的说明 `text` 按宽度 `room` 折成多行。插件配置项完整显示说明，内置设置最多
+/// 显示 [`SETTINGS_DESC_LINES`] 行，超出的文字并入最后一行，绘制时截短。
 ///
 /// 「软件更新」一行下方是单行的更新状态，不折行。
 pub fn description_lines<'a>(
@@ -770,13 +817,24 @@ pub fn description_lines<'a>(
         return vec![text];
     }
     let mut lines = crate::wrap_text(text, room, measure);
-    if lines.len() > SETTINGS_DESC_LINES {
+    if !matches!(setting, Setting::PluginValue(..)) && lines.len() > SETTINGS_DESC_LINES {
         // 各行都是 `text` 的子串：最后一行从它在 `text` 中的位置一直取到末尾。
         let start = lines[SETTINGS_DESC_LINES - 1].as_ptr() as usize - text.as_ptr() as usize;
         lines.truncate(SETTINGS_DESC_LINES - 1);
         lines.push(&text[start..]);
     }
     lines
+}
+
+/// 名称和首行说明占一行标准高度，后续每行说明按绘制时的行距加高。
+pub(super) fn described_height(
+    setting: Setting,
+    text: &str,
+    room: f32,
+    measure: &mut dyn FnMut(&str) -> f32,
+) -> f32 {
+    let lines = description_lines(setting, text, room, measure).len();
+    SETTINGS_ROW_TALL + lines.saturating_sub(1) as f32 * SETTINGS_DESC_LINE
 }
 
 /// 返回一行的高度。
@@ -797,10 +855,11 @@ pub(super) fn row_height(
             let count = themes.list(setting == Setting::DarkTheme).len();
             theme_grid_height(count, (row.w - SETTINGS_INSET * 2.0).max(0.0))
         }
-        SettingControl::AppIcons => icon_grid_height(),
         SettingControl::Command
-            if !matches!(setting, Setting::TerminalShell | Setting::HostShell)
-                && !setting.is_text_field() =>
+            if !matches!(
+                setting,
+                Setting::TerminalShell | Setting::HostShell | Setting::DebugLanguage(_)
+            ) && !setting.is_text_field() =>
         {
             SETTINGS_ROW_TALL
         }
@@ -809,8 +868,7 @@ pub(super) fn row_height(
         _ => match setting.description().filter(|_| described) {
             Some(text) => {
                 let room = description_room(row, control_rect(setting, row, editing));
-                let lines = description_lines(setting, &text, room, measure).len();
-                SETTINGS_ROW_TALL + lines.saturating_sub(1) as f32 * SETTINGS_DESC_LINE
+                described_height(setting, &text, room, measure)
             }
             None => SETTINGS_ROW,
         },

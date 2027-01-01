@@ -1,8 +1,10 @@
 //! Vim 模式的界面测试：开关、模式与光标形状、状态栏、各模式下是否接受文字输入、撤销分组，
 //! 以及与鼠标、应用命令、标签切换的配合。
 
+use winc_config::{VimMapMode, VimMapping};
 use winc_editor::Command;
 use winc_vim::{Code, Mode, Named, notation};
+use winit::keyboard::{Key, NamedKey};
 
 use super::*;
 use crate::app::Focus;
@@ -76,6 +78,57 @@ fn a_change_and_its_typed_text_undo_together_and_repeat() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 在插入模式下用 `jk` 退出。
+fn mapped_app(name: &str) -> (App, PathBuf) {
+    let (mut app, dir) = vim_app(name, "one\n");
+    app.config.vim_keys = vec![VimMapping {
+        mode: VimMapMode::Insert,
+        keys: "jk".into(),
+        to: "<Esc>".into(),
+    }];
+    app.vim_apply_config();
+    (app, dir)
+}
+
+#[test]
+fn insert_mapping_keeps_the_file_clean_and_preserves_redo() {
+    let (mut app, dir) = mapped_app("vim-insert-mapping-clean");
+    keys(&mut app, "iX<Esc>u");
+    keys(&mut app, "ijk");
+    assert_eq!(
+        (text(&app).as_str(), app.vim_mode()),
+        ("one\n", Some(Mode::Normal))
+    );
+    assert!(!app.editor.active().unwrap().is_dirty());
+
+    keys(&mut app, "<C-r>");
+    assert_eq!(text(&app), "Xone\n");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn pending_insert_is_saved_before_the_selection_changes() {
+    let (mut app, dir) = mapped_app("vim-insert-before-save");
+    keys(&mut app, "ij");
+    app.save_active();
+    app.wait_for_saves();
+    assert_eq!(
+        std::fs::read_to_string(dir.join("vim.txt")).unwrap(),
+        "jone\n"
+    );
+
+    // 再输入一个前缀后全选，超时不能用它替换刚选中的正文。
+    keys(&mut app, "j");
+    assert!(app.run_action(winc_keymap::Action::SelectAll));
+    let _ = app.vim_tick(std::time::Instant::now() + std::time::Duration::from_secs(2));
+    assert_eq!(text(&app), "jjone\n");
+    let doc = app.editor.active().unwrap();
+    assert_eq!(doc.selection, Selection::new(0, doc.text().end_pos()));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn switching_tabs_returns_to_normal_mode_and_ends_the_insert() {
     let (mut app, dir) = vim_app("vim-tabs", "first\n");
@@ -111,11 +164,73 @@ fn switching_tabs_returns_to_normal_mode_and_ends_the_insert() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 插入模式下无论是待查补全（120 ms 防抖未弹出）还是已弹出的补全列表，首次按 `Esc` 都必须同时取消补全并退出插入模式。
+#[test]
+fn escape_cancels_pending_and_visible_completion_without_staying_in_insert() {
+    let dir = sample_folder("vim-escape-completion");
+    let file = dir.join("example.ts");
+    std::fs::write(&file, "").unwrap();
+    std::fs::create_dir_all(dir.join("snippets")).unwrap();
+    std::fs::write(
+        dir.join("snippets/typescript.json"),
+        r#"{ "Log": { "prefix": "clg", "body": "console.log($1);$0" } }"#,
+    )
+    .unwrap();
+    let mut app = app_with(&file, false);
+    app.store.config_path = Some(dir.join("config.json"));
+    app.config.plugins_enabled = Some(true);
+    app.receive_plugins(None);
+    app.config.vim_enabled = Some(true);
+    app.vim_apply_config();
+
+    // 1. 待查/尚未绘制卡片的补全：`dismiss_editor_completion_on_escape` 取消补全且不吞掉 Esc。
+    keys(&mut app, "iclg");
+    assert_eq!(app.vim_mode(), Some(Mode::Insert));
+    app.show_lsp_completion();
+    assert!(!app.dismiss_editor_completion_on_escape());
+    assert!(!app.escape_lsp_completion());
+    keys(&mut app, "<Esc>");
+    assert_eq!(app.vim_mode(), Some(Mode::Normal));
+
+    // 2. 已弹出的补全列表：`suggest_key(Esc)` 关掉列表并立即退回普通模式。
+    keys(&mut app, "a");
+    assert_eq!(app.vim_mode(), Some(Mode::Insert));
+    app.show_lsp_completion();
+    paint(&mut app);
+    assert!(app.suggest_key(&Key::Named(NamedKey::Escape)));
+    assert_eq!(app.vim_mode(), Some(Mode::Normal));
+
+    // 3. 通过 `Ctrl+[` 退出插入模式时同样清理已挂起的补全状态。
+    keys(&mut app, "a");
+    app.show_lsp_completion();
+    keys(&mut app, "<C-[>");
+    assert_eq!(app.vim_mode(), Some(Mode::Normal));
+    assert!(!app.escape_lsp_completion());
+
+    let _ = delete_for_test(&dir);
+}
+
 /// 在命令行的输入条中输入 `line` 并回车。
 fn ex(app: &mut App, line: &str) {
     keys(app, ":");
     app.edit_field(|field| field.insert(line));
     app.submit_prompt();
+}
+
+#[test]
+fn switching_buffers_does_not_undo_a_multiline_substitution_in_the_old_tab() {
+    let mut editor = Editor::default();
+    editor.open_untitled_with("other", "other\n");
+    let old = editor.open_untitled_with("draft", "a\r\nbc\r\n");
+    let mut app = App::for_test(editor, Config::default());
+    app.focus = Focus::Editor;
+    app.config.vim_enabled = Some(true);
+    app.vim_apply_config();
+    ex(&mut app, r"s/a\nb/X/");
+    assert_eq!(text(&app), "Xc\r\n");
+    ex(&mut app, "bn | u");
+    assert_eq!(text(&app), "other\n");
+    assert_eq!(app.editor.documents[old].text().rope().unwrap(), "Xc\r\n");
 }
 
 #[test]
@@ -137,4 +252,28 @@ fn visual_line_keeps_fold_at_eof_closed() {
     keys(&mut app, "zo");
     assert!(app.editor.active().unwrap().folded().is_empty());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn vim_sync_tolerates_a_missing_active_tab_and_recovers_on_navigation() {
+    let (mut app, dir) = vim_app("vim-missing-active", "one\ntwo\n");
+    app.editor.active = Some(app.editor.documents.len());
+    app.vim_sync();
+    assert_eq!(app.vim_mode(), None);
+    app.open_path(&dir.join("a.txt"));
+    app.vim_sync();
+    assert_eq!(app.vim_mode(), Some(Mode::Normal));
+    assert_eq!(
+        app.editor.active().unwrap().path.as_ref(),
+        Some(&dir.join("a.txt"))
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Helix 键位按英文名执行的命令都存在。
+#[test]
+fn helix_keys_name_existing_commands() {
+    for name in winc_vim::helix_app_commands() {
+        assert!(crate::app::vim::named_action(name).is_some(), "{name}");
+    }
 }

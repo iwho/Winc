@@ -1,24 +1,27 @@
 # Releasing winc
 
-Every merge into `main` is a release. It creates the annotated tag `v<version>`, explicitly
-dispatches the Release workflow on that tag, builds six native targets, and assembles one
-**draft** GitHub Release. A maintainer reviews and publishes the draft. No platform job uploads
-directly to a Release.
+Every merge into `main` starts the Release workflow on `refs/heads/main`, builds six native
+targets, and assembles one **draft** GitHub Release whose `target_commitish` pins that commit. No
+public `v<version>` Git tag is pushed ahead of time: GitHub creates the tag atomically only when a
+maintainer reviews and publishes the draft. No platform job uploads directly to a Release.
 
 Raise the version on `dev` before opening the pull request into `main`: its "Release version" check
 fails while the version is already tagged, and a push to `main` with such a version fails instead
-of releasing it again. To retry a failed build, rerun the Release workflow on the existing tag.
+of releasing it again. To retry a failed build, rerun the Release workflow on `main` (or use
+"Re-run failed jobs" / `Release · Finalize` if only macOS signing failed).
 
 ## Layout
 
 | Path | Contents |
 | --- | --- |
-| `.github/workflows/release-tag.yml` | Tags each merge into `main` and starts the Release workflow |
-| `.github/workflows/release.yml` | Entry point: prepare, the six platform builds, and the draft |
+| `.github/workflows/release-tag.yml` | Checks `VERSION` on each merge into `main` and dispatches the Release workflow on `main` |
+| `.github/workflows/nightly.yml` | Daily automated nightly tag from `dev` (04:00 UTC+8) when new commits exist |
+| `.github/workflows/release.yml` | Entry point: prepare, the six platform builds, and the draft (or nightly prerelease) |
+| `.github/workflows/release-finalize.yml` | Verifies locally signed macOS DMGs from a draft release, signs appcasts, and merges assets from a prior Release run |
 | `.github/workflows/release-arch-repo.yml` | Stages the signed Arch repository after a stable release is published |
 | `.github/workflows/release-{prepare,macos,linux,windows}.yml` | Reusable jobs called by `release.yml` |
 | `.github/actions/build-setup/` | Shared source check and toolchain setup; pins the release Rust version |
-| `release/macos/` | `package.sh` (app, dmg, appcast), `verify.sh`, and Apple signing setup |
+| `release/macos/` | `package.sh` (app, dmg, appcast), `verify.sh`, `manual-sign.sh` (local signing fallback), and Apple signing setup |
 | `release/linux/` | `package.sh` (AppImage and deb), the glibc baseline (`baseline.*`), pinned packaging tools, desktop entry and AppRun |
 | `release/linux/arch/` | Arch package recipe, repository staging and installer template |
 | `release/windows/` | `package.ps1` (NSIS, MSI, portable zip), `sign.ps1`, `signpath.ps1`, `verify.ps1`, installer templates |
@@ -43,17 +46,25 @@ tag that moved after the build began.
 
 The Release workflow can also be dispatched manually. With `release_tag` set, a branch-context request
 dispatches a new run on that existing tag. With no tag selected, a branch run builds downloadable
-Actions artifacts and does not create a Release. The builds sign the update feed, so a branch run
-needs that branch added to the `release` environment's deployment branches first. An existing
-version tag is not recreated; rerun the Release workflow on that tag to retry a failed build.
+Actions artifacts (and can select a single platform via `targets`) without creating a Release. The
+builds sign the update feed, so a branch run needs that branch added to the `release` environment's
+deployment branches first. An existing version tag is not recreated; rerun the Release workflow on
+that tag to retry a failed build.
+
+Nightly builds run from `.github/workflows/nightly.yml` against a separate `nightly` environment
+(deployment tag rule `v*-nightly.*`, no manual reviewer gate, and a dedicated
+`WINC_UPDATE_PRIVATE_KEY` secret). Windows nightly builds default to unsigned (`windows_signing=none`)
+to preserve SignPath quota, publish directly as GitHub prereleases (`make_latest=false`), and prune
+older nightly releases and tags beyond the newest 14.
 
 ## Signing configuration
 
 Apart from the update key, names are identical to DEEIX Chat. Store private values as **Secrets**
 of the `release` environment (**Settings → Environments → release**), not as repository Secrets,
-Variables or committed files. The environment admits only `v*` tags and needs a maintainer's
-approval, so a workflow changed on a branch cannot read the keys. Each release run waits for that
-approval before the platform builds start, and the Arch repository run waits again.
+Variables or committed files. The environment admits only the protected `main` branch and `v*` tags
+(for `release-arch-repo.yml` on release publication) and needs a maintainer's approval, so a
+workflow changed on another branch cannot read the keys. Each release run waits for that approval
+before the platform builds start, and the Arch repository run waits again.
 
 | Secrets | Purpose |
 | --- | --- |
@@ -94,8 +105,10 @@ version (see below). Neither needs a repository Variable.
 | Windows x86_64 | `windows-x64-setup.exe`, `windows-x64.msi`, `windows-x64-portable.zip` |
 | Windows ARM64 | `windows-arm64-setup.exe`, `windows-arm64.msi`, `windows-arm64-portable.zip` |
 
-All packages include the terminal helper. They do not include the remote servers, the programs
-Winc uploads to an SSH host. The **Remote servers** jobs build them once for every host system, each
+All packages include the terminal helper. macOS and Linux packages do not include the remote
+servers, the programs Winc uploads to an SSH host; Windows packages bundle only the
+matching-architecture Linux server (`winc-server-Linux-x86_64` or `winc-server-Linux-aarch64`)
+so WSL workspaces work offline. The **Remote servers** jobs build them once for every host system, each
 build records their sizes and SHA-256 (`WINC_REMOTE_SERVERS`, from `release/common/servers.mjs`),
 and they become six release assets of their own, `winc-server-<version>-<system>`
 (`Linux-x86_64`, `Linux-aarch64`, `Darwin-arm64`, `Darwin-x86_64`, `Windows-x86_64`,
@@ -147,7 +160,8 @@ contract between the two:
 | Version | Channel URL built into the app |
 | --- | --- |
 | Release, such as `1.2.0` | `https://winc.si/releases` |
-| Prerelease, such as `1.2.0-beta.1` | `https://winc.si/releases/beta` |
+| Beta prerelease, such as `1.2.0-beta.1` | `https://winc.si/releases/beta` |
+| Nightly prerelease, such as `1.2.0-nightly.1` | `https://winc.si/releases/nightly` |
 
 The app reads `<channel URL>/appcast-<platform>.xml`, and each appcast's download URLs are
 `<channel URL>/<file name>`. To ship a version, deploy its appcasts and the files they list to that
@@ -216,3 +230,23 @@ The single publication job requires all six verified target artifacts. It refuse
 duplicate or unexpected assets, multiple drafts for the tag, and replacing an already published
 Release. Retrying a draft replaces the same expected asset names. Publishing remains a manual
 action after reviewing the draft, release notes and checksums.
+
+### Optional macOS startup check
+
+On a Mac matching the target architecture, use a local, signed and notarized release image
+before distribution. Export `APPLE_TEAM_ID` for the expected signing team and set `DMG` to the
+image path. Run from the repository root in a desktop session.
+
+```bash
+cargo xtask samples
+bash release/macos/verify.sh --arch "$(uname -m)" --startup target/samples/large.rs 30 "$DMG"
+```
+
+After the signature, ticket and Gatekeeper checks, each run copies the app from the read-only
+image, launches the copy with the sample, reopens it and verifies the copy before cleanup.
+`first_present_ms` measures launch to the first frame with the full document ready.
+`copy_ms` measures the copy, and `copy_to_first_present_ms` includes both steps in the same run.
+Report first launches and reopens separately. The system may retain cached data across runs.
+
+Keep quarantine attributes intact. Test first opening a downloaded image through Finder
+separately, including any system prompts. Without `--startup`, verification never launches Winc.

@@ -30,7 +30,6 @@ impl Cx<'_, '_> {
             line: 1.25,
             align: Align::None,
         };
-        out.anchors.push((slug(&inline.text), y));
         let mut flow = match self.heading_number.take() {
             Some(number) => self.numbered_heading(&number, inline, x, y, width, para, out),
             None => self.flow(inline, x, y, width, para, &mut out.items),
@@ -44,6 +43,7 @@ impl Cx<'_, '_> {
             });
             flow.height += size * 0.3 + 1.0;
         }
+        out.anchors.push((slug(&inline.text), y, flow.height));
         flow
     }
 
@@ -191,11 +191,12 @@ impl Cx<'_, '_> {
         out: &mut Out,
     ) -> Flow {
         let base = self.base;
-        let mut b = self.math(tex, base, true, env.color);
+        let node = winc_preview::markdown::math::parse(tex);
+        let mut b = self.math(&node, base, true, env.color);
         // 比一行宽的缩小（最多缩到一半），还宽就让它超出去。
         if b.w > width {
             let size = base * (width / b.w).max(0.5);
-            b = self.math(tex, size, true, env.color);
+            b = self.math(&node, size, true, env.color);
         }
         let pad = base * 0.5;
         let (dx, baseline) = (x + ((width - b.w) / 2.0).max(0.0), y + pad + b.asc);
@@ -250,6 +251,7 @@ impl Cx<'_, '_> {
         );
         // 整行都能点；排在标题的链接后面，标题里的链接先认。
         out.items.push(Item::Link {
+            occurrence: out.items.len(),
             rect: Rect::new(x, y, width, flow.height),
             url: format!("{DETAILS}{id:x}").into(),
             text: None,
@@ -278,6 +280,68 @@ impl Cx<'_, '_> {
     }
 }
 
+/// 返回顶层块 `block` 中包含首个满足 `wanted` 的块的各个收起的折叠块的标识，由外到内。
+///
+/// `repeat` 和 `toggled` 同 [`Cx::repeat`]、[`Cx::toggled`]。按排版的先后计数，标识与展开这些
+/// 折叠块之后排版时的相同。
+pub fn closed_around(
+    block: &Block,
+    repeat: u32,
+    toggled: &HashSet<u64>,
+    wanted: &dyn Fn(&Block) -> bool,
+) -> Vec<u64> {
+    let mut search = ClosedAround {
+        repeat,
+        toggled,
+        wanted,
+        toggles: HashMap::new(),
+        closed: Vec::new(),
+    };
+    search.find(block);
+    search.closed
+}
+
+/// [`closed_around`] 的查找状态。
+struct ClosedAround<'a> {
+    repeat: u32,
+    toggled: &'a HashSet<u64>,
+    wanted: &'a dyn Fn(&Block) -> bool,
+    /// 各开合标识出现的次数，见 [`toggle_key`]。
+    toggles: HashMap<u64, u32>,
+    /// 包含目标的收起的折叠块。
+    closed: Vec<u64>,
+}
+
+impl ClosedAround<'_> {
+    /// 在 `block` 中查找，返回是否找到。
+    fn find(&mut self, block: &Block) -> bool {
+        if (self.wanted)(block) {
+            return true;
+        }
+        match block {
+            Block::Quote(_, blocks) | Block::Footnote(_, blocks) => self.find_in(blocks),
+            Block::List(_, items) => items.iter().any(|item| self.find_in(&item.blocks)),
+            Block::Details { open, blocks, .. } => {
+                let id = toggle_key(details_id(block), self.repeat, &mut self.toggles);
+                if *open == self.toggled.contains(&id) {
+                    // 收起的折叠块没有排版，不含目标时其中的折叠块不计数。
+                    if !block.any(self.wanted) {
+                        return false;
+                    }
+                    self.closed.push(id);
+                }
+                self.find_in(blocks)
+            }
+            _ => false,
+        }
+    }
+
+    /// 依次在 `blocks` 中查找，返回是否找到。
+    fn find_in(&mut self, blocks: &[Block]) -> bool {
+        blocks.iter().any(|block| self.find(block))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
@@ -302,7 +366,7 @@ mod tests {
                 frame,
                 base: 16.0,
                 prose: FontKind::Ui,
-                token: &|_| Color::hex(0x0000ff),
+                token: &|_, _| Color::hex(0x0000ff),
                 surface: Color::hex(0xffffff),
                 accent,
                 colors: Colors::new(text, Color::hex(0x808080), accent, false),
