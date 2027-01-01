@@ -1,0 +1,14 @@
+crates/winc-ade-runtime/src/transport.rs
+  h_3731d806487ea6 96-113,127-137,143,149-208,934,1513-1521,1596-1601,1613,1639,1771,1835-1836,2082-2102,2108,2115-2117,5873-6582
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "fcb69f630f9034f9306afae51bccc0b84bb46a07",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
