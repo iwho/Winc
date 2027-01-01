@@ -655,7 +655,8 @@ impl App {
             let text_w = measure(&winc_layout::version_line());
             winc_layout::ProductParts::new(row.row).version_area(text_w)
         } else {
-            let text = winc_layout::about_value(setting).unwrap_or_default();
+            let text =
+                winc_layout::about_value_for(self.about_brand(), setting).unwrap_or_default();
             let content = measure(&text) + winc_layout::LINK_ICON_W;
             winc_layout::value_area(row.control, content)
         })

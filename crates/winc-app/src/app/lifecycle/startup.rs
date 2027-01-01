@@ -65,6 +65,7 @@ impl App {
             shell_meta: Default::default(),
             shell_review_previous_all_locked: None,
             shell_title: None,
+            brand: winc_layout::AboutBrand::Winc,
             shell_skip_classic_restore: false,
             shell_external: Default::default(),
             run: terminal::run::RunConfigs::default(),
@@ -358,6 +359,14 @@ impl App {
             .as_ref()
             .map(crate::winc::WindowProxy::active)
         {
+            let brand = self.about_brand();
+            crate::macos::set_app_brand(brand);
+            if brand == winc_layout::AboutBrand::Krabo {
+                let about = proxy.clone();
+                crate::macos::add_about_menu(move || {
+                    let _ = about.send_event(UserEvent::OpenAbout);
+                });
+            }
             let settings = proxy.clone();
             crate::macos::add_settings_menu(move || {
                 let _ = settings.send_event(UserEvent::OpenSettings);

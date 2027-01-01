@@ -201,6 +201,20 @@ impl Winc {
                 return None;
             }
         };
+        let brand = from
+            .and_then(|key| self.windows.iter().find(|s| s.key == key))
+            .map(|s| s.app.about_brand())
+            .unwrap_or_else(|| {
+                if self
+                    .windows
+                    .iter()
+                    .any(|s| s.app.about_brand() == winc_layout::AboutBrand::Krabo)
+                {
+                    winc_layout::AboutBrand::Krabo
+                } else {
+                    winc_layout::AboutBrand::Winc
+                }
+            });
         let (key, proxy) = self.reserve();
         let mut app = App::new(
             Editor::default(),
@@ -210,6 +224,7 @@ impl Winc {
             fonts,
             template.themes,
         );
+        app.brand = brand;
         app.window.settings_only = true;
         app.opening.parent_bounds = parent_bounds;
         app.set_lsp_settings_context(context);

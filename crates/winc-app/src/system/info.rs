@@ -12,13 +12,19 @@
 ///
 /// `display` 是窗口所用的显示协议（`Wayland`、`X11`），只在 Linux 上写出；系统版本读取失败时写
 /// `unknown`。读取一个系统接口或系统自带的小文件，耗时不随外部规模增长，可以在界面线程上调用。
+#[cfg(test)]
 pub fn report(display: Option<&str>) -> String {
+    report_for(winc_layout::PRODUCT_NAME, display)
+}
+
+/// 同经典 [`report`]，使用指定的产品名称 `product_name` 作为首行前缀。
+pub fn report_for(product_name: &str, display: Option<&str>) -> String {
     let system = os_version().unwrap_or_else(|| format!("{} unknown", std::env::consts::OS));
     let desktop = desktop(
         std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
         display,
     );
-    let mut report = format!("Winc {}\n{system}", winc_layout::version_label());
+    let mut report = format!("{product_name} {}\n{system}", winc_layout::version_label());
     if let Some(desktop) = desktop.filter(|_| cfg!(target_os = "linux")) {
         report.push_str(&format!(" ({desktop})"));
     }

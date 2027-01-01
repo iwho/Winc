@@ -27,9 +27,9 @@ mod window;
 mod window_menu;
 
 pub use app_menu::{
-    add_install_command_menu, add_release_notes_menu, add_settings_menu, intercept_quit,
-    keep_key_equivalents, on_menu_command, on_open_files, on_reopen, release_chord_keys,
-    relocalize_app_menu, suspend_menu_shortcuts,
+    add_about_menu, add_install_command_menu, add_release_notes_menu, add_settings_menu,
+    intercept_quit, keep_key_equivalents, on_menu_command, on_open_files, on_reopen,
+    release_chord_keys, relocalize_app_menu, set_app_brand, suspend_menu_shortcuts,
 };
 pub use command_menus::{
     CommandItem, CommandMenu, CommandMenuKind, on_command_menus, set_command_menus,

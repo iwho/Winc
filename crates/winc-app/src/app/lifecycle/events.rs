@@ -53,7 +53,7 @@ impl ApplicationHandler<UserEvent> for App {
                 .shell_title
                 .clone()
                 .or_else(|| self.window_title())
-                .unwrap_or_else(|| winc_layout::PRODUCT_NAME.to_owned());
+                .unwrap_or_else(|| self.about_brand().product_name().to_owned());
             let saved = self.saved_window_frame();
             // 从已有窗口打开的新窗口使用记录的大小（没有记录时使用默认大小），位置相对来源窗口向
             // 右下方偏移。偏移后的位置与记录的位置都按当前显示器校验，不在任何显示器上时由系统决定。
@@ -1265,6 +1265,12 @@ impl App {
             UserEvent::OpenSettings => {
                 self.show_window();
                 self.open_settings();
+            }
+            UserEvent::OpenAbout => {
+                self.show_window();
+                self.open_settings_target(crate::winc::SettingsTarget::Page(
+                    winc_layout::SettingsPage::About,
+                ));
             }
             #[cfg(target_os = "macos")]
             UserEvent::NativeText(text) => {

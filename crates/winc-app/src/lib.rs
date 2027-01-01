@@ -88,6 +88,11 @@ pub fn run_with_shell(options: Option<shell::ShellOptions>, factory: Option<shel
     }
     let skip_classic_restore = options.as_ref().is_some_and(|opt| opt.skip_classic_restore);
     let shell_title = options.as_ref().map(|opt| opt.title.clone());
+    let has_shell = options.is_some() || factory.is_some();
+    let exe_stem = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.file_stem()?.to_str().map(str::to_owned));
+    let app_brand = winc_layout::AboutBrand::detect(has_shell, exe_stem.as_deref());
     let shell_app_id = options.and_then(|opt| opt.app_id);
 
     // 作为 `git`、`ssh` 的 askpass 程序启动时不创建窗口。
@@ -455,6 +460,7 @@ pub fn run_with_shell(options: Option<shell::ShellOptions>, factory: Option<shel
     };
     let mut app = App::new(editor, proxy.clone(), bench, config, fonts, themes);
     app.shell_title = shell_title;
+    app.brand = app_brand;
     app.shell_skip_classic_restore = skip_classic_restore;
     if let (Some(factory), Some(proxy)) = (factory, proxy.clone()) {
         app.shell = Some(factory(shell::ShellWake::new(proxy)));

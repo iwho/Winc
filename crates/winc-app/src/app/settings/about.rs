@@ -110,7 +110,7 @@ impl App {
         }
         let url = match setting {
             Setting::PluginRequired(..) => self.plugin_required_url(setting),
-            _ => winc_layout::about_link(setting),
+            _ => winc_layout::about_link_for(self.about_brand(), setting),
         };
         let Some(url) = url else {
             return;
@@ -183,11 +183,14 @@ impl App {
         }
     }
 
-    /// 把版本信息（[`crate::system::info::report`]：版本、架构和系统）复制到剪贴板，供问题反馈
+    /// 把版本信息（[`crate::system::info::report_for`]：版本、架构和系统）复制到剪贴板，供问题反馈
     /// 使用，并在状态栏提示；`setting` 是「关于」页的版本号一行。
     pub(in crate::app) fn settings_copy_value(&mut self, setting: Setting) {
         self.settings.selected = setting;
-        let report = crate::system::info::report(self.display_protocol());
+        let report = crate::system::info::report_for(
+            self.about_brand().product_name(),
+            self.display_protocol(),
+        );
         self.set_clipboard(report, false);
         self.flash(t!("settings-version-info-copied"));
     }
@@ -206,5 +209,90 @@ impl App {
         }
         #[cfg(not(target_os = "linux"))]
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winc_layout::AboutBrand;
+
+    #[test]
+    fn copy_version_info_uses_active_brand_and_real_version() {
+        let mut classic = App::for_test(Editor::default(), Config::default());
+        assert_eq!(classic.about_brand(), AboutBrand::Winc);
+        classic.settings_copy_value(Setting::Version);
+        let classic_text = classic.clipboard_text().unwrap_or_default();
+        assert!(classic_text.starts_with(&format!("Winc {}", winc_version::VERSION)));
+
+        let mut krabo = App::for_test(Editor::default(), Config::default());
+        krabo.brand = AboutBrand::Krabo;
+        assert_eq!(krabo.about_brand(), AboutBrand::Krabo);
+        krabo.settings_copy_value(Setting::Version);
+        let krabo_text = krabo.clipboard_text().unwrap_or_default();
+        assert!(krabo_text.starts_with(&format!("Krabo {}", winc_version::VERSION)));
+        assert!(!krabo_text.starts_with("Winc "));
+
+        struct DummyShell;
+        impl crate::shell::ShellHost for DummyShell {}
+
+        let mut shelled = App::for_test(Editor::default(), Config::default());
+        assert_eq!(shelled.about_brand(), AboutBrand::Winc);
+        shelled.shell = Some(Box::new(DummyShell));
+        assert_eq!(shelled.about_brand(), AboutBrand::Krabo);
+        shelled.settings_copy_value(Setting::Version);
+        let shelled_text = shelled.clipboard_text().unwrap_or_default();
+        assert!(shelled_text.starts_with(&format!("Krabo {}", winc_version::VERSION)));
+    }
+
+    #[test]
+    fn about_value_area_matches_active_brand_text_width() {
+        let mut app = crate::app::snapshot::blank_app(false);
+        app.open_settings_local(crate::winc::SettingsTarget::Page(
+            winc_layout::SettingsPage::About,
+        ));
+        let layout = app.settings_layout();
+        let classic_area = app
+            .settings_value_area(&layout, Setting::Repository)
+            .unwrap();
+
+        app.brand = AboutBrand::Krabo;
+        let krabo_area = app
+            .settings_value_area(&layout, Setting::Repository)
+            .unwrap();
+        assert!(classic_area.w > 0.0 && krabo_area.w > 0.0);
+        // `DEEIX-AI/Winc` 与 `iwho/krabo` 宽度不同，点击热区必须跟随品牌文本计算。
+        assert_ne!(classic_area, krabo_area);
+    }
+
+    #[test]
+    fn open_about_targets_about_page_even_when_settings_already_open() {
+        let mut app = App::for_test(Editor::default(), Config::default());
+        app.brand = AboutBrand::Krabo;
+        app.open_settings_local(crate::winc::SettingsTarget::Page(
+            winc_layout::SettingsPage::General,
+        ));
+        assert!(app.settings.open);
+        assert_eq!(
+            app.settings.selected.page(),
+            winc_layout::SettingsPage::General
+        );
+
+        app.open_settings_target(crate::winc::SettingsTarget::Page(
+            winc_layout::SettingsPage::About,
+        ));
+        assert!(app.settings.open);
+        assert_eq!(
+            app.settings.selected.page(),
+            winc_layout::SettingsPage::About
+        );
+    }
+
+    #[test]
+    fn system_info_report_for_preserves_classic_default() {
+        let classic = crate::system::info::report(None);
+        let krabo = crate::system::info::report_for(winc_layout::KRABO_PRODUCT_NAME, None);
+        assert!(classic.starts_with(&format!("Winc {}", winc_version::VERSION)));
+        assert!(krabo.starts_with(&format!("Krabo {}", winc_version::VERSION)));
     }
 }
