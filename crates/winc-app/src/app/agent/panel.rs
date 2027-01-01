@@ -2652,12 +2652,13 @@ impl Panel {
     pub(crate) fn reject_head_dispatch(&mut self, error_code: &'static str) {
         if let Some(dispatch) = self.dispatch_queue.pop_front() {
             self.dispatch_opening = false;
+            let pending_order = self.pending_session_order.take();
             self.record_failed_dispatch(
                 self.backend,
                 dispatch.dispatch_id,
                 dispatch.title,
                 error_code,
-                self.pending_session_order.take(),
+                pending_order,
             );
         }
     }

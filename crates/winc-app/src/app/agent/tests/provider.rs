@@ -2992,6 +2992,8 @@ fn antigravity_dispatch_isolates_skip_and_non_skip_connections_without_disturbin
     struct TestShell;
     impl crate::shell::ShellHost for TestShell {}
 
+    type RecordedCommands = Rc<RefCell<Vec<(u64, winc_agent::Command)>>>;
+
     let connects: Rc<RefCell<Vec<(Backend, bool, RecordedCommands)>>> =
         Rc::new(RefCell::new(Vec::new()));
     let connects_hook = Rc::clone(&connects);

@@ -82,14 +82,16 @@ impl Panel {
                     if !is_existing {
                         self.conversations.remove(&key);
                     }
+                    let pending_order = self
+                        .pending_session_order
+                        .take()
+                        .or((order > 0).then_some(order));
                     self.record_failed_dispatch(
                         self.backend,
                         dispatch.dispatch_id.clone(),
                         dispatch.title.clone(),
                         "rejected",
-                        self.pending_session_order
-                            .take()
-                            .or((order > 0).then_some(order)),
+                        pending_order,
                     );
                     if self.connection == Connection::Ready && self.opening.is_none() {
                         self.start_next_dispatch();
