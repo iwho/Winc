@@ -1,0 +1,18 @@
+crates/winc-ade-runtime/src/bot_home.rs
+  h_3731d806487ea6 878-879,893-894,914-932,1073,1078,1087,1677,1682,1712-1713
+crates/winc-ade-runtime/src/bot_sync.rs
+  h_3731d806487ea6 218-227,240,323,429,431-449,451-463,467-469,898-1093
+crates/winc-ade-runtime/src/schedule.rs
+  h_3731d806487ea6 1,22
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "9c896055a153be847bd917fcc652494e9be9f097",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
