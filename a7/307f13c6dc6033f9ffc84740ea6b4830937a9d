@@ -1,0 +1,23 @@
+crates/winc-app/src/app/agent/pet.rs
+  s_ae9c489a08e8fa::t_e8732e9c1050bd 3
+crates/winc-app/src/app/agent/tests/mod.rs
+  s_ae9c489a08e8fa::t_93c30887f6604c 272
+crates/winc-app/src/view/agent/pet.rs
+  s_ae9c489a08e8fa::t_46659ce151b94a 23-24,80-85,88
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "a7307f13c6dc6033f9ffc84740ea6b4830937a9d",
+  "prompts": {},
+  "sessions": {
+    "s_ae9c489a08e8fa": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2d074-b4ae-7b20-b932-aa405c0eb39f",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
