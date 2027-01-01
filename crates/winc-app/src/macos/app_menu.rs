@@ -361,6 +361,97 @@ pub(super) fn character_palette_item() -> Option<Retained<AnyObject>> {
     }
 }
 
+/// 应用菜单使用的产品品牌（默认仍为经典 `Winc`）；只在启动时设置一次。
+static APP_BRAND: OnceLock<winc_layout::AboutBrand> = OnceLock::new();
+
+/// 设置 macOS 应用菜单使用的产品品牌；只有第一次调用生效。
+pub fn set_app_brand(brand: winc_layout::AboutBrand) {
+    let _ = APP_BRAND.set(brand);
+}
+
+fn current_app_brand() -> winc_layout::AboutBrand {
+    *APP_BRAND.get_or_init(|| {
+        let exe_stem = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.file_stem()?.to_str().map(str::to_owned));
+        winc_layout::AboutBrand::detect(false, exe_stem.as_deref())
+    })
+}
+
+fn app_menu_name(localized_name: &str, brand: winc_layout::AboutBrand) -> &str {
+    match brand {
+        winc_layout::AboutBrand::Krabo => winc_layout::KRABO_PRODUCT_NAME,
+        winc_layout::AboutBrand::Winc => localized_name,
+    }
+}
+
+/// 菜单栏「关于…」被选中时调用的回调；仅在 Krabo / ADE 外壳下替换系统默认关于面板。
+type AboutHandler = Box<dyn Fn() + Send + Sync>;
+
+static ABOUT_HANDLER: OnceLock<AboutHandler> = OnceLock::new();
+
+/// 菜单项「关于 Krabo」的动作名，添加在 `winit` 的应用委托上。
+const ABOUT_ACTION: &CStr = c"wincOpenAbout:";
+
+/// 将应用菜单中的「关于」项（`orderFrontStandardAboutPanel:`）改绑到 `open`，使 Krabo / ADE
+/// 外壳点击「关于 Krabo」时打开应用内「关于」页，保留真实版本、仓库地址与上游声明。
+///
+/// 必须在事件循环开始之后（`winit` 已建好菜单和应用委托）调用；只有第一次调用生效。
+pub fn add_about_menu(open: impl Fn() + Send + Sync + 'static) {
+    if ABOUT_HANDLER.set(Box::new(open)).is_err() {
+        return;
+    }
+
+    /// 实现 `- (void)wincOpenAbout:(id)sender`：菜单项「关于」的动作。
+    extern "C-unwind" fn open_about(_this: *mut AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
+        if let Some(open) = ABOUT_HANDLER.get() {
+            open();
+        }
+    }
+
+    let Some(delegate) = AnyClass::get(DELEGATE) else {
+        return;
+    };
+    add_method(delegate, ABOUT_ACTION, open_about);
+
+    // SAFETY: 在主线程调用；`app_menu_and_delegate` 返回的菜单和委托由 AppKit 持有，调用内有效，
+    // 满足 `rewire_about_item` 的要求。
+    unsafe {
+        if let Some((app_menu, target)) = app_menu_and_delegate() {
+            rewire_about_item(app_menu, target);
+        }
+    }
+}
+
+/// 在应用菜单 `app_menu` 中找到 `winit` 建的「关于」项（`orderFrontStandardAboutPanel:`），将其
+/// 动作改绑到 `target` 的 `wincOpenAbout:`；找到并改绑时返回 `true`。
+///
+/// # Safety
+///
+/// 只能在主线程调用；`app_menu` 必须是有效的 `NSMenu`，`target` 必须在菜单存在期间有效。
+unsafe fn rewire_about_item(app_menu: &AnyObject, target: &AnyObject) -> bool {
+    let standard = Sel::register(c"orderFrontStandardAboutPanel:");
+    let custom = Sel::register(ABOUT_ACTION);
+    // SAFETY: 由调用方保证在主线程调用且 `app_menu`、`target` 有效；用到的均为 `NSMenu` 与
+    // `NSMenuItem` 的公开 API。
+    unsafe {
+        let count: isize = msg_send![app_menu, numberOfItems];
+        for index in 0..count {
+            let item: *mut AnyObject = msg_send![app_menu, itemAtIndex: index];
+            let Some(item) = item.as_ref() else {
+                continue;
+            };
+            let action: Option<Sel> = msg_send![item, action];
+            if action == Some(standard) {
+                let () = msg_send![item, setTarget: target];
+                let () = msg_send![item, setAction: custom];
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// 菜单栏「设置…」被选中时调用的回调；只在主线程上设置和调用。
 type SettingsHandler = Box<dyn Fn() + Send + Sync>;
 
@@ -618,19 +709,43 @@ unsafe fn insert_install_item(app_menu: &AnyObject, target: &AnyObject) -> bool 
 /// 只能在主线程调用；`app_menu` 必须是有效的 `NSMenu`。
 unsafe fn localize_app_menu(app_menu: &AnyObject) {
     // SAFETY: `NSApplication`、`NSRunningApplication`、`NSMenu`、`NSMenuItem` 是公开 API，由调用方
-    // 保证在主线程调用。取出的字符串、菜单和菜单项由 AppKit 持有，判空后在本块内使用；新标题由
-    // `ns_string` 创建并持有到 `setTitle:` 之后，菜单项会复制它。
+    // 保证在主线程调用。取出的字符串、菜单和菜单项由 AppKit 持有，判空后在本块内使用。
     unsafe {
         let running: *mut AnyObject = msg_send![class!(NSRunningApplication), currentApplication];
         let shared: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-        let (Some(running), Some(shared)) = (running.as_ref(), shared.as_ref()) else {
+        let Some(shared) = shared.as_ref() else {
             return;
         };
-        let name: *mut AnyObject = msg_send![running, localizedName];
-        let Some(name) = name.as_ref().and_then(|s| rust_string(s)) else {
-            return;
+        let running_name = running.as_ref().and_then(|running| {
+            let name: *mut AnyObject = msg_send![running, localizedName];
+            name.as_ref().and_then(|s| rust_string(s))
+        });
+        let brand = current_app_brand();
+        let name = match (brand, running_name.as_deref()) {
+            (winc_layout::AboutBrand::Krabo, _) => winc_layout::KRABO_PRODUCT_NAME,
+            (winc_layout::AboutBrand::Winc, Some(name)) => name,
+            (winc_layout::AboutBrand::Winc, None) => return,
         };
         let services: *mut AnyObject = msg_send![shared, servicesMenu];
+        localize_app_menu_with_name(app_menu, services, name, brand);
+    }
+}
+
+/// 用给定的进程名 `localized_name` 和品牌 `brand` 本地化 `app_menu` 中可本地化的菜单项。
+///
+/// # Safety
+///
+/// 只能在主线程调用；`app_menu` 必须是有效的 `NSMenu`。
+unsafe fn localize_app_menu_with_name(
+    app_menu: &AnyObject,
+    services: *mut AnyObject,
+    localized_name: &str,
+    brand: winc_layout::AboutBrand,
+) {
+    let name = app_menu_name(localized_name, brand);
+    // SAFETY: 由调用方保证在主线程调用且 `app_menu` 有效。取出的菜单项由 AppKit 持有，判空后在
+    // 本块内使用；新标题由 `ns_string` 创建并持有到 `setTitle:` 之后，菜单项会复制它。
+    unsafe {
         let count: isize = msg_send![app_menu, numberOfItems];
         for index in 0..count {
             let item: *mut AnyObject = msg_send![app_menu, itemAtIndex: index];
@@ -642,7 +757,7 @@ unsafe fn localize_app_menu(app_menu: &AnyObject) {
             let title = if !submenu.is_null() && submenu == services {
                 Some(winc_i18n::t!("menu-services").to_owned())
             } else {
-                action.and_then(|action| app_menu_title(action.name().to_str().ok()?, &name))
+                action.and_then(|action| app_menu_title(action.name().to_str().ok()?, name))
             };
             if let Some(title) = title.and_then(|t| ns_string(&t)) {
                 let () = msg_send![item, setTitle: &*title];
@@ -669,7 +784,7 @@ pub fn relocalize_app_menu() {
 fn app_menu_title(action: &str, name: &str) -> Option<String> {
     use winc_i18n::t;
     Some(match action {
-        "orderFrontStandardAboutPanel:" => t!("menu-about", name = name),
+        "orderFrontStandardAboutPanel:" | "wincOpenAbout:" => t!("menu-about", name = name),
         "wincCheck:" => t!("menu-check-updates").to_owned(),
         "wincReleaseNotes:" => t!("menu-release-notes").to_owned(),
         "wincOpenSettings:" => t!("menu-settings").to_owned(),

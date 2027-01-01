@@ -364,7 +364,7 @@ fn draw_body(app: &mut App, frame: &mut Frame<'_>, layout: &SettingsLayout) -> O
     // 「关于」页最下方的版权与许可声明：小号淡色，居中；放不下时在末尾截短。
     if let Some(line) = layout.footer {
         let size = app.fonts.ui_small;
-        let text = winc_layout::legal_line();
+        let text = winc_layout::legal_line_for(app.about_brand());
         let text = ellipsize(frame, &text, size, line.w);
         let w = frame.measure(Font::ui(size), &text);
         let x = (line.x + (line.w - w) / 2.0).round();
@@ -845,7 +845,7 @@ fn draw_reset(
 /// 悬停时只在内容处铺悬停底色（[`winc_layout::value_area`]），点击范围与之相同。
 fn draw_link(app: &App, frame: &mut Frame<'_>, row: &SettingRow, clip: Rect) {
     let p = &*app.palette;
-    let text = winc_layout::about_value(row.setting).unwrap_or_default();
+    let text = winc_layout::about_value_for(app.about_brand(), row.setting).unwrap_or_default();
     let text_w = frame.measure(Font::ui(app.fonts.ui), &text);
     let icon_w = winc_layout::LINK_ICON_W;
     let area = winc_layout::value_area(row.control, text_w + icon_w);
@@ -882,19 +882,24 @@ fn draw_product(app: &mut App, frame: &mut Frame<'_>, row: &SettingRow, clip: Re
     let size = (SETTINGS_LOGO * frame.scale()).round() as u32;
     let logo = parts.logo;
     // 逐层出现期间每帧渲染一张；完整之后用留存的应用图标。
+    // Krabo 模式不使用 classic 的逐层动画，直接绘制 01 品牌图标，避免动画帧闪出旧标。
     let built;
-    let pixels: &[u8] = match app.about_logo_build() {
-        Some(build) if build < 1.0 => {
-            built = crate::app::setup::logo_frame(app.app_icon(), size, build);
-            &built
+    let pixels: &[u8] = if app.about_brand() == winc_layout::AboutBrand::Krabo {
+        app.product_logo(size)
+    } else {
+        match app.about_logo_build() {
+            Some(build) if build < 1.0 => {
+                built = crate::app::setup::logo_frame(app.app_icon(), size, build);
+                &built
+            }
+            _ => app.product_logo(size),
         }
-        _ => app.product_logo(size),
     };
     frame.pixels((logo.x, logo.y), size, size, pixels, clip);
 
     // 名称比界面文字大 7 点，随界面字号一同缩放。
     let name_size = app.fonts.ui + 7.0;
-    let name = winc_layout::PRODUCT_NAME;
+    let name = app.about_brand().product_name();
     let w = frame.measure(Font::ui(name_size), name);
     let x = (parts.name.x + (parts.name.w - w) / 2.0).round();
     label(frame, app, name_size, (x, parts.name), name, p.text, clip);

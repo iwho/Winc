@@ -22,6 +22,43 @@ pub const LINK_ICON_W: f32 = 6.0 + 9.0;
 /// 以及没有打开目录时的窗口标题中。命令行命令仍是小写的 `winc`。
 pub const PRODUCT_NAME: &str = "Winc";
 
+/// Krabo 应用的显示名。
+pub const KRABO_PRODUCT_NAME: &str = "Krabo";
+
+/// Krabo 应用的源码仓库地址。
+pub const KRABO_REPOSITORY_URL: &str = "https://github.com/iwho/krabo";
+
+/// 「关于」页与版本信息所用的产品品牌；默认仍为经典 [`AboutBrand::Winc`]。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AboutBrand {
+    /// 经典 Winc 编辑器。
+    #[default]
+    Winc,
+    /// Krabo（基于 Winc 的 ADE 应用）。
+    Krabo,
+}
+
+impl AboutBrand {
+    /// 按是否处于 ADE 外壳或可执行文件名是否为 `krabo`（忽略大小写）识别品牌。
+    #[must_use]
+    pub fn detect(has_shell: bool, exe_stem: Option<&str>) -> Self {
+        if has_shell || exe_stem.is_some_and(|stem| stem.eq_ignore_ascii_case("krabo")) {
+            Self::Krabo
+        } else {
+            Self::Winc
+        }
+    }
+
+    /// 界面显示的产品名称。
+    #[must_use]
+    pub const fn product_name(self) -> &'static str {
+        match self {
+            Self::Winc => PRODUCT_NAME,
+            Self::Krabo => KRABO_PRODUCT_NAME,
+        }
+    }
+}
+
 /// 「关于」页顶部产品信息的各部分：图标、名称、版本号与构建时间所在的行，水平居中。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ProductParts {
@@ -69,7 +106,15 @@ pub fn version_line() -> String {
 ///
 /// 与「开源许可」一行的全文链接一起，构成交互界面应显示的法律声明（GPL 第 0 条）。
 pub fn legal_line() -> String {
-    t!("settings-legal", license = env!("CARGO_PKG_LICENSE"))
+    legal_line_for(AboutBrand::Winc)
+}
+
+/// 返回指定品牌 `brand` 在「关于」页最下方的版权与许可声明（保留上游归属）。
+pub fn legal_line_for(brand: AboutBrand) -> String {
+    match brand {
+        AboutBrand::Winc => t!("settings-legal", license = env!("CARGO_PKG_LICENSE")),
+        AboutBrand::Krabo => t!("settings-legal-krabo", license = env!("CARGO_PKG_LICENSE")),
+    }
 }
 
 /// 返回「关于」页中链接的显示名（如「winc.si」）；不是链接时返回 `None`。
@@ -77,10 +122,21 @@ pub fn legal_line() -> String {
 /// 官网、仓库和许可证取自 `Cargo.toml` 的 `homepage`、`repository` 和 `license`；更新日志在
 /// 应用内打开，显示「查看」。
 pub fn about_value(setting: Setting) -> Option<String> {
+    about_value_for(AboutBrand::Winc, setting)
+}
+
+/// 返回指定品牌 `brand` 在「关于」页中链接的显示名；不是链接时返回 `None`。
+pub fn about_value_for(brand: AboutBrand, setting: Setting) -> Option<String> {
     let text = match setting {
         Setting::ReleaseNotes => return Some(t!("settings-release-notes-view").to_owned()),
-        Setting::Website => env!("CARGO_PKG_HOMEPAGE"),
-        Setting::Repository => env!("CARGO_PKG_REPOSITORY"),
+        Setting::Website => match brand {
+            AboutBrand::Winc => env!("CARGO_PKG_HOMEPAGE"),
+            AboutBrand::Krabo => KRABO_REPOSITORY_URL,
+        },
+        Setting::Repository => match brand {
+            AboutBrand::Winc => env!("CARGO_PKG_REPOSITORY"),
+            AboutBrand::Krabo => KRABO_REPOSITORY_URL,
+        },
         Setting::Community => COMMUNITY_URL,
         Setting::Discord => DISCORD_URL,
         Setting::Sponsor => SPONSOR_URL,
@@ -93,9 +149,21 @@ pub fn about_value(setting: Setting) -> Option<String> {
 
 /// 返回「关于」页中链接的地址；不是链接时返回 `None`。许可证链接到仓库中的许可证全文。
 pub fn about_link(setting: Setting) -> Option<String> {
-    let repository = env!("CARGO_PKG_REPOSITORY");
+    about_link_for(AboutBrand::Winc, setting)
+}
+
+/// 返回指定品牌 `brand` 在「关于」页中链接的地址；不是链接时返回 `None`。许可证链接到仓库中的
+/// 许可证全文。
+pub fn about_link_for(brand: AboutBrand, setting: Setting) -> Option<String> {
+    let repository = match brand {
+        AboutBrand::Winc => env!("CARGO_PKG_REPOSITORY"),
+        AboutBrand::Krabo => KRABO_REPOSITORY_URL,
+    };
     Some(match setting {
-        Setting::Website => env!("CARGO_PKG_HOMEPAGE").to_owned(),
+        Setting::Website => match brand {
+            AboutBrand::Winc => env!("CARGO_PKG_HOMEPAGE").to_owned(),
+            AboutBrand::Krabo => KRABO_REPOSITORY_URL.to_owned(),
+        },
         Setting::Repository => repository.to_owned(),
         Setting::Community => COMMUNITY_URL.to_owned(),
         Setting::Discord => DISCORD_URL.to_owned(),
@@ -119,4 +187,107 @@ pub fn version_label() -> String {
         other => other,
     };
     format!("{} ({arch})", winc_version::VERSION)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn about_brand_detects_shell_or_krabo_executable() {
+        assert_eq!(AboutBrand::detect(false, None), AboutBrand::Winc);
+        assert_eq!(AboutBrand::detect(false, Some("winc")), AboutBrand::Winc);
+        assert_eq!(
+            AboutBrand::detect(false, Some("winc-ade")),
+            AboutBrand::Winc
+        );
+        assert_eq!(AboutBrand::detect(true, None), AboutBrand::Krabo);
+        assert_eq!(
+            AboutBrand::detect(true, Some("winc-ade")),
+            AboutBrand::Krabo
+        );
+        assert_eq!(AboutBrand::detect(false, Some("krabo")), AboutBrand::Krabo);
+        assert_eq!(AboutBrand::detect(false, Some("Krabo")), AboutBrand::Krabo);
+        assert_eq!(AboutBrand::Winc.product_name(), "Winc");
+        assert_eq!(AboutBrand::Krabo.product_name(), "Krabo");
+    }
+
+    #[test]
+    fn about_links_and_values_keep_classic_default_and_override_krabo() {
+        assert_eq!(PRODUCT_NAME, "Winc");
+        assert_eq!(
+            about_link(Setting::Repository).as_deref(),
+            Some("https://github.com/DEEIX-AI/Winc")
+        );
+        assert_eq!(
+            about_value(Setting::Repository).as_deref(),
+            Some("DEEIX-AI/Winc")
+        );
+        assert_eq!(
+            about_link(Setting::Website).as_deref(),
+            Some("https://winc.si")
+        );
+        assert_eq!(about_value(Setting::Website).as_deref(), Some("winc.si"));
+
+        assert_eq!(
+            about_link_for(AboutBrand::Krabo, Setting::Repository).as_deref(),
+            Some(KRABO_REPOSITORY_URL)
+        );
+        assert_eq!(
+            about_value_for(AboutBrand::Krabo, Setting::Repository).as_deref(),
+            Some("iwho/krabo")
+        );
+        assert_eq!(
+            about_link_for(AboutBrand::Krabo, Setting::Website).as_deref(),
+            Some(KRABO_REPOSITORY_URL)
+        );
+        assert_eq!(
+            about_value_for(AboutBrand::Krabo, Setting::Website).as_deref(),
+            Some("iwho/krabo")
+        );
+        assert_eq!(
+            about_link_for(AboutBrand::Krabo, Setting::License).as_deref(),
+            Some("https://github.com/iwho/krabo/blob/HEAD/LICENSE")
+        );
+        assert_eq!(
+            about_value_for(AboutBrand::Krabo, Setting::License).as_deref(),
+            Some(env!("CARGO_PKG_LICENSE"))
+        );
+        assert_eq!(
+            about_link_for(AboutBrand::Krabo, Setting::Community),
+            about_link(Setting::Community)
+        );
+        assert_eq!(
+            about_link_for(AboutBrand::Krabo, Setting::Discord),
+            about_link(Setting::Discord)
+        );
+        assert_eq!(
+            about_link_for(AboutBrand::Krabo, Setting::Sponsor),
+            about_link(Setting::Sponsor)
+        );
+    }
+
+    #[test]
+    fn krabo_legal_line_preserves_upstream_attribution() {
+        let classic = legal_line();
+        assert_eq!(classic, legal_line_for(AboutBrand::Winc));
+        assert!(classic.contains("Chenyme"));
+        assert!(classic.contains("DEEIX AI"));
+        assert!(classic.contains(env!("CARGO_PKG_LICENSE")));
+        assert!(!classic.contains("Based on Winc"));
+        assert!(!classic.contains("基于 Winc"));
+
+        let krabo = legal_line_for(AboutBrand::Krabo);
+        assert!(krabo.contains("Winc"));
+        assert!(krabo.contains("Chenyme"));
+        assert!(krabo.contains("DEEIX AI"));
+        assert!(krabo.contains(env!("CARGO_PKG_LICENSE")));
+    }
+
+    #[test]
+    fn version_label_uses_real_workspace_version() {
+        let label = version_label();
+        assert!(label.starts_with(winc_version::VERSION));
+        assert!(version_line().contains(winc_version::VERSION));
+    }
 }

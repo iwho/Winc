@@ -1,4 +1,4 @@
-//! 打包（`cargo xtask dmg`）：macOS 的 winc.app 和安装用的 dmg，含应用图标、dmg 窗口的背景和布局。
+//! 打包（`cargo xtask dmg`）：默认生成正式本地 `Krabo.app` 与 dmg；同时保留传统发布用 `Winc` 与独立 `Krabo` 试用构建，含应用图标、dmg 窗口的背景和布局。
 
 use std::fs::File;
 use std::io::BufWriter;
@@ -22,9 +22,16 @@ const BUNDLE_ID: &str = "com.deeix.winc";
 /// 显示应用的名字，不显示包名。
 const APP_NAME: &str = "Winc";
 
-pub(crate) const APP_EXECUTABLE: &str = "winc-ade";
+/// Cargo 包名（同时产出 `krabo` 主程序与 `winc-ade` 兼容入口）。
+pub(crate) const APP_PACKAGE: &str = "winc-ade";
 
-/// 打包配置：正式 `Winc` 构建与独立 `Krabo` 试用构建共用同一套打包流程。
+/// 正式本地与试用 Krabo 的主程序文件名。
+const KRABO_EXECUTABLE: &str = "krabo";
+
+/// 传统发布用 Winc ADE 的主程序文件名。
+const WINC_EXECUTABLE: &str = "winc-ade";
+
+/// 打包配置：正式本地 `Krabo`、独立 `Krabo` 试用与传统发布 `Winc` 共用同一套打包流程。
 #[derive(Clone, Copy)]
 struct BundleProfile {
     /// `.app` 包名（如 `winc.app` 或 `Krabo.app`）。
@@ -33,7 +40,9 @@ struct BundleProfile {
     bundle_id: &'static str,
     /// 显示名（`CFBundleDisplayName`、`CFBundleName` 及 dmg 卷名）。
     app_name: &'static str,
-    /// `.app/Contents/MacOS/` 下的主程序文件名；构建时复用 `target/.../winc-ade`。
+    /// 从 `target/.../release/` 复制的源可执行文件名。
+    source_binary: &'static str,
+    /// `.app/Contents/MacOS/` 下的主程序文件名（也是 `CFBundleExecutable`）。
     executable: &'static str,
     /// 应用图标 SVG 源路径（相对 workspace 根目录）。
     icon_source: &'static str,
@@ -41,7 +50,7 @@ struct BundleProfile {
     icon_name: &'static str,
     /// 图标源 SVG 中底板的边长（像素，以 1024 × 1024 画布计）。
     icon_tile: f32,
-    /// 可选的 Icon Composer `.icon` 目录（仅正式 Winc 使用）。
+    /// 可选的 Icon Composer `.icon` 目录（仅传统发布 Winc 使用）。
     icon_composer_source: Option<&'static str>,
     /// 访达「服务」菜单项的英文键与默认标题。
     service_title: &'static str,
@@ -49,25 +58,29 @@ struct BundleProfile {
     service_title_zh_hans: &'static str,
     /// 访达「服务」菜单项的繁体中文标题。
     service_title_zh_hant: &'static str,
-    /// 输出到 `target/.../<bundle_dir_name>/` 下，确保试用包不覆盖正式 `bundle/winc.app`。
+    /// 输出到 `target/.../<bundle_dir_name>/` 下，确保不同配置互不覆盖。
     bundle_dir_name: &'static str,
+    /// 默认 dmg 相对 `target/release/` 的子目录；`None` 表示直接输出到 `target/release/`。
+    dmg_dir_name: Option<&'static str>,
     /// dmg 文件名前缀（`<artifact_stem>-<version>-<arch>.dmg`）。
     artifact_stem: &'static str,
-    /// 是否声明 `winc://` URL Scheme（试用包关闭，避免抢占正式版）。
+    /// 是否声明 `winc://` URL Scheme（Krabo 构建关闭，避免抢占经典版）。
     include_winc_url_scheme: bool,
-    /// 是否导出 `.winc-project` 类型并打包文档图标（试用包关闭，避免抢占正式版）。
+    /// 是否导出 `.winc-project` 类型并打包文档图标（Krabo 构建关闭，避免抢占经典版）。
     include_project_export: bool,
-    /// 文档关联是否全部降级为 `Alternate`（试用包开启，避免影响正式版默认打开方式）。
+    /// 文档关联是否全部降级为 `Alternate`（Krabo 构建开启，避免影响默认打开方式）。
     alternate_doc_types_only: bool,
-    /// 是否启用 Sparkle 与更新源配置（试用包关闭，避免下载框架或被正式版自动更新覆盖）。
+    /// 是否启用 Sparkle 与更新源配置（Krabo 构建关闭，避免下载框架或接收不匹配的更新）。
     enable_updates: bool,
 }
 
+/// 传统发布用 Winc 配置（供发布脚本显式调用 `winc-app` / `winc-dmg`）。
 const WINC_PROFILE: BundleProfile = BundleProfile {
     app_bundle_name: "winc.app",
     bundle_id: BUNDLE_ID,
     app_name: APP_NAME,
-    executable: APP_EXECUTABLE,
+    source_binary: WINC_EXECUTABLE,
+    executable: WINC_EXECUTABLE,
     icon_source: ICON_SOURCE,
     icon_name: ICON_NAME,
     icon_tile: ICON_TILE,
@@ -76,6 +89,7 @@ const WINC_PROFILE: BundleProfile = BundleProfile {
     service_title_zh_hans: "在 Winc 中打开",
     service_title_zh_hant: "在 Winc 中開啟",
     bundle_dir_name: "bundle",
+    dmg_dir_name: None,
     artifact_stem: "winc",
     include_winc_url_scheme: true,
     include_project_export: true,
@@ -83,12 +97,36 @@ const WINC_PROFILE: BundleProfile = BundleProfile {
     enable_updates: true,
 };
 
+/// 正式本地 Krabo 默认配置（`cargo xtask app` / `cargo xtask dmg`）。
+const KRABO_PROFILE: BundleProfile = BundleProfile {
+    app_bundle_name: "Krabo.app",
+    bundle_id: "dev.krabo.app",
+    app_name: "Krabo",
+    source_binary: KRABO_EXECUTABLE,
+    executable: KRABO_EXECUTABLE,
+    icon_source: "xtask/assets/krabo/icon.svg",
+    icon_name: "krabo",
+    icon_tile: ICON_TILE,
+    icon_composer_source: None,
+    service_title: "Open in Krabo",
+    service_title_zh_hans: "在 Krabo 中打开",
+    service_title_zh_hant: "在 Krabo 中開啟",
+    bundle_dir_name: "bundle-krabo-app",
+    dmg_dir_name: Some("bundle-krabo-dmg"),
+    artifact_stem: "Krabo",
+    include_winc_url_scheme: false,
+    include_project_export: false,
+    alternate_doc_types_only: true,
+    enable_updates: false,
+};
+
 /// 独立 Krabo 试用包配置。
 const KRABO_TRIAL_PROFILE: BundleProfile = BundleProfile {
     app_bundle_name: "Krabo.app",
     bundle_id: "com.deeix.krabo.trial",
     app_name: "Krabo",
-    executable: "krabo",
+    source_binary: KRABO_EXECUTABLE,
+    executable: KRABO_EXECUTABLE,
     icon_source: "xtask/assets/krabo/icon.svg",
     icon_name: "krabo",
     icon_tile: ICON_TILE,
@@ -97,6 +135,7 @@ const KRABO_TRIAL_PROFILE: BundleProfile = BundleProfile {
     service_title_zh_hans: "在 Krabo 中打开",
     service_title_zh_hant: "在 Krabo 中開啟",
     bundle_dir_name: "bundle-krabo",
+    dmg_dir_name: None,
     artifact_stem: "krabo",
     include_winc_url_scheme: false,
     include_project_export: false,
@@ -104,7 +143,20 @@ const KRABO_TRIAL_PROFILE: BundleProfile = BundleProfile {
     enable_updates: false,
 };
 
-/// 构建 release，组成临时签名（ad-hoc）的 `target/release/bundle/winc.app`，返回路径和版本号。
+/// 构建 release，组成临时签名（ad-hoc）的正式本地 `target/release/bundle-krabo-app/Krabo.app`，
+/// 返回路径和版本号。
+///
+/// 不覆盖传统发布 `bundle/winc.app` 与独立试用 `bundle-krabo/Krabo.app`；不携带 Sparkle 与更新源配置。
+///
+/// # Errors
+///
+/// 不在 macOS 上、目标不认识、构建或签名失败时返回原因。
+pub fn app(target: Option<&str>, prebuilt: bool) -> Result<(PathBuf, String), String> {
+    app_with_profile(&KRABO_PROFILE, target, prebuilt)
+}
+
+/// 构建 release，组成临时签名（ad-hoc）的传统发布用 `target/release/bundle/winc.app`，
+/// 返回路径和版本号。
 ///
 /// 应用包里有主程序、终端的辅助进程 `winc-pty`、`Sparkle.framework` 和图标。`target` 是 Rust 的
 /// 目标（`aarch64-apple-darwin` 或 `x86_64-apple-darwin`，在 Apple 芯片上交叉编译 Intel 版），
@@ -114,12 +166,12 @@ const KRABO_TRIAL_PROFILE: BundleProfile = BundleProfile {
 /// # Errors
 ///
 /// 不在 macOS 上、目标不认识、构建或签名失败时返回原因。
-pub fn app(target: Option<&str>, prebuilt: bool) -> Result<(PathBuf, String), String> {
+pub fn winc_app(target: Option<&str>, prebuilt: bool) -> Result<(PathBuf, String), String> {
     app_with_profile(&WINC_PROFILE, target, prebuilt)
 }
 
-/// 复用 `winc-ade` / `winc-pty` 构建产物，组成独立签名的
-/// `target/release/bundle-krabo/Krabo.app`（不覆盖正式 `bundle/winc.app`）。
+/// 复用 `krabo` / `winc-pty` 构建产物，组成独立签名的
+/// `target/release/bundle-krabo/Krabo.app`（不覆盖已有 `bundle/winc.app` 或 `bundle-krabo-app/Krabo.app`）。
 ///
 /// # Errors
 ///
@@ -186,7 +238,7 @@ fn app_with_profile(
     // 终端模块的辅助进程和主程序放在一起，主程序按自身旁边的位置查找辅助进程。
     let helper = contents.join("MacOS/winc-pty");
     std::fs::copy(
-        built.join(APP_EXECUTABLE),
+        built.join(profile.source_binary),
         contents.join("MacOS").join(profile.executable),
     )
     .map_err(io)?;
@@ -328,7 +380,18 @@ const TEXT_SIZE: f64 = 12.0;
 const APP_AT: (u32, u32) = (160, 186);
 /// 「应用程序」替身的图标中心；背景上的箭头画在两个图标正中间。
 const APPLICATIONS_AT: (u32, u32) = (480, 186);
-/// 构建 release 版 `winc.app` 和 `.dmg`，只在 macOS 上可用。
+/// 构建 release 版正式本地 `Krabo.app` 和 `bundle-krabo-dmg/Krabo-<version>-<arch>.dmg`。
+///
+/// 签名是本机临时签名（ad-hoc），不携带 Sparkle 与更新源配置，不覆盖已有 Winc 或试用包。
+///
+/// # Errors
+///
+/// 构建失败、`signed` 的签名无效、打包用的系统工具执行失败时返回错误描述。
+pub fn dmg(signed: Option<&Path>, output: Option<&Path>) -> Result<(), String> {
+    dmg_with_profile(&KRABO_PROFILE, signed, output)
+}
+
+/// 构建 release 版传统发布用 `winc.app` 和 `.dmg`，只在 macOS 上可用。
 ///
 /// 签名是本机临时签名（ad-hoc），没有公证，从网上下载的副本首次打开需要用户放行。`signed` 是
 /// 已经用 Developer ID 签好名的 winc.app：给出时不构建、不重新签名，校验后原样装进 dmg。
@@ -336,7 +399,7 @@ const APPLICATIONS_AT: (u32, u32) = (480, 186);
 /// # Errors
 ///
 /// 构建失败、`signed` 的签名无效、打包用的系统工具执行失败时返回错误描述。
-pub fn dmg(signed: Option<&Path>, output: Option<&Path>) -> Result<(), String> {
+pub fn winc_dmg(signed: Option<&Path>, output: Option<&Path>) -> Result<(), String> {
     dmg_with_profile(&WINC_PROFILE, signed, output)
 }
 
@@ -347,6 +410,13 @@ pub fn dmg(signed: Option<&Path>, output: Option<&Path>) -> Result<(), String> {
 /// 构建失败、`signed` 的签名无效、打包用的系统工具执行失败时返回错误描述。
 pub fn krabo_dmg(signed: Option<&Path>, output: Option<&Path>) -> Result<(), String> {
     dmg_with_profile(&KRABO_TRIAL_PROFILE, signed, output)
+}
+
+fn default_dmg_path(profile: &BundleProfile, release: &Path, version: &str, arch: &str) -> PathBuf {
+    let dir = profile
+        .dmg_dir_name
+        .map_or_else(|| release.to_path_buf(), |name| release.join(name));
+    dir.join(format!("{}-{version}-{arch}.dmg", profile.artifact_stem))
 }
 
 fn dmg_with_profile(
@@ -424,7 +494,7 @@ fn dmg_with_profile(
         .arg(&writable))?;
 
     let image = output.map_or_else(
-        || release.join(format!("{}-{version}-{arch}.dmg", profile.artifact_stem)),
+        || default_dmg_path(profile, &release, &version, &arch),
         Path::to_path_buf,
     );
     if let Some(parent) = image.parent() {
@@ -1525,6 +1595,71 @@ mod tests {
     }
 
     #[test]
+    fn krabo_default_profile_sets_official_identity_and_isolates_outputs() {
+        let updates = sparkle::UpdateConfig {
+            channels: vec![("stable".into(), "https://example.invalid/feed".into())],
+            public_key: "dummy-key".into(),
+        };
+        let plist = info_plist_for(&KRABO_PROFILE, "1.2.3", &updates, "arm64", false);
+        assert!(plist.contains("<key>CFBundleIdentifier</key>\n\t<string>dev.krabo.app</string>"));
+        assert!(plist.contains("<key>CFBundleDisplayName</key>\n\t<string>Krabo</string>"));
+        assert!(plist.contains("<key>CFBundleName</key>\n\t<string>Krabo</string>"));
+        assert!(plist.contains("<key>CFBundleExecutable</key>\n\t<string>krabo</string>"));
+        assert!(plist.contains("<key>CFBundleIconFile</key>\n\t<string>krabo</string>"));
+        assert!(!plist.contains("<key>CFBundleIconName</key>"));
+        assert!(!plist.contains("<key>CFBundleURLTypes</key>"));
+        assert!(!plist.contains("<key>UTExportedTypeDeclarations</key>"));
+        assert!(!plist.contains("com.deeix.winc"));
+        assert!(!plist.contains("com.deeix.krabo.trial"));
+        assert!(!plist.contains("<string>Owner</string>"));
+        assert!(!plist.contains("<string>Default</string>"));
+        assert!(!plist.contains("SUFeedURL"));
+        assert!(!plist.contains("SUPublicEDKey"));
+        assert!(plist.contains("<string>Open in Krabo</string>"));
+        assert!(plist.contains("<string>openInWinc</string>"));
+        assert_eq!(KRABO_PROFILE.source_binary, "krabo");
+        assert_eq!(KRABO_PROFILE.executable, "krabo");
+        assert_eq!(KRABO_PROFILE.icon_source, KRABO_TRIAL_PROFILE.icon_source);
+        assert_eq!(WINC_PROFILE.source_binary, "winc-ade");
+        assert_eq!(WINC_PROFILE.executable, "winc-ade");
+        assert_eq!(KRABO_TRIAL_PROFILE.source_binary, "krabo");
+        assert_eq!(KRABO_TRIAL_PROFILE.executable, "krabo");
+
+        let release = Path::new("target/release");
+        let winc_dmg = default_dmg_path(&WINC_PROFILE, release, "1.2.3", "arm64");
+        let trial_dmg = default_dmg_path(&KRABO_TRIAL_PROFILE, release, "1.2.3", "arm64");
+        let krabo_dmg = default_dmg_path(&KRABO_PROFILE, release, "1.2.3", "arm64");
+        assert_eq!(winc_dmg, release.join("winc-1.2.3-arm64.dmg"));
+        assert_eq!(trial_dmg, release.join("krabo-1.2.3-arm64.dmg"));
+        assert_eq!(
+            krabo_dmg,
+            release.join("bundle-krabo-dmg/Krabo-1.2.3-arm64.dmg")
+        );
+        // Case-insensitive APFS safety: no two profiles collide even after lowercasing.
+        let lower_dmgs = [
+            winc_dmg.to_string_lossy().to_ascii_lowercase(),
+            trial_dmg.to_string_lossy().to_ascii_lowercase(),
+            krabo_dmg.to_string_lossy().to_ascii_lowercase(),
+        ];
+        assert_ne!(lower_dmgs[0], lower_dmgs[1]);
+        assert_ne!(lower_dmgs[0], lower_dmgs[2]);
+        assert_ne!(lower_dmgs[1], lower_dmgs[2]);
+
+        let lower_dirs = [
+            WINC_PROFILE.bundle_dir_name.to_ascii_lowercase(),
+            KRABO_TRIAL_PROFILE.bundle_dir_name.to_ascii_lowercase(),
+            KRABO_PROFILE.bundle_dir_name.to_ascii_lowercase(),
+        ];
+        assert_ne!(lower_dirs[0], lower_dirs[1]);
+        assert_ne!(lower_dirs[0], lower_dirs[2]);
+        assert_ne!(lower_dirs[1], lower_dirs[2]);
+
+        assert_ne!(KRABO_PROFILE.bundle_id, WINC_PROFILE.bundle_id);
+        assert_ne!(KRABO_PROFILE.bundle_id, KRABO_TRIAL_PROFILE.bundle_id);
+        assert_ne!(WINC_PROFILE.bundle_id, KRABO_TRIAL_PROFILE.bundle_id);
+    }
+
+    #[test]
     fn krabo_trial_profile_isolates_bundle_identity_and_associations() {
         let updates = sparkle::UpdateConfig {
             channels: vec![("stable".into(), "https://example.invalid/feed".into())],
@@ -1580,26 +1715,29 @@ mod tests {
         use std::process::Stdio;
 
         let updates = sparkle::UpdateConfig::default();
-        let plist = info_plist_for(&KRABO_TRIAL_PROFILE, "1.2.3", &updates, "arm64", false);
-        let mut child = Command::new("plutil")
-            .args(["-lint", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn plutil");
-        child
-            .stdin
-            .as_mut()
-            .expect("plutil stdin")
-            .write_all(plist.as_bytes())
-            .expect("write plist");
-        let output = child.wait_with_output().expect("wait plutil");
-        assert!(
-            output.status.success(),
-            "plutil failed: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        for profile in [&KRABO_PROFILE, &KRABO_TRIAL_PROFILE] {
+            let plist = info_plist_for(profile, "1.2.3", &updates, "arm64", false);
+            let mut child = Command::new("plutil")
+                .args(["-lint", "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn plutil");
+            child
+                .stdin
+                .as_mut()
+                .expect("plutil stdin")
+                .write_all(plist.as_bytes())
+                .expect("write plist");
+            let output = child.wait_with_output().expect("wait plutil");
+            assert!(
+                output.status.success(),
+                "plutil failed for {}: {}{}",
+                profile.bundle_id,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }

@@ -57,3 +57,103 @@ fn opened_urls_reach_the_handler_as_targets() {
         ]
     );
 }
+
+#[test]
+fn app_menu_brand_name_and_titles_preserve_classic_and_use_krabo() {
+    use winc_layout::AboutBrand;
+
+    assert_eq!(app_menu_name("Winc", AboutBrand::Winc), "Winc");
+    assert_eq!(app_menu_name("winc-ade", AboutBrand::Winc), "winc-ade");
+    assert_eq!(app_menu_name("winc-ade", AboutBrand::Krabo), "Krabo");
+    assert_eq!(app_menu_name("krabo", AboutBrand::Krabo), "Krabo");
+
+    let about_standard = app_menu_title("orderFrontStandardAboutPanel:", "Krabo");
+    let about_custom = app_menu_title("wincOpenAbout:", "Krabo");
+    assert_eq!(about_standard, about_custom);
+    assert!(about_custom.as_deref().is_some_and(|t| t.contains("Krabo")));
+    assert!(
+        app_menu_title("hide:", "Krabo")
+            .as_deref()
+            .is_some_and(|t| t.contains("Krabo"))
+    );
+    assert!(
+        app_menu_title("terminate:", "Krabo")
+            .as_deref()
+            .is_some_and(|t| t.contains("Krabo"))
+    );
+    assert!(
+        app_menu_title("orderFrontStandardAboutPanel:", "Winc")
+            .as_deref()
+            .is_some_and(|t| t.contains("Winc"))
+    );
+}
+
+#[test]
+fn rewire_and_localize_app_menu_updates_about_entry_for_krabo() {
+    use winc_layout::AboutBrand;
+
+    // SAFETY: 测试在独立 `NSMenu` / `NSMenuItem` 上调用公开 AppKit 方法；`alloc` / `init`
+    // 创建的对象交由 `Retained` 或菜单持有，测试结束前释放。
+    unsafe {
+        let menu_title = super::super::files::ns_string("App").unwrap();
+        let menu: *mut AnyObject = msg_send![class!(NSMenu), alloc];
+        let menu: Retained<AnyObject> =
+            Retained::from_raw(msg_send![menu, initWithTitle: &*menu_title]).unwrap();
+
+        let add = |title: &str, action: &CStr| -> Retained<AnyObject> {
+            let t = super::super::files::ns_string(title).unwrap();
+            let k = super::super::files::ns_string("").unwrap();
+            let item: *mut AnyObject = msg_send![class!(NSMenuItem), alloc];
+            let item: Retained<AnyObject> = Retained::from_raw(msg_send![
+                item,
+                initWithTitle: &*t,
+                action: Sel::register(action),
+                keyEquivalent: &*k
+            ])
+            .unwrap();
+            let () = msg_send![&*menu, addItem: &*item];
+            item
+        };
+
+        let about = add("About winc-ade", c"orderFrontStandardAboutPanel:");
+        let hide = add("Hide winc-ade", c"hide:");
+        let quit = add("Quit winc-ade", c"terminate:");
+
+        let target: Retained<AnyObject> =
+            Retained::from_raw(msg_send![class!(NSObject), new]).unwrap();
+        assert!(rewire_about_item(&menu, &target));
+        assert!(!rewire_about_item(&menu, &target));
+
+        let actual_action: Option<Sel> = msg_send![&*about, action];
+        let actual_target: *mut AnyObject = msg_send![&*about, target];
+        assert_eq!(actual_action, Some(Sel::register(ABOUT_ACTION)));
+        assert_eq!(actual_target, Retained::as_ptr(&target).cast_mut());
+
+        localize_app_menu_with_name(&menu, std::ptr::null_mut(), "winc-ade", AboutBrand::Krabo);
+        let item_title = |item: &AnyObject| -> String {
+            let title: *mut AnyObject = msg_send![item, title];
+            rust_string(title.as_ref().unwrap()).unwrap()
+        };
+        assert_eq!(
+            item_title(&about),
+            winc_i18n::t!("menu-about", name = "Krabo")
+        );
+        assert_eq!(
+            item_title(&hide),
+            winc_i18n::t!("menu-hide", name = "Krabo")
+        );
+        assert_eq!(
+            item_title(&quit),
+            winc_i18n::t!("menu-quit", name = "Krabo")
+        );
+
+        // 确认经典 Winc 品牌不受污染。
+        localize_app_menu_with_name(&menu, std::ptr::null_mut(), "Winc", AboutBrand::Winc);
+        assert_eq!(
+            item_title(&about),
+            winc_i18n::t!("menu-about", name = "Winc")
+        );
+        assert_eq!(item_title(&hide), winc_i18n::t!("menu-hide", name = "Winc"));
+        assert_eq!(item_title(&quit), winc_i18n::t!("menu-quit", name = "Winc"));
+    }
+}

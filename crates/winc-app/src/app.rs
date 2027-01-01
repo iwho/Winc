@@ -197,6 +197,9 @@ pub enum UserEvent {
     /// 菜单栏的「设置…」（或 ⌘,）被触发；设置已打开时关闭设置。
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     OpenSettings,
+    /// 菜单栏的「关于 Krabo」被触发；打开或聚焦设置窗口的「关于」页。
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    OpenAbout,
     /// macOS 内容视图在按键以外收到的文本提交。
     #[cfg(target_os = "macos")]
     NativeText(String),
@@ -1149,6 +1152,8 @@ pub struct App {
     shell_review_previous_all_locked: Option<bool>,
     /// 外壳指定的窗口标题；为空时沿用默认标题。
     pub(crate) shell_title: Option<String>,
+    /// 「关于」页与 macOS 应用菜单使用的产品品牌；默认仍为经典 `Winc`。
+    pub(crate) brand: winc_layout::AboutBrand,
     /// 退出时是否跳过经典编辑器的现场写回。
     pub(crate) shell_skip_classic_restore: bool,
     /// 外部文件临时项目编辑态（与普通项目工作树上下文隔离）。
@@ -1156,6 +1161,15 @@ pub struct App {
 }
 
 impl App {
+    /// 返回当前窗口在「关于」页、版本信息与 macOS 应用菜单中使用的产品品牌。
+    pub(crate) fn about_brand(&self) -> winc_layout::AboutBrand {
+        if self.brand == winc_layout::AboutBrand::Krabo || self.shell.is_some() {
+            winc_layout::AboutBrand::Krabo
+        } else {
+            winc_layout::AboutBrand::Winc
+        }
+    }
+
     /// 构造供反转控制外壳读取的字体字号与基线度量。
     fn shell_fonts(&self) -> crate::shell::ShellFonts {
         crate::shell::ShellFonts {

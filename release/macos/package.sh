@@ -63,7 +63,7 @@ sign_external() (
 
 case "$phase" in
   app)
-    cargo xtask app --target "$target" --no-build
+    cargo xtask winc-app --target "$target" --no-build
     mkdir -p "$bundle/macos"
     mv "$bundle/winc.app" "$app"
     if [[ "$mode" == apple ]]; then
@@ -102,7 +102,7 @@ case "$phase" in
   dmg)
     [[ -d "$app" ]] || fail "missing $app"
     mkdir -p "$bundle/dmg"
-    cargo xtask dmg --app "$app" --output "$dmg"
+    cargo xtask winc-dmg --app "$app" --output "$dmg"
     ;;
   sign-dmg)
     [[ -s "$dmg" ]] || fail "missing $dmg"
