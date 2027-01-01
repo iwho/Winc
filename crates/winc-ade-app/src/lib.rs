@@ -10,6 +10,7 @@ pub mod draw;
 mod home_tree;
 pub use home_tree::HomeAction;
 pub mod layout;
+mod nav_tree_prefs;
 mod schedules;
 use winc_ade_runtime::BotItemKind;
 use winc_ade_runtime::delivery::{Ledger, Ticket};
@@ -577,7 +578,7 @@ fn unread_bots<'a>(
     unread
 }
 
-fn bot_entry_from_record(rec: &BotRecord) -> BotEntry {
+fn bot_entry_from_record_with_collapsed(rec: &BotRecord, collapsed: bool) -> BotEntry {
     let preview = if rec.system_prompt.trim().is_empty() {
         format!("默认客户端：{}", rec.backend.name())
     } else {
@@ -591,8 +592,12 @@ fn bot_entry_from_record(rec: &BotRecord) -> BotEntry {
         color: rec.color,
         preview,
         backend: rec.backend,
-        collapsed: true,
+        collapsed,
     }
+}
+
+fn bot_entry_from_record(rec: &BotRecord) -> BotEntry {
+    bot_entry_from_record_with_collapsed(rec, nav_tree_prefs::DEFAULT_BOT_COLLAPSED)
 }
 
 /// Shared startup/refresh path: discover before rebuilding machine-local managed files.
@@ -687,6 +692,8 @@ pub struct WincAdeShell {
     bots_collapsed: bool,
     projects_collapsed: bool,
     collapsed_projects: BTreeSet<PathBuf>,
+    nav_tree_prefs_path: Option<PathBuf>,
+    nav_tree_prefs: nav_tree_prefs::NavTreePrefs,
     bots: Vec<BotEntry>,
     bot_records: Vec<BotRecord>,
     active_bot_id: Option<String>,
@@ -870,7 +877,13 @@ impl WincAdeShell {
     #[must_use]
     pub fn with_runtime(wake: ShellWake, runtime: RuntimeClient) -> Self {
         {
-            let mut shell = Self::with_runtime_wake(AppWake::Host(wake), runtime);
+            let snapshot = runtime.snapshot();
+            let mut shell = Self::with_runtime_snapshot_with_prefs(
+                AppWake::Host(wake),
+                runtime,
+                snapshot,
+                nav_tree_prefs::nav_tree_prefs_path(),
+            );
             if let Some(path) = delivery_path() {
                 match Ledger::load(&path) {
                     Ok(l) => {
@@ -884,16 +897,25 @@ impl WincAdeShell {
         }
     }
 
-    fn with_runtime_wake(wake: AppWake, runtime: RuntimeClient) -> Self {
-        let snapshot = runtime.snapshot();
-        Self::with_runtime_snapshot(wake, runtime, snapshot)
+    #[cfg(test)]
+    fn with_runtime_snapshot(
+        wake: AppWake,
+        runtime: RuntimeClient,
+        snapshot: RuntimeSnapshot,
+    ) -> Self {
+        Self::with_runtime_snapshot_with_prefs(wake, runtime, snapshot, None)
     }
 
-    fn with_runtime_snapshot(
+    fn with_runtime_snapshot_with_prefs(
         wake: AppWake,
         mut runtime: RuntimeClient,
         snapshot: RuntimeSnapshot,
+        nav_tree_prefs_path: Option<PathBuf>,
     ) -> Self {
+        let nav_tree_prefs = nav_tree_prefs_path
+            .as_deref()
+            .map(nav_tree_prefs::NavTreePrefs::load)
+            .unwrap_or_default();
         let selected_project = snapshot
             .ui
             .selected_project
@@ -945,7 +967,15 @@ impl WincAdeShell {
                 }
             }
         }
-        let bots = bot_records.iter().map(bot_entry_from_record).collect();
+        let bots = bot_records
+            .iter()
+            .map(|rec| {
+                let collapsed = nav_tree_prefs
+                    .bot_collapsed(&rec.id)
+                    .unwrap_or(nav_tree_prefs::DEFAULT_BOT_COLLAPSED);
+                bot_entry_from_record_with_collapsed(rec, collapsed)
+            })
+            .collect();
         let next_bot_seq = bot_records
             .iter()
             .filter_map(|b| b.id.strip_prefix("bot-")?.parse::<u64>().ok())
@@ -984,6 +1014,7 @@ impl WincAdeShell {
             .filter(|url| !url.trim().is_empty());
         let maintenance = snapshot.ui.maintenance.clone();
         let bots_auto_sync = snapshot.ui.bots_auto_sync;
+        let initial_expanded_worktrees = nav_tree_prefs.initial_expanded_worktrees();
         let active_bot_id = None;
         let mut shell = Self {
             wake,
@@ -1005,9 +1036,11 @@ impl WincAdeShell {
             inbox_unread_only: false,
             search: TextField::default(),
             search_open: false,
-            bots_collapsed: false,
-            projects_collapsed: false,
-            collapsed_projects: BTreeSet::new(),
+            bots_collapsed: nav_tree_prefs.bots_collapsed(),
+            projects_collapsed: nav_tree_prefs.projects_collapsed(),
+            collapsed_projects: nav_tree_prefs.initial_collapsed_projects(),
+            nav_tree_prefs_path,
+            nav_tree_prefs,
             bots,
             bot_records,
             active_bot_id,
@@ -1049,7 +1082,7 @@ impl WincAdeShell {
             next_bot_seq,
             wt_input_project: None,
             visible_worktrees,
-            expanded_worktrees: BTreeSet::new(),
+            expanded_worktrees: initial_expanded_worktrees,
             auto_expanded_running: BTreeSet::new(),
             wt_menu_project: None,
             wt_client_picker: None,
@@ -1429,22 +1462,38 @@ impl WincAdeShell {
         resolve_bots_root(self.bots_root.as_deref())
     }
 
+    fn save_nav_tree_prefs(&self) {
+        if let Some(path) = &self.nav_tree_prefs_path {
+            let _ = self.nav_tree_prefs.save(path);
+        }
+    }
+
+    fn rebuild_bot_entries(&mut self) {
+        let prev_collapsed: BTreeMap<String, bool> = self
+            .bots
+            .iter()
+            .map(|b| (b.id.clone(), b.collapsed))
+            .collect();
+        self.bots = self
+            .bot_records
+            .iter()
+            .map(|rec| {
+                let collapsed = prev_collapsed
+                    .get(&rec.id)
+                    .copied()
+                    .or_else(|| self.nav_tree_prefs.bot_collapsed(&rec.id))
+                    .unwrap_or(nav_tree_prefs::DEFAULT_BOT_COLLAPSED);
+                bot_entry_from_record_with_collapsed(rec, collapsed)
+            })
+            .collect();
+    }
+
     fn sync_bots_from_root(&mut self, notify: bool) {
         let root = self.active_bots_root();
         let (records, errors) = sync_bot_records_from_root(&root, &self.bot_records);
         if records != self.bot_records {
             self.bot_records = records;
-            self.bots = self
-                .bot_records
-                .iter()
-                .map(|rec| {
-                    let mut entry = bot_entry_from_record(rec);
-                    if let Some(old) = self.bots.iter().find(|old| old.id == rec.id) {
-                        entry.collapsed = old.collapsed;
-                    }
-                    entry
-                })
-                .collect();
+            self.rebuild_bot_entries();
             self.next_bot_seq = self
                 .bot_records
                 .iter()
@@ -1976,7 +2025,13 @@ impl WincAdeShell {
                 RuntimeEvent::TaskDispatched(rec) => {
                     let from = rec.from_bot.as_deref().unwrap_or("Bot");
                     self.ensure_visible_worktree(&rec.repo, &rec.worktree);
-                    self.expanded_worktrees.insert(rec.worktree.clone());
+                    if !self
+                        .expanded_worktrees
+                        .iter()
+                        .any(|p| draw::same_path(p, &rec.worktree))
+                    {
+                        self.expanded_worktrees.insert(rec.worktree.clone());
+                    }
                     if !self.external_daemon && !self.active_host_dispatches.contains_key(&rec.id) {
                         self.pending_dispatches.push_back(rec.clone());
                     }
@@ -2008,25 +2063,10 @@ impl WincAdeShell {
                 &self.snapshot.visible_worktrees,
             );
             if self.snapshot.bots != previous.bots && self.snapshot.bots != self.bot_records {
-                let prev_collapsed: std::collections::BTreeMap<String, bool> = self
-                    .bots
-                    .iter()
-                    .map(|b| (b.id.clone(), b.collapsed))
-                    .collect();
                 self.bot_records = self.snapshot.bots.clone();
                 self.reload_all_bot_schedules();
                 self.request_schedule_reload();
-                self.bots = self
-                    .bot_records
-                    .iter()
-                    .map(|rec| {
-                        let mut entry = bot_entry_from_record(rec);
-                        if let Some(&collapsed) = prev_collapsed.get(&rec.id) {
-                            entry.collapsed = collapsed;
-                        }
-                        entry
-                    })
-                    .collect();
+                self.rebuild_bot_entries();
                 let max_seq = self
                     .bot_records
                     .iter()
@@ -2056,8 +2096,10 @@ impl WincAdeShell {
                     changed.push(repo.clone());
                 }
                 for path in removed {
-                    self.expanded_worktrees.remove(&path);
-                    self.auto_expanded_running.remove(&path);
+                    self.expanded_worktrees
+                        .retain(|p| !draw::same_path(p, &path));
+                    self.auto_expanded_running
+                        .retain(|p| !draw::same_path(p, &path));
                     if self
                         .wt_client_picker
                         .as_ref()
@@ -2562,6 +2604,8 @@ impl WincAdeShell {
             }
             HitTarget::ToggleBotsSection => {
                 self.bots_collapsed = !self.bots_collapsed;
+                self.nav_tree_prefs.set_bots_collapsed(self.bots_collapsed);
+                self.save_nav_tree_prefs();
             }
             HitTarget::AddBot => {
                 self.bot_menu = None;
@@ -2657,6 +2701,9 @@ impl WincAdeShell {
                 self.bot_menu = None;
                 self.bot_records.retain(|b| b.id != bot_id);
                 self.bots.retain(|b| b.id != bot_id);
+                if self.nav_tree_prefs.remove_bot(&bot_id) {
+                    self.save_nav_tree_prefs();
+                }
                 if self.active_bot_id.as_deref() == Some(bot_id.as_str()) {
                     self.set_active_bot_id(None);
                 }
@@ -2672,6 +2719,8 @@ impl WincAdeShell {
                 self.bot_menu = None;
                 if let Some(bot) = self.bots.iter_mut().find(|b| b.id == bot_id) {
                     bot.collapsed = !bot.collapsed;
+                    self.nav_tree_prefs.set_bot_collapsed(&bot_id, bot.collapsed);
+                    self.save_nav_tree_prefs();
                 }
             }
             HitTarget::OpenDispatchBot { bot_id, worktree } => {
@@ -2735,6 +2784,9 @@ impl WincAdeShell {
             }
             HitTarget::ToggleProjectsSection => {
                 self.projects_collapsed = !self.projects_collapsed;
+                self.nav_tree_prefs
+                    .set_projects_collapsed(self.projects_collapsed);
+                self.save_nav_tree_prefs();
             }
             HitTarget::NewSessionInProject(root) => {
                 self.selected_project = Some(root.clone());
@@ -2863,23 +2915,29 @@ impl WincAdeShell {
                 self.save_visible_worktrees(&repo);
             }
             HitTarget::ToggleWorktreeSessions(wt_path) => {
-                if self
+                let expanded = if self
                     .expanded_worktrees
                     .iter()
                     .any(|p| draw::same_path(p, &wt_path))
                 {
                     self.expanded_worktrees
                         .retain(|p| !draw::same_path(p, &wt_path));
+                    false
                 } else {
-                    self.expanded_worktrees.insert(wt_path);
-                }
+                    self.expanded_worktrees.insert(wt_path.clone());
+                    true
+                };
+                self.nav_tree_prefs
+                    .set_worktree_expanded(&wt_path, expanded);
+                self.save_nav_tree_prefs();
             }
             HitTarget::ToggleWorktreeInput(repo) => {
                 if self.wt_input_project.as_ref() == Some(&repo) {
                     self.wt_input_project = None;
                     self.focus = FocusTarget::None;
                 } else {
-                    self.collapsed_projects.remove(&repo);
+                    self.collapsed_projects
+                        .retain(|p| !draw::same_path(p, &repo));
                     self.selected_project = Some(repo.clone());
                     self.wt_input_project = Some(repo);
                     self.focus = FocusTarget::WorktreeBranch;
@@ -3460,8 +3518,15 @@ impl WincAdeShell {
                 }
             }
             HitTarget::ToggleProject(root) => {
-                if self.collapsed_projects.contains(&root) {
-                    self.collapsed_projects.remove(&root);
+                if self
+                    .collapsed_projects
+                    .iter()
+                    .any(|p| draw::same_path(p, &root))
+                {
+                    self.collapsed_projects
+                        .retain(|p| !draw::same_path(p, &root));
+                    self.nav_tree_prefs.set_project_collapsed(&root, false);
+                    self.save_nav_tree_prefs();
                     self.selected_project = Some(root.clone());
                     self.selected_worktree = Some(root.clone());
                     self.selected_diff_file = None;
@@ -3476,7 +3541,13 @@ impl WincAdeShell {
                     );
                 } else {
                     self.collapsed_projects.insert(root.clone());
-                    if self.wt_input_project.as_ref() == Some(&root) {
+                    self.nav_tree_prefs.set_project_collapsed(&root, true);
+                    self.save_nav_tree_prefs();
+                    if self
+                        .wt_input_project
+                        .as_ref()
+                        .is_some_and(|p| draw::same_path(p, &root))
+                    {
                         self.wt_input_project = None;
                     }
                 }
@@ -7988,6 +8059,496 @@ mod tests {
 
         sync_auto_expanded_worktrees(&mut expanded, &mut auto_expanded, &[running_session]);
         assert!(expanded.contains(&wt));
+    }
+
+    fn make_test_bot(id: &str, name: &str) -> BotRecord {
+        BotRecord {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            avatar: None,
+            color: None,
+            backend: Backend::Codex,
+            workspace_dir: None,
+            system_prompt: String::new(),
+            memory_enabled: true,
+            sessions: Vec::new(),
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn u1_mixed_tree_toggles_survive_refresh_and_restart() {
+        let base = std::env::temp_dir().join(format!(
+            "ade-u1-tree-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bots_root = base.join("bots");
+        let prefs_path = base.join("ade-nav-tree.json");
+        std::fs::create_dir_all(&bots_root).unwrap();
+
+        let repo_a = base.join("repo-a");
+        let repo_b = base.join("repo-b");
+        let wt_a1 = base.join("repo-a-wt-1");
+        let wt_a2 = base.join("repo-a-wt-2");
+        let wt_b1 = base.join("repo-b-wt-1");
+
+        let make_snapshot = |bots: Vec<BotRecord>| {
+            let mut snapshot = RuntimeSnapshot::default();
+            snapshot.ui.bots_root = Some(bots_root.clone());
+            snapshot.ui.bots_repo_url = Some("https://example.com/bots.git".into());
+            snapshot.ui.bots_auto_sync = false;
+            snapshot.projects = vec![
+                winc_ade_runtime::ProjectRecord {
+                    root: repo_a.clone(),
+                    name: "repo-a".into(),
+                    color: None,
+                    last_opened_at: 1,
+                },
+                winc_ade_runtime::ProjectRecord {
+                    root: repo_b.clone(),
+                    name: "repo-b".into(),
+                    color: None,
+                    last_opened_at: 2,
+                },
+            ];
+            snapshot.worktrees.insert(
+                repo_a.clone(),
+                vec![
+                    WorktreeRecord {
+                        path: repo_a.clone(),
+                        branch: Some("main".into()),
+                        oid: None,
+                        locked: false,
+                        prunable: false,
+                    },
+                    WorktreeRecord {
+                        path: wt_a1.clone(),
+                        branch: Some("feat-a1".into()),
+                        oid: None,
+                        locked: false,
+                        prunable: false,
+                    },
+                    WorktreeRecord {
+                        path: wt_a2.clone(),
+                        branch: Some("feat-a2".into()),
+                        oid: None,
+                        locked: false,
+                        prunable: false,
+                    },
+                ],
+            );
+            snapshot.worktrees.insert(
+                repo_b.clone(),
+                vec![
+                    WorktreeRecord {
+                        path: repo_b.clone(),
+                        branch: Some("main".into()),
+                        oid: None,
+                        locked: false,
+                        prunable: false,
+                    },
+                    WorktreeRecord {
+                        path: wt_b1.clone(),
+                        branch: Some("feat-b1".into()),
+                        oid: None,
+                        locked: false,
+                        prunable: false,
+                    },
+                ],
+            );
+            snapshot.bots = bots;
+            snapshot
+        };
+
+        let initial_bots = vec![
+            make_test_bot("bot-1", "Bot 1"),
+            make_test_bot("bot-2", "Bot 2"),
+            make_test_bot("bot-3", "Bot 3"),
+        ];
+        let mut shell = WincAdeShell::with_runtime_snapshot_with_prefs(
+            AppWake::Noop,
+            RuntimeClient::new(),
+            make_snapshot(initial_bots.clone()),
+            Some(prefs_path.clone()),
+        );
+
+        // 混合切换项目总组/单项、Bot总组/单项、worktree。
+        hit_action(&mut shell, HitTarget::ToggleProjectsSection);
+        hit_action(&mut shell, HitTarget::ToggleProject(repo_a.clone()));
+        hit_action(&mut shell, HitTarget::ToggleBotsSection);
+        hit_action(&mut shell, HitTarget::ToggleBot("bot-1".into()));
+        hit_action(&mut shell, HitTarget::ToggleBot("bot-2".into()));
+        hit_action(&mut shell, HitTarget::ToggleBot("bot-2".into()));
+        hit_action(&mut shell, HitTarget::ToggleBot("bot-3".into()));
+        hit_action(&mut shell, HitTarget::ToggleWorktreeSessions(wt_a1.clone()));
+        hit_action(&mut shell, HitTarget::ToggleWorktreeSessions(wt_a2.clone()));
+        hit_action(&mut shell, HitTarget::ToggleWorktreeSessions(wt_a2.clone()));
+        hit_action(&mut shell, HitTarget::ToggleWorktreeSessions(wt_b1.clone()));
+
+        assert!(shell.projects_collapsed);
+        assert!(shell.bots_collapsed);
+        assert!(shell.collapsed_projects.iter().any(|p| draw::same_path(p, &repo_a)));
+        assert!(!shell.collapsed_projects.iter().any(|p| draw::same_path(p, &repo_b)));
+        assert!(!shell.bots.iter().find(|b| b.id == "bot-1").unwrap().collapsed);
+        assert!(shell.bots.iter().find(|b| b.id == "bot-2").unwrap().collapsed);
+        assert!(!shell.bots.iter().find(|b| b.id == "bot-3").unwrap().collapsed);
+        assert!(shell.expanded_worktrees.iter().any(|p| draw::same_path(p, &wt_a1)));
+        assert!(!shell.expanded_worktrees.iter().any(|p| draw::same_path(p, &wt_a2)));
+        assert!(shell.expanded_worktrees.iter().any(|p| draw::same_path(p, &wt_b1)));
+
+        // 刷新路径 1：sync_bots_from_root 发现新 Bot，旧 Bot 折叠状态保持不变，新 Bot 沿用默认折叠。
+        std::fs::create_dir_all(bots_root.join("bot-4")).unwrap();
+        std::fs::write(
+            bots_root.join("bot-4/bot.json"),
+            r#"{"id":"bot-4","name":"Bot 4","agent":"codex"}"#,
+        )
+        .unwrap();
+        shell.sync_bots_from_root(false);
+        assert!(!shell.bots.iter().find(|b| b.id == "bot-1").unwrap().collapsed);
+        assert!(shell.bots.iter().find(|b| b.id == "bot-2").unwrap().collapsed);
+        assert!(!shell.bots.iter().find(|b| b.id == "bot-3").unwrap().collapsed);
+        assert!(shell.bots.iter().find(|b| b.id == "bot-4").unwrap().collapsed);
+
+        // 刷新路径 2：运行时快照刷新（poll_runtime_events）新增 bot-5，既有手动状态逐项不变。
+        let mut runtime = RuntimeClient::start_in_process(
+            RuntimeConfig {
+                state_path: None,
+                host_managed_dispatch: true,
+            },
+            || {},
+        );
+        let mut refreshed_bots = shell.bot_records.clone();
+        refreshed_bots.push(make_test_bot("bot-5", "Bot 5"));
+        runtime
+            .send(RuntimeCommand::SaveBots(refreshed_bots.clone()))
+            .unwrap();
+        runtime.send(RuntimeCommand::Ping).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while runtime.snapshot().bots.len() < 5 {
+            assert!(Instant::now() < deadline, "timed out waiting for SaveBots");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        shell.runtime = runtime;
+        shell_action(&mut shell, |shell, ctx| {
+            let _ = shell.pump_runtime(ctx);
+        });
+        assert!(shell.projects_collapsed);
+        assert!(shell.bots_collapsed);
+        assert!(shell.collapsed_projects.iter().any(|p| draw::same_path(p, &repo_a)));
+        assert!(!shell.collapsed_projects.iter().any(|p| draw::same_path(p, &repo_b)));
+        assert!(!shell.bots.iter().find(|b| b.id == "bot-1").unwrap().collapsed);
+        assert!(shell.bots.iter().find(|b| b.id == "bot-2").unwrap().collapsed);
+        assert!(!shell.bots.iter().find(|b| b.id == "bot-3").unwrap().collapsed);
+        assert!(shell.bots.iter().find(|b| b.id == "bot-4").unwrap().collapsed);
+        assert!(shell.bots.iter().find(|b| b.id == "bot-5").unwrap().collapsed);
+        assert!(shell.expanded_worktrees.iter().any(|p| draw::same_path(p, &wt_a1)));
+        assert!(!shell.expanded_worktrees.iter().any(|p| draw::same_path(p, &wt_a2)));
+        assert!(shell.expanded_worktrees.iter().any(|p| draw::same_path(p, &wt_b1)));
+        shell.runtime.shutdown();
+
+        // 重启：仅带 bot-1/bot-2 启动，随后经刷新同步到 bot-3，验证重启及延迟刷新后逐项一致。
+        let restart_runtime = RuntimeClient::start_in_process(
+            RuntimeConfig {
+                state_path: None,
+                host_managed_dispatch: true,
+            },
+            || {},
+        );
+        let mut restarted = WincAdeShell::with_runtime_snapshot_with_prefs(
+            AppWake::Noop,
+            restart_runtime,
+            make_snapshot(vec![
+                make_test_bot("bot-1", "Bot 1"),
+                make_test_bot("bot-2", "Bot 2"),
+            ]),
+            Some(prefs_path),
+        );
+        assert!(restarted.projects_collapsed);
+        assert!(restarted.bots_collapsed);
+        assert!(restarted.collapsed_projects.iter().any(|p| draw::same_path(p, &repo_a)));
+        assert!(!restarted.collapsed_projects.iter().any(|p| draw::same_path(p, &repo_b)));
+        assert!(!restarted.bots.iter().find(|b| b.id == "bot-1").unwrap().collapsed);
+        assert!(restarted.bots.iter().find(|b| b.id == "bot-2").unwrap().collapsed);
+        assert!(restarted.bots.iter().find(|b| b.id == "bot-4").unwrap().collapsed);
+        assert!(restarted.expanded_worktrees.iter().any(|p| draw::same_path(p, &wt_a1)));
+        assert!(!restarted.expanded_worktrees.iter().any(|p| draw::same_path(p, &wt_a2)));
+        assert!(restarted.expanded_worktrees.iter().any(|p| draw::same_path(p, &wt_b1)));
+
+        // bot-3 在重启后通过运行时刷新到达，仍按 Bot ID 恢复已保存的展开偏好。
+        restarted
+            .runtime
+            .send(RuntimeCommand::SaveBots(initial_bots))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while restarted.runtime.snapshot().bots.len() < 3 {
+            assert!(Instant::now() < deadline, "timed out waiting for restarted SaveBots");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        shell_action(&mut restarted, |shell, ctx| {
+            let _ = shell.pump_runtime(ctx);
+        });
+        assert!(!restarted.bots.iter().find(|b| b.id == "bot-3").unwrap().collapsed);
+        restarted.runtime.shutdown();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn u2_missing_legacy_and_new_items_keep_defaults() {
+        let base = std::env::temp_dir().join(format!(
+            "ade-u2-tree-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bots_root = base.join("bots");
+        let prefs_path = base.join("ade-nav-tree.json");
+        std::fs::create_dir_all(&bots_root).unwrap();
+
+        let repo_old = base.join("repo-old");
+        let repo_new = base.join("repo-new");
+        let wt_old = base.join("wt-old");
+        let wt_new = base.join("wt-new");
+
+        let mut snapshot = RuntimeSnapshot::default();
+        snapshot.ui.bots_root = Some(bots_root.clone());
+        snapshot.ui.bots_repo_url = Some("https://example.com/bots.git".into());
+        snapshot.ui.bots_auto_sync = false;
+        snapshot.projects = vec![winc_ade_runtime::ProjectRecord {
+            root: repo_old.clone(),
+            name: "repo-old".into(),
+            color: None,
+            last_opened_at: 1,
+        }];
+        snapshot.bots = vec![make_test_bot("bot-old", "Old Bot")];
+
+        // 1) 无记录文件时，全部沿用默认状态。
+        let mut shell = WincAdeShell::with_runtime_snapshot_with_prefs(
+            AppWake::Noop,
+            RuntimeClient::new(),
+            snapshot.clone(),
+            Some(prefs_path.clone()),
+        );
+        assert!(!shell.bots_collapsed);
+        assert!(!shell.projects_collapsed);
+        assert!(shell.collapsed_projects.is_empty());
+        assert!(shell.expanded_worktrees.is_empty());
+        assert!(shell.bots[0].collapsed);
+
+        // 手动修改已有项后落盘。
+        hit_action(&mut shell, HitTarget::ToggleProject(repo_old.clone()));
+        hit_action(&mut shell, HitTarget::ToggleBot("bot-old".into()));
+        hit_action(&mut shell, HitTarget::ToggleWorktreeSessions(wt_old.clone()));
+
+        // 2) 重启并加入新增项目、新增 Bot、新增 worktree：旧项保留偏好，新增项沿用默认。
+        snapshot.projects.push(winc_ade_runtime::ProjectRecord {
+            root: repo_new.clone(),
+            name: "repo-new".into(),
+            color: None,
+            last_opened_at: 2,
+        });
+        snapshot.bots.push(make_test_bot("bot-new", "New Bot"));
+        let restarted = WincAdeShell::with_runtime_snapshot_with_prefs(
+            AppWake::Noop,
+            RuntimeClient::new(),
+            snapshot.clone(),
+            Some(prefs_path.clone()),
+        );
+        assert!(!restarted.bots_collapsed);
+        assert!(!restarted.projects_collapsed);
+        assert!(restarted.collapsed_projects.iter().any(|p| draw::same_path(p, &repo_old)));
+        assert!(!restarted.collapsed_projects.iter().any(|p| draw::same_path(p, &repo_new)));
+        assert!(!restarted.bots.iter().find(|b| b.id == "bot-old").unwrap().collapsed);
+        assert!(restarted.bots.iter().find(|b| b.id == "bot-new").unwrap().collapsed);
+        assert!(restarted.expanded_worktrees.iter().any(|p| draw::same_path(p, &wt_old)));
+        assert!(!restarted.expanded_worktrees.iter().any(|p| draw::same_path(p, &wt_new)));
+
+        // 3) 旧版不完整配置文件：缺失字段沿用默认，不报错。
+        std::fs::write(&prefs_path, r#"{"version":1}"#).unwrap();
+        let legacy = WincAdeShell::with_runtime_snapshot_with_prefs(
+            AppWake::Noop,
+            RuntimeClient::new(),
+            snapshot,
+            Some(prefs_path),
+        );
+        assert!(!legacy.bots_collapsed);
+        assert!(!legacy.projects_collapsed);
+        assert!(legacy.collapsed_projects.is_empty());
+        assert!(legacy.expanded_worktrees.is_empty());
+        assert!(legacy.bots.iter().all(|b| b.collapsed));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn u1_u2_temporary_expands_do_not_overwrite_manual_preferences() {
+        let base = std::env::temp_dir().join(format!(
+            "ade-u1-temp-expand-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bots_root = base.join("bots");
+        let prefs_path = base.join("ade-nav-tree.json");
+        std::fs::create_dir_all(&bots_root).unwrap();
+
+        let repo_collapsed = base.join("repo-collapsed");
+        let repo_other = base.join("repo-other");
+        let wt_default = base.join("wt-default");
+        let wt_manual_collapsed = base.join("wt-manual-collapsed");
+        let wt_manual_expanded = base.join("wt-manual-expanded");
+
+        let mut snapshot = RuntimeSnapshot::default();
+        snapshot.ui.bots_root = Some(bots_root);
+        snapshot.ui.bots_repo_url = Some("https://example.com/bots.git".into());
+        snapshot.ui.bots_auto_sync = false;
+        snapshot.bots = vec![make_test_bot("bot-1", "Bot 1")];
+
+        let mut shell = WincAdeShell::with_runtime_snapshot_with_prefs(
+            AppWake::Noop,
+            RuntimeClient::new(),
+            snapshot.clone(),
+            Some(prefs_path.clone()),
+        );
+
+        // 建立手动偏好：折叠 Bots 总组、折叠 repo_collapsed、显式折叠 wt_manual_collapsed、显式展开 wt_manual_expanded。
+        hit_action(&mut shell, HitTarget::ToggleBotsSection);
+        hit_action(&mut shell, HitTarget::ToggleProject(repo_collapsed.clone()));
+        hit_action(
+            &mut shell,
+            HitTarget::ToggleWorktreeSessions(wt_manual_collapsed.clone()),
+        );
+        hit_action(
+            &mut shell,
+            HitTarget::ToggleWorktreeSessions(wt_manual_collapsed.clone()),
+        );
+        hit_action(
+            &mut shell,
+            HitTarget::ToggleWorktreeSessions(wt_manual_expanded.clone()),
+        );
+
+        // 触发各类临时展开：运行中会话自动展开、+WT 临时展开项目、新建 Bot 会话临时展开 Bots/Bot。
+        let running_default = ShellAgentSession {
+            bot_id: None,
+            dispatch_id: Some("d-1".to_owned()),
+            worktree: wt_default.clone(),
+            backend_key: "codex",
+            id: "s-1".to_owned(),
+            title: "run-1".to_owned(),
+            active: false,
+            selected_in_worktree: false,
+            running: true,
+            waiting: false,
+            failed: false,
+            error_code: None,
+            retry_at: None,
+            completed_at: None,
+            order: 1,
+        };
+        let running_manual_collapsed = ShellAgentSession {
+            worktree: wt_manual_collapsed.clone(),
+            dispatch_id: Some("d-2".to_owned()),
+            id: "s-2".to_owned(),
+            ..running_default.clone()
+        };
+        sync_auto_expanded_worktrees(
+            &mut shell.expanded_worktrees,
+            &mut shell.auto_expanded_running,
+            &[running_default.clone(), running_manual_collapsed],
+        );
+        assert!(shell.expanded_worktrees.iter().any(|p| draw::same_path(p, &wt_default)));
+        assert!(
+            shell
+                .expanded_worktrees
+                .iter()
+                .any(|p| draw::same_path(p, &wt_manual_collapsed))
+        );
+
+        hit_action(&mut shell, HitTarget::ToggleWorktreeInput(repo_collapsed.clone()));
+        assert!(!shell.collapsed_projects.iter().any(|p| draw::same_path(p, &repo_collapsed)));
+
+        hit_action(&mut shell, HitTarget::AddBotSession("bot-1".into()));
+        assert!(!shell.bots_collapsed);
+        assert!(!shell.bots[0].collapsed);
+
+        // 即使在临时展开期间发生其他手动切换并落盘，也不得把临时展开写入持久化偏好。
+        hit_action(&mut shell, HitTarget::ToggleProject(repo_other.clone()));
+
+        let restarted = WincAdeShell::with_runtime_snapshot_with_prefs(
+            AppWake::Noop,
+            RuntimeClient::new(),
+            snapshot.clone(),
+            Some(prefs_path.clone()),
+        );
+        assert!(restarted.bots_collapsed);
+        assert!(restarted.bots[0].collapsed);
+        assert!(
+            restarted
+                .collapsed_projects
+                .iter()
+                .any(|p| draw::same_path(p, &repo_collapsed))
+        );
+        assert!(
+            restarted
+                .collapsed_projects
+                .iter()
+                .any(|p| draw::same_path(p, &repo_other))
+        );
+        assert!(
+            !restarted
+                .expanded_worktrees
+                .iter()
+                .any(|p| draw::same_path(p, &wt_default))
+        );
+        assert!(
+            !restarted
+                .expanded_worktrees
+                .iter()
+                .any(|p| draw::same_path(p, &wt_manual_collapsed))
+        );
+        assert!(
+            restarted
+                .expanded_worktrees
+                .iter()
+                .any(|p| draw::same_path(p, &wt_manual_expanded))
+        );
+
+        // 运行中自动展开后用户手动收起：同一轮不再弹回，且重启后仍保持折叠。
+        let mut shell2 = restarted;
+        sync_auto_expanded_worktrees(
+            &mut shell2.expanded_worktrees,
+            &mut shell2.auto_expanded_running,
+            std::slice::from_ref(&running_default),
+        );
+        assert!(shell2.expanded_worktrees.iter().any(|p| draw::same_path(p, &wt_default)));
+        hit_action(&mut shell2, HitTarget::ToggleWorktreeSessions(wt_default.clone()));
+        sync_auto_expanded_worktrees(
+            &mut shell2.expanded_worktrees,
+            &mut shell2.auto_expanded_running,
+            std::slice::from_ref(&running_default),
+        );
+        assert!(!shell2.expanded_worktrees.iter().any(|p| draw::same_path(p, &wt_default)));
+        let restarted2 = WincAdeShell::with_runtime_snapshot_with_prefs(
+            AppWake::Noop,
+            RuntimeClient::new(),
+            snapshot,
+            Some(prefs_path),
+        );
+        assert!(
+            !restarted2
+                .expanded_worktrees
+                .iter()
+                .any(|p| draw::same_path(p, &wt_default))
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     fn make_test_item(id: &str, from: &str, to: &str, status: BotItemStatus) -> BotItemRecord {
