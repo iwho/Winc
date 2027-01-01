@@ -154,7 +154,7 @@ pub fn run_with_shell(options: Option<shell::ShellOptions>, factory: Option<shel
             return;
         }
         Ok(args) if args.version => {
-            println!("winc {}", winc_version::VERSION);
+            println!("{}", cli::version_line(exe_stem.as_deref()));
             return;
         }
         Ok(args) => args,

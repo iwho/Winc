@@ -1,11 +1,11 @@
 <p align="center">
-  <img src="./crates/winc-app/assets/icon.svg" alt="winc" width="128" />
+  <img src="./xtask/assets/krabo/icon.svg" alt="Krabo" width="112" />
 </p>
 
-<h1 align="center">Winc Agent</h1>
+<h1 align="center">Krabo</h1>
 
 <p align="center">
-  AI 写代码优先、极致轻快的人机协同智能编辑器（基于 <a href="https://github.com/DEEIX-AI/Winc">DEEIX-AI/Winc</a>）。
+  一个人，一支 AI 研发团队。基于 <a href="https://github.com/DEEIX-AI/Winc">DEEIX-AI/Winc</a> 的轻量级原生 AI 研发工作台与代码编辑器。
 </p>
 
 <p align="center">
@@ -13,8 +13,10 @@
 </p>
 
 <p align="center">
+  <a href="https://krabo.dev"><img alt="Website" src="https://img.shields.io/badge/Website-krabo.dev-FD5541" /></a>
+  <a href="https://github.com/iwho/krabo/releases/tag/ade-v0.6.0"><img alt="Release" src="https://img.shields.io/badge/Release-ade--v0.6.0-blue" /></a>
+  <a href="https://github.com/iwho/krabo/tree/main"><img alt="Branch" src="https://img.shields.io/badge/Branch-main-2ea44f" /></a>
   <a href="https://github.com/DEEIX-AI/Winc"><img alt="Upstream" src="https://img.shields.io/badge/Upstream-DEEIX--AI%2FWinc-black" /></a>
-  <a href="https://github.com/iwho/Winc/releases/latest"><img alt="Releases" src="https://img.shields.io/badge/Releases-agent--v0.4.4-blue" /></a>
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue" /></a>
   <a href="https://github.com/DEEIX-AI/cpui"><img alt="Built with CPUI" src="https://img.shields.io/badge/Built%20with-CPUI-6e40c9" /></a>
   <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-b7410e" />
@@ -22,111 +24,200 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/iwho/Winc/releases/latest"><img alt="下载 Winc Agent" src="./.github/assets/download-zh.svg" /></a>
+  <a href="https://krabo.dev">krabo.dev</a> ·
+  <a href="https://github.com/iwho/krabo/releases/tag/ade-v0.6.0">下载发布页（ade-v0.6.0）</a> ·
+  <a href="#升级与回退指南">升级与回退</a> ·
+  <a href="#从源代码构建">从源码构建</a> ·
+  <a href="https://github.com/DEEIX-AI/Winc">上游 Winc</a>
 </p>
 
 ## 致谢与项目背景
 
-首先诚挚感谢开源项目 **[DEEIX-AI/Winc](https://github.com/DEEIX-AI/Winc)**（`GPL-3.0-or-later`）。Winc 用 Rust 与自研 CPU 渲染引擎打造了一个极少见的轻量级桌面编辑器——约 0.1 秒冷启动、打开百兆文件仅占约 35 MB 内存，每一次滚动、跳转与差异对比都即时跟手。
+首先诚挚感谢开源项目 **[DEEIX-AI/Winc](https://github.com/DEEIX-AI/Winc)**（`GPL-3.0-or-later`，Copyright 2026 Chenyme and DEEIX AI）以及 **[CPUI](https://github.com/DEEIX-AI/cpui)**（`cpui-render`）。Winc 用 Rust 与自研 CPU 渲染引擎打造了极轻快的桌面编辑器底座——约 0.1 秒冷启动、打开百兆文件仅占约 35 MB 内存，每一次滚动、跳转与差异对比都即时跟手。
 
-### 为什么要做这个分支？
+### 分支模型与上游关系
 
-上游 `DEEIX-AI/Winc` 的发展方向是专注纯粹、极速的通用编辑器，目前规划不在主线中支持内置 Agent 侧边栏。我们完全尊重上游的技术路线；但我们自己在实际研发中有明确的**原生 Agent 侧边栏**需求，因此将本仓库定位为一个长期维护的软分叉（Soft Fork）：`dev` 分支保持与 `upstream/dev` 纯净同步，`winc-agent` 作为长期主干持续同步上游全部性能与编辑能力改进，并独立演进 Agent 协同功能。
+上游 `DEEIX-AI/Winc` 专注纯粹、极速的通用编辑器，不在主线内置 Agent 侧边栏。Krabo 尊重上游路线，并在其核心底座之上构建原生多 Bot AI 研发工作台：
 
-### 项目愿景：AI 写代码优先，但保留极速、清醒的人机协同
+- **`main`** 为 Krabo 日常主干（`feature/*`、`fix/*`、`release/*` 与经审查的上游同步分支均合入 `main`；Bot 派工须显式传入 `--base main`）；
+- **`winc-ade`** 仅保留历史提交，不再作为新的日常主干；
+- **`dev`** 保留用于上游镜像与既有 CI 规则兼容；
+- **`upstream/*`** 用于引入并审查来自 `DEEIX-AI/Winc` 的变更，验证后再合回 `main`（当前已同步至上游 `v0.4.408`）。
 
-当下的软件开发正在转向 **AI-First（AI 写代码优先）** 的工作模式：
+完整规范见 [Krabo 分支、CI 与协作规范](docs/architecture/krabo-workflow.md) 与 [上游同步防丢校验](docs/architecture/upstream-sync.md)。
 
-- **AI 负责主力编写**：日常编码越来越多地由人与 Coding Agent 对话协作完成；
-- **人必须高效阅读与把关**：人依然需要高频地**阅读、理解、审查并精准修改 AI 产出的代码**。
+### 愿景：一个人，一支 AI 研发团队
 
-然而现有的两类工具都存在明显断层：
-- **纯终端 CLI Agent**（如 Codex CLI / Claude Code）：写代码很强，但读多文件代码、看并排词级 Diff、跳转定义/引用、预览 Mermaid/Markdown 文档、精准圈选上下文都比较痛苦；
-- **重型 AI IDE**：动辄占用数 GB 内存、启动缓慢，塞满了面向传统手写代码的重型插件与弹窗。
+软件研发正在转向 **AI-First（AI 写代码优先）+ 人机协同** 的模式：
 
-**Winc Agent 的定位就是补齐这块空白**：以 AI 写代码优先，为顶级 Coding Agent 配上一套**毫秒级启动、几十 MB 内存的原生代码阅读、审查与人机协同工作台**。
+- **AI 负责主力编写**：日常实现越来越多地通过对话与并行 Coding Agent 完成；
+- **人负责阅读、审查与拍板**：开发者依然需要高效、清醒地看多文件改动、审并排 Diff、审批关键操作并调度多个专职 Agent。
 
-## Winc Agent 与 Krabo 增量功能
+纯终端 CLI Agent 写代码很强，但读多文件与审 Diff 体验受限；重型 Electron / WebView AI IDE 则启动慢、动辄占用数 GB 内存。**Krabo 用原生 Rust + `cpui-render` 补齐这块空白**：把常驻 Bot 协作、隔离 Git Worktree 派工与 Winc 极致轻快的阅读和审查能力合为一体。
 
-在完整继承上游 Winc 极速编辑底座的基础上，本仓库现同时提供经典编辑器 Agent 侧边栏（`winc`）以及独立的 **Krabo** 桌面工作台（包名 `winc-ade`，主程序与 CLI 统一为 `krabo`）：
+## Krabo 核心能力
 
-- **Krabo 浮动卡片工作台（`krabo`）**：原生 Rust + `cpui-render` 打造的 Orca 式浮动岛外壳（左导航 / 主对话 / 右侧审阅与工具分栏 + 底部 Git 状态栏 + 可选 `winc-aded` 本地守护进程），零 Electron / WebView 负担，直接挂载原生 `winc-agent` 面板、Diff 审阅与文件/搜索/Git 侧栏。
-- **Bot 一等公民（Bot Home 与纯 Rust 内置记忆）**：每个 Bot 拥有独立控制目录 `<ade_state_dir>/ade-bots/<id>/`，包含托管文件（`bot.json`、`AGENTS.md`、`CLAUDE.md`、`skills/` 及 `.agents/skills` / `.claude/skills` Junction/符号链接）与用户/Bot 资产（`SOUL.md`、`MEMORY.md`、`memory/<topic>.md`）。外部项目目录（`working_dir`）严格隔离，绝不污染 Git 仓库；纯 Rust 内置记忆引擎提供敏感信息预过滤、去重、关键词/中文 bigram 召回与严格 Token 预算裁剪（已取代历史外置 `personal-harness` CLI）。
-- **Bot 与工作树右栏职责隔离**：在 Krabo 中，右侧工具栏严格按当前上下文呈现——**Bot 上下文**只保留 **Bot 面板**（隐藏 Git 提交标签与底部 Git 面板），**工作树上下文**只保留 **Git 提交与底部 Git 面板**（隐藏 Bot 标签），避免跨概念混排。
-- **原生零重壳 Agent 集成**：完全采用 Winc 原生 Rust + `cpui-render` CPU 渲染，关闭时不驻留后台子进程，守住原版约 0.1 秒冷启动与低内存占用优势。
-- **协议中立的多后端协同**：
+Krabo（主程序 `krabo`，由 `winc-ade` crate 构建）完整继承上游 Winc 编辑器引擎（`winc`），并内置以下能力：
+
+- **原生浮动岛桌面工作台**：基于 Rust + `cpui-render` 构建左导航（`nav`）、主对话区（`main`）、右侧 `review` / `tools` / `bot` / `terminal` 分栏与底部状态栏（含代理状态指示与设置），零 Electron / WebView 负担。
+- **Bot 一等公民（Bot Home 与纯 Rust 内置记忆）**：每个 Bot 拥有独立控制目录 `<krabo_state_dir>/bots/<id>/`，存放托管文件（`bot.json`、`AGENTS.md`、`CLAUDE.md`（`@AGENTS.md`）以及指向 `skills/` 的 `.agents/skills` / `.claude/skills` 链接）与用户/Bot 资产（`SOUL.md`、`MEMORY.md`、`memory/<topic>.md`）。外部项目目录（`workspace_dir`）严格隔离，不会污染 Git 仓库。纯 Rust 内置记忆引擎提供敏感信息过滤、去重、关键词/中文 bigram 召回与 Token 预算裁剪。
+- **Bot 协作与交付流**：
+  - 隔离 Git Worktree 派工（`dispatch`，含 `status` / `cancel` / `retry`）、任务单（`item`）、Bot 管理（`bot`）与定时任务（`schedule`）；
+  - 交付概览动作卡片与按钮、统一 Inbox 通知、Bot 对话轻量实施确认弹窗，以及工作区对话 `@bot` 点名引用；
+  - 右栏按上下文隔离（Bot 与工作树各自独立视图），支持右侧边栏原生终端。
+- **原生多后端 Agent 集成**：
   - 原生支持 **Codex**（`codex app-server`）；
-  - 基于 **ACP v1（Agent Client Protocol）** 原生接入 **Claude**（`claude-agent-acp`）、**Antigravity**（`agy acp`）与 **OpenCode**，支持跨工作树后端进程池复用。
-- **多会话标签与 Git Worktree 隔离**：支持跨后端、跨工作树并行会话与即时草稿标签、无阻塞后台预热，以及独立 **Git Worktree** 隔离避免并行写入冲突。
-- **面向代码审查的人机协同闭环**：
-  - **流式 Markdown 排版**：支持语法高亮代码块、一键复制代码、表格与数学公式；
-  - **细粒度权限与安全回退**：内置审批卡片（此次允许 / 会话授权 / 拒绝 / 取消）及按轮次 **Revert 检查点**，支持回退单轮改动；
-  - **无缝代码阅读与审查**：点击回复中的文件引用可直接定位编辑区行号，或直接打开 Winc 原生 hunk 级 / 并排词级 **Git Diff**，同时自动保护编辑器中的未保存内容；
-  - **完整会话工作流**：支持 **Plan / Review / Compact**、会话历史搜索/重命名/Fork、多文件与图片附件、`@` 项目文件索引补全以及 `/` 面板命令补全。
+  - 基于 **ACP v1（Agent Client Protocol）** 接入 **Claude**（`claude-agent-acp`）、**Antigravity**（`agy acp`）与 **OpenCode**（`opencode acp`），支持跨工作树后端进程池复用；
+  - 多会话标签、即时草稿标签、无阻塞预热、细粒度审批卡片、按轮次 Revert 检查点、流式语法高亮 Markdown、文件引用直达编辑器行号或原生 hunk 级 / 并排词级 **Git Diff**，以及 **Plan / Review / Compact** 工作流。
+- **Krabo 品牌隔离**：欢迎页、关于页（已隐藏上游社区 / Discord / 赞助链接）、macOS `Krabo.app` 与 Windows `krabo.exe` 均采用 Krabo `01` 图标（macOS 使用 `xtask/assets/krabo/icon.svg`，Windows 使用 `xtask/assets/krabo/krabo.ico`），菜单与 `krabo --version` 输出统一为 `Krabo` 品牌并保留上游 Winc 归属声明。
 
-> 架构文档：[Bot Home 与内置记忆](docs/architecture/bot-home.md) · [ADE 运行时](docs/architecture/ade-runtime.md) · [ADE 界面架构](docs/architecture/ade-ui.md) · [Winc Agent 配置说明](crates/winc-agent/README.md)。
+> 架构与配置文档：
+> [Krabo 工作流](docs/architecture/krabo-workflow.md) ·
+> [上游同步防丢校验](docs/architecture/upstream-sync.md) ·
+> [Bot Home 与内置记忆](docs/architecture/bot-home.md) ·
+> [Bot 协作与派工](docs/architecture/bot-coordination.md) ·
+> [ADE 运行时](docs/architecture/ade-runtime.md) ·
+> [ADE 界面架构](docs/architecture/ade-ui.md) ·
+> [ADE 右栏终端](docs/architecture/ade-right-terminal.md) ·
+> [Agent 运行时](docs/architecture/agent-runtime.md) ·
+> [Winc Agent 配置说明](crates/winc-agent/README.md) ·
+> [与 Zed 及其他工具对比](crates/winc-agent/COMPARISON.zh-CN.md)。
 
-### 后续演进方向（Roadmap）
+## 下载、三平台入口与重要说明
 
-- **Diff / 代码行内批注直达 Agent**：在并排 Diff 或代码阅读时选中任意行写一句修改意见，直接作为上下文反馈给当前 Agent 局部重改；
-- **本轮 AI 改动行高亮**：在编辑器行号槽直观标出 AI 本轮新增/修改的行，方便人快速聚焦审查重点；
-- **更灵活的 ACP 配置**：支持在 `config.json` 中自定义任意 ACP Agent 命令与参数，以及完善 ACP 回合中实时引导（Steer）；
-- **多窗格协同提醒**：结合角落通知与状态栏提醒，后台分屏需要审批或完成一轮任务时一键跳转。
+### 官网与发布页
 
-### 与 Zed 及其他工具的区别
+- 官网（已上线）：**[https://krabo.dev](https://krabo.dev)** — 官方下载入口与版本说明。
+- 正式发布页：**[https://github.com/iwho/krabo/releases/tag/ade-v0.6.0](https://github.com/iwho/krabo/releases/tag/ade-v0.6.0)**
 
-同样是 Rust 原生编辑器且支持 ACP，**Zed** 的目标是成为功能完备的现代 IDE（强调 LSP、调试器、插件生态与 GPU 渲染），而 **Winc Agent** 专注 **AI 写代码优先 + 极致轻量的人机代码阅读与审查**：纯 CPU 渲染零显卡依赖、约 0.1 秒冷启动与几十 MB 内存、内置 Mermaid/PDF/并排词级 Diff，并原生自带双分屏 Agent + Worktree 隔离且不绑定任何云端账号。
+与 `main` 主干保持一致，Krabo 采用 **krabo-only** 打包（基于 `winc-ade` 与 `winc-pty` 构建，不再随包附带旧版 `winc-ade` 或 `winc-aded`）。`.github/workflows/ade-release.yml` 在 `ade-v*` 标签上构建三平台归档，正式发布的 `ade-v0.6.0` 同时附带 Apple Silicon 安装镜像（`Krabo-v0.6.0-macos-arm64.dmg`），`SHA256SUMS` 最终覆盖全部四个文件：
 
-> 详细维度对比与选型参考见：[Winc Agent 与 Zed 及其他工具的对比](crates/winc-agent/COMPARISON.zh-CN.md)。
+- **macOS arm64 安装镜像（Apple Silicon）**：`Krabo-v0.6.0-macos-arm64.dmg` — 临时签名（ad-hoc）、未经 Apple 公证，且**不含 SSH 远端服务（`winc-server`）**。
+- **Windows x64 便携归档**：`Krabo-v0.6.0-windows-x64-portable.zip` — 内含 `krabo.exe`、`winc-pty.exe`、`conpty.dll`、`OpenConsole.exe`、`data/README.txt`、`LICENSE` 与 `NOTICE`。
+- **macOS arm64 归档**：`Krabo-v0.6.0-macos-arm64.tar.gz` — 内含 `krabo`、`winc-pty`、`LICENSE` 与 `NOTICE`。
+- **Linux x64 归档**：`Krabo-v0.6.0-linux-x64.tar.gz` — 内含 `krabo`、`winc-pty`、`LICENSE` 与 `NOTICE`。
+- **校验清单（必附）**：`SHA256SUMS` — 覆盖上述全部四个发布文件。
 
-## 下载与安装
+**下载与校验**：从 **[krabo.dev](https://krabo.dev)** 或 **[ade-v0.6.0 发布页](https://github.com/iwho/krabo/releases/tag/ade-v0.6.0)** 下载对应平台的安装包与 `SHA256SUMS`，启动前请核对 SHA-256 校验值：
 
-### 1. 预编译安装包
+```bash
+# 四个发布文件与 SHA256SUMS 位于同一目录时：
+sha256sum -c SHA256SUMS          # Linux（GNU coreutils）
+shasum -a 256 -c SHA256SUMS      # macOS
 
-直接下载最新的 `agent-v0.4.4` 构建包，或前往
-[GitHub Releases](https://github.com/iwho/Winc/releases/latest) 浏览全部文件：
+# 仅下载单个文件时，计算哈希并与 SHA256SUMS 中对应行比对：
+shasum -a 256 Krabo-v0.6.0-macos-arm64.dmg
+# Windows PowerShell：Get-FileHash Krabo-v0.6.0-windows-x64-portable.zip -Algorithm SHA256
+```
 
-| 平台 | 下载 |
-| --- | --- |
-| Windows x64（便携 ZIP） | [Winc-Agent-v0.4.4-windows-x64-portable.zip](https://github.com/iwho/Winc/releases/latest/download/Winc-Agent-v0.4.4-windows-x64-portable.zip) |
-| macOS arm64 | [Winc-Agent-v0.4.4-macos-arm64.tar.gz](https://github.com/iwho/Winc/releases/latest/download/Winc-Agent-v0.4.4-macos-arm64.tar.gz) |
-| Linux x64 | [Winc-Agent-v0.4.4-linux-x64.tar.gz](https://github.com/iwho/Winc/releases/latest/download/Winc-Agent-v0.4.4-linux-x64.tar.gz) |
-| 校验文件 | [SHA256SUMS](https://github.com/iwho/Winc/releases/latest/download/SHA256SUMS) |
+### 三平台 `krabo` 入口与 CLI
 
-> [!NOTE]
-> 为防止被不含 Agent 侧边栏的官方版覆盖，Fork 构建刻意关闭了指向 `winc.si` 的官方应用内自动更新（不注入官方更新通道与 Sparkle 密钥）。
+| 平台 | 主程序入口与 CLI | 终端辅助进程 | 可选独立守护进程（仅源码构建） |
+| --- | --- | --- | --- |
+| macOS | `krabo`（`Krabo.app/Contents/MacOS/krabo`） | `winc-pty` | `winc-aded`（`-p winc-ade-runtime`） |
+| Linux | `krabo` | `winc-pty` | `winc-aded`（`-p winc-ade-runtime`） |
+| Windows | `krabo.exe` | `winc-pty.exe` | `winc-aded.exe`（`-p winc-ade-runtime`） |
 
-### 2. 从源代码构建
+- `winc-ade` crate（`default-run = "krabo"`）当前**仅产出 `krabo`**（已移除旧版 `winc-ade` 兼容二进制入口以统一 krabo-only 打包），支持以下子命令与参数：
+  - `workspaces`
+  - `dispatch`（含 `status`、`cancel`、`retry`）
+  - `item`
+  - `bot`
+  - `schedule`
+  - `-v` / `--version`（以 `krabo` 启动时输出 `krabo 0.6.0`，经典 `winc` 仍输出 `winc 0.6.0`）
+- 默认以单进程模式在 GUI 内自动启动回环 IPC 监听（可通过 `krabo-state.json` 中的 `ui.ipcEnabled` 或环境变量 `WINC_ADE_IPC=0/1` 控制），发现文件默认写入 `krabo-ipc.json`（CLI 发现逻辑在缺少时兼容回退旧版 `winc-aded.json`）。设置 `WINC_ADE_DAEMON=1` 后可改连独立 `winc-aded` 守护进程（需单独执行 `cargo build --release --locked -p winc-ade-runtime` 构建）。
+- 经典编辑器入口 `winc` 在单独构建 `-p winc` 时仍可照常使用。
+- macOS `Krabo.app` 打包自 `xtask/assets/krabo/icon.svg` 生成的 `krabo.icns`；Windows MSVC 构建（`crates/winc-ade/build.rs`）向 `krabo.exe` 嵌入 `xtask/assets/krabo/krabo.ico`。
+
+> [!WARNING]
+> **无自动更新、非公证**
+> - **无应用内自动更新**：Krabo 构建刻意不注入 `WINC_UPDATE_CHANNELS`、`WINC_UPDATE_PUBLIC_KEY`，也不打包 macOS `Sparkle.framework` / `WincUpdateFeeds`，避免官方 `winc.si` 更新覆盖当前版本。升级请从 GitHub Releases 手动下载替换。
+> - **非公证（未通过 Apple 公证）**：正式发布的 `Krabo-v0.6.0-macos-arm64.dmg` 与本机 macOS 构建均使用临时签名（ad-hoc），无 Apple Developer ID 公证，且 DMG 不含 SSH 远端服务。从网络下载的 macOS 副本首次打开可能需要在系统安全设置中手动放行。下载后请先核对发布页提供的 `SHA256SUMS`。
+
+## 升级与回退指南
+
+标准安装下，Krabo 状态目录已迁至同级的 `krabo/` 目录（与经典版 `winc/` 状态目录分离），`config.json` 仍沿用原有平台配置目录：
+
+| 平台 | Krabo 状态目录 | 配置文件（`config.json`） |
+| --- | --- | --- |
+| macOS | `~/Library/Application Support/krabo/` | `~/Library/Application Support/winc/config.json` |
+| Linux | `$XDG_STATE_HOME/krabo/`（默认 `~/.local/state/krabo/`） | `$XDG_CONFIG_HOME/winc/config.json`（默认 `~/.config/winc/config.json`） |
+| Windows | `%LOCALAPPDATA%\krabo\`（便携版使用 `<exe_dir>\data\`） | `%APPDATA%\winc\config.json`（便携版使用 `<exe_dir>\data\config.json`） |
+
+Krabo 状态目录内关键文件：`krabo-state.json`（schema v1）、`delivery.json`、`bots/`、`nav-tree.json` 与 `krabo-ipc.json`。
+
+**自动平滑迁移**：启动时 `krabo`（以及独立 `winc-aded`）会执行一次非破坏性、幂等的迁移（`crates/winc-ade-runtime/src/store.rs` 中的 `migrate_legacy_data()`），仅在旧位置存在且新位置不存在时复制以下内容：
+
+- `ade-state.json` → `krabo-state.json`（原子文件复制）
+- `ade-nav-tree.json` → `nav-tree.json`（原子文件复制）
+- `ade-delivery.json` → `delivery.json`（原子文件复制）
+- `ade-bots/` → `bots/`（经 `.bots.migrating` 暂存后重命名；指向原 `ade-bots/` 路径的符号链接会重写到 `bots/` 下）
+
+迁移不会覆盖目标位置已有的文件或目录，也不会删除旧版 `winc/ade-*` 数据以便回退。`winc-aded.json` 不会迁移；CLI 发现逻辑优先读取 `krabo-ipc.json`，缺失时兼容回退至旧版 `winc-aded.json`。Windows 便携版保持自包含在 `<exe_dir>\data\` 内，`krabo_state_dir()` 与旧目录相同，启动时会在 `data\` 内就地执行相同的非破坏性复制。
+
+> [!IMPORTANT]
+> 升级时请严格遵循以下步骤：
+> 1. **先备份**：替换程序前先完整备份 `krabo/` 状态目录与旧版 `winc/` 数据目录（或 Windows 便携版 `data\` 目录）。
+> 2. **关闭旧实例**：完全退出正在运行的 `Krabo`、旧版 `winc-ade` 以及任何独立的 `winc-aded` 守护进程。
+> 3. **让启动迁移完成**：替换应用包或可执行文件后启动新版 `krabo`，旧版 `winc/ade-*` 数据会自动复制到新目录——验证完成前请勿删除旧目录。
+> 4. **禁止双开**：请勿同时运行旧版 `winc-ade` 与新版 `krabo`（或多个版本实例），以免造成状态覆盖或 IPC 发现文件冲突。
+> 5. **可回退**：保留旧版程序与升级前备份。由于迁移不会删除或修改旧版 `winc/ade-*` 数据，如需回退只需完全退出新版 `krabo`，恢复旧版程序并重新启动即可。请注意，升级后在新版中产生的修改写入 `krabo/`（便携版为新文件名及 `bots/`），不会回写到旧版 `ade-*` 文件；如需回到某一历史状态，再从备份恢复。
+
+## 从源代码构建
 
 需要 Rust `1.99.1`（根目录 `rust-toolchain.toml` 会自动选用）：
 
 ```bash
-git clone -b winc-agent https://github.com/iwho/Winc.git
-cd Winc
+git clone -b main https://github.com/iwho/krabo.git
+cd krabo
+
+# 构建 Krabo（krabo）与终端辅助进程（winc-pty）—— 与 ade-release.yml 一致
+cargo build --locked --release -p winc-ade -p winc-pty
+
+# 可选：单独构建独立回环守护进程（winc-aded）
+cargo build --locked --release -p winc-ade-runtime
+
+# 直接运行 Krabo（default-run = "krabo"）
+cargo run --locked --release -p winc-ade
+
+# 可选：构建经典 Winc 编辑器（含 Agent 侧边栏）
 cargo build --locked --release -p winc -p winc-pty
-cargo run --locked --release -p winc -- <路径>  # 省略路径可打开空窗口
-cargo run --locked --release -p winc-ade         # 启动独立 Krabo 桌面工作台（默认运行 `krabo`）
+cargo run --locked --release -p winc -- <路径>
 ```
 
-编译产物 `winc` 与 `winc-pty` 都在 `target/release/`，请将两个可执行文件放在同一目录以便正常启用内置终端；Windows 上如需在 `target/release/` 独立运行带 ConPTY 的终端，可执行 `./release/windows/conpty.ps1 -Destination target/release`。
+请将 `krabo` 与 `winc-pty` 放在同一目录（如 `target/release/`）以正常启用内置终端。Windows 上如需准备 ConPTY 组件，请执行：
 
-便携版可将设置和状态保存在 `winc.exe` 旁边的 `data` 目录中；没有该目录时保存在系统用户配置目录中。
+```powershell
+./release/windows/conpty.ps1 -Destination target/release -Target x86_64-pc-windows-msvc
+```
 
-### 3. 准备本机 Agent CLI
+### macOS 本机打包（临时签名，非公证）
 
-点击 Winc 底部状态栏的 Agent 图标打开侧边栏，在顶部下拉选择需要使用的后端：
+```bash
+cargo xtask app                # 输出 target/release/bundle-krabo-app/Krabo.app（dev.krabo.app，主程序 krabo）
+cargo xtask dmg                # 输出 target/release/bundle-krabo-dmg/Krabo-<版本>-<架构>.dmg
+cargo xtask krabo-icon <路径>  # 从 xtask/assets/krabo/icon.svg 生成全尺寸 macOS .icns
+cargo xtask krabo-ico <路径>   # 从 xtask/assets/krabo/icon.svg 生成多尺寸 Windows .ico
+```
 
-| 后端 | Winc 启动命令 | 本机准备 |
+Windows 便携版在可执行文件（`krabo.exe` / `winc.exe`）同级存在 `data` 目录时，会将设置、状态与备份保存在该目录中；没有该目录时回退到系统用户目录。
+
+### 准备本机 Agent CLI
+
+| 后端 | 启动命令 | 本机准备 |
 | --- | --- | --- |
 | Codex | `codex app-server` | 安装 Codex CLI 并运行 `codex login`（可在 `config.json` 中用 `agent.executable` 指定路径） |
-| Claude | `claude-agent-acp` | 运行 `npm install -g @agentclientprotocol/claude-agent-acp`，按本机说明完成 Claude 凭据登录 |
+| Claude | `claude-agent-acp` | 运行 `npm install -g @agentclientprotocol/claude-agent-acp`，按本机说明配置 Claude 登录凭据 |
 | Antigravity | `agy acp` | 安装 Antigravity CLI，运行 `agy acp --login` 并确保 `agy` 在 `PATH` 中 |
+| OpenCode | `opencode acp` | 安装 OpenCode CLI，确保 `opencode` 在 `PATH` 中，并运行 `opencode auth login` |
+
+更多后端说明与排查详见 [crates/winc-agent/README.md](crates/winc-agent/README.md)。
 
 ---
 
 ## 继承自上游 Winc 的核心编辑底座
 
-以下性能指标与基础能力均继承并同步自上游 [DEEIX-AI/Winc](https://github.com/DEEIX-AI/Winc)。
+以下性能基线与基础编辑能力均继承自上游 [DEEIX-AI/Winc](https://github.com/DEEIX-AI/Winc)。
 
 ### 性能基线
 
@@ -138,7 +229,7 @@ cargo run --locked --release -p winc-ade         # 启动独立 Krabo 桌面工�
 | 按键到画面更新 | 1.0 ms |
 | 滚动时每帧耗时 | 0.6 ms |
 
-在 macOS 上测得，随硬件和系统负载略有不同。
+以上数据为上游 Winc 在 macOS 上测得，实际表现随硬件与系统负载略有差异。
 
 ### 核心功能
 
@@ -152,17 +243,17 @@ cargo run --locked --release -p winc-ade         # 启动独立 Krabo 桌面工�
 | Git | 多仓库与工作树支持、并排差异（词级高亮）、在一个标签页中查看全部未提交的更改、暂存区或勾选提交、按块暂存、推送、含分支树与工作区对比的提交图、逐行追溯 |
 | 项目 | 文件树、快速打开、遵循 `.gitignore` 与 `files.exclude` 的项目搜索，可在侧栏或对话框中使用，结果以列表或树形显示 |
 | 终端 | 内置终端，支持拆分窗格、标签页组、独立浅/深色主题，自动加载项目内的 Python 虚拟环境；在 `.winc/run.json` 中保存运行配置，或在终端中直接运行当前的 Python、shell 脚本 |
-| 远程 | SSH 远程：在 Linux、macOS 和 Windows 主机的目录中编辑、搜索、格式化、使用 Git 和终端；Windows 上可打开 WSL 发行版中的目录 |
+| 远程 | SSH 远程：在 Linux、macOS 和 Windows 主机的目录中编辑、搜索、格式化、使用 Git 和终端；Windows 上可打开 WSL 发行版中的目录（`Krabo-v0.6.0-macos-arm64.dmg` 不含 SSH 远端服务 `winc-server`） |
 | 插件 | 可扩展插件系统，支持自定义命令、主题、语言和语言服务器 |
 | 界面 | 多套内置浅色和深色主题，支持用 JSON 文件自定义主题，完整的英文、简体中文和繁体中文界面 |
 | 模块 | Git、终端、SSH 远程、LSP 和插件均可单独关闭；首次启动时在开始页设置外观、主题、语言和模块 |
-| 更新 | Fork 版默认禁用上游官方更新通道，请通过本仓库 Releases 获取新版 |
+| 更新 | Krabo / Fork 版默认禁用 `winc.si` 官方自动更新，请从 [Releases](https://github.com/iwho/krabo/releases/tag/ade-v0.6.0) 手动升级 |
 
 触摸屏上可点按按钮和定位光标、双击选词、滑动滚动、拖动滚动条和分隔条，长按 500 毫秒打开右键菜单。Windows 上的标题栏和窗口边缘也支持触摸操作，吸附效果与鼠标一致。
 
 图片、SVG 和 PDF 预览可按住 Ctrl（macOS 为 ⌘）滚动、双指捏合，或按 Ctrl/⌘ 加 `+`、`-`、`0` 缩放，鼠标所指的位置保持不动。放大后滚动或拖动查看，双击恢复适应窗口。
 
-### 命令行
+### 经典编辑器命令行（`winc`）
 
 ```bash
 winc .                  # 打开当前目录
@@ -189,18 +280,15 @@ cargo xtask docs --check            # 校验 AGENTS.md 与架构检索地图
 cargo xtask boundary --scope agent --strict
 ```
 
-让 AI Agent 修改或排查代码时，从 [AGENTS.md](AGENTS.md) 和
-[上下文检索地图](docs/architecture/context-map.md) 开始。定位命令只输出限定
-数量的 `路径:行号`，定义优先，测试和生成代码排在最后。
-边界检查会区分 Agent 自有代码、集成适配层、共享基础设施和跨 crate 修改。
+让 AI Agent 修改或排查代码时，从 [AGENTS.md](AGENTS.md) 和 [上下文检索地图](docs/architecture/context-map.md) 开始。定位命令只输出限定数量的 `路径:行号`，定义优先，测试和生成代码排在最后。
 
 界面由 Rust 编写，窗口用 `winit`，渲染由 [CPUI](https://github.com/DEEIX-AI/cpui) 的渲染层 `cpui-render` 在 CPU 上完成。代码按 crate 分层：
 
 | crate | 职责 |
 | --- | --- |
-| `winc-ade` | **（Fork 增量）** 独立 Krabo 桌面端可执行入口（统一产出 `krabo` 主程序与 CLI） |
-| `winc-ade-app` | **（Fork 增量）** Orca 式浮动卡片 ADE 外壳、Bot 管理界面、统一搜索与审阅/工具分栏 |
-| `winc-ade-runtime` | **（Fork 增量）** 无界面 ADE 运行时：Bot Home 与纯 Rust 内置记忆引擎、`ade-state.json` 持久化、Worktree/Diff 与 `winc-aded` 守护进程 IPC |
+| `winc-ade` | **（Krabo）** 可执行文件入口：统一产出 `krabo`（`default-run = "krabo"`） |
+| `winc-ade-app` | **（Krabo）** 浮动岛桌面外壳、Bot 管理界面、统一搜索与审阅/工具/Bot/终端分栏 |
+| `winc-ade-runtime` | **（Krabo）** 无界面运行时：Bot Home 与纯 Rust 内置记忆引擎、`krabo-state.json` 持久化与旧数据迁移、Worktree/Diff/交付、定时任务与可选 `winc-aded` 守护进程 IPC |
 | `winc-agent` | **（Fork 增量）** 与界面无关的 Agent 客户端：Codex App Server、ACP v1 协议、共享进程池、会话、审批与事件抽象 |
 | `winc-core` | 文本、编辑、撤销、差异等与界面无关的基础 |
 | `winc-syntax` | 语法高亮：内置 `limn` 语法与运行时混合 DFA 语言定义 |
@@ -216,23 +304,26 @@ cargo xtask boundary --scope agent --strict
 | `winc-typeset` | Markdown 预览的排版 |
 | `winc-pty` | 终端仿真和伪终端的辅助进程 |
 | `winc-config` | 配置和状态文件 |
+| `winc-theme` | 界面配色、文件类型图标记号、尺寸常量与 VS Code 主题导入 |
+| `winc-keymap` | 快捷键动作表、按键解析、预设与自定义绑定、VS Code 与 JetBrains 键位导入 |
+| `winc-layout` | 窗口各区域几何布局、设置页分区与控件排版、对话框与浮层排版计算 |
 | `winc-i18n` | 界面文案（Fluent 语言包） |
 | `winc-version` | 产品版本号，取自 `VERSION` 文件 |
 | `winc-app` | 应用本体：窗口、事件、各个界面（含 `app/agent` 与 `view/agent`） |
-| `winc` | 可执行文件的入口，只调用 `winc-app` |
-| `xtask` | 开发自动化：测试、基准、打包 |
+| `winc` | 经典编辑器可执行文件入口，调用 `winc-app` |
+| `xtask` | 开发自动化：测试、基准、语法生成、图标与 macOS 打包 |
 
 ## 参与贡献
 
-欢迎对 **AI-First 人机协同编辑体验**感兴趣的同好加入共建！为保持与上游良好协同，贡献请按修改范围分流：
+欢迎参与共建！为保持与上游良好协同，贡献请按修改范围分流：
 
-- **Agent 侧边栏、ACP 多后端、AI 审查体验与 Fork 构建**：
-  请在本仓库（`iwho/Winc`）提交 Issue，或基于 **`winc-agent`** 分支提交 Pull Request。提交前请确保通过 `fmt`、`clippy -D warnings`、`rustdoc -D warnings`、单元测试以及单文件 ≤ 1500 行限制。
-- **Winc 编辑器本体能力与通用 Bug**（与 Agent 无关的编辑、渲染、Git、终端、SSH、预览等）：
-  欢迎优先向上游 [DEEIX-AI/Winc](https://github.com/DEEIX-AI/Winc) 贡献（需遵守上游 [CONTRIBUTING.md](.github/CONTRIBUTING.md) 与 [CLA.md](.github/CLA.md)），上游合入后会经由 `dev` 定期同步到本分支。
+- **Krabo 工作台、Bot Home、Agent 多后端、AI 审查体验与 Fork 构建**：
+  请在本仓库（`https://github.com/iwho/krabo`）提交 Issue，或基于 **`main`** 分支提交 Pull Request（详见 [Krabo 工作流规范](docs/architecture/krabo-workflow.md)；Bot 派工须传 `--base main`）。提交前请确保通过 `fmt`、`clippy -D warnings`、`rustdoc -D warnings`、单元测试以及单文件 ≤ 1500 行限制。
+- **Winc 编辑器本体能力与通用 Bug**（与 Krabo/Agent 无关的编辑、渲染、Git、终端、SSH、预览等）：
+  欢迎优先向上游 [DEEIX-AI/Winc](https://github.com/DEEIX-AI/Winc) 贡献（需遵守上游 [CONTRIBUTING.md](.github/CONTRIBUTING.md) 与 [CLA.md](.github/CLA.md)）；上游合入后会通过 `upstream/*` 分支审查同步回 `main`。
 
-> 如只需使用不含 Agent 侧边栏的纯净官方版 Winc，请访问上游官网 [winc.si](https://winc.si/zh-cn/downloads) 或 [DEEIX-AI/Winc Releases](https://github.com/DEEIX-AI/Winc/releases)。
+> 如只需使用不含 Agent 功能的纯净官方版 Winc，请访问上游官网 [winc.si](https://winc.si/zh-cn/downloads) 或 [DEEIX-AI/Winc Releases](https://github.com/DEEIX-AI/Winc/releases)。
 
 ## 许可证
 
-本衍生项目遵循上游相同的 [GNU 通用公共许可证第 3 版](LICENSE)或（由你选择）任何更新的版本（`GPL-3.0-or-later`）；0.2.0 之前的历史代码以 Apache License 2.0 发布。版权与致谢声明详见 [NOTICE](NOTICE)。
+本衍生项目遵循上游相同的 [GNU 通用公共许可证第 3 版](LICENSE)或（由你选择）任何更新的版本（`GPL-3.0-or-later`）；0.2.0 之前的历史代码以 Apache License 2.0 发布。版权与第三方组件声明详见 [NOTICE](NOTICE)。
