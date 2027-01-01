@@ -1,0 +1,21 @@
+crates/winc-app/src/app/agent/events/session.rs
+  s_39abf093bf9bbc::t_b9e455a2c47c80 85-88,94
+crates/winc-app/src/app/agent/panel.rs
+  s_39abf093bf9bbc::t_1f210c80f0b1c3 2655,2661
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "daaed0b3268cadc8c58b7f548893ce7c281389fc",
+  "prompts": {},
+  "sessions": {
+    "s_39abf093bf9bbc": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2cef3-c305-7690-9ee7-b1f4fe810c94",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
