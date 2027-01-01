@@ -4,6 +4,14 @@ This file is a routing map and working agreement, not a repository summary.
 Keep global context small and load architecture notes only when the task needs
 them.
 
+## Branch workflow
+
+See `docs/architecture/krabo-workflow.md`: `main` is Krabo's daily mainline, with
+`feature/*`, `fix/*`, `release/*`, and `upstream/*` branches (`winc-ade`
+history is preserved; `dev` remains CI-compatible). Bot dispatch should pass
+`--base main` explicitly, and upstream sync goes through `upstream/*` with
+review before merging into `main`.
+
 ## Context workflow
 
 1. State the subsystem and the smallest source area that can answer the task.
