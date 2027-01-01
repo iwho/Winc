@@ -1932,7 +1932,7 @@ impl WincAdeShell {
             .visible_worktrees
             .entry(repo.to_path_buf())
             .or_default();
-        if !list.iter().any(|p| p == path) {
+        if !list.iter().any(|p| draw::same_path(p, path)) {
             list.push(path.to_path_buf());
         }
     }
@@ -2087,6 +2087,13 @@ impl WincAdeShell {
                         .map(str::to_owned);
             }
             // 仅对尚未有持久化显隐记录的仓库进行首次初始化（主工作树 + 已有会话的工作树）。
+            // 若新快照中的工作树列表已变化（例如快照早于 WorktreesUpdated 到达或全量快照同步），
+            // 也纳入本轮对账，避免下次收到事件时 previous 与 snapshot 相同而漏掉移除/重现恢复。
+            for (repo, wts) in &self.snapshot.worktrees {
+                if previous.worktrees.get(repo) != Some(wts) {
+                    refreshed.insert(repo.clone());
+                }
+            }
             let mut changed = Vec::new();
             let mut fallback = None;
             for repo in &refreshed {
@@ -2114,18 +2121,21 @@ impl WincAdeShell {
                     if self
                         .wt_client_picker
                         .as_ref()
-                        .is_some_and(|(_, wt)| wt == &path)
+                        .is_some_and(|(_, wt)| draw::same_path(wt, &path))
                     {
                         self.wt_client_picker = None;
                     }
                     if self
                         .pending_remove
                         .as_ref()
-                        .is_some_and(|item| item.path == path)
+                        .is_some_and(|item| draw::same_path(&item.path, &path))
                     {
                         self.pending_remove = None;
                     }
-                    if self.selected_worktree.as_ref() == Some(&path)
+                    if self
+                        .selected_worktree
+                        .as_ref()
+                        .is_some_and(|sel| draw::same_path(sel, &path))
                         && !ctx
                             .agent_sessions
                             .iter()
@@ -2918,7 +2928,7 @@ impl WincAdeShell {
                     .visible_worktrees
                     .entry(repo.clone())
                     .or_insert_with(|| vec![repo.clone()]);
-                if let Some(pos) = list.iter().position(|p| p == &wt) {
+                if let Some(pos) = list.iter().position(|p| draw::same_path(p, &wt)) {
                     list.remove(pos);
                 } else {
                     list.push(wt);
@@ -5806,7 +5816,8 @@ fn sync_visible_worktrees_from_snapshot(
             Some(entry) => {
                 if let Some(prev_list) = previous.get(repo) {
                     for path in saved_list {
-                        if !prev_list.iter().any(|p| p == path) && !entry.iter().any(|p| p == path)
+                        if !prev_list.iter().any(|p| draw::same_path(p, path))
+                            && !entry.iter().any(|p| draw::same_path(p, path))
                         {
                             entry.push(path.clone());
                         }
@@ -5862,9 +5873,13 @@ fn reconcile_refreshed_worktrees(
             changed = true;
         }
         if let Some(old) = prev_wts {
+            // 仅剩主工作树时 git.worktrees() 可能返回空列表，主仓库本身始终视为已存在。
+            let was_registered = |path: &PathBuf| {
+                draw::same_path(path, repo)
+                    || old.iter().any(|prev| draw::same_path(&prev.path, path))
+            };
             for wt in current_wts {
-                let is_new = !old.iter().any(|prev| draw::same_path(&prev.path, &wt.path));
-                if is_new {
+                if !was_registered(&wt.path) {
                     added.insert(wt.path.clone());
                     if !entry.iter().any(|p| draw::same_path(p, &wt.path)) {
                         entry.push(wt.path.clone());
@@ -7947,6 +7962,53 @@ mod tests {
     }
 
     #[test]
+    fn refreshed_worktrees_handle_empty_main_only_list_on_remove_and_reappear() {
+        let repo = PathBuf::from("/repo");
+        let wt_saved = PathBuf::from("/repo-wt-saved");
+        let mut visible = BTreeMap::from([(repo.clone(), vec![repo.clone(), wt_saved.clone()])]);
+        let mut expanded = BTreeSet::from([repo.clone(), wt_saved.clone()]);
+        let mut auto_expanded = BTreeSet::from([wt_saved.clone()]);
+        let mut prefs = nav_tree_prefs::NavTreePrefs::default();
+        prefs.set_worktree_expanded(&wt_saved, true);
+
+        let full = vec![test_wt("/repo", "main"), test_wt("/repo-wt-saved", "feat")];
+        // 移除最后一个附属工作树后，git.worktrees() 在主树单独时返回空列表 []。
+        let (changed, removed, added) =
+            reconcile_refreshed_worktrees(&mut visible, &repo, Some(&full), &[], &[]);
+        assert!(changed);
+        assert_eq!(removed, BTreeSet::from([wt_saved.clone()]));
+        assert!(added.is_empty());
+        assert_eq!(visible[&repo], vec![repo.clone()]);
+        apply_refreshed_worktree_expansion(
+            &mut expanded,
+            &mut auto_expanded,
+            &prefs,
+            &removed,
+            &added,
+        );
+        assert!(expanded.iter().any(|p| draw::same_path(p, &repo)));
+        assert!(!expanded.iter().any(|p| draw::same_path(p, &wt_saved)));
+        assert!(auto_expanded.is_empty());
+
+        // 若用户隐藏了主树，随后从空列表 [] 再次发现附属工作树时，不应将主树误判为新增或强制回显。
+        visible.insert(repo.clone(), Vec::new());
+        let (changed, removed, added) =
+            reconcile_refreshed_worktrees(&mut visible, &repo, Some(&[]), &full, &[]);
+        assert!(changed);
+        assert!(removed.is_empty());
+        assert_eq!(added, BTreeSet::from([wt_saved.clone()]));
+        assert_eq!(visible[&repo], vec![wt_saved.clone()]);
+        apply_refreshed_worktree_expansion(
+            &mut expanded,
+            &mut auto_expanded,
+            &prefs,
+            &removed,
+            &added,
+        );
+        assert!(expanded.iter().any(|p| draw::same_path(p, &wt_saved)));
+    }
+
+    #[test]
     fn apply_refreshed_worktree_expansion_cleans_removed_before_restoring_added() {
         let wt_saved_open = PathBuf::from(r"C:\work\wt-open");
         let wt_saved_open_alt = PathBuf::from("c:/Work/WT-OPEN/");
@@ -8796,7 +8858,7 @@ mod tests {
         );
 
         let refresh_and_wait = |shell: &mut WincAdeShell,
-                                expected_snapshot_len: usize,
+                                expected_linked_len: usize,
                                 expected_visible_len: usize| {
             shell
                 .runtime
@@ -8808,11 +8870,19 @@ mod tests {
                 shell_action(shell, |shell, ctx| {
                     let _ = shell.pump_runtime(ctx);
                 });
-                let ready = shell
-                    .snapshot
-                    .worktrees
-                    .get(&repo)
-                    .is_some_and(|wts| wts.len() == expected_snapshot_len)
+                let snapshot_ready =
+                    shell.snapshot.worktrees.get(&repo).is_some_and(|wts| {
+                        if expected_linked_len == 0 {
+                            // 主工作树单独存在时（无 .git/worktrees），git.worktrees() 返回空列表 []；
+                            // 若 .git/worktrees 目录仍存在则可能返回仅含主树的单元素列表。
+                            wts.is_empty()
+                                || (wts.len() == 1 && draw::same_path(&wts[0].path, &repo))
+                        } else {
+                            wts.len() == expected_linked_len + 1
+                                && wts.iter().any(|wt| draw::same_path(&wt.path, &repo))
+                        }
+                    });
+                let ready = snapshot_ready
                     && shell
                         .visible_worktrees
                         .get(&repo)
@@ -8827,7 +8897,7 @@ mod tests {
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "timed out waiting for snapshot={expected_snapshot_len} visible={expected_visible_len} worktrees; snapshot={:?} visible={:?} snapshot_visible={:?}",
+                    "timed out waiting for linked={expected_linked_len} visible={expected_visible_len} worktrees; snapshot={:?} visible={:?} snapshot_visible={:?}",
                     shell.snapshot.worktrees.get(&repo),
                     shell.visible_worktrees.get(&repo),
                     shell.snapshot.visible_worktrees.get(&repo)
@@ -8852,7 +8922,7 @@ mod tests {
         };
 
         // 1) 首次真实刷新加载主工作树与 4 个附属工作树；无会话时默认仅主工作树可见。
-        refresh_and_wait(&mut shell, 5, 1);
+        refresh_and_wait(&mut shell, 4, 1);
         assert!(
             shell
                 .visible_worktrees
@@ -8969,7 +9039,7 @@ mod tests {
 
         // 3) 真实移除工作树并刷新：可见列表与内存展开集合均清除，磁盘偏好仍保留 wt_expanded。
         remove_worktrees();
-        refresh_and_wait(&mut shell, 1, 1);
+        refresh_and_wait(&mut shell, 0, 1);
         assert!(
             shell
                 .visible_worktrees
@@ -8999,7 +9069,7 @@ mod tests {
 
         // 4) 同路径重新添加工作树并再次真实刷新：当前进程直接恢复已保存的展开偏好，临时/折叠/默认项保持折叠。
         add_worktrees();
-        refresh_and_wait(&mut shell, 5, 5);
+        refresh_and_wait(&mut shell, 4, 5);
         for target in [&repo, &wt_expanded, &wt_collapsed, &wt_default, &wt_auto] {
             assert!(
                 shell
