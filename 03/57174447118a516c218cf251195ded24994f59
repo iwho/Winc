@@ -1,0 +1,29 @@
+AGENTS.md
+  s_ae9c489a08e8fa::t_7c202878433a13 9
+  s_ae9c489a08e8fa::t_cda5f7bfb9bd64 7-8,10-14
+docs/architecture/krabo-workflow.md
+  s_ae9c489a08e8fa::t_7c202878433a13 1-32,34-64
+  s_ae9c489a08e8fa::t_08f2446dd45626 33
+docs/architecture/bot-coordination.md
+  s_ae9c489a08e8fa::t_7c202878433a13 25,60-61
+docs/architecture/context-map.md
+  s_ae9c489a08e8fa::t_7c202878433a13 171
+.github/workflows/ci.yml
+  s_ae9c489a08e8fa::t_eec490e00204d9 2-4,6-7,12-16,36,39,79-81,149,189
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "0357174447118a516c218cf251195ded24994f59",
+  "prompts": {},
+  "sessions": {
+    "s_ae9c489a08e8fa": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2d074-b4ae-7b20-b932-aa405c0eb39f",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
