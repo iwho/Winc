@@ -1593,7 +1593,11 @@ fn draw_nav_card(
                     continue;
                 }
 
-                let collapsed = query.is_empty() && state.collapsed_projects.contains(&proj.root);
+                let collapsed = query.is_empty()
+                    && state
+                        .collapsed_projects
+                        .iter()
+                        .any(|p| same_path(p, &proj.root));
                 let proj_row = Rect::new(list.x + pad - 2.0, y, inner_w + 4.0, 28.0);
                 if proj_row.bottom() >= list.y && proj_row.y <= list.bottom() {
                     let hovered = proj_row.contains(state.hover.0, state.hover.1);
