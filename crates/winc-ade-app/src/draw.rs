@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use cpui_render::{Color, Font, Frame, Rect, Stroke};
+use cpui_render::{Color, Font, Frame, Rect, Stroke, StrokeStyle};
 use winc_ade_runtime::{
     ApprovalDecision, Backend, BotItemKind, BotItemRecord, BotItemStatus, BotItemVerdict,
     DiffChange, DispatchRecord, DispatchStatus, InboxItem, InboxKind, InboxState, ProjectRecord,
@@ -1040,7 +1040,7 @@ fn draw_nav_card(
                     list,
                 );
                 if bot.has_repository {
-                    draw_repository_badge(frame, p, tr, true, (p.sidebar_bg, None), list);
+                    draw_repository_badge(frame, p, tr, true, list);
                 }
                 if let Some(status) =
                     bot_nav_status(&bot.id, state.agent_sessions, state.unread_bots)
@@ -1206,14 +1206,7 @@ fn draw_nav_card(
                 );
 
                 if bot.has_repository {
-                    let badge_backdrop = if is_active_bot {
-                        (p.selected_inactive, None)
-                    } else if hovered {
-                        (p.sidebar_bg, Some(p.hover))
-                    } else {
-                        (p.sidebar_bg, None)
-                    };
-                    draw_repository_badge(frame, p, avatar, false, badge_backdrop, list);
+                    draw_repository_badge(frame, p, avatar, false, list);
                 }
                 // 右侧展开/收起箭头按钮（默认收起，点击才展开子会话列表）
                 let arrow_rect = Rect::new(row.right() - 24.0, row.y + 12.0, 20.0, 20.0);
@@ -1759,10 +1752,11 @@ fn draw_nav_card(
                 }
                 y += 32.0;
 
-                // `···` 工作区显隐管理弹层（列出项目下全部工作树，支持勾选显示/隐藏）
+                // `···` 工作区显隐管理弹层（列出项目下全部工作树，支持勾选显示/隐藏，并配置默认派工客户端）
                 if state.wt_menu_project == Some(&proj.root) {
                     let row_count = wts.len().max(1);
-                    let menu_h = 26.0 + row_count as f32 * 26.0 + 6.0;
+                    let default_section_h = 56.0;
+                    let menu_h = 26.0 + row_count as f32 * 26.0 + default_section_h;
                     let menu_rect = Rect::new(list.x + pad, y, inner_w, menu_h);
                     if menu_rect.bottom() >= list.y && menu_rect.y <= list.bottom() {
                         draw_winc_surface(
@@ -1811,6 +1805,7 @@ fn draw_nav_card(
                                 p.text_dim,
                                 list,
                             );
+                            my += 26.0;
                         } else {
                             for wt in wts {
                                 let checked = vis_set.map_or(wt.path == proj.root, |list_v| {
@@ -1867,6 +1862,104 @@ fn draw_nav_card(
                                 );
                                 my += 26.0;
                             }
+                        }
+
+                        // 默认派工客户端配置（优先于来源 Bot 的默认客户端）
+                        let sep_y = my + 3.0;
+                        frame.rect_clipped(
+                            Rect::new(
+                                menu_rect.x + 8.0,
+                                sep_y,
+                                (menu_rect.w - 16.0).max(8.0),
+                                1.0,
+                            ),
+                            0.0,
+                            p.border.alpha(0.45),
+                            list,
+                        );
+                        let lbl_y = sep_y + 15.0;
+                        let selected_label = proj.backend.map_or("跟随 Bot", Backend::name);
+                        let default_hdr = format!("默认客户端：{selected_label}");
+                        let default_hdr = ellipsize(
+                            frame,
+                            &default_hdr,
+                            fonts.ui_small,
+                            (menu_rect.w - 20.0).max(20.0),
+                        );
+                        frame.text(
+                            Font::ui(fonts.ui_small),
+                            (menu_rect.x + 10.0, lbl_y),
+                            &default_hdr,
+                            p.text_muted,
+                            list,
+                        );
+                        let pill_y = sep_y + 21.0;
+                        let pill_h = 24.0;
+                        let pill_gap = 4.0;
+                        let total_w = (menu_rect.w - 16.0).max(40.0);
+                        let pill_w = (total_w - pill_gap * 4.0) / 5.0;
+                        let opts: [Option<Backend>; 5] = [
+                            None,
+                            Some(state.client_order[0]),
+                            Some(state.client_order[1]),
+                            Some(state.client_order[2]),
+                            Some(state.client_order[3]),
+                        ];
+                        for (i, opt) in opts.into_iter().enumerate() {
+                            let r = Rect::new(
+                                menu_rect.x + 8.0 + i as f32 * (pill_w + pill_gap),
+                                pill_y,
+                                pill_w,
+                                pill_h,
+                            );
+                            let active = proj.backend == opt;
+                            let hovered = r.contains(state.hover.0, state.hover.1);
+                            let bg = if active {
+                                p.selected_inactive
+                            } else if hovered {
+                                p.hover
+                            } else {
+                                p.group_bg
+                            };
+                            let edge = if active {
+                                p.accent.alpha(0.75)
+                            } else {
+                                p.border.alpha(0.45)
+                            };
+                            draw_surface(frame, r, bg, edge, RADIUS_ROW, list);
+                            let fg = if active { p.text } else { p.text_muted };
+                            if let Some(backend) = opt {
+                                draw_client_icon(
+                                    frame,
+                                    backend.key(),
+                                    (r.x + r.w * 0.5, r.y + r.h * 0.5),
+                                    12.0,
+                                    fg,
+                                    r,
+                                );
+                            } else {
+                                let label = "Bot";
+                                let tw = frame.measure(Font::ui(fonts.ui_small), label);
+                                frame.text(
+                                    Font::ui(fonts.ui_small),
+                                    (
+                                        r.x + (r.w - tw) * 0.5,
+                                        fonts.ui_baseline(r, fonts.ui_small),
+                                    ),
+                                    label,
+                                    fg,
+                                    r,
+                                );
+                            }
+                            push_hit(
+                                out,
+                                r,
+                                list,
+                                HitTarget::SetProjectBackend {
+                                    repo: proj.root.clone(),
+                                    backend: opt,
+                                },
+                            );
                         }
                     }
                     y += menu_h + 6.0;
@@ -2615,13 +2708,13 @@ fn draw_nav_card(
 
 const REPO_FOLDER_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>"#;
 
-fn repository_badge_geometry(avatar: Rect, compact: bool) -> (Rect, Rect, f32) {
+fn repository_badge_geometry(avatar: Rect, compact: bool) -> (Rect, f32) {
     if compact {
-        let outer = Rect::new(avatar.x - 2.0, avatar.bottom() - 10.0, 12.0, 12.0);
-        (outer, outer.inset(1.0, 1.0), 6.5)
+        let badge = Rect::new(avatar.x - 1.0, avatar.bottom() - 10.0, 11.0, 11.0);
+        (badge, 6.5)
     } else {
-        let outer = Rect::new(avatar.x - 3.0, avatar.bottom() - 14.0, 17.0, 17.0);
-        (outer, outer.inset(1.5, 1.5), 9.0)
+        let badge = Rect::new(avatar.x - 1.5, avatar.bottom() - 12.5, 14.0, 14.0);
+        (badge, 8.5)
     }
 }
 
@@ -2630,29 +2723,25 @@ fn draw_repository_badge(
     p: &Palette,
     avatar: Rect,
     compact: bool,
-    backdrop: (Color, Option<Color>),
     clip: Rect,
 ) {
-    let (outer, inner, icon_size) = repository_badge_geometry(avatar, compact);
-    frame.rect_clipped(outer, outer.h * 0.5, backdrop.0, clip);
-    if let Some(overlay) = backdrop.1 {
-        frame.rect_clipped(outer, outer.h * 0.5, overlay, clip);
-    }
-    draw_surface(
-        frame,
-        inner,
-        p.group_bg,
-        p.border.alpha(0.6),
-        inner.h * 0.5,
-        clip,
-    );
+    let (badge, icon_size) = repository_badge_geometry(avatar, compact);
+    let radius = badge.h * 0.5;
+    let fill = p.sidebar_bg.alpha(if p.dark { 0.62 } else { 0.78 });
+    let edge = if p.dark {
+        Color::hex(0xFFFFFF).alpha(0.22)
+    } else {
+        Color::hex(0x000000).alpha(0.14)
+    };
+    frame.rect_clipped(badge, radius, fill, clip);
+    frame.stroke_rounded(badge, radius, StrokeStyle::new(1.0), edge, clip);
     draw_mono_svg_icon(
         frame,
         "ade-bot-repo-folder",
         REPO_FOLDER_SVG,
-        (inner.x + inner.w * 0.5, inner.y + inner.h * 0.5),
+        (badge.x + badge.w * 0.5, badge.y + badge.h * 0.5),
         icon_size,
-        p.text_muted,
+        p.text,
         clip,
     );
 }
@@ -7629,20 +7718,17 @@ mod tests {
 
     #[test]
     fn repository_badge_scales_at_avatar_bottom_left() {
-        for (compact, size, diameter, core, offset, icon) in [
-            (false, 32.0, 17.0, 14.0, 3.0, 9.0),
-            (true, 22.0, 12.0, 10.0, 2.0, 6.5),
+        for (compact, size, diameter, offset, icon) in [
+            (false, 32.0, 14.0, 1.5, 8.5),
+            (true, 22.0, 11.0, 1.0, 6.5),
         ] {
             let avatar = Rect::new(20.0, 40.0, size, size);
-            let (outer, inner, icon_size) = repository_badge_geometry(avatar, compact);
-            assert_eq!((outer.w, outer.h), (diameter, diameter));
-            assert_eq!((inner.w, inner.h), (core, core));
-            assert_eq!(outer.x, avatar.x - offset);
-            assert_eq!(outer.bottom(), avatar.bottom() + offset);
-            assert_eq!(outer.x + outer.w * 0.5, inner.x + inner.w * 0.5);
-            assert_eq!(outer.y + outer.h * 0.5, inner.y + inner.h * 0.5);
+            let (badge, icon_size) = repository_badge_geometry(avatar, compact);
+            assert_eq!((badge.w, badge.h), (diameter, diameter));
+            assert_eq!(badge.x, avatar.x - offset);
+            assert_eq!(badge.bottom(), avatar.bottom() + offset);
             assert_eq!(icon_size, icon);
-            assert!(icon_size < inner.w);
+            assert!(icon_size < badge.w);
         }
     }
 
@@ -7653,6 +7739,7 @@ mod tests {
             name: "Home".to_owned(),
             last_opened_at: 1,
             color: None,
+            backend: None,
         }];
         for i in 0..10 {
             projects.push(ProjectRecord {
@@ -7660,6 +7747,7 @@ mod tests {
                 name: format!("proj-{i}"),
                 last_opened_at: i as u64,
                 color: None,
+                backend: None,
             });
         }
         let slots = resolve_project_badge_colors(&projects, 10);
@@ -7680,12 +7768,14 @@ mod tests {
                 name: "alpha".to_owned(),
                 last_opened_at: 1,
                 color: Some(7),
+                backend: None,
             },
             ProjectRecord {
                 root: PathBuf::from("/repo/b"),
                 name: "beta".to_owned(),
                 last_opened_at: 2,
                 color: None,
+                backend: None,
             },
         ];
         let slots = resolve_project_badge_colors(&projects, 10);

@@ -707,6 +707,13 @@ fn encode_command(cmd: &RuntimeCommand) -> Json {
                 Json::Array(paths.iter().map(|p| jpath(p)).collect()),
             ),
         ]),
+        RuntimeCommand::SetProjectBackend { repo, backend } => {
+            let mut items = vec![("kind", jstr("setProjectBackend")), ("repo", jpath(repo))];
+            if let Some(b) = backend {
+                items.push(("backend", jstr(b.key())));
+            }
+            Json::object(items)
+        }
         RuntimeCommand::SaveUiPreferences(ui) => {
             let state = PersistedState {
                 ui: ui.clone(),
@@ -792,9 +799,11 @@ fn encode_command(cmd: &RuntimeCommand) -> Json {
                 ("kind", jstr("dispatchTask")),
                 ("repo", jpath(&req.repo)),
                 ("branch", jstr(&req.branch)),
-                ("backend", jstr(req.backend.key())),
                 ("brief", jstr(&req.brief)),
             ];
+            if let Some(backend) = req.backend {
+                items.push(("backend", jstr(backend.key())));
+            }
             if let Some(base_ref) = &req.base_ref {
                 items.push(("baseRef", jstr(base_ref)));
             }
@@ -1070,6 +1079,10 @@ fn decode_command(json: &Json) -> Result<RuntimeCommand, String> {
                 })
                 .unwrap_or_default(),
         }),
+        "setProjectBackend" => Ok(RuntimeCommand::SetProjectBackend {
+            repo: PathBuf::from(req_str(json, "repo")?),
+            backend: opt_str(json, "backend").map(backend_from_key),
+        }),
         "saveUiPreferences" => {
             let state = decode_state(
                 json.get("state")
@@ -1157,7 +1170,7 @@ fn decode_command(json: &Json) -> Result<RuntimeCommand, String> {
             repo: PathBuf::from(req_str(json, "repo")?),
             branch: req_str(json, "branch")?.to_owned(),
             base_ref: opt_str(json, "baseRef").map(str::to_owned),
-            backend: backend_from_key(req_str(json, "backend")?),
+            backend: opt_str(json, "backend").map(backend_from_key),
             brief: req_str(json, "brief")?.to_owned(),
             from_bot: opt_str(json, "fromBot").map(str::to_owned),
             worktree_path: opt_str(json, "worktreePath").map(PathBuf::from),
@@ -1869,6 +1882,7 @@ mod tests {
                 name: "demo".to_owned(),
                 last_opened_at: 99,
                 color: Some(4),
+                backend: Some(Backend::Claude),
             }],
             ui: UiPreferences {
                 bots_root: Some(PathBuf::from("/shared/ade-bots")),
@@ -1952,7 +1966,7 @@ mod tests {
             repo: PathBuf::from("/repo/demo"),
             branch: "feat/args".to_owned(),
             base_ref: Some("winc-ade".to_owned()),
-            backend: Backend::Codex,
+            backend: Some(Backend::Codex),
             brief: "run checks".to_owned(),
             from_bot: Some("bot-2".to_owned()),
             worktree_path: Some(PathBuf::from("/repo/demo.worktrees/args")),
@@ -1964,6 +1978,7 @@ mod tests {
         let line = encode_client_message(&cmd);
         match decode_client_message(&line).expect("decode dispatchTask") {
             ClientMessage::Command(RuntimeCommand::DispatchTask(req)) => {
+                assert_eq!(req.backend, Some(Backend::Codex));
                 assert_eq!(req.base_ref.as_deref(), Some("winc-ade"));
                 assert_eq!(req.model.as_deref(), Some("gpt-5.4"));
                 assert_eq!(req.effort.as_deref(), Some("high"));
@@ -1976,10 +1991,61 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
 
+        // 省略 backend 时应解码为 None，由运行时解析默认客户端。
+        let omitted_cmd = ClientMessage::Command(RuntimeCommand::DispatchTask(DispatchRequest {
+            repo: PathBuf::from("/repo/demo"),
+            branch: "feat/default".to_owned(),
+            base_ref: None,
+            backend: None,
+            brief: "use default".to_owned(),
+            from_bot: Some("bot-2".to_owned()),
+            worktree_path: None,
+            model: None,
+            effort: None,
+            permissions: None,
+            fallback_backends: Vec::new(),
+        }));
+        let omitted_line = encode_client_message(&omitted_cmd);
+        match decode_client_message(&omitted_line).expect("decode default dispatchTask") {
+            ClientMessage::Command(RuntimeCommand::DispatchTask(req)) => {
+                assert_eq!(req.backend, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // SetProjectBackend 命令往返。
+        let set_cmd = ClientMessage::Command(RuntimeCommand::SetProjectBackend {
+            repo: PathBuf::from("/repo/demo"),
+            backend: Some(Backend::Antigravity),
+        });
+        match decode_client_message(&encode_client_message(&set_cmd))
+            .expect("decode setProjectBackend")
+        {
+            ClientMessage::Command(RuntimeCommand::SetProjectBackend { repo, backend }) => {
+                assert_eq!(repo, PathBuf::from("/repo/demo"));
+                assert_eq!(backend, Some(Backend::Antigravity));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let clear_cmd = ClientMessage::Command(RuntimeCommand::SetProjectBackend {
+            repo: PathBuf::from("/repo/demo"),
+            backend: None,
+        });
+        match decode_client_message(&encode_client_message(&clear_cmd))
+            .expect("decode clear setProjectBackend")
+        {
+            ClientMessage::Command(RuntimeCommand::SetProjectBackend { repo, backend }) => {
+                assert_eq!(repo, PathBuf::from("/repo/demo"));
+                assert_eq!(backend, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
         // 旧版 dispatchTask JSON 缺失新字段时兼容为 None / 空。
         let legacy_cmd = r#"{"op":"cmd","command":{"kind":"dispatchTask","repo":"/repo","branch":"b","backend":"codex","brief":"hi"}}"#;
         match decode_client_message(legacy_cmd).expect("decode legacy dispatchTask") {
             ClientMessage::Command(RuntimeCommand::DispatchTask(req)) => {
+                assert_eq!(req.backend, Some(Backend::Codex));
                 assert_eq!(req.base_ref, None);
                 assert_eq!(req.model, None);
                 assert_eq!(req.effort, None);

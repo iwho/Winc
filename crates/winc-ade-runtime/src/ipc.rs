@@ -940,13 +940,12 @@ fn parse_dispatch_cli_args(
     let mut base_ref: Option<String> = None;
     let mut brief: Option<String> = None;
     let mut brief_file: Option<PathBuf> = None;
-    let mut backend = crate::types::backend_from_key("codex");
+    let mut backend: Option<winc_agent::Backend> = None;
     let mut from_bot: Option<String> = None;
     let mut worktree_path: Option<PathBuf> = None;
     let mut model: Option<String> = None;
     let mut effort: Option<String> = None;
     let mut permissions: Option<String> = None;
-    let mut fallback_raw: Option<String> = None;
     let mut discovery_path = default_discovery_path();
 
     let mut i = 0usize;
@@ -964,8 +963,15 @@ fn parse_dispatch_cli_args(
             "--base" => base_ref = Some(next(&mut i)?),
             "--brief" => brief = Some(next(&mut i)?),
             "--brief-file" => brief_file = Some(PathBuf::from(next(&mut i)?)),
-            "--agent" => backend = crate::types::backend_from_key(&next(&mut i)?),
-            "--fallback" => fallback_raw = Some(next(&mut i)?),
+            "--agent" => {
+                backend = Some(parse_strict_dispatch_backend("--agent", &next(&mut i)?)?);
+            }
+            "--fallback" => {
+                return Err(
+                    "--fallback is not allowed: dispatch must use the configured default client without switching"
+                        .to_owned(),
+                );
+            }
             "--from-bot" => from_bot = Some(next(&mut i)?),
             "--worktree" => worktree_path = Some(PathBuf::from(next(&mut i)?)),
             "--model" => model = Some(next(&mut i)?),
@@ -986,11 +992,6 @@ fn parse_dispatch_cli_args(
         (None, None) => return Err("missing --brief or --brief-file".to_owned()),
     };
 
-    let fallback_backends = fallback_raw
-        .as_deref()
-        .map(|raw| parse_dispatch_fallback_flag(raw, backend))
-        .unwrap_or_default();
-
     let base_ref = base_ref
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
@@ -1006,7 +1007,7 @@ fn parse_dispatch_cli_args(
         model,
         effort,
         permissions,
-        fallback_backends,
+        fallback_backends: Vec::new(),
     };
     Ok((req, discovery_path))
 }
@@ -1025,22 +1026,16 @@ fn read_utf8_text_file(path: &Path, flag: &str) -> Result<String, String> {
     Ok(content.to_owned())
 }
 
-fn parse_dispatch_fallback_flag(
-    raw: &str,
-    primary: winc_agent::Backend,
-) -> Vec<winc_agent::Backend> {
-    let mut out = Vec::new();
-    for part in raw.split(',') {
-        let key = part.trim();
-        if key.is_empty() {
-            continue;
-        }
-        let b = crate::types::backend_from_key(key);
-        if b != primary && !out.contains(&b) {
-            out.push(b);
-        }
+fn parse_strict_dispatch_backend(flag: &str, raw: &str) -> Result<winc_agent::Backend, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "codex" => Ok(winc_agent::Backend::Codex),
+        "claude" | "claude-code" => Ok(winc_agent::Backend::Claude),
+        "agy" | "antigravity" => Ok(winc_agent::Backend::Antigravity),
+        "opencode" => Ok(winc_agent::Backend::OpenCode),
+        other => Err(format!(
+            "invalid {flag} value '{other}': expected codex, claude, antigravity, or opencode"
+        )),
     }
-    out
 }
 
 fn parse_dispatch_permissions_flag(raw: &str) -> Result<String, String> {
@@ -1056,7 +1051,7 @@ fn parse_dispatch_permissions_flag(raw: &str) -> Result<String, String> {
 /// Parses CLI arguments for `dispatch` and submits a `DispatchTask` over authenticated `winc-aded` IPC.
 ///
 /// Supported flags:
-/// `--repo <path> --branch <name> [--base <ref>] (--brief <text> | --brief-file <path>) [--agent <codex|claude|antigravity|opencode>] [--fallback <b1,b2>] [--from-bot <id>] [--worktree <path>] [--model <id>] [--effort <level>] [--permissions <ask|auto|full|skip>] [--discovery <path>]`
+/// `--repo <path> --branch <name> [--base <ref>] (--brief <text> | --brief-file <path>) [--agent <codex|claude|antigravity|opencode>] [--from-bot <id>] [--worktree <path>] [--model <id>] [--effort <level>] [--permissions <ask|auto|full|skip>] [--discovery <path>]`
 ///
 /// # Errors
 ///
@@ -1277,7 +1272,9 @@ fn parse_dispatch_retry_cli_args(
                 .ok_or_else(|| format!("missing value for {arg}"))
         };
         match arg {
-            "--backend" => overrides.backend = Some(crate::types::backend_from_key(&next(&mut i)?)),
+            "--backend" => {
+                overrides.backend = Some(parse_strict_dispatch_backend("--backend", &next(&mut i)?)?);
+            }
             "--model" => overrides.model = Some(next(&mut i)?),
             "--effort" => overrides.effort = Some(next(&mut i)?),
             "--permissions" => {
@@ -1306,6 +1303,7 @@ fn parse_dispatch_retry_cli_args(
 fn build_dispatch_retry_request(
     rec: &crate::types::DispatchRecord,
     overrides: DispatchRetryOverrides,
+    default_backend: winc_agent::Backend,
 ) -> Result<crate::types::DispatchRequest, String> {
     if rec.status != crate::types::DispatchStatus::Failed {
         return Err(format!(
@@ -1314,28 +1312,37 @@ fn build_dispatch_retry_request(
             rec.status.as_str()
         ));
     }
+    if let Some(requested) = overrides.backend
+        && requested != default_backend
+    {
+        return Err(format!(
+            "dispatch client '{}' is not allowed; must use configured default client '{}'",
+            requested.key(),
+            default_backend.key()
+        ));
+    }
     Ok(crate::types::DispatchRequest {
         repo: rec.repo.clone(),
         branch: rec.branch.clone(),
         base_ref: rec.base_ref.clone(),
-        backend: overrides.backend.unwrap_or(rec.backend),
+        backend: overrides.backend,
         brief: rec.brief.clone(),
         from_bot: rec.from_bot.clone(),
         worktree_path: Some(rec.worktree.clone()),
         model: overrides.model.or_else(|| rec.model.clone()),
         effort: overrides.effort.or_else(|| rec.effort.clone()),
         permissions: overrides.permissions.or_else(|| rec.permissions.clone()),
-        fallback_backends: rec.fallback_backends.clone(),
+        fallback_backends: Vec::new(),
     })
 }
 
-/// 重试指定 `failed` 状态的派工记录（复用原工作树与 brief，支持可选覆盖后端/模型/推理强度/权限模式）。
+/// 重试指定 `failed` 状态的派工记录（复用原工作树与 brief，强制使用当前默认客户端，支持可选覆盖模型/推理强度/权限模式）。
 ///
 /// 支持参数：`<id> [--backend <b>] [--model <m>] [--effort <e>] [--permissions <p>] [--discovery <path>]`。
 ///
 /// # Errors
 ///
-/// 参数无效、派工不存在、非 `failed` 状态、额度耗尽或与 `winc-aded` 通信失败时返回错误。
+/// 参数无效、派工不存在、非 `failed` 状态、指定了非默认客户端、额度耗尽或与 `winc-aded` 通信失败时返回错误。
 pub fn run_dispatch_retry_cli(args: &[String]) -> Result<String, String> {
     let (id, overrides, discovery_path) = parse_dispatch_retry_cli_args(args)?;
     let mut transport = connect_dispatch_transport(discovery_path.clone())?;
@@ -1346,7 +1353,13 @@ pub fn run_dispatch_retry_cli(args: &[String]) -> Result<String, String> {
         .iter()
         .find(|d| d.id == id)
         .ok_or_else(|| format!("dispatch not found: {id}"))?;
-    let req = build_dispatch_retry_request(rec, overrides)?;
+    let default_backend = crate::transport::resolve_dispatch_backend(
+        &snap.projects,
+        &snap.bots,
+        &rec.repo,
+        rec.from_bot.as_deref(),
+    );
+    let req = build_dispatch_retry_request(rec, overrides, default_backend)?;
     run_dispatch_request(req, discovery_path)
 }
 
@@ -2487,14 +2500,18 @@ pub fn run_workspaces_cli(args: &[String]) -> Result<String, String> {
                     ("visible", Json::Bool(true)),
                 ])]
             };
-            Json::object([
+            let mut project_fields = vec![
                 ("name", Json::String(proj.name.clone())),
                 (
                     "root",
                     Json::String(proj.root.to_string_lossy().into_owned()),
                 ),
                 ("worktrees", Json::Array(wts)),
-            ])
+            ];
+            if let Some(backend) = proj.backend {
+                project_fields.push(("defaultBackend", Json::String(backend.key().to_owned())));
+            }
+            Json::object(project_fields)
         })
         .collect();
 
@@ -2965,8 +2982,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_dispatch_cli_args_parses_and_deduplicates_fallback() {
-        let args: Vec<String> = [
+    fn parse_dispatch_cli_args_rejects_fallback_and_omits_default_agent() {
+        let fb_args: Vec<String> = [
             "--repo",
             "/repo/demo",
             "--branch",
@@ -2976,20 +2993,44 @@ mod tests {
             "--agent",
             "codex",
             "--fallback",
-            "claude, , antigravity, codex, claude, opencode",
+            "claude,antigravity",
         ]
         .into_iter()
         .map(str::to_owned)
         .collect();
-        let (req, _) = parse_dispatch_cli_args(&args).expect("parse fallback args");
-        assert_eq!(
-            req.fallback_backends,
-            vec![
-                winc_agent::Backend::Claude,
-                winc_agent::Backend::Antigravity,
-                winc_agent::Backend::OpenCode,
-            ]
-        );
+        let err = parse_dispatch_cli_args(&fb_args).expect_err("fallback must be rejected");
+        assert!(err.contains("--fallback"), "err: {err}");
+
+        let bad_agent: Vec<String> = [
+            "--repo",
+            "/repo/demo",
+            "--branch",
+            "feat/bad",
+            "--brief",
+            "do work",
+            "--agent",
+            "unknown-cli",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let err = parse_dispatch_cli_args(&bad_agent).expect_err("invalid agent must be rejected");
+        assert!(err.contains("unknown-cli"), "err: {err}");
+
+        let omitted: Vec<String> = [
+            "--repo",
+            "/repo/demo",
+            "--branch",
+            "feat/default",
+            "--brief",
+            "do work",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let (req, _) = parse_dispatch_cli_args(&omitted).expect("omitted agent should parse");
+        assert_eq!(req.backend, None);
+        assert!(req.fallback_backends.is_empty());
     }
 
     #[test]
@@ -3276,21 +3317,36 @@ mod tests {
             let err = build_dispatch_retry_request(
                 &sample_dispatch_record(status),
                 DispatchRetryOverrides::default(),
+                winc_agent::Backend::Codex,
             )
             .expect_err("non-failed status should not be retryable");
             assert!(err.contains("only 'failed'"), "err: {err}");
         }
 
-        // retry accepts Failed and preserves original fields while applying overrides
+        // retry rejects overriding backend to a non-default client
         let failed = sample_dispatch_record(crate::types::DispatchStatus::Failed);
-        let req = build_dispatch_retry_request(
+        let err = build_dispatch_retry_request(
             &failed,
             DispatchRetryOverrides {
                 backend: Some(winc_agent::Backend::Antigravity),
+                ..DispatchRetryOverrides::default()
+            },
+            winc_agent::Backend::Codex,
+        )
+        .expect_err("non-default retry backend should be rejected");
+        assert!(err.contains("not allowed"), "err: {err}");
+        assert!(err.contains("codex"), "err: {err}");
+
+        // retry accepts Failed with default/omitted backend and clears fallback_backends
+        let req = build_dispatch_retry_request(
+            &failed,
+            DispatchRetryOverrides {
+                backend: Some(winc_agent::Backend::Codex),
                 model: None,
                 effort: Some("low".to_owned()),
                 permissions: Some("full".to_owned()),
             },
+            winc_agent::Backend::Codex,
         )
         .expect("failed record should be retryable");
         assert_eq!(req.repo, failed.repo);
@@ -3299,8 +3355,8 @@ mod tests {
         assert_eq!(req.worktree_path, Some(failed.worktree));
         assert_eq!(req.brief, failed.brief);
         assert_eq!(req.from_bot, failed.from_bot);
-        assert_eq!(req.fallback_backends, failed.fallback_backends);
-        assert_eq!(req.backend, winc_agent::Backend::Antigravity);
+        assert!(req.fallback_backends.is_empty());
+        assert_eq!(req.backend, Some(winc_agent::Backend::Codex));
         assert_eq!(req.model, failed.model);
         assert_eq!(req.effort.as_deref(), Some("low"));
         assert_eq!(req.permissions.as_deref(), Some("full"));

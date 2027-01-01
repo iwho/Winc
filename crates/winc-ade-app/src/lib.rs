@@ -835,16 +835,8 @@ struct DispatchTrack {
     last_running: bool,
     last_failed: bool,
     reported_terminal: bool,
-    repo: PathBuf,
-    worktree: PathBuf,
     branch: String,
-    brief: String,
     from_bot: Option<String>,
-    backend: Backend,
-    model: Option<String>,
-    effort: Option<String>,
-    permissions: Option<String>,
-    fallback_backends: Vec<Backend>,
 }
 
 fn resolve_ipc_enabled(pref: bool) -> bool {
@@ -1844,16 +1836,8 @@ impl WincAdeShell {
                 last_running: false,
                 last_failed: false,
                 reported_terminal: false,
-                repo: rec.repo,
-                worktree: rec.worktree.clone(),
                 branch: rec.branch,
-                brief: rec.brief.clone(),
                 from_bot: rec.from_bot,
-                backend: rec.backend,
-                model: rec.model.clone(),
-                effort: rec.effort.clone(),
-                permissions: rec.permissions.clone(),
-                fallback_backends: rec.fallback_backends,
             },
         );
         ctx.actions.agent_action = Some(ShellAgentAction::DispatchSession {
@@ -2956,6 +2940,10 @@ impl WincAdeShell {
                 }
                 self.save_visible_worktrees(&repo);
             }
+            HitTarget::SetProjectBackend { repo, backend } => {
+                self.send_cmd(RuntimeCommand::SetProjectBackend { repo, backend }, ctx);
+                ctx.actions.request_redraw = true;
+            }
             HitTarget::ToggleWorktreeSessions(wt_path) => {
                 let expanded = if self
                     .expanded_worktrees
@@ -3481,13 +3469,13 @@ impl WincAdeShell {
                         branch: d.branch.clone(),
                         base_ref: d.base_ref.clone(),
                         worktree_path: Some(d.worktree.clone()),
-                        backend: d.backend,
+                        backend: None,
                         brief: d.brief.clone(),
                         from_bot: d.from_bot.clone(),
                         model: d.model.clone(),
                         effort: d.effort.clone(),
                         permissions: d.permissions.clone(),
-                        fallback_backends: d.fallback_backends.clone(),
+                        fallback_backends: Vec::new(),
                     });
                 if let Some(req) = req {
                     self.send_cmd(RuntimeCommand::DispatchTask(req), ctx);
@@ -5531,11 +5519,15 @@ impl WincAdeShell {
                         note: None,
                     })
                     .collect();
+                let mut error = None;
                 if buckets.is_empty()
                     && backend == Backend::Codex
                     && let Some(cached) = &self.codex_quota_cache
                 {
                     buckets = cached.buckets.clone();
+                    if buckets.is_empty() {
+                        error = cached.error.clone();
+                    }
                 }
                 buckets.sort_by_key(|b| b.window_minutes);
                 out.push(AgentQuotaSnapshot {
@@ -5543,7 +5535,7 @@ impl WincAdeShell {
                     tier: hq.tier.clone(),
                     buckets,
                     updated_at: now,
-                    error: None,
+                    error,
                 });
             } else if backend == Backend::Codex
                 && let Some(cached) = &self.codex_quota_cache
@@ -5939,7 +5931,6 @@ fn poll_host_dispatches_on(
     live: &[ShellAgentSession],
 ) {
     let mut updates = Vec::new();
-    let mut fallbacks = Vec::new();
     for (dispatch_id, track) in active_host_dispatches.iter_mut() {
         if track.reported_terminal {
             continue;
@@ -5974,7 +5965,7 @@ fn poll_host_dispatches_on(
             } else {
                 None
             };
-            let mut summary = match (error_code.as_deref(), retry_at.as_deref()) {
+            let summary = match (error_code.as_deref(), retry_at.as_deref()) {
                 (Some("quota_exceeded"), Some(hint)) => {
                     format!(
                         "派工 {dispatch_id}（来自 {from}）执行失败（quota_exceeded，{hint} 恢复）：{}",
@@ -5992,46 +5983,6 @@ fn poll_host_dispatches_on(
                     track.branch
                 ),
             };
-            // 仅对明确可降级的错误（quota_exceeded / executable_not_found / auth_required）
-            // 且配置了尚未尝试的 --fallback 时，复用同一 worktree 切换至下一个后端。
-            let fallbackable = matches!(
-                error_code.as_deref(),
-                Some("quota_exceeded" | "executable_not_found" | "auth_required")
-            );
-            if fallbackable
-                && let Some(pos) = track
-                    .fallback_backends
-                    .iter()
-                    .position(|b| *b != track.backend)
-            {
-                let next_backend = track.fallback_backends[pos];
-                let remaining: Vec<Backend> = track
-                    .fallback_backends
-                    .iter()
-                    .skip(pos + 1)
-                    .copied()
-                    .filter(|b| *b != track.backend && *b != next_backend)
-                    .collect();
-                summary.push_str(&format!(
-                    "；已按 --fallback 切换至 {}（{} → {}，复用 worktree）",
-                    next_backend.key(),
-                    track.backend.key(),
-                    next_backend.key(),
-                ));
-                fallbacks.push(winc_ade_runtime::DispatchRequest {
-                    repo: track.repo.clone(),
-                    branch: track.branch.clone(),
-                    base_ref: None,
-                    backend: next_backend,
-                    brief: track.brief.clone(),
-                    from_bot: track.from_bot.clone(),
-                    worktree_path: Some(track.worktree.clone()),
-                    model: track.model.clone(),
-                    effort: track.effort.clone(),
-                    permissions: track.permissions.clone(),
-                    fallback_backends: remaining,
-                });
-            }
             updates.push((
                 dispatch_id.clone(),
                 winc_ade_runtime::DispatchStatus::Failed,
@@ -6064,9 +6015,6 @@ fn poll_host_dispatches_on(
             error_code,
             retry_at,
         });
-    }
-    for req in fallbacks {
-        let _ = runtime.send(RuntimeCommand::DispatchTask(req));
     }
 }
 
@@ -8110,9 +8058,9 @@ mod tests {
     }
 
     #[test]
-    fn poll_host_dispatches_reports_error_code_and_handles_fallback() {
+    fn poll_host_dispatches_reports_error_code_without_fallback() {
         let dir = std::env::temp_dir().join(format!(
-            "winc-ade-poll-fb-{}",
+            "winc-ade-poll-no-fb-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -8128,25 +8076,24 @@ mod tests {
             },
             || {},
         );
-        // 1) quota_exceeded with fallback -> updates summary with code/retry_at and dispatches next backend on same worktree.
+        // quota_exceeded must report error_code/retry_at and must NOT auto-dispatch a fallback backend.
         runtime
             .send(RuntimeCommand::DispatchTask(
                 winc_ade_runtime::DispatchRequest {
                     repo: dir.clone(),
-                    branch: "feat/fb".to_owned(),
+                    branch: "feat/no-fb".to_owned(),
                     base_ref: None,
-                    backend: Backend::Codex,
+                    backend: None,
                     brief: "fix bug".to_owned(),
                     from_bot: Some("bot-2".to_owned()),
                     worktree_path: Some(wt.clone()),
                     model: None,
                     effort: None,
                     permissions: None,
-                    fallback_backends: vec![Backend::Claude],
+                    fallback_backends: Vec::new(),
                 },
             ))
             .unwrap();
-        // Wait for dispatch-1
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline && runtime.snapshot().dispatches.is_empty() {
             std::thread::sleep(Duration::from_millis(10));
@@ -8160,16 +8107,8 @@ mod tests {
                 last_running: true,
                 last_failed: false,
                 reported_terminal: false,
-                repo: d1.repo.clone(),
-                worktree: d1.worktree.clone(),
                 branch: d1.branch.clone(),
-                brief: d1.brief.clone(),
                 from_bot: d1.from_bot.clone(),
-                backend: d1.backend,
-                model: None,
-                effort: None,
-                permissions: None,
-                fallback_backends: d1.fallback_backends.clone(),
             },
         );
         let failed_quota_session = ShellAgentSession {
@@ -8195,64 +8134,6 @@ mod tests {
             &[failed_quota_session],
         );
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline && runtime.snapshot().dispatches.len() < 2 {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let snap = runtime.snapshot();
-        assert_eq!(snap.dispatches.len(), 2, "expected fallback dispatch");
-        let updated_d1 = snap.dispatches.iter().find(|d| d.id == d1.id).unwrap();
-        assert_eq!(updated_d1.error_code.as_deref(), Some("quota_exceeded"));
-        assert_eq!(updated_d1.retry_at.as_deref(), Some("4:09 AM"));
-        let sum = updated_d1.summary.as_deref().unwrap_or("");
-        assert!(sum.contains("quota_exceeded"), "summary: {sum}");
-        assert!(sum.contains("4:09 AM"), "summary: {sum}");
-        assert!(sum.contains("claude"), "summary: {sum}");
-        let d2 = snap.dispatches.iter().find(|d| d.id != d1.id).unwrap();
-        assert_eq!(d2.backend, Backend::Claude);
-        assert_eq!(d2.worktree, d1.worktree);
-
-        // 2) Plain "failed" must NOT trigger fallback even when fallback_backends is configured.
-        active_host_dispatches.insert(
-            d2.id.clone(),
-            DispatchTrack {
-                last_running: true,
-                last_failed: false,
-                reported_terminal: false,
-                repo: d2.repo.clone(),
-                worktree: d2.worktree.clone(),
-                branch: d2.branch.clone(),
-                brief: d2.brief.clone(),
-                from_bot: d2.from_bot.clone(),
-                backend: d2.backend,
-                model: None,
-                effort: None,
-                permissions: None,
-                fallback_backends: vec![Backend::Antigravity],
-            },
-        );
-        let plain_failed_session = ShellAgentSession {
-            bot_id: None,
-            dispatch_id: Some(d2.id.clone()),
-            worktree: wt.clone(),
-            backend_key: "claude",
-            id: "thread-2".to_owned(),
-            title: "d2".to_owned(),
-            active: false,
-            selected_in_worktree: false,
-            running: false,
-            waiting: false,
-            failed: true,
-            error_code: Some("failed".to_owned()),
-            retry_at: None,
-            completed_at: None,
-            order: 2,
-        };
-        poll_host_dispatches_on(
-            &mut runtime,
-            &mut active_host_dispatches,
-            &[plain_failed_session],
-        );
         runtime.send(RuntimeCommand::Ping).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
@@ -8261,11 +8142,15 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(
-            runtime.snapshot().dispatches.len(),
-            2,
-            "plain failed must not trigger fallback"
-        );
+        let snap = runtime.snapshot();
+        assert_eq!(snap.dispatches.len(), 1, "must not auto-dispatch fallback");
+        let updated_d1 = snap.dispatches.iter().find(|d| d.id == d1.id).unwrap();
+        assert_eq!(updated_d1.error_code.as_deref(), Some("quota_exceeded"));
+        assert_eq!(updated_d1.retry_at.as_deref(), Some("4:09 AM"));
+        let sum = updated_d1.summary.as_deref().unwrap_or("");
+        assert!(sum.contains("quota_exceeded"), "summary: {sum}");
+        assert!(sum.contains("4:09 AM"), "summary: {sum}");
+        assert!(!sum.contains("切换至"), "summary must not switch: {sum}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9473,6 +9358,7 @@ mod tests {
                 name: "fixture".into(),
                 last_opened_at: 0,
                 color: None,
+                backend: None,
             });
         shell.ledger_path = Some(dir.join("delivery.json"));
         let drain = |shell: &mut WincAdeShell| {
@@ -10439,6 +10325,7 @@ mod tests {
                 name: "sample-repo".to_owned(),
                 last_opened_at: 0,
                 color: None,
+                backend: None,
             });
         with_test_context(|ctx| {
             shell.on_external_files_opened(ctx, std::slice::from_ref(&file));
@@ -10456,5 +10343,55 @@ mod tests {
                 Some(ShellAgentAction::OpenWorktree { path, .. }) if *path == project
             ));
         });
+    }
+
+    #[test]
+    fn build_connected_quotas_preserves_codex_probe_error_when_host_windows_empty() {
+        let mut shell = sync_test_shell();
+        shell.codex_quota_cache = Some(AgentQuotaSnapshot {
+            backend: Backend::Codex,
+            tier: None,
+            buckets: Vec::new(),
+            updated_at: 100,
+            error: Some("failed to fetch codex rate limits".to_owned()),
+        });
+        let sessions = [ShellAgentSession {
+            bot_id: None,
+            dispatch_id: None,
+            worktree: PathBuf::from("/tmp/repo"),
+            backend_key: "codex",
+            id: "s1".to_owned(),
+            title: "t".to_owned(),
+            active: true,
+            selected_in_worktree: true,
+            running: false,
+            waiting: false,
+            failed: false,
+            error_code: None,
+            retry_at: None,
+            completed_at: None,
+            order: 1,
+        }];
+        let host_quotas = [winc_app::shell::ShellAgentQuota {
+            backend_key: "codex",
+            tier: None,
+            windows: Vec::new(),
+        }];
+        let out = shell.build_connected_quotas(
+            &sessions,
+            &host_quotas,
+            [
+                Backend::Codex,
+                Backend::Antigravity,
+                Backend::Claude,
+                Backend::OpenCode,
+            ],
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].backend, Backend::Codex);
+        assert_eq!(
+            out[0].error.as_deref(),
+            Some("failed to fetch codex rate limits")
+        );
     }
 }

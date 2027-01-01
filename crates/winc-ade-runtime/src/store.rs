@@ -98,6 +98,9 @@ pub fn encode_state(state: &PersistedState) -> Json {
             if let Some(color) = p.color {
                 items.push(("color", Json::Number(f64::from(color))));
             }
+            if let Some(backend) = p.backend {
+                items.push(("backend", Json::String(backend.key().to_owned())));
+            }
             Json::object(items)
         })
         .collect();
@@ -429,11 +432,16 @@ pub fn decode_state(json: &Json) -> Result<PersistedState, String> {
                         .and_then(Json::as_number)
                         .filter(|n| n.is_finite() && *n >= 0.0)
                         .map(|n| (n.round() as u32).min(u8::MAX as u32) as u8);
+                    let backend = item
+                        .get("backend")
+                        .and_then(Json::as_str)
+                        .map(backend_from_key);
                     Some(ProjectRecord {
                         root,
                         name,
                         last_opened_at,
                         color,
+                        backend,
                     })
                 })
                 .collect()
@@ -1235,6 +1243,7 @@ mod tests {
                 name: "demo".to_owned(),
                 last_opened_at: 1_700_000_000,
                 color: Some(3),
+                backend: Some(Backend::Claude),
             }],
             visible_worktrees: BTreeMap::new(),
             ui: UiPreferences {

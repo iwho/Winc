@@ -105,6 +105,8 @@ pub struct ProjectRecord {
     pub last_opened_at: u64,
     /// 可选徽章背景色槽位下标（对应主题调色板 `badges`；`None` 时自动去撞分配）。
     pub color: Option<u8>,
+    /// 可选默认客户端后端（未设置时派工回退到来源 Bot 的 backend，手动新建会话仍可自由切换）。
+    pub backend: Option<Backend>,
 }
 
 /// 仓库工作树快照记录。
@@ -563,8 +565,8 @@ pub struct DispatchRequest {
     pub branch: String,
     /// 可选基准分支或提交（新建 Worktree 时透传给 `git worktree add -b`）。
     pub base_ref: Option<String>,
-    /// Worker 使用的客户端后端。
-    pub backend: Backend,
+    /// Worker 使用的客户端后端（省略时由运行时按「目标工作区默认 > 来源 Bot 默认 > 全局默认」解析；显式传入非默认值会被拒绝）。
+    pub backend: Option<Backend>,
     /// 自包含任务说明（将作为 Worker 首条提示发送）。
     pub brief: String,
     /// 可选发起方 Bot ID（用于来源展示与 Inbox 回流标记）。
@@ -577,7 +579,7 @@ pub struct DispatchRequest {
     pub effort: Option<String>,
     /// 可选权限模式（`"ask"` / `"auto"` / `"full"` / `"skip"`）。
     pub permissions: Option<String>,
-    /// 显式配置的降级候选后端（按顺序尝试；为空时绝不静默切换）。
+    /// 显式配置的降级候选后端（已禁止派工自动切换；非空时将被运行时拒绝）。
     pub fallback_backends: Vec<Backend>,
 }
 
@@ -987,6 +989,13 @@ pub enum RuntimeCommand {
         repo: PathBuf,
         /// 可见工作树路径列表。
         paths: Vec<PathBuf>,
+    },
+    /// 设置某个项目/工作区的默认客户端后端（`None` 表示跟随来源 Bot）。
+    SetProjectBackend {
+        /// 仓库主目录。
+        repo: PathBuf,
+        /// 默认客户端后端；`None` 清空并回退到来源 Bot。
+        backend: Option<Backend>,
     },
     /// 保存界面分栏宽度、Diff 开关及选中项目/工作树偏好。
     SaveUiPreferences(UiPreferences),

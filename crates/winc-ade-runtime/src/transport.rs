@@ -1333,6 +1333,22 @@ impl Engine {
                 self.state.visible_worktrees.insert(repo, paths);
                 self.mark_changed();
             }
+            RuntimeCommand::SetProjectBackend { repo, backend } => {
+                let canonical = worktree::resolve_repo_root(&repo);
+                if let Some(proj) = self
+                    .state
+                    .projects
+                    .iter_mut()
+                    .find(|p| same_path(&p.root, &canonical) || same_path(&p.root, &repo))
+                {
+                    if proj.backend != backend {
+                        proj.backend = backend;
+                        self.mark_changed();
+                    }
+                } else {
+                    self.emit(RuntimeEvent::Error(RuntimeError::ProjectNotFound(repo)));
+                }
+            }
             RuntimeCommand::SaveUiPreferences(prefs) => {
                 self.state.ui = prefs;
                 self.dirty = true;
@@ -1430,6 +1446,7 @@ impl Engine {
                 name: display_name,
                 last_opened_at: now,
                 color: None,
+                backend: None,
             });
         }
 
@@ -1473,44 +1490,51 @@ impl Engine {
             return;
         }
 
-        // 派发前额度预检：仅在显式配置了 fallback_backends 时才切换，否则直接拒绝入队。
-        let now = now_secs();
-        let mut selected_backend = req.backend;
-        let mut requested_backend: Option<Backend> = None;
-        let mut fallback_reason: Option<String> = None;
-        let mut remaining_fallbacks: Vec<Backend> = req
-            .fallback_backends
-            .iter()
-            .copied()
-            .filter(|b| *b != req.backend)
-            .collect();
-        if let Some(retry_at) =
-            self.quota_exhausted_retry_at(req.backend, req.model.as_deref(), now)
+        // 派工强制使用默认配置客户端（目标工作区默认 > 来源 Bot 默认 > 全局默认），禁止自行切换与 fallback。
+        if !req.fallback_backends.is_empty() {
+            self.emit(RuntimeEvent::Error(RuntimeError::Provider(
+                "dispatch does not allow fallback backends; only the configured default client is permitted".to_owned(),
+            )));
+            return;
+        }
+        let default_backend = resolve_dispatch_backend(
+            &self.state.projects,
+            &self.state.bots,
+            &req.repo,
+            req.from_bot.as_deref(),
+        );
+        if let Some(requested) = req.backend
+            && requested != default_backend
         {
-            if let Some(pos) = remaining_fallbacks
-                .iter()
-                .position(|b| self.quota_exhausted_retry_at(*b, None, now).is_none())
-            {
-                let next_backend = remaining_fallbacks.remove(pos);
-                selected_backend = next_backend;
-                requested_backend = Some(req.backend);
-                fallback_reason = Some("quota_exceeded".to_owned());
-            } else {
-                let fields = vec![
-                    (
-                        "error",
-                        winc_config::Json::String("quota_exceeded".to_owned()),
-                    ),
-                    (
-                        "backend",
-                        winc_config::Json::String(req.backend.key().to_owned()),
-                    ),
-                    ("retryAt", winc_config::Json::String(retry_at)),
-                ];
-                let err_json = winc_config::Json::object(fields).write(0);
-                self.emit(RuntimeEvent::Error(RuntimeError::Provider(err_json)));
-                return;
-            }
+            self.emit(RuntimeEvent::Error(RuntimeError::Provider(format!(
+                "dispatch client '{}' is not allowed; must use configured default client '{}'",
+                requested.key(),
+                default_backend.key()
+            ))));
+            return;
+        }
+        let selected_backend = default_backend;
+        let requested_backend: Option<Backend> = None;
+        let fallback_reason: Option<String> = None;
+        let remaining_fallbacks: Vec<Backend> = Vec::new();
+        let now = now_secs();
+        if let Some(retry_at) =
+            self.quota_exhausted_retry_at(selected_backend, req.model.as_deref(), now)
+        {
+            let fields = vec![
+                (
+                    "error",
+                    winc_config::Json::String("quota_exceeded".to_owned()),
+                ),
+                (
+                    "backend",
+                    winc_config::Json::String(selected_backend.key().to_owned()),
+                ),
+                ("retryAt", winc_config::Json::String(retry_at)),
+            ];
+            let err_json = winc_config::Json::object(fields).write(0);
+            self.emit(RuntimeEvent::Error(RuntimeError::Provider(err_json)));
+            return;
         }
 
         let resolved_permissions =
@@ -1585,13 +1609,7 @@ impl Engine {
         };
 
         let mut status = DispatchStatus::Running;
-        let mut summary = requested_backend.map(|orig| {
-            format!(
-                "派发前检测到 {} 额度耗尽，已按 --fallback 切换至 {}",
-                orig.key(),
-                selected_backend.key()
-            )
-        });
+        let mut summary: Option<String> = None;
         let host_managed = self.config.host_managed_dispatch;
         if host_managed {
             // 宿主托管：由 GUI 在目标工作树创建真实线程，运行时不启动影子 provider。
@@ -3228,6 +3246,30 @@ fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
     }
 }
 
+/// 解析派工默认使用的客户端后端：目标工作区默认 > 来源 Bot 默认 > 全局默认（Codex）。
+#[must_use]
+pub fn resolve_dispatch_backend(
+    projects: &[ProjectRecord],
+    bots: &[crate::types::BotRecord],
+    repo: &std::path::Path,
+    from_bot: Option<&str>,
+) -> Backend {
+    let canonical_repo = worktree::resolve_repo_root(repo);
+    if let Some(backend) = projects
+        .iter()
+        .find(|p| same_path(&p.root, &canonical_repo) || same_path(&p.root, repo))
+        .and_then(|p| p.backend)
+    {
+        return backend;
+    }
+    if let Some(bot_id) = from_bot.map(str::trim).filter(|id| !id.is_empty())
+        && let Some(bot) = bots.iter().find(|b| b.id == bot_id)
+    {
+        return bot.backend;
+    }
+    Backend::default()
+}
+
 /// 将旧版本误存为独立项目的附属工作树归并回其主仓库项目，并严格保持原始打开顺序。
 fn normalize_projects_and_worktrees(state: &mut PersistedState) {
     let old_projects = std::mem::take(&mut state.projects);
@@ -3237,6 +3279,9 @@ fn normalize_projects_and_worktrees(state: &mut PersistedState) {
         let is_linked = !same_path(&main_root, &proj.root);
         if let Some(existing) = merged.iter_mut().find(|p| same_path(&p.root, &main_root)) {
             existing.last_opened_at = existing.last_opened_at.max(proj.last_opened_at);
+            if existing.backend.is_none() {
+                existing.backend = proj.backend;
+            }
         } else {
             let name = if is_linked {
                 default_name(&main_root)
@@ -3248,6 +3293,7 @@ fn normalize_projects_and_worktrees(state: &mut PersistedState) {
                 name,
                 last_opened_at: proj.last_opened_at,
                 color: proj.color,
+                backend: proj.backend,
             });
         }
         if is_linked {
@@ -3834,7 +3880,7 @@ mod tests {
             repo: dir.clone(),
             branch: "feat/bot-dispatch".to_owned(),
             base_ref: None,
-            backend: Backend::Codex,
+            backend: Some(Backend::Codex),
             brief: "实现功能并跑测试".to_owned(),
             from_bot: Some("bot-1".to_owned()),
             worktree_path: Some(worktree.clone()),
@@ -3911,7 +3957,7 @@ mod tests {
             repo: dir.to_path_buf(),
             branch: branch.to_owned(),
             base_ref: None,
-            backend: Backend::Codex,
+            backend: Some(Backend::Codex),
             brief: brief.to_owned(),
             from_bot: Some("bot-2".to_owned()),
             worktree_path: Some(worktree.to_path_buf()),
@@ -4334,7 +4380,7 @@ mod tests {
             repo: dir.clone(),
             branch: "feat/quota-reject".to_owned(),
             base_ref: None,
-            backend: Backend::Codex,
+            backend: Some(Backend::Codex),
             brief: "do work".to_owned(),
             from_bot: None,
             worktree_path: Some(missing_wt.clone()),
@@ -4375,8 +4421,8 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_switches_to_fallback_backend_when_quota_exhausted() {
-        let dir = temp_dispatch_dir("quota-fallback");
+    fn dispatch_rejects_fallback_and_non_default_backend_and_enforces_priority() {
+        let dir = temp_dispatch_dir("default-lock");
         let worktree = dir.join("wt");
         std::fs::create_dir_all(&worktree).unwrap();
         let submitted = Arc::new(Mutex::new(Vec::new()));
@@ -4392,13 +4438,87 @@ mod tests {
             || {},
         );
 
+        // 注册项目（默认未设置 backend）与默认后端为 Claude 的 Bot。
+        rt.send(RuntimeCommand::AddProject {
+            root: dir.clone(),
+            name: Some("demo".to_owned()),
+        })
+        .unwrap();
+        rt.send(RuntimeCommand::SaveBots(vec![crate::types::BotRecord {
+            id: "bot-claude".to_owned(),
+            name: "ClaudeBot".to_owned(),
+            avatar: None,
+            color: None,
+            backend: Backend::Claude,
+            workspace_dir: None,
+            system_prompt: String::new(),
+            memory_enabled: true,
+            sessions: Vec::new(),
+            created_at: 1,
+        }]))
+        .unwrap();
+        wait_until(|| !rt.snapshot().projects.is_empty() && !rt.snapshot().bots.is_empty());
+
+        // 1) 未设置工作区默认客户端时，省略 backend 应回退到来源 Bot 的 Claude。
+        rt.send(RuntimeCommand::DispatchTask(DispatchRequest {
+            repo: dir.clone(),
+            branch: "feat/bot-default".to_owned(),
+            base_ref: None,
+            backend: None,
+            brief: "use bot default".to_owned(),
+            from_bot: Some("bot-claude".to_owned()),
+            worktree_path: Some(worktree.clone()),
+            model: None,
+            effort: None,
+            permissions: None,
+            fallback_backends: Vec::new(),
+        }))
+        .unwrap();
+        wait_until(|| rt.snapshot().dispatches.len() == 1);
+        assert_eq!(rt.snapshot().dispatches[0].backend, Backend::Claude);
+
+        // 2) 试图传入非默认客户端（Codex）应被拒绝。
+        let _ = rt.drain_events();
+        rt.send(RuntimeCommand::DispatchTask(DispatchRequest {
+            repo: dir.clone(),
+            branch: "feat/wrong-client".to_owned(),
+            base_ref: None,
+            backend: Some(Backend::Codex),
+            brief: "try switch".to_owned(),
+            from_bot: Some("bot-claude".to_owned()),
+            worktree_path: Some(worktree.clone()),
+            model: None,
+            effort: None,
+            permissions: None,
+            fallback_backends: Vec::new(),
+        }))
+        .unwrap();
+        let mut wrong_err = None;
+        wait_until(|| {
+            for ev in rt.drain_events() {
+                if let RuntimeEvent::Error(RuntimeError::Provider(msg)) = ev {
+                    wrong_err = Some(msg);
+                    return true;
+                }
+            }
+            false
+        });
+        assert!(
+            wrong_err
+                .as_deref()
+                .is_some_and(|m| m.contains("not allowed") && m.contains("claude")),
+            "unexpected err: {wrong_err:?}"
+        );
+        assert_eq!(rt.snapshot().dispatches.len(), 1);
+
+        // 3) 试图配置 fallback_backends（即使额度耗尽）也必须被拒绝，不能自动切换。
         let now = now_secs();
         rt.send(RuntimeCommand::ReportAgentQuotas(vec![
             crate::quota::AgentQuotaSnapshot {
-                backend: Backend::Codex,
+                backend: Backend::Claude,
                 tier: None,
                 buckets: vec![crate::quota::QuotaBucket {
-                    group: "Codex".to_owned(),
+                    group: "Claude".to_owned(),
                     label: "5h".to_owned(),
                     window_minutes: 300,
                     remaining_pct: 0.0,
@@ -4410,33 +4530,95 @@ mod tests {
             },
         ]))
         .unwrap();
+        let _ = rt.drain_events();
         rt.send(RuntimeCommand::DispatchTask(DispatchRequest {
             repo: dir.clone(),
-            branch: "feat/quota-fb".to_owned(),
+            branch: "feat/fb-denied".to_owned(),
             base_ref: None,
-            backend: Backend::Codex,
-            brief: "do work".to_owned(),
-            from_bot: Some("bot-2".to_owned()),
+            backend: Some(Backend::Claude),
+            brief: "try fallback".to_owned(),
+            from_bot: Some("bot-claude".to_owned()),
             worktree_path: Some(worktree.clone()),
             model: None,
             effort: None,
             permissions: None,
-            fallback_backends: vec![Backend::Claude, Backend::Antigravity],
+            fallback_backends: vec![Backend::Antigravity],
         }))
         .unwrap();
-
-        wait_until(|| rt.snapshot().dispatches.len() == 1);
-        let rec = &rt.snapshot().dispatches[0];
-        assert_eq!(rec.backend, Backend::Claude);
-        assert_eq!(rec.requested_backend, Some(Backend::Codex));
-        assert_eq!(rec.fallback_reason.as_deref(), Some("quota_exceeded"));
-        assert_eq!(rec.fallback_backends, vec![Backend::Antigravity]);
-        assert!(same_path(&rec.worktree, &worktree));
+        let mut fb_err = None;
+        wait_until(|| {
+            for ev in rt.drain_events() {
+                if let RuntimeEvent::Error(RuntimeError::Provider(msg)) = ev {
+                    fb_err = Some(msg);
+                    return true;
+                }
+            }
+            false
+        });
         assert!(
-            rec.summary
+            fb_err
                 .as_deref()
-                .is_some_and(|s| s.contains("codex") && s.contains("claude"))
+                .is_some_and(|m| m.contains("fallback") && m.contains("default client")),
+            "unexpected err: {fb_err:?}"
         );
+
+        // 4) 设置工作区默认客户端为 Antigravity 后，优先于来源 Bot 的 Claude。
+        rt.send(RuntimeCommand::SetProjectBackend {
+            repo: dir.clone(),
+            backend: Some(Backend::Antigravity),
+        })
+        .unwrap();
+        wait_until(|| rt.snapshot().projects[0].backend == Some(Backend::Antigravity));
+        rt.send(RuntimeCommand::DispatchTask(DispatchRequest {
+            repo: dir.clone(),
+            branch: "feat/ws-default".to_owned(),
+            base_ref: None,
+            backend: None,
+            brief: "use workspace default".to_owned(),
+            from_bot: Some("bot-claude".to_owned()),
+            worktree_path: Some(worktree.clone()),
+            model: None,
+            effort: None,
+            permissions: None,
+            fallback_backends: Vec::new(),
+        }))
+        .unwrap();
+        wait_until(|| rt.snapshot().dispatches.len() == 2);
+        assert_eq!(rt.snapshot().dispatches[0].backend, Backend::Antigravity);
+
+        // 5) 此时传 Bot 的 Claude 也会被拒绝，必须使用工作区默认 Antigravity。
+        let _ = rt.drain_events();
+        rt.send(RuntimeCommand::DispatchTask(DispatchRequest {
+            repo: dir.clone(),
+            branch: "feat/ws-lock".to_owned(),
+            base_ref: None,
+            backend: Some(Backend::Claude),
+            brief: "try bot client".to_owned(),
+            from_bot: Some("bot-claude".to_owned()),
+            worktree_path: Some(worktree.clone()),
+            model: None,
+            effort: None,
+            permissions: None,
+            fallback_backends: Vec::new(),
+        }))
+        .unwrap();
+        let mut lock_err = None;
+        wait_until(|| {
+            for ev in rt.drain_events() {
+                if let RuntimeEvent::Error(RuntimeError::Provider(msg)) = ev {
+                    lock_err = Some(msg);
+                    return true;
+                }
+            }
+            false
+        });
+        assert!(
+            lock_err
+                .as_deref()
+                .is_some_and(|m| m.contains("claude") && m.contains("antigravity")),
+            "unexpected err: {lock_err:?}"
+        );
+        assert_eq!(rt.snapshot().dispatches.len(), 2);
 
         rt.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
@@ -4506,12 +4688,29 @@ mod tests {
         ]))
         .unwrap();
 
-        // 1) 未指定 model：Gemini 组仍可用，应放行入队。
+        // 1) 未指定 model：Gemini 组仍可用，应放行入队（先设置项目默认后端为 Antigravity）。
+        rt.send(RuntimeCommand::AddProject {
+            root: dir.clone(),
+            name: Some("agy-proj".to_owned()),
+        })
+        .unwrap();
+        rt.send(RuntimeCommand::SetProjectBackend {
+            repo: dir.clone(),
+            backend: Some(Backend::Antigravity),
+        })
+        .unwrap();
+        wait_until(|| {
+            rt.snapshot()
+                .projects
+                .first()
+                .is_some_and(|p| p.backend == Some(Backend::Antigravity))
+        });
+
         rt.send(RuntimeCommand::DispatchTask(DispatchRequest {
             repo: dir.clone(),
             branch: "feat/agy-default".to_owned(),
             base_ref: None,
-            backend: Backend::Antigravity,
+            backend: Some(Backend::Antigravity),
             brief: "default model".to_owned(),
             from_bot: None,
             worktree_path: Some(worktree.clone()),
@@ -4528,7 +4727,7 @@ mod tests {
             repo: dir.clone(),
             branch: "feat/agy-gemini".to_owned(),
             base_ref: None,
-            backend: Backend::Antigravity,
+            backend: Some(Backend::Antigravity),
             brief: "gemini model".to_owned(),
             from_bot: None,
             worktree_path: Some(worktree.clone()),
@@ -4546,7 +4745,7 @@ mod tests {
             repo: dir.clone(),
             branch: "feat/agy-claude".to_owned(),
             base_ref: None,
-            backend: Backend::Antigravity,
+            backend: Some(Backend::Antigravity),
             brief: "claude model".to_owned(),
             from_bot: None,
             worktree_path: Some(worktree.clone()),

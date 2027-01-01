@@ -52,6 +52,7 @@ pub use schedule::{
 pub use store::{PersistedState, STATE_SCHEMA_VERSION, ade_state_path, load_state, save_state};
 pub use transport::{
     DefaultProviderFactory, InProcessTransport, ProviderFactory, RuntimeConfig, RuntimeTransport,
+    resolve_dispatch_backend,
 };
 pub use types::{
     BotCreateRequest, BotItemKind, BotItemRecord, BotItemRequest, BotItemStatus, BotItemVerdict,

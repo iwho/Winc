@@ -255,6 +255,13 @@ pub enum HitTarget {
     ToggleWorktreeMenu(PathBuf),
     /// 切换某个工作区在侧栏中的显隐状态。
     ToggleWorktreeVisibility(PathBuf, PathBuf),
+    /// 设置某个项目/工作区的默认客户端后端（`None` 表示跟随来源 Bot）。
+    SetProjectBackend {
+        /// 仓库主目录。
+        repo: PathBuf,
+        /// 默认客户端后端；`None` 表示跟随来源 Bot。
+        backend: Option<Backend>,
+    },
     /// 刷新指定项目的 Worktree 列表。
     RefreshWorktrees(PathBuf),
     /// 展开或折叠内联 Worktree 分支名输入行。
