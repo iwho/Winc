@@ -187,6 +187,12 @@ impl Ticket {
     /// 桌面显式许可后，在派工工作树实际验证；验证前后均检查版本。
     pub fn validate_source(&self, wt: &Path, independent: bool) -> Result<(), String> {
         let verify = || -> Result<(), String> {
+            if !wt.exists() {
+                return Err(format!(
+                    "派工工作树不存在（可能已删除）：{}。若提交已合入，请点「关闭/归档」。",
+                    wt.display()
+                ));
+            }
             self.check()?;
             let git = |args: &[&str]| run(wt, "git", args);
             let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
@@ -215,6 +221,35 @@ impl Ticket {
         verify()?;
         run(wt, "cargo", &["test", "--locked"])?;
         verify()
+    }
+    /// 只读核对提交是否已包含在目标分支或当前仓库 HEAD 中（不要求工作树存在或工作区干净）。
+    pub fn check_ancestor_readonly(&self) -> Option<String> {
+        if !self.repo.exists()
+            || !matches!(self.proof.sha.len(), 40 | 64)
+            || !self.proof.sha.bytes().all(|x| x.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        let sha = self.proof.sha.as_str();
+        if !self.target.starts_with('-') {
+            let target_ref = format!("refs/heads/{}", self.target);
+            if self
+                .git(&["merge-base", "--is-ancestor", sha, &target_ref])
+                .is_ok()
+            {
+                return Some(self.target.clone());
+            }
+        }
+        if self
+            .git(&["merge-base", "--is-ancestor", sha, "HEAD"])
+            .is_ok()
+        {
+            let head_branch = self
+                .git(&["symbolic-ref", "--short", "HEAD"])
+                .unwrap_or_else(|_| "HEAD".into());
+            return Some(head_branch);
+        }
+        None
     }
     /// 核对外部合入和远端状态。
     pub fn reconcile(&self, p: &mut Progress) -> Result<(), String> {
@@ -551,10 +586,21 @@ pub struct Ledger {
     /// 仅桌面验收后记录，绑定完整提案与派工。
     #[serde(default)]
     pub accepted: std::collections::BTreeMap<String, String>,
+    /// 已人工关闭或归档的提案（`item_id -> reason`）。
+    #[serde(default)]
+    pub dismissed: std::collections::BTreeMap<String, String>,
     /// 按任务编号索引。
     pub entries: std::collections::BTreeMap<String, Progress>,
 }
 impl Ledger {
+    /// 判断提案是否已在桌面端完结（已合入且无错误，或已人工关闭/归档）。
+    pub fn is_closed(&self, id: &str) -> bool {
+        self.dismissed.contains_key(id)
+            || self
+                .entries
+                .get(id)
+                .is_some_and(|p| p.merged && p.error.is_empty())
+    }
     /// 加载持久化快照。
     pub fn load(path: &Path) -> Result<Self, String> {
         match fs::read(path) {
@@ -668,6 +714,17 @@ mod tests {
             .unwrap();
         assert!(external.merged && external.pushed);
         assert_eq!(git(&["rev-parse", "HEAD"]), sha);
+        assert_eq!(t.check_ancestor_readonly().as_deref(), Some("base"));
+        // 兼容旧版账本 JSON（无 dismissed 字段）
+        let legacy: Ledger =
+            serde_json::from_str(r#"{"settings":[true,false,true,true,true],"entries":{}}"#)
+                .unwrap();
+        assert!(!legacy.is_closed("item-1"));
+        let mut dismissed_ledger = legacy;
+        dismissed_ledger
+            .dismissed
+            .insert("item-1".into(), "已合入 base，人工关闭".into());
+        assert!(dismissed_ledger.is_closed("item-1"));
         fs::remove_dir_all(root).unwrap();
     }
 }
