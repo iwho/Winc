@@ -1,0 +1,19 @@
+crates/winc-ade-runtime/src/transport.rs
+  s_ae9c489a08e8fa::t_79a5636f75e210 8035
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "b7da2c74606a8dbe4a0e5980bf40a855f69d7c83",
+  "prompts": {},
+  "sessions": {
+    "s_ae9c489a08e8fa": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2d074-b4ae-7b20-b932-aa405c0eb39f",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
