@@ -70,13 +70,21 @@ pub(crate) fn placement() -> Option<Placement> {
     }
 }
 
-/// macOS：程序位于 `.app` 内时链接到 `/usr/local/bin/winc`，该目录在系统默认的 `PATH`
+/// macOS：程序位于 `.app` 内时链接到 `/usr/local/bin/krabo`（或经典版 `/usr/local/bin/winc`），该目录在系统默认的 `PATH`
 /// （`/etc/paths`）中。
 #[cfg(target_os = "macos")]
 fn macos_placement(exe: &std::path::Path) -> Option<Placement> {
     bundle_of(exe)?;
+    let cmd = if exe
+        .file_stem()
+        .is_some_and(|s| s.eq_ignore_ascii_case("krabo"))
+    {
+        "krabo"
+    } else {
+        "winc"
+    };
     Some(Placement {
-        link: "/usr/local/bin/winc".into(),
+        link: format!("/usr/local/bin/{cmd}").into(),
         target: exe.to_path_buf(),
     })
 }
@@ -126,8 +134,9 @@ fn appimage_placement(appimage: &std::path::Path, home: &std::path::Path) -> Opt
 /// 视为可替换，这类链接是应用移动后的遗留。
 #[cfg(unix)]
 fn is_ours(placement: &Placement, found: &std::path::Path) -> bool {
-    let bundled =
-        found.ends_with("Contents/MacOS/winc") || found.ends_with("Contents/MacOS/winc-ade");
+    let bundled = found.ends_with("Contents/MacOS/winc")
+        || found.ends_with("Contents/MacOS/winc-ade")
+        || found.ends_with("Contents/MacOS/krabo");
     let appimage = found.extension().is_some_and(|e| e == "AppImage");
     found.is_absolute() && (found == placement.target || bundled || appimage || !found.exists())
 }

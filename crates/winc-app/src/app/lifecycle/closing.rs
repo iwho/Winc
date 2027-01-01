@@ -105,7 +105,7 @@ impl App {
         if self.agent_busy_on_quit() {
             self.show_window();
             if self.show_confirm(
-                t!("agent-quit-confirm"),
+                &t!("agent-quit-confirm", app = self.about_brand().product_name()),
                 t!("agent-quit-confirm-detail"),
                 t!("cmd-quit"),
                 |ok| Some(UserEvent::AgentQuit(ok)),

@@ -75,9 +75,9 @@ common-dialog-copy-error = 复制错误信息
 
 ## 移到「应用程序」文件夹
 
-app-move-title = 要将 Winc 移到「应用程序」文件夹吗？
-app-move-detail = Winc 当前在「{ $folder }」中直接运行，无法自动更新。移到「应用程序」文件夹后，原件将移到废纸篓，系统中只保留这一份 Winc。
-app-move-detail-image = Winc 当前从磁盘映像运行，无法自动更新。移到「应用程序」文件夹后，磁盘映像将被推出，系统中只保留这一份 Winc。
+app-move-title = 要将 { $app } 移到「应用程序」文件夹吗？
+app-move-detail = { $app } 当前在「{ $folder }」中直接运行，无法自动更新。移到「应用程序」文件夹后，原件将移到废纸篓，系统中只保留这一份 { $app }。
+app-move-detail-image = { $app } 当前从磁盘映像运行，无法自动更新。移到「应用程序」文件夹后，磁盘映像将被推出，系统中只保留这一份 { $app }。
 app-move-button = 移到「应用程序」文件夹
 app-move-stay = 不移动
 app-move-failed = 无法移到「应用程序」文件夹：{ $error }

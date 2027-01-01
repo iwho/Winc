@@ -13,13 +13,13 @@ terminal-module-disabled = The terminal module isn’t enabled
 
 ## Terminal helper
 
-terminal-helper-missing = Couldn’t find the terminal helper; reinstall Winc
+terminal-helper-missing = Couldn’t find the terminal helper; reinstall { $app }
 terminal-helper-start-failed = Couldn’t start the terminal helper: { $error }
 terminal-start-not-found = Couldn’t find the program “{ $program }”
 terminal-start-failed = Couldn’t start “{ $program }”: { $error }
 terminal-needs-conpty = The terminal needs Windows 10 version 1809 or later
 terminal-helper-exited = The terminal helper exited
-terminal-helper-version-mismatch = The terminal helper’s version doesn’t match Winc; reinstall Winc
+terminal-helper-version-mismatch = The terminal helper’s version doesn’t match { $app }; reinstall { $app }
 terminal-process-exited = Process exited (exit code { $code })
 terminal-disconnected = Terminal connection lost
 terminal-preparing = Preparing the terminal on { $host }…
@@ -69,7 +69,7 @@ terminal-quit-confirm-many = { $count ->
         [one] Quit and end { $count } running program?
        *[other] Quit and end { $count } running programs?
     }
-terminal-quit-confirm-detail = Programs are still running in the terminal. Quitting Winc will end them.
+terminal-quit-confirm-detail = Programs are still running in the terminal. Quitting { $app } will end them.
 terminal-close-window-confirm-one = Close the window and end “{ $name }”?
 terminal-close-window-confirm-many = { $count ->
         [one] Close the window and end { $count } running program?

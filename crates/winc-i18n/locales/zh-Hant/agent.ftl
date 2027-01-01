@@ -1,13 +1,13 @@
 agent-title = Agent
 agent-toggle-open = 開啟 Agent 面板
 agent-toggle-close = 關閉 Agent 面板
-agent-notification-completed = Winc · Agent 任務已完成
+agent-notification-completed = { $app } · Agent 任務已完成
 agent-notification-completed-body = 工作階段「{ $session }」的任務已完成。
 agent-notification-open = 開啟任務
-agent-notification-approval = Winc · Agent 需要授權
+agent-notification-approval = { $app } · Agent 需要授權
 agent-notification-approval-body = { $name } 在工作階段「{ $session }」中等待「{ $action }」。
 agent-notification-review = 檢視授權
-agent-notification-input = Winc · Agent 需要你的選擇
+agent-notification-input = { $app } · Agent 需要你的選擇
 agent-notification-input-body = { $name } 在工作階段「{ $session }」中等待你的選擇。
 agent-notification-respond = 前往選擇
 agent-process = 執行過程
@@ -235,7 +235,7 @@ agent-worktree-prompt-detail = 可切換到獨立的 Git 工作區，或新增�
 agent-worktree-prompt-confirm = 確認
 agent-history-window = 僅載入最近 { $count } 輪歷史
 agent-plan-more = 還有 { $count } 項任務
-agent-quit-confirm = Agent 任務仍在執行，要結束 Winc 嗎？
+agent-quit-confirm = Agent 任務仍在執行，要結束 { $app } 嗎？
 agent-quit-confirm-detail = 結束將中斷這些任務。選擇「取消」可讓任務繼續執行。
 
 agent-ask-selection = 問 Agent

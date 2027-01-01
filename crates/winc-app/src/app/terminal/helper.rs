@@ -138,8 +138,9 @@ impl App {
             return;
         }
         let Some(path) = helper_path() else {
+            let app_name = self.about_brand().product_name();
             eprintln!("winc: 未找到 winc-pty（开发环境下请先运行 cargo build -p winc-pty）");
-            self.terminal.error = Some(winc_i18n::t!("terminal-helper-missing").into());
+            self.terminal.error = Some(winc_i18n::t!("terminal-helper-missing", app = app_name));
             return;
         };
         let proxy = self.link.proxy.clone();
@@ -844,6 +845,7 @@ impl App {
             self.tidy_terminal_groups();
             return;
         }
+        let app_name = self.about_brand().product_name();
         let t = &mut self.terminal;
         match message {
             FromHelper::Hello { magic, version, .. } => {
@@ -852,7 +854,10 @@ impl App {
                     self.relayout();
                 } else {
                     t.client = None;
-                    t.error = Some(winc_i18n::t!("terminal-helper-version-mismatch").into());
+                    t.error = Some(winc_i18n::t!(
+                        "terminal-helper-version-mismatch",
+                        app = app_name
+                    ));
                 }
             }
             FromHelper::Frame { tab: id, frame } => {

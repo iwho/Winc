@@ -3002,7 +3002,7 @@ impl WincAdeShell {
                 if self.external_daemon {
                     ctx.actions
                         .notices
-                        .push("当前连接独立 winc-aded 守护进程".to_owned());
+                        .push("当前连接独立守护进程（winc-aded）".to_owned());
                 } else {
                     self.ipc_enabled = !self.ipc_enabled;
                     if self.ipc_enabled {

@@ -86,6 +86,16 @@ fn app_menu_brand_name_and_titles_preserve_classic_and_use_krabo() {
             .as_deref()
             .is_some_and(|t| t.contains("Winc"))
     );
+    assert!(
+        app_menu_title("wincInstallCommand:", "Krabo")
+            .as_deref()
+            .is_some_and(|t| t.contains("krabo"))
+    );
+    assert!(
+        app_menu_title("wincInstallCommand:", "Winc")
+            .as_deref()
+            .is_some_and(|t| t.contains("winc"))
+    );
 }
 
 #[test]

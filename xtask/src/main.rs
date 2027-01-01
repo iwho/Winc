@@ -7,9 +7,6 @@
 //!                              构建 release，组成临时签名的正式本地 macOS 应用
 //!                              bundle-krabo-app/Krabo.app（dev.krabo.app，主程序 krabo）；
 //!                              目标是 aarch64-apple-darwin 或 x86_64-apple-darwin，默认本机的架构
-//! cargo xtask winc-app [--target 目标] [--no-build]
-//!                              构建 release，组成传统发布用 macOS 应用 bundle/winc.app
-//!                              （com.deeix.winc，主程序 winc-ade，供 release 脚本显式调用）
 //! cargo xtask krabo-app [--target 目标] [--no-build]
 //!                              复用 release 构建，组成独立签名的试用包 bundle-krabo/Krabo.app
 //! cargo xtask krabo-dmg [--app 路径] [--output 路径]
@@ -25,8 +22,6 @@
 //!                              （bundle-krabo-dmg/Krabo-<版本>-<架构>.dmg）
 //! cargo xtask dmg --app 路径    把签好名的 Krabo.app 原样做成 dmg，不重新构建、不重新签名
 //!     [--output 路径]           指定最终 dmg 的路径
-//! cargo xtask winc-dmg [--app 路径] [--output 路径]
-//!                              构建传统发布用 winc.app 和 dmg（供 release 脚本显式调用）
 //! cargo xtask icons 目录        从应用的 SVG 生成打包用的 PNG 和 ICO
 //! cargo xtask server [目标…]     构建各个架构的远端服务进程到 target/remote-server/（打包用）；
 //!                              目标可以是 triple 或文件名中的一段（如 darwin），不给时全部构建
@@ -75,12 +70,6 @@ fn main() -> ExitCode {
                 println!("{}（{version}）", app.display());
                 true
             }),
-        Some("winc-app") => app_options(&args[1..])
-            .and_then(|(target, prebuilt)| dmg::winc_app(target, prebuilt))
-            .map(|(app, version)| {
-                println!("{}（{version}）", app.display());
-                true
-            }),
         Some("krabo-app") => app_options(&args[1..])
             .and_then(|(target, prebuilt)| dmg::krabo_app(target, prebuilt))
             .map(|(app, version)| {
@@ -104,9 +93,6 @@ fn main() -> ExitCode {
         Some("windows-appcast") => appcast(feed::Platform::Windows, &args, "安装包"),
         Some("dmg") => dmg_options(&args[1..])
             .and_then(|(app, output)| dmg::dmg(app, output))
-            .map(|_| true),
-        Some("winc-dmg") => dmg_options(&args[1..])
-            .and_then(|(app, output)| dmg::winc_dmg(app, output))
             .map(|_| true),
         Some("icons") if args.len() == 2 => icons::write(Path::new(&args[1])).map(|_| true),
         Some("server") => server::build(&args[1..]).map(|dir| {
@@ -133,7 +119,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "用法：cargo xtask samples | bench [次数] | app [--target 目标] [--no-build] | winc-app [--target 目标] [--no-build] | krabo-app [--target 目标] [--no-build] | krabo-dmg [--app 路径] [--output 路径] | krabo-icon 输出路径 | icons 目录 | server [目标…] | sparkle | linux-appcast 目录 地址 AppImage… | windows-appcast 目录 地址 安装包… | dmg [--app 路径] [--output 路径] | winc-dmg [--app 路径] [--output 路径] | test [--all] [--base 提交] [-- 参数] | tidy | vim-fixtures [--check] [--full] [--vim 路径] | syntax [--check] [--bless] [--report] | locate 查询 [--area 区域] | docs --check | boundary --scope agent [--base 提交]"
+                "用法：cargo xtask samples | bench [次数] | app [--target 目标] [--no-build] | krabo-app [--target 目标] [--no-build] | krabo-dmg [--app 路径] [--output 路径] | krabo-icon 输出路径 | icons 目录 | server [目标…] | sparkle | linux-appcast 目录 地址 AppImage… | windows-appcast 目录 地址 安装包… | dmg [--app 路径] [--output 路径] | test [--all] [--base 提交] [-- 参数] | tidy | vim-fixtures [--check] [--full] [--vim 路径] | syntax [--check] [--bless] [--report] | locate 查询 [--area 区域] | docs --check | boundary --scope agent [--base 提交]"
             );
             return ExitCode::from(2);
         }
@@ -206,7 +192,7 @@ fn root() -> PathBuf {
         .to_path_buf()
 }
 
-/// 构建 release 版的 `winc-ade` 包（同时产出主程序 `krabo` 与兼容入口 `winc-ade`）
+/// 构建 release 版的 `winc-ade` 包（产出 `krabo` 主程序与 CLI）
 /// 和终端模块的辅助进程 `winc-pty`。
 ///
 /// `targets` 为空时构建本机架构，否则构建列出的各个目标（如 `aarch64-apple-darwin`）。构建带

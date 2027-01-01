@@ -1,6 +1,6 @@
 [package]
 name = "winc-ade"
-description = "Krabo（原 Winc ADE）可执行文件的入口，程序的实现在 winc-ade-app 与 winc-app 中。"
+description = "Krabo 可执行文件的入口，程序的实现在 winc-ade-app 与 winc-app 中。"
 default-run = "krabo"
 edition.workspace = true
 rust-version.workspace = true
@@ -12,10 +12,6 @@ homepage.workspace = true
 [[bin]]
 name = "krabo"
 path = "src/main.rs"
-
-[[bin]]
-name = "winc-ade"
-path = "src/bin/winc-ade.rs"
 
 [dependencies]
 winc-ade-app.workspace = true

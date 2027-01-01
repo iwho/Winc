@@ -23,11 +23,16 @@ impl App {
         let Some(location) = crate::macos::install::needs_install() else {
             return;
         };
+        let app_name = self.about_brand().product_name();
         let detail = if location.image.is_some() {
-            t!("app-move-detail-image").to_owned()
+            t!("app-move-detail-image", app = app_name)
         } else {
             let folder = location.bundle.parent().unwrap_or(&location.bundle);
-            t!("app-move-detail", folder = folder.display().to_string())
+            t!(
+                "app-move-detail",
+                app = app_name,
+                folder = folder.display().to_string()
+            )
         };
         let buttons = vec![
             AlertButton::new(t!("app-move-button")),
@@ -35,7 +40,7 @@ impl App {
         ];
         let asked = Some((t!("workspace-tree-dont-ask"), false));
         self.present_alert(
-            t!("app-move-title"),
+            &t!("app-move-title", app = app_name),
             &detail,
             buttons,
             asked,

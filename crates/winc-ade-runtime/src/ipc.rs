@@ -1986,7 +1986,7 @@ fn bot_cli_help_json() -> String {
     Json::object([
         (
             "usage",
-            Json::String("winc-ade bot <list|get|create|update> [options]".to_owned()),
+            Json::String("krabo bot <list|get|create|update> [options]".to_owned()),
         ),
         (
             "commands",

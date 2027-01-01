@@ -817,26 +817,33 @@ impl App {
             (_, Some(name)) => t!("terminal-close-window-confirm-one", name = name),
             (_, None) => t!("terminal-close-window-confirm-many", count = count),
         };
+        let app_name = self.about_brand().product_name();
         let (detail, button) = match request {
-            CloseRequest::Quit => (t!("terminal-quit-confirm-detail"), t!("cmd-quit")),
+            CloseRequest::Quit => (
+                std::borrow::Cow::Owned(t!("terminal-quit-confirm-detail", app = app_name)),
+                t!("cmd-quit"),
+            ),
             CloseRequest::Switch(_) => (
-                t!("terminal-switch-folder-confirm-detail"),
+                std::borrow::Cow::Borrowed(t!("terminal-switch-folder-confirm-detail")),
                 t!("terminal-switch-folder-confirm-button"),
             ),
             CloseRequest::CloseFolder => (
-                t!("terminal-close-folder-confirm-detail"),
+                std::borrow::Cow::Borrowed(t!("terminal-close-folder-confirm-detail")),
                 t!("cmd-close-folder"),
             ),
-            CloseRequest::Tabs(_) => (t!("terminal-close-confirm-detail"), t!("common-close")),
+            CloseRequest::Tabs(_) => (
+                std::borrow::Cow::Borrowed(t!("terminal-close-confirm-detail")),
+                t!("common-close"),
+            ),
             CloseRequest::CloseWindow => (
-                t!("terminal-close-window-confirm-detail"),
+                std::borrow::Cow::Borrowed(t!("terminal-close-window-confirm-detail")),
                 t!("cmd-close-window"),
             ),
         };
         if self.window.handle.is_some() {
             // macOS 上关闭最后一个窗口时窗口只是隐藏，终端继续运行：先显示窗口，确认框才可见。
             self.show_window();
-            let shown = self.show_confirm(&message, detail, button, move |ok| {
+            let shown = self.show_confirm(&message, &detail, button, move |ok| {
                 Some(UserEvent::TerminalQuit(ok))
             });
             // 没有弹出时不记「正在确认」：否则退出、关窗口一直等一个不会来的回答。这次关闭

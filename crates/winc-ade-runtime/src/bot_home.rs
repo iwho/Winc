@@ -491,7 +491,7 @@ pub fn format_workspace_context(snapshot: &crate::types::RuntimeSnapshot) -> Opt
     let selected_worktree = snapshot.ui.selected_worktree.as_deref();
     let mut lines = Vec::new();
     lines.push(
-        "以下是当前 Winc ADE 已登记的项目与工作树（供 `dispatch` 查询与派工参考）：".to_owned(),
+        "以下是当前 Krabo 已登记的项目与工作树（供 `dispatch` 查询与派工参考）：".to_owned(),
     );
 
     let shown_projects = snapshot.projects.len().min(MAX_CONTEXT_PROJECTS);
@@ -530,7 +530,7 @@ pub fn format_workspace_context(snapshot: &crate::types::RuntimeSnapshot) -> Opt
             }
             if wts.len() > MAX_CONTEXT_WORKTREES_PER_PROJECT {
                 lines.push(format!(
-                    "  - ...（其余 {} 个工作树省略，可运行 `winc-ade workspaces` 查看）",
+                    "  - ...（其余 {} 个工作树省略，可运行 `krabo workspaces` 查看）",
                     wts.len() - MAX_CONTEXT_WORKTREES_PER_PROJECT
                 ));
             }
@@ -565,7 +565,7 @@ pub fn format_workspace_context(snapshot: &crate::types::RuntimeSnapshot) -> Opt
     }
     if snapshot.projects.len() > shown_projects {
         lines.push(format!(
-            "- ...（其余 {} 个项目省略，可运行 `winc-ade workspaces` 查看）",
+            "- ...（其余 {} 个项目省略，可运行 `krabo workspaces` 查看）",
             snapshot.projects.len() - shown_projects
         ));
     }
@@ -969,15 +969,15 @@ fn render_bot_skill_md(rec: &BotRecord) -> String {
     let exe = std::env::current_exe()
         .ok()
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "winc-ade".to_owned());
+        .unwrap_or_else(|| "krabo".to_owned());
     let bot_id = &rec.id;
     format!(
         "---\n\
          name: bot\n\
-         description: List, inspect, create, and update Winc ADE Bots via authenticated local IPC.\n\
+         description: List, inspect, create, and update Krabo Bots via authenticated local IPC.\n\
          ---\n\n\
          # Bot Management\n\n\
-         Use this skill to list, inspect, create, or update Bots in Winc ADE through the local authenticated IPC.\n\n\
+         Use this skill to list, inspect, create, or update Bots in Krabo through the local authenticated IPC.\n\n\
          Current Bot ID: `{bot_id}`\n\n\
          ## Commands\n\n\
          - List all bots:\n\
@@ -1016,11 +1016,11 @@ fn render_agents_md(rec: &BotRecord, paths: &BotHomePaths) -> String {
     };
     format!(
         "# {name}\n\n\
-         你是 {name}，运行在 Winc ADE 中的常驻 Bot。此目录是你的独立控制目录（Bot Home）。\n\n\
+         你是 {name}，运行在 Krabo 中的常驻 Bot。此目录是你的独立控制目录（Bot Home）。\n\n\
          - `SOUL.md` 定义你的角色、工作方式与行为边界；主人调整你的职责时可同步更新它。\n\
          临时输出放 .runtime/tmp，日志放 .runtime/logs/home.log，派工输出放 .runtime/dispatch/<派工ID>.out 或 .err。证据另存，勿放入临时目录。\n         {memory_note}\n\
          - `skills/` 存放你的私有技能，`.agents/skills` 与 `.claude/skills` 均链接到此目录。{external_note}\n\n\
-         Winc ADE 会自动维护此文件、`CLAUDE.md` 与 `bot.json`；对这三个文件的手动修改会被覆盖。\n",
+         Krabo 会自动维护此文件、`CLAUDE.md` 与 `bot.json`；对这三个文件的手动修改会被覆盖。\n",
         name = rec.name
     )
 }
@@ -1029,40 +1029,40 @@ fn render_dispatch_skill_md(rec: &BotRecord) -> String {
     format!(
         "---\n\
          name: dispatch\n\
-         description: Dispatch an isolated git worktree worker session in Winc ADE via winc-aded.\n\
+         description: Dispatch an isolated git worktree worker session in Krabo via local IPC.\n\
          ---\n\n\
          # Dispatch Workspace Worker\n\n\
          ## 1. 查询当前已登记项目与工作树\n\n\
          ```text\n\
-         winc-ade workspaces [--refresh] [--discovery <path>]\n\
+         krabo workspaces [--refresh] [--discovery <path>]\n\
          winc-aded workspaces [--refresh] [--discovery <path>]\n\
          ```\n\n\
          返回包含 `selectedProject`、`selectedWorktree` 与 `projects[].{{name, root, worktrees[{{path, branch, isMain, visible}}]}}` 的 JSON。\n\n\
          ## 2. 派发隔离 Worktree Worker\n\n\
          当你需要并行修改代码或把重任务交给隔离分支执行时，不要直接改动主分支，\n\
-         而是通过已鉴权的 `winc-ade` / `winc-aded` IPC 派发隔离 Worktree Worker：\n\n\
+         而是通过已鉴权的 `krabo`（兼容旧入口 `winc-ade` / `winc-aded`）IPC 派发隔离 Worktree Worker：\n\n\
          ```text\n\
-         winc-ade dispatch --repo <repo-path> --branch <branch> [--base <base-ref>] [--worktree <existing-path>] [--model <id>] [--effort <level>] [--permissions <ask|auto|full|skip>] --from-bot {bot_id} (--brief \"<自包含任务说明与验收标准>\" | --brief-file <utf8-path>)\n\
+         krabo dispatch --repo <repo-path> --branch <branch> [--base <base-ref>] [--worktree <existing-path>] [--model <id>] [--effort <level>] [--permissions <ask|auto|full|skip>] --from-bot {bot_id} (--brief \"<自包含任务说明与验收标准>\" | --brief-file <utf8-path>)\n\
          ```\n\n\
          说明：\n\
          - 任务 brief 必须自包含（目标、边界、验证命令），Worker 不会继承你的聊天记录。\n\
          - 多行或包含中文的任务说明推荐使用 `--brief-file <utf8-path>`（与 `--brief` 互斥），避免 PowerShell 转义与编码乱码。\n\
-         - 新建工作树时推荐显式传入 `--base <base-ref>`，避免误从主仓当前 `HEAD` 切分支；未传时默认基于主仓 `HEAD`。\n\
+         - 新建工作树时推荐显式传入 `--base main`（或对应目标分支），避免误从主仓当前 `HEAD` 切分支；未传时默认基于主仓 `HEAD`。\n\
          - 传入 `--worktree <existing-path>` 可直接复用已有工作树；省略时按仓库与分支创建新工作树。\n\
          - 派工强制使用默认配置的客户端（目标工作区默认客户端优先，未设置时使用来源 Bot 的默认客户端），禁止自行通过 `--agent` 或 `--fallback` 切换客户端；只有用户手动新建会话时才允许切换。\n\
          - 派发前会检查已知额度窗口；若默认客户端额度已耗尽，将直接拒绝入队并返回非 0 退出码与结构化错误 JSON：`{{\"error\":\"quota_exceeded\",\"backend\":\"...\",\"retryAt\":\"...\"}}`。\n\
          - 可选 `--model <id>`、`--effort <level>` 与 `--permissions <ask|auto|full|skip>` 用于覆盖 Worker 会话的默认模型、推理强度与权限模式（`skip` 对应免审批跳过权限）。\n\
-         - Worker 完成或失败后会先写入 Winc ADE `Inbox`（即使本会话已关闭也不丢结果）。\n\
-         - 执行前需确保 `winc-ade`（默认已在单进程内自动启动回环 IPC）或独立 `winc-aded` 正在运行（发现文件位于默认 `winc-aded.json`）。\n\n\
+         - Worker 完成或失败后会先写入 Krabo `Inbox`（即使本会话已关闭也不丢结果）。\n\
+         - 执行前需确保 `krabo`（默认已在单进程内自动启动回环 IPC）或独立 `winc-aded` 正在运行（发现文件位于默认 `winc-aded.json`）。\n\n\
          ## 3. 查询派工状态（只读）\n\n\
          ```text\n\
-         winc-ade dispatch status [dispatch-id] [--discovery <path>]\n\
+         krabo dispatch status [dispatch-id] [--discovery <path>]\n\
          ```\n\n\
          仅读取当前 `RuntimeSnapshot.dispatches` 并输出简洁 JSON（指定 `id` 输出单条对象，省略则输出 `{{\"dispatches\":[...]}}`）。\n\n\
          ## 4. 取消或重试派工\n\n\
          ```text\n\
-         winc-ade dispatch cancel <dispatch-id> [--discovery <path>]\n\
-         winc-ade dispatch retry <dispatch-id> [--model <m>] [--effort <e>] [--permissions <p>] [--discovery <path>]\n\
+         krabo dispatch cancel <dispatch-id> [--discovery <path>]\n\
+         krabo dispatch retry <dispatch-id> [--model <m>] [--effort <e>] [--permissions <p>] [--discovery <path>]\n\
          ```\n\n\
          - `cancel` 仅允许取消 `queued` / `running` 状态的派工，将其标记为 `failed`（`summary: \"cancelled by cli\"`, `errorCode: \"cancelled\"`），若关联会话存在活跃 Turn 会一并发送中断。\n\
          - `retry` 仅允许重试 `failed` 状态的派工，复用原工作树、分支与 brief，强制使用当前默认客户端（禁止切换为非默认后端），并支持覆盖模型/推理强度/权限模式（同样经过额度预检）。\n",
@@ -1082,13 +1082,13 @@ description: 创建和管理 Bot 的本机定时计划。
 使用 Bot 目录中的本机 `schedules.json` 定时计划配置，不随 Git 跨设备同步，无需 GUI 或 daemon 在线。
 
 ```text
-winc-ade schedule list --bot {bot_id}
-winc-ade schedule add --bot {bot_id} --title "<标题>" --expr "@every 30m" --prompt "<执行指令>" [--id <id>] [--missed <skip|run_once>] [--disabled]
-winc-ade schedule toggle --bot {bot_id} --id <sched-id>
-winc-ade schedule remove --bot {bot_id} --id <sched-id>
+krabo schedule list --bot {bot_id}
+krabo schedule add --bot {bot_id} --title "<标题>" --expr "@every 30m" --prompt "<执行指令>" [--id <id>] [--missed <skip|run_once>] [--disabled]
+krabo schedule toggle --bot {bot_id} --id <sched-id>
+krabo schedule remove --bot {bot_id} --id <sched-id>
 ```
 
-所有命令可追加 `--bots-root <path>`；省略时读取 ADE 配置的 Bot 根目录。
+所有命令可追加 `--bots-root <path>`；省略时读取 Krabo 配置的 Bot 根目录。
 表达式支持 UTC 五字段 cron 和 `@every` 间隔。多行或中文指令可用
 `--prompt-file <utf8-path>` 替代 `--prompt`，二者互斥，文件支持 UTF-8 BOM。
 `toggle` 翻转启用状态；`remove` 删除计划。运行态由本机调度器单独维护。
@@ -1101,26 +1101,26 @@ fn render_item_skill_md(rec: &BotRecord) -> String {
     format!(
         "---\n\
          name: item\n\
-         description: Manage Bot Item handoff tasks (list, add, reassign, done) in Winc ADE via winc-aded.\n\
+         description: Manage Bot Item handoff tasks (list, add, reassign, done) in Krabo via local IPC.\n\
          ---\n\n\
          # Bot Items\n\n\
-         使用 `winc-ade item` 管理 Bot 之间的异步任务单与审阅回执（支持 `list`、`add`、`reassign`、`done`）。\n\n\
+         使用 `krabo item` 管理 Bot 之间的异步任务单与审阅回执（支持 `list`、`add`、`reassign`、`done`）。\n\n\
          ## 1. 查询任务单\n\n\
          ```text\n\
-         winc-ade item list [--to <bot-id>] [--from <bot-id>] [--status <open|done>] [--discovery <path>]\n\
+         krabo item list [--to <bot-id>] [--from <bot-id>] [--status <open|done>] [--discovery <path>]\n\
          ```\n\n\
          ## 2. 新建任务单\n\n\
          ```text\n\
-         winc-ade item add --from {bot_id} --to <bot-id> --kind <task|review|plan> --title \"<标题>\" [--worktree <path>] [--branch <branch>] [--note \"<说明>\" | --note-file <utf8-path>]\n\
+         krabo item add --from {bot_id} --to <bot-id> --kind <task|review|plan> --title \"<标题>\" [--worktree <path>] [--branch <branch>] [--note \"<说明>\" | --note-file <utf8-path>]\n\
          ```\n\n\
          ## 3. 转派任务单\n\n\
          ```text\n\
-         winc-ade item reassign <id> --to <bot-id> --expected-version <v> [--note \"<说明>\" | --note-file <utf8-path>]\n\
+         krabo item reassign <id> --to <bot-id> --expected-version <v> [--note \"<说明>\" | --note-file <utf8-path>]\n\
          ```\n\n\
-         架构师用 plan 提交方案，确认后查收实施 task。派工指定 --from-bot 和 --base 本地目标分支。派工完成后，发起架构师核对 worktree、branch、完整提交与测试。低风险同一 Bot 给自己建 task 自审，中高风险或范围超限则给不同的独立审查 Bot 建 review。均须指定派工 worktree 与 branch，审查通过用 done --verdict pass，备注文件写 JSON，sha 为完整提交，risk 为 low/medium/high/unknown，build 和 tests 为 true，evidence 写审查与测试依据。回执只生成 merge 提案。桌面交付总览查看变更并核实验收，低风险按设置自动合入，其余须核实独立审查并人工确认合入。失败查收跟进任务，从总览重试。\n\n\
+         架构师用 plan 提交方案，确认后查收实施 task。派工指定 --from-bot 和 --base main（或对应目标分支）。派工完成后，发起架构师核对 worktree、branch、完整提交与测试。低风险同一 Bot 给自己建 task 自审，中高风险或范围超限则给不同的独立审查 Bot 建 review。均须指定派工 worktree 与 branch，审查通过用 done --verdict pass，备注文件写 JSON，sha 为完整提交，risk 为 low/medium/high/unknown，build 和 tests 为 true，evidence 写审查与测试依据。回执只生成 merge 提案。桌面交付总览查看变更并核实验收，低风险按设置自动合入，其余须核实独立审查并人工确认合入。失败查收跟进任务，从总览重试。\n\n\
          ## 4. 完成并回执\n\n\
          ```text\n\
-         winc-ade item done <id> --expected-version <v> [--verdict <pass|changes_requested|reject>] [--note \"<说明>\" | --note-file <utf8-path>]\n\
+         krabo item done <id> --expected-version <v> [--verdict <pass|changes_requested|reject>] [--note \"<说明>\" | --note-file <utf8-path>]\n\
          ```\n\n\
          说明：\n\
          - `reassign` 与 `done` 必须传入 `--expected-version <v>`（正整数）作为乐观锁，版本冲突时请先 `list` 获取最新 `version`。\n\
@@ -1890,7 +1890,7 @@ mod tests {
 
         let item_skill = fs::read_to_string(paths.skills_dir.join("item").join("SKILL.md"))
             .expect("read item SKILL.md");
-        assert!(item_skill.contains("winc-ade item list"));
+        assert!(item_skill.contains("krabo item list"));
         assert!(item_skill.contains("--expected-version"));
         assert!(item_skill.contains("--note-file"));
 

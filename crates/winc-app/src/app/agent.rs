@@ -765,19 +765,20 @@ impl App {
         let Some(proxy) = self.link.proxy.clone() else {
             return;
         };
+        let app_name = self.about_brand().product_name();
         for notice in notices {
             let proxy = proxy.clone();
             let (title, open) = match notice.kind {
                 AgentNotificationKind::Completed => (
-                    t!("agent-notification-completed").to_owned(),
+                    t!("agent-notification-completed", app = app_name),
                     t!("agent-notification-open").to_owned(),
                 ),
                 AgentNotificationKind::Approval => (
-                    t!("agent-notification-approval").to_owned(),
+                    t!("agent-notification-approval", app = app_name),
                     t!("agent-notification-review").to_owned(),
                 ),
                 AgentNotificationKind::Input => (
-                    t!("agent-notification-input").to_owned(),
+                    t!("agent-notification-input", app = app_name),
                     t!("agent-notification-respond").to_owned(),
                 ),
             };

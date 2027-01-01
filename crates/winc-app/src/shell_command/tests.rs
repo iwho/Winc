@@ -94,3 +94,20 @@ fn a_named_pipe_is_not_opened() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn krabo_bundle_places_krabo_command_and_is_recognized() {
+    let krabo_exe = std::path::Path::new("/Applications/Krabo.app/Contents/MacOS/krabo");
+    let placement = macos_placement(krabo_exe).expect("krabo placement");
+    assert_eq!(placement.link, std::path::PathBuf::from("/usr/local/bin/krabo"));
+    assert!(is_ours(&placement, krabo_exe));
+
+    let winc_exe = std::path::Path::new("/Applications/winc.app/Contents/MacOS/winc");
+    let winc_placement = macos_placement(winc_exe).expect("winc placement");
+    assert_eq!(
+        winc_placement.link,
+        std::path::PathBuf::from("/usr/local/bin/winc")
+    );
+    assert!(is_ours(&winc_placement, krabo_exe));
+}

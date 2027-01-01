@@ -46,13 +46,13 @@
 
 **Winc Agent 的定位就是补齐这块空白**：以 AI 写代码优先，为顶级 Coding Agent 配上一套**毫秒级启动、几十 MB 内存的原生代码阅读、审查与人机协同工作台**。
 
-## Winc Agent 与 Winc ADE 增量功能
+## Winc Agent 与 Krabo 增量功能
 
-在完整继承上游 Winc 极速编辑底座的基础上，本仓库现同时提供经典编辑器 Agent 侧边栏（`winc`）以及独立的 **Winc ADE** 桌面工作台（`winc-ade`）：
+在完整继承上游 Winc 极速编辑底座的基础上，本仓库现同时提供经典编辑器 Agent 侧边栏（`winc`）以及独立的 **Krabo** 桌面工作台（包名 `winc-ade`，主程序与 CLI 统一为 `krabo`）：
 
-- **Winc ADE 浮动卡片工作台（`winc-ade`）**：原生 Rust + `cpui-render` 打造的 Orca 式浮动岛外壳（左导航 / 主对话 / 右侧审阅与工具分栏 + 底部 Git 状态栏 + 可选 `winc-aded` 本地守护进程），零 Electron / WebView 负担，直接挂载原生 `winc-agent` 面板、Diff 审阅与文件/搜索/Git 侧栏。
+- **Krabo 浮动卡片工作台（`krabo`）**：原生 Rust + `cpui-render` 打造的 Orca 式浮动岛外壳（左导航 / 主对话 / 右侧审阅与工具分栏 + 底部 Git 状态栏 + 可选 `winc-aded` 本地守护进程），零 Electron / WebView 负担，直接挂载原生 `winc-agent` 面板、Diff 审阅与文件/搜索/Git 侧栏。
 - **Bot 一等公民（Bot Home 与纯 Rust 内置记忆）**：每个 Bot 拥有独立控制目录 `<ade_state_dir>/ade-bots/<id>/`，包含托管文件（`bot.json`、`AGENTS.md`、`CLAUDE.md`、`skills/` 及 `.agents/skills` / `.claude/skills` Junction/符号链接）与用户/Bot 资产（`SOUL.md`、`MEMORY.md`、`memory/<topic>.md`）。外部项目目录（`working_dir`）严格隔离，绝不污染 Git 仓库；纯 Rust 内置记忆引擎提供敏感信息预过滤、去重、关键词/中文 bigram 召回与严格 Token 预算裁剪（已取代历史外置 `personal-harness` CLI）。
-- **Bot 与工作树右栏职责隔离**：在 Winc ADE 中，右侧工具栏严格按当前上下文呈现——**Bot 上下文**只保留 **Bot 面板**（隐藏 Git 提交标签与底部 Git 面板），**工作树上下文**只保留 **Git 提交与底部 Git 面板**（隐藏 Bot 标签），避免跨概念混排。
+- **Bot 与工作树右栏职责隔离**：在 Krabo 中，右侧工具栏严格按当前上下文呈现——**Bot 上下文**只保留 **Bot 面板**（隐藏 Git 提交标签与底部 Git 面板），**工作树上下文**只保留 **Git 提交与底部 Git 面板**（隐藏 Bot 标签），避免跨概念混排。
 - **原生零重壳 Agent 集成**：完全采用 Winc 原生 Rust + `cpui-render` CPU 渲染，关闭时不驻留后台子进程，守住原版约 0.1 秒冷启动与低内存占用优势。
 - **协议中立的多后端协同**：
   - 原生支持 **Codex**（`codex app-server`）；
@@ -105,7 +105,7 @@ git clone -b winc-agent https://github.com/iwho/Winc.git
 cd Winc
 cargo build --locked --release -p winc -p winc-pty
 cargo run --locked --release -p winc -- <路径>  # 省略路径可打开空窗口
-cargo run --locked --release -p winc-ade         # 启动独立 Winc ADE 桌面工作台
+cargo run --locked --release -p winc-ade         # 启动独立 Krabo 桌面工作台（默认运行 `krabo`）
 ```
 
 编译产物 `winc` 与 `winc-pty` 都在 `target/release/`，请将两个可执行文件放在同一目录以便正常启用内置终端；Windows 上如需在 `target/release/` 独立运行带 ConPTY 的终端，可执行 `./release/windows/conpty.ps1 -Destination target/release`。
@@ -198,7 +198,7 @@ cargo xtask boundary --scope agent --strict
 
 | crate | 职责 |
 | --- | --- |
-| `winc-ade` | **（Fork 增量）** 独立 Winc ADE 桌面端可执行入口 |
+| `winc-ade` | **（Fork 增量）** 独立 Krabo 桌面端可执行入口（统一产出 `krabo` 主程序与 CLI） |
 | `winc-ade-app` | **（Fork 增量）** Orca 式浮动卡片 ADE 外壳、Bot 管理界面、统一搜索与审阅/工具分栏 |
 | `winc-ade-runtime` | **（Fork 增量）** 无界面 ADE 运行时：Bot Home 与纯 Rust 内置记忆引擎、`ade-state.json` 持久化、Worktree/Diff 与 `winc-aded` 守护进程 IPC |
 | `winc-agent` | **（Fork 增量）** 与界面无关的 Agent 客户端：Codex App Server、ACP v1 协议、共享进程池、会话、审批与事件抽象 |

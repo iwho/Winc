@@ -154,7 +154,7 @@ fn draw_start(app: &mut App, frame: &mut Frame<'_>, rise: f32) {
         app,
         app.fonts.ui + 13.0,
         (title.x, title),
-        winc_layout::PRODUCT_NAME,
+        app.about_brand().product_name(),
         p.text,
         editor,
     );
@@ -431,7 +431,7 @@ fn draw_setup(app: &mut App, frame: &mut Frame<'_>, rise: f32) {
     let title = Rect::new(x + 10.0, y + rise, w, 34.0);
     frame.with_opacity(alpha, |frame| {
         let size = app.fonts.ui + 13.0;
-        let name = winc_layout::PRODUCT_NAME;
+        let name = app.about_brand().product_name();
         crate::view::label(frame, app, size, (title.x, title), name, p.text, clip);
     });
     let (alpha, rise) = staging(intro, 1);

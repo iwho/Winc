@@ -658,15 +658,23 @@ pub fn add_release_notes_menu(open: impl Fn() + Send + Sync + 'static) {
     }
 }
 
-/// 在应用菜单 `app_menu` 中，动作对象为 `target` 的「设置…」下面插入「安装 winc 命令…」，返回
+fn cli_command_name(brand: winc_layout::AboutBrand) -> &'static str {
+    match brand {
+        winc_layout::AboutBrand::Krabo => "krabo",
+        winc_layout::AboutBrand::Winc => "winc",
+    }
+}
+
+/// 在应用菜单 `app_menu` 中，动作对象为 `target` 的「设置…」下面插入「安装命令行…」项，返回
 /// 是否插入；找不到「设置…」时不插入。
 ///
 /// # Safety
 ///
 /// 只能在主线程调用；`app_menu` 必须是有效的 `NSMenu`，`target` 必须在菜单存在期间有效。
 unsafe fn insert_install_item(app_menu: &AnyObject, target: &AnyObject) -> bool {
+    let cmd = cli_command_name(current_app_brand());
     let (Some(title), Some(key)) = (
-        ns_string(winc_i18n::t!("menu-install-command")),
+        ns_string(&winc_i18n::t!("menu-install-command", cmd = cmd)),
         ns_string(""),
     ) else {
         return false;
@@ -757,7 +765,9 @@ unsafe fn localize_app_menu_with_name(
             let title = if !submenu.is_null() && submenu == services {
                 Some(winc_i18n::t!("menu-services").to_owned())
             } else {
-                action.and_then(|action| app_menu_title(action.name().to_str().ok()?, name))
+                action.and_then(|action| {
+                    app_menu_title_for_brand(action.name().to_str().ok()?, name, brand)
+                })
             };
             if let Some(title) = title.and_then(|t| ns_string(&t)) {
                 let () = msg_send![item, setTitle: &*title];
@@ -781,14 +791,28 @@ pub fn relocalize_app_menu() {
 
 /// 返回应用菜单中动作为 `action`（如 `terminate:`）的项在界面语言中的标题，应用名为 `name`；
 /// 不是应用菜单中的可本地化项时返回 `None`。
+#[cfg(test)]
 fn app_menu_title(action: &str, name: &str) -> Option<String> {
+    let brand = if name.eq_ignore_ascii_case(winc_layout::KRABO_PRODUCT_NAME) {
+        winc_layout::AboutBrand::Krabo
+    } else {
+        winc_layout::AboutBrand::Winc
+    };
+    app_menu_title_for_brand(action, name, brand)
+}
+
+fn app_menu_title_for_brand(
+    action: &str,
+    name: &str,
+    brand: winc_layout::AboutBrand,
+) -> Option<String> {
     use winc_i18n::t;
     Some(match action {
         "orderFrontStandardAboutPanel:" | "wincOpenAbout:" => t!("menu-about", name = name),
         "wincCheck:" => t!("menu-check-updates").to_owned(),
         "wincReleaseNotes:" => t!("menu-release-notes").to_owned(),
         "wincOpenSettings:" => t!("menu-settings").to_owned(),
-        "wincInstallCommand:" => t!("menu-install-command").to_owned(),
+        "wincInstallCommand:" => t!("menu-install-command", cmd = cli_command_name(brand)),
         "hide:" => t!("menu-hide", name = name),
         "hideOtherApplications:" => t!("menu-hide-others").to_owned(),
         "unhideAllApplications:" => t!("menu-show-all").to_owned(),

@@ -414,7 +414,7 @@ pub fn probe_codex_quota(executable: Option<&Path>) -> Result<AgentQuotaSnapshot
         }
     });
 
-    let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"winc\",\"title\":\"Winc\",\"version\":\"1\"}}}\n";
+    let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"krabo\",\"title\":\"Krabo\",\"version\":\"1\"}}}\n";
     let initialized = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n";
     let rate_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"account/rateLimits/read\",\"params\":{}}\n";
 

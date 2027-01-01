@@ -1,4 +1,4 @@
-//! `krabo` 与兼容入口 `winc-ade` 共用的启动与 CLI 分发逻辑。
+//! `krabo` 启动与 CLI 分发逻辑。
 
 #[cfg(windows)]
 #[allow(unsafe_code)] // 仅 CLI 子命令按需附加父控制台，保持 GUI 启动无黑框

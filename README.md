@@ -46,11 +46,11 @@ Existing tools leave an awkward gap:
 
 **Winc Agent bridges this gap**: an AI-first workbench pairing top coding agents with a **sub-second, low-memory native code reader, diff reviewer, and editor**.
 
-## What's New in Winc Agent & Winc ADE
+## What's New in Winc Agent & Krabo
 
-Built on top of Winc's ultra-fast core, this fork now provides both the classic editor Agent sidebar (`winc`) and the standalone **Winc ADE** desktop workbench (`winc-ade`):
+Built on top of Winc's ultra-fast core, this fork now provides both the classic editor Agent sidebar (`winc`) and the standalone **Krabo** desktop workbench (package `winc-ade`, binary `krabo`):
 
-- **Winc ADE Floating-Island Shell (`winc-ade`)**: An Orca-inspired native Rust + `cpui-render` desktop shell (`nav`, `main`, and `review` / `tools` split panes plus a bottom Git status bar and optional `winc-aded` loopback daemon) that mounts the real `winc-agent` panel, editor/diff reviewer, and file/search/Git sidebar with zero Electron/WebView bloat.
+- **Krabo Floating-Island Shell (`krabo`)**: An Orca-inspired native Rust + `cpui-render` desktop shell (`nav`, `main`, and `review` / `tools` split panes plus a bottom Git status bar and optional `winc-aded` loopback daemon) that mounts the real `winc-agent` panel, editor/diff reviewer, and file/search/Git sidebar with zero Electron/WebView bloat.
 - **Bot-First Architecture (Bot Home & Built-in Memory)**: Bots are first-class role containers (`<ade_state_dir>/ade-bots/<id>/`) with managed `bot.json`, `AGENTS.md`, `CLAUDE.md` (`@AGENTS.md`), and multi-agent `skills/` links (`.agents/skills` & `.claude/skills` Junctions/symlinks), plus user-owned `SOUL.md`, `MEMORY.md`, and `memory/<topic>.md`. External project folders (`working_dir`) stay strictly isolated so managed files never pollute Git repositories. A pure-Rust built-in memory engine provides fail-closed secret filtering, deduplication, keyword/CJK-bigram recall, and strict token-budget truncation (replacing the legacy external `personal-harness` CLI).
 - **Native Zero-Bloat Agent Integration**: Rendered directly with Winc's Rust + `cpui-render` engine. Spawns zero background agent subprocesses while closed, preserving Winc's ~0.1s startup and low memory footprint.
 - **Protocol-Neutral Multi-Backend Support**:
@@ -104,7 +104,7 @@ git clone -b winc-agent https://github.com/iwho/Winc.git
 cd Winc
 cargo build --locked --release -p winc -p winc-pty
 cargo run --locked --release -p winc -- <path>  # omit <path> to start with an empty window
-cargo run --locked --release -p winc-ade         # standalone Winc ADE desktop workbench
+cargo run --locked --release -p winc-ade         # standalone Krabo desktop workbench (runs `krabo`)
 ```
 
 Keep `winc` and `winc-pty` together in `target/release/` so the integrated terminal works (on Windows, fetch ConPTY via `./release/windows/conpty.ps1 -Destination target/release`).
@@ -199,7 +199,7 @@ The interface is written in Rust. Windows come from `winit`, and rendering is do
 
 | Crate | Responsibility |
 | --- | --- |
-| `winc-ade` | **(Fork addition)** Standalone Winc ADE desktop executable entry point |
+| `winc-ade` | **(Fork addition)** Standalone Krabo desktop executable entry point (`krabo` binary & CLI) |
 | `winc-ade-app` | **(Fork addition)** Orca-style floating-island ADE shell, Bot UI, unified search, and review/tools split layout |
 | `winc-ade-runtime` | **(Fork addition)** UI-independent ADE runtime: Bot Home & pure-Rust memory engine, persistence (`ade-state.json`), worktree/diff helpers, and `winc-aded` daemon/IPC |
 | `winc-agent` | **(Fork addition)** UI-independent coding agent client: Codex App Server, ACP v1 protocols, pooled backends, sessions, approvals, and events |
