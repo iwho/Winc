@@ -1092,10 +1092,6 @@ impl App {
                 if self.shell.is_some()
                     && matches!(kind, crate::app::workspace::files::Pick::OpenFolder)
                 {
-                    #[cfg(windows)]
-                    if let Some(window) = self.window.handle.as_deref() {
-                        crate::windows::restore_after_file_dialog(window);
-                    }
                     self.with_shell(|shell, ctx| shell.on_folder_picked(ctx, path));
                 } else {
                     self.on_picked(kind, path);
@@ -1301,7 +1297,7 @@ impl App {
                 crate::windows::FileDrag::Cancelled => self.end_file_hover(),
                 crate::windows::FileDrag::Dropped(paths, at) => {
                     if self.shell.is_some() {
-                        let (x, y) = at.unwrap_or_else(|| self.drop_point());
+                        let (x, y) = (at.0 / self.zoom(), at.1 / self.zoom());
                         let drop_on_composer = self
                             .shell_meta
                             .agent_rect
