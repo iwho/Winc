@@ -1,0 +1,14 @@
+.github/workflows/ade-release.yml
+  h_3731d806487ea6 109-122
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "6356a050347c9ede849d646c2bafa71584f77ae7",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
