@@ -1,0 +1,18 @@
+crates/winc-ade-app/src/draw.rs
+  h_3731d806487ea6 1596-1600
+crates/winc-ade-app/src/lib.rs
+  h_3731d806487ea6 13,581,595,599-602,695-696,880-886,900-906,909,913,915-918,970-978,1017,1039-1043,1085,1465-1490,1496,2028-2034,2069,2099-2102,2607-2608,2704-2706,2722-2723,2787-2789,2918,2925,2927-2932,2939-2940,3521-3529,3544-3550,8064-8553
+crates/winc-ade-app/src/nav_tree_prefs.rs
+  h_3731d806487ea6 1-383
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "2fdabf30087187e86c53dfd5c35bc91c5fe4c746",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
