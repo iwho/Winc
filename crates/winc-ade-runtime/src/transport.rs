@@ -233,6 +233,8 @@ struct PendingRequestRef {
 /// 单个运行中会话的连接状态。
 struct SessionConn {
     provider: Box<dyn AgentProvider>,
+    /// 该实时连接启动时是否实际启用了 Antigravity `skip_permissions`。
+    skip_permissions: bool,
     /// 等待 `AgentEvent::Ready` 后再提交 `NewSession` / `Resume`，避免握手前被拒绝（-32000）。
     pending_new_session: bool,
     pending_open: bool,
@@ -937,6 +939,7 @@ impl Engine {
                     session_id.clone(),
                     SessionConn {
                         provider,
+                        skip_permissions: false,
                         pending_new_session: true,
                         pending_open: true,
                         pending_resume_id: None,
@@ -1605,6 +1608,8 @@ impl Engine {
                         session_id.clone(),
                         SessionConn {
                             provider,
+                            skip_permissions: selected_backend == Backend::Antigravity
+                                && resolved_permissions.skip_permissions,
                             pending_new_session: true,
                             pending_open: true,
                             pending_resume_id: None,
@@ -1774,6 +1779,7 @@ impl Engine {
                     session_id.clone(),
                     SessionConn {
                         provider,
+                        skip_permissions: false,
                         pending_new_session: true,
                         pending_open: true,
                         pending_resume_id: None,
@@ -1833,13 +1839,15 @@ impl Engine {
         }
 
         let skip_permissions = self.resume_skip_permissions(session_id, backend, prompt.as_ref());
-        match self.connect_provider(backend, worktree_path, session_id, skip_permissions) {
+        let effective_skip = backend == Backend::Antigravity && skip_permissions;
+        match self.connect_provider(backend, worktree_path, session_id, effective_skip) {
             Ok(provider) => {
                 // Resume / NewSession 均在 Ready 之后提交。
                 self.conns.insert(
                     session_id.to_owned(),
                     SessionConn {
                         provider,
+                        skip_permissions: effective_skip,
                         pending_new_session: true,
                         pending_open: true,
                         pending_resume_id: provider_session_id,
@@ -1887,26 +1895,42 @@ impl Engine {
         permissions: winc_agent::PermissionMode,
         plan_mode: bool,
     ) {
-        let Some(provider_session_id) = self
+        let Some((
+            backend,
+            worktree_path,
+            provider_session_id,
+            status,
+            has_active_turn,
+            has_pending_input,
+        )) = self
             .state
             .sessions
             .iter()
             .find(|s| s.id == session_id)
-            .and_then(|s| s.provider_session_id.clone())
+            .map(|s| {
+                (
+                    s.backend,
+                    s.worktree_path.clone(),
+                    s.provider_session_id.clone(),
+                    s.status,
+                    s.active_turn.is_some(),
+                    !s.pending_approvals.is_empty() || !s.pending_elicitations.is_empty(),
+                )
+            })
         else {
             self.emit(RuntimeEvent::Error(RuntimeError::SessionNotFound(
                 session_id.to_owned(),
             )));
             return;
         };
+        let Some(provider_session_id) = provider_session_id else {
+            self.emit(RuntimeEvent::Error(RuntimeError::SessionNotFound(
+                session_id.to_owned(),
+            )));
+            return;
+        };
 
-        if !self.conns.contains_key(session_id)
-            && self
-                .state
-                .sessions
-                .iter()
-                .any(|s| s.id == session_id && s.status == SessionStatus::Idle)
-        {
+        if !self.conns.contains_key(session_id) && status == SessionStatus::Idle {
             self.resume_with_prompt(
                 session_id,
                 Some(PendingPrompt {
@@ -1917,6 +1941,73 @@ impl Engine {
                     plan_mode,
                 }),
             );
+            return;
+        }
+        if let Some(conn) = self.conns.get(session_id)
+            && conn.skip_permissions
+            && permissions != winc_agent::PermissionMode::FullAccess
+        {
+            let conn_idle = !conn.pending_new_session
+                && !conn.pending_open
+                && conn.pending_resume_id.is_none()
+                && conn.pending_brief.is_none();
+            let session_idle = matches!(status, SessionStatus::Ready | SessionStatus::Idle)
+                && !has_active_turn
+                && !has_pending_input
+                && conn_idle
+                && !self.pending_schedule_finishes.contains_key(session_id)
+                && !self.approvals.values().any(|r| r.session_id == session_id)
+                && !self
+                    .elicitations
+                    .values()
+                    .any(|r| r.session_id == session_id);
+            if !session_idle {
+                self.emit(RuntimeEvent::Error(RuntimeError::Provider(format!(
+                    "session {session_id} is busy on a skip-permissions connection; refusing {permissions:?} prompt"
+                ))));
+                return;
+            }
+            match self.connect_provider(backend, worktree_path, session_id, false) {
+                Ok(provider) => {
+                    // 先建立受限连接并替换旧的 skip 连接，待 Ready 后以 Resume 保留上下文再续发。
+                    self.conns.insert(
+                        session_id.to_owned(),
+                        SessionConn {
+                            provider,
+                            skip_permissions: false,
+                            pending_new_session: true,
+                            pending_open: true,
+                            pending_resume_id: Some(provider_session_id),
+                            pending_brief: Some(PendingPrompt {
+                                text,
+                                model,
+                                effort,
+                                permissions,
+                                plan_mode,
+                            }),
+                        },
+                    );
+                    if let Some(s) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+                        s.status = SessionStatus::Starting;
+                        s.last_error = None;
+                        s.updated_at = now_secs();
+                    }
+                    self.state.active_session = Some(session_id.to_owned());
+                    self.mark_changed();
+                    self.drain_session(session_id);
+                }
+                Err(err) => {
+                    let reason = format!(
+                        "failed to switch session {session_id} to restricted permissions ({permissions:?}): {err}"
+                    );
+                    if let Some(s) = self.state.sessions.iter_mut().find(|s| s.id == session_id) {
+                        s.last_error = Some(reason.clone());
+                        s.updated_at = now_secs();
+                    }
+                    self.mark_changed();
+                    self.emit(RuntimeEvent::Error(RuntimeError::Provider(reason)));
+                }
+            }
             return;
         }
         let workspace_binding = self.schedule_binding(session_id);
@@ -6693,6 +6784,779 @@ mod tests {
         );
 
         rt2.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    type SwitchConnectLog = Arc<Mutex<Vec<(usize, Backend, PathBuf, bool)>>>;
+    type SwitchResumeLog = Arc<Mutex<Vec<(usize, bool, String)>>>;
+    type SwitchSendLog = Arc<Mutex<Vec<(usize, bool, String, PermissionMode)>>>;
+
+    #[derive(Clone)]
+    struct SwitchPermissionFactory {
+        next_conn_id: Arc<std::sync::atomic::AtomicUsize>,
+        connects: SwitchConnectLog,
+        resumes: SwitchResumeLog,
+        sends: SwitchSendLog,
+        fail_restricted_connect: Arc<std::sync::atomic::AtomicBool>,
+        emit_ready: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl SwitchPermissionFactory {
+        fn new() -> Self {
+            Self {
+                next_conn_id: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                connects: Arc::new(Mutex::new(Vec::new())),
+                resumes: Arc::new(Mutex::new(Vec::new())),
+                sends: Arc::new(Mutex::new(Vec::new())),
+                fail_restricted_connect: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                emit_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            }
+        }
+    }
+
+    struct SwitchPermissionProvider {
+        conn_id: usize,
+        skip_permissions: bool,
+        backend: Backend,
+        root: PathBuf,
+        queue: VecDeque<AgentEvent>,
+        last_turn: Option<TurnKey>,
+        resumes: SwitchResumeLog,
+        sends: SwitchSendLog,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    }
+
+    impl AgentProvider for SwitchPermissionProvider {
+        fn submit(&mut self, command: AgentCommand) -> Result<u64, SubmitError> {
+            match command {
+                AgentCommand::NewSession
+                | AgentCommand::NewBotSession(..)
+                | AgentCommand::Resume(_) => {
+                    let prov_id = match command {
+                        AgentCommand::Resume(id) => {
+                            self.resumes.lock().unwrap().push((
+                                self.conn_id,
+                                self.skip_permissions,
+                                id.clone(),
+                            ));
+                            id
+                        }
+                        _ => format!("p-{}-{}", self.backend.key(), self.root.display()),
+                    };
+                    self.queue.push_back(AgentEvent::SessionOpened(
+                        1,
+                        Session {
+                            id: prov_id,
+                            cwd: self.root.clone(),
+                            title: format!("Session@{}", self.root.display()),
+                            model: None,
+                            effort: None,
+                            updated_at: None,
+                        },
+                        Vec::new(),
+                        None,
+                    ));
+                    (self.wake)();
+                    Ok(1)
+                }
+                AgentCommand::Send {
+                    session,
+                    text,
+                    permissions,
+                    ..
+                } => {
+                    self.sends.lock().unwrap().push((
+                        self.conn_id,
+                        self.skip_permissions,
+                        text.clone(),
+                        permissions,
+                    ));
+                    let key = TurnKey {
+                        session,
+                        turn: format!("t-{}-{}", self.conn_id, text),
+                    };
+                    self.last_turn = Some(key.clone());
+                    self.queue
+                        .push_back(AgentEvent::TurnStarted(Some(2), key.clone()));
+                    self.queue.push_back(AgentEvent::Approval(Approval {
+                        id: 1,
+                        turn: key,
+                        item: "i-1".to_owned(),
+                        kind: ApprovalKind::Command,
+                        details: "switch approval".to_owned(),
+                        command: Some(CommandApproval {
+                            command: Some(format!("echo {text}")),
+                            ..Default::default()
+                        }),
+                        reviewable: true,
+                        decisions: vec![ApprovalDecision::Accept, ApprovalDecision::Decline],
+                    }));
+                    (self.wake)();
+                    Ok(2)
+                }
+                AgentCommand::Approve { approval, .. } => {
+                    let key = self.last_turn.take().unwrap_or_else(|| TurnKey {
+                        session: format!("p-{}-{}", self.backend.key(), self.root.display()),
+                        turn: format!("t-{}", self.conn_id),
+                    });
+                    self.queue.push_back(AgentEvent::ApprovalResolved(approval));
+                    self.queue
+                        .push_back(AgentEvent::TurnEnded(key, TurnStatus::Completed));
+                    (self.wake)();
+                    Ok(3)
+                }
+                _ => Ok(99),
+            }
+        }
+
+        fn drain(&mut self) -> Vec<AgentEvent> {
+            self.queue.drain(..).collect()
+        }
+    }
+
+    impl ProviderFactory for SwitchPermissionFactory {
+        fn connect(
+            &self,
+            backend: Backend,
+            root: PathBuf,
+            wake: Arc<dyn Fn() + Send + Sync>,
+        ) -> std::io::Result<Box<dyn AgentProvider>> {
+            self.connect_with_permissions(backend, root, false, wake)
+        }
+
+        fn connect_with_permissions(
+            &self,
+            backend: Backend,
+            root: PathBuf,
+            skip_permissions: bool,
+            wake: Arc<dyn Fn() + Send + Sync>,
+        ) -> std::io::Result<Box<dyn AgentProvider>> {
+            if !skip_permissions
+                && self
+                    .fail_restricted_connect
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(std::io::Error::other("simulated restricted spawn failure"));
+            }
+            let conn_id = self
+                .next_conn_id
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.connects
+                .lock()
+                .unwrap()
+                .push((conn_id, backend, root.clone(), skip_permissions));
+            let mut queue = VecDeque::new();
+            if self.emit_ready.load(std::sync::atomic::Ordering::SeqCst) {
+                queue.push_back(AgentEvent::Ready {
+                    login_required: false,
+                });
+            }
+            Ok(Box::new(SwitchPermissionProvider {
+                conn_id,
+                skip_permissions,
+                backend,
+                root,
+                queue,
+                last_turn: None,
+                resumes: Arc::clone(&self.resumes),
+                sends: Arc::clone(&self.sends),
+                wake,
+            }))
+        }
+    }
+
+    fn drain_provider_errors(rt: &mut InProcessTransport) -> Vec<String> {
+        rt.drain_events()
+            .into_iter()
+            .filter_map(|ev| match ev {
+                RuntimeEvent::Error(RuntimeError::Provider(msg)) => Some(msg),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn skip_connection_switches_to_restricted_permission_on_idle_followup_and_preserves_context() {
+        let dir = temp_dispatch_dir("perm-switch-idle");
+        let repo_agy = dir.join("repo-agy");
+        let wt_ask = dir.join("wt-ask");
+        let wt_auto = dir.join("wt-auto");
+        for path in [&repo_agy, &wt_ask, &wt_auto] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let state_path = dir.join("ade-state.json");
+        seed_project_defaults(
+            &state_path,
+            &[(&repo_agy, "repo-agy", Backend::Antigravity)],
+        );
+
+        let factory = SwitchPermissionFactory::new();
+        let mut rt = InProcessTransport::start(
+            RuntimeConfig {
+                state_path: Some(state_path),
+                host_managed_dispatch: false,
+            },
+            Arc::new(factory.clone()),
+            || {},
+        );
+
+        // Case 1: idle skip connection -> explicit Ask switches to skip=false, then AutoReview reuses it.
+        rt.send(RuntimeCommand::DispatchTask(dispatch_request(
+            &repo_agy,
+            "feat/switch-ask",
+            Backend::Antigravity,
+            &wt_ask,
+            "initial-skip",
+            None,
+        )))
+        .unwrap();
+        wait_until(|| {
+            rt.snapshot()
+                .sessions
+                .iter()
+                .any(|s| s.worktree_path == wt_ask && !s.pending_approvals.is_empty())
+        });
+        let s1 = rt
+            .snapshot()
+            .sessions
+            .into_iter()
+            .find(|s| s.worktree_path == wt_ask)
+            .unwrap();
+        let s1_id = s1.id.clone();
+        let s1_prov = s1.provider_session_id.clone().unwrap();
+        rt.send(RuntimeCommand::RespondApproval {
+            approval_id: s1.pending_approvals[0],
+            decision: ApprovalDecision::Accept,
+        })
+        .unwrap();
+        wait_until(|| {
+            rt.snapshot()
+                .sessions
+                .iter()
+                .any(|s| s.id == s1_id && s.status == SessionStatus::Ready)
+        });
+        let transcript_before = rt
+            .snapshot()
+            .transcripts
+            .get(&s1_id)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            transcript_before.iter().any(|e| e.text == "initial-skip"),
+            "expected initial transcript entry before switch"
+        );
+
+        rt.send(RuntimeCommand::SendPrompt {
+            session_id: s1_id.clone(),
+            text: "followup-ask".to_owned(),
+            model: None,
+            effort: None,
+            permissions: PermissionMode::Ask,
+            plan_mode: false,
+        })
+        .unwrap();
+        wait_until(|| {
+            factory.sends.lock().unwrap().len() == 2
+                && rt
+                    .snapshot()
+                    .sessions
+                    .iter()
+                    .any(|s| s.id == s1_id && !s.pending_approvals.is_empty())
+        });
+        let transcript_after = rt
+            .snapshot()
+            .transcripts
+            .get(&s1_id)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            transcript_after.iter().any(|e| e.text == "initial-skip"),
+            "existing transcript context must be preserved across permission switch"
+        );
+        assert!(
+            transcript_after.iter().any(|e| e.text == "followup-ask"),
+            "follow-up prompt must appear in transcript after switch"
+        );
+
+        let approval_ask = rt
+            .snapshot()
+            .sessions
+            .into_iter()
+            .find(|s| s.id == s1_id)
+            .unwrap()
+            .pending_approvals[0];
+        rt.send(RuntimeCommand::RespondApproval {
+            approval_id: approval_ask,
+            decision: ApprovalDecision::Accept,
+        })
+        .unwrap();
+        wait_until(|| {
+            rt.snapshot()
+                .sessions
+                .iter()
+                .any(|s| s.id == s1_id && s.status == SessionStatus::Ready)
+        });
+        rt.send(RuntimeCommand::SendPrompt {
+            session_id: s1_id.clone(),
+            text: "followup-auto".to_owned(),
+            model: None,
+            effort: None,
+            permissions: PermissionMode::AutoReview,
+            plan_mode: false,
+        })
+        .unwrap();
+        wait_until(|| factory.sends.lock().unwrap().len() == 3);
+
+        let connects1 = factory.connects.lock().unwrap().clone();
+        assert_eq!(connects1.len(), 2);
+        assert_eq!(connects1[0], (0, Backend::Antigravity, wt_ask.clone(), true));
+        assert_eq!(
+            connects1[1],
+            (1, Backend::Antigravity, wt_ask.clone(), false)
+        );
+        let resumes1 = factory.resumes.lock().unwrap().clone();
+        assert_eq!(resumes1, vec![(1, false, s1_prov)]);
+        let sends1 = factory.sends.lock().unwrap().clone();
+        assert_eq!(
+            sends1,
+            vec![
+                (
+                    0,
+                    true,
+                    "initial-skip".to_owned(),
+                    PermissionMode::FullAccess
+                ),
+                (1, false, "followup-ask".to_owned(), PermissionMode::Ask),
+                (
+                    1,
+                    false,
+                    "followup-auto".to_owned(),
+                    PermissionMode::AutoReview
+                ),
+            ]
+        );
+
+        // Case 2: idle skip connection -> direct AutoReview also switches to skip=false and resumes.
+        rt.send(RuntimeCommand::DispatchTask(dispatch_request(
+            &repo_agy,
+            "feat/switch-auto",
+            Backend::Antigravity,
+            &wt_auto,
+            "initial-skip-auto",
+            None,
+        )))
+        .unwrap();
+        wait_until(|| {
+            rt.snapshot()
+                .sessions
+                .iter()
+                .any(|s| s.worktree_path == wt_auto && !s.pending_approvals.is_empty())
+        });
+        let s2 = rt
+            .snapshot()
+            .sessions
+            .into_iter()
+            .find(|s| s.worktree_path == wt_auto)
+            .unwrap();
+        let s2_id = s2.id.clone();
+        let s2_prov = s2.provider_session_id.clone().unwrap();
+        rt.send(RuntimeCommand::RespondApproval {
+            approval_id: s2.pending_approvals[0],
+            decision: ApprovalDecision::Accept,
+        })
+        .unwrap();
+        wait_until(|| {
+            rt.snapshot()
+                .sessions
+                .iter()
+                .any(|s| s.id == s2_id && s.status == SessionStatus::Ready)
+        });
+        rt.send(RuntimeCommand::SendPrompt {
+            session_id: s2_id,
+            text: "direct-auto".to_owned(),
+            model: None,
+            effort: None,
+            permissions: PermissionMode::AutoReview,
+            plan_mode: false,
+        })
+        .unwrap();
+        wait_until(|| factory.sends.lock().unwrap().len() == 5);
+
+        let connects2 = factory.connects.lock().unwrap().clone();
+        assert_eq!(connects2.len(), 4);
+        assert_eq!(connects2[2], (2, Backend::Antigravity, wt_auto.clone(), true));
+        assert_eq!(connects2[3], (3, Backend::Antigravity, wt_auto, false));
+        let resumes2 = factory.resumes.lock().unwrap().clone();
+        assert!(resumes2.contains(&(3, false, s2_prov)));
+        let sends2 = factory.sends.lock().unwrap().clone();
+        assert!(sends2.contains(&(
+            3,
+            false,
+            "direct-auto".to_owned(),
+            PermissionMode::AutoReview
+        )));
+        assert!(
+            !sends2
+                .iter()
+                .any(|(_, skip, _, mode)| *skip && *mode != PermissionMode::FullAccess),
+            "restricted prompt must never be sent to a skip_permissions process"
+        );
+
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skip_connection_rejects_restricted_permission_when_busy_or_reconnect_fails() {
+        let dir = temp_dispatch_dir("perm-switch-reject");
+        let repo_agy = dir.join("repo-agy");
+        let wt_busy = dir.join("wt-busy");
+        let wt_starting = dir.join("wt-starting");
+        for path in [&repo_agy, &wt_busy, &wt_starting] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let state_path = dir.join("ade-state.json");
+        seed_project_defaults(
+            &state_path,
+            &[(&repo_agy, "repo-agy", Backend::Antigravity)],
+        );
+
+        let factory = SwitchPermissionFactory::new();
+        let mut rt = InProcessTransport::start(
+            RuntimeConfig {
+                state_path: Some(state_path),
+                host_managed_dispatch: false,
+            },
+            Arc::new(factory.clone()),
+            || {},
+        );
+
+        // 1) Busy (WaitingInput / active turn): Ask and AutoReview are refused safely.
+        rt.send(RuntimeCommand::DispatchTask(dispatch_request(
+            &repo_agy,
+            "feat/busy",
+            Backend::Antigravity,
+            &wt_busy,
+            "initial-busy",
+            None,
+        )))
+        .unwrap();
+        wait_until(|| {
+            rt.snapshot()
+                .sessions
+                .iter()
+                .any(|s| s.worktree_path == wt_busy && !s.pending_approvals.is_empty())
+        });
+        let s1 = rt
+            .snapshot()
+            .sessions
+            .into_iter()
+            .find(|s| s.worktree_path == wt_busy)
+            .unwrap();
+        let s1_id = s1.id.clone();
+        let _ = drain_provider_errors(&mut rt);
+
+        rt.send(RuntimeCommand::SendPrompt {
+            session_id: s1_id.clone(),
+            text: "busy-ask".to_owned(),
+            model: None,
+            effort: None,
+            permissions: PermissionMode::Ask,
+            plan_mode: false,
+        })
+        .unwrap();
+        rt.send(RuntimeCommand::SendPrompt {
+            session_id: s1_id.clone(),
+            text: "busy-auto".to_owned(),
+            model: None,
+            effort: None,
+            permissions: PermissionMode::AutoReview,
+            plan_mode: false,
+        })
+        .unwrap();
+        let mut errors = Vec::new();
+        wait_until(|| {
+            errors.extend(drain_provider_errors(&mut rt));
+            errors.len() >= 2
+        });
+        assert!(errors.iter().all(|msg| msg.contains("busy")));
+        assert_eq!(factory.connects.lock().unwrap().len(), 1);
+        assert_eq!(factory.sends.lock().unwrap().len(), 1);
+
+        // 2) Idle reconnect failure: restricted prompt is refused and never sent to skip process.
+        rt.send(RuntimeCommand::RespondApproval {
+            approval_id: s1.pending_approvals[0],
+            decision: ApprovalDecision::Accept,
+        })
+        .unwrap();
+        wait_until(|| {
+            rt.snapshot()
+                .sessions
+                .iter()
+                .any(|s| s.id == s1_id && s.status == SessionStatus::Ready)
+        });
+        factory
+            .fail_restricted_connect
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        errors.clear();
+        rt.send(RuntimeCommand::SendPrompt {
+            session_id: s1_id.clone(),
+            text: "fail-ask".to_owned(),
+            model: None,
+            effort: None,
+            permissions: PermissionMode::Ask,
+            plan_mode: false,
+        })
+        .unwrap();
+        wait_until(|| {
+            errors.extend(drain_provider_errors(&mut rt));
+            !errors.is_empty()
+        });
+        assert!(
+            errors.iter().any(|msg| msg.contains("failed to switch")),
+            "unexpected errors: {errors:?}"
+        );
+        let s1_after = rt
+            .snapshot()
+            .sessions
+            .into_iter()
+            .find(|s| s.id == s1_id)
+            .unwrap();
+        assert_eq!(s1_after.status, SessionStatus::Ready);
+        assert!(s1_after.last_error.is_some());
+        assert_eq!(factory.connects.lock().unwrap().len(), 1);
+        assert_eq!(factory.sends.lock().unwrap().len(), 1);
+
+        // 3) Starting handshake before Ready/SessionOpened (with existing provider_session_id) is also busy.
+        let s2_id = "s-starting-skip".to_owned();
+        let state_path_starting = dir.join("ade-state-starting.json");
+        let now = now_secs();
+        let mut starting_state = crate::store::PersistedState {
+            version: crate::store::STATE_SCHEMA_VERSION,
+            ..Default::default()
+        };
+        starting_state.dispatches.push(DispatchRecord {
+            id: "d-starting".to_owned(),
+            repo: repo_agy.clone(),
+            branch: "feat/starting".to_owned(),
+            base_ref: None,
+            worktree: wt_starting.clone(),
+            backend: Backend::Antigravity,
+            brief: "initial-starting".to_owned(),
+            from_bot: Some("bot-1".to_owned()),
+            model: None,
+            effort: None,
+            permissions: Some("skip".to_owned()),
+            fallback_backends: Vec::new(),
+            session_id: s2_id.clone(),
+            status: DispatchStatus::Completed,
+            summary: None,
+            error_code: None,
+            retry_at: None,
+            requested_backend: None,
+            fallback_reason: None,
+            created_at: now,
+            updated_at: now,
+        });
+        starting_state.sessions.push(SessionRecord {
+            id: s2_id.clone(),
+            backend: Backend::Antigravity,
+            provider_session_id: Some("p-starting".to_owned()),
+            project_root: repo_agy,
+            worktree_path: wt_starting,
+            title: "feat/starting".to_owned(),
+            status: SessionStatus::Idle,
+            active_turn: None,
+            last_turn_status: Some(TurnStatus::Completed),
+            last_error: None,
+            pending_approvals: Vec::new(),
+            pending_elicitations: Vec::new(),
+            updated_at: now,
+        });
+        crate::store::save_state(&state_path_starting, &starting_state)
+            .expect("save starting state");
+        rt.shutdown();
+
+        let factory_starting = SwitchPermissionFactory::new();
+        factory_starting
+            .emit_ready
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut rt_starting = InProcessTransport::start(
+            RuntimeConfig {
+                state_path: Some(state_path_starting),
+                host_managed_dispatch: false,
+            },
+            Arc::new(factory_starting.clone()),
+            || {},
+        );
+        rt_starting
+            .send(RuntimeCommand::ResumeSession {
+                session_id: s2_id.clone(),
+            })
+            .unwrap();
+        wait_until(|| {
+            rt_starting
+                .snapshot()
+                .sessions
+                .iter()
+                .any(|s| s.id == s2_id && s.status == SessionStatus::Starting)
+        });
+        let _ = drain_provider_errors(&mut rt_starting);
+        errors.clear();
+        rt_starting
+            .send(RuntimeCommand::SendPrompt {
+                session_id: s2_id,
+                text: "starting-ask".to_owned(),
+                model: None,
+                effort: None,
+                permissions: PermissionMode::Ask,
+                plan_mode: false,
+            })
+            .unwrap();
+        wait_until(|| {
+            errors.extend(drain_provider_errors(&mut rt_starting));
+            !errors.is_empty()
+        });
+        assert!(
+            errors.iter().any(|msg| msg.contains("busy")),
+            "expected busy rejection while Starting, got: {errors:?}"
+        );
+        assert_eq!(factory_starting.connects.lock().unwrap().len(), 1);
+        assert!(factory_starting.sends.lock().unwrap().is_empty());
+
+        rt_starting.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disconnected_skip_dispatch_resume_uses_restricted_permission_and_preserves_context() {
+        let dir = temp_dispatch_dir("perm-disc-resume");
+        let repo_agy = dir.join("repo-agy");
+        let wt_fail = dir.join("wt-fail");
+        let wt_ok = dir.join("wt-ok");
+        for path in [&repo_agy, &wt_fail, &wt_ok] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let state_path = dir.join("ade-state.json");
+        let now = now_secs();
+        let mut persisted = crate::store::PersistedState {
+            version: crate::store::STATE_SCHEMA_VERSION,
+            ..Default::default()
+        };
+        for (id, branch, wt, sid, pid) in [
+            ("d-fail", "feat/disc-fail", &wt_fail, "s-disc-fail", "p-disc-fail"),
+            ("d-ok", "feat/disc-ok", &wt_ok, "s-disc-ok", "p-disc-ok"),
+        ] {
+            persisted.dispatches.push(DispatchRecord {
+                id: id.to_owned(),
+                repo: repo_agy.clone(),
+                branch: branch.to_owned(),
+                base_ref: None,
+                worktree: wt.clone(),
+                backend: Backend::Antigravity,
+                brief: "initial".to_owned(),
+                from_bot: Some("bot-1".to_owned()),
+                model: None,
+                effort: None,
+                permissions: Some("skip".to_owned()),
+                fallback_backends: Vec::new(),
+                session_id: sid.to_owned(),
+                status: DispatchStatus::Completed,
+                summary: None,
+                error_code: None,
+                retry_at: None,
+                requested_backend: None,
+                fallback_reason: None,
+                created_at: now,
+                updated_at: now,
+            });
+            persisted.sessions.push(SessionRecord {
+                id: sid.to_owned(),
+                backend: Backend::Antigravity,
+                provider_session_id: Some(pid.to_owned()),
+                project_root: repo_agy.clone(),
+                worktree_path: wt.clone(),
+                title: branch.to_owned(),
+                status: SessionStatus::Idle,
+                active_turn: None,
+                last_turn_status: Some(TurnStatus::Completed),
+                last_error: None,
+                pending_approvals: Vec::new(),
+                pending_elicitations: Vec::new(),
+                updated_at: now,
+            });
+        }
+        crate::store::save_state(&state_path, &persisted).expect("save state");
+
+        let factory = SwitchPermissionFactory::new();
+        factory
+            .fail_restricted_connect
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut rt = InProcessTransport::start(
+            RuntimeConfig {
+                state_path: Some(state_path),
+                host_managed_dispatch: false,
+            },
+            Arc::new(factory.clone()),
+            || {},
+        );
+
+        // 1) Restricted connect failure on disconnected Idle skip dispatch rejects safely.
+        rt.send(RuntimeCommand::SendPrompt {
+            session_id: "s-disc-fail".to_owned(),
+            text: "disc-fail-ask".to_owned(),
+            model: None,
+            effort: None,
+            permissions: PermissionMode::Ask,
+            plan_mode: false,
+        })
+        .unwrap();
+        let mut errors = Vec::new();
+        wait_until(|| {
+            errors.extend(drain_provider_errors(&mut rt));
+            !errors.is_empty()
+                && rt
+                    .snapshot()
+                    .sessions
+                    .iter()
+                    .any(|s| s.id == "s-disc-fail" && s.status == SessionStatus::Disconnected)
+        });
+        assert!(factory.connects.lock().unwrap().is_empty());
+        assert!(factory.sends.lock().unwrap().is_empty());
+
+        // 2) Successful restricted resume preserves provider session id via Resume and uses skip=false.
+        factory
+            .fail_restricted_connect
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        rt.send(RuntimeCommand::SendPrompt {
+            session_id: "s-disc-ok".to_owned(),
+            text: "disc-auto".to_owned(),
+            model: None,
+            effort: None,
+            permissions: PermissionMode::AutoReview,
+            plan_mode: false,
+        })
+        .unwrap();
+        wait_until(|| factory.sends.lock().unwrap().len() == 1);
+        assert_eq!(
+            *factory.connects.lock().unwrap(),
+            vec![(0, Backend::Antigravity, wt_ok, false)]
+        );
+        assert_eq!(
+            *factory.resumes.lock().unwrap(),
+            vec![(0, false, "p-disc-ok".to_owned())]
+        );
+        assert_eq!(
+            *factory.sends.lock().unwrap(),
+            vec![(
+                0,
+                false,
+                "disc-auto".to_owned(),
+                PermissionMode::AutoReview
+            )]
+        );
+
+        rt.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
