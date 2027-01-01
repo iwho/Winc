@@ -269,7 +269,7 @@ fn pet_anchors_to_composer_and_keeps_its_drag_position_when_reopened() {
     };
     let send = send_button(&app);
     let pet = app.agent_pet.rect;
-    assert_eq!(pet.w, 44.0);
+    assert_eq!(pet.w, 56.0);
     assert!((pet.right() - send.right()).abs() <= 0.5);
     assert!((pet.bottom() - send.y).abs() <= 0.5);
     app.agent

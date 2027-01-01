@@ -1,6 +1,6 @@
 use super::*;
 
-pub(crate) const SIZE: f32 = 44.0;
+pub(crate) const SIZE: f32 = 56.0;
 pub(crate) const FIELD_GAP: f32 = 6.0;
 pub(crate) const FRAMES_PER_POSE: usize = 6;
 pub(crate) const POSE_COUNT: usize = 8;

@@ -20,6 +20,8 @@ const ATLAS_FRAMES: usize = FRAMES_PER_POSE * POSE_COUNT;
 const PET_OPACITY: f32 = 0.7;
 /// 与预览 `filter: saturate(.85)` 对齐，保持原亮度，仅降低饱和度至 85%。
 const PET_SATURATION: f32 = 0.85;
+/// 新版 88×88 图集底部有 12–18px 透明留白（56px 下约 7.6–11.5px），绘制时下移 6px 让螃蟹贴近发送按钮且不遮挡。
+const PET_DRAW_OFFSET_Y: f32 = 6.0;
 type PixelFrame = Vec<u8>;
 
 fn tone_pixel(pixel: &mut [u8; 4]) {
@@ -75,9 +77,15 @@ pub(super) fn draw(app: &mut App, frame: &mut Frame<'_>, panel: &Panel, body: Re
     let pet = &mut app.agent_pet;
     pet.place(body, send);
     pet.update(panel.pet_activity(), std::time::Instant::now(), animated);
+    let draw_rect = Rect::new(
+        pet.rect.x,
+        pet.rect.y + PET_DRAW_OFFSET_Y,
+        pet.rect.w,
+        pet.rect.h,
+    );
     frame.with_opacity(PET_OPACITY, |frame| {
         frame.pixels_scaled(
-            pet.rect,
+            draw_rect,
             FRAME as u32,
             FRAME as u32,
             &sprites[pet.frame],
