@@ -1,0 +1,14 @@
+crates/winc-ade-app/src/lib.rs
+  h_3731d806487ea6 8798-8800,8815,8819-8824,8830,8832-8833,8838-8852,8854-8908,8913,8917,8921,8926,8972-8978,9002-9013
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "828084895e5ac9cd3b116e8063f859c164819fd1",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
