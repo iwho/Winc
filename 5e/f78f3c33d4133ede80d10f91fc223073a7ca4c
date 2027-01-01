@@ -1,0 +1,46 @@
+crates/winc-ade-app/src/lib.rs
+  h_3731d806487ea6 381-382
+crates/winc-ade/build.rs
+  h_3731d806487ea6 12
+crates/winc-app/src/app/settings.rs
+  h_3731d806487ea6 400
+crates/winc-app/src/app/settings/about.rs
+  h_3731d806487ea6 274-277,279,281-285
+crates/winc-app/src/lib.rs
+  h_3731d806487ea6 464
+crates/winc-app/src/winc/settings.rs
+  h_3731d806487ea6 228
+crates/winc-layout/src/settings/about.rs
+  h_3731d806487ea6 140-151,177-188,274-279
+crates/winc-layout/src/settings/listed.rs
+  h_3731d806487ea6 81-82
+crates/winc-layout/src/settings/pages.rs
+  h_3731d806487ea6 656-670
+docs/architecture/ade-runtime.md
+  h_3731d806487ea6 1,162
+docs/architecture/ade-ui.md
+  h_3731d806487ea6 1,4,222
+docs/architecture/bot-coordination.md
+  h_3731d806487ea6 3,44,46
+docs/architecture/bot-home.md
+  h_3731d806487ea6 3
+docs/architecture/krabo-workflow.md
+  h_3731d806487ea6 20,24,39,42-43
+xtask/src/dmg.rs
+  h_3731d806487ea6 20,74,98,261,1277,1280,1302-1323
+xtask/src/icons.rs
+  h_3731d806487ea6 39-74,76-80,93
+xtask/src/main.rs
+  h_3731d806487ea6 12-13,77-82,117
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "5ef78f3c33d4133ede80d10f91fc223073a7ca4c",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
