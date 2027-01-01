@@ -24,6 +24,86 @@ const APP_NAME: &str = "Winc";
 
 pub(crate) const APP_EXECUTABLE: &str = "winc-ade";
 
+/// 打包配置：正式 `Winc` 构建与独立 `Krabo` 试用构建共用同一套打包流程。
+#[derive(Clone, Copy)]
+struct BundleProfile {
+    /// `.app` 包名（如 `winc.app` 或 `Krabo.app`）。
+    app_bundle_name: &'static str,
+    /// `Info.plist` 中的 `CFBundleIdentifier`。
+    bundle_id: &'static str,
+    /// 显示名（`CFBundleDisplayName`、`CFBundleName` 及 dmg 卷名）。
+    app_name: &'static str,
+    /// `.app/Contents/MacOS/` 下的主程序文件名；构建时复用 `target/.../winc-ade`。
+    executable: &'static str,
+    /// 应用图标 SVG 源路径（相对 workspace 根目录）。
+    icon_source: &'static str,
+    /// `.icns` 文件名（不含扩展名）及 `CFBundleIconFile`。
+    icon_name: &'static str,
+    /// 图标源 SVG 中底板的边长（像素，以 1024 × 1024 画布计）。
+    icon_tile: f32,
+    /// 可选的 Icon Composer `.icon` 目录（仅正式 Winc 使用）。
+    icon_composer_source: Option<&'static str>,
+    /// 访达「服务」菜单项的英文键与默认标题。
+    service_title: &'static str,
+    /// 访达「服务」菜单项的简体中文标题。
+    service_title_zh_hans: &'static str,
+    /// 访达「服务」菜单项的繁体中文标题。
+    service_title_zh_hant: &'static str,
+    /// 输出到 `target/.../<bundle_dir_name>/` 下，确保试用包不覆盖正式 `bundle/winc.app`。
+    bundle_dir_name: &'static str,
+    /// dmg 文件名前缀（`<artifact_stem>-<version>-<arch>.dmg`）。
+    artifact_stem: &'static str,
+    /// 是否声明 `winc://` URL Scheme（试用包关闭，避免抢占正式版）。
+    include_winc_url_scheme: bool,
+    /// 是否导出 `.winc-project` 类型并打包文档图标（试用包关闭，避免抢占正式版）。
+    include_project_export: bool,
+    /// 文档关联是否全部降级为 `Alternate`（试用包开启，避免影响正式版默认打开方式）。
+    alternate_doc_types_only: bool,
+    /// 是否启用 Sparkle 与更新源配置（试用包关闭，避免下载框架或被正式版自动更新覆盖）。
+    enable_updates: bool,
+}
+
+const WINC_PROFILE: BundleProfile = BundleProfile {
+    app_bundle_name: "winc.app",
+    bundle_id: BUNDLE_ID,
+    app_name: APP_NAME,
+    executable: APP_EXECUTABLE,
+    icon_source: ICON_SOURCE,
+    icon_name: ICON_NAME,
+    icon_tile: ICON_TILE,
+    icon_composer_source: Some(ICON_COMPOSER_SOURCE),
+    service_title: SERVICE_TITLE,
+    service_title_zh_hans: "在 Winc 中打开",
+    service_title_zh_hant: "在 Winc 中開啟",
+    bundle_dir_name: "bundle",
+    artifact_stem: "winc",
+    include_winc_url_scheme: true,
+    include_project_export: true,
+    alternate_doc_types_only: false,
+    enable_updates: true,
+};
+
+/// 独立 Krabo 试用包配置。
+const KRABO_TRIAL_PROFILE: BundleProfile = BundleProfile {
+    app_bundle_name: "Krabo.app",
+    bundle_id: "com.deeix.krabo.trial",
+    app_name: "Krabo",
+    executable: "krabo",
+    icon_source: "xtask/assets/krabo/icon.svg",
+    icon_name: "krabo",
+    icon_tile: ICON_TILE,
+    icon_composer_source: None,
+    service_title: "Open in Krabo",
+    service_title_zh_hans: "在 Krabo 中打开",
+    service_title_zh_hant: "在 Krabo 中開啟",
+    bundle_dir_name: "bundle-krabo",
+    artifact_stem: "krabo",
+    include_winc_url_scheme: false,
+    include_project_export: false,
+    alternate_doc_types_only: true,
+    enable_updates: false,
+};
+
 /// 构建 release，组成临时签名（ad-hoc）的 `target/release/bundle/winc.app`，返回路径和版本号。
 ///
 /// 应用包里有主程序、终端的辅助进程 `winc-pty`、`Sparkle.framework` 和图标。`target` 是 Rust 的
@@ -35,6 +115,44 @@ pub(crate) const APP_EXECUTABLE: &str = "winc-ade";
 ///
 /// 不在 macOS 上、目标不认识、构建或签名失败时返回原因。
 pub fn app(target: Option<&str>, prebuilt: bool) -> Result<(PathBuf, String), String> {
+    app_with_profile(&WINC_PROFILE, target, prebuilt)
+}
+
+/// 复用 `winc-ade` / `winc-pty` 构建产物，组成独立签名的
+/// `target/release/bundle-krabo/Krabo.app`（不覆盖正式 `bundle/winc.app`）。
+///
+/// # Errors
+///
+/// 不在 macOS 上、目标不认识、构建或签名失败时返回原因。
+pub fn krabo_app(target: Option<&str>, prebuilt: bool) -> Result<(PathBuf, String), String> {
+    app_with_profile(&KRABO_TRIAL_PROFILE, target, prebuilt)
+}
+
+/// 将 Krabo 矢量图标渲染为 macOS 全尺寸 `.icns` 写到 `output`。
+///
+/// # Errors
+///
+/// 不在 macOS 上、读不到或解析不了 SVG、写文件或 `iconutil` 失败时返回原因。
+pub fn krabo_icon(output: &Path) -> Result<(), String> {
+    if !cfg!(target_os = "macos") {
+        return Err("icns 只能在 macOS 上生成".into());
+    }
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let work = std::env::temp_dir().join(format!("krabo-icon-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let result = app_icon_for(&KRABO_TRIAL_PROFILE, &work, output);
+    let _ = std::fs::remove_dir_all(&work);
+    result
+}
+
+fn app_with_profile(
+    profile: &BundleProfile,
+    target: Option<&str>,
+    prebuilt: bool,
+) -> Result<(PathBuf, String), String> {
     if !cfg!(target_os = "macos") {
         return Err("应用包只能在 macOS 上做".into());
     }
@@ -58,9 +176,9 @@ pub fn app(target: Option<&str>, prebuilt: bool) -> Result<(PathBuf, String), St
         || release.clone(),
         |t| root().join("target").join(t).join("release"),
     );
-    let bundle = built.join("bundle");
+    let bundle = built.join(profile.bundle_dir_name);
     let version = winc_version::VERSION;
-    let app = bundle.join("winc.app");
+    let app = bundle.join(profile.app_bundle_name);
     let _ = std::fs::remove_dir_all(&bundle);
     let contents = app.join("Contents");
     std::fs::create_dir_all(contents.join("MacOS")).map_err(io)?;
@@ -69,28 +187,39 @@ pub fn app(target: Option<&str>, prebuilt: bool) -> Result<(PathBuf, String), St
     let helper = contents.join("MacOS/winc-pty");
     std::fs::copy(
         built.join(APP_EXECUTABLE),
-        contents.join("MacOS").join(APP_EXECUTABLE),
+        contents.join("MacOS").join(profile.executable),
     )
     .map_err(io)?;
     std::fs::copy(built.join("winc-pty"), &helper).map_err(io)?;
-    // 主程序不链接 Sparkle，运行时从 `Contents/Frameworks` 加载；没有更新配置时也带着。
-    sparkle::embed(&contents)?;
-    let updates = sparkle::UpdateConfig::load();
+    // 正式版携带 Sparkle（没有更新配置时也带着）；试用包跳过以避免联网下载和官方自动更新覆盖。
+    let updates = if profile.enable_updates {
+        sparkle::embed(&contents)?;
+        sparkle::UpdateConfig::load()
+    } else {
+        sparkle::UpdateConfig::default()
+    };
     // 图标必须在签名之前放进去：签名会封存 Resources 里的全部文件。
-    let icon = contents.join("Resources").join(format!("{ICON_NAME}.icns"));
-    app_icon(&bundle, &icon)?;
-    let has_icon_catalog = app_icon_assets(&bundle, &contents.join("Resources/Assets.car"))?;
-    let project = contents
+    let icon = contents
         .join("Resources")
-        .join(format!("{PROJECT_ICON}.icns"));
-    project_icon(&bundle, &project)?;
+        .join(format!("{}.icns", profile.icon_name));
+    app_icon_for(profile, &bundle, &icon)?;
+    let has_icon_catalog = match profile.icon_composer_source {
+        Some(source) => app_icon_assets_from(source, &bundle, &contents.join("Resources/Assets.car"))?,
+        None => false,
+    };
+    if profile.include_project_export {
+        let project = contents
+            .join("Resources")
+            .join(format!("{PROJECT_ICON}.icns"));
+        project_icon(&bundle, &project)?;
+    }
     std::fs::write(
         contents.join("Info.plist"),
-        info_plist(version, &updates, arch, has_icon_catalog),
+        info_plist_for(profile, version, &updates, arch, has_icon_catalog),
     )
     .map_err(io)?;
     std::fs::write(contents.join("PkgInfo"), "APPL????").map_err(io)?;
-    write_services_menu(&contents.join("Resources"))?;
+    write_services_menu_for(profile, &contents.join("Resources"))?;
     // 远端的服务进程：发布的构建记下了它们（`WINC_REMOTE_SERVERS`），连接时按需下载，不放进
     // 应用包。没有记下时（自己构建）放在 Resources 中，由应用的签名一并封存；macOS 的程序由链接器
     // 连同签名一起产出，上传到那台主机后直接运行。也没有构建过（`cargo xtask server`）时不带，这个
@@ -117,13 +246,16 @@ pub fn app(target: Option<&str>, prebuilt: bool) -> Result<(PathBuf, String), St
     run(Command::new("codesign")
         .args(["--force", "--sign", "-"])
         .arg(&app))?;
-    run(Command::new("codesign")
-        .args(["--verify", "--strict"])
-        .arg(&app))?;
+    let verify_args: &[&str] = if profile.enable_updates {
+        &["--verify", "--strict"]
+    } else {
+        &["--verify", "--deep", "--strict"]
+    };
+    run(Command::new("codesign").args(verify_args).arg(&app))?;
     if !recorded && servers < crate::server::PROGRAMS.len() {
         println!("没有构建远端的服务进程（cargo xtask server）：这个应用包不能连接远端主机");
     }
-    if !updates.enabled() {
+    if profile.enable_updates && !updates.enabled() {
         println!(
             "没有配置更新通道和公钥（WINC_UPDATE_CHANNELS、WINC_UPDATE_PUBLIC_KEY）：这个应用包不检查更新"
         );
@@ -205,13 +337,30 @@ const APPLICATIONS_AT: (u32, u32) = (480, 186);
 ///
 /// 构建失败、`signed` 的签名无效、打包用的系统工具执行失败时返回错误描述。
 pub fn dmg(signed: Option<&Path>, output: Option<&Path>) -> Result<(), String> {
+    dmg_with_profile(&WINC_PROFILE, signed, output)
+}
+
+/// 构建独立试用版 `Krabo.app` 和 `krabo-<version>-<arch>.dmg`。
+///
+/// # Errors
+///
+/// 构建失败、`signed` 的签名无效、打包用的系统工具执行失败时返回错误描述。
+pub fn krabo_dmg(signed: Option<&Path>, output: Option<&Path>) -> Result<(), String> {
+    dmg_with_profile(&KRABO_TRIAL_PROFILE, signed, output)
+}
+
+fn dmg_with_profile(
+    profile: &BundleProfile,
+    signed: Option<&Path>,
+    output: Option<&Path>,
+) -> Result<(), String> {
     if !cfg!(target_os = "macos") {
         return Err("dmg 只能在 macOS 上打".into());
     }
 
     let release = root().join("target/release");
     let io = |e: std::io::Error| e.to_string();
-    let bundle = release.join("bundle");
+    let bundle = release.join(profile.bundle_dir_name);
 
     let (app, version) = match signed {
         Some(app) => {
@@ -220,13 +369,13 @@ pub fn dmg(signed: Option<&Path>, output: Option<&Path>) -> Result<(), String> {
                 .arg(app))?;
             (app.to_path_buf(), bundle_version(app)?)
         }
-        None => app(None, false)?,
+        None => app_with_profile(profile, None, false)?,
     };
     let arch = app_arch(&app)?;
     // 卷图标用应用里的图标。
     let icon = app
         .join("Contents/Resources")
-        .join(format!("{ICON_NAME}.icns"));
+        .join(format!("{}.icns", profile.icon_name));
 
     // dmg：先做一个可写的空白镜像，挂载后放入内容、写好窗口布局；卸载后压到最小，
     // 再转成压缩的只读镜像。窗口布局里的背景图要按挂载着的卷上的文件编号来指，所以不能事先像
@@ -240,7 +389,7 @@ pub fn dmg(signed: Option<&Path>, output: Option<&Path>) -> Result<(), String> {
     // 留出余量放背景图、卷图标和文件系统自身的开销，空着的部分压缩后几乎不占空间。
     let megabytes = dir_size(&app).map_err(io)? / 1_048_576 + 16;
     run(Command::new("hdiutil")
-        .args(["create", "-quiet", "-fs", "HFS+", "-volname", APP_NAME])
+        .args(["create", "-quiet", "-fs", "HFS+", "-volname", profile.app_name])
         .args(["-size", &format!("{megabytes}m")])
         .arg(&writable))?;
     // 挂到自己的目录上，不进 `/Volumes`：不和已经打开的 winc 镜像重名，也不出现在系统的卷列表中。
@@ -261,7 +410,7 @@ pub fn dmg(signed: Option<&Path>, output: Option<&Path>) -> Result<(), String> {
     // 只在 macOS 上执行到这里（其他平台已在前面返回）；条件编译是为了在不支持这些工具的系统上
     // xtask 仍能编译通过。
     #[cfg(unix)]
-    let filled = fill_volume(&volume, &app, &background, &icon);
+    let filled = fill_volume(profile, &volume, &app, &background, &icon);
     #[cfg(not(unix))]
     let filled: Result<(), String> = {
         let _ = (&background, &icon);
@@ -275,7 +424,7 @@ pub fn dmg(signed: Option<&Path>, output: Option<&Path>) -> Result<(), String> {
         .arg(&writable))?;
 
     let image = output.map_or_else(
-        || release.join(format!("winc-{version}-{arch}.dmg")),
+        || release.join(format!("{}-{version}-{arch}.dmg", profile.artifact_stem)),
         Path::to_path_buf,
     );
     if let Some(parent) = image.parent() {
@@ -327,12 +476,20 @@ fn bundle_value(app: &Path, key: &str) -> Result<String, String> {
 ///
 /// 复制、写文件、`ditto` 等失败时返回原因。
 #[cfg(unix)]
-fn fill_volume(volume: &Path, app: &Path, background: &Path, icon: &Path) -> Result<(), String> {
+fn fill_volume(
+    profile: &BundleProfile,
+    volume: &Path,
+    app: &Path,
+    background: &Path,
+    icon: &Path,
+) -> Result<(), String> {
     use finder::{Plist, Record, Value};
 
     let io = |e: std::io::Error| e.to_string();
     // `ditto` 原样保留签名和扩展属性。
-    run(Command::new("ditto").arg(app).arg(volume.join("winc.app")))?;
+    run(Command::new("ditto")
+        .arg(app)
+        .arg(volume.join(profile.app_bundle_name)))?;
     std::os::unix::fs::symlink("/Applications", volume.join("Applications")).map_err(io)?;
     let hidden = volume.join(".background");
     std::fs::create_dir(&hidden).map_err(io)?;
@@ -342,10 +499,10 @@ fn fill_volume(volume: &Path, app: &Path, background: &Path, icon: &Path) -> Res
     let volume_icon = volume.join(".VolumeIcon.icns");
     std::fs::copy(icon, &volume_icon).map_err(io)?;
     // 卷根目录的 `.metadata_never_index` 使聚焦（Spotlight）不为挂载后的卷建立索引，卷中的
-    // winc.app 不会经由索引登记为应用，「打开方式」等列表中不出现安装包内的副本。
+    // 应用不会经由索引登记为应用，「打开方式」等列表中不出现安装包内的副本。
     let never_index = volume.join(".metadata_never_index");
     std::fs::write(&never_index, b"").map_err(io)?;
-    // 不给 winc.app 设「隐藏扩展名」：该标志存在包根目录的文件信息里，装到「应用程序」以后
+    // 不给应用设「隐藏扩展名」：该标志存在包根目录的文件信息里，装到「应用程序」以后
     // `codesign --verify --strict` 会把这个标志当成多余的附加数据而判定签名无效。
     set_finder_flags(volume, HAS_CUSTOM_ICON)?;
     // 打开「显示隐藏文件」后仍不显示 `.background`、`.VolumeIcon.icns` 和
@@ -356,8 +513,8 @@ fn fill_volume(volume: &Path, app: &Path, background: &Path, icon: &Path) -> Res
         .arg(&volume_icon)
         .arg(&never_index))?;
 
-    let mount_point = format!("/Volumes/{APP_NAME}");
-    let alias = finder::alias(volume, APP_NAME, &mount_point, &picture).map_err(io)?;
+    let mount_point = format!("/Volumes/{}", profile.app_name);
+    let alias = finder::alias(volume, profile.app_name, &mount_point, &picture).map_err(io)?;
     let (x, y) = WINDOW_AT;
     let (w, h) = (WINDOW.0, WINDOW.1 + TITLE_BAR);
     // 窗口只留内容区：没有工具栏、边栏、路径栏、状态栏、标签栏。
@@ -404,7 +561,7 @@ fn fill_volume(volume: &Path, app: &Path, background: &Path, icon: &Path) -> Res
         // 用图标视图打开。
         root(b"vstl", Value::Type(*b"icnv")),
         root(b"vSrn", Value::Long(1)),
-        Record::icon_at("winc.app", APP_AT),
+        Record::icon_at(profile.app_bundle_name, APP_AT),
         Record::icon_at("Applications", APPLICATIONS_AT),
     ])?;
     std::fs::write(volume.join(".DS_Store"), store).map_err(io)?;
@@ -581,7 +738,7 @@ const ICON_SIZES: [(u32, u32); 10] = [
     (512, 2),
 ];
 
-/// 把 `ICON_SOURCE` 渲染成各个尺寸的 PNG，用 `iconutil` 合成 `.icns` 写到 `output`。
+/// 把 `profile.icon_source` 渲染成各个尺寸的 PNG，用 `iconutil` 合成 `.icns` 写到 `output`。
 ///
 /// 每个尺寸都从矢量图直接渲染，不从大图缩小，小尺寸的边缘更清晰。中间文件放在 `work` 下的
 /// `.iconset` 目录里，完成后删除。
@@ -589,16 +746,16 @@ const ICON_SIZES: [(u32, u32); 10] = [
 /// # Errors
 ///
 /// 读不到或解析不了 SVG、写文件失败、`iconutil` 失败时返回原因。
-fn app_icon(work: &Path, output: &Path) -> Result<(), String> {
-    let picture = load_svg(ICON_SOURCE)?;
-    write_icns(work, ICON_NAME, output, |pixels| {
-        macos_icon(&picture, pixels)
+fn app_icon_for(profile: &BundleProfile, work: &Path, output: &Path) -> Result<(), String> {
+    let picture = load_svg(profile.icon_source)?;
+    write_icns(work, profile.icon_name, output, |pixels| {
+        macos_icon_with_tile(&picture, pixels, profile.icon_tile)
     })
 }
 
-/// 用 Xcode 的 `actool` 将 [`ICON_COMPOSER_SOURCE`] 编译成 `Assets.car` 写到 `output`，供 macOS
+/// 用 Xcode 的 `actool` 将 `composer_source` 编译成 `Assets.car` 写到 `output`，供 macOS
 /// 26 及以上版本按默认、深色、透明和着色外观绘制 Liquid Glass 图标；旧版 macOS 仍回退到
-/// [`app_icon`] 生成的 `.icns`。
+/// [`app_icon_for`] 生成的 `.icns`。
 ///
 /// 机器上未安装支持 `.icon` 的 `actool`（例如只装了命令行工具或旧版 Xcode）时跳过并返回
 /// `Ok(false)`，不阻塞本地打包。
@@ -606,9 +763,9 @@ fn app_icon(work: &Path, output: &Path) -> Result<(), String> {
 /// # Errors
 ///
 /// 创建临时目录或复制生成的 `Assets.car` 失败时返回原因。
-fn app_icon_assets(work: &Path, output: &Path) -> Result<bool, String> {
+fn app_icon_assets_from(composer_source: &str, work: &Path, output: &Path) -> Result<bool, String> {
     let io = |e: std::io::Error| e.to_string();
-    let source = root().join(ICON_COMPOSER_SOURCE);
+    let source = root().join(composer_source);
     if !source.is_dir() {
         return Ok(false);
     }
@@ -713,11 +870,20 @@ fn write_icns(
 ///
 /// 整个图标按 [`MACOS_ICON_TILE`] 与 [`ICON_TILE`] 之比缩小后居中放在透明画布上，底板因此位于
 /// 模板规定的位置。
+#[allow(dead_code)]
 pub(crate) fn macos_icon(
     picture: &winc_preview::image::Picture,
     size: u32,
 ) -> winc_preview::image::Pixels {
-    let inner = ((size as f32) * MACOS_ICON_TILE / ICON_TILE).round() as u32;
+    macos_icon_with_tile(picture, size, ICON_TILE)
+}
+
+fn macos_icon_with_tile(
+    picture: &winc_preview::image::Picture,
+    size: u32,
+    tile: f32,
+) -> winc_preview::image::Pixels {
+    let inner = ((size as f32) * MACOS_ICON_TILE / tile).round() as u32;
     let art = picture.render(inner, inner);
     let offset = (size - inner) / 2;
     let row = 4 * size as usize;
@@ -750,17 +916,20 @@ fn write_png(path: &Path, pixels: &winc_preview::image::Pixels) -> Result<(), St
 const SERVICE_TITLE: &str = "Open in Winc";
 
 /// 写入各语言的服务名（`<语言>.lproj/ServicesMenu.strings`），系统按用户的首选语言显示。
-fn write_services_menu(resources: &Path) -> Result<(), String> {
+fn write_services_menu_for(profile: &BundleProfile, resources: &Path) -> Result<(), String> {
     for (language, title) in [
-        ("en", SERVICE_TITLE),
-        ("zh-Hans", "在 Winc 中打开"),
-        ("zh-Hant", "在 Winc 中開啟"),
+        ("en", profile.service_title),
+        ("zh-Hans", profile.service_title_zh_hans),
+        ("zh-Hant", profile.service_title_zh_hant),
     ] {
         let dir = resources.join(format!("{language}.lproj"));
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}：{e}", dir.display()))?;
         let file = dir.join("ServicesMenu.strings");
-        std::fs::write(&file, format!("\"{SERVICE_TITLE}\" = \"{title}\";\n"))
-            .map_err(|e| format!("{}：{e}", file.display()))?;
+        std::fs::write(
+            &file,
+            format!("\"{}\" = \"{title}\";\n", profile.service_title),
+        )
+        .map_err(|e| format!("{}：{e}", file.display()))?;
     }
     Ok(())
 }
@@ -1103,7 +1272,7 @@ fn exported_types() -> String {
 ///
 /// 文本的系统类型除 `public.text` 外还列出常见的文本子类型，以及不遵从 `public.text` 的属性
 /// 列表和日志，使访达的「全部更改」和 `duti` 能把 Winc 设为这些类型的默认打开方式。
-fn document_types() -> String {
+fn document_types_for(profile: &BundleProfile) -> String {
     let text = [
         "public.plain-text",
         "public.text",
@@ -1124,23 +1293,31 @@ fn document_types() -> String {
     ];
     let documents = ["com.adobe.pdf", "org.idpf.epub-container"];
     let types = "LSItemContentTypes";
-    [
+    let ext_rank = if profile.alternate_doc_types_only {
+        "Alternate"
+    } else {
+        "Default"
+    };
+    let mut entries = vec![
         document_type("Text Document", "Editor", "Alternate", types, &text),
         document_type(
             "Text Document",
             "Editor",
-            "Default",
+            ext_rank,
             "CFBundleTypeExtensions",
             TEXT_EXTENSIONS,
         ),
         document_type("Document", "Viewer", "Alternate", types, &documents),
         document_type("Document", "Editor", "Alternate", types, &["public.data"]),
         document_type("Folder", "Editor", "Alternate", types, &["public.folder"]),
-        document_type("Winc Project", "Editor", "Owner", types, &[PROJECT_TYPE]).icon(PROJECT_ICON),
-    ]
-    .iter()
-    .map(DocumentType::plist)
-    .collect()
+    ];
+    if profile.include_project_export {
+        entries.push(
+            document_type("Winc Project", "Editor", "Owner", types, &[PROJECT_TYPE])
+                .icon(PROJECT_ICON),
+        );
+    }
+    entries.iter().map(DocumentType::plist).collect()
 }
 
 /// `CFBundleDocumentTypes` 中的一项：`key` 是 `values` 的写法（系统类型或扩展名），`rank` 是
@@ -1206,20 +1383,56 @@ fn document_type<'a>(
 /// `NSServices` 声明一项服务「在 Winc 中打开」（见 [`SERVICE_TITLE`]），只针对文本文件
 /// （`public.text`）和文件夹，由应用委托处理，声明了 `NSRequiredContext`，安装后即启用；不安装
 /// 扩展，也不修改任何文件类型的默认打开方式。
-fn info_plist(
+fn info_plist_for(
+    profile: &BundleProfile,
     version: &str,
     updates: &sparkle::UpdateConfig,
     arch: &str,
     has_icon_catalog: bool,
 ) -> String {
     let icon_name = if has_icon_catalog {
-        format!("\n\t<key>CFBundleIconName</key>\n\t<string>{ICON_NAME}</string>")
+        format!(
+            "\n\t<key>CFBundleIconName</key>\n\t<string>{}</string>",
+            profile.icon_name
+        )
     } else {
         String::new()
     };
-    let updates = updates.plist_entries(arch);
-    let types = document_types();
-    let exported = exported_types();
+    let updates = if profile.enable_updates {
+        updates.plist_entries(arch)
+    } else {
+        String::new()
+    };
+    let types = document_types_for(profile);
+    let exported_section = if profile.include_project_export {
+        let exported = exported_types();
+        format!("\t<key>UTExportedTypeDeclarations</key>\n\t<array>\n{exported}\t</array>\n")
+    } else {
+        String::new()
+    };
+    let url_types_section = if profile.include_winc_url_scheme {
+        format!(
+            "\t<key>CFBundleURLTypes</key>\n\
+             \t<array>\n\
+             \t\t<dict>\n\
+             \t\t\t<key>CFBundleURLName</key>\n\
+             \t\t\t<string>{}</string>\n\
+             \t\t\t<key>CFBundleURLSchemes</key>\n\
+             \t\t\t<array>\n\
+             \t\t\t\t<string>winc</string>\n\
+             \t\t\t</array>\n\
+             \t\t</dict>\n\
+             \t</array>\n",
+            profile.bundle_id
+        )
+    } else {
+        String::new()
+    };
+    let bundle_id = profile.bundle_id;
+    let app_name = profile.app_name;
+    let executable = profile.executable;
+    let icon_file = profile.icon_name;
+    let service_title = profile.service_title;
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1228,27 +1441,13 @@ fn info_plist(
 	<key>CFBundleDocumentTypes</key>
 	<array>
 {types}	</array>
-	<key>UTExportedTypeDeclarations</key>
-	<array>
-{exported}	</array>
-	<key>CFBundleURLTypes</key>
-	<array>
-		<dict>
-			<key>CFBundleURLName</key>
-			<string>{BUNDLE_ID}</string>
-			<key>CFBundleURLSchemes</key>
-			<array>
-				<string>winc</string>
-			</array>
-		</dict>
-	</array>
-	<key>NSServices</key>
+{exported_section}{url_types_section}	<key>NSServices</key>
 	<array>
 		<dict>
 			<key>NSMenuItem</key>
 			<dict>
 				<key>default</key>
-				<string>{SERVICE_TITLE}</string>
+				<string>{service_title}</string>
 			</dict>
 			<key>NSMessage</key>
 			<string>openInWinc</string>
@@ -1272,17 +1471,17 @@ fn info_plist(
 		<string>zh-Hant</string>
 	</array>
 	<key>CFBundleDisplayName</key>
-	<string>{APP_NAME}</string>
+	<string>{app_name}</string>
 	<key>CFBundleExecutable</key>
-	<string>{APP_EXECUTABLE}</string>
+	<string>{executable}</string>
 	<key>CFBundleIconFile</key>
-	<string>{ICON_NAME}</string>{icon_name}
+	<string>{icon_file}</string>{icon_name}
 	<key>CFBundleIdentifier</key>
-	<string>{BUNDLE_ID}</string>
+	<string>{bundle_id}</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>{APP_NAME}</string>
+	<string>{app_name}</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -1303,4 +1502,104 @@ fn info_plist(
 </plist>
 "#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn winc_profile_preserves_official_info_plist() {
+        let updates = sparkle::UpdateConfig::default();
+        let plist = info_plist_for(&WINC_PROFILE, "1.2.3", &updates, "arm64", true);
+        assert!(plist.contains("<string>com.deeix.winc</string>"));
+        assert!(plist.contains("<key>CFBundleDisplayName</key>\n\t<string>Winc</string>"));
+        assert!(plist.contains("<key>CFBundleExecutable</key>\n\t<string>winc-ade</string>"));
+        assert!(plist.contains("<key>CFBundleIconFile</key>\n\t<string>winc</string>"));
+        assert!(plist.contains("<key>CFBundleIconName</key>\n\t<string>winc</string>"));
+        assert!(plist.contains("<string>winc</string>\n\t\t\t</array>"));
+        assert!(plist.contains("<key>UTExportedTypeDeclarations</key>"));
+        assert!(plist.contains("<string>Owner</string>"));
+        assert!(plist.contains("<string>Default</string>"));
+        assert!(plist.contains("<string>Open in Winc</string>"));
+    }
+
+    #[test]
+    fn krabo_trial_profile_isolates_bundle_identity_and_associations() {
+        let updates = sparkle::UpdateConfig {
+            channels: vec![("stable".into(), "https://example.invalid/feed".into())],
+            public_key: "dummy-key".into(),
+        };
+        let plist = info_plist_for(&KRABO_TRIAL_PROFILE, "1.2.3", &updates, "arm64", false);
+        assert!(plist.contains("<string>com.deeix.krabo.trial</string>"));
+        assert!(plist.contains("<key>CFBundleDisplayName</key>\n\t<string>Krabo</string>"));
+        assert!(plist.contains("<key>CFBundleName</key>\n\t<string>Krabo</string>"));
+        assert!(plist.contains("<key>CFBundleExecutable</key>\n\t<string>krabo</string>"));
+        assert!(plist.contains("<key>CFBundleIconFile</key>\n\t<string>krabo</string>"));
+        assert!(!plist.contains("<key>CFBundleIconName</key>"));
+        assert!(!plist.contains("<key>CFBundleURLTypes</key>"));
+        assert!(!plist.contains("<key>UTExportedTypeDeclarations</key>"));
+        assert!(!plist.contains("com.deeix.winc"));
+        assert!(!plist.contains("<string>Owner</string>"));
+        assert!(!plist.contains("<string>Default</string>"));
+        assert!(!plist.contains("SUFeedURL"));
+        assert!(!plist.contains("SUPublicEDKey"));
+        assert!(plist.contains("<string>Open in Krabo</string>"));
+        assert!(plist.contains("<string>openInWinc</string>"));
+        assert_ne!(WINC_PROFILE.bundle_dir_name, KRABO_TRIAL_PROFILE.bundle_dir_name);
+        assert_ne!(WINC_PROFILE.app_bundle_name, KRABO_TRIAL_PROFILE.app_bundle_name);
+        assert_ne!(WINC_PROFILE.bundle_id, KRABO_TRIAL_PROFILE.bundle_id);
+        assert_ne!(WINC_PROFILE.executable, KRABO_TRIAL_PROFILE.executable);
+    }
+
+    #[test]
+    fn krabo_svg_renders_with_macos_template_margins() {
+        let picture = load_svg(KRABO_TRIAL_PROFILE.icon_source).expect("Krabo SVG should parse");
+        for (size, scale) in ICON_SIZES {
+            let pixels = size * scale;
+            let rendered = macos_icon_with_tile(&picture, pixels, KRABO_TRIAL_PROFILE.icon_tile);
+            assert_eq!(rendered.width, pixels);
+            assert_eq!(rendered.height, pixels);
+            // Outer corners must be transparent per macOS icon template.
+            assert_eq!(rendered.rgba[3], 0, "top-left corner alpha at {pixels}px");
+            let bottom_right = ((pixels * pixels - 1) * 4 + 3) as usize;
+            assert_eq!(
+                rendered.rgba[bottom_right], 0,
+                "bottom-right corner alpha at {pixels}px"
+            );
+            // Center must be opaque coral tile background between the two capsule eyes.
+            let mid = ((pixels / 2) * pixels + (pixels / 2)) as usize * 4;
+            assert_eq!(rendered.rgba[mid + 3], 255, "center alpha at {pixels}px");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn krabo_info_plist_passes_plutil_lint() {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let updates = sparkle::UpdateConfig::default();
+        let plist = info_plist_for(&KRABO_TRIAL_PROFILE, "1.2.3", &updates, "arm64", false);
+        let mut child = Command::new("plutil")
+            .args(["-lint", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn plutil");
+        child
+            .stdin
+            .as_mut()
+            .expect("plutil stdin")
+            .write_all(plist.as_bytes())
+            .expect("write plist");
+        let output = child.wait_with_output().expect("wait plutil");
+        assert!(
+            output.status.success(),
+            "plutil failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

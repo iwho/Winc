@@ -1,0 +1,32 @@
+<svg
+  xmlns="http://www.w3.org/2000/svg"
+  width="1024"
+  height="1024"
+  viewBox="0 0 1024 1024"
+  fill="none"
+>
+  <title>Krabo App Logo</title>
+
+  <!-- Rounded coral tile (920×920 centered on 1024×1024; macOS icon scaling fits 824×824 template) -->
+  <rect
+    x="52"
+    y="52"
+    width="920"
+    height="920"
+    rx="221"
+    fill="#FD5541"
+  />
+
+  <!-- Left and right rounded angle brackets -->
+  <path
+    d="M 328 388 L 181 512 L 328 636 M 696 388 L 843 512 L 696 636"
+    stroke="#060D30"
+    stroke-width="101"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Two vertical capsule eyes -->
+  <rect x="400.5" y="437.5" width="80" height="149" rx="40" fill="#060D30"/>
+  <rect x="543.5" y="437.5" width="80" height="149" rx="40" fill="#060D30"/>
+</svg>
