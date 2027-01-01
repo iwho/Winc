@@ -1,0 +1,18 @@
+crates/winc-i18n/locales/en-US/settings.ftl
+  h_3731d806487ea6 61
+crates/winc-i18n/locales/zh-CN/settings.ftl
+  h_3731d806487ea6 61
+crates/winc-layout/src/settings/pages.rs
+  h_3731d806487ea6 536-544
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "9282758ab8a9f83e439bb9d304b2dc22903162da",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
