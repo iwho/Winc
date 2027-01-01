@@ -137,9 +137,18 @@ pub fn about_value_for(brand: AboutBrand, setting: Setting) -> Option<String> {
             AboutBrand::Winc => env!("CARGO_PKG_REPOSITORY"),
             AboutBrand::Krabo => KRABO_REPOSITORY_URL,
         },
-        Setting::Community => COMMUNITY_URL,
-        Setting::Discord => DISCORD_URL,
-        Setting::Sponsor => SPONSOR_URL,
+        Setting::Community => match brand {
+            AboutBrand::Winc => COMMUNITY_URL,
+            AboutBrand::Krabo => return None,
+        },
+        Setting::Discord => match brand {
+            AboutBrand::Winc => DISCORD_URL,
+            AboutBrand::Krabo => return None,
+        },
+        Setting::Sponsor => match brand {
+            AboutBrand::Winc => SPONSOR_URL,
+            AboutBrand::Krabo => return None,
+        },
         Setting::License => env!("CARGO_PKG_LICENSE"),
         _ => return None,
     };
@@ -165,9 +174,18 @@ pub fn about_link_for(brand: AboutBrand, setting: Setting) -> Option<String> {
             AboutBrand::Krabo => KRABO_REPOSITORY_URL.to_owned(),
         },
         Setting::Repository => repository.to_owned(),
-        Setting::Community => COMMUNITY_URL.to_owned(),
-        Setting::Discord => DISCORD_URL.to_owned(),
-        Setting::Sponsor => SPONSOR_URL.to_owned(),
+        Setting::Community => match brand {
+            AboutBrand::Winc => COMMUNITY_URL.to_owned(),
+            AboutBrand::Krabo => return None,
+        },
+        Setting::Discord => match brand {
+            AboutBrand::Winc => DISCORD_URL.to_owned(),
+            AboutBrand::Krabo => return None,
+        },
+        Setting::Sponsor => match brand {
+            AboutBrand::Winc => SPONSOR_URL.to_owned(),
+            AboutBrand::Krabo => return None,
+        },
         Setting::License => format!("{repository}/blob/HEAD/LICENSE"),
         _ => return None,
     })
@@ -253,18 +271,12 @@ mod tests {
             about_value_for(AboutBrand::Krabo, Setting::License).as_deref(),
             Some(env!("CARGO_PKG_LICENSE"))
         );
-        assert_eq!(
-            about_link_for(AboutBrand::Krabo, Setting::Community),
-            about_link(Setting::Community)
-        );
-        assert_eq!(
-            about_link_for(AboutBrand::Krabo, Setting::Discord),
-            about_link(Setting::Discord)
-        );
-        assert_eq!(
-            about_link_for(AboutBrand::Krabo, Setting::Sponsor),
-            about_link(Setting::Sponsor)
-        );
+        assert_eq!(about_link_for(AboutBrand::Krabo, Setting::Community), None);
+        assert_eq!(about_link_for(AboutBrand::Krabo, Setting::Discord), None);
+        assert_eq!(about_link_for(AboutBrand::Krabo, Setting::Sponsor), None);
+        assert_eq!(about_value_for(AboutBrand::Krabo, Setting::Community), None);
+        assert_eq!(about_value_for(AboutBrand::Krabo, Setting::Discord), None);
+        assert_eq!(about_value_for(AboutBrand::Krabo, Setting::Sponsor), None);
     }
 
     #[test]

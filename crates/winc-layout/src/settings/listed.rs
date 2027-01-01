@@ -78,6 +78,8 @@ pub struct Listed {
     pub host_env: Vec<&'static str>,
     /// 已信任的 Git 仓库列表：（目录名，完整路径），用于 Git 设置页撤销单个或清除全部。
     pub git_trusted_repos: Vec<(String, String)>,
+    /// 「关于」页使用的产品品牌（决定是否隐藏上游社区/赞助链接）。
+    pub brand: crate::AboutBrand,
 }
 
 /// 设置项和组标题只保存 `&'static str`，[`kept`] 交出的文字记在这里，同一文字只保留一份。

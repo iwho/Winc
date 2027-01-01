@@ -461,6 +461,7 @@ pub fn run_with_shell(options: Option<shell::ShellOptions>, factory: Option<shel
     let mut app = App::new(editor, proxy.clone(), bench, config, fonts, themes);
     app.shell_title = shell_title;
     app.brand = app_brand;
+    app.settings.listed.brand = app.about_brand();
     app.shell_skip_classic_restore = skip_classic_restore;
     if let (Some(factory), Some(proxy)) = (factory, proxy.clone()) {
         app.shell = Some(factory(shell::ShellWake::new(proxy)));

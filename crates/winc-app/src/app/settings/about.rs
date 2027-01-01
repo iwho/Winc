@@ -271,9 +271,18 @@ mod tests {
             .unwrap();
 
         app.brand = AboutBrand::Krabo;
+        app.open_settings_local(crate::winc::SettingsTarget::Page(
+            winc_layout::SettingsPage::About,
+        ));
+        let krabo_layout = app.settings_layout();
         let krabo_area = app
-            .settings_value_area(&layout, Setting::Repository)
+            .settings_value_area(&krabo_layout, Setting::Repository)
             .unwrap();
+        assert!(krabo_layout.row(Setting::Community).is_none());
+        assert!(krabo_layout.row(Setting::Discord).is_none());
+        assert!(krabo_layout.row(Setting::Sponsor).is_none());
+        assert!(krabo_layout.row(Setting::License).is_some());
+        assert!(layout.row(Setting::Community).is_some());
         assert!(classic_area.w > 0.0 && krabo_area.w > 0.0);
         // `DEEIX-AI/Winc` 与 `iwho/krabo` 宽度不同，点击热区必须跟随品牌文本计算。
         assert_ne!(classic_area, krabo_area);

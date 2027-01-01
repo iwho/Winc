@@ -17,7 +17,7 @@ pub(crate) const APP_PACKAGE: &str = "winc-ade";
 /// 正式本地与试用 Krabo 的主程序文件名。
 const KRABO_EXECUTABLE: &str = "krabo";
 
-/// 打包配置：正式本地 `Krabo` 与独立 `Krabo` 试用共用同一套打包流程。
+/// 打包配置：Krabo 正式应用与 DMG 共用同一套打包流程。
 #[derive(Clone, Copy)]
 struct BundleProfile {
     /// `.app` 包名（`Krabo.app`）。
@@ -68,44 +68,16 @@ const KRABO_PROFILE: BundleProfile = BundleProfile {
     artifact_stem: "Krabo",
 };
 
-/// 独立 Krabo 试用包配置。
-const KRABO_TRIAL_PROFILE: BundleProfile = BundleProfile {
-    app_bundle_name: "Krabo.app",
-    bundle_id: "com.deeix.krabo.trial",
-    app_name: "Krabo",
-    source_binary: KRABO_EXECUTABLE,
-    executable: KRABO_EXECUTABLE,
-    icon_source: "xtask/assets/krabo/icon.svg",
-    icon_name: "krabo",
-    icon_tile: ICON_TILE,
-    service_title: "Open in Krabo",
-    service_title_zh_hans: "在 Krabo 中打开",
-    service_title_zh_hant: "在 Krabo 中開啟",
-    bundle_dir_name: "bundle-krabo",
-    dmg_dir_name: None,
-    artifact_stem: "krabo",
-};
-
 /// 构建 release，组成临时签名（ad-hoc）的正式本地 `target/release/bundle-krabo-app/Krabo.app`，
 /// 返回路径和版本号。
 ///
-/// 不覆盖独立试用 `bundle-krabo/Krabo.app`；不携带 Sparkle 与更新源配置。
+/// 不携带 Sparkle 与更新源配置。
 ///
 /// # Errors
 ///
 /// 不在 macOS 上、目标不认识、构建或签名失败时返回原因。
 pub fn app(target: Option<&str>, prebuilt: bool) -> Result<(PathBuf, String), String> {
     app_with_profile(&KRABO_PROFILE, target, prebuilt)
-}
-
-/// 复用 `krabo` / `winc-pty` 构建产物，组成独立签名的
-/// `target/release/bundle-krabo/Krabo.app`（不覆盖已有 `bundle-krabo-app/Krabo.app`）。
-///
-/// # Errors
-///
-/// 不在 macOS 上、目标不认识、构建或签名失败时返回原因。
-pub fn krabo_app(target: Option<&str>, prebuilt: bool) -> Result<(PathBuf, String), String> {
-    app_with_profile(&KRABO_TRIAL_PROFILE, target, prebuilt)
 }
 
 /// 将 Krabo 矢量图标渲染为 macOS 全尺寸 `.icns` 写到 `output`。
@@ -123,7 +95,7 @@ pub fn krabo_icon(output: &Path) -> Result<(), String> {
     let work = std::env::temp_dir().join(format!("krabo-icon-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
-    let result = app_icon_for(&KRABO_TRIAL_PROFILE, &work, output);
+    let result = app_icon_for(&KRABO_PROFILE, &work, output);
     let _ = std::fs::remove_dir_all(&work);
     result
 }
@@ -286,22 +258,13 @@ const APP_AT: (u32, u32) = (160, 186);
 const APPLICATIONS_AT: (u32, u32) = (480, 186);
 /// 构建 release 版正式本地 `Krabo.app` 和 `bundle-krabo-dmg/Krabo-<version>-<arch>.dmg`。
 ///
-/// 签名是本机临时签名（ad-hoc），不携带 Sparkle 与更新源配置，不覆盖独立试用包。
+/// 签名是本机临时签名（ad-hoc），不携带 Sparkle 与更新源配置。
 ///
 /// # Errors
 ///
 /// 构建失败、`signed` 的签名无效、打包用的系统工具执行失败时返回错误描述。
 pub fn dmg(signed: Option<&Path>, output: Option<&Path>) -> Result<(), String> {
     dmg_with_profile(&KRABO_PROFILE, signed, output)
-}
-
-/// 构建独立试用版 `Krabo.app` 和 `krabo-<version>-<arch>.dmg`。
-///
-/// # Errors
-///
-/// 构建失败、`signed` 的签名无效、打包用的系统工具执行失败时返回错误描述。
-pub fn krabo_dmg(signed: Option<&Path>, output: Option<&Path>) -> Result<(), String> {
-    dmg_with_profile(&KRABO_TRIAL_PROFILE, signed, output)
 }
 
 fn default_dmg_path(profile: &BundleProfile, release: &Path, version: &str, arch: &str) -> PathBuf {
@@ -1300,56 +1263,21 @@ mod tests {
         assert!(plist.contains("<string>openInWinc</string>"));
         assert_eq!(KRABO_PROFILE.source_binary, "krabo");
         assert_eq!(KRABO_PROFILE.executable, "krabo");
-        assert_eq!(KRABO_PROFILE.icon_source, KRABO_TRIAL_PROFILE.icon_source);
-        assert_eq!(KRABO_TRIAL_PROFILE.source_binary, "krabo");
-        assert_eq!(KRABO_TRIAL_PROFILE.executable, "krabo");
 
         let release = Path::new("target/release");
-        let trial_dmg = default_dmg_path(&KRABO_TRIAL_PROFILE, release, "1.2.3", "arm64");
         let krabo_dmg = default_dmg_path(&KRABO_PROFILE, release, "1.2.3", "arm64");
-        assert_eq!(trial_dmg, release.join("krabo-1.2.3-arm64.dmg"));
         assert_eq!(
             krabo_dmg,
             release.join("bundle-krabo-dmg/Krabo-1.2.3-arm64.dmg")
         );
-        // Case-insensitive APFS safety: no two profiles collide even after lowercasing.
-        assert_ne!(
-            trial_dmg.to_string_lossy().to_ascii_lowercase(),
-            krabo_dmg.to_string_lossy().to_ascii_lowercase()
-        );
-        assert_ne!(
-            KRABO_TRIAL_PROFILE.bundle_dir_name.to_ascii_lowercase(),
-            KRABO_PROFILE.bundle_dir_name.to_ascii_lowercase()
-        );
-        assert_ne!(KRABO_PROFILE.bundle_id, KRABO_TRIAL_PROFILE.bundle_id);
-    }
-
-    #[test]
-    fn krabo_trial_profile_isolates_bundle_identity_and_associations() {
-        let plist = info_plist_for(&KRABO_TRIAL_PROFILE, "1.2.3");
-        assert!(plist.contains("<string>com.deeix.krabo.trial</string>"));
-        assert!(plist.contains("<key>CFBundleDisplayName</key>\n\t<string>Krabo</string>"));
-        assert!(plist.contains("<key>CFBundleName</key>\n\t<string>Krabo</string>"));
-        assert!(plist.contains("<key>CFBundleExecutable</key>\n\t<string>krabo</string>"));
-        assert!(plist.contains("<key>CFBundleIconFile</key>\n\t<string>krabo</string>"));
-        assert!(!plist.contains("<key>CFBundleIconName</key>"));
-        assert!(!plist.contains("<key>CFBundleURLTypes</key>"));
-        assert!(!plist.contains("<key>UTExportedTypeDeclarations</key>"));
-        assert!(!plist.contains("com.deeix.winc"));
-        assert!(!plist.contains("<string>Owner</string>"));
-        assert!(!plist.contains("<string>Default</string>"));
-        assert!(!plist.contains("SUFeedURL"));
-        assert!(!plist.contains("SUPublicEDKey"));
-        assert!(plist.contains("<string>Open in Krabo</string>"));
-        assert!(plist.contains("<string>openInWinc</string>"));
     }
 
     #[test]
     fn krabo_svg_renders_with_macos_template_margins() {
-        let picture = load_svg(KRABO_TRIAL_PROFILE.icon_source).expect("Krabo SVG should parse");
+        let picture = load_svg(KRABO_PROFILE.icon_source).expect("Krabo SVG should parse");
         for (size, scale) in ICON_SIZES {
             let pixels = size * scale;
-            let rendered = macos_icon_with_tile(&picture, pixels, KRABO_TRIAL_PROFILE.icon_tile);
+            let rendered = macos_icon_with_tile(&picture, pixels, KRABO_PROFILE.icon_tile);
             assert_eq!(rendered.width, pixels);
             assert_eq!(rendered.height, pixels);
             // Outer corners must be transparent per macOS icon template.
@@ -1371,29 +1299,27 @@ mod tests {
         use std::io::Write;
         use std::process::Stdio;
 
-        for profile in [&KRABO_PROFILE, &KRABO_TRIAL_PROFILE] {
-            let plist = info_plist_for(profile, "1.2.3");
-            let mut child = Command::new("plutil")
-                .args(["-lint", "-"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("spawn plutil");
-            child
-                .stdin
-                .as_mut()
-                .expect("plutil stdin")
-                .write_all(plist.as_bytes())
-                .expect("write plist");
-            let output = child.wait_with_output().expect("wait plutil");
-            assert!(
-                output.status.success(),
-                "plutil failed for {}: {}{}",
-                profile.bundle_id,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
+        let plist = info_plist_for(&KRABO_PROFILE, "1.2.3");
+        let mut child = Command::new("plutil")
+            .args(["-lint", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn plutil");
+        child
+            .stdin
+            .as_mut()
+            .expect("plutil stdin")
+            .write_all(plist.as_bytes())
+            .expect("write plist");
+        let output = child.wait_with_output().expect("wait plutil");
+        assert!(
+            output.status.success(),
+            "plutil failed for {}: {}{}",
+            KRABO_PROFILE.bundle_id,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

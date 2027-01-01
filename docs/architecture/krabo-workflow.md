@@ -17,11 +17,11 @@ Bot 派工和上游同步流程。
 
 ## Bot 派工与合入
 
-- 通过 `winc-ade dispatch` 或 `winc-aded dispatch` 派工时，**必须显式传入 `--base main`**，避免未传时默认从主仓当前 `HEAD` 切分支或缺失交付目标分支。
+- 通过 `krabo dispatch` 或 `winc-aded dispatch` 派工时，**必须显式传入 `--base main`**，避免未传时默认从主仓当前 `HEAD` 切分支或缺失交付目标分支。
 - 示例：
 
   ```bash
-  winc-ade dispatch \
+  krabo dispatch \
     --repo <repo-path> \
     --branch feature/<topic> \
     --base main \
@@ -36,8 +36,10 @@ Bot 派工和上游同步流程。
 
 1. 拉取上游引用：`git fetch upstream`。
 2. 从 `main` 切出 `upstream/<日期或版本>` 分支（例如 `upstream/2026-12-10`），在该分支合并上游变更并解决冲突。
-3. 执行相应检查与审查，确认不破坏 Krabo 品牌隔离、打包配置和上游保护守卫。
+3. 执行 [`scripts/check-upstream-sync.sh`](../../scripts/check-upstream-sync.sh) 与相应检查和审查，确认不破坏 Krabo 品牌隔离、打包配置、代理链路、ADE/Agent 钩子和上游保护守卫。
 4. 经审查通过后再合回 `main`，禁止将未审查的上游提交直接推入 `main`。
+
+完整防丢失方案、高危冲突区域、不变量清单和回归门禁见 [`docs/architecture/upstream-sync.md`](upstream-sync.md)。
 
 ## CI 与上游保护
 

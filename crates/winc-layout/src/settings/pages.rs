@@ -653,25 +653,21 @@ impl SettingsPage {
                 ]
             }
             SettingsPage::Keys => Vec::new(),
-            SettingsPage::About => vec![
-                plain(vec![S::Version]),
-                group(
-                    t!("settings-group-updates"),
-                    vec![S::CheckUpdates, S::Updates],
-                ),
-                group(
-                    t!("settings-group-links"),
-                    vec![
-                        S::ReleaseNotes,
-                        S::Website,
-                        S::Repository,
-                        S::Community,
-                        S::Discord,
-                        S::Sponsor,
-                        S::License,
-                    ],
-                ),
-            ],
+            SettingsPage::About => {
+                let mut links = vec![S::ReleaseNotes, S::Website, S::Repository];
+                if listed.brand == crate::AboutBrand::Winc {
+                    links.extend([S::Community, S::Discord, S::Sponsor]);
+                }
+                links.push(S::License);
+                vec![
+                    plain(vec![S::Version]),
+                    group(
+                        t!("settings-group-updates"),
+                        vec![S::CheckUpdates, S::Updates],
+                    ),
+                    group(t!("settings-group-links"), links),
+                ]
+            }
         }
     }
 

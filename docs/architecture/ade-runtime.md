@@ -1,4 +1,4 @@
-# Winc ADE Runtime Architecture
+# Krabo Runtime Architecture
 
 This document defines the headless runtime contract for `winc-ade-runtime`
 and its shell wiring in `winc-ade-app` (Phase 1–6).
@@ -159,7 +159,7 @@ items are intentionally deferred until a concrete daily-use need arises:
 
 ## Bot management CLI & atomic commands
 
-- Both `winc-ade bot` and `winc-aded bot` expose `list`, `get <id>`, `create`,
+- Both `krabo bot` and `winc-aded bot` expose `list`, `get <id>`, `create`,
   and `update <id>` over the existing Bearer-token loopback IPC (`run_bot_cli`).
   Output is JSON on stdout; errors exit non-zero on stderr.
 - Mutations use atomic `RuntimeCommand::CreateBot` / `UpdateBot` instead of

@@ -1,7 +1,7 @@
-# Winc ADE UI Architecture (Phase 2–6)
+# Krabo UI Architecture (Phase 2–6)
 
 This document describes the interactive desktop shell implemented in
-`winc-ade-app`, the `winc-ade` executable packaging, and the adapter/agent
+`winc-ade-app`, the `krabo` executable packaging (`crates/winc-ade`), and the adapter/agent
 extensions in `winc-app` and `winc-agent`.
 
 ## Strategy and boundary
@@ -219,7 +219,7 @@ The Bot tools integration requires these reviewed `winc-app` adapters:
   alpha rather than overriding it) only inside the active worktree), and the
   `26px` bottom status bar.
 - `crates/winc-ade/build.rs`: reuses `crates/winc/build_icon.rs` to embed
-  `crates/winc-app/assets/winc.ico` into Windows `winc-ade.exe` (while keeping
+  `xtask/assets/krabo/krabo.ico` into Windows `krabo.exe` (while keeping
   the binary name isolated from classic `winc.exe`).
 - `lib.rs`: connects pointer, real-time divider capture, scroll wheel,
   keyboard, clipboard, IME preedit/commit, folder picker callback, Bot modal and

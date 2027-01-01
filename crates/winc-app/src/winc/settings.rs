@@ -225,6 +225,7 @@ impl Winc {
             template.themes,
         );
         app.brand = brand;
+        app.settings.listed.brand = app.about_brand();
         app.window.settings_only = true;
         app.opening.parent_bounds = parent_bounds;
         app.set_lsp_settings_context(context);

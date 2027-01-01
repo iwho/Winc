@@ -378,8 +378,8 @@ pub const APP_TITLE: &str = "Krabo";
 /// Krabo 独立试用版默认窗口标题（与 [`APP_TITLE`] 一致）。
 pub const KRABO_APP_TITLE: &str = APP_TITLE;
 
-/// ADE 独立的 Windows `AppUserModelID`（保留旧标识以兼容现有系统归并）。
-pub const APP_USER_MODEL_ID: &str = "DEEIX.Winc.ADE";
+/// Krabo 独立的 Windows `AppUserModelID`。
+pub const APP_USER_MODEL_ID: &str = "dev.krabo.app";
 
 /// ADE 旧入口的单实例锁与管道前缀（保留兼容，避免与现有实例冲突）。
 pub const INSTANCE_NAME: &str = "winc-ade";

@@ -1,6 +1,6 @@
 # Bot Home 与内置记忆设计方案
 
-本文记录 Winc ADE 中以 **Bot 为一等公民**的独立控制目录（Bot Home）与纯 Rust
+本文记录 Krabo（原 Winc ADE）中以 **Bot 为一等公民**的独立控制目录（Bot Home）与纯 Rust
 内置记忆引擎实现方案，以及相对 Orca Bot 和历史 `personal-harness` 的取舍。
 
 ## 1. 为什么采用 Bot 一等公民

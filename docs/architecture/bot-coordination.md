@@ -1,6 +1,6 @@
 # Bot 与工作区会话双向联动方案
 
-本文定义 Winc ADE 中 **Bot 与工作区会话**的两种核心联动机制、安全边界以及
+本文定义 Krabo（原 Winc ADE）中 **Bot 与工作区会话**的两种核心联动机制、安全边界以及
 底层实现（对应 `crates/winc-ade-runtime/`、`crates/winc-app/` 与
 `crates/winc-ade-app/`）。
 
@@ -41,9 +41,9 @@ Worker 回合结束 / 失败
 
 ### 安全与可靠性设计（规避 Orca 已知问题）
 
-- **默认单进程内嵌 IPC（无需额外守护进程）**：`winc-ade` 启动时默认在同进程内
+- **默认单进程内嵌 IPC（无需额外守护进程）**：`krabo` 启动时默认在同进程内
   拉起回环 TCP 监听（`EmbeddedIpcHandle`）并写出 `winc-aded.json`，外部
-  `winc-ade dispatch` / `winc-aded dispatch` 可直接连入；可通过
+  `krabo dispatch` / `winc-aded dispatch` 可直接连入；可通过
   `ade-state.json` 的 `ui.ipcEnabled`、底栏 `IPC` 开关或环境变量
   `WINC_ADE_IPC=0/1` 控制启停。若设置 `WINC_ADE_DAEMON=1` 且独立 `winc-aded`
   在线，则改为接入外部守护进程（支持关窗口后继续运行）。

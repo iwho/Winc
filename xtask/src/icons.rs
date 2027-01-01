@@ -36,11 +36,48 @@ pub fn write(out: &Path) -> Result<(), String> {
         }
         images.push((size, bytes));
     }
-    // ICO 目录：6 字节文件头（保留 0、类型 1、图像数 4），之后每项 16 字节；
+    write_ico_file(&images, &out.join("winc.ico"))
+}
+
+/// 从 `xtask/assets/krabo/icon.svg` 渲染多尺寸 Windows `.ico` 文件并写到 `output`。
+///
+/// # Errors
+///
+/// 读取、解析 SVG 或写入图标失败时返回原因。
+pub fn write_krabo_ico(output: &Path) -> Result<(), String> {
+    let io = |e: std::io::Error| e.to_string();
+    let text = std::fs::read_to_string(root().join("xtask/assets/krabo/icon.svg")).map_err(io)?;
+    let picture = winc_preview::svg::load(&text, None, None)?;
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(io)?;
+    }
+    let mut images = Vec::new();
+    for size in [16u32, 32, 48, 256] {
+        let pixels = picture.render(size, size);
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, size, size);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .and_then(|mut writer| writer.write_image_data(&pixels.rgba))
+                .map_err(|e| e.to_string())?;
+        }
+        images.push((size, bytes));
+    }
+    write_ico_file(&images, output)
+}
+
+fn write_ico_file(images: &[(u32, Vec<u8>)], output: &Path) -> Result<(), String> {
+    let io = |e: std::io::Error| e.to_string();
+    // ICO 目录：6 字节文件头（保留 0、类型 1、图像数 N），之后每项 16 字节；
     // 第一项图像数据的偏移等于头长加上目录项总长。
-    let mut ico = vec![0, 0, 1, 0, 4, 0];
-    let mut offset = 6 + 16 * 4;
-    for (size, bytes) in &images {
+    let count = images.len() as u16;
+    let mut ico = vec![0, 0, 1, 0];
+    ico.extend(count.to_le_bytes());
+    let mut offset = 6 + 16 * images.len();
+    for (size, bytes) in images {
         // ICO 的宽高字段各 1 字节，用 0 表示 256 像素。
         let dimension = if *size == 256 { 0 } else { *size as u8 };
         ico.extend([dimension, dimension, 0, 0]);
@@ -53,5 +90,5 @@ pub fn write(out: &Path) -> Result<(), String> {
     for (_, bytes) in images {
         ico.extend(bytes);
     }
-    std::fs::write(out.join("winc.ico"), ico).map_err(io)
+    std::fs::write(output, ico).map_err(io)
 }
