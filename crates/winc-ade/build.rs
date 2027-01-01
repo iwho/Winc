@@ -1,4 +1,4 @@
-//! 构建脚本：复用 `winc` 的图标资源打包逻辑，把官方 Winc 图标嵌入 Windows 的 `winc-ade.exe`。
+//! 构建脚本：复用 `winc` 的图标资源打包逻辑，把图标嵌入 Windows 的 `krabo.exe` 与 `winc-ade.exe`。
 
 #[path = "../winc/build_icon.rs"]
 mod build_icon;
@@ -25,5 +25,6 @@ fn main() {
     let res = build_icon::icon_resources(&ico, ICON_GROUP).expect("解析应用图标");
     let out = Path::new(&var("OUT_DIR").expect("Cargo 总是设置 OUT_DIR")).join("winc-ade.res");
     std::fs::write(&out, res).expect("写入资源文件");
+    println!("cargo:rustc-link-arg-bin=krabo={}", out.display());
     println!("cargo:rustc-link-arg-bin=winc-ade={}", out.display());
 }
