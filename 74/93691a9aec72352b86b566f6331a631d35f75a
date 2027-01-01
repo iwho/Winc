@@ -1,0 +1,82 @@
+.github/workflows/ade-release.yml
+  h_3731d806487ea6 1,49,66,69,96,115,118,120,144,163,165,196,198,202,205,214
+README.md
+  h_3731d806487ea6 49,51,53,107,202
+README.zh-CN.md
+  h_3731d806487ea6 49,51,53,55,108,201
+crates/winc-ade-app/src/lib.rs
+  h_3731d806487ea6 3005
+crates/winc-ade-runtime/src/bot_home.rs
+  h_3731d806487ea6 494,533,568,972,977,980,1019,1023,1032,1037,1043,1045,1050,1055-1056,1059,1064-1065,1085-1088,1091,1104,1107,1110,1114,1118,1120,1123,1893
+crates/winc-ade-runtime/src/ipc.rs
+  h_3731d806487ea6 1989
+crates/winc-ade-runtime/src/quota.rs
+  h_3731d806487ea6 417
+crates/winc-ade/Cargo.toml
+  h_3731d806487ea6 3
+crates/winc-ade/build.rs
+  h_3731d806487ea6 1,26
+crates/winc-ade/src/entry.rs
+  h_3731d806487ea6 1
+crates/winc-app/src/app/agent.rs
+  h_3731d806487ea6 768,773,777,781
+crates/winc-app/src/app/lifecycle/closing.rs
+  h_3731d806487ea6 108
+crates/winc-app/src/app/lifecycle/install.rs
+  h_3731d806487ea6 26,28,31-35,43
+crates/winc-app/src/app/terminal.rs
+  h_3731d806487ea6 820,822-825,827,831,834-837,839,846
+crates/winc-app/src/app/terminal/helper.rs
+  h_3731d806487ea6 141,143,848,857-860
+crates/winc-app/src/app/workspace/session.rs
+  h_3731d806487ea6 486
+crates/winc-app/src/macos/app_menu.rs
+  h_3731d806487ea6 661-668,675,677,768-770,794,796-808,815
+crates/winc-app/src/macos/app_menu/tests.rs
+  h_3731d806487ea6 89-98
+crates/winc-app/src/shell_command.rs
+  h_3731d806487ea6 73,78-85,87,137-139
+crates/winc-app/src/shell_command/tests.rs
+  h_3731d806487ea6 97-113
+crates/winc-app/src/view/workspace/start.rs
+  h_3731d806487ea6 157,434
+crates/winc-i18n/locales/en-US/agent.ftl
+  h_3731d806487ea6 4,7,10,244
+crates/winc-i18n/locales/en-US/common.ftl
+  h_3731d806487ea6 84-86
+crates/winc-i18n/locales/en-US/menu.ftl
+  h_3731d806487ea6 16
+crates/winc-i18n/locales/en-US/terminal.ftl
+  h_3731d806487ea6 16,22,72
+crates/winc-i18n/locales/zh-CN/agent.ftl
+  h_3731d806487ea6 4,7,10,238
+crates/winc-i18n/locales/zh-CN/common.ftl
+  h_3731d806487ea6 78-80
+crates/winc-i18n/locales/zh-CN/menu.ftl
+  h_3731d806487ea6 16
+crates/winc-i18n/locales/zh-CN/terminal.ftl
+  h_3731d806487ea6 16,22,68
+crates/winc-i18n/locales/zh-Hant/agent.ftl
+  h_3731d806487ea6 4,7,10,238
+release/macos/package.sh
+  h_3731d806487ea6 17-18,66,68,92,105
+release/macos/verify.sh
+  h_3731d806487ea6 95
+xtask/src/dmg.rs
+  h_3731d806487ea6 1,9,14,20,23,92,102,181,212-215,281,289,656,1109-1110,1131,1136,1148,1175,1192,1194-1201,1284,1316,1318-1320,1322-1323,1329,1375
+xtask/src/main.rs
+  h_3731d806487ea6 122,195
+xtask/src/sparkle.rs
+  h_3731d806487ea6 7,69,78
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "7493691a9aec72352b86b566f6331a631d35f75a",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
