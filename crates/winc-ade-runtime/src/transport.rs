@@ -6066,53 +6066,124 @@ mod tests {
         }
     }
 
+    /// Seeds persisted project default backends via JSON so tests stay compatible with both
+    /// baseline state decoding (which ignores unknown `"backend"`) and target workspaces that
+    /// enforce `ProjectRecord.backend` defaults without referencing target-only fields/commands.
+    fn seed_project_defaults(
+        state_path: &std::path::Path,
+        defaults: &[(&std::path::Path, &str, Backend)],
+    ) {
+        use winc_config::Json;
+        let projects = defaults
+            .iter()
+            .map(|(root, name, backend)| {
+                Json::object(vec![
+                    ("root", Json::String(root.to_string_lossy().into_owned())),
+                    ("name", Json::String((*name).to_owned())),
+                    ("lastOpenedAt", Json::Number(1.0)),
+                    ("backend", Json::String(backend.key().to_owned())),
+                ])
+            })
+            .collect();
+        let json = Json::object(vec![
+            (
+                "version",
+                Json::Number(f64::from(crate::store::STATE_SCHEMA_VERSION)),
+            ),
+            ("projects", Json::Array(projects)),
+        ]);
+        std::fs::write(state_path, json.write(2)).expect("seed project defaults");
+    }
+
+    /// Builds a `DispatchRequest` that compiles whether `backend` is `Backend` (baseline)
+    /// or `Option<Backend>` (target workspace enforcing configured default client).
+    #[allow(clippy::useless_conversion)]
+    fn dispatch_request(
+        repo: &std::path::Path,
+        branch: &str,
+        backend: Backend,
+        worktree_path: &std::path::Path,
+        brief: &str,
+        permissions: Option<&str>,
+    ) -> DispatchRequest {
+        DispatchRequest {
+            repo: repo.to_path_buf(),
+            branch: branch.to_owned(),
+            base_ref: None,
+            backend: backend.into(),
+            brief: brief.to_owned(),
+            from_bot: Some("bot-1".to_owned()),
+            worktree_path: Some(worktree_path.to_path_buf()),
+            model: None,
+            effort: None,
+            permissions: permissions.map(str::to_owned),
+            fallback_backends: Vec::new(),
+        }
+    }
+
     #[test]
     fn dispatch_default_and_explicit_permissions_flow_through_connect_send_and_record() {
         let dir = temp_dispatch_dir("perm-flow");
+        let repo_codex = dir.join("repo-codex");
+        let repo_agy = dir.join("repo-agy");
         let wt_codex = dir.join("wt-codex");
         let wt_agy = dir.join("wt-agy");
         let wt_agy_ask = dir.join("wt-agy-ask");
         let wt_agy_full = dir.join("wt-agy-full");
         let wt_codex_skip = dir.join("wt-codex-skip");
-        for wt in [
+        for path in [
+            &repo_codex,
+            &repo_agy,
             &wt_codex,
             &wt_agy,
             &wt_agy_ask,
             &wt_agy_full,
             &wt_codex_skip,
         ] {
-            std::fs::create_dir_all(wt).unwrap();
+            std::fs::create_dir_all(path).unwrap();
         }
         let missing_wt = dir.join("wt-invalid");
+        let state_path = dir.join("ade-state.json");
+        seed_project_defaults(
+            &state_path,
+            &[
+                (&repo_codex, "repo-codex", Backend::Codex),
+                (&repo_agy, "repo-agy", Backend::Antigravity),
+            ],
+        );
 
         let factory = PermissionRecordingFactory::new();
-        let mut rt =
-            InProcessTransport::start(RuntimeConfig::default(), Arc::new(factory.clone()), || {});
+        let mut rt = InProcessTransport::start(
+            RuntimeConfig {
+                state_path: Some(state_path),
+                host_managed_dispatch: false,
+            },
+            Arc::new(factory.clone()),
+            || {},
+        );
+        assert_eq!(rt.snapshot().projects.len(), 2);
 
         let send_dispatch = |rt: &mut InProcessTransport,
+                             repo: &PathBuf,
                              branch: &str,
                              backend: Backend,
                              wt: &PathBuf,
                              brief: &str,
                              permissions: Option<&str>| {
-            rt.send(RuntimeCommand::DispatchTask(DispatchRequest {
-                repo: dir.clone(),
-                branch: branch.to_owned(),
-                base_ref: None,
+            rt.send(RuntimeCommand::DispatchTask(dispatch_request(
+                repo,
+                branch,
                 backend,
-                brief: brief.to_owned(),
-                from_bot: Some("bot-1".to_owned()),
-                worktree_path: Some(wt.clone()),
-                model: None,
-                effort: None,
-                permissions: permissions.map(str::to_owned),
-                fallback_backends: Vec::new(),
-            }))
+                wt,
+                brief,
+                permissions,
+            )))
             .unwrap();
         };
 
         send_dispatch(
             &mut rt,
+            &repo_codex,
             "feat/codex-def",
             Backend::Codex,
             &wt_codex,
@@ -6121,6 +6192,7 @@ mod tests {
         );
         send_dispatch(
             &mut rt,
+            &repo_agy,
             "feat/agy-def",
             Backend::Antigravity,
             &wt_agy,
@@ -6129,6 +6201,7 @@ mod tests {
         );
         send_dispatch(
             &mut rt,
+            &repo_agy,
             "feat/agy-ask",
             Backend::Antigravity,
             &wt_agy_ask,
@@ -6137,6 +6210,7 @@ mod tests {
         );
         send_dispatch(
             &mut rt,
+            &repo_agy,
             "feat/agy-full",
             Backend::Antigravity,
             &wt_agy_full,
@@ -6145,6 +6219,7 @@ mod tests {
         );
         send_dispatch(
             &mut rt,
+            &repo_codex,
             "feat/codex-skip",
             Backend::Codex,
             &wt_codex_skip,
@@ -6237,6 +6312,7 @@ mod tests {
         let _ = rt.drain_events();
         send_dispatch(
             &mut rt,
+            &repo_agy,
             "feat/invalid",
             Backend::Antigravity,
             &missing_wt,
@@ -6264,17 +6340,34 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_quota_fallback_resume_and_retry_preserve_permission_semantics() {
+    fn dispatch_default_resume_and_retry_preserve_permission_semantics() {
         let dir = temp_dispatch_dir("perm-resume");
-        let wt_fb = dir.join("wt-fb");
+        let repo_agy = dir.join("repo-agy");
+        let repo_codex = dir.join("repo-codex");
+        let wt_def = dir.join("wt-def");
         let wt_legacy = dir.join("wt-legacy");
         let wt_ask = dir.join("wt-ask");
-        for wt in [&wt_fb, &wt_legacy, &wt_ask] {
-            std::fs::create_dir_all(wt).unwrap();
+        let wt_codex_skip = dir.join("wt-codex-skip");
+        for path in [
+            &repo_agy,
+            &repo_codex,
+            &wt_def,
+            &wt_legacy,
+            &wt_ask,
+            &wt_codex_skip,
+        ] {
+            std::fs::create_dir_all(path).unwrap();
         }
         let state_path = dir.join("ade-state.json");
+        seed_project_defaults(
+            &state_path,
+            &[
+                (&repo_agy, "repo-agy", Backend::Antigravity),
+                (&repo_codex, "repo-codex", Backend::Codex),
+            ],
+        );
 
-        // 1) Quota fallback from Codex (permissions: None) to Antigravity resolves Antigravity default ("skip").
+        // 1) Explicit project defaults without fallback: verify default dispatch, explicit Ask, and Codex skip isolation.
         let factory1 = PermissionRecordingFactory::new();
         let mut rt1 = InProcessTransport::start(
             RuntimeConfig {
@@ -6284,90 +6377,96 @@ mod tests {
             Arc::new(factory1.clone()),
             || {},
         );
+        assert_eq!(rt1.snapshot().projects.len(), 2);
         let now = now_secs();
-        rt1.send(RuntimeCommand::ReportAgentQuotas(vec![
-            crate::quota::AgentQuotaSnapshot {
-                backend: Backend::Codex,
-                tier: None,
-                buckets: vec![crate::quota::QuotaBucket {
-                    group: "Codex".to_owned(),
-                    label: "5h".to_owned(),
-                    window_minutes: 300,
-                    remaining_pct: 0.0,
-                    resets_at: Some(now + 3600),
-                    note: None,
-                }],
-                updated_at: now,
-                error: None,
-            },
-        ]))
+        rt1.send(RuntimeCommand::DispatchTask(dispatch_request(
+            &repo_agy,
+            "feat/default-agy",
+            Backend::Antigravity,
+            &wt_def,
+            "default-agy-job",
+            None,
+        )))
         .unwrap();
-        rt1.send(RuntimeCommand::DispatchTask(DispatchRequest {
-            repo: dir.clone(),
-            branch: "feat/fb-agy".to_owned(),
-            base_ref: None,
-            backend: Backend::Codex,
-            brief: "fallback-job".to_owned(),
-            from_bot: Some("bot-1".to_owned()),
-            worktree_path: Some(wt_fb.clone()),
-            model: None,
-            effort: None,
-            permissions: None,
-            fallback_backends: vec![Backend::Antigravity],
-        }))
+        rt1.send(RuntimeCommand::DispatchTask(dispatch_request(
+            &repo_agy,
+            "feat/ask-agy",
+            Backend::Antigravity,
+            &wt_ask,
+            "ask-job",
+            Some("ask"),
+        )))
         .unwrap();
-        rt1.send(RuntimeCommand::DispatchTask(DispatchRequest {
-            repo: dir.clone(),
-            branch: "feat/ask-agy".to_owned(),
-            base_ref: None,
-            backend: Backend::Antigravity,
-            brief: "ask-job".to_owned(),
-            from_bot: Some("bot-1".to_owned()),
-            worktree_path: Some(wt_ask.clone()),
-            model: None,
-            effort: None,
-            permissions: Some("ask".to_owned()),
-            fallback_backends: Vec::new(),
-        }))
+        rt1.send(RuntimeCommand::DispatchTask(dispatch_request(
+            &repo_codex,
+            "feat/skip-codex",
+            Backend::Codex,
+            &wt_codex_skip,
+            "codex-skip-job",
+            Some("skip"),
+        )))
         .unwrap();
 
         wait_until(|| {
-            rt1.snapshot().dispatches.len() == 2 && factory1.sends.lock().unwrap().len() == 2
+            rt1.snapshot().dispatches.len() == 3 && factory1.sends.lock().unwrap().len() == 3
         });
-        assert!(factory1.connects.lock().unwrap().contains(&(
+        let connects1 = factory1.connects.lock().unwrap().clone();
+        assert!(connects1.contains(&(Backend::Antigravity, wt_def.clone(), true)));
+        assert!(connects1.contains(&(Backend::Antigravity, wt_ask.clone(), false)));
+        assert!(connects1.contains(&(Backend::Codex, wt_codex_skip.clone(), false)));
+
+        let sends1 = factory1.sends.lock().unwrap().clone();
+        assert!(sends1.contains(&(
             Backend::Antigravity,
-            wt_fb.clone(),
-            true
+            wt_def.clone(),
+            "default-agy-job".to_owned(),
+            PermissionMode::FullAccess
         )));
-        assert!(factory1.connects.lock().unwrap().contains(&(
+        assert!(sends1.contains(&(
             Backend::Antigravity,
             wt_ask.clone(),
-            false
+            "ask-job".to_owned(),
+            PermissionMode::Ask
         )));
-        let fb_rec = rt1
-            .snapshot()
+        assert!(sends1.contains(&(
+            Backend::Codex,
+            wt_codex_skip.clone(),
+            "codex-skip-job".to_owned(),
+            PermissionMode::FullAccess
+        )));
+
+        let snap1 = rt1.snapshot();
+        let def_rec = snap1
             .dispatches
             .iter()
-            .find(|d| d.branch == "feat/fb-agy")
+            .find(|d| d.branch == "feat/default-agy")
             .unwrap()
             .clone();
-        assert_eq!(fb_rec.backend, Backend::Antigravity);
-        assert_eq!(fb_rec.permissions.as_deref(), Some("skip"));
-        let ask_rec = rt1
-            .snapshot()
+        assert_eq!(def_rec.backend, Backend::Antigravity);
+        assert_eq!(def_rec.permissions.as_deref(), Some("skip"));
+        let ask_rec = snap1
             .dispatches
             .iter()
             .find(|d| d.branch == "feat/ask-agy")
             .unwrap()
             .clone();
+        assert_eq!(ask_rec.backend, Backend::Antigravity);
         assert_eq!(ask_rec.permissions.as_deref(), Some("ask"));
+        let codex_skip_rec = snap1
+            .dispatches
+            .iter()
+            .find(|d| d.branch == "feat/skip-codex")
+            .unwrap()
+            .clone();
+        assert_eq!(codex_skip_rec.backend, Backend::Codex);
+        assert_eq!(codex_skip_rec.permissions.as_deref(), Some("skip"));
         rt1.shutdown();
 
         // Inject a legacy persisted Antigravity dispatch record with permissions: None.
         let mut persisted = crate::store::load_state(&state_path).expect("load state");
         persisted.dispatches.push(DispatchRecord {
             id: "dispatch-legacy".to_owned(),
-            repo: dir.clone(),
+            repo: repo_agy.clone(),
             branch: "feat/legacy-agy".to_owned(),
             base_ref: None,
             worktree: wt_legacy.clone(),
@@ -6392,7 +6491,7 @@ mod tests {
             id: "session-legacy".to_owned(),
             backend: Backend::Antigravity,
             provider_session_id: Some("p-legacy".to_owned()),
-            project_root: dir.clone(),
+            project_root: repo_agy.clone(),
             worktree_path: wt_legacy.clone(),
             title: "legacy".to_owned(),
             status: SessionStatus::Idle,
@@ -6405,7 +6504,7 @@ mod tests {
         });
         crate::store::save_state(&state_path, &persisted).expect("save legacy state");
 
-        // 2) Restart: verify resume and idle SendPrompt permission behavior.
+        // 2) Restart: verify resume, idle SendPrompt, and retry permission behavior.
         let factory2 = PermissionRecordingFactory::new();
         let mut rt2 = InProcessTransport::start(
             RuntimeConfig {
@@ -6418,12 +6517,17 @@ mod tests {
 
         // Resume default Antigravity dispatch -> skip_permissions = true.
         rt2.send(RuntimeCommand::ResumeSession {
-            session_id: fb_rec.session_id.clone(),
+            session_id: def_rec.session_id.clone(),
         })
         .unwrap();
         // Resume explicit "ask" Antigravity dispatch -> skip_permissions = false.
         rt2.send(RuntimeCommand::ResumeSession {
             session_id: ask_rec.session_id.clone(),
+        })
+        .unwrap();
+        // Resume Codex dispatch stored with "skip" -> skip_permissions remains false.
+        rt2.send(RuntimeCommand::ResumeSession {
+            session_id: codex_skip_rec.session_id.clone(),
         })
         .unwrap();
         // Idle legacy Antigravity dispatch receiving explicit Ask SendPrompt -> NO escalation.
@@ -6437,29 +6541,30 @@ mod tests {
         })
         .unwrap();
         // Retry legacy dispatch without override -> resolves to Antigravity default ("skip", FullAccess, skip=true).
-        rt2.send(RuntimeCommand::DispatchTask(DispatchRequest {
-            repo: dir.clone(),
-            branch: "feat/legacy-agy".to_owned(),
-            base_ref: None,
-            backend: Backend::Antigravity,
-            brief: "legacy-retry".to_owned(),
-            from_bot: Some("bot-1".to_owned()),
-            worktree_path: Some(wt_legacy.clone()),
-            model: None,
-            effort: None,
-            permissions: None,
-            fallback_backends: Vec::new(),
-        }))
+        rt2.send(RuntimeCommand::DispatchTask(dispatch_request(
+            &repo_agy,
+            "feat/legacy-agy",
+            Backend::Antigravity,
+            &wt_legacy,
+            "legacy-retry",
+            None,
+        )))
         .unwrap();
 
         wait_until(|| {
-            factory2.connects.lock().unwrap().len() == 4
+            factory2.connects.lock().unwrap().len() == 5
                 && factory2.sends.lock().unwrap().len() == 2
+                && rt2
+                    .snapshot()
+                    .dispatches
+                    .iter()
+                    .any(|d| d.id != "dispatch-legacy" && d.branch == "feat/legacy-agy")
         });
 
         let connects2 = factory2.connects.lock().unwrap().clone();
-        assert!(connects2.contains(&(Backend::Antigravity, wt_fb.clone(), true)));
+        assert!(connects2.contains(&(Backend::Antigravity, wt_def.clone(), true)));
         assert!(connects2.contains(&(Backend::Antigravity, wt_ask.clone(), false)));
+        assert!(connects2.contains(&(Backend::Codex, wt_codex_skip.clone(), false)));
         // Count connects to wt_legacy: one with false (Ask follow-up), one with true (default retry).
         let legacy_connects: Vec<bool> = connects2
             .iter()
@@ -6483,6 +6588,16 @@ mod tests {
             "legacy-retry".to_owned(),
             PermissionMode::FullAccess
         )));
+
+        let retry_rec = rt2
+            .snapshot()
+            .dispatches
+            .iter()
+            .find(|d| d.id != "dispatch-legacy" && d.branch == "feat/legacy-agy")
+            .unwrap()
+            .clone();
+        assert_eq!(retry_rec.backend, Backend::Antigravity);
+        assert_eq!(retry_rec.permissions.as_deref(), Some("skip"));
 
         rt2.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
