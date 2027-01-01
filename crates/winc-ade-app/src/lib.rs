@@ -1462,9 +1462,17 @@ impl WincAdeShell {
         resolve_bots_root(self.bots_root.as_deref())
     }
 
-    fn save_nav_tree_prefs(&self) {
-        if let Some(path) = &self.nav_tree_prefs_path {
-            let _ = self.nav_tree_prefs.save(path);
+    fn save_nav_tree_prefs(&self, ctx: &mut HostContext<'_>) {
+        if let Some(path) = &self.nav_tree_prefs_path
+            && let Err(err) = self.nav_tree_prefs.save(path)
+        {
+            eprintln!(
+                "winc-ade: failed to save nav tree prefs {}: {err}",
+                path.display()
+            );
+            ctx.actions
+                .notices
+                .push(format!("导航树偏好保存失败：{err}"));
         }
     }
 
@@ -2085,7 +2093,7 @@ impl WincAdeShell {
                 let Some(wts) = self.snapshot.worktrees.get(repo) else {
                     continue;
                 };
-                let (did_change, removed) = reconcile_refreshed_worktrees(
+                let (did_change, removed, added) = reconcile_refreshed_worktrees(
                     &mut self.visible_worktrees,
                     repo,
                     previous.worktrees.get(repo).map(Vec::as_slice),
@@ -2094,6 +2102,16 @@ impl WincAdeShell {
                 );
                 if did_change {
                     changed.push(repo.clone());
+                }
+                for path in added {
+                    if self.nav_tree_prefs.worktree_expanded(&path) == Some(true)
+                        && !self
+                            .expanded_worktrees
+                            .iter()
+                            .any(|p| draw::same_path(p, &path))
+                    {
+                        self.expanded_worktrees.insert(path);
+                    }
                 }
                 for path in removed {
                     self.expanded_worktrees
@@ -2605,7 +2623,7 @@ impl WincAdeShell {
             HitTarget::ToggleBotsSection => {
                 self.bots_collapsed = !self.bots_collapsed;
                 self.nav_tree_prefs.set_bots_collapsed(self.bots_collapsed);
-                self.save_nav_tree_prefs();
+                self.save_nav_tree_prefs(ctx);
             }
             HitTarget::AddBot => {
                 self.bot_menu = None;
@@ -2702,7 +2720,7 @@ impl WincAdeShell {
                 self.bot_records.retain(|b| b.id != bot_id);
                 self.bots.retain(|b| b.id != bot_id);
                 if self.nav_tree_prefs.remove_bot(&bot_id) {
-                    self.save_nav_tree_prefs();
+                    self.save_nav_tree_prefs(ctx);
                 }
                 if self.active_bot_id.as_deref() == Some(bot_id.as_str()) {
                     self.set_active_bot_id(None);
@@ -2720,7 +2738,7 @@ impl WincAdeShell {
                 if let Some(bot) = self.bots.iter_mut().find(|b| b.id == bot_id) {
                     bot.collapsed = !bot.collapsed;
                     self.nav_tree_prefs.set_bot_collapsed(&bot_id, bot.collapsed);
-                    self.save_nav_tree_prefs();
+                    self.save_nav_tree_prefs(ctx);
                 }
             }
             HitTarget::OpenDispatchBot { bot_id, worktree } => {
@@ -2786,7 +2804,7 @@ impl WincAdeShell {
                 self.projects_collapsed = !self.projects_collapsed;
                 self.nav_tree_prefs
                     .set_projects_collapsed(self.projects_collapsed);
-                self.save_nav_tree_prefs();
+                self.save_nav_tree_prefs(ctx);
             }
             HitTarget::NewSessionInProject(root) => {
                 self.selected_project = Some(root.clone());
@@ -2929,7 +2947,7 @@ impl WincAdeShell {
                 };
                 self.nav_tree_prefs
                     .set_worktree_expanded(&wt_path, expanded);
-                self.save_nav_tree_prefs();
+                self.save_nav_tree_prefs(ctx);
             }
             HitTarget::ToggleWorktreeInput(repo) => {
                 if self.wt_input_project.as_ref() == Some(&repo) {
@@ -3526,7 +3544,7 @@ impl WincAdeShell {
                     self.collapsed_projects
                         .retain(|p| !draw::same_path(p, &root));
                     self.nav_tree_prefs.set_project_collapsed(&root, false);
-                    self.save_nav_tree_prefs();
+                    self.save_nav_tree_prefs(ctx);
                     self.selected_project = Some(root.clone());
                     self.selected_worktree = Some(root.clone());
                     self.selected_diff_file = None;
@@ -3542,7 +3560,7 @@ impl WincAdeShell {
                 } else {
                     self.collapsed_projects.insert(root.clone());
                     self.nav_tree_prefs.set_project_collapsed(&root, true);
-                    self.save_nav_tree_prefs();
+                    self.save_nav_tree_prefs(ctx);
                     if self
                         .wt_input_project
                         .as_ref()
@@ -5812,9 +5830,10 @@ fn reconcile_refreshed_worktrees(
     prev_wts: Option<&[WorktreeRecord]>,
     current_wts: &[WorktreeRecord],
     sessions: &[SessionRecord],
-) -> (bool, BTreeSet<PathBuf>) {
+) -> (bool, BTreeSet<PathBuf>, BTreeSet<PathBuf>) {
     let registered = |path: &PathBuf| path == repo || current_wts.iter().any(|wt| wt.path == *path);
     let mut removed = BTreeSet::new();
+    let mut added = BTreeSet::new();
     if let Some(old) = prev_wts {
         removed.extend(
             old.iter()
@@ -5848,14 +5867,17 @@ fn reconcile_refreshed_worktrees(
         if let Some(old) = prev_wts {
             for wt in current_wts {
                 let is_new = !old.iter().any(|prev| prev.path == wt.path);
-                if is_new && !entry.iter().any(|p| p == &wt.path) {
-                    entry.push(wt.path.clone());
-                    changed = true;
+                if is_new {
+                    added.insert(wt.path.clone());
+                    if !entry.iter().any(|p| p == &wt.path) {
+                        entry.push(wt.path.clone());
+                        changed = true;
+                    }
                 }
             }
         }
     }
-    (changed, removed)
+    (changed, removed, added)
 }
 
 fn poll_host_dispatches_on(
@@ -7784,10 +7806,11 @@ mod tests {
             test_wt("/repo-new", "feat/new"),
         ];
 
-        let (changed, removed) =
+        let (changed, removed, added) =
             reconcile_refreshed_worktrees(&mut visible, &repo, Some(&prev), &curr, &[]);
         assert!(changed);
         assert!(removed.is_empty());
+        assert_eq!(added, BTreeSet::from([new_wt.clone()]));
         assert_eq!(visible[&repo], vec![repo.clone(), new_wt]);
         assert!(!visible[&repo].contains(&hidden_old));
     }
@@ -7798,10 +7821,11 @@ mod tests {
         let mut visible = BTreeMap::from([(repo.clone(), vec![repo.clone()])]);
         let curr = vec![test_wt("/repo", "main"), test_wt("/repo-old-hidden", "old")];
 
-        let (changed, removed) =
+        let (changed, removed, added) =
             reconcile_refreshed_worktrees(&mut visible, &repo, None, &curr, &[]);
         assert!(!changed);
         assert!(removed.is_empty());
+        assert!(added.is_empty());
         assert_eq!(visible[&repo], vec![repo]);
     }
 
@@ -7819,10 +7843,11 @@ mod tests {
         ];
         let curr = vec![test_wt("/repo", "main"), test_wt("/repo-keep", "keep")];
 
-        let (changed, removed) =
+        let (changed, removed, added) =
             reconcile_refreshed_worktrees(&mut visible, &repo, Some(&prev), &curr, &[]);
         assert!(changed);
         assert_eq!(removed, BTreeSet::from([gone]));
+        assert!(added.is_empty());
         assert_eq!(visible[&repo], vec![repo, keep]);
     }
 
@@ -8546,6 +8571,314 @@ mod tests {
                 .expanded_worktrees
                 .iter()
                 .any(|p| draw::same_path(p, &wt_default))
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn refreshed_worktree_remove_and_reappear_restores_saved_expand_pref() {
+        let raw_base = std::env::temp_dir().join(format!(
+            "ade-wt-reappear-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&raw_base).unwrap();
+        let base = winc_config::files::canonicalize(&raw_base).unwrap_or(raw_base);
+        let bots_root = base.join("bots");
+        let prefs_path = base.join("ade-nav-tree.json");
+        let repo = base.join("repo");
+        let wt_expanded = base.join("wt-expanded");
+        let wt_collapsed = base.join("wt-collapsed");
+        let wt_default = base.join("wt-default");
+        let wt_auto = base.join("wt-auto");
+        std::fs::create_dir_all(&bots_root).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("README.md"), "init\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-m", "init"]);
+        for branch in ["feat-exp", "feat-col", "feat-def", "feat-auto"] {
+            git(&["branch", branch]);
+        }
+        let add_worktrees = || {
+            git(&["worktree", "add", wt_expanded.to_str().unwrap(), "feat-exp"]);
+            git(&["worktree", "add", wt_collapsed.to_str().unwrap(), "feat-col"]);
+            git(&["worktree", "add", wt_default.to_str().unwrap(), "feat-def"]);
+            git(&["worktree", "add", wt_auto.to_str().unwrap(), "feat-auto"]);
+        };
+        let remove_worktrees = || {
+            for wt in [&wt_expanded, &wt_collapsed, &wt_default, &wt_auto] {
+                git(&["worktree", "remove", wt.to_str().unwrap()]);
+            }
+        };
+        add_worktrees();
+
+        let runtime = RuntimeClient::start_in_process(
+            RuntimeConfig {
+                state_path: None,
+                host_managed_dispatch: true,
+            },
+            || {},
+        );
+        let mut snapshot = RuntimeSnapshot::default();
+        snapshot.ui.bots_root = Some(bots_root);
+        snapshot.ui.bots_repo_url = Some("https://example.com/bots.git".into());
+        snapshot.ui.bots_auto_sync = false;
+        snapshot.projects = vec![winc_ade_runtime::ProjectRecord {
+            root: repo.clone(),
+            name: "repo".into(),
+            color: None,
+            last_opened_at: 1,
+        }];
+        let mut shell = WincAdeShell::with_runtime_snapshot_with_prefs(
+            AppWake::Noop,
+            runtime,
+            snapshot,
+            Some(prefs_path.clone()),
+        );
+
+        let refresh_and_wait = |shell: &mut WincAdeShell, expected_len: usize| {
+            shell
+                .runtime
+                .send(RuntimeCommand::ListWorktrees { repo: repo.clone() })
+                .unwrap();
+            shell.runtime.send(RuntimeCommand::Ping).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                shell_action(shell, |shell, ctx| {
+                    let _ = shell.pump_runtime(ctx);
+                });
+                let ready = shell
+                    .snapshot
+                    .worktrees
+                    .get(&repo)
+                    .is_some_and(|wts| wts.len() == expected_len)
+                    && shell
+                        .visible_worktrees
+                        .get(&repo)
+                        .is_some_and(|wts| wts.len() == expected_len);
+                if ready {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {expected_len} worktrees; snapshot={:?} visible={:?}",
+                    shell.snapshot.worktrees.get(&repo),
+                    shell.visible_worktrees.get(&repo)
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        // 1) 首次真实刷新加载主工作树与 4 个附属工作树。
+        refresh_and_wait(&mut shell, 5);
+
+        // 2) 手动展开 wt_expanded，手动折叠 wt_collapsed，wt_default 维持默认，wt_auto 仅运行时临时展开。
+        hit_action(
+            &mut shell,
+            HitTarget::ToggleWorktreeSessions(wt_expanded.clone()),
+        );
+        hit_action(
+            &mut shell,
+            HitTarget::ToggleWorktreeSessions(wt_collapsed.clone()),
+        );
+        hit_action(
+            &mut shell,
+            HitTarget::ToggleWorktreeSessions(wt_collapsed.clone()),
+        );
+        let running_auto = ShellAgentSession {
+            bot_id: None,
+            dispatch_id: Some("d-auto".to_owned()),
+            worktree: wt_auto.clone(),
+            backend_key: "codex",
+            id: "s-auto".to_owned(),
+            title: "auto".to_owned(),
+            active: false,
+            selected_in_worktree: false,
+            running: true,
+            waiting: false,
+            failed: false,
+            error_code: None,
+            retry_at: None,
+            completed_at: None,
+            order: 1,
+        };
+        sync_auto_expanded_worktrees(
+            &mut shell.expanded_worktrees,
+            &mut shell.auto_expanded_running,
+            &[running_auto],
+        );
+        assert!(
+            shell
+                .expanded_worktrees
+                .iter()
+                .any(|p| draw::same_path(p, &wt_expanded))
+        );
+        assert!(
+            shell
+                .expanded_worktrees
+                .iter()
+                .any(|p| draw::same_path(p, &wt_auto))
+        );
+        assert!(
+            !shell
+                .expanded_worktrees
+                .iter()
+                .any(|p| draw::same_path(p, &wt_collapsed))
+        );
+        assert!(
+            !shell
+                .expanded_worktrees
+                .iter()
+                .any(|p| draw::same_path(p, &wt_default))
+        );
+
+        // 3) 真实移除工作树并刷新：可见列表与内存展开集合均清除，磁盘偏好仍保留 wt_expanded。
+        remove_worktrees();
+        refresh_and_wait(&mut shell, 1);
+        assert!(
+            !shell
+                .expanded_worktrees
+                .iter()
+                .any(|p| draw::same_path(p, &wt_expanded))
+        );
+        assert!(
+            !shell
+                .expanded_worktrees
+                .iter()
+                .any(|p| draw::same_path(p, &wt_auto))
+        );
+        assert_eq!(
+            nav_tree_prefs::NavTreePrefs::load(&prefs_path).worktree_expanded(&wt_expanded),
+            Some(true)
+        );
+        assert_eq!(
+            nav_tree_prefs::NavTreePrefs::load(&prefs_path).worktree_expanded(&wt_collapsed),
+            Some(false)
+        );
+
+        // 4) 同路径重新添加工作树并再次真实刷新：当前进程直接恢复已保存的展开偏好，临时/折叠/默认项保持折叠。
+        add_worktrees();
+        refresh_and_wait(&mut shell, 5);
+        assert!(
+            shell
+                .expanded_worktrees
+                .iter()
+                .any(|p| draw::same_path(p, &wt_expanded)),
+            "reappeared worktree should restore saved expanded preference without restart"
+        );
+        assert!(
+            !shell
+                .expanded_worktrees
+                .iter()
+                .any(|p| draw::same_path(p, &wt_collapsed))
+        );
+        assert!(
+            !shell
+                .expanded_worktrees
+                .iter()
+                .any(|p| draw::same_path(p, &wt_default))
+        );
+        assert!(
+            !shell
+                .expanded_worktrees
+                .iter()
+                .any(|p| draw::same_path(p, &wt_auto))
+        );
+
+        shell.runtime.shutdown();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn save_nav_tree_prefs_failure_emits_notice() {
+        let base = std::env::temp_dir().join(format!(
+            "ade-nav-tree-save-err-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bots_root = base.join("bots");
+        std::fs::create_dir_all(&bots_root).unwrap();
+        // 用普通文件占据父路径，确保 save() 在任何权限下都会稳定失败。
+        let blocking_file = base.join("not-a-dir");
+        std::fs::write(&blocking_file, "block").unwrap();
+        let unwritable_prefs = blocking_file.join("ade-nav-tree.json");
+        let wt = base.join("wt");
+
+        let mut snapshot = RuntimeSnapshot::default();
+        snapshot.ui.bots_root = Some(bots_root);
+        snapshot.ui.bots_repo_url = Some("https://example.com/bots.git".into());
+        snapshot.ui.bots_auto_sync = false;
+
+        let mut shell = WincAdeShell::with_runtime_snapshot_with_prefs(
+            AppWake::Noop,
+            RuntimeClient::new(),
+            snapshot,
+            Some(unwritable_prefs),
+        );
+
+        struct Clipboard;
+        impl winc_app::shell::ShellClipboard for Clipboard {
+            fn get_text(&mut self) -> Option<String> {
+                None
+            }
+            fn set_text(&mut self, _: String) {}
+        }
+        let mut clipboard = Clipboard;
+        let mut actions = winc_app::shell::HostActions::default();
+        shell.handle_hit(
+            HitTarget::ToggleWorktreeSessions(wt.clone()),
+            &mut HostContext {
+                viewport: (1200.0, 800.0),
+                scale_factor: 1.0,
+                controls_right_inset: 0.0,
+                palette: &winc_theme::DARK,
+                fonts: Default::default(),
+                clipboard: &mut clipboard,
+                agent_sessions: &[],
+                agent_client_order: &[],
+                agent_quotas: &[],
+                editor_lock: None,
+                git: Default::default(),
+                actions: &mut actions,
+            },
+        );
+        assert!(
+            shell
+                .expanded_worktrees
+                .iter()
+                .any(|p| draw::same_path(p, &wt))
+        );
+        assert!(
+            actions
+                .notices
+                .iter()
+                .any(|msg| msg.contains("导航树偏好保存失败")),
+            "expected save failure notice, got: {:?}",
+            actions.notices
         );
 
         let _ = std::fs::remove_dir_all(&base);

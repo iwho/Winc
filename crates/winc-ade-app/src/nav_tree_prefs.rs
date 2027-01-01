@@ -111,7 +111,6 @@ impl NavTreePrefs {
     }
 
     /// 查询指定工作树路径的手动展开偏好；未记录时返回 `None`。
-    #[cfg(test)]
     pub(crate) fn worktree_expanded(&self, path: &Path) -> Option<bool> {
         self.worktree_expanded
             .iter()
