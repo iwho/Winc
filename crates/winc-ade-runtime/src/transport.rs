@@ -113,9 +113,89 @@ pub trait ProviderFactory: Send + Sync + 'static {
     }
 }
 
-/// 默认工厂：直接调用 [`Backend::connect_with_path`] 启动真实 Agent 后端。
+/// 返回默认 Agent 子进程复用的登录 shell 句柄（惰性初始化，不阻塞协调线程）。
+fn default_agent_shell() -> winc_editor::shell::Shell {
+    static SHELL: std::sync::OnceLock<winc_editor::shell::Shell> = std::sync::OnceLock::new();
+    SHELL
+        .get_or_init(winc_editor::shell::Shell::default)
+        .clone()
+}
+
+/// 将代理策略与登录 shell 环境转换为 Agent 子进程 [`winc_agent::ResolvedEnv`]。
+///
+/// 与 `winc-app` 普通 Agent 会话一致：
+/// - `Unavailable(err)` 直接返回 `NotConnected`，不静默回退直连；
+/// - `Clear` 移除 [`winc_editor::proxy::PROXY_VARS`]；
+/// - `Set(vars)` 先移除 [`winc_editor::proxy::ALL_PROXY_VARS`] 再写入 `vars`；
+/// - `Inherit` 保留继承环境，并在父进程缺失时补充 `shell.proxy_vars_now()`。
+fn build_agent_env_resolver(
+    policy: winc_editor::proxy::ProxyPolicy,
+    shell: winc_editor::shell::Shell,
+) -> std::io::Result<impl FnOnce() -> winc_agent::ResolvedEnv + Send + 'static> {
+    if let winc_editor::proxy::ProxyPolicy::Unavailable(err) = policy {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotConnected, err));
+    }
+    Ok(move || {
+        shell.resolve();
+        let (override_vars, remove_vars) = match policy {
+            winc_editor::proxy::ProxyPolicy::Inherit => (Vec::new(), Vec::new()),
+            winc_editor::proxy::ProxyPolicy::Clear => (
+                Vec::new(),
+                winc_editor::proxy::PROXY_VARS
+                    .iter()
+                    .map(std::ffi::OsString::from)
+                    .collect(),
+            ),
+            winc_editor::proxy::ProxyPolicy::Set(vars) => (
+                vars,
+                winc_editor::proxy::ALL_PROXY_VARS
+                    .iter()
+                    .map(std::ffi::OsString::from)
+                    .collect(),
+            ),
+            winc_editor::proxy::ProxyPolicy::Unavailable(_) => (Vec::new(), Vec::new()),
+        };
+        let vars = if override_vars.is_empty() && remove_vars.is_empty() {
+            shell.proxy_vars_now().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        winc_agent::ResolvedEnv {
+            path: shell.path_now(),
+            vars,
+            override_vars,
+            remove_vars,
+        }
+    })
+}
+
+/// 默认工厂：复用进程级代理管理器按 `Scope::Agent` 动态解析代理策略与登录 shell `PATH`，
+/// 通过 [`Backend::connect_with_env`] 启动真实 Agent 后端（不重复建立 SSH 隧道或桥接）。
 #[derive(Debug, Default)]
 pub struct DefaultProviderFactory;
+
+impl DefaultProviderFactory {
+    fn connect_with_env_source(
+        backend: Backend,
+        root: PathBuf,
+        executable: Option<PathBuf>,
+        skip_permissions: bool,
+        policy: winc_editor::proxy::ProxyPolicy,
+        shell: winc_editor::shell::Shell,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> std::io::Result<Box<dyn AgentProvider>> {
+        let effective_skip = backend == Backend::Antigravity && skip_permissions;
+        let resolve_env = build_agent_env_resolver(policy, shell)?;
+        backend.connect_with_env(
+            root,
+            true,
+            executable,
+            resolve_env,
+            effective_skip,
+            move || wake(),
+        )
+    }
+}
 
 impl ProviderFactory for DefaultProviderFactory {
     fn connect(
@@ -134,14 +214,15 @@ impl ProviderFactory for DefaultProviderFactory {
         skip_permissions: bool,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> std::io::Result<Box<dyn AgentProvider>> {
-        let effective_skip = backend == Backend::Antigravity && skip_permissions;
-        backend.connect_with_path(
+        let policy = winc_editor::proxy::policy_for(winc_editor::proxy::Scope::Agent);
+        Self::connect_with_env_source(
+            backend,
             root,
-            true,
             None,
-            || std::env::var_os("PATH"),
-            effective_skip,
-            move || wake(),
+            skip_permissions,
+            policy,
+            default_agent_shell(),
+            wake,
         )
     }
 }
@@ -7926,6 +8007,557 @@ mod tests {
                 PermissionMode::AutoReview
             )]
         );
+
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct ProxyResetGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    impl ProxyResetGuard {
+        fn acquire() -> Self {
+            static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+            let guard = LOCK
+                .get_or_init(|| Mutex::new(()))
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Self(guard)
+        }
+    }
+
+    impl Drop for ProxyResetGuard {
+        fn drop(&mut self) {
+            winc_editor::proxy::configure(&winc_config::Config::default());
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_env_probe_script(path: &PathBuf, out_file: &PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = format!(
+            "#!/bin/sh\n\
+out='{}'\n\
+{{\n\
+  printf 'ARGS=%s\\n' \"$*\"\n\
+  printf 'PATH=%s\\n' \"$PATH\"\n\
+  printf 'http_proxy=%s\\n' \"${{http_proxy-__UNSET__}}\"\n\
+  printf 'https_proxy=%s\\n' \"${{https_proxy-__UNSET__}}\"\n\
+  printf 'all_proxy=%s\\n' \"${{all_proxy-__UNSET__}}\"\n\
+  printf 'no_proxy=%s\\n' \"${{no_proxy-__UNSET__}}\"\n\
+  printf 'HTTP_PROXY=%s\\n' \"${{HTTP_PROXY-__UNSET__}}\"\n\
+  printf 'HTTPS_PROXY=%s\\n' \"${{HTTPS_PROXY-__UNSET__}}\"\n\
+  printf 'ALL_PROXY=%s\\n' \"${{ALL_PROXY-__UNSET__}}\"\n\
+  printf 'NO_PROXY=%s\\n' \"${{NO_PROXY-__UNSET__}}\"\n\
+  printf 'DONE=1\\n'\n\
+}} > \"$out\"\n\
+while IFS= read -r _; do :; done\n",
+            out_file.display().to_string().replace('\'', "'\\''")
+        );
+        std::fs::write(path, script).expect("write probe script");
+        let mut perms = std::fs::metadata(path).expect("stat probe script").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).expect("chmod probe script");
+    }
+
+    #[cfg(unix)]
+    fn wait_for_probe_output(out_file: &PathBuf) -> std::collections::BTreeMap<String, String> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(content) = std::fs::read_to_string(out_file)
+                && content.contains("DONE=1")
+            {
+                return content
+                    .lines()
+                    .filter_map(|line| line.split_once('='))
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                    .collect();
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("timed out waiting for probe output at {}", out_file.display());
+    }
+
+    #[test]
+    fn default_provider_factory_follows_dynamic_agent_proxy_policy_and_headless_defaults() {
+        let _reset = ProxyResetGuard::acquire();
+        let shell = winc_editor::shell::Shell::with_vars(vec![
+            ("PATH".into(), "/custom/login/bin:/usr/bin:/bin".into()),
+            ("ALL_PROXY".into(), "http://127.0.0.1:19099".into()),
+        ]);
+
+        // 1) 无 GUI 默认配置：policy_for(Scope::Agent) 与解析器均可用且不 panic。
+        winc_editor::proxy::configure(&winc_config::Config::default());
+        let default_policy = winc_editor::proxy::policy_for(winc_editor::proxy::Scope::Agent);
+        assert!(
+            !matches!(default_policy, winc_editor::proxy::ProxyPolicy::Unavailable(_)),
+            "headless default policy must remain usable"
+        );
+        let default_resolved = build_agent_env_resolver(default_policy, shell.clone())
+            .expect("default policy resolver")();
+        assert_eq!(
+            default_resolved.path.as_deref(),
+            Some(std::ffi::OsStr::new("/custom/login/bin:/usr/bin:/bin"))
+        );
+
+        // 2) 开启自定义代理 A。
+        let config_a = winc_config::Config {
+            network_proxy: Some("http://127.0.0.1:19001".to_owned()),
+            network_no_proxy: Some("localhost,127.0.0.1".to_owned()),
+            network_proxy_agent: Some(true),
+            ..winc_config::Config::default()
+        };
+        winc_editor::proxy::configure(&config_a);
+        let policy_a = winc_editor::proxy::policy_for(winc_editor::proxy::Scope::Agent);
+        let resolved_a =
+            build_agent_env_resolver(policy_a, shell.clone()).expect("proxy A resolver")();
+        assert!(resolved_a.vars.is_empty());
+        assert_eq!(
+            resolved_a.remove_vars,
+            winc_editor::proxy::ALL_PROXY_VARS
+                .iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>()
+        );
+        for key in winc_editor::proxy::PROXY_VARS {
+            assert!(
+                resolved_a
+                    .override_vars
+                    .iter()
+                    .any(|(k, v)| k == key && v == "http://127.0.0.1:19001"),
+                "missing override {key} for proxy A"
+            );
+        }
+
+        // 3) 切换自定义代理 B 与自定义 no_proxy。
+        let config_b = winc_config::Config {
+            network_proxy: Some("http://127.0.0.1:19002".to_owned()),
+            network_no_proxy: Some("internal.test,127.0.0.1".to_owned()),
+            network_proxy_agent: Some(true),
+            ..winc_config::Config::default()
+        };
+        winc_editor::proxy::configure(&config_b);
+        let policy_b = winc_editor::proxy::policy_for(winc_editor::proxy::Scope::Agent);
+        let resolved_b =
+            build_agent_env_resolver(policy_b, shell.clone()).expect("proxy B resolver")();
+        for key in winc_editor::proxy::PROXY_VARS {
+            assert!(
+                resolved_b
+                    .override_vars
+                    .iter()
+                    .any(|(k, v)| k == key && v == "http://127.0.0.1:19002"),
+                "missing override {key} for proxy B"
+            );
+        }
+        assert!(
+            resolved_b
+                .override_vars
+                .iter()
+                .any(|(k, v)| k == "no_proxy" && v == "internal.test,127.0.0.1")
+        );
+
+        // 4) 关闭 Agent 作用域代理 -> Clear，移除全部 PROXY_VARS。
+        let config_off = winc_config::Config {
+            network_proxy_agent: Some(false),
+            ..config_b
+        };
+        winc_editor::proxy::configure(&config_off);
+        let policy_off = winc_editor::proxy::policy_for(winc_editor::proxy::Scope::Agent);
+        assert_eq!(policy_off, winc_editor::proxy::ProxyPolicy::Clear);
+        let resolved_off =
+            build_agent_env_resolver(policy_off, shell.clone()).expect("clear resolver")();
+        assert!(resolved_off.vars.is_empty());
+        assert!(resolved_off.override_vars.is_empty());
+        assert_eq!(
+            resolved_off.remove_vars,
+            winc_editor::proxy::PROXY_VARS
+                .iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>()
+        );
+
+        // 5) 环境变量模式（关闭系统代理与自定义代理）-> Inherit，透传登录 shell 代理变量。
+        let config_env = winc_config::Config {
+            system_proxy: Some(false),
+            network_proxy: None,
+            network_proxy_agent: Some(true),
+            ..winc_config::Config::default()
+        };
+        winc_editor::proxy::configure(&config_env);
+        let policy_env = winc_editor::proxy::policy_for(winc_editor::proxy::Scope::Agent);
+        assert_eq!(policy_env, winc_editor::proxy::ProxyPolicy::Inherit);
+        let resolved_env =
+            build_agent_env_resolver(policy_env, shell).expect("inherit resolver")();
+        assert!(resolved_env.override_vars.is_empty());
+        assert!(resolved_env.remove_vars.is_empty());
+        assert!(
+            resolved_env
+                .vars
+                .iter()
+                .any(|(k, v)| k == "ALL_PROXY" && v == "http://127.0.0.1:19099")
+        );
+
+        // 6) SSH 隧道启用但未就绪 -> DefaultProviderFactory 直接返回 NotConnected，不建隧道不回退。
+        let config_ssh_stopped = winc_config::Config {
+            network_proxy_agent: Some(true),
+            network_ssh_proxy: winc_config::SshProxy {
+                enabled: Some(true),
+                host: Some("unused.invalid".to_owned()),
+                auto_start: Some(false),
+                ..Default::default()
+            },
+            ..winc_config::Config::default()
+        };
+        winc_editor::proxy::configure(&config_ssh_stopped);
+        let root = temp_dispatch_dir("proxy-ssh-unavailable");
+        let res = DefaultProviderFactory.connect_with_permissions(
+            Backend::Codex,
+            root.clone(),
+            false,
+            Arc::new(|| {}),
+        );
+        let err = match res {
+            Ok(_) => panic!("SSH unavailable must not succeed"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::NotConnected);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scheduled_and_dispatch_processes_receive_dynamic_proxy_path_and_permissions() {
+        struct DynamicEnvProbeFactory {
+            bin_dir: PathBuf,
+            executable: PathBuf,
+            out_dir: PathBuf,
+            seq: std::sync::atomic::AtomicUsize,
+            captures: Arc<Mutex<Vec<(Backend, bool, PathBuf)>>>,
+        }
+
+        impl ProviderFactory for DynamicEnvProbeFactory {
+            fn connect(
+                &self,
+                backend: Backend,
+                root: PathBuf,
+                wake: Arc<dyn Fn() + Send + Sync>,
+            ) -> std::io::Result<Box<dyn AgentProvider>> {
+                self.connect_with_permissions(backend, root, false, wake)
+            }
+
+            fn connect_with_permissions(
+                &self,
+                backend: Backend,
+                root: PathBuf,
+                skip_permissions: bool,
+                wake: Arc<dyn Fn() + Send + Sync>,
+            ) -> std::io::Result<Box<dyn AgentProvider>> {
+                let idx = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let out_file = self.out_dir.join(format!("capture-{idx}.env"));
+                let exe = if backend == Backend::Antigravity {
+                    let agy = self.bin_dir.join("agy");
+                    write_env_probe_script(&agy, &out_file);
+                    None
+                } else {
+                    write_env_probe_script(&self.executable, &out_file);
+                    Some(self.executable.clone())
+                };
+                let shell = winc_editor::shell::Shell::with_vars(vec![(
+                    "PATH".into(),
+                    format!("{}:/usr/bin:/bin", self.bin_dir.display()).into(),
+                )]);
+                let policy = winc_editor::proxy::policy_for(winc_editor::proxy::Scope::Agent);
+                let provider = DefaultProviderFactory::connect_with_env_source(
+                    backend,
+                    root,
+                    exe,
+                    skip_permissions,
+                    policy,
+                    shell,
+                    wake,
+                )?;
+                self.captures.lock().unwrap().push((backend, skip_permissions, out_file));
+                Ok(provider)
+            }
+        }
+
+        let _reset = ProxyResetGuard::acquire();
+        let dir = temp_dispatch_dir("proxy-e2e");
+        let bin_dir = dir.join("bin");
+        let out_dir = dir.join("out");
+        let repo_codex = dir.join("repo-codex");
+        let repo_agy = dir.join("repo-agy");
+        let wt_codex = dir.join("wt-codex");
+        let wt_agy_off = dir.join("wt-agy-off");
+        let wt_agy_ask = dir.join("wt-agy-ask");
+        let wt_ssh_fail = dir.join("wt-ssh-fail");
+        let bot_root = dir.join("bots");
+        let work_dir = dir.join("bot-work");
+        for path in [
+            &bin_dir,
+            &out_dir,
+            &repo_codex,
+            &repo_agy,
+            &wt_codex,
+            &wt_agy_off,
+            &wt_agy_ask,
+            &wt_ssh_fail,
+            &bot_root,
+            &work_dir,
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let state_path = dir.join("ade-state.json");
+        let mut state = PersistedState::default();
+        state.ui.bots_root = Some(bot_root.clone());
+        let bot = crate::types::BotRecord {
+            id: "bot-proxy".to_owned(),
+            name: "Proxy Bot".to_owned(),
+            avatar: None,
+            color: None,
+            backend: Backend::Codex,
+            workspace_dir: Some(work_dir),
+            system_prompt: String::new(),
+            memory_enabled: false,
+            sessions: Vec::new(),
+            created_at: 1,
+        };
+        let paths = BotHomePaths::from_record(&bot_root, &bot);
+        std::fs::create_dir_all(&paths.home_dir).unwrap();
+        save_bot_schedules(
+            &paths.home_dir,
+            &[
+                ScheduleRecord {
+                    id: "s-proxy".to_owned(),
+                    title: "Proxy check".to_owned(),
+                    prompt: "echo ok".to_owned(),
+                    expr: "@every 1h".to_owned(),
+                    enabled: true,
+                    missed_policy: MissedRunPolicy::Skip,
+                },
+                ScheduleRecord {
+                    id: "s-proxy-ssh".to_owned(),
+                    title: "Proxy SSH check".to_owned(),
+                    prompt: "echo ok".to_owned(),
+                    expr: "@every 1h".to_owned(),
+                    enabled: true,
+                    missed_policy: MissedRunPolicy::Skip,
+                },
+            ],
+        )
+        .unwrap();
+        state.bots.push(bot);
+        for (repo, name, backend) in [
+            (&repo_codex, "repo-codex", Backend::Codex),
+            (&repo_agy, "repo-agy", Backend::Antigravity),
+        ] {
+            state.projects.push(ProjectRecord {
+                root: repo.clone(),
+                name: name.to_owned(),
+                last_opened_at: 1,
+                color: None,
+                backend: Some(backend),
+            });
+        }
+        save_state(&state_path, &state).unwrap();
+
+        let captures = Arc::new(Mutex::new(Vec::new()));
+        let factory = Arc::new(DynamicEnvProbeFactory {
+            bin_dir: bin_dir.clone(),
+            executable: bin_dir.join("fake-codex"),
+            out_dir,
+            seq: std::sync::atomic::AtomicUsize::new(0),
+            captures: Arc::clone(&captures),
+        });
+        let mut rt = InProcessTransport::start(
+            RuntimeConfig {
+                state_path: Some(state_path),
+                host_managed_dispatch: false,
+            },
+            factory,
+            || {},
+        );
+        assert!(rt.snapshot().bots.iter().any(|b| b.id == "bot-proxy"));
+
+        let wait_capture_count = |n: usize| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if captures.lock().unwrap().len() >= n {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            panic!(
+                "expected {n} captures, got {}",
+                captures.lock().unwrap().len()
+            );
+        };
+
+        // 1) 代理 A：定时任务新进程收到 A 与自定义 PATH。
+        winc_editor::proxy::configure(&winc_config::Config {
+            network_proxy: Some("http://127.0.0.1:19101".to_owned()),
+            network_no_proxy: Some("localhost,127.0.0.1".to_owned()),
+            network_proxy_agent: Some(true),
+            ..winc_config::Config::default()
+        });
+        rt.send(RuntimeCommand::RunScheduleNow {
+            bot_id: "bot-proxy".to_owned(),
+            schedule_id: "s-proxy".to_owned(),
+        })
+        .unwrap();
+        wait_capture_count(1);
+        let env1 = wait_for_probe_output(&captures.lock().unwrap()[0].2);
+        assert_eq!(
+            env1.get("http_proxy").map(String::as_str),
+            Some("http://127.0.0.1:19101")
+        );
+        assert_eq!(
+            env1.get("HTTPS_PROXY").map(String::as_str),
+            Some("http://127.0.0.1:19101")
+        );
+        assert_eq!(
+            env1.get("no_proxy").map(String::as_str),
+            Some("localhost,127.0.0.1")
+        );
+        assert!(env1["PATH"].contains(&bin_dir.display().to_string()));
+        assert!(!env1["ARGS"].contains("--dangerously-skip-permissions"));
+
+        // 2) 切换到代理 B：自动派工（Codex + skip 请求）收到 B，且不携带 Antigravity 专属 flag。
+        winc_editor::proxy::configure(&winc_config::Config {
+            network_proxy: Some("http://127.0.0.1:19102".to_owned()),
+            network_no_proxy: Some("internal.local,127.0.0.1".to_owned()),
+            network_proxy_agent: Some(true),
+            ..winc_config::Config::default()
+        });
+        rt.send(RuntimeCommand::DispatchTask(dispatch_request(
+            &repo_codex,
+            "feat/proxy-codex",
+            Backend::Codex,
+            &wt_codex,
+            "check proxy B",
+            Some("skip"),
+        )))
+        .unwrap();
+        wait_capture_count(2);
+        let env2 = wait_for_probe_output(&captures.lock().unwrap()[1].2);
+        assert_eq!(
+            env2.get("http_proxy").map(String::as_str),
+            Some("http://127.0.0.1:19102")
+        );
+        assert_eq!(
+            env2.get("ALL_PROXY").map(String::as_str),
+            Some("http://127.0.0.1:19102")
+        );
+        assert_eq!(
+            env2.get("NO_PROXY").map(String::as_str),
+            Some("internal.local,127.0.0.1")
+        );
+        assert!(!env2["ARGS"].contains("--dangerously-skip-permissions"));
+
+        // 3) 关闭代理（Clear）：Antigravity 自动派工（默认 skip）通过 PATH 命中 fake agy，
+        //    带 `--dangerously-skip-permissions` 且无 PROXY_VARS。
+        winc_editor::proxy::configure(&winc_config::Config {
+            network_proxy: Some("http://127.0.0.1:19102".to_owned()),
+            network_proxy_agent: Some(false),
+            ..winc_config::Config::default()
+        });
+        rt.send(RuntimeCommand::DispatchTask(dispatch_request(
+            &repo_agy,
+            "feat/proxy-agy-off",
+            Backend::Antigravity,
+            &wt_agy_off,
+            "check clear",
+            None,
+        )))
+        .unwrap();
+        wait_capture_count(3);
+        let env3 = wait_for_probe_output(&captures.lock().unwrap()[2].2);
+        for key in winc_editor::proxy::PROXY_VARS {
+            assert_eq!(
+                env3.get(key).map(String::as_str),
+                Some("__UNSET__"),
+                "expected {key} unset when proxy disabled"
+            );
+        }
+        assert!(env3["ARGS"].contains("--dangerously-skip-permissions"));
+        assert!(env3["PATH"].contains(&bin_dir.display().to_string()));
+
+        // 4) Antigravity 显式 ask 权限不带 `--dangerously-skip-permissions`。
+        rt.send(RuntimeCommand::DispatchTask(dispatch_request(
+            &repo_agy,
+            "feat/proxy-agy-ask",
+            Backend::Antigravity,
+            &wt_agy_ask,
+            "check ask",
+            Some("ask"),
+        )))
+        .unwrap();
+        wait_capture_count(4);
+        let env4 = wait_for_probe_output(&captures.lock().unwrap()[3].2);
+        assert!(!env4["ARGS"].contains("--dangerously-skip-permissions"));
+
+        // 5) SSH 未就绪 -> 定时与自动派工均失败且不启动新进程。
+        winc_editor::proxy::configure(&winc_config::Config {
+            network_proxy_agent: Some(true),
+            network_ssh_proxy: winc_config::SshProxy {
+                enabled: Some(true),
+                host: Some("unused.invalid".to_owned()),
+                auto_start: Some(false),
+                ..Default::default()
+            },
+            ..winc_config::Config::default()
+        });
+        rt.send(RuntimeCommand::RunScheduleNow {
+            bot_id: "bot-proxy".to_owned(),
+            schedule_id: "s-proxy-ssh".to_owned(),
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if rt
+                .snapshot()
+                .schedule_history
+                .iter()
+                .any(|r| r.status == ScheduleRunStatus::Failed)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            rt.snapshot().schedule_history.iter().any(|r| {
+                r.status == ScheduleRunStatus::Failed
+                    && r.error_code.as_deref() == Some("connect_failed")
+            })
+        );
+        rt.send(RuntimeCommand::DispatchTask(dispatch_request(
+            &repo_codex,
+            "feat/proxy-ssh-fail",
+            Backend::Codex,
+            &wt_ssh_fail,
+            "check ssh fail",
+            None,
+        )))
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if rt
+                .snapshot()
+                .dispatches
+                .iter()
+                .any(|d| d.branch == "feat/proxy-ssh-fail" && d.status == DispatchStatus::Failed)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            rt.snapshot()
+                .dispatches
+                .iter()
+                .any(|d| d.branch == "feat/proxy-ssh-fail" && d.status == DispatchStatus::Failed)
+        );
+        assert_eq!(captures.lock().unwrap().len(), 4);
 
         rt.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
