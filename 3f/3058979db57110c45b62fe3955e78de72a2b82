@@ -1,0 +1,33 @@
+crates/winc-ade-app/src/draw.rs
+  s_ae9c489a08e8fa::t_9602fa2360b2c4 22-24,261-262,322-323,4311,4322-4360
+crates/winc-ade-app/src/layout.rs
+  s_ae9c489a08e8fa::t_b43253e1fbbd0d 163-164
+crates/winc-ade-app/src/schedules.rs
+  s_ae9c489a08e8fa::t_ba1e3c99f10ce0 202
+crates/winc-app/src/app.rs
+  s_ae9c489a08e8fa::t_13699fb58d4cfd 1250-1272,1276,1280-1282,1336,1352,1391,1406,1434,1449,1761-1769
+crates/winc-app/src/app/lifecycle/events.rs
+  s_ae9c489a08e8fa::t_8908ecbaffa679 795-799,802
+crates/winc-app/src/shell.rs
+  s_ae9c489a08e8fa::t_6426fdb0e5b8d4 321-322,327-341,409-410,445-446
+crates/winc-app/src/ui_kit.rs
+  s_ae9c489a08e8fa::t_cd7cbf1c1d4bda 208-210
+crates/winc-ade-app/src/lib.rs
+  s_ae9c489a08e8fa::t_5dcddb83f03efb 804,1143,3497-3504,4896,5162,5187,6100,6620,7488-7550,9184
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "3f3058979db57110c45b62fe3955e78de72a2b82",
+  "prompts": {},
+  "sessions": {
+    "s_ae9c489a08e8fa": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2d074-b4ae-7b20-b932-aa405c0eb39f",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
