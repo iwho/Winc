@@ -1,0 +1,26 @@
+Cargo.lock
+  h_3731d806487ea6 3952,4037-4045
+Cargo.toml
+  h_3731d806487ea6 26
+crates/winc-editor/Cargo.toml
+  h_3731d806487ea6 20
+crates/winc-editor/src/lib.rs
+  h_3731d806487ea6 22
+crates/winc-proxy/Cargo.toml
+  h_3731d806487ea6 1-19
+crates/winc-proxy/src/system.rs
+  h_3731d806487ea6 8-9,11,14,195-199,207-236
+scripts/check-upstream-sync.sh
+  h_3731d806487ea6 202,206-213
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "f245724ba1d54806b199054c8dbd757aed0a366c",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
