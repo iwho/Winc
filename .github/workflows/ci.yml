@@ -1,17 +1,19 @@
 # Build checks: rustfmt, and clippy (warnings fail), the tests, and the documentation build
-# (warnings fail) on macOS, Linux, and Windows, for pull requests into `dev` and for every push to
-# `dev`. Pull requests that change only documentation or repository templates skip the builds.
+# (warnings fail) on macOS, Linux, and Windows, for pull requests into `main` or `dev` and for every
+# push to `main` or `dev`. Pull requests that change only documentation or repository templates skip
+# the builds.
 #
-# Pull requests into `main` come only from `dev`, so they are not built again: a required check is
-# matched on the pull request's head commit, and the push to `dev` already checked that commit.
+# `main` is Krabo's daily mainline; `dev` remains covered for compatibility with upstream mirror and
+# legacy branches.
 #
 # Clippy with the documentation build, and the tests, run as separate jobs on each platform, so
 # that neither waits for the other.
 #
-# Caches: a pull request can read caches saved by its own branch or by `dev`, but not by other pull
-# requests. Pushes to `dev` save the dependency cache and pull requests only restore it, so they
-# recompile little more than the workspace crates. Each job keeps its own cache: Clippy and the
-# documentation build need only the metadata of the dependencies, the tests need them compiled.
+# Caches: a pull request can read caches saved by its own branch or by `main` / `dev`, but not by
+# other pull requests. Pushes to `main` or `dev` save the dependency cache and pull requests only
+# restore it, so they recompile little more than the workspace crates. Each job keeps its own cache:
+# Clippy and the documentation build need only the metadata of the dependencies, the tests need them
+# compiled.
 #
 # "CI" collects the results. It is the check to require in the branch rules, because skipped jobs
 # do not report the names that a rule expects.
@@ -31,10 +33,10 @@ name: CI
 
 on:
   pull_request:
-    branches: [dev]
+    branches: [main, dev]
     types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
-    branches: [dev]
+    branches: [main, dev]
   workflow_dispatch:
 
 permissions:
@@ -74,9 +76,9 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Any change outside the paths listed below counts as code. Pushes to `dev` and manual runs
-      # always build, so that the cache stays current. "remote" marks a pull request that changes
-      # how the client reaches a remote host or the server it starts there.
+      # Any change outside the paths listed below counts as code. Pushes to `main` or `dev` and
+      # manual runs always build, so that the cache stays current. "remote" marks a pull request
+      # that changes how the client reaches a remote host or the server it starts there.
       - name: Changed files
         id: diff
         env:
@@ -144,7 +146,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/dev' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -184,7 +186,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/dev' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}
 
       # The terminal tests start the installed shells (zsh and fish are skipped when missing); the
       # font tests need a monospace font and a CJK font.

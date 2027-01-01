@@ -168,7 +168,7 @@ Unix 秒选择原文，核对差异后复制回 MEMORY.md。主题文件保持�
 
 ### ADE Bots 交付
 
-- 架构师用 plan 提交方案，确认后查收实施 task。派工指定 --from-bot 和 --base 本地目标分支。派工完成后，发起架构师核对 worktree、branch、完整提交与测试。文档和静态资源可由同一 Bot 给自己建 task 自审。代码改动给不同的独立审查 Bot 建 review。均须指定派工 worktree 与 branch，审查通过用 done --verdict pass，备注文件写 JSON，sha 为完整提交，risk 为 low/medium/high/unknown，build 和 tests 为 true，evidence 写审查与测试依据。回执只生成 merge 提案。中高风险和超范围变更必须由不同 Bot 独立审查，桌面人工授权 Cargo 验收并确认合入。
+- 架构师用 plan 提交方案，确认后查收实施 task。派工指定 --from-bot 和 --base 本地目标分支（Krabo 日常主干显式 --base main，分支与同步规范见 docs/architecture/krabo-workflow.md）。派工完成后，发起架构师核对 worktree、branch、完整提交与测试。文档和静态资源可由同一 Bot 给自己建 task 自审。代码改动给不同的独立审查 Bot 建 review。均须指定派工 worktree 与 branch，审查通过用 done --verdict pass，备注文件写 JSON，sha 为完整提交，risk 为 low/medium/high/unknown，build 和 tests 为 true，evidence 写审查与测试依据。回执只生成 merge 提案。中高风险和超范围变更必须由不同 Bot 独立审查，桌面人工授权 Cargo 验收并确认合入。
 - 桌面 on_wake / on_resumed 刷新快照后串行扫描。开启低风险自动合入时，项目根目录必须已登记且与派工架构师的 workspace_dir 完全一致。只给可信仓库配置此关联，保护好本机 Git 配置、项目登记、Bot 绑定和 ade-delivery.json，禁止 Worker 写入这些信任数据。
 - 无点击路径要求已完成派工、非空会话、对应审查回执与开放提案完全匹配。检查 Git 登记、共同 git common-dir、两端分支和干净状态。以目标缓存 SHA（如有）和锁内 HEAD 为基线，源必须保持验收 SHA。仅允许新增或修改最多八个普通非执行 UTF-8 文件，每个最多 256 KiB，路径仅允许 ASCII 字母、数字、点、下划线和连字符，不允许隐藏路径。脚本、符号链接、二进制、删除和改名均转人工。
 - 自审范围包括 README.md、docs/ 下的 .md、locales/ 或 crates/winc-i18n/locales/ 下的简单 Fluent 键值翻译，以及 styles/ 或 assets/styles/ 下的 CSS 类样式（十六进制颜色和有限像素尺寸）。非 Markdown 累计增删最多 60 行，每行最多 240 字节。表达式、外部引用、敏感权限文案等超出范围。

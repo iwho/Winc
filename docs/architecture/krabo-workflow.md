@@ -1,0 +1,66 @@
+# Krabo 分支、CI 与协作规范
+
+本文档说明 Krabo 仓库的分支模型、常规 CI 适配范围、上游发布保护边界，以及
+Bot 派工和上游同步流程。
+
+## 分支模型
+
+| 分支 | 用途 |
+| --- | --- |
+| `main` | 日常主干。新功能、修复、Bot 派工与经审查的上游同步均合入 `main`。 |
+| `feature/*` | 功能开发分支，从 `main` 切出，验收后合回 `main`。 |
+| `fix/*` | 缺陷修复分支，从 `main` 切出，验收后合回 `main`。 |
+| `release/*` | 发布准备与维护分支，按需从 `main` 切出。 |
+| `upstream/*` | 上游同步分支，用于引入上游 `DEEIX-AI/Winc` 变更，经审查与验证后合回 `main`。 |
+| `winc-ade` | 历史保留分支，保留既有提交历史，不再作为新的日常主干。 |
+| `dev` | 兼容性分支，保留给上游镜像和既有 CI 规则兼容。 |
+
+## Bot 派工与合入
+
+- 通过 `winc-ade dispatch` 或 `winc-aded dispatch` 派工时，**必须显式传入 `--base main`**，避免未传时默认从主仓当前 `HEAD` 切分支或缺失交付目标分支。
+- 示例：
+
+  ```bash
+  winc-ade dispatch \
+    --repo <repo-path> \
+    --branch feature/<topic> \
+    --base main \
+    --from-bot <bot-id> \
+    --brief "<自包含任务说明与验收标准>"
+  ```
+
+- 审查回执生成的 merge 提案以派工记录中的 `base_ref`（即 `main`）为合入目标。
+- 详情见 [`docs/architecture/bot-coordination.md`](bot-coordination.md) 与 [`docs/architecture/context-map.md`](context-map.md)。
+
+## 上游同步流程
+
+1. 拉取上游引用：`git fetch upstream`。
+2. 从 `main` 切出 `upstream/<日期或版本>` 分支（例如 `upstream/2026-12-10`），在该分支合并上游变更并解决冲突。
+3. 执行相应检查与审查，确认不破坏 Krabo 品牌隔离、打包配置和上游保护守卫。
+4. 经审查通过后再合回 `main`，禁止将未审查的上游提交直接推入 `main`。
+
+## CI 与上游保护
+
+- **常规 CI（`.github/workflows/ci.yml`）**：
+  - `pull_request` 和 `push` 同时监听 `[main, dev]`。
+  - `lint` 与 `test` 任务中的 `Swatinem/rust-cache@v2` 在 `refs/heads/main` 和 `refs/heads/dev` 上保存缓存（`save-if`），PR 仅恢复缓存。
+  - 权限保持最小集 `permissions: contents: read`，不新增自动发布、写权限或密钥使用。
+- **PR 校验（`.github/workflows/pull-request-checks.yml`）**：
+  - 通用检查 `commits`（`Commit messages`）对所有仓库与目标分支保持生效，权限保持最小集（工作流级 `permissions: {}`，`version` 任务仅保留 `contents: read`）。
+  - 两个发布专用检查 `source`（`Source branch`：`base.ref == 'main'` 时仅允许本仓 `dev` 合入 `main`）和 `version`（`Release version`：校验 `VERSION` 未被 `v<version>` 标签发布）限定为 `github.event.pull_request.base.ref == 'main' && github.repository != 'iwho/krabo'`：不适用于 `iwho/krabo` 日常 `main` PR（`feature/*`、`fix/*`、`upstream/*`、`release/*` 等分支均正常走日常校验），在 `DEEIX-AI/Winc` 和其他仓库仍保留原发布保护行为。
+- **保留的上游发布与仓库保护**（均未放宽或删除）：
+  - `.github/workflows/release-tag.yml`：`push.branches: [main]`，但受 `github.repository == 'DEEIX-AI/Winc' && github.ref == 'refs/heads/main'` 保护，避免在 Fork/Krabo 仓库自动打标签并触发发布。
+  - `.github/workflows/release.yml` 与 `.github/workflows/release-arch-repo.yml`：保留 `github.repository == 'DEEIX-AI/Winc'` 守卫。
+  - `.github/workflows/pull-requests.yml`、`.github/workflows/labels.yml`、`.github/workflows/issue-triage.yml`：保留 `github.repository == 'DEEIX-AI/Winc'` 守卫（`pull-requests.yml` 与 `.github/scripts/drafts.js` 仍只处理 `dev` 分支草稿）。
+  - `.github/workflows/agent-ci.yml`：仍仅监听 `[winc-agent, agent]`（含 `github.head_ref != 'dev'` 边界检查条件）。
+  - `.github/workflows/ade-release.yml` 与 `.github/workflows/agent-release.yml`：仍仅由 `ade-v*` / `agent-v*` 标签或手动 `workflow_dispatch` 触发，不绑定 `main` push 自动发布。
+
+## Bot 与同步代码硬编码核查
+
+当前运行时代码无分支名硬编码阻塞日常 `main` 主干工作流（未修改业务代码）：
+
+- `crates/winc-ade-runtime/src/transport.rs` 与 `worktree.rs`：派工 `base_ref` 取自请求参数；未传时回退到主仓当前 `HEAD`，因此文档要求显式 `--base main`。
+- `crates/winc-ade-runtime/src/delivery.rs`：合入目标取自 `dispatch.base_ref`（即 `Ticket.target`），无硬编码分支名。
+- `crates/winc-ade-runtime/src/bot_sync.rs`：通过 `git symbolic-ref --short HEAD` 读取当前分支并同步到 `origin`，无硬编码分支名（测试夹具使用 `main`）。
+- `crates/winc-ade-runtime/src/ipc.rs`、`codec.rs`、`store.rs`：逻辑层不硬编码分支名；`"winc-ade"` 仅出现在单元测试夹具中。
+- **可选后续项（未改代码）**：`crates/winc-ade-runtime/src/bot_home.rs` 内嵌的 `render_dispatch_skill_md` / `render_item_skill_md` 提示文案当前只写 `--base <base-ref>` / `--base 本地目标分支`；若希望 Bot 自动读到 Krabo 约定，可在业务代码任务中补充推荐 `--base main` 的提示。

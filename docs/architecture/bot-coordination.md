@@ -22,7 +22,7 @@
 Bot 会话 (阅读 skills/dispatch/SKILL.md)
   │
   ▼
-winc-aded dispatch --repo <path> --branch <new> --agent <backend> --from-bot <id> --brief "<task>"
+winc-aded dispatch --repo <path> --branch <new> --base main --agent <backend> --from-bot <id> --brief "<task>"
   │  (回环 TCP + winc-aded.json 恒定时间 Bearer Token 鉴权)
   ▼
 DaemonServer -> Engine::handle_command(RuntimeCommand::DispatchTask)
@@ -57,7 +57,8 @@ Worker 回合结束 / 失败
   失或卡死在未投递状态。
 - **隔离 Worktree（规避 `#16226` / `#24173`）**：派工默认创建独立
   `git worktree` 并自动登记可见；Worker 改动集中在独立分支，便于在 `Review`
-  岛审阅 Diff 后合并或清理。
+  岛审阅 Diff 后合并或清理。针对 Krabo 日常主干合入时显式传入 `--base main`，
+  分支与上游同步规范见 [`docs/architecture/krabo-workflow.md`](krabo-workflow.md)。
 
 ### 自动下发的 Skill
 
