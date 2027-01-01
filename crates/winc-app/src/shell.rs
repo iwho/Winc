@@ -424,6 +424,8 @@ pub struct HostContext<'a> {
     pub viewport: (f32, f32),
     /// 系统缩放因子。
     pub scale_factor: f64,
+    /// 顶栏左侧原生/桌面窗口控制按钮右边缘距窗口左边缘的宽度（逻辑像素）。
+    pub controls_left_inset: f32,
     /// 顶栏右侧原生窗口控制按钮预留宽度（逻辑像素）。
     pub controls_right_inset: f32,
     /// 当前主题调色板引用。

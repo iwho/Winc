@@ -5149,6 +5149,7 @@ impl ShellHost for WincAdeShell {
             selected_diff_file: self.selected_diff_file.as_ref(),
             inbox_unread_only: self.inbox_unread_only,
             hover: self.hover,
+            controls_left_inset: ctx.controls_left_inset,
             controls_right_inset: ctx.controls_right_inset,
             focus: self.focus,
             composer: &self.composer,
@@ -6187,6 +6188,7 @@ mod tests {
         f(&mut HostContext {
             viewport: (1440.0, 900.0),
             scale_factor: 1.0,
+            controls_left_inset: 0.0,
             controls_right_inset: 132.0,
             palette: &winc_theme::DARK,
             fonts: Default::default(),
@@ -6707,6 +6709,7 @@ mod tests {
             &mut HostContext {
                 viewport: (1200.0, 800.0),
                 scale_factor: 1.0,
+                controls_left_inset: 0.0,
                 controls_right_inset: 0.0,
                 palette: &winc_theme::DARK,
                 fonts: Default::default(),
@@ -9271,6 +9274,7 @@ mod tests {
             &mut HostContext {
                 viewport: (1200.0, 800.0),
                 scale_factor: 1.0,
+                controls_left_inset: 0.0,
                 controls_right_inset: 0.0,
                 palette: &winc_theme::DARK,
                 fonts: Default::default(),

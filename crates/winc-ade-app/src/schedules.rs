@@ -190,6 +190,7 @@ mod tests {
         f(&mut HostContext {
             viewport: (1440.0, 900.0),
             scale_factor: 1.0,
+            controls_left_inset: 0.0,
             controls_right_inset: 0.0,
             palette: &winc_theme::DARK,
             fonts: Default::default(),

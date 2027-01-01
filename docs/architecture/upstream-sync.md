@@ -10,7 +10,7 @@
 
 | 区域 | 代表路径 | 风险等级 | 策略 |
 | --- | --- | --- | --- |
-| **安全区** | `crates/winc-agent`、`crates/winc-ade`、`crates/winc-ade-app`、`crates/winc-ade-runtime`、`crates/winc-app/src/app/agent`、`crates/winc-app/src/view/agent` | 低（上游不触碰） | 核对跨 crate trait / API 变更即可 |
+| **安全区** | `crates/winc-agent`、`crates/winc-proxy`、`crates/winc-ade`、`crates/winc-ade-app`、`crates/winc-ade-runtime`、`crates/winc-app/src/app/{agent,shell_host.rs}`、`crates/winc-app/src/view/agent` | 低（上游不触碰） | 核对跨 crate trait / API 变更即可 |
 | **共享高危区** | `crates/winc-app/src/app/{input,workspace,settings,lifecycle,terminal,git,editor}`、`crates/winc-app/src/view/{status,workspace,settings}.rs`、`crates/winc-editor`、`crates/winc-config`、`crates/winc-layout`、`crates/winc-i18n`、`crates/winc-keymap` | 高（语义覆盖与大量文本冲突） | 按“上游新结构 + 补回我方薄钩子”解冲突，并做反向 diff 审计 |
 | **品牌与发布保护区** | `VERSION`、`README.md`、`README.zh-CN.md`、`xtask/src/{dmg,main,sparkle,icons}.rs`、`xtask/assets/krabo/icon.svg`、`.github/workflows/*` | 极高（直接影响品牌、打包与误触发发布） | 逐项显式保留，禁止 `--theirs` 整文件覆盖 |
 
@@ -76,8 +76,8 @@
 | **版本与品牌隔离** | `crates/winc-app/src/app/settings/about.rs` | `KRABO_ICON`、`AboutBrand::Krabo` | About 页图标与品牌展示丢失 |
 | **打包与图标** | `xtask/src/dmg.rs` | `APP_PACKAGE = "winc-ade"`、`KRABO_EXECUTABLE = "krabo"`、`Krabo.app`、`dev.krabo.app`、`xtask/assets/krabo/icon.svg` | 本地 `cargo xtask app/dmg` 打包目标错乱 |
 | **打包与图标** | `xtask/src/main.rs` | `krabo-icon`、`krabo-ico` 子命令 | Krabo 图标生成命令丢失 |
-| **工作区与核心 crate** | `Cargo.toml` | `winc-ade-app`、`winc-ade-runtime`、`winc-agent` 均在 workspace | ADE 与 Agent 运行时脱离构建 |
-| **代理注入链路** | `crates/winc-editor/src/proxy/{mod,bridge,system}.rs` | `ProxyPolicy`、`StatusSnapshot`、`Bridge`、`socks5_probe` | SSH SOCKS5 隧道/HTTP 桥接与代理检测失效 |
+| **工作区与核心 crate** | `Cargo.toml` | `winc-ade-app`、`winc-ade-runtime`、`winc-agent`、`winc-proxy` 均在 workspace | ADE、Agent 运行时或代理脱离构建 |
+| **代理注入链路** | `crates/winc-proxy/src/{lib,bridge,system}.rs` + `crates/winc-editor/src/lib.rs` | `ProxyPolicy`、`StatusSnapshot`、`Bridge`、`socks5_probe`、`pub use winc_proxy as proxy;` | SSH SOCKS5 隧道/HTTP 桥接与代理检测失效 |
 | **代理状态栏钩子** | `crates/winc-app/src/view/status.rs` | `winc_editor::proxy::status()` | 状态栏代理状态图标丢失 |
 | **Agent/ADE 钩子** | `crates/winc-app/src/app/agent/{panel,composer,events/session}.rs` | `ends_with_ade_confirm_question`、`dismiss_current_ade_confirm`、`skip_permissions` | 实施确认弹窗或派工权限隔离失效 |
 | **配置与语言键** | `crates/winc-config/src/config/fields.rs` | `agent_enabled`、`agent_read_only_while_open`、`agent_expand_process`、`agent_show_pet`、`agent_stall_timeout`、`agent_content_max_width`、`agent_client_order`、`agent_executable` | 已有用户配置被忽略或重置 |
@@ -95,7 +95,7 @@ bash scripts/check-upstream-sync.sh --base "$MERGE_BASE" --upstream upstream/mai
 # 2. 编译与核心单测
 cargo check --workspace --all-targets
 cargo test -p winc-ade-runtime -p winc-ade-app -p winc-agent -p winc-config -p winc-i18n -p winc-layout
-cargo test -p winc-editor proxy
+cargo test -p winc-proxy
 cargo test -p winc-editor git::worktree
 cargo test -p winc-app about
 

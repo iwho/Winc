@@ -186,6 +186,8 @@ pub struct DrawState<'a> {
     pub inbox_unread_only: bool,
     /// 鼠标悬停坐标。
     pub hover: (f32, f32),
+    /// 顶部左侧原生/桌面窗口控制按钮右边缘距窗口左边缘的宽度。
+    pub controls_left_inset: f32,
     /// 顶部右侧原生窗口控制按钮预留宽度。
     pub controls_right_inset: f32,
     /// 当前输入焦点。
@@ -757,35 +759,68 @@ fn draw_thread_row(
 }
 
 struct NavTopGeometry {
+    header: Rect,
+    brand: Option<Rect>,
     inbox: Rect,
+    badge: Option<Rect>,
     search: Option<Rect>,
     clear: Option<Rect>,
     list: Rect,
 }
 
-// Keep the host's native title-bar area clear across macOS window modes.
-const NAV_TITLE_BAR_INSET: f32 = if cfg!(target_os = "macos") {
-    winc_theme::TOP_BAR
-} else {
-    0.0
-};
+const NAV_INBOX_BADGE_OFFSET_X: f32 = 22.0;
+const NAV_INBOX_BADGE_HEIGHT: f32 = 16.0;
+const NAV_INBOX_BADGE_PAD_RIGHT: f32 = 4.0;
+const NAV_BRAND_LOGO_SIZE: f32 = 18.0;
 
 fn nav_top_geometry(
+    nav: Rect,
     clip: Rect,
     pad: f32,
-    title_bar_inset: f32,
+    controls_left_inset: f32,
+    badge_w: f32,
     show_search: bool,
     has_query: bool,
 ) -> NavTopGeometry {
+    let header = Rect::new(nav.x, nav.y, nav.w, TOP_BAR.min(nav.h));
     let inner_w = (clip.w - pad * 2.0).max(0.0);
-    let inbox = Rect::new(clip.x + pad, clip.y + 5.0 + title_bar_inset, inner_w, 30.0);
+    let btn_h = BUTTON_SMALL.min(header.h);
+    let btn_y = header.y + (header.h - btn_h) * 0.5;
+    let has_left_controls = controls_left_inset > header.x;
+    let inbox_right = clip.right() - pad;
+    let min_x = if has_left_controls {
+        (controls_left_inset + 6.0).min(inbox_right)
+    } else {
+        clip.x + pad
+    };
+    let desired_inbox_w = if badge_w > 0.0 {
+        NAV_INBOX_BADGE_OFFSET_X + badge_w + NAV_INBOX_BADGE_PAD_RIGHT
+    } else {
+        BUTTON_SMALL
+    };
+    let inbox_w = desired_inbox_w.min((inbox_right - min_x).max(0.0));
+    let inbox = Rect::new((inbox_right - inbox_w).max(min_x), btn_y, inbox_w, btn_h);
+    let badge = (badge_w > 0.0 && inbox_w >= NAV_INBOX_BADGE_OFFSET_X + badge_w).then(|| {
+        Rect::new(
+            inbox.x + NAV_INBOX_BADGE_OFFSET_X,
+            inbox.y + (inbox.h - NAV_INBOX_BADGE_HEIGHT) * 0.5,
+            badge_w,
+            NAV_INBOX_BADGE_HEIGHT,
+        )
+    });
+    let brand = (!has_left_controls)
+        .then(|| {
+            let w = (inbox.x - 6.0 - min_x).max(0.0);
+            Rect::new(min_x, header.y, w, header.h)
+        })
+        .filter(|r| r.w > 0.0);
     let (search, clear, list_top) = if show_search {
-        let search_rect = Rect::new(clip.x + pad, inbox.bottom() + 6.0, inner_w, 30.0);
+        let search_rect = Rect::new(clip.x + pad, header.bottom() + 4.0, inner_w, 30.0);
         let clear_rect = has_query
             .then(|| Rect::new(search_rect.right() - 24.0, search_rect.y + 6.0, 18.0, 18.0));
         (Some(search_rect), clear_rect, search_rect.bottom() + 8.0)
     } else {
-        (None, None, inbox.bottom() + 8.0)
+        (None, None, header.bottom() + 6.0)
     };
     let list = Rect::new(
         clip.x,
@@ -794,10 +829,23 @@ fn nav_top_geometry(
         (clip.bottom() - list_top - 4.0).max(0.0),
     );
     NavTopGeometry {
+        header,
+        brand,
         inbox,
+        badge,
         search,
         clear,
         list,
+    }
+}
+
+fn inbox_badge_label(unread: usize) -> Option<String> {
+    if unread == 0 {
+        None
+    } else if unread > 99 {
+        Some("99+".to_owned())
+    } else {
+        Some(unread.to_string())
     }
 }
 
@@ -817,16 +865,59 @@ fn draw_nav_card(
     let search_text = state.search.text();
     let has_query = !search_text.is_empty();
     let show_search = state.search_open || has_query;
-    let top_geo = nav_top_geometry(clip, pad, NAV_TITLE_BAR_INSET, show_search, has_query);
+    let unread = state
+        .snapshot
+        .inbox
+        .iter()
+        .filter(|i| i.state == InboxState::Unread)
+        .count();
+    let badge_text = inbox_badge_label(unread);
+    let badge_font = Font::ui(fonts.ui_small).bold();
+    let badge_w = badge_text
+        .as_deref()
+        .map_or(0.0, |text| (frame.measure(badge_font, text) + 10.0).max(16.0));
+    let top_geo = nav_top_geometry(
+        nav,
+        clip,
+        pad,
+        state.controls_left_inset,
+        badge_w,
+        show_search,
+        has_query,
+    );
+    let header_clip = top_geo.header.intersect(clip);
 
-    // 1. 顶部常驻 Inbox 入口（无未读时也可点击进入，有未读时右侧显示计数角标）
+    // 1. 顶部与中/右栏 TOP_BAR 对齐：左侧在无窗口控制按钮时展示轻量品牌标识，右侧常驻 Inbox 按钮 + 未读数字气泡。
+    if let Some(brand_rect) = top_geo.brand {
+        let brand_clip = brand_rect.intersect(header_clip);
+        let logo_rect = Rect::new(
+            brand_rect.x,
+            brand_rect.y + (brand_rect.h - NAV_BRAND_LOGO_SIZE) * 0.5,
+            NAV_BRAND_LOGO_SIZE,
+            NAV_BRAND_LOGO_SIZE,
+        );
+        if brand_rect.w >= NAV_BRAND_LOGO_SIZE {
+            draw_krabo_logo(frame, logo_rect, brand_clip);
+        }
+        let title_x = logo_rect.right() + 6.0;
+        if title_x < brand_rect.right() {
+            frame.text(
+                Font::ui(fonts.ui).bold(),
+                (title_x, fonts.ui_baseline(top_geo.header, fonts.ui)),
+                crate::APP_TITLE,
+                p.text,
+                brand_clip,
+            );
+        }
+    }
+
     let inbox_rect = top_geo.inbox;
     let inbox_active = state.view == MainView::Inbox;
     let inbox_hovered = inbox_rect.contains(state.hover.0, state.hover.1);
     if inbox_active {
-        frame.rect_clipped(inbox_rect, RADIUS_TAB, p.selected_inactive, clip);
+        frame.rect_clipped(inbox_rect, RADIUS_ROW, p.selected_inactive, header_clip);
     } else if inbox_hovered {
-        frame.rect_clipped(inbox_rect, RADIUS_TAB, p.hover, clip);
+        frame.rect_clipped(inbox_rect, RADIUS_ROW, p.hover, header_clip);
     }
     let inbox_fg = if inbox_active || inbox_hovered {
         p.text
@@ -835,44 +926,23 @@ fn draw_nav_card(
     };
     icons::bell(
         frame,
-        (inbox_rect.x + 14.0, inbox_rect.y + inbox_rect.h * 0.5),
+        (inbox_rect.x + 12.0, inbox_rect.y + inbox_rect.h * 0.5),
         inbox_fg,
-        inbox_rect,
+        inbox_rect.intersect(header_clip),
     );
-    frame.text(
-        Font::ui(fonts.ui),
-        (inbox_rect.x + 28.0, fonts.ui_baseline(inbox_rect, fonts.ui)),
-        "Inbox",
-        inbox_fg,
-        inbox_rect,
-    );
-    let unread = state
-        .snapshot
-        .inbox
-        .iter()
-        .filter(|i| i.state == InboxState::Unread)
-        .count();
-    if unread > 0 {
-        let badge_text = unread.to_string();
-        let bw = (frame.measure(Font::ui(fonts.ui_small), &badge_text) + 10.0).max(18.0);
-        let bh = 18.0;
-        let badge_rect = Rect::new(
-            inbox_rect.right() - bw - 6.0,
-            inbox_rect.y + (inbox_rect.h - bh) * 0.5,
-            bw,
-            bh,
-        );
-        frame.rect_clipped(badge_rect, bh * 0.5, p.accent_fill, inbox_rect);
-        let tw = frame.measure(Font::ui(fonts.ui_small), &badge_text);
+    if let (Some(badge_rect), Some(text)) = (top_geo.badge, badge_text.as_deref()) {
+        let badge_clip = badge_rect.intersect(header_clip);
+        frame.rect_clipped(badge_rect, badge_rect.h * 0.5, p.accent_fill, badge_clip);
+        let tw = frame.measure(badge_font, text);
         frame.text(
-            Font::ui(fonts.ui_small),
+            badge_font,
             (
                 badge_rect.x + (badge_rect.w - tw) * 0.5,
                 fonts.ui_baseline(badge_rect, fonts.ui_small),
             ),
-            &badge_text,
+            text,
             p.text_on_accent,
-            badge_rect,
+            badge_clip,
         );
     }
     push_top_hit(out, inbox_rect, HitTarget::SelectView(MainView::Inbox));
@@ -4317,7 +4387,7 @@ fn draw_status_bar(
         rect: gear_rect,
         target: HitTarget::OpenSettings,
     });
-    lx = gear_rect.right() + 8.0;
+    lx = gear_rect.right() + 6.0;
 
     if let Some(proxy) = state.proxy {
         let proxy_rect = Rect::new(gear_rect.right() + 4.0, bar.y + 2.0, 22.0, 22.0);
@@ -4355,11 +4425,10 @@ fn draw_status_bar(
             rect: proxy_rect,
             target: HitTarget::ToggleProxyMenu,
         });
-        lx = proxy_rect.right() + 8.0;
+        lx = proxy_rect.right() + 6.0;
     }
 
     if !state.agent_quotas.is_empty() {
-        lx += 10.0;
         let sep_x = lx;
         frame.rect_clipped(
             Rect::new(sep_x, bar.y + 6.0, 1.0, (bar.h - 12.0).max(0.0)),
@@ -4367,7 +4436,7 @@ fn draw_status_bar(
             p.border.alpha(0.45),
             bar,
         );
-        lx += 8.0;
+        lx += 7.0;
 
         let font = Font::ui(fonts.ui_small);
         let strip_x = lx;
@@ -8113,36 +8182,80 @@ mod tests {
         for width in [1280.0, 740.0] {
             let layout = AdeLayout::compute(Rect::new(0.0, 0.0, width, 700.0), true);
             let clip = layout.nav.inset(1.0, 1.0);
-            let native_inset = winc_theme::TOP_BAR;
-            for title_bar_inset in [0.0, native_inset] {
-                let collapsed = nav_top_geometry(clip, 10.0, title_bar_inset, false, false);
-                if title_bar_inset == 0.0 {
-                    assert_eq!(collapsed.inbox.y, clip.y + 5.0);
-                } else {
-                    assert!(collapsed.inbox.y >= 2.0 * ISLAND_MARGIN + winc_theme::TOP_BAR);
+            for controls_left_inset in [0.0, 80.0] {
+                for badge_w in [0.0, 22.0] {
+                    let collapsed = nav_top_geometry(
+                        layout.nav,
+                        clip,
+                        10.0,
+                        controls_left_inset,
+                        badge_w,
+                        false,
+                        false,
+                    );
+                    assert_eq!(collapsed.header.y, layout.nav.y);
+                    assert_eq!(collapsed.header.h, TOP_BAR);
+                    assert!(collapsed.inbox.y < DRAG_STRIP_HEIGHT);
+                    assert!(collapsed.inbox.bottom() <= collapsed.header.bottom());
+                    if controls_left_inset == 0.0 {
+                        let brand = collapsed.brand.expect("brand should show without left controls");
+                        assert!(brand.right() <= collapsed.inbox.x);
+                    } else {
+                        assert!(collapsed.brand.is_none());
+                        assert!(collapsed.inbox.x >= controls_left_inset);
+                    }
+                    if badge_w == 0.0 {
+                        assert!(collapsed.badge.is_none());
+                        assert_eq!(collapsed.inbox.w, BUTTON_SMALL);
+                    } else {
+                        let badge = collapsed.badge.expect("badge should fit in inbox button");
+                        assert!(badge.x >= collapsed.inbox.x);
+                        assert!(badge.right() <= collapsed.inbox.right());
+                    }
+                    assert!(collapsed.search.is_none());
+                    assert!(collapsed.clear.is_none());
+                    assert_eq!(collapsed.list.y, collapsed.header.bottom() + 6.0);
+
+                    let expanded_empty = nav_top_geometry(
+                        layout.nav,
+                        clip,
+                        10.0,
+                        controls_left_inset,
+                        badge_w,
+                        true,
+                        false,
+                    );
+                    let search_rect = expanded_empty.search.expect("search should be visible");
+                    assert_eq!(expanded_empty.inbox, collapsed.inbox);
+                    assert_eq!(expanded_empty.badge, collapsed.badge);
+                    assert!(expanded_empty.clear.is_none());
+                    assert!(search_rect.y >= expanded_empty.header.bottom());
+                    assert_eq!(expanded_empty.list.y, search_rect.bottom() + 8.0);
+                    assert!(expanded_empty.list.y > collapsed.list.y);
+
+                    let expanded_query = nav_top_geometry(
+                        layout.nav,
+                        clip,
+                        10.0,
+                        controls_left_inset,
+                        badge_w,
+                        true,
+                        true,
+                    );
+                    let clear_rect = expanded_query
+                        .clear
+                        .expect("clear button should be visible");
+                    assert!(clear_rect.x >= search_rect.x);
+                    assert!(clear_rect.right() <= search_rect.right());
+                    assert!(clear_rect.y >= search_rect.y);
+                    assert!(clear_rect.bottom() <= search_rect.bottom());
                 }
-                assert!(collapsed.search.is_none());
-                assert!(collapsed.clear.is_none());
-                assert_eq!(collapsed.list.y, collapsed.inbox.bottom() + 8.0);
-
-                let expanded_empty = nav_top_geometry(clip, 10.0, title_bar_inset, true, false);
-                let search_rect = expanded_empty.search.expect("search should be visible");
-                assert_eq!(expanded_empty.inbox, collapsed.inbox);
-                assert!(expanded_empty.clear.is_none());
-                assert!(search_rect.y >= expanded_empty.inbox.bottom());
-                assert_eq!(expanded_empty.list.y, search_rect.bottom() + 8.0);
-                assert!(expanded_empty.list.y > collapsed.list.y);
-
-                let expanded_query = nav_top_geometry(clip, 10.0, title_bar_inset, true, true);
-                let clear_rect = expanded_query
-                    .clear
-                    .expect("clear button should be visible");
-                assert!(clear_rect.x >= search_rect.x);
-                assert!(clear_rect.right() <= search_rect.right());
-                assert!(clear_rect.y >= search_rect.y);
-                assert!(clear_rect.bottom() <= search_rect.bottom());
             }
         }
+        assert_eq!(inbox_badge_label(0), None);
+        assert_eq!(inbox_badge_label(7).as_deref(), Some("7"));
+        assert_eq!(inbox_badge_label(99).as_deref(), Some("99"));
+        assert_eq!(inbox_badge_label(100).as_deref(), Some("99+"));
     }
 
     #[test]
