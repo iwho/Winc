@@ -138,6 +138,8 @@ pub struct SettingsState {
     ///
     /// 渲染失败时像素为空，不再重试，图标不显示。
     pub logo: Option<(u32, Vec<u8>)>,
+    /// `logo` 缓存对应的产品品牌；切换品牌时失效并重新渲染。
+    pub(crate) logo_brand: Option<winc_layout::AboutBrand>,
     /// 「应用图标」一组各款式的缩略图：渲染时的边长（物理像素）和各款式的 RGBA 像素，按
     /// [`winc_config::AppIcon::ALL`] 的顺序；关闭浮层时释放。
     pub icons: Option<(u32, Vec<Vec<u8>>)>,
@@ -545,6 +547,7 @@ impl App {
         self.settings.error = None;
         self.settings.hover = None;
         self.settings.logo = None;
+        self.settings.logo_brand = None;
         self.settings.icons = None;
         self.ime.field_preedit.clear();
 

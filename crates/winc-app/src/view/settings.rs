@@ -882,13 +882,18 @@ fn draw_product(app: &mut App, frame: &mut Frame<'_>, row: &SettingRow, clip: Re
     let size = (SETTINGS_LOGO * frame.scale()).round() as u32;
     let logo = parts.logo;
     // 逐层出现期间每帧渲染一张；完整之后用留存的应用图标。
+    // Krabo 模式不使用 classic 的逐层动画，直接绘制 01 品牌图标，避免动画帧闪出旧标。
     let built;
-    let pixels: &[u8] = match app.about_logo_build() {
-        Some(build) if build < 1.0 => {
-            built = crate::app::setup::logo_frame(app.app_icon(), size, build);
-            &built
+    let pixels: &[u8] = if app.about_brand() == winc_layout::AboutBrand::Krabo {
+        app.product_logo(size)
+    } else {
+        match app.about_logo_build() {
+            Some(build) if build < 1.0 => {
+                built = crate::app::setup::logo_frame(app.app_icon(), size, build);
+                &built
+            }
+            _ => app.product_logo(size),
         }
-        _ => app.product_logo(size),
     };
     frame.pixels((logo.x, logo.y), size, size, pixels, clip);
 
