@@ -375,6 +375,10 @@ pub enum HitTarget {
     AcceptDelivery(String, u64),
     /// 合入或核对已验收提交。
     Deliver(String, u64, Option<bool>),
+    /// 人工关闭/归档指定合入提案（不做任何 Git 写入）。
+    DismissDelivery(String, u64),
+    /// 恢复已归档的合入提案为待决状态。
+    RestoreDelivery(String),
     /// Bring the selected schedule into view.
     ShowBotSchedule(String),
     /// Toggle a shared schedule definition.

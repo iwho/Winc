@@ -693,6 +693,10 @@ pub(super) fn dashboard(
             let to_name = bot_display_name(state, &i.to_bot);
             let title_text = format!("{from_name} → {to_name}  ·  {}", i.title);
             let ticket = winc_ade_runtime::delivery::Ticket::read(i);
+            let dismissed_reason = ticket
+                .as_ref()
+                .and_then(|_| state.ledger.dismissed.get(&i.id))
+                .map(String::as_str);
             let progress = ticket
                 .as_ref()
                 .map(|_| state.ledger.entries.get(&i.id).cloned().unwrap_or_default());
@@ -734,14 +738,21 @@ pub(super) fn dashboard(
                 if let Some(pr) = progress.as_ref()
                     && !pr.error.trim().is_empty()
                 {
-                    let err_lines = wrap_lines(frame, &pr.error, fonts.ui_small, inner_w);
-                    h += 6.0 + err_lines.len() as f32 * 17.0;
+                    let err_lines = wrap_lines(frame, &pr.error, fonts.ui_small, (inner_w - 16.0).max(40.0));
+                    h += 6.0 + err_lines.len() as f32 * 17.0 + 10.0;
                 }
-                if !state.delivering && !state.ledger.accepted.contains_key(&i.id) {
+                if let Some(reason) = dismissed_reason {
+                    let note = format!("已归档：{reason}");
+                    hint_lines = wrap_lines(frame, &note, fonts.ui_small, inner_w);
+                    h += 6.0 + hint_lines.len() as f32 * 17.0;
+                } else if !state.delivering
+                    && g == 0
+                    && !state.ledger.accepted.contains_key(&i.id)
+                {
                     let hint = if i.from_bot == i.to_bot {
-                        "提示：点击主按钮会确认自审并运行 Cargo check/test 验证（低风险按设置自动合入/推送）。"
+                        "提示：点击主按钮会确认自审并运行 Cargo check/test 验证（低风险按设置自动合入/推送）；已废弃或已外部合入请点「关闭/归档」。"
                     } else {
-                        "提示：点击主按钮会确认已核实独立审查并运行 Cargo check/test 验证（低风险按设置自动合入/推送）。"
+                        "提示：点击主按钮会确认已核实独立审查并运行 Cargo check/test 验证（低风险按设置自动合入/推送）；已废弃或已外部合入请点「关闭/归档」。"
                     };
                     hint_lines = wrap_lines(frame, hint, fonts.ui_small, inner_w);
                     h += 6.0 + hint_lines.len() as f32 * 17.0;
@@ -753,41 +764,58 @@ pub(super) fn dashboard(
 
             let mut buttons = Vec::new();
             if ticket.is_some() {
-                let pr = progress.as_ref().unwrap();
-                if !state.delivering && !state.ledger.accepted.contains_key(&i.id) {
-                    let label = if i.from_bot == i.to_bot {
-                        "自审通过并验证"
-                    } else {
-                        "验收并允许验证"
-                    };
-                    buttons.push(ButtonSpec {
-                        label: label.into(),
-                        primary: true,
-                        target: HitTarget::AcceptDelivery(i.id.clone(), i.version),
-                    });
-                } else if (!pr.pushed || !pr.error.is_empty()) && !state.delivering {
-                    buttons.push(ButtonSpec {
-                        label: if pr.merged {
-                            "重试复测"
+                if dismissed_reason.is_some() {
+                    if !state.delivering {
+                        buttons.push(ButtonSpec {
+                            label: "恢复待决".into(),
+                            primary: false,
+                            target: HitTarget::RestoreDelivery(i.id.clone()),
+                        });
+                    }
+                } else {
+                    let pr = progress.as_ref().unwrap();
+                    if g == 0 && !state.delivering && !state.ledger.accepted.contains_key(&i.id) {
+                        let label = if i.from_bot == i.to_bot {
+                            "自审通过并验证"
                         } else {
-                            "合入并验证"
-                        }
-                        .into(),
-                        primary: false,
-                        target: HitTarget::Deliver(i.id.clone(), i.version, Some(false)),
-                    });
-                    buttons.push(ButtonSpec {
-                        label: if pr.merged {
-                            "推送 origin"
-                        } else {
-                            "合入、复测并推送"
-                        }
-                        .into(),
-                        primary: true,
-                        target: HitTarget::Deliver(i.id.clone(), i.version, Some(true)),
-                    });
+                            "验收并允许验证"
+                        };
+                        buttons.push(ButtonSpec {
+                            label: label.into(),
+                            primary: true,
+                            target: HitTarget::AcceptDelivery(i.id.clone(), i.version),
+                        });
+                    } else if g == 0 && (!pr.pushed || !pr.error.is_empty()) && !state.delivering {
+                        buttons.push(ButtonSpec {
+                            label: if pr.merged {
+                                "重试复测"
+                            } else {
+                                "合入并验证"
+                            }
+                            .into(),
+                            primary: false,
+                            target: HitTarget::Deliver(i.id.clone(), i.version, Some(false)),
+                        });
+                        buttons.push(ButtonSpec {
+                            label: if pr.merged {
+                                "推送 origin"
+                            } else {
+                                "合入、复测并推送"
+                            }
+                            .into(),
+                            primary: true,
+                            target: HitTarget::Deliver(i.id.clone(), i.version, Some(true)),
+                        });
+                    }
+                    if g == 0 && !state.delivering {
+                        buttons.push(ButtonSpec {
+                            label: "关闭/归档".into(),
+                            primary: false,
+                            target: HitTarget::DismissDelivery(i.id.clone(), i.version),
+                        });
+                    }
                 }
-                if i.worktree.is_some() {
+                if i.worktree.is_some() && dismissed_reason.is_none() {
                     buttons.push(ButtonSpec {
                         label: "查看变更".into(),
                         primary: false,
@@ -905,50 +933,82 @@ pub(super) fn dashboard(
                 cy += 8.0;
                 let pr = progress.as_ref().unwrap();
                 let mut sx = cx;
-                for (ok, yes, no) in [
-                    (pr.merged, "✓ 已合入", "未合入"),
-                    (pr.tested, "✓ 已复测", "未复测"),
-                    (pr.pushed, "✓ 已推送", "未推送"),
-                ] {
-                    let label = if ok { yes } else { no };
-                    let color = if ok { p.accent } else { p.text_dim };
-                    let w = draw_badge(
+                if dismissed_reason.is_some() {
+                    draw_badge(
                         frame,
                         fonts,
                         sx,
                         cy,
                         20.0,
-                        label,
-                        color,
-                        if ok {
-                            p.accent.alpha(0.12)
-                        } else {
-                            p.editor_bg
-                        },
-                        if ok {
-                            p.accent.alpha(0.4)
-                        } else {
-                            p.border.alpha(0.28)
-                        },
+                        "已归档",
+                        p.text_muted,
+                        p.editor_bg,
+                        p.border.alpha(0.4),
                         body,
                     );
-                    sx += w + 6.0;
+                } else {
+                    for (ok, yes, no) in [
+                        (pr.merged, "✓ 已合入", "未合入"),
+                        (pr.tested, "✓ 已复测", "未复测"),
+                        (pr.pushed, "✓ 已推送", "未推送"),
+                    ] {
+                        let label = if ok { yes } else { no };
+                        let color = if ok { p.accent } else { p.text_dim };
+                        let w = draw_badge(
+                            frame,
+                            fonts,
+                            sx,
+                            cy,
+                            20.0,
+                            label,
+                            color,
+                            if ok {
+                                p.accent.alpha(0.12)
+                            } else {
+                                p.editor_bg
+                            },
+                            if ok {
+                                p.accent.alpha(0.4)
+                            } else {
+                                p.border.alpha(0.28)
+                            },
+                            body,
+                        );
+                        sx += w + 6.0;
+                    }
                 }
                 cy += 20.0;
                 if !pr.error.trim().is_empty() {
                     cy += 6.0;
-                    draw_wrapped_text(
+                    let err_lines = wrap_lines(
                         frame,
-                        fonts,
-                        cx,
-                        inner_w,
-                        &mut cy,
                         &pr.error,
-                        p.error,
-                        false,
-                        17.0,
+                        fonts.ui_small,
+                        (inner_w - 16.0).max(40.0),
+                    );
+                    let err_h = err_lines.len() as f32 * 17.0 + 10.0;
+                    let err_box = Rect::new(cx, cy, inner_w, err_h);
+                    draw_surface(
+                        frame,
+                        err_box,
+                        p.error.alpha(0.10),
+                        p.error.alpha(0.38),
+                        RADIUS_ROW,
                         body,
                     );
+                    let mut ey = err_box.y + 5.0;
+                    for line in &err_lines {
+                        let band = Rect::new(err_box.x + 8.0, ey, (inner_w - 16.0).max(0.0), 17.0);
+                        frame.text(
+                            Font::ui(fonts.ui_small),
+                            (band.x, fonts.ui_baseline(band, fonts.ui_small)),
+                            line,
+                            p.error,
+                            band.intersect(body),
+                        );
+                        ey += 17.0;
+                    }
+                    cy = err_box.bottom();
                 }
                 if !hint_lines.is_empty() {
                     cy += 6.0;

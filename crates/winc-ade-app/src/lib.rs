@@ -20,12 +20,7 @@ fn delivery_path() -> Option<PathBuf> {
 fn effective_items(items: &[BotItemRecord], ledger: &Ledger) -> Vec<BotItemRecord> {
     let mut rows = items.to_vec();
     for i in &mut rows {
-        if i.kind == BotItemKind::Merge
-            && ledger
-                .entries
-                .get(&i.id)
-                .is_some_and(|p| p.merged && p.error.is_empty())
-        {
+        if i.kind == BotItemKind::Merge && ledger.is_closed(&i.id) {
             i.status = BotItemStatus::Done;
         }
     }
@@ -2205,6 +2200,7 @@ impl WincAdeShell {
                     .strip_prefix("item-")
                     .is_some_and(|n| n.parse::<u64>().is_ok())
                 || self.auto_checked.contains(&i.id)
+                || self.ledger.dismissed.contains_key(&i.id)
             {
                 continue;
             }
@@ -2238,6 +2234,18 @@ impl WincAdeShell {
         }
     }
 
+    fn record_delivery_error(&mut self, id: &str, err: String, ctx: &mut HostContext<'_>) {
+        if let Some(path) = self.ledger_path.clone() {
+            let mut next = self.ledger.clone();
+            next.entries.entry(id.to_owned()).or_default().error = err.clone();
+            if let Ok(()) = next.save(&path) {
+                self.ledger = next;
+            }
+        }
+        ctx.actions.notices.push(err);
+        ctx.actions.request_redraw = true;
+    }
+
     fn start_delivery(
         &mut self,
         id: String,
@@ -2256,8 +2264,12 @@ impl WincAdeShell {
             && let Some(ticket) = Ticket::read(i)
             && self.snapshot.projects.iter().any(|p| p.root == ticket.repo)
         {
+            if self.ledger.dismissed.contains_key(&id) {
+                ctx.actions.notices.push("该提案已归档，请先恢复待决".into());
+                return;
+            }
             let Some(binding) = ticket.binding(i, &self.snapshot) else {
-                ctx.actions.notices.push("派工或审查记录不匹配".into());
+                self.record_delivery_error(&id, "派工或审查记录不匹配".into(), ctx);
                 return;
             };
             let expected_base = self
@@ -2272,9 +2284,11 @@ impl WincAdeShell {
                 .iter()
                 .all(|id| self.snapshot.bots.iter().any(|b| &b.id == *id))
             {
-                ctx.actions
-                    .notices
-                    .push("请核对派工架构师与审查 Bot 身份".into());
+                self.record_delivery_error(
+                    &id,
+                    "请核对派工架构师与审查 Bot 身份".into(),
+                    ctx,
+                );
                 return;
             }
             let reviewed_base = ticket.reviewed_base(i, &self.snapshot);
@@ -2288,7 +2302,7 @@ impl WincAdeShell {
                         b.id == i.from_bot && b.workspace_dir.as_ref() == Some(&ticket.repo)
                     });
             if !accept && !passive && self.ledger.accepted.get(&id) != Some(&binding) {
-                ctx.actions.notices.push("请先完成桌面验收".into());
+                self.record_delivery_error(&id, "请先完成桌面验收".into(), ctx);
                 return;
             }
             if accept {
@@ -2309,7 +2323,15 @@ impl WincAdeShell {
                         ledger = next;
                         Ok(())
                     });
-                    let _ = tx.send((ledger, result.err().unwrap_or_else(|| "验收通过".into())));
+                    let msg = match result {
+                        Ok(()) => "验收通过".into(),
+                        Err(err) => {
+                            ledger.entries.entry(id.clone()).or_default().error = err.clone();
+                            let _ = ledger.save(&path);
+                            format!("验收失败：{err}")
+                        }
+                    };
+                    let _ = tx.send((ledger, msg));
                     wake.wake();
                     return;
                 }
@@ -3227,6 +3249,67 @@ impl WincAdeShell {
             HitTarget::Deliver(id, v, push) => {
                 self.start_delivery(id, v, push, false, ctx);
             }
+            HitTarget::DismissDelivery(id, v) => {
+                if self.delivery_rx.is_some() {
+                    ctx.actions.notices.push("正在执行其他交付任务，请稍候".into());
+                    return;
+                }
+                let Some(path) = self.ledger_path.clone() else {
+                    ctx.actions.notices.push("未找到交付账本路径".into());
+                    return;
+                };
+                let Some(i) = self
+                    .snapshot
+                    .items
+                    .iter()
+                    .find(|i| i.id == id && i.version == v && i.kind == BotItemKind::Merge)
+                else {
+                    ctx.actions.notices.push("提案已变更或不存在".into());
+                    return;
+                };
+                let reason = Ticket::read(i)
+                    .and_then(|t| t.check_ancestor_readonly())
+                    .map_or_else(
+                        || "人工关闭 / 归档".into(),
+                        |branch| format!("已合入 {branch}，人工关闭"),
+                    );
+                let mut next = self.ledger.clone();
+                next.dismissed.insert(id.clone(), reason.clone());
+                next.entries.remove(&id);
+                next.accepted.remove(&id);
+                match next.save(&path) {
+                    Ok(()) => {
+                        self.auto_checked.remove(&id);
+                        self.ledger = next;
+                        ctx.actions.notices.push(format!("已关闭提案 {id}：{reason}"));
+                    }
+                    Err(e) => ctx.actions.notices.push(format!("保存关闭状态失败：{e}")),
+                }
+                ctx.actions.request_redraw = true;
+            }
+            HitTarget::RestoreDelivery(id) => {
+                if self.delivery_rx.is_some() {
+                    ctx.actions.notices.push("正在执行其他交付任务，请稍候".into());
+                    return;
+                }
+                let Some(path) = self.ledger_path.clone() else {
+                    ctx.actions.notices.push("未找到交付账本路径".into());
+                    return;
+                };
+                let mut next = self.ledger.clone();
+                if next.dismissed.remove(&id).is_some() {
+                    next.entries.remove(&id);
+                    match next.save(&path) {
+                        Ok(()) => {
+                            self.auto_checked.remove(&id);
+                            self.ledger = next;
+                            ctx.actions.notices.push(format!("已恢复提案 {id} 为待决"));
+                        }
+                        Err(e) => ctx.actions.notices.push(format!("恢复提案失败：{e}")),
+                    }
+                }
+                ctx.actions.request_redraw = true;
+            }
             HitTarget::ShowBotItem(id) => {
                 if self.view == MainView::Delivery
                     && let Some(i) = self.snapshot.items.iter().find(|i| i.id == id)
@@ -3346,9 +3429,22 @@ impl WincAdeShell {
                     if self.is_bot_home(&wt)
                         || !self.snapshot.projects.iter().any(|p| p.root == t.repo)
                     {
-                        ctx.actions
-                            .notices
-                            .push("无法展示未登记项目或 Bot Home".into());
+                        self.record_delivery_error(
+                            &id,
+                            "无法展示未登记项目或 Bot Home".into(),
+                            ctx,
+                        );
+                        return;
+                    }
+                    if !wt.exists() {
+                        self.record_delivery_error(
+                            &id,
+                            format!(
+                                "派工工作树不存在（可能已删除）：{}。若提交已合入，请点「关闭/归档」。",
+                                wt.display()
+                            ),
+                            ctx,
+                        );
                         return;
                     }
                     self.view = MainView::Session;
@@ -9650,6 +9746,90 @@ mod tests {
         );
         ledger.entries.entry(i.id.clone()).or_default().merged = true;
         assert!(count_open_items_by_bot(&effective_items(&[i], &ledger)).is_empty());
+    }
+    #[test]
+    fn delivery_dismiss_restore_and_missing_worktree_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "ade-delivery-dismiss-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let missing_wt = dir.join("deleted-worktree");
+        let sha = "a".repeat(40);
+        let mut shell = sync_test_shell();
+        shell.ledger_path = Some(dir.join("ade-delivery.json"));
+        shell.snapshot.projects.push(winc_ade_runtime::ProjectRecord {
+            root: repo.clone(),
+            name: "repo".into(),
+            last_opened_at: 0,
+            color: None,
+            backend: None,
+        });
+        let mut merge = make_test_item("item-m", "bot-a", "bot-b", BotItemStatus::Open);
+        merge.kind = BotItemKind::Merge;
+        merge.worktree = Some(missing_wt.clone());
+        merge.branch = Some("topic".into());
+        merge.note = format!(
+            r#"{{"repo":"{}","source":"topic","target":"main","review":"item-r","proof":{{"sha":"{sha}","risk":"medium","tests":true,"build":true,"evidence":"ok"}}}}"#,
+            repo.display()
+        );
+        shell.snapshot.items.push(merge.clone());
+        shell.snapshot.dispatches.push(DispatchRecord {
+            id: "d-1".into(),
+            repo: repo.clone(),
+            branch: "topic".into(),
+            base_ref: Some("main".into()),
+            worktree: missing_wt,
+            backend: Backend::Codex,
+            brief: String::new(),
+            from_bot: Some("bot-a".into()),
+            model: None,
+            effort: None,
+            permissions: None,
+            fallback_backends: vec![],
+            session_id: "s-1".into(),
+            status: DispatchStatus::Completed,
+            summary: None,
+            error_code: None,
+            retry_at: None,
+            requested_backend: None,
+            fallback_reason: None,
+            created_at: 0,
+            updated_at: 1,
+        });
+
+        // 1. 缺失工作树点击「查看变更」会持久化错误提示，不会静默失败。
+        hit_action(&mut shell, HitTarget::DeliveryDiff("item-m".into()));
+        let err = &shell.ledger.entries["item-m"].error;
+        assert!(err.contains("不存在") && err.contains("关闭/归档"), "{err}");
+
+        // 2. 点击「关闭/归档」会从待决移除并写入账本。
+        hit_action(&mut shell, HitTarget::DismissDelivery("item-m".into(), 1));
+        assert!(shell.ledger.dismissed.contains_key("item-m"));
+        assert!(!shell.ledger.entries.contains_key("item-m"));
+        assert_eq!(
+            effective_items(&shell.snapshot.items, &shell.ledger)[0].status,
+            BotItemStatus::Done
+        );
+
+        // 3. 重新加载账本后仍保持归档状态。
+        let reloaded = Ledger::load(shell.ledger_path.as_ref().unwrap()).unwrap();
+        assert!(reloaded.is_closed("item-m"));
+
+        // 4. 点击「恢复待决」可无损恢复为待决。
+        hit_action(&mut shell, HitTarget::RestoreDelivery("item-m".into()));
+        assert!(!shell.ledger.dismissed.contains_key("item-m"));
+        assert_eq!(
+            effective_items(&shell.snapshot.items, &shell.ledger)[0].status,
+            BotItemStatus::Open
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
     fn partition_bot_items_groups_by_active_bot() {

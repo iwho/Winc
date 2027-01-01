@@ -1825,30 +1825,34 @@ pub fn run_item_cli(args: &[String]) -> Result<String, String> {
             .filter_map(|it| {
                 let mut item = it.clone();
                 let mut progress = None;
+                let mut dismissed = None;
                 if item.kind == crate::BotItemKind::Merge
-                    && let Some(p) = ledger.as_ref().and_then(|l| l.entries.get(&it.id))
+                    && let Some(l) = ledger.as_ref()
                 {
-                    if p.merged && p.error.is_empty() {
+                    if l.is_closed(&it.id) {
                         item.status = crate::BotItemStatus::Done;
                     }
-                    progress = Some(p);
+                    progress = l.entries.get(&it.id);
+                    dismissed = l.dismissed.get(&it.id);
                 }
                 if status.is_some_and(|s| s != item.status) {
                     return None;
                 }
                 let mut encoded = encode_bot_item_cli_json(&item);
-                if let Some(p) = progress
+                if (progress.is_some() || dismissed.is_some())
                     && let Json::Object(fields) = &mut encoded
                 {
-                    fields.insert(
-                        "delivery".into(),
-                        Json::object(vec![
-                            ("merged", Json::Bool(p.merged)),
-                            ("tested", Json::Bool(p.tested)),
-                            ("pushed", Json::Bool(p.pushed)),
-                            ("error", Json::String(p.error.clone())),
-                        ]),
-                    );
+                    let mut delivery_fields = Vec::new();
+                    if let Some(p) = progress {
+                        delivery_fields.push(("merged", Json::Bool(p.merged)));
+                        delivery_fields.push(("tested", Json::Bool(p.tested)));
+                        delivery_fields.push(("pushed", Json::Bool(p.pushed)));
+                        delivery_fields.push(("error", Json::String(p.error.clone())));
+                    }
+                    if let Some(reason) = dismissed {
+                        delivery_fields.push(("dismissed", Json::String(reason.clone())));
+                    }
+                    fields.insert("delivery".into(), Json::object(delivery_fields));
                 }
                 Some(encoded)
             })
