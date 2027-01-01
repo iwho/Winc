@@ -215,6 +215,16 @@ pub fn ensure_bots_repo_bound(root: &Path, repo_url: &str) -> Result<bool, BotSy
     ignore(root)?;
     Ok(true)
 }
+fn is_bot_schedules_json(path: &str) -> bool {
+    let mut parts = path.split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(bot), Some("schedules.json"), None) if !bot.is_empty()
+    )
+}
+fn local_only_sync_path(path: &str) -> bool {
+    crate::maintenance::transient(path) || is_bot_schedules_json(path)
+}
 // Porcelain -z emits destination first for renames, followed by the source.
 fn scan_changes(root: &Path) -> Result<bool, BotSyncError> {
     let o = checked(root, "status", &["status", "--porcelain", "-z", "-uall"])?;
@@ -227,7 +237,7 @@ fn scan_changes(root: &Path) -> Result<bool, BotSyncError> {
             entries.next();
         }
         let path = std::str::from_utf8(&entry[3..]).map_err(|e| failure("status path", e))?;
-        if crate::maintenance::transient(path) {
+        if local_only_sync_path(path) {
             continue;
         }
         let full = root.join(path);
@@ -310,7 +320,7 @@ pub fn sync_bots_repo(
         .split(|b| *b == 0)
         .filter_map(|b| std::str::from_utf8(b).ok())
         .filter(|p| {
-            crate::maintenance::transient(p)
+            local_only_sync_path(p)
                 && root.join(p).symlink_metadata().is_ok_and(|m| m.is_file())
                 && root
                     .join(p)
@@ -416,27 +426,47 @@ pub fn sync_bots_repo(
             "origin",
             &branch,
         ];
-        // A pull-only client must keep local copies when another device untracks artifacts.
+        // Keep local copies of excluded files if pull removes them (for both pull-only and auto-push).
         let mut copies = Vec::new();
+        for name in &skip {
+            let path = root.join(name);
+            if !path.try_exists().map_err(|e| failure("backup", e))? {
+                continue;
+            }
+            if !crate::maintenance::safe_dir(path.parent().unwrap_or(root))
+                || path.is_symlink()
+                || !path.is_file()
+            {
+                return Err(failure("backup", "unsafe transient path"));
+            }
+            copies.push((
+                path.clone(),
+                fs::File::open(path).map_err(|e| failure("backup", e))?,
+            ));
+        }
+        // A pull-only client may have default ignore rules appended locally by
+        // ensure_bots_repo_bound before another device commits those same rules.
+        let mut reverted_gitignore = false;
         if !auto_push {
-            for name in &skip {
-                let path = root.join(name);
-                if !path.try_exists().map_err(|e| failure("backup", e))? {
-                    continue;
-                }
-                if !crate::maintenance::safe_dir(path.parent().unwrap_or(root))
-                    || path.is_symlink()
-                    || !path.is_file()
-                {
-                    return Err(failure("backup", "unsafe transient path"));
-                }
-                copies.push((
-                    path.clone(),
-                    fs::File::open(path).map_err(|e| failure("backup", e))?,
-                ));
+            let gitignore_path = root.join(".gitignore");
+            if !gitignore_path.is_symlink()
+                && gitignore_path.is_file()
+                && let Ok(current) = fs::read_to_string(&gitignore_path)
+                && let Ok(head_out) = run(root, &["show", "HEAD:.gitignore"])
+                && head_out.status.success()
+                && let Ok(head_text) = String::from_utf8(head_out.stdout)
+                && current != head_text
+                && current.replace("\r\n", "\n")
+                    == crate::bot_home::merge_bots_root_gitignore(&head_text.replace("\r\n", "\n"))
+            {
+                fs::write(&gitignore_path, &head_text).map_err(|e| failure("gitignore", e))?;
+                reverted_gitignore = true;
             }
         }
         let o = run(root, &args)?;
+        if reverted_gitignore {
+            ignore(root)?;
+        }
         for (path, mut source) in copies {
             if path.try_exists().map_err(|e| failure("restore", e))? {
                 continue;
@@ -863,6 +893,202 @@ mod tests {
         assert!(
             String::from_utf8_lossy(&run(&b, &["status", "--porcelain"]).unwrap().stdout)
                 .contains("local.md")
+        );
+    }
+
+    #[test]
+    fn schedules_json_predicate_and_gitignore_matching() {
+        assert!(is_bot_schedules_json("bot/schedules.json"));
+        assert!(is_bot_schedules_json("bot-1/schedules.json"));
+        for path in [
+            "schedules.json",
+            "/schedules.json",
+            "bot/schedules.json/",
+            "bot/schedules.json/notes",
+            "bot/memory/schedules.json",
+            "bot/my-schedules.json",
+            "bot/SCHEDULES.json",
+        ] {
+            assert!(!is_bot_schedules_json(path), "{path}");
+        }
+        assert!(!crate::maintenance::transient("bot/schedules.json"));
+        assert!(local_only_sync_path("bot/schedules.json"));
+
+        let f = Fixture::new();
+        let root = f.clone_to("ignore-check");
+        checked(
+            &root,
+            "ignored",
+            &["check-ignore", "--no-index", "bot/schedules.json"],
+        )
+        .unwrap();
+        for file in [
+            "bot/schedules.json/notes",
+            "bot/memory/schedules.json",
+            "bot/my-schedules.json",
+        ] {
+            assert_eq!(
+                run(&root, &["check-ignore", "--no-index", file])
+                    .unwrap()
+                    .status
+                    .code(),
+                Some(1),
+                "{file}"
+            );
+        }
+    }
+
+    #[test]
+    fn schedules_json_not_synced_not_retained_and_maintenance_safe() {
+        let f = Fixture::new();
+        let a = f.clone_to("a");
+        let bot_dir = a.join("bot");
+        fs::create_dir_all(&bot_dir).unwrap();
+        let sched = bot_dir.join("schedules.json");
+        let secret_sched = r#"[{"id":"s1","prompt":"token sk-abcdefghijklmnopqrstuvwxyz0123456789"}]"#;
+        fs::write(&sched, secret_sched).unwrap();
+        fs::write(bot_dir.join("SOUL.md"), "soul-v1\n").unwrap();
+
+        let policy = crate::maintenance::Policy {
+            days: [1, 1, 1],
+            ..crate::maintenance::Policy::default()
+        };
+        assert!(crate::maintenance::preview(&bot_dir, "bot", &policy, &[]).is_empty());
+
+        let outcome = f.sync(&a);
+        assert!(outcome.committed && outcome.pushed);
+        assert!(!outcome.message.contains("保留"));
+        assert!(
+            checked(&a, "ls", &["ls-files", "bot/schedules.json"])
+                .unwrap()
+                .stdout
+                .is_empty()
+        );
+        assert_eq!(fs::read_to_string(&sched).unwrap(), secret_sched);
+
+        let b = f.clone_to("b");
+        assert!(!b.join("bot/schedules.json").exists());
+        assert_eq!(
+            fs::read_to_string(b.join("bot/SOUL.md"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "soul-v1\n"
+        );
+    }
+
+    #[test]
+    fn schedules_json_migration_untracks_and_preserves_all_devices() {
+        let f = Fixture::new();
+        let a = f.clone_to("a");
+        let sched_rel = "bot-1/schedules.json";
+        fs::create_dir_all(a.join("bot-1")).unwrap();
+        let old_content = r#"[{"id":"legacy","prompt":"sk-abcdefghijklmnopqrstuvwxyz0123456789"}]"#;
+        fs::write(a.join(sched_rel), old_content).unwrap();
+        fs::write(a.join("bot-1/SOUL.md"), "initial\n").unwrap();
+        // Simulate legacy repo where schedules.json was tracked and .gitignore lacked the rule.
+        fs::write(a.join(".gitignore"), "# custom\n").unwrap();
+        checked(&a, "add", &["add", "-f", "bot-1", ".gitignore"]).unwrap();
+        checked(&a, "commit", &["commit", "-m", "legacy tracked schedules"]).unwrap();
+        checked(&a, "push", &["push", "origin", "HEAD"]).unwrap();
+
+        let b = f.clone_to("b");
+        let c = f.clone_to("c");
+        let c_modified = r#"[{"id":"c-local","prompt":"device-c-only"}]"#;
+        fs::write(c.join(sched_rel), c_modified).unwrap();
+
+        // Scenario A: auto_push=true untracks remote and preserves local copy (even with secret-like text).
+        let out_a = f.sync(&a);
+        assert!(out_a.committed && out_a.pushed);
+        assert!(!out_a.message.contains("保留"));
+        assert!(
+            checked(&a, "ls", &["ls-files", sched_rel])
+                .unwrap()
+                .stdout
+                .is_empty()
+        );
+        assert_eq!(fs::read_to_string(a.join(sched_rel)).unwrap(), old_content);
+        let a_rules = fs::read_to_string(a.join(".gitignore")).unwrap();
+        assert!(a_rules.contains("# custom"));
+        assert!(a_rules.contains("/*/schedules.json\n!/*/schedules.json/\n"));
+
+        // Verify remote no longer tracks schedules.json.
+        let remote_check = f.clone_to("verify-remote");
+        assert!(!remote_check.join(sched_rel).exists());
+        assert!(
+            checked(&remote_check, "ls", &["ls-files", sched_rel])
+                .unwrap()
+                .stdout
+                .is_empty()
+        );
+
+        // Scenario B: auto_push=false pulls untrack commit and preserves local copy.
+        let out_b = sync_bots_repo(&b, &f.url, false, None).unwrap();
+        assert!(out_b.pulled && !out_b.committed && !out_b.pushed);
+        assert!(
+            checked(&b, "ls", &["ls-files", sched_rel])
+                .unwrap()
+                .stdout
+                .is_empty()
+        );
+        assert_eq!(fs::read_to_string(b.join(sched_rel)).unwrap(), old_content);
+
+        // Scenario C: auto_push=true with local edits on previously tracked schedules.json syncs cleanly.
+        let out_c = f.sync(&c);
+        assert!(out_c.pulled);
+        assert!(!out_c.message.contains("保留"));
+        assert!(
+            checked(&c, "ls", &["ls-files", sched_rel])
+                .unwrap()
+                .stdout
+                .is_empty()
+        );
+        assert_eq!(fs::read_to_string(c.join(sched_rel)).unwrap(), c_modified);
+        // Second sync on C should be a clean no-op without conflicts.
+        let out_c2 = f.sync(&c);
+        assert!(out_c2.pulled && !out_c2.committed && !out_c2.pushed);
+        assert_eq!(fs::read_to_string(c.join(sched_rel)).unwrap(), c_modified);
+    }
+
+    #[test]
+    fn schedules_json_migration_auto_push_unmodified_and_with_other_edit() {
+        let f = Fixture::new();
+        let a = f.clone_to("a");
+        let sched_rel = "bot-1/schedules.json";
+        fs::create_dir_all(a.join("bot-1")).unwrap();
+        fs::write(a.join(sched_rel), "old-sched\n").unwrap();
+        fs::write(a.join("bot-1/SOUL.md"), "initial\n").unwrap();
+        fs::write(a.join(".gitignore"), "# custom\n").unwrap();
+        checked(&a, "add", &["add", "-f", "bot-1", ".gitignore"]).unwrap();
+        checked(&a, "commit", &["commit", "-m", "legacy"]).unwrap();
+        checked(&a, "push", &["push", "origin", "HEAD"]).unwrap();
+
+        let d = f.clone_to("d");
+        f.sync(&a);
+
+        // D is auto_push=true, has unmodified tracked schedules.json plus a normal SOUL.md edit.
+        fs::write(d.join("bot-1/SOUL.md"), "from-d\n").unwrap();
+        let out_d = f.sync(&d);
+        assert!(out_d.pulled && out_d.committed && out_d.pushed);
+        assert!(
+            checked(&d, "ls", &["ls-files", sched_rel])
+                .unwrap()
+                .stdout
+                .is_empty()
+        );
+        assert_eq!(fs::read_to_string(d.join(sched_rel)).unwrap(), "old-sched\n");
+        let out_a = f.sync(&a);
+        assert!(out_a.pulled);
+        assert_eq!(
+            fs::read_to_string(a.join("bot-1/SOUL.md"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "from-d\n"
+        );
+        assert!(
+            checked(&a, "ls", &["ls-files", sched_rel])
+                .unwrap()
+                .stdout
+                .is_empty()
         );
     }
 }

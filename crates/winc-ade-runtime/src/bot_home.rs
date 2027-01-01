@@ -875,21 +875,8 @@ pub fn merge_discovered_bots(existing: &[BotRecord], discovered: &[BotRecord]) -
     merged
 }
 
-/// Creates the default ignore template without replacing an existing file.
-///
-/// # Errors
-/// Returns filesystem errors encountered while creating the root or file.
-pub fn ensure_bots_root_gitignore(bots_root: &Path) -> io::Result<()> {
-    let path = bots_root.join(".gitignore");
-    if path.is_symlink() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let mut text = if path.try_exists()? {
-        fs::read_to_string(&path)?
-    } else {
-        String::new()
-    };
-    let old = text.len();
+pub(crate) fn merge_bots_root_gitignore(existing: &str) -> String {
+    let mut text = existing.to_owned();
     let mut rules = [
         "**/AGENTS.md",
         "**/CLAUDE.md",
@@ -903,6 +890,8 @@ pub fn ensure_bots_root_gitignore(bots_root: &Path) -> io::Result<()> {
         rules.push(format!("/*/{name}"));
         rules.push(format!("!/*/{name}/"));
     }
+    rules.push("/*/schedules.json".to_owned());
+    rules.push("!/*/schedules.json/".to_owned());
     let uuid = [8, 4, 4, 4, 12].map(|n| "[0-9a-fA-F]".repeat(n)).join("-");
     for ext in ["out", "err"] {
         for prefix in ["inspect", "wake[0-9]*"] {
@@ -922,7 +911,25 @@ pub fn ensure_bots_root_gitignore(bots_root: &Path) -> io::Result<()> {
             text.push('\n')
         }
     }
-    if old != text.len() {
+    text
+}
+
+/// Creates the default ignore template without replacing an existing file.
+///
+/// # Errors
+/// Returns filesystem errors encountered while creating the root or file.
+pub fn ensure_bots_root_gitignore(bots_root: &Path) -> io::Result<()> {
+    let path = bots_root.join(".gitignore");
+    if path.is_symlink() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let old = if path.try_exists()? {
+        fs::read_to_string(&path)?
+    } else {
+        String::new()
+    };
+    let text = merge_bots_root_gitignore(&old);
+    if old.len() != text.len() {
         atomic_write(&path, &text)?
     }
     Ok(())
@@ -1063,12 +1070,12 @@ fn render_schedule_skill_md(rec: &BotRecord) -> String {
     format!(
         r#"---
 name: schedule
-description: 创建和管理 Bot 的定时计划。
+description: 创建和管理 Bot 的本机定时计划。
 ---
 
 # 定时计划
 
-使用本地共享目录中的 schedules.json，无需 GUI 或 daemon 在线。
+使用 Bot 目录中的本机 `schedules.json` 定时计划配置，不随 Git 跨设备同步，无需 GUI 或 daemon 在线。
 
 ```text
 winc-ade schedule list --bot {bot_id}
@@ -1077,7 +1084,7 @@ winc-ade schedule toggle --bot {bot_id} --id <sched-id>
 winc-ade schedule remove --bot {bot_id} --id <sched-id>
 ```
 
-所有命令可追加 `--bots-root <path>`；省略时读取 ADE 配置的共享根目录。
+所有命令可追加 `--bots-root <path>`；省略时读取 ADE 配置的 Bot 根目录。
 表达式支持 UTC 五字段 cron 和 `@every` 间隔。多行或中文指令可用
 `--prompt-file <utf8-path>` 替代 `--prompt`，二者互斥，文件支持 UTF-8 BOM。
 `toggle` 翻转启用状态；`remove` 删除计划。运行态由本机调度器单独维护。
@@ -1667,10 +1674,12 @@ mod tests {
                 "**/AGENTS.md\n**/CLAUDE.md\n**/.agents/\n**/.claude/\n/*/.runtime/\n"
             )
         );
+        assert!(template.contains("/*/schedules.json\n!/*/schedules.json/\n"));
         fs::write(&path, "user rules\n").unwrap();
         ensure_bots_root_gitignore(&root).unwrap();
         let patched = fs::read_to_string(&path).unwrap();
         assert!(patched.starts_with("user rules\n"));
+        assert!(patched.contains("/*/schedules.json\n!/*/schedules.json/\n"));
         ensure_bots_root_gitignore(&root).unwrap();
         assert_eq!(patched, fs::read_to_string(path).unwrap());
         fs::remove_dir_all(root.parent().unwrap()).unwrap();
@@ -1700,6 +1709,8 @@ mod tests {
         for command in ["list", "add", "toggle", "remove"] {
             assert!(schedule_skill.contains(&format!("schedule {command} --bot {}", rec.id)));
         }
+        assert!(schedule_skill.contains("本机 `schedules.json`"));
+        assert!(schedule_skill.contains("不随 Git 跨设备同步"));
 
         // Customize SOUL.md & MEMORY.md and tamper with managed AGENTS.md.
         fs::write(&paths.soul_md, "# 自定义人格\n").unwrap();
