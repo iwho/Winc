@@ -1247,12 +1247,38 @@ impl App {
         out
     }
 
+    fn shell_proxy_status() -> Option<crate::shell::ShellProxyStatus> {
+        use crate::shell::ShellProxyStatus;
+        use winc_editor::proxy::{SourceKind, TunnelStatus};
+        let snapshot = winc_editor::proxy::status();
+        let show = matches!(snapshot.source, SourceKind::Ssh | SourceKind::Custom)
+            || snapshot.bridge_port.is_some();
+        if !show {
+            return None;
+        }
+        Some(match (&snapshot.source, &snapshot.tunnel) {
+            (SourceKind::Ssh, TunnelStatus::Ready { .. }) => ShellProxyStatus::Connected,
+            (
+                SourceKind::Ssh,
+                TunnelStatus::Connecting { .. } | TunnelStatus::Reconnecting { .. },
+            ) => ShellProxyStatus::Connecting,
+            (SourceKind::Ssh, TunnelStatus::Failed { .. }) => ShellProxyStatus::Failed,
+            (SourceKind::Ssh, TunnelStatus::Stopped | TunnelStatus::Disabled) => {
+                ShellProxyStatus::Stopped
+            }
+            _ => ShellProxyStatus::Active,
+        })
+    }
+
     pub(crate) fn sync_shell_status_hits(&mut self) {
         self.hits
             .status
-            .retain(|&(_, item)| item != StatusItem::Branch);
+            .retain(|&(_, item)| !matches!(item, StatusItem::Branch | StatusItem::Proxy));
         if let Some(rect) = self.shell_meta.git_branch_rect {
             self.hits.status.push((rect, StatusItem::Branch));
+        }
+        if let Some(rect) = self.shell_meta.proxy_status_rect {
+            self.hits.status.push((rect, StatusItem::Proxy));
         }
     }
 
@@ -1307,6 +1333,7 @@ impl App {
         let agent_quotas = self.collect_shell_agent_quotas();
         let editor_lock = self.shell_editor_lock();
         let git = self.shell_git_status();
+        let proxy = Self::shell_proxy_status();
         let bot_mentions = shell.bot_mentions();
         let result = {
             let mut clipboard = ShellClipboardAdapter(&mut self.clipboard);
@@ -1322,6 +1349,7 @@ impl App {
                 agent_quotas: &agent_quotas,
                 editor_lock,
                 git,
+                proxy,
                 actions: &mut actions,
             };
             f(shell.as_mut(), &mut ctx)
@@ -1360,6 +1388,7 @@ impl App {
         let agent_quotas = self.collect_shell_agent_quotas();
         let editor_lock = self.shell_editor_lock();
         let git = self.shell_git_status();
+        let proxy = Self::shell_proxy_status();
         {
             let mut clipboard = ShellClipboardAdapter(&mut self.clipboard);
             let mut ctx = crate::shell::HostContext {
@@ -1374,6 +1403,7 @@ impl App {
                 agent_quotas: &agent_quotas,
                 editor_lock,
                 git,
+                proxy,
                 actions: &mut actions,
             };
             shell.draw(&mut ctx, frame, bounds);
@@ -1401,6 +1431,7 @@ impl App {
         let agent_quotas = self.collect_shell_agent_quotas();
         let editor_lock = self.shell_editor_lock();
         let git = self.shell_git_status();
+        let proxy = Self::shell_proxy_status();
         {
             let mut clipboard = ShellClipboardAdapter(&mut self.clipboard);
             let mut ctx = crate::shell::HostContext {
@@ -1415,6 +1446,7 @@ impl App {
                 agent_quotas: &agent_quotas,
                 editor_lock,
                 git,
+                proxy,
                 actions: &mut actions,
             };
             shell.draw_overlay(&mut ctx, frame, bounds);
@@ -1725,6 +1757,15 @@ impl App {
         }
         if actions.toggle_git_panel {
             self.click_git_panel_button();
+        }
+        if let Some(rect) = actions.toggle_proxy_menu {
+            self.shell_meta.proxy_status_rect = Some(rect);
+            self.sync_shell_status_hits();
+            if self.overlays.menu_button == Some(MenuButton::Status(StatusItem::Proxy)) {
+                self.dismiss_popup();
+            } else {
+                self.open_status_menu(StatusItem::Proxy);
+            }
         }
         if let Some(cmd) = actions.agent_action {
             match cmd {

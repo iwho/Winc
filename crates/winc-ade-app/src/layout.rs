@@ -160,6 +160,8 @@ pub enum HitTarget {
     ToggleEditorMode,
     /// 打开宿主基础设置窗口。
     OpenSettings,
+    /// 打开或关闭状态栏代理状态快捷菜单。
+    ToggleProxyMenu,
     /// 切换当前编辑/审阅区的锁定（只读）状态。
     ToggleEditorLock,
     /// 打开或关闭状态栏 Git 分支选择器。

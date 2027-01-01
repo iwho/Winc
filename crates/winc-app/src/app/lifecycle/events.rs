@@ -792,8 +792,14 @@ impl App {
                         .shell_meta
                         .mode_switch_rect
                         .is_some_and(|r| r.contains(x, y));
+                    let over_proxy_status = self
+                        .hits
+                        .status
+                        .iter()
+                        .any(|&(r, item)| item == StatusItem::Proxy && r.contains(x, y));
                     if has_native_overlay
                         || native_dragging
+                        || over_proxy_status
                         || (!over_mode_switch
                             && (in_agent || in_editor || in_tools || in_git_panel))
                     {

@@ -19,7 +19,9 @@ use winc_ade_runtime::{
     SessionStatus, TranscriptEntry, TranscriptKind, WorktreeCheckSummary, format_schedule_cadence,
     format_schedule_next_hint, schedule_run_key,
 };
-use winc_app::shell::{ShellAgentSession, ShellEditorLock, ShellFonts, ShellGitStatus};
+use winc_app::shell::{
+    ShellAgentSession, ShellEditorLock, ShellFonts, ShellGitStatus, ShellProxyStatus,
+};
 use winc_app::ui_kit::{
     TextField, draw_client_icon, draw_mono_svg_icon, draw_winc_button, draw_winc_surface, icons,
 };
@@ -256,6 +258,8 @@ pub struct DrawState<'a> {
     pub editor_lock: Option<ShellEditorLock>,
     /// 宿主当前仓库的 Git 分支与底部日志面板状态。
     pub git: &'a ShellGitStatus,
+    /// 宿主当前代理连接状态（未启用时为 `None`）。
+    pub proxy: Option<ShellProxyStatus>,
     /// 宿主当前已挂载与停放的原生 `winc-agent` 会话摘要列表（只读）。
     pub agent_sessions: &'a [ShellAgentSession],
     /// 普通会话逐 tab 的已查看完成时间，以后端与会话 ID 区分。
@@ -315,6 +319,8 @@ pub struct DrawOutput {
     pub tools_rect: Option<Rect>,
     /// 本帧状态栏中 Git 分支按钮的矩形（供宿主分支选择器向上贴齐锚点）。
     pub git_branch_rect: Option<Rect>,
+    /// 本帧状态栏中代理状态按钮的矩形（供宿主菜单与悬停提示锚定）。
+    pub proxy_status_rect: Option<Rect>,
     /// 本帧状态栏中 Agent 额度条矩形（供顶层浮窗贴齐锚点）。
     pub quota_anchor_rect: Option<Rect>,
 }
@@ -4302,7 +4308,7 @@ fn draw_status_bar(
     let bar = state.layout.status_bar;
     let mut lx = bar.x + 10.0;
 
-    // 左侧：设置齿轮与额度条。
+    // 左侧：设置齿轮、代理状态图标与额度条。
     let gear_rect = Rect::new(lx, bar.y + 2.0, 22.0, 22.0);
     draw_tiny_icon(frame, p, gear_rect, state.hover, bar, |f, c, col, cl| {
         icons::gear(f, c, col, cl);
@@ -4312,6 +4318,45 @@ fn draw_status_bar(
         target: HitTarget::OpenSettings,
     });
     lx = gear_rect.right() + 8.0;
+
+    if let Some(proxy) = state.proxy {
+        let proxy_rect = Rect::new(gear_rect.right() + 4.0, bar.y + 2.0, 22.0, 22.0);
+        let hovered = proxy_rect.contains(state.hover.0, state.hover.1);
+        if hovered {
+            frame.rect_clipped(proxy_rect, RADIUS_ROW - 1.0, p.hover, bar);
+        }
+        let (icon_color, dot_color) = match proxy {
+            ShellProxyStatus::Connected => (p.accent, Some(p.accent)),
+            ShellProxyStatus::Connecting => (p.warning, Some(p.warning)),
+            ShellProxyStatus::Failed => (p.error, Some(p.error)),
+            ShellProxyStatus::Stopped => (p.text_muted, None),
+            ShellProxyStatus::Active => (
+                if hovered { p.text } else { p.text_muted },
+                Some(p.accent),
+            ),
+        };
+        let center = (
+            proxy_rect.x + proxy_rect.w * 0.5,
+            proxy_rect.y + proxy_rect.h * 0.5,
+        );
+        icons::globe(frame, center, 0.92, icon_color, bar);
+        if let Some(dot) = dot_color {
+            let dot_r = 2.5;
+            let dot_rect = Rect::new(
+                center.0 + 4.5 - dot_r,
+                center.1 + 4.5 - dot_r,
+                dot_r * 2.0,
+                dot_r * 2.0,
+            );
+            frame.rect_clipped(dot_rect, dot_r, dot, bar);
+        }
+        out.proxy_status_rect = Some(proxy_rect);
+        out.hits.push(HitRegion {
+            rect: proxy_rect,
+            target: HitTarget::ToggleProxyMenu,
+        });
+        lx = proxy_rect.right() + 8.0;
+    }
 
     if !state.agent_quotas.is_empty() {
         lx += 10.0;

@@ -199,6 +199,7 @@ mod tests {
             agent_quotas: &[],
             editor_lock: None,
             git: Default::default(),
+            proxy: None,
             actions: &mut actions,
         });
     }

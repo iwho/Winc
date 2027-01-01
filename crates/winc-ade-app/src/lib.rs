@@ -801,6 +801,7 @@ pub struct WincAdeShell {
     last_editor_rect: Option<Rect>,
     last_tools_rect: Option<Rect>,
     last_git_branch_rect: Option<Rect>,
+    last_proxy_status_rect: Option<Rect>,
     last_quota_anchor_rect: Option<Rect>,
     last_quota_hits: Vec<HitRegion>,
     last_quota_snapshots: Vec<AgentQuotaSnapshot>,
@@ -1139,6 +1140,7 @@ impl WincAdeShell {
             last_editor_rect: None,
             last_tools_rect: None,
             last_git_branch_rect: None,
+            last_proxy_status_rect: None,
             last_quota_anchor_rect: None,
             last_quota_hits: Vec::new(),
             last_quota_snapshots: Vec::new(),
@@ -3492,6 +3494,14 @@ impl WincAdeShell {
             HitTarget::OpenSettings => {
                 ctx.actions.open_settings = true;
             }
+            HitTarget::ToggleProxyMenu => {
+                self.client_picker_open = false;
+                self.wt_client_picker = None;
+                self.wt_menu_project = None;
+                self.bot_menu = None;
+                self.quota_popover_open = false;
+                ctx.actions.toggle_proxy_menu = self.last_proxy_status_rect;
+            }
             HitTarget::ToggleEditorLock => {
                 ctx.actions.toggle_editor_lock = true;
             }
@@ -4883,6 +4893,7 @@ impl ShellHost for WincAdeShell {
                 && self.worktree_agent_tab,
             tools_bot_context: self.active_bot_id.is_some(),
             git_branch_rect: self.last_git_branch_rect,
+            proxy_status_rect: self.last_proxy_status_rect,
             capturing_pointer: self.dragging_divider.is_some() || self.quota_popover_open,
         }
     }
@@ -5148,6 +5159,7 @@ impl ShellHost for WincAdeShell {
             shows_bot_tools: self.shows_bot_tools(),
             editor_lock: ctx.editor_lock,
             git: &ctx.git,
+            proxy: ctx.proxy,
             agent_sessions: &display_sessions,
             viewed_completions: &self.viewed_completions,
             viewed_bot_completions: &self.viewed_bot_completions,
@@ -5172,6 +5184,7 @@ impl ShellHost for WincAdeShell {
         self.last_editor_rect = out.editor_rect;
         self.last_tools_rect = out.tools_rect;
         self.last_git_branch_rect = out.git_branch_rect;
+        self.last_proxy_status_rect = out.proxy_status_rect;
         self.last_quota_anchor_rect = out.quota_anchor_rect;
         self.nav_max_scroll = out.nav_max_scroll;
         self.main_max_scroll = out.main_max_scroll;
@@ -6084,6 +6097,7 @@ mod tests {
             agent_quotas: &[],
             editor_lock: None,
             git: Default::default(),
+            proxy: None,
             actions: &mut actions,
         });
     }
@@ -6603,6 +6617,7 @@ mod tests {
                 agent_quotas: &[],
                 editor_lock: None,
                 git: Default::default(),
+                proxy: None,
                 actions: &mut actions,
             },
         );
@@ -7468,6 +7483,69 @@ mod tests {
         let docked_tools = docked.diff.expect("docked tools");
         assert!((base_tools.h - docked_tools.h - cut).abs() < 0.01);
         assert!((docked.status_bar.y - docked.main.bottom() - cut).abs() < 0.01);
+    }
+
+    #[test]
+    fn proxy_status_icon_appears_right_of_settings_when_enabled() {
+        let mut shell = sync_test_shell();
+        let bounds = Rect::new(0.0, 0.0, 1440.0, 900.0);
+        let mut renderer =
+            cpui_render::Renderer::offscreen(1440.0, 900.0, 1.0, winc_theme::DARK.frame_bg)
+                .unwrap();
+        let press = WindowEvent::MouseInput {
+            device_id: winit::event::DeviceId::dummy(),
+            state: ElementState::Pressed,
+            button: MouseButton::Left,
+        };
+
+        with_test_context(|ctx| {
+            ctx.proxy = None;
+            renderer.draw(|frame| shell.draw(ctx, frame, bounds));
+            assert!(shell.last_proxy_status_rect.is_none());
+            assert!(
+                !shell
+                    .last_hits
+                    .iter()
+                    .any(|h| h.target == HitTarget::ToggleProxyMenu)
+            );
+            assert!(shell.frame_meta((1440.0, 900.0)).proxy_status_rect.is_none());
+
+            for status in [
+                winc_app::shell::ShellProxyStatus::Connected,
+                winc_app::shell::ShellProxyStatus::Connecting,
+                winc_app::shell::ShellProxyStatus::Failed,
+                winc_app::shell::ShellProxyStatus::Stopped,
+                winc_app::shell::ShellProxyStatus::Active,
+            ] {
+                ctx.proxy = Some(status);
+                renderer.draw(|frame| shell.draw(ctx, frame, bounds));
+                let gear = shell
+                    .last_hits
+                    .iter()
+                    .find(|h| h.target == HitTarget::OpenSettings)
+                    .expect("settings button")
+                    .rect;
+                let proxy = shell
+                    .last_hits
+                    .iter()
+                    .find(|h| h.target == HitTarget::ToggleProxyMenu)
+                    .expect("proxy status icon")
+                    .rect;
+                assert!(proxy.x > gear.right());
+                assert!((proxy.y - gear.y).abs() < 0.01);
+                assert_eq!(shell.last_proxy_status_rect, Some(proxy));
+                assert_eq!(
+                    shell.frame_meta((1440.0, 900.0)).proxy_status_rect,
+                    Some(proxy)
+                );
+            }
+
+            let proxy = shell.last_proxy_status_rect.expect("proxy rect");
+            shell.hover = (proxy.x + proxy.w * 0.5, proxy.y + proxy.h * 0.5);
+            ctx.actions.toggle_proxy_menu = None;
+            assert_eq!(shell.on_window_event(ctx, &press), EventFlow::Handled);
+            assert_eq!(ctx.actions.toggle_proxy_menu, Some(proxy));
+        });
     }
 
     #[test]
@@ -9103,6 +9181,7 @@ mod tests {
                 agent_quotas: &[],
                 editor_lock: None,
                 git: Default::default(),
+                proxy: None,
                 actions: &mut actions,
             },
         );

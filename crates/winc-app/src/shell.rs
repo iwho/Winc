@@ -318,8 +318,25 @@ pub struct FrameMeta {
     pub tools_bot_context: bool,
     /// 外壳底部状态栏中 Git 分支按钮的矩形（供原生分支选择器向上贴齐锚点）。
     pub git_branch_rect: Option<Rect>,
+    /// 外壳底部状态栏中代理状态按钮的矩形（供原生菜单与悬停提示锚定）。
+    pub proxy_status_rect: Option<Rect>,
     /// 外壳当前是否正在独占捕获指针拖动（如拖动分栏分隔条）；为 `true` 时跨过 `agent_rect` 也不移交事件。
     pub capturing_pointer: bool,
+}
+
+/// 供独立外壳底部状态栏展示的代理连接状态（仅在启用 SSH 隧道、自定义代理或 HTTP 桥接时提供）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellProxyStatus {
+    /// SSH 动态隧道已就绪。
+    Connected,
+    /// SSH 动态隧道正在连接或重连。
+    Connecting,
+    /// SSH 动态隧道连接失败。
+    Failed,
+    /// SSH 动态隧道已启用但当前未启动/已断开。
+    Stopped,
+    /// 自定义代理或本地 HTTP 桥接已启用。
+    Active,
 }
 
 /// 宿主当前打开文档的锁定（只读）状态，用于外壳底部状态栏展示锁定/解锁按钮。
@@ -389,6 +406,8 @@ pub struct HostActions {
     pub toggle_git_branch_picker: Option<Rect>,
     /// 是否请求切换底部 Git 日志面板的显示与隐藏。
     pub toggle_git_panel: bool,
+    /// 是否请求打开/关闭状态栏代理状态菜单（附带按钮矩形以便贴齐锚点）。
+    pub toggle_proxy_menu: Option<Rect>,
     /// 请求宿主在编辑器或审阅区打开指定本地文件，并按来源设置初始读写状态与右栏模式。
     pub open_file: Option<(PathBuf, ShellFileOpenSource)>,
     /// 请求宿主操作外部文件临时项目工作区。
@@ -423,6 +442,8 @@ pub struct HostContext<'a> {
     pub editor_lock: Option<ShellEditorLock>,
     /// 宿主当前仓库的 Git 分支与底部日志面板状态。
     pub git: ShellGitStatus,
+    /// 宿主当前代理连接状态（未启用受管/自定义代理或桥接时为 `None`）。
+    pub proxy: Option<ShellProxyStatus>,
     /// 回调结束后由宿主执行的轻量动作集合。
     pub actions: &'a mut HostActions,
 }
