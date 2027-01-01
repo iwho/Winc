@@ -8795,7 +8795,9 @@ mod tests {
             Some(prefs_path.clone()),
         );
 
-        let refresh_and_wait = |shell: &mut WincAdeShell, expected_len: usize| {
+        let refresh_and_wait = |shell: &mut WincAdeShell,
+                                expected_snapshot_len: usize,
+                                expected_visible_len: usize| {
             shell
                 .runtime
                 .send(RuntimeCommand::ListWorktrees { repo: repo.clone() })
@@ -8810,44 +8812,118 @@ mod tests {
                     .snapshot
                     .worktrees
                     .get(&repo)
-                    .is_some_and(|wts| wts.len() == expected_len)
+                    .is_some_and(|wts| wts.len() == expected_snapshot_len)
                     && shell
                         .visible_worktrees
                         .get(&repo)
-                        .is_some_and(|wts| wts.len() == expected_len);
+                        .is_some_and(|wts| wts.len() == expected_visible_len)
+                    && shell
+                        .snapshot
+                        .visible_worktrees
+                        .get(&repo)
+                        .is_some_and(|wts| wts.len() == expected_visible_len);
                 if ready {
                     break;
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "timed out waiting for {expected_len} worktrees; snapshot={:?} visible={:?}",
+                    "timed out waiting for snapshot={expected_snapshot_len} visible={expected_visible_len} worktrees; snapshot={:?} visible={:?} snapshot_visible={:?}",
                     shell.snapshot.worktrees.get(&repo),
-                    shell.visible_worktrees.get(&repo)
+                    shell.visible_worktrees.get(&repo),
+                    shell.snapshot.visible_worktrees.get(&repo)
                 );
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
+        let resolve_worktree = |shell: &WincAdeShell, target: &Path| {
+            shell
+                .snapshot
+                .worktrees
+                .get(&repo)
+                .and_then(|wts| wts.iter().find(|wt| draw::same_path(&wt.path, target)))
+                .map(|wt| wt.path.clone())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "worktree {} missing from snapshot: {:?}",
+                        target.display(),
+                        shell.snapshot.worktrees.get(&repo)
+                    )
+                })
+        };
 
-        // 1) 首次真实刷新加载主工作树与 4 个附属工作树。
-        refresh_and_wait(&mut shell, 5);
+        // 1) 首次真实刷新加载主工作树与 4 个附属工作树；无会话时默认仅主工作树可见。
+        refresh_and_wait(&mut shell, 5, 1);
+        assert!(
+            shell
+                .visible_worktrees
+                .get(&repo)
+                .is_some_and(|wts| wts.len() == 1 && draw::same_path(&wts[0], &repo)),
+            "first refresh should default visible worktrees to main repo only: {:?}",
+            shell.visible_worktrees.get(&repo)
+        );
+        let wt_expanded_path = resolve_worktree(&shell, &wt_expanded);
+        let wt_collapsed_path = resolve_worktree(&shell, &wt_collapsed);
+        let wt_default_path = resolve_worktree(&shell, &wt_default);
+        let wt_auto_path = resolve_worktree(&shell, &wt_auto);
+
+        // 模拟用户打开工作树菜单并逐项勾选显示 4 个附属工作树（复用运行时返回的真实路径）。
+        hit_action(&mut shell, HitTarget::ToggleWorktreeMenu(repo.clone()));
+        for wt_path in [
+            &wt_expanded_path,
+            &wt_collapsed_path,
+            &wt_default_path,
+            &wt_auto_path,
+        ] {
+            hit_action(
+                &mut shell,
+                HitTarget::ToggleWorktreeVisibility(repo.clone(), wt_path.clone()),
+            );
+        }
+        hit_action(&mut shell, HitTarget::ClosePopovers);
+        shell.runtime.send(RuntimeCommand::Ping).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            shell_action(&mut shell, |shell, ctx| {
+                let _ = shell.pump_runtime(ctx);
+            });
+            let ready = shell
+                .visible_worktrees
+                .get(&repo)
+                .is_some_and(|wts| wts.len() == 5)
+                && shell
+                    .snapshot
+                    .visible_worktrees
+                    .get(&repo)
+                    .is_some_and(|wts| wts.len() == 5);
+            if ready {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for toggled worktrees to become visible; visible={:?} snapshot_visible={:?}",
+                shell.visible_worktrees.get(&repo),
+                shell.snapshot.visible_worktrees.get(&repo)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
         // 2) 手动展开 wt_expanded，手动折叠 wt_collapsed，wt_default 维持默认，wt_auto 仅运行时临时展开。
         hit_action(
             &mut shell,
-            HitTarget::ToggleWorktreeSessions(wt_expanded.clone()),
+            HitTarget::ToggleWorktreeSessions(wt_expanded_path.clone()),
         );
         hit_action(
             &mut shell,
-            HitTarget::ToggleWorktreeSessions(wt_collapsed.clone()),
+            HitTarget::ToggleWorktreeSessions(wt_collapsed_path.clone()),
         );
         hit_action(
             &mut shell,
-            HitTarget::ToggleWorktreeSessions(wt_collapsed.clone()),
+            HitTarget::ToggleWorktreeSessions(wt_collapsed_path.clone()),
         );
         let running_auto = ShellAgentSession {
             bot_id: None,
             dispatch_id: Some("d-auto".to_owned()),
-            worktree: wt_auto.clone(),
+            worktree: wt_auto_path.clone(),
             backend_key: "codex",
             id: "s-auto".to_owned(),
             title: "auto".to_owned(),
@@ -8893,7 +8969,13 @@ mod tests {
 
         // 3) 真实移除工作树并刷新：可见列表与内存展开集合均清除，磁盘偏好仍保留 wt_expanded。
         remove_worktrees();
-        refresh_and_wait(&mut shell, 1);
+        refresh_and_wait(&mut shell, 1, 1);
+        assert!(
+            shell
+                .visible_worktrees
+                .get(&repo)
+                .is_some_and(|wts| wts.len() == 1 && draw::same_path(&wts[0], &repo))
+        );
         assert!(
             !shell
                 .expanded_worktrees
@@ -8917,7 +8999,18 @@ mod tests {
 
         // 4) 同路径重新添加工作树并再次真实刷新：当前进程直接恢复已保存的展开偏好，临时/折叠/默认项保持折叠。
         add_worktrees();
-        refresh_and_wait(&mut shell, 5);
+        refresh_and_wait(&mut shell, 5, 5);
+        for target in [&repo, &wt_expanded, &wt_collapsed, &wt_default, &wt_auto] {
+            assert!(
+                shell
+                    .visible_worktrees
+                    .get(&repo)
+                    .is_some_and(|wts| wts.iter().any(|p| draw::same_path(p, target))),
+                "expected {} in visible_worktrees after reappear: {:?}",
+                target.display(),
+                shell.visible_worktrees.get(&repo)
+            );
+        }
         assert!(
             shell
                 .expanded_worktrees
