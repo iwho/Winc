@@ -991,6 +991,7 @@ impl App {
             UserEvent::CopyError(text) => self.set_clipboard(text, false),
             UserEvent::RemoteStage => self.remote_stage_changed(),
             UserEvent::RemoteHealth => self.request_redraw(),
+            UserEvent::ProxyStatusChanged => self.request_redraw(),
             UserEvent::RemoteClosed(target) => self.remote_closed(&target),
             UserEvent::PortForwarded(done) => self.port_forwarded(*done),
             UserEvent::RemoteShells => {

@@ -33,9 +33,16 @@ pub(crate) fn curl() -> Command {
     curl_with(winc_editor::proxy::apply)
 }
 
-/// 同 [`curl`]，用于 AI 请求：「AI 使用代理」关闭时不设代理。
-pub(crate) fn ai_curl() -> Command {
-    curl_with(|curl| winc_editor::proxy::apply_for(curl, winc_editor::proxy::Scope::Ai))
+/// 同 [`curl`]，但在启用了 SSH 代理隧道且未就绪时返回错误而不回退直连。
+pub(crate) fn curl_checked() -> Result<Command, String> {
+    curl_checked_with(winc_editor::proxy::apply_checked)
+}
+
+/// 同 [`curl`]，用于 AI 请求：「AI 使用代理」关闭时不设代理；启用 SSH 代理隧道且未就绪时返回错误。
+pub(crate) fn ai_curl_checked() -> Result<Command, String> {
+    curl_checked_with(|curl| {
+        winc_editor::proxy::apply_for_checked(curl, winc_editor::proxy::Scope::Ai)
+    })
 }
 
 fn curl_with(proxy: impl FnOnce(&mut Command)) -> Command {
@@ -47,6 +54,17 @@ fn curl_with(proxy: impl FnOnce(&mut Command)) -> Command {
     }
     proxy(&mut curl);
     curl
+}
+
+fn curl_checked_with(proxy: impl FnOnce(&mut Command) -> Result<(), String>) -> Result<Command, String> {
+    let mut curl = command("curl");
+    curl.args(["--proxy-anyauth", "--globoff"]);
+    #[cfg(windows)]
+    if revoke_best_effort() {
+        curl.arg("--ssl-revoke-best-effort");
+    }
+    proxy(&mut curl)?;
+    Ok(curl)
 }
 
 /// 运行 `wget` 的命令：跟随系统的代理。

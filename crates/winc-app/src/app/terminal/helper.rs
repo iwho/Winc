@@ -5,8 +5,8 @@ mod launch;
 
 pub(crate) use launch::TERMINAL_ENV;
 pub(super) use launch::{
-    Integration, Launch, bytes_path, default_shell_applies, environment, launch, os_bytes,
-    posix_dir, remote_command_launch,
+    Integration, Launch, apply_local_proxy, bytes_path, default_shell_applies, environment, launch,
+    os_bytes, posix_dir, remote_command_launch,
 };
 use launch::{apply_agent, helper_path, integration_dir, local_cwd};
 #[cfg(all(test, unix))]
@@ -574,6 +574,7 @@ impl App {
         let client = &owned;
         // 在编辑区新建的终端：先建在面板的栏里，客户端放回后移到编辑区。
         let mut to_editor = Vec::new();
+        let mut proxy_notice: Option<String> = None;
         if let Some((cwd, shell, integration, python)) = spawn.filter(|_| t.error.is_none()) {
             let names = std::mem::take(&mut t.want_names);
             let shells = std::mem::take(&mut t.want_shells);
@@ -644,6 +645,11 @@ impl App {
                     (Some(o.name), o.replay, Some(o.record))
                 });
                 let mut env = environment(prompt, &python, git_editor);
+                if host.is_none()
+                    && let Some(err) = apply_local_proxy(&mut env)
+                {
+                    proxy_notice.get_or_insert(err);
+                }
                 apply_agent(&mut env);
                 client.send(&ToHelper::Spawn {
                     tab: id,
@@ -774,6 +780,9 @@ impl App {
         }
         self.drop_other_tab_state();
         self.fetch_terminal_history();
+        if let Some(err) = proxy_notice {
+            self.notify(NoticeKind::Error, err);
+        }
     }
 
     /// 往上翻着、缺历史行时向辅助进程要。

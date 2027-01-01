@@ -304,6 +304,29 @@ impl App {
                 .iter()
                 .map(|&mode| MenuEntry::Item(MenuCommand::ProxyMode(mode), true))
                 .collect(),
+            MenuTarget::ProxyStatus => {
+                use winc_editor::proxy::TunnelStatus;
+                let mut entries = Vec::new();
+                match winc_editor::proxy::status().tunnel {
+                    TunnelStatus::Disabled => {}
+                    TunnelStatus::Stopped => {
+                        entries.push(MenuEntry::Item(MenuCommand::ProxyConnect, true));
+                        entries.push(MenuEntry::Separator);
+                    }
+                    TunnelStatus::Failed { .. } => {
+                        entries.push(MenuEntry::Item(MenuCommand::ProxyRetry, true));
+                        entries.push(MenuEntry::Separator);
+                    }
+                    TunnelStatus::Connecting { .. }
+                    | TunnelStatus::Ready { .. }
+                    | TunnelStatus::Reconnecting { .. } => {
+                        entries.push(MenuEntry::Item(MenuCommand::ProxyDisconnect, true));
+                        entries.push(MenuEntry::Separator);
+                    }
+                }
+                entries.push(MenuEntry::Item(MenuCommand::ProxyOpenSettings, true));
+                entries
+            }
             MenuTarget::Zoom => zoom_menu(),
             MenuTarget::BackgroundImage => background_menu(),
             MenuTarget::CommitPrompt => commit_prompt_menu(self.settings.custom_commit_prompt),

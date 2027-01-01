@@ -166,6 +166,8 @@ pub enum UserEvent {
     ShellWake,
     /// Background events for the Agent sidebar.
     Agent(agent::AgentEvent),
+    /// 托管代理（SSH 动态隧道 / HTTP 桥接）状态发生变化。
+    ProxyStatusChanged,
     /// The user activated a completed Agent task notification.
     ///
     /// The application layer routes it to the window that owns the workspace.

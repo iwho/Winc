@@ -492,6 +492,14 @@ pub enum MenuCommand {
     DefaultShellCustom,
     /// 代理菜单的一项。
     ProxyMode(ProxyMode),
+    /// 状态栏代理菜单：连接托管 SSH 代理隧道。
+    ProxyConnect,
+    /// 状态栏代理菜单：重试托管 SSH 代理隧道。
+    ProxyRetry,
+    /// 状态栏代理菜单：断开托管 SSH 代理隧道。
+    ProxyDisconnect,
+    /// 状态栏代理菜单：打开网络设置。
+    ProxyOpenSettings,
     /// 设置中「界面缩放」菜单的一项，参数为 [`ZOOM_STEPS`](crate::app::settings::ZOOM_STEPS)
     /// 中的序号（从 0 起）。
     Zoom(usize),

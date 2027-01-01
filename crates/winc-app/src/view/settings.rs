@@ -497,7 +497,10 @@ fn draw_row(
                 | Setting::FixCommand(_)
                 | Setting::LspCommand(..)
                 | Setting::Proxy
-                    if editing || (row.setting == Setting::Proxy && error.is_some()) =>
+                | Setting::SshProxyPort
+                    if editing
+                        || (matches!(row.setting, Setting::Proxy | Setting::SshProxyPort)
+                            && error.is_some()) =>
                 {
                     let (hint, color) = match &error {
                         Some(error) => (error.as_str(), p.error),
@@ -518,6 +521,11 @@ fn draw_row(
                     icons::warning(frame, (x + 6.0, cy), p.warning, clip);
                     let text = ellipsize(frame, problem, app.fonts.ui_small, room - 18.0);
                     ui_text_small(frame, app, x + 18.0, bottom, &text, p.warning, clip);
+                }
+                Setting::SshProxyToggle => {
+                    let (status_text, _, _) = app.ssh_proxy_status_ui();
+                    let status_text = ellipsize(frame, &status_text, app.fonts.ui_small, room);
+                    ui_text_small(frame, app, x, bottom, &status_text, p.text_muted, clip);
                 }
                 // 更新：说明换成当前的状态，找到新版本时用强调色。
                 Setting::Updates => {
@@ -638,16 +646,21 @@ fn draw_row(
                     | Setting::ImportSettings
                     | Setting::GitTrustedRepo(_)
                     | Setting::GitClearTrustedRepos
+                    | Setting::SshProxyToggle
             ) =>
         {
-            let label = match row.setting {
-                Setting::OpenConfig => t!("settings-open-config-button"),
-                Setting::DefaultApps => t!("settings-default-apps-button"),
-                Setting::ExportSettings => t!("settings-export-button"),
-                Setting::ImportSettings => t!("settings-import-button"),
-                Setting::GitTrustedRepo(_) => t!("settings-git-trust-revoke"),
-                Setting::GitClearTrustedRepos => t!("settings-git-trust-clear-button"),
-                _ => "",
+            let (label, enabled) = match row.setting {
+                Setting::OpenConfig => (t!("settings-open-config-button"), true),
+                Setting::DefaultApps => (t!("settings-default-apps-button"), true),
+                Setting::ExportSettings => (t!("settings-export-button"), true),
+                Setting::ImportSettings => (t!("settings-import-button"), true),
+                Setting::GitTrustedRepo(_) => (t!("settings-git-trust-revoke"), true),
+                Setting::GitClearTrustedRepos => (t!("settings-git-trust-clear-button"), true),
+                Setting::SshProxyToggle => {
+                    let (_, label, enabled) = app.ssh_proxy_status_ui();
+                    (label, enabled)
+                }
+                _ => ("", false),
             };
             draw_action_button(
                 app,
@@ -655,7 +668,7 @@ fn draw_row(
                 row.control,
                 label,
                 ButtonRole::Normal,
-                true,
+                enabled,
                 hovered,
             );
             None
@@ -1082,6 +1095,18 @@ fn draw_field(app: &mut App, frame: &mut Frame<'_>, row: &SettingRow, clip: Rect
         Setting::HostEnv(_) => (app.host_value(row.setting), ""),
         Setting::AddHostEnv => (None, t!("settings-host-env-placeholder")),
         Setting::Proxy => (None, t!("settings-proxy-placeholder")),
+        Setting::NoProxy => (
+            app.config.network_no_proxy.clone(),
+            t!("settings-no-proxy-placeholder"),
+        ),
+        Setting::SshProxyHost => (
+            app.config.network_ssh_proxy.host.clone(),
+            t!("settings-ssh-proxy-host-placeholder"),
+        ),
+        Setting::SshProxyPort => (
+            app.config.network_ssh_proxy.port.map(|p| p.to_string()),
+            t!("settings-ssh-proxy-port-placeholder"),
+        ),
         Setting::AiHeader(name) => (app.config.ai_headers.get(name).cloned(), ""),
         Setting::AddAiHeader => (None, t!("settings-ai-header-placeholder")),
         Setting::GitPath => (app.config.git_path.clone(), t!("settings-git-path-auto")),

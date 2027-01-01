@@ -23,6 +23,9 @@ impl App {
             None if matches!(setting, Setting::PluginValue(..)) => self.plugin_value_text(setting),
             None if setting == Setting::TerminalShell => self.config.terminal_shell.clone(),
             None if setting == Setting::Proxy => self.config.network_proxy.clone(),
+            None if setting == Setting::SshProxyPort => {
+                self.config.network_ssh_proxy.port.map(|p| p.to_string())
+            }
             None if setting == Setting::GitPath => self.config.git_path.clone(),
             None if setting == Setting::LatexPath => self.config.latex_path.clone(),
             None if let Setting::DebugAdapter(name) = setting => {
@@ -152,6 +155,30 @@ impl App {
                 self.settings_cancel_field();
                 self.set_proxy(value, self.config.system_proxy);
             }
+            None if setting == Setting::SshProxyPort => {
+                let parsed = match value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    None => Ok(None),
+                    Some(text) => text
+                        .parse::<u16>()
+                        .map(Some)
+                        .map_err(|_| t!("settings-ssh-proxy-port-invalid").to_owned()),
+                };
+                match parsed {
+                    Ok(port) => {
+                        self.settings_cancel_field();
+                        if self.config.network_ssh_proxy.port != port {
+                            self.config.network_ssh_proxy.port = port;
+                            winc_editor::proxy::configure(&self.config);
+                            self.save_config();
+                        }
+                        self.request_redraw();
+                    }
+                    Err(err) => {
+                        self.settings.error = Some((setting, err));
+                        self.request_redraw();
+                    }
+                }
+            }
             None if setting == Setting::GitPath => {
                 self.settings.editing = None;
                 self.settings.editing_original = None;
@@ -200,6 +227,8 @@ impl App {
                         winc_core::movement::set_word_separators(
                             self.config.word_separators.as_deref(),
                         );
+                    } else if matches!(setting, Setting::NoProxy | Setting::SshProxyHost) {
+                        winc_editor::proxy::configure(&self.config);
                     }
                     self.save_config();
                 }
@@ -259,6 +288,8 @@ fn plain_text(config: &mut Config, setting: Setting) -> &mut Option<String> {
         Setting::MarkdownImageName => &mut config.markdown_image_name,
         Setting::TerminalStartFolder => &mut config.terminal_start_folder,
         Setting::WordSeparators => &mut config.word_separators,
+        Setting::NoProxy => &mut config.network_no_proxy,
+        Setting::SshProxyHost => &mut config.network_ssh_proxy.host,
         _ => &mut config.ai_api_key,
     }
 }

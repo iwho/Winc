@@ -12,6 +12,9 @@ impl Setting {
                 | Setting::LatexPath
                 | Setting::DebugAdapter(_)
                 | Setting::TerminalStartFolder
+                | Setting::NoProxy
+                | Setting::SshProxyHost
+                | Setting::SshProxyPort
                 | Setting::EditorRulers
                 | Setting::AgentClientOrder
                 | Setting::WordSeparators
@@ -40,7 +43,13 @@ impl Setting {
     pub fn is_plain_text(self) -> bool {
         self.is_ai_text()
             || self.is_markdown_image()
-            || matches!(self, Setting::TerminalStartFolder | Setting::WordSeparators)
+            || matches!(
+                self,
+                Setting::TerminalStartFolder
+                    | Setting::WordSeparators
+                    | Setting::NoProxy
+                    | Setting::SshProxyHost
+            )
     }
 
     /// 是否为插件的文件或文件夹设置：输入框右端带「浏览」按钮。
@@ -217,6 +226,11 @@ impl Setting {
             | Setting::GitModule
             | Setting::ProxyGit
             | Setting::ProxyAi
+            | Setting::ProxyAgent
+            | Setting::ProxyTerminal
+            | Setting::SocksToHttp
+            | Setting::SshProxyEnabled
+            | Setting::SshProxyAutoStart
             | Setting::GitConfirmPush
             | Setting::GitRememberCredentials
             | Setting::GitTrustAllRepositories
@@ -259,6 +273,9 @@ impl Setting {
             | Setting::LspCommand(..)
             | Setting::TerminalShell
             | Setting::Proxy
+            | Setting::NoProxy
+            | Setting::SshProxyHost
+            | Setting::SshProxyPort
             | Setting::GitPath
             | Setting::LatexPath
             | Setting::DebugAdapter(_)
@@ -376,7 +393,8 @@ impl Setting {
             | Setting::ExportSettings
             | Setting::ImportSettings
             | Setting::GitTrustedRepo(_)
-            | Setting::GitClearTrustedRepos => SettingControl::Button,
+            | Setting::GitClearTrustedRepos
+            | Setting::SshProxyToggle => SettingControl::Button,
         }
     }
 }
@@ -517,6 +535,8 @@ pub(super) fn control_rect(setting: Setting, row: Rect, editing: bool) -> Rect {
                         | Setting::LspCommand(..)
                         | Setting::DebugAdapter(_)
                         | Setting::Proxy
+                        | Setting::NoProxy
+                        | Setting::SshProxyHost
                 ) =>
         {
             (SETTINGS_COMMAND_W, SETTINGS_CONTROL_H)

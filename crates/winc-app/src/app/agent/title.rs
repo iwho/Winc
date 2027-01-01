@@ -540,10 +540,11 @@ pub fn spawn_title_job(
     let cancel = winc_editor::shell::Cancel::default();
     let job_cancel = cancel.clone();
     std::thread::spawn(move || {
-        let mut curl = crate::web::ai_curl();
-        curl.args(["--user-agent", &format!("Winc/{}", winc_version::VERSION)]);
-        let system = "You are a concise thread title generator. Output only a single-line title.";
-        let output = winc_editor::ai::complete(&endpoint, system, &prompt, curl, &job_cancel).ok();
+        let output = crate::web::ai_curl_checked().ok().and_then(|mut curl| {
+            curl.args(["--user-agent", &format!("Winc/{}", winc_version::VERSION)]);
+            let system = "You are a concise thread title generator. Output only a single-line title.";
+            winc_editor::ai::complete(&endpoint, system, &prompt, curl, &job_cancel).ok()
+        });
         let _ = sender.send(TitleJobResult {
             thread_id,
             expected_revision,

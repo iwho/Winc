@@ -167,7 +167,20 @@ impl SettingsPage {
                     ),
                     group(
                         t!("settings-group-network"),
-                        vec![S::Proxy, S::ProxyGit, S::ProxyAi],
+                        vec![
+                            S::Proxy,
+                            S::NoProxy,
+                            S::SocksToHttp,
+                            S::ProxyGit,
+                            S::ProxyAi,
+                            S::ProxyAgent,
+                            S::ProxyTerminal,
+                            S::SshProxyEnabled,
+                            S::SshProxyHost,
+                            S::SshProxyPort,
+                            S::SshProxyAutoStart,
+                            S::SshProxyToggle,
+                        ],
                     ),
                 ];
                 // 只在 Windows 上列出；各文件类型的登记由安装程序写在当前用户之下时才能改。
@@ -686,7 +699,18 @@ impl Setting {
             | S::ConfirmClose
             | S::CloseWhenEmpty
             | S::QuitOnLastWindowClose => SettingsPage::General,
-            S::Proxy | S::ProxyGit | S::ProxyAi => SettingsPage::General,
+            S::Proxy
+            | S::NoProxy
+            | S::SocksToHttp
+            | S::ProxyGit
+            | S::ProxyAi
+            | S::ProxyAgent
+            | S::ProxyTerminal
+            | S::SshProxyEnabled
+            | S::SshProxyHost
+            | S::SshProxyPort
+            | S::SshProxyAutoStart
+            | S::SshProxyToggle => SettingsPage::General,
             S::CheckUpdates => SettingsPage::About,
             S::Theme
             | S::LightTheme

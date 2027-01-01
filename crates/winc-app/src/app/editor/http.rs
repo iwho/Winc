@@ -190,7 +190,9 @@ impl App {
         let proxy = self.link.proxy.clone();
         let stop = cancel.clone();
         std::thread::spawn(move || {
-            let result = http::send(&request, crate::web::curl(), &stop);
+            let result = crate::web::curl_checked()
+                .map_err(|err| SendError::Spawn(std::io::Error::new(std::io::ErrorKind::NotConnected, err)))
+                .and_then(|curl| http::send(&request, curl, &stop));
             if send.send(result).is_ok()
                 && let Some(proxy) = proxy
             {

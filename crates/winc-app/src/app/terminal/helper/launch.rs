@@ -369,6 +369,48 @@ fn terminal_ssh_args_for(target: &winc_backend::Target, tty: bool) -> Vec<String
     args
 }
 
+/// 将 Winc 的终端代理策略应用到新建本机终端的环境变量中。
+///
+/// - `Inherit`：保留原有环境变量不变；
+/// - `Clear`：移除代理环境变量；
+/// - `Set`：先去掉原有代理环境变量，再写入生效的代理与 `no_proxy` 变量；
+/// - `Unavailable(err)`：不阻塞终端打开（方便用户排查），不注入失效地址并返回错误文案。
+pub(in crate::app::terminal) fn apply_local_proxy(
+    env: &mut Vec<(Vec<u8>, Vec<u8>)>,
+) -> Option<String> {
+    apply_local_proxy_policy(env, winc_editor::proxy::policy_for(winc_editor::proxy::Scope::Terminal))
+}
+
+fn apply_local_proxy_policy(
+    env: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    policy: winc_editor::proxy::ProxyPolicy,
+) -> Option<String> {
+    use winc_editor::proxy::{ALL_PROXY_VARS, PROXY_VARS, ProxyPolicy};
+    let strip = |env: &mut Vec<(Vec<u8>, Vec<u8>)>, names: &[&str]| {
+        env.retain(|(k, _)| {
+            !names.iter().any(|name| {
+                k.as_slice() == name.as_bytes()
+                    || (cfg!(windows) && k.eq_ignore_ascii_case(name.as_bytes()))
+            })
+        });
+    };
+    match policy {
+        ProxyPolicy::Inherit => None,
+        ProxyPolicy::Clear => {
+            strip(env, &PROXY_VARS);
+            None
+        }
+        ProxyPolicy::Set(vars) => {
+            strip(env, &ALL_PROXY_VARS);
+            for (k, v) in vars {
+                env.push((os_bytes(k.as_os_str()), os_bytes(v.as_os_str())));
+            }
+            None
+        }
+        ProxyPolicy::Unavailable(err) => Some(err),
+    }
+}
+
 /// 内置终端中指明开出它的应用的变量：值是该应用监听的地址，带着它运行的 `winc --wait` 在该
 /// 应用里打开文件。
 pub(crate) const TERMINAL_ENV: &str = "WINC_TERMINAL";
@@ -474,4 +516,37 @@ pub(in crate::app::terminal) fn bytes_path(bytes: &[u8]) -> PathBuf {
 #[cfg(not(unix))]
 pub(in crate::app::terminal) fn bytes_path(bytes: &[u8]) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::*;
+    use winc_editor::proxy::ProxyPolicy;
+
+    #[test]
+    fn apply_local_proxy_policy_handles_set_clear_and_unavailable() {
+        let mut env = vec![
+            (b"HTTP_PROXY".to_vec(), b"http://old:1".to_vec()),
+            (b"KEEP".to_vec(), b"1".to_vec()),
+        ];
+        assert!(
+            apply_local_proxy_policy(
+                &mut env,
+                ProxyPolicy::Set(vec![("http_proxy".into(), "http://127.0.0.1:8080".into())]),
+            )
+            .is_none()
+        );
+        assert!(env.iter().any(|(k, v)| k == b"KEEP" && v == b"1"));
+        assert!(!env.iter().any(|(k, _)| k == b"HTTP_PROXY"));
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == b"http_proxy" && v == b"http://127.0.0.1:8080")
+        );
+
+        assert!(apply_local_proxy_policy(&mut env, ProxyPolicy::Clear).is_none());
+        assert!(!env.iter().any(|(k, _)| k == b"http_proxy"));
+
+        let err = apply_local_proxy_policy(&mut env, ProxyPolicy::Unavailable("down".into()));
+        assert_eq!(err.as_deref(), Some("down"));
+    }
 }

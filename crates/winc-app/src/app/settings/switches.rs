@@ -94,6 +94,11 @@ impl App {
             Setting::GitModule => self.git_enabled(),
             Setting::ProxyGit => self.config.network_proxy_git != Some(false),
             Setting::ProxyAi => self.config.network_proxy_ai != Some(false),
+            Setting::ProxyAgent => self.config.network_proxy_agent != Some(false),
+            Setting::ProxyTerminal => self.config.network_proxy_terminal != Some(false),
+            Setting::SocksToHttp => self.config.network_socks_to_http != Some(false),
+            Setting::SshProxyEnabled => self.config.network_ssh_proxy.enabled == Some(true),
+            Setting::SshProxyAutoStart => self.config.network_ssh_proxy.auto_start != Some(false),
             Setting::GitConfirmPush => self.config.git_confirm_push != Some(false),
             Setting::GitRememberCredentials => self.config.git_remember_credentials != Some(false),
             Setting::GitTrustAllRepositories => {
@@ -290,6 +295,26 @@ impl App {
             }
             Setting::ProxyAi => {
                 self.config.network_proxy_ai = Some(on);
+                winc_editor::proxy::configure(&self.config);
+            }
+            Setting::ProxyAgent => {
+                self.config.network_proxy_agent = Some(on);
+                winc_editor::proxy::configure(&self.config);
+            }
+            Setting::ProxyTerminal => {
+                self.config.network_proxy_terminal = Some(on);
+                winc_editor::proxy::configure(&self.config);
+            }
+            Setting::SocksToHttp => {
+                self.config.network_socks_to_http = Some(on);
+                winc_editor::proxy::configure(&self.config);
+            }
+            Setting::SshProxyEnabled => {
+                self.config.network_ssh_proxy.enabled = Some(on);
+                winc_editor::proxy::configure(&self.config);
+            }
+            Setting::SshProxyAutoStart => {
+                self.config.network_ssh_proxy.auto_start = Some(on);
                 winc_editor::proxy::configure(&self.config);
             }
             Setting::GitConfirmPush => self.config.git_confirm_push = Some(on),

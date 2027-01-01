@@ -1045,9 +1045,9 @@ impl Git {
         let online = online(args.iter().map(AsRef::as_ref));
         if online && !winc_backend::is_remote(root) && crate::wsl::locate_here(root).is_none() {
             if self.plugin {
-                crate::proxy::apply(&mut command);
+                crate::proxy::apply_checked(&mut command)?;
             } else {
-                crate::proxy::apply_for(&mut command, crate::proxy::Scope::Git);
+                crate::proxy::apply_for_checked(&mut command, crate::proxy::Scope::Git)?;
             }
         }
         prepare(&mut command);

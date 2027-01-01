@@ -1012,6 +1012,26 @@ pub(in crate::view) fn tooltip(app: &App) -> Option<(Rect, String)> {
             let rect = app.hits.status.iter().find(|(_, i)| *i == item)?.0;
             Some((rect, crate::view::status::update_tooltip(app)?))
         }
+        Hover::Status(item @ crate::app::StatusItem::Proxy) => {
+            let rect = app.hits.status.iter().find(|(_, i)| *i == item)?.0;
+            let snapshot = winc_editor::proxy::status();
+            let tip = match snapshot.source {
+                winc_editor::proxy::SourceKind::Ssh => app.ssh_proxy_status_ui().0,
+                _ => match (snapshot.effective_url, snapshot.bridge_port) {
+                    (Some(url), Some(http_port)) => {
+                        t!("status-proxy-tip-bridge", url = url, http = http_port)
+                    }
+                    (Some(url), None) => t!("status-proxy-tip-custom", url = url),
+                    (None, Some(http_port)) => t!(
+                        "status-proxy-tip-bridge",
+                        url = format!("http://127.0.0.1:{http_port}"),
+                        http = http_port
+                    ),
+                    (None, None) => return None,
+                },
+            };
+            Some((rect, tip))
+        }
         Hover::PickerPart(part @ crate::app::PickerPart::ConfigureShortcut(_)) => {
             let rect = app.hits.picker_parts.iter().find(|(_, p)| *p == part)?.0;
             Some((rect, t!("settings-keys-edit").to_owned()))

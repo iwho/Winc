@@ -818,6 +818,22 @@ impl App {
                 self.clear_trusted_git_repos();
                 return;
             }
+            Setting::SshProxyToggle => {
+                use winc_editor::proxy::TunnelStatus;
+                match winc_editor::proxy::status().tunnel {
+                    TunnelStatus::Disabled => {}
+                    TunnelStatus::Stopped | TunnelStatus::Failed { .. } => {
+                        winc_editor::proxy::connect_ssh();
+                    }
+                    TunnelStatus::Connecting { .. }
+                    | TunnelStatus::Ready { .. }
+                    | TunnelStatus::Reconnecting { .. } => {
+                        winc_editor::proxy::disconnect_ssh();
+                    }
+                }
+                self.request_redraw();
+                return;
+            }
             Setting::ImportSettings => return self.pick(Pick::ImportSettings),
             Setting::Keymap => return self.open_keymap_menu_at(row.control),
             Setting::KeyMatches => return self.show_key_matches(),

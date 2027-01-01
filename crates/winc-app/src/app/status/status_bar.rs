@@ -41,6 +41,8 @@ pub enum StatusItem {
     Update,
     /// 只读开关：菜单中可把当前文件或全部文件设为只读，或恢复为可以编辑。
     ReadOnly,
+    /// 代理状态图标：显示 SSH 动态隧道 / 自定义代理 / HTTP 桥接状态，点击弹出快捷菜单。
+    Proxy,
 }
 
 /// 返回状态栏上显示的缩进文案，例如「空格: 4」「制表符长度: 4」。
@@ -92,6 +94,16 @@ impl App {
         let Some(&(rect, _)) = self.hits.status.iter().find(|&&(_, i)| i == item) else {
             return;
         };
+        if item == StatusItem::Proxy {
+            self.open_button_menu(
+                MenuButton::Status(item),
+                MenuTarget::ProxyStatus,
+                (rect.x - MENU_TITLE_INSET, rect.y),
+            );
+            let bar = self.layout.status;
+            self.align_popup(rect.x, Some((bar.y, bar.bottom())));
+            return;
+        }
         let target = match (item, self.editor.active().map(|d| d.id)) {
             (_, None) => return,
             (StatusItem::Indent, Some(id)) => MenuTarget::Indent(id),
@@ -106,7 +118,8 @@ impl App {
                 | StatusItem::Branch
                 | StatusItem::Agent
                 | StatusItem::Debug
-                | StatusItem::Update,
+                | StatusItem::Update
+                | StatusItem::Proxy,
                 _,
             ) => return,
         };

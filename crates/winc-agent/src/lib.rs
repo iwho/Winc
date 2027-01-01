@@ -131,12 +131,41 @@ impl Backend {
         skip_permissions: bool,
         wake: impl Fn() + Send + 'static,
     ) -> std::io::Result<Box<dyn AgentProvider>> {
+        self.connect_with_env(
+            root,
+            standalone,
+            codex_executable,
+            move || ResolvedEnv {
+                path: resolve_path(),
+                ..ResolvedEnv::default()
+            },
+            skip_permissions,
+            wake,
+        )
+    }
+
+    /// Starts the selected backend using `PATH` and extra environment variables resolved lazily on
+    /// the supervisor thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the backend process or transport cannot be started.
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_with_env(
+        self,
+        root: PathBuf,
+        standalone: bool,
+        codex_executable: Option<PathBuf>,
+        resolve_env: impl FnOnce() -> ResolvedEnv + Send + 'static,
+        skip_permissions: bool,
+        wake: impl Fn() + Send + 'static,
+    ) -> std::io::Result<Box<dyn AgentProvider>> {
         codex::connect(
             self,
             root,
             standalone,
             codex_executable,
-            Some(Box::new(resolve_path)),
+            Some(Box::new(resolve_env)),
             skip_permissions,
             wake,
         )
@@ -159,15 +188,54 @@ impl Backend {
         skip_permissions: bool,
         wake: impl Fn() + Send + 'static,
     ) -> std::io::Result<Box<dyn AgentProvider>> {
-        pool::connect_pooled(
-            self,
+        self.connect_pooled_with_env(
             root,
             codex_executable,
-            Some(Box::new(resolve_path)),
+            move || ResolvedEnv {
+                path: resolve_path(),
+                ..ResolvedEnv::default()
+            },
             skip_permissions,
             wake,
         )
     }
+
+    /// 连接到跨工作树共享的常驻后端进程池，并在监督线程惰性注入 `PATH` 与代理等环境变量。
+    ///
+    /// # Errors
+    ///
+    /// 当后台进程池监督线程无法启动时返回 I/O 错误。
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_pooled_with_env(
+        self,
+        root: PathBuf,
+        codex_executable: Option<PathBuf>,
+        resolve_env: impl FnOnce() -> ResolvedEnv + Send + 'static,
+        skip_permissions: bool,
+        wake: impl Fn() + Send + 'static,
+    ) -> std::io::Result<Box<dyn AgentProvider>> {
+        pool::connect_pooled(
+            self,
+            root,
+            codex_executable,
+            Some(Box::new(resolve_env)),
+            skip_permissions,
+            wake,
+        )
+    }
+}
+
+/// Subprocess environment lazily resolved before launching an Agent backend.
+#[derive(Clone, Debug, Default)]
+pub struct ResolvedEnv {
+    /// Resolved `PATH` value from the user's login shell.
+    pub path: Option<std::ffi::OsString>,
+    /// Additional environment variables (such as proxy settings) missing from the GUI process.
+    pub vars: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    /// Environment variables that explicitly override inherited values.
+    pub override_vars: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    /// Environment variables explicitly removed from the child process.
+    pub remove_vars: Vec<std::ffi::OsString>,
 }
 
 /// One account quota window.

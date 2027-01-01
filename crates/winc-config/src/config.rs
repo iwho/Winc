@@ -34,6 +34,7 @@ pub use display::{
 };
 pub use fields::set_settings_sections;
 pub use plugins::plugins_dir;
+pub use proxy::SshProxy;
 pub use remote_host::{ForwardPort, RemoteHost};
 pub use transfer::{Imported, export_config, import_config};
 
@@ -509,10 +510,20 @@ pub struct Config {
     pub system_proxy: Option<bool>,
     /// 联网命令使用的自定义代理地址。无效地址只保留供修改，不用于联网。
     pub network_proxy: Option<String>,
+    /// 绕过代理的主机列表（逗号分隔），未设置时默认 `localhost,127.0.0.1,::1`。
+    pub network_no_proxy: Option<String>,
     /// 用户自己的 `git` 命令是否使用代理设置，默认为是，关闭时这些命令不设代理。
     pub network_proxy_git: Option<bool>,
     /// 提交信息的 AI 请求是否使用代理设置，默认为是。
     pub network_proxy_ai: Option<bool>,
+    /// 本机 Agent 子进程是否使用代理设置，默认为是。
+    pub network_proxy_agent: Option<bool>,
+    /// 新建 Winc 内置本机终端是否注入代理环境变量，默认为是。
+    pub network_proxy_terminal: Option<bool>,
+    /// 当生效上游为 SOCKS5（含 SSH 动态隧道）时，是否自动启动本地 SOCKS5→HTTP 桥接，默认为是。
+    pub network_socks_to_http: Option<bool>,
+    /// 托管的 SSH 动态 SOCKS5 代理隧道配置（`network.sshProxy`）。
+    pub network_ssh_proxy: SshProxy,
     /// 是否在光标所在行的末尾淡淡地显示最后修改这一行的作者、时间和提交说明，默认为是。
     pub git_inline_blame: Option<bool>,
     /// 是否在提交视图的更改下方列出最近的提交和提交图，默认为否。

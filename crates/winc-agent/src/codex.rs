@@ -1,7 +1,7 @@
 //! Supervised Codex stdio transport. No pipe or process operation runs on the UI thread.
 
 use std::collections::HashMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
@@ -27,7 +27,57 @@ pub(crate) const MAX_PENDING: usize = 64;
 const MACOS_BIN_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
 
 type Job = (u64, Command);
-pub(crate) type PathResolver = Box<dyn FnOnce() -> Option<OsString> + Send + 'static>;
+pub(crate) type EnvResolver = Box<dyn FnOnce() -> ResolvedEnv + Send + 'static>;
+
+fn extra_bin_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(target_os = "macos")]
+    dirs.extend(MACOS_BIN_DIRS.into_iter().map(PathBuf::from));
+    if let Some(home) = std::env::home_dir()
+        && home.is_absolute()
+    {
+        dirs.push(home.join(".local").join("bin"));
+    }
+    dirs
+}
+
+fn apply_resolved_env(
+    process: &mut Process,
+    search_path: Option<&OsStr>,
+    resolved: &ResolvedEnv,
+) -> Result<(), Failure> {
+    #[cfg(target_os = "macos")]
+    {
+        // The npm launcher uses /usr/bin/env node, even when the agent is found by absolute path.
+        let dirs = search_path.iter().flat_map(std::env::split_paths);
+        let path = std::env::join_paths(dirs.chain(extra_bin_dirs()))
+            .map_err(|_| Failure::Start)?;
+        process.env("PATH", path);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = search_path;
+        if let Some(path) = &resolved.path {
+            process.env("PATH", path);
+        }
+    }
+    for (key, value) in &resolved.vars {
+        if !key.is_empty() && !value.is_empty() && std::env::var_os(key).is_none() {
+            process.env(key, value);
+        }
+    }
+    for key in &resolved.remove_vars {
+        if !key.is_empty() {
+            process.env_remove(key);
+        }
+    }
+    for (key, value) in &resolved.override_vars {
+        if !key.is_empty() && !value.is_empty() {
+            process.env(key, value);
+        }
+    }
+    Ok(())
+}
 
 enum SupervisorMsg {
     Job(Job),
@@ -79,7 +129,7 @@ pub(crate) fn connect(
     root: PathBuf,
     standalone: bool,
     executable: Option<PathBuf>,
-    resolve_path: Option<PathResolver>,
+    resolve_env: Option<EnvResolver>,
     skip_permissions: bool,
     wake: impl Fn() + Send + 'static,
 ) -> io::Result<Box<dyn AgentProvider>> {
@@ -88,7 +138,7 @@ pub(crate) fn connect(
         root,
         standalone,
         executable,
-        resolve_path,
+        resolve_env,
         skip_permissions,
         wake,
     )?))
@@ -100,7 +150,7 @@ impl Transport {
         root: PathBuf,
         standalone: bool,
         executable: Option<PathBuf>,
-        resolve_path: Option<PathResolver>,
+        resolve_env: Option<EnvResolver>,
         skip_permissions: bool,
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
@@ -139,7 +189,7 @@ impl Transport {
                     &root,
                     standalone,
                     executable,
-                    resolve_path,
+                    resolve_env,
                     skip_permissions,
                     inbox_rx,
                     wire_inbox,
@@ -273,13 +323,14 @@ pub(crate) fn spawn_wire_backend(
     root: &Path,
     standalone: bool,
     executable: Option<PathBuf>,
-    resolve_path: Option<PathResolver>,
+    resolve_env: Option<EnvResolver>,
     skip_permissions: bool,
     shutdown: &Shutdown,
     on_wire: impl Fn(Result<Value, Failure>) + Send + 'static + Clone,
 ) -> Result<SpawnedBackend, Failure> {
-    let resolved_path = resolve_path.and_then(|resolve| resolve());
-    let search_path = resolved_path
+    let resolved = resolve_env.map(|resolve| resolve()).unwrap_or_default();
+    let search_path = resolved
+        .path
         .as_deref()
         .map(OsStr::to_os_string)
         .or_else(|| std::env::var_os("PATH"));
@@ -305,18 +356,7 @@ pub(crate) fn spawn_wire_backend(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(target_os = "macos")]
-    {
-        // The npm launcher uses /usr/bin/env node, even when the agent is found by absolute path.
-        let dirs = search_path.iter().flat_map(std::env::split_paths);
-        let path = std::env::join_paths(dirs.chain(MACOS_BIN_DIRS.map(PathBuf::from)))
-            .map_err(|_| Failure::Start)?;
-        process.env("PATH", path);
-    }
-    #[cfg(not(target_os = "macos"))]
-    if let Some(path) = &resolved_path {
-        process.env("PATH", path);
-    }
+    apply_resolved_env(&mut process, search_path.as_deref(), &resolved)?;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -430,7 +470,7 @@ fn supervise(
     root: &Path,
     standalone: bool,
     executable: Option<PathBuf>,
-    resolve_path: Option<PathResolver>,
+    resolve_env: Option<EnvResolver>,
     skip_permissions: bool,
     inbox: Receiver<SupervisorMsg>,
     wire_inbox: SyncSender<SupervisorMsg>,
@@ -438,8 +478,9 @@ fn supervise(
     shutdown: &Shutdown,
     publish: &impl Fn(Vec<Event>) -> Result<(), ()>,
 ) -> Result<(), Failure> {
-    let resolved_path = resolve_path.and_then(|resolve| resolve());
-    let search_path = resolved_path
+    let resolved = resolve_env.map(|resolve| resolve()).unwrap_or_default();
+    let search_path = resolved
+        .path
         .as_deref()
         .map(OsStr::to_os_string)
         .or_else(|| std::env::var_os("PATH"));
@@ -465,18 +506,7 @@ fn supervise(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(target_os = "macos")]
-    {
-        // The npm launcher uses /usr/bin/env node, even when the agent is found by absolute path.
-        let dirs = search_path.iter().flat_map(std::env::split_paths);
-        let path = std::env::join_paths(dirs.chain(MACOS_BIN_DIRS.map(PathBuf::from)))
-            .map_err(|_| Failure::Start)?;
-        process.env("PATH", path);
-    }
-    #[cfg(not(target_os = "macos"))]
-    if let Some(path) = &resolved_path {
-        process.env("PATH", path);
-    }
+    apply_resolved_env(&mut process, search_path.as_deref(), &resolved)?;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -662,8 +692,7 @@ fn standalone_directory(root: &Path) -> Result<PathBuf, Failure> {
 fn acp_path(name: &str, search_path: Option<&OsStr>) -> Result<PathBuf, Failure> {
     let path = search_path.unwrap_or_default();
     let locations = std::env::split_paths(path).filter(|path| path.is_absolute());
-    #[cfg(target_os = "macos")]
-    let locations = locations.chain(MACOS_BIN_DIRS.map(PathBuf::from));
+    let locations = locations.chain(extra_bin_dirs());
     let user_bin = std::env::home_dir()
         .filter(|home| name == "opencode" && home.is_absolute())
         .map(|home| home.join(".opencode").join("bin"));
@@ -1201,5 +1230,25 @@ mod tests {
         let req = outgoing.recv().unwrap();
         assert_eq!(req["method"], "thread/start");
         assert_eq!(req["params"]["cwd"], "/wt-b");
+    }
+
+    #[test]
+    fn apply_resolved_env_respects_override_and_remove() {
+        let mut process = Process::new("true");
+        let resolved = ResolvedEnv {
+            path: None,
+            vars: vec![("PATH".into(), "/should-not-replace".into())],
+            remove_vars: vec!["HTTP_PROXY".into()],
+            override_vars: vec![("HTTPS_PROXY".into(), "http://127.0.0.1:9999".into())],
+        };
+        apply_resolved_env(&mut process, None, &resolved).unwrap();
+        let envs: Vec<_> = process.get_envs().collect();
+        assert!(
+            envs.iter()
+                .any(|(k, v)| *k == "HTTP_PROXY" && v.is_none())
+        );
+        assert!(envs.iter().any(|(k, v)| {
+            *k == "HTTPS_PROXY" && *v == Some(OsStr::new("http://127.0.0.1:9999"))
+        }));
     }
 }

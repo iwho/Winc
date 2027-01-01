@@ -456,12 +456,17 @@ pub fn run_with_shell(options: Option<shell::ShellOptions>, factory: Option<shel
     let mut app = App::new(editor, proxy.clone(), bench, config, fonts, themes);
     app.shell_title = shell_title;
     app.shell_skip_classic_restore = skip_classic_restore;
-    if let (Some(factory), Some(proxy)) = (factory, proxy) {
+    if let (Some(factory), Some(proxy)) = (factory, proxy.clone()) {
         app.shell = Some(factory(shell::ShellWake::new(proxy)));
     }
     // 第一个窗口出示启动本进程时给出的激活令牌，合成器随之结束启动通知。
     app.set_activation(tokens.for_window(is_wayland(&event_loop)));
     app.watch_git_output();
+    if let Some(proxy) = proxy {
+        winc_editor::proxy::set_status_listener(move || {
+            let _ = proxy.send_event(app::UserEvent::ProxyStatusChanged);
+        });
+    }
     winc_editor::proxy::configure(&app.config);
     app.store.config_path = config_path;
     app.config_notice(&problems);

@@ -612,6 +612,7 @@ impl App {
         }
         self.close_settings();
         self.leave_lsp();
+        winc_editor::proxy::shutdown();
         self.hide_window();
     }
 

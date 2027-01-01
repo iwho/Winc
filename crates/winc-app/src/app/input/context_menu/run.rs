@@ -497,6 +497,22 @@ impl App {
                 }
                 _ => {}
             },
+            MenuTarget::ProxyStatus => match command {
+                MenuCommand::ProxyConnect | MenuCommand::ProxyRetry => {
+                    winc_editor::proxy::connect_ssh();
+                    self.request_redraw();
+                }
+                MenuCommand::ProxyDisconnect => {
+                    winc_editor::proxy::disconnect_ssh();
+                    self.request_redraw();
+                }
+                MenuCommand::ProxyOpenSettings => {
+                    self.open_settings_target(crate::winc::SettingsTarget::Setting(
+                        winc_layout::Setting::Proxy,
+                    ));
+                }
+                _ => {}
+            },
             MenuTarget::DefaultShell => match command {
                 MenuCommand::DefaultShell(None) => self.set_terminal_shell(None),
                 MenuCommand::DefaultShell(Some(i)) => {

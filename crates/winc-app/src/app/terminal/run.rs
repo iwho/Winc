@@ -771,7 +771,15 @@ impl App {
         }
         // 运行配置不经过交互式 shell 的集成脚本，不涉及 Python 环境的加载。
         let prompt = self.config.terminal_prompt != Some(false);
-        let env = environment(prompt, &super::python::TermPython::Found, false);
+        let mut env = environment(prompt, &super::python::TermPython::Found, false);
+        let proxy_notice = if !winc_backend::is_remote(&entry.folder) {
+            super::helper::apply_local_proxy(&mut env)
+        } else {
+            None
+        };
+        if let Some(err) = proxy_notice {
+            self.notify(NoticeKind::Error, err);
+        }
         // 安装时使用默认 shell，避免本机命令被转到配置的 WSL 发行版。
         let shell = self
             .config

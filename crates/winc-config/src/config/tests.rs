@@ -790,3 +790,50 @@ fn remote_default_server_dir_and_env_round_trip() {
     assert_eq!(reparsed.remote_server_dir, config.remote_server_dir);
     assert_eq!(reparsed.remote_env, config.remote_env);
 }
+
+#[test]
+fn network_ssh_proxy_and_scopes_round_trip_and_validate() {
+    let text = r#"{
+        "network": {
+            "noProxy": "localhost,127.0.0.1,.internal",
+            "proxyAgent": false,
+            "proxyTerminal": true,
+            "socksToHttp": true,
+            "sshProxy": {
+                "enabled": true,
+                "host": "jump-box",
+                "port": 1080,
+                "autoStart": false,
+                "extraArgs": ["-i", "~/.ssh/id_ed25519", "-D1081", "-N", "-J", "bastion", "--", "-fN"]
+            }
+        }
+    }"#;
+    let (config, problems) = Config::parse(text);
+    assert_eq!(
+        config.network_no_proxy.as_deref(),
+        Some("localhost,127.0.0.1,.internal")
+    );
+    assert_eq!(config.network_proxy_agent, Some(false));
+    assert_eq!(config.network_proxy_terminal, Some(true));
+    assert_eq!(config.network_socks_to_http, Some(true));
+    assert_eq!(config.network_ssh_proxy.enabled, Some(true));
+    assert_eq!(config.network_ssh_proxy.host.as_deref(), Some("jump-box"));
+    assert_eq!(config.network_ssh_proxy.port, Some(1080));
+    assert_eq!(config.network_ssh_proxy.auto_start, Some(false));
+    assert_eq!(
+        config.network_ssh_proxy.extra_args,
+        vec!["-i", "~/.ssh/id_ed25519", "-J", "bastion"]
+    );
+    assert_eq!(problems.len(), 4);
+
+    let (reparsed, reparsed_problems) = Config::parse(&config.to_json());
+    assert!(reparsed_problems.is_empty());
+    assert_eq!(reparsed.network_ssh_proxy, config.network_ssh_proxy);
+    assert_eq!(reparsed.network_no_proxy, config.network_no_proxy);
+    assert_eq!(reparsed.network_proxy_agent, config.network_proxy_agent);
+    assert_eq!(
+        reparsed.network_proxy_terminal,
+        config.network_proxy_terminal
+    );
+    assert_eq!(reparsed.network_socks_to_http, config.network_socks_to_http);
+}

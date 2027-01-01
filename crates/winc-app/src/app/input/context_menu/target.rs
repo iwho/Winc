@@ -111,6 +111,8 @@ pub enum MenuTarget {
     HostShell,
     /// 设置中的「代理」菜单。
     Proxy,
+    /// 状态栏代理状态图标的快捷菜单。
+    ProxyStatus,
     /// 设置的终端页中的「位置」。
     TerminalPosition,
     /// 设置的终端页中的「标签位置」。

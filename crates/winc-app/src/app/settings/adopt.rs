@@ -212,8 +212,13 @@ impl App {
         }
         if old.system_proxy != self.config.system_proxy
             || old.network_proxy != self.config.network_proxy
+            || old.network_no_proxy != self.config.network_no_proxy
             || old.network_proxy_git != self.config.network_proxy_git
             || old.network_proxy_ai != self.config.network_proxy_ai
+            || old.network_proxy_agent != self.config.network_proxy_agent
+            || old.network_proxy_terminal != self.config.network_proxy_terminal
+            || old.network_socks_to_http != self.config.network_socks_to_http
+            || old.network_ssh_proxy != self.config.network_ssh_proxy
         {
             winc_editor::proxy::configure(&self.config);
         }

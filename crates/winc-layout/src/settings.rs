@@ -274,10 +274,28 @@ pub enum Setting {
     CheckUpdates,
     /// 联网命令的代理方式和地址（`network.systemProxy`、`network.proxy`）。
     Proxy,
+    /// 绕过代理的主机列表（`network.noProxy`）。
+    NoProxy,
     /// 用户自己的 `git` 命令是否使用代理（`network.proxyGit`）。
     ProxyGit,
     /// 提交信息的 AI 请求是否使用代理（`network.proxyAi`）。
     ProxyAi,
+    /// 本机 Agent 子进程是否使用代理（`network.proxyAgent`）。
+    ProxyAgent,
+    /// 新建 Winc 内置本机终端是否注入代理环境变量（`network.proxyTerminal`）。
+    ProxyTerminal,
+    /// SOCKS5 上游是否自动启用本地 HTTP 桥接（`network.socksToHttp`）。
+    SocksToHttp,
+    /// 是否启用托管 SSH 动态代理隧道（`network.sshProxy.enabled`）。
+    SshProxyEnabled,
+    /// SSH 动态代理隧道目标主机（`network.sshProxy.host`）。
+    SshProxyHost,
+    /// SSH 动态代理隧道本地 SOCKS5 端口（`network.sshProxy.port`）。
+    SshProxyPort,
+    /// 启用 SSH 动态代理隧道时是否随应用自动启动（`network.sshProxy.autoStart`）。
+    SshProxyAutoStart,
+    /// SSH 动态代理隧道连接/断开/重试按钮与状态显示。
+    SshProxyToggle,
     /// 「关于」页的版本号，只读。
     Version,
     /// 「关于」页的更新状态和「检查更新」按钮。

@@ -191,15 +191,64 @@ impl App {
             ProxyMode::Environment => t!("settings-proxy-environment").to_owned(),
             ProxyMode::Custom => {
                 let address = self.config.network_proxy.as_deref().unwrap_or_default();
-                let address = address.trim_end_matches('/');
-                match address.split_once('@') {
-                    Some((user, host)) => match user.split_once("://") {
-                        Some((scheme, _)) => format!("{scheme}://{host}"),
-                        None => host.to_owned(),
-                    },
-                    None => address.to_owned(),
-                }
+                winc_editor::proxy::redact_url(address)
             }
+        }
+    }
+
+    /// 返回 SSH 动态隧道状态描述与操作按钮文案。
+    pub(crate) fn ssh_proxy_status_ui(&self) -> (String, &'static str, bool) {
+        use winc_editor::proxy::TunnelStatus;
+        match winc_editor::proxy::status().tunnel {
+            TunnelStatus::Disabled => (
+                t!("settings-ssh-proxy-state-disabled").to_owned(),
+                t!("settings-ssh-proxy-connect"),
+                false,
+            ),
+            TunnelStatus::Stopped => (
+                t!("settings-ssh-proxy-state-stopped").to_owned(),
+                t!("settings-ssh-proxy-connect"),
+                true,
+            ),
+            TunnelStatus::Connecting { port } => (
+                t!("settings-ssh-proxy-state-connecting", port = port),
+                t!("settings-ssh-proxy-disconnect"),
+                true,
+            ),
+            TunnelStatus::Ready {
+                socks_port,
+                http_port: Some(http_port),
+            } => (
+                t!(
+                    "settings-ssh-proxy-state-ready-bridge",
+                    socks = socks_port,
+                    http = http_port
+                ),
+                t!("settings-ssh-proxy-disconnect"),
+                true,
+            ),
+            TunnelStatus::Ready {
+                socks_port,
+                http_port: None,
+            } => (
+                t!("settings-ssh-proxy-state-ready-socks", socks = socks_port),
+                t!("settings-ssh-proxy-disconnect"),
+                true,
+            ),
+            TunnelStatus::Reconnecting { attempt, error } => (
+                t!(
+                    "settings-ssh-proxy-state-reconnecting",
+                    attempt = attempt,
+                    error = error
+                ),
+                t!("settings-ssh-proxy-disconnect"),
+                true,
+            ),
+            TunnelStatus::Failed { error } => (
+                t!("settings-ssh-proxy-state-failed", error = error),
+                t!("settings-ssh-proxy-retry"),
+                true,
+            ),
         }
     }
 

@@ -35,6 +35,56 @@ use winc_i18n::t;
 
 use super::*;
 
+/// 为 Agent 子进程解析 `PATH` 与代理环境变量。
+///
+/// 远端工作区（`is_remote == true`）不注入本机代理地址；本机工作区遵循
+/// `winc_editor::proxy::policy_for(Scope::Agent)`，启用 SSH 隧道但未就绪时返回 `Err`。
+fn agent_env_resolver(
+    shell: winc_editor::shell::Shell,
+    is_remote: bool,
+) -> Result<impl FnOnce() -> winc_agent::ResolvedEnv + Send + 'static, String> {
+    let policy = if is_remote {
+        winc_editor::proxy::ProxyPolicy::Inherit
+    } else {
+        let policy = winc_editor::proxy::policy_for(winc_editor::proxy::Scope::Agent);
+        if let winc_editor::proxy::ProxyPolicy::Unavailable(err) = policy {
+            return Err(err);
+        }
+        policy
+    };
+    Ok(move || {
+        shell.resolve();
+        let (override_vars, remove_vars) = match policy {
+            winc_editor::proxy::ProxyPolicy::Inherit => (Vec::new(), Vec::new()),
+            winc_editor::proxy::ProxyPolicy::Clear => (
+                Vec::new(),
+                winc_editor::proxy::PROXY_VARS
+                    .iter()
+                    .map(std::ffi::OsString::from)
+                    .collect(),
+            ),
+            winc_editor::proxy::ProxyPolicy::Set(vars) => (
+                vars,
+                winc_editor::proxy::ALL_PROXY_VARS
+                    .iter()
+                    .map(std::ffi::OsString::from)
+                    .collect(),
+            ),
+            winc_editor::proxy::ProxyPolicy::Unavailable(_) => (Vec::new(), Vec::new()),
+        };
+        winc_agent::ResolvedEnv {
+            path: shell.path_now(),
+            vars: if override_vars.is_empty() && remove_vars.is_empty() {
+                shell.proxy_vars_now().unwrap_or_default()
+            } else {
+                Vec::new()
+            },
+            override_vars,
+            remove_vars,
+        }
+    })
+}
+
 const MIN_WIDTH: f32 = 240.0;
 const MAX_CARDS: usize = 10_000;
 const MAX_TRANSCRIPT_BYTES: usize = 8 * 1024 * 1024;
@@ -1218,17 +1268,20 @@ impl App {
                 let _ = wake_proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
             };
             let shell = self.format.formatter.shell().clone();
-            let resolve_path = move || {
-                shell.resolve();
-                shell.path_now()
+            let resolve_env = match agent_env_resolver(shell, false) {
+                Ok(resolver) => resolver,
+                Err(err) => {
+                    parked.error = Some(err);
+                    continue;
+                }
             };
             let skip_permissions =
                 parked.backend == Backend::Antigravity && parked.current_skip_permissions();
             parked.antigravity_skip_permissions = skip_permissions;
-            if let Ok(provider) = parked.backend.connect_pooled(
+            if let Ok(provider) = parked.backend.connect_pooled_with_env(
                 worktree.to_path_buf(),
                 executable.clone(),
-                resolve_path,
+                resolve_env,
                 skip_permissions,
                 wake,
             ) {
@@ -1513,10 +1566,6 @@ impl App {
             slot.antigravity_skip_permissions = target_skip;
             let executable = self.config.agent_executable.as_deref().map(PathBuf::from);
             let shell = self.format.formatter.shell().clone();
-            let resolve_path = move || {
-                shell.resolve();
-                shell.path_now()
-            };
             let skip_permissions = slot.backend == Backend::Antigravity && target_skip;
             let connect_result = if winc_backend::is_remote(&worktree) {
                 Err(std::io::Error::new(
@@ -1528,17 +1577,22 @@ impl App {
             {
                 test_result
             } else if let Some(proxy) = self.link.proxy.clone() {
-                let wake_proxy = proxy.clone();
-                let wake = move || {
-                    let _ = wake_proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
-                };
-                slot.backend.connect_pooled(
-                    worktree,
-                    executable,
-                    resolve_path,
-                    skip_permissions,
-                    wake,
-                )
+                match agent_env_resolver(shell, false) {
+                    Ok(resolve_env) => {
+                        let wake_proxy = proxy.clone();
+                        let wake = move || {
+                            let _ = wake_proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
+                        };
+                        slot.backend.connect_pooled_with_env(
+                            worktree,
+                            executable,
+                            resolve_env,
+                            skip_permissions,
+                            wake,
+                        )
+                    }
+                    Err(err) => Err(std::io::Error::new(std::io::ErrorKind::NotConnected, err)),
+                }
             } else {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::NotConnected,
@@ -1889,9 +1943,13 @@ impl App {
             let wake = move || {
                 let _ = proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
             };
-            let resolve_path = move || {
-                shell.resolve();
-                shell.path_now()
+            let resolve_env = match agent_env_resolver(shell, winc_backend::is_remote(&root)) {
+                Ok(resolver) => resolver,
+                Err(err) => {
+                    panel.provider_skip_permissions = None;
+                    panel.error = Some(err);
+                    return;
+                }
             };
             let skip_permissions =
                 panel.backend == Backend::Antigravity && panel.current_skip_permissions();
@@ -1899,13 +1957,13 @@ impl App {
             let connection = if self.shell.is_some() && !standalone {
                 panel
                     .backend
-                    .connect_pooled(root, executable, resolve_path, skip_permissions, wake)
+                    .connect_pooled_with_env(root, executable, resolve_env, skip_permissions, wake)
             } else {
-                panel.backend.connect_with_path(
+                panel.backend.connect_with_env(
                     root,
                     standalone,
                     executable,
-                    resolve_path,
+                    resolve_env,
                     skip_permissions,
                     wake,
                 )
@@ -2010,20 +2068,27 @@ impl App {
         let wake = move || {
             let _ = proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
         };
-        let resolve_path = move || {
-            shell.resolve();
-            shell.path_now()
+        let resolve_env = match agent_env_resolver(shell, winc_backend::is_remote(&root)) {
+            Ok(resolver) => resolver,
+            Err(err) => {
+                panel.provider = None;
+                panel.provider_skip_permissions = None;
+                panel.connection = Connection::Unavailable;
+                panel.connecting_since = None;
+                panel.error = Some(err);
+                return;
+            }
         };
         let connection = if self.shell.is_some() && !standalone {
             panel
                 .backend
-                .connect_pooled(root, executable, resolve_path, skip_permissions, wake)
+                .connect_pooled_with_env(root, executable, resolve_env, skip_permissions, wake)
         } else {
-            panel.backend.connect_with_path(
+            panel.backend.connect_with_env(
                 root,
                 standalone,
                 executable,
-                resolve_path,
+                resolve_env,
                 skip_permissions,
                 wake,
             )
@@ -3772,27 +3837,34 @@ impl App {
             let wake = move || {
                 let _ = wake_proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
             };
-            let resolve_path = move || {
-                shell.resolve();
-                shell.path_now()
+            let resolve_env = match agent_env_resolver(shell, winc_backend::is_remote(&root)) {
+                Ok(resolver) => resolver,
+                Err(err) => {
+                    parked.provider = None;
+                    parked.provider_skip_permissions = None;
+                    parked.connection = Connection::Unavailable;
+                    parked.history_probe_failed = true;
+                    parked.error = Some(err);
+                    continue;
+                }
             };
             let skip_permissions =
                 backend == Backend::Antigravity && parked.current_skip_permissions();
             parked.antigravity_skip_permissions = skip_permissions;
             let connection = if in_shell && !standalone {
-                backend.connect_pooled(
+                backend.connect_pooled_with_env(
                     root,
                     executable.clone(),
-                    resolve_path,
+                    resolve_env,
                     skip_permissions,
                     wake,
                 )
             } else {
-                backend.connect_with_path(
+                backend.connect_with_env(
                     root,
                     standalone,
                     executable.clone(),
-                    resolve_path,
+                    resolve_env,
                     skip_permissions,
                     wake,
                 )
