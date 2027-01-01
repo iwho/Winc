@@ -1,0 +1,26 @@
+crates/winc-ade-app/src/draw.rs
+  h_3731d806487ea6 189-190,762-763,765,771-774,777,780-781,785,787-816,818,823,832-833,835,842-851,868-912,918,920,929,931,933-936,938,943,945,4390,4428,4439,8185-8251,8255-8258
+crates/winc-ade-app/src/lib.rs
+  h_3731d806487ea6 5152,6191,6712,9277
+crates/winc-ade-app/src/schedules.rs
+  h_3731d806487ea6 193
+crates/winc-app/src/app.rs
+  h_3731d806487ea6 30
+crates/winc-app/src/app/shell_host.rs
+  h_3731d806487ea6 1-717
+crates/winc-app/src/shell.rs
+  h_3731d806487ea6 427-428
+docs/architecture/upstream-sync.md
+  h_3731d806487ea6 13,79-80,98
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "6bdb4b901dccf17d47fbf671d5b1dfc48692665b",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
