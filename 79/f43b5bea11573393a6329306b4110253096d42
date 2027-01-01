@@ -1,0 +1,16 @@
+crates/winc-app/src/view/agent/pet.rs
+  h_3731d806487ea6 20-22,25-34,61,88-163
+evidence/krabo-trial/pet-b-verification.md
+  h_3731d806487ea6 1-96
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "79f43b5bea11573393a6329306b4110253096d42",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
