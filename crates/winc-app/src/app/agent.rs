@@ -1268,9 +1268,11 @@ impl App {
                 let _ = wake_proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
             };
             let shell = self.format.formatter.shell().clone();
+            parked.waiting_for_proxy = false;
             let resolve_env = match agent_env_resolver(shell, false) {
                 Ok(resolver) => resolver,
                 Err(err) => {
+                    parked.waiting_for_proxy = true;
                     parked.error = Some(err);
                     continue;
                 }
@@ -1937,6 +1939,7 @@ impl App {
         panel.apply_saved_preferences(&self.state);
         panel.standalone = standalone;
         panel.root = Some(root.clone());
+        panel.waiting_for_proxy = false;
         panel.error = None;
         let shell = self.format.formatter.shell().clone();
         if let Some(proxy) = self.link.proxy.clone() {
@@ -1947,6 +1950,7 @@ impl App {
                 Ok(resolver) => resolver,
                 Err(err) => {
                     panel.provider_skip_permissions = None;
+                    panel.waiting_for_proxy = true;
                     panel.error = Some(err);
                     return;
                 }
@@ -1999,6 +2003,115 @@ impl App {
         }
         self.connect_agent();
         self.request_redraw();
+    }
+
+    /// 代理状态变更后刷新等待代理就绪的 Agent 面板提示，并在代理可用时自动重连。
+    pub(super) fn on_proxy_status_changed(&mut self) {
+        let has_waiting = self
+            .agent
+            .iter()
+            .chain(&self.agent_split.peer)
+            .any(|panel| {
+                panel.waiting_for_proxy
+                    || panel.parked_backends.values().any(|p| p.waiting_for_proxy)
+            });
+        if !has_waiting {
+            self.request_redraw();
+            return;
+        }
+        match winc_editor::proxy::policy_for(winc_editor::proxy::Scope::Agent) {
+            winc_editor::proxy::ProxyPolicy::Unavailable(err) => {
+                for panel in self.agent.iter_mut().chain(&mut self.agent_split.peer) {
+                    if panel.waiting_for_proxy && panel.provider.is_none() {
+                        panel.error = Some(err.clone());
+                    }
+                    for parked in panel.parked_backends.values_mut() {
+                        if parked.waiting_for_proxy && parked.provider.is_none() {
+                            parked.error = Some(err.clone());
+                        }
+                    }
+                }
+                self.request_redraw();
+            }
+            _ => {
+                let reconnect_primary = self
+                    .agent
+                    .as_ref()
+                    .is_some_and(|p| p.waiting_for_proxy && p.provider.is_none() && p.shown);
+                let reconnect_peer = self
+                    .agent_split
+                    .peer
+                    .as_ref()
+                    .is_some_and(|p| p.waiting_for_proxy && p.provider.is_none() && p.shown);
+                let prewarm_worktree = self.agent.as_ref().and_then(|panel| {
+                    panel
+                        .parked_backends
+                        .values()
+                        .any(|p| {
+                            p.waiting_for_proxy
+                                && p.provider.is_none()
+                                && !p.conversations.is_empty()
+                        })
+                        .then(|| {
+                            panel
+                                .selected_worktree
+                                .clone()
+                                .or_else(|| panel.workspace_root.clone())
+                                .or_else(|| panel.root.clone())
+                        })
+                        .flatten()
+                });
+                let retry_history_backends: Vec<Backend> = self
+                    .agent
+                    .as_ref()
+                    .filter(|panel| panel.tab == Tab::History)
+                    .map(|panel| {
+                        panel
+                            .parked_backends
+                            .iter()
+                            .filter(|(_, p)| {
+                                p.waiting_for_proxy
+                                    && p.provider.is_none()
+                                    && p.conversations.is_empty()
+                            })
+                            .map(|(&backend, _)| backend)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                for panel in self.agent.iter_mut().chain(&mut self.agent_split.peer) {
+                    if panel.waiting_for_proxy {
+                        panel.waiting_for_proxy = false;
+                        if panel.provider.is_some() || !panel.shown {
+                            panel.error = None;
+                        }
+                    }
+                    for parked in panel.parked_backends.values_mut() {
+                        if parked.waiting_for_proxy {
+                            parked.waiting_for_proxy = false;
+                            if parked.provider.is_none() {
+                                parked.history_probe_failed = false;
+                                parked.error = None;
+                            }
+                        }
+                    }
+                }
+
+                if reconnect_primary {
+                    self.connect_agent();
+                }
+                if reconnect_peer {
+                    self.with_agent_peer(Self::connect_agent);
+                }
+                if let Some(worktree) = prewarm_worktree {
+                    self.prewarm_parked_backends(&worktree);
+                }
+                for backend in retry_history_backends {
+                    self.fetch_all_agent_histories(Some(backend));
+                }
+                self.request_redraw();
+            }
+        }
     }
 
     /// 切换 Antigravity `skip_permissions` 进程池时仅重绑 `provider` 并重置当前目标会话的 `loaded`，
@@ -2065,6 +2178,7 @@ impl App {
             return;
         };
         panel.prepare_permission_pool_switch();
+        panel.waiting_for_proxy = false;
         let wake = move || {
             let _ = proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
         };
@@ -2075,6 +2189,7 @@ impl App {
                 panel.provider_skip_permissions = None;
                 panel.connection = Connection::Unavailable;
                 panel.connecting_since = None;
+                panel.waiting_for_proxy = true;
                 panel.error = Some(err);
                 return;
             }
@@ -3830,6 +3945,7 @@ impl App {
             parked.accepts_images = backend == Backend::Codex;
             parked.apply_saved_preferences(&self.state);
             parked.history_probe_failed = false;
+            parked.waiting_for_proxy = false;
             parked.error = None;
 
             let shell = self.format.formatter.shell().clone();
@@ -3844,6 +3960,7 @@ impl App {
                     parked.provider_skip_permissions = None;
                     parked.connection = Connection::Unavailable;
                     parked.history_probe_failed = true;
+                    parked.waiting_for_proxy = true;
                     parked.error = Some(err);
                     continue;
                 }

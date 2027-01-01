@@ -3741,3 +3741,81 @@ fn codex_dispatch_never_sets_skip_permissions_flag_on_connect() {
     );
     assert_eq!(*seen.borrow(), vec![(Backend::Codex, false)]);
 }
+
+#[test]
+fn proxy_status_changed_updates_error_while_unavailable_and_reconnects_when_ready() {
+    struct ResetProxyGuard;
+    impl Drop for ResetProxyGuard {
+        fn drop(&mut self) {
+            winc_editor::proxy::configure(&winc_config::Config::default());
+        }
+    }
+    let _reset = ResetProxyGuard;
+
+    let (mut app, _) = test_panel(0);
+    let mut parked = Box::new(Panel::new());
+    parked.backend = Backend::Claude;
+    parked.provider = None;
+    parked.waiting_for_proxy = true;
+    parked.history_probe_failed = true;
+    parked.error = Some("SSH proxy connecting on 127.0.0.1:52719".to_owned());
+
+    let mut peer = Box::new(Panel::new());
+    peer.backend = Backend::Codex;
+    peer.shown = false;
+    peer.provider = None;
+    peer.waiting_for_proxy = true;
+    peer.error = Some("SSH proxy connecting on 127.0.0.1:52719".to_owned());
+    app.agent_split.peer = Some(peer);
+
+    {
+        let panel = app.agent.as_mut().unwrap();
+        panel.provider = None;
+        panel.shown = true;
+        panel.waiting_for_proxy = true;
+        panel.error = Some("SSH proxy connecting on 127.0.0.1:52719".to_owned());
+        panel.parked_backends.insert(Backend::Claude, parked);
+    }
+
+    let mut unavailable_cfg = winc_config::Config::default();
+    unavailable_cfg.network_ssh_proxy.enabled = Some(true);
+    unavailable_cfg.network_ssh_proxy.host = None;
+    winc_editor::proxy::configure(&unavailable_cfg);
+
+    app.on_proxy_status_changed();
+    {
+        let panel = app.agent.as_ref().unwrap();
+        assert!(panel.waiting_for_proxy);
+        assert_eq!(
+            panel.error.as_deref(),
+            Some("SSH proxy enabled but network.sshProxy.host is empty")
+        );
+        let parked = panel.parked_backends.get(&Backend::Claude).unwrap();
+        assert!(parked.waiting_for_proxy);
+        assert_eq!(
+            parked.error.as_deref(),
+            Some("SSH proxy enabled but network.sshProxy.host is empty")
+        );
+        let peer = app.agent_split.peer.as_ref().unwrap();
+        assert!(peer.waiting_for_proxy);
+        assert_eq!(
+            peer.error.as_deref(),
+            Some("SSH proxy enabled but network.sshProxy.host is empty")
+        );
+    }
+
+    // 代理恢复可用后应自动清除等待状态并重新触发连接（此处无 event loop proxy，不会拉起外部 CLI）。
+    winc_editor::proxy::configure(&winc_config::Config::default());
+    app.on_proxy_status_changed();
+
+    let panel = app.agent.as_ref().unwrap();
+    assert!(!panel.waiting_for_proxy);
+    assert!(panel.error.is_none());
+    let parked = panel.parked_backends.get(&Backend::Claude).unwrap();
+    assert!(!parked.waiting_for_proxy);
+    assert!(!parked.history_probe_failed);
+    assert!(parked.error.is_none());
+    let peer = app.agent_split.peer.as_ref().unwrap();
+    assert!(!peer.waiting_for_proxy);
+    assert!(peer.error.is_none());
+}

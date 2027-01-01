@@ -795,6 +795,8 @@ pub(crate) struct Panel {
     pub(crate) dispatch_antigravity_panels: Vec<Box<Panel>>,
     /// 后台历史会话探测连接是否已失败（用于避免每次点开历史反复重试未安装的 CLI）。
     pub(crate) history_probe_failed: bool,
+    /// 因代理/SSH 隧道尚未就绪而暂缓连接，待 `ProxyStatusChanged` 就绪后自动重连。
+    pub(crate) waiting_for_proxy: bool,
     pub(crate) provider: Option<Box<dyn AgentProvider>>,
     pub(crate) accepts_images: bool,
     pub(crate) conversations: HashMap<String, Conversation>,
@@ -909,6 +911,7 @@ impl Panel {
             dispatch_antigravity_panels: Vec::new(),
             viewed_tab_completions: BTreeMap::new(),
             history_probe_failed: false,
+            waiting_for_proxy: false,
             provider: None,
             accepts_images: true,
             conversations: HashMap::new(),
