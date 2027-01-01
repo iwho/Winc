@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use cpui_render::{Color, Font, Frame, Rect, Stroke, StrokeStyle};
+use cpui_render::{Color, Font, Frame, LineCap, LineJoin, Rect, Stroke, StrokeStyle};
 use winc_ade_runtime::{
     ApprovalDecision, Backend, BotItemKind, BotItemRecord, BotItemStatus, BotItemVerdict,
     DiffChange, DispatchRecord, DispatchStatus, InboxItem, InboxKind, InboxState, ProjectRecord,
@@ -3038,38 +3038,13 @@ fn draw_session_card(
     }
 
     let Some(session) = active else {
-        let title = "Winc ADE";
-        let hint = "点击左侧工作区自动打开默认会话，或点击顶部 + 选择客户端新建";
-        let tw = frame.measure(Font::ui(fonts.ui + 3.0), title);
-        let hw = frame.measure(Font::ui(fonts.ui_small), hint);
-        let cy = main.y + main.h * 0.43;
-        frame.text(
-            Font::ui(fonts.ui + 3.0).bold(),
-            (main.x + (main.w - tw) * 0.5, cy),
-            title,
-            p.text,
-            main,
+        let body = Rect::new(
+            main.x,
+            hdr.bottom(),
+            main.w,
+            (main.bottom() - hdr.bottom()).max(0.0),
         );
-        frame.text(
-            Font::ui(fonts.ui_small),
-            (main.x + (main.w - hw) * 0.5, cy + 24.0),
-            hint,
-            p.text_dim,
-            main,
-        );
-
-        let b1 = Rect::new(main.x + main.w * 0.5 - 102.0, cy + 44.0, 96.0, 28.0);
-        let b2 = Rect::new(main.x + main.w * 0.5 + 6.0, cy + 44.0, 96.0, 28.0);
-        draw_pill_button(frame, p, fonts, b1, "+ 项目", false, state.hover, main);
-        draw_pill_button(frame, p, fonts, b2, "+ 会话", true, state.hover, main);
-        out.hits.push(HitRegion {
-            rect: b1,
-            target: HitTarget::AddProject,
-        });
-        out.hits.push(HitRegion {
-            rect: b2,
-            target: HitTarget::ToggleClientPicker,
-        });
+        draw_welcome_state(frame, p, fonts, body, state.hover, out);
         if state.client_picker_open {
             draw_client_picker_popover(
                 frame,
@@ -3383,6 +3358,241 @@ fn client_picker_popover_rect(
         below_y.clamp(min_y, max_y)
     };
     Rect::new(px, py, pop_w, pop_h)
+}
+
+const WELCOME_BRAND_TITLE: &str = crate::APP_TITLE;
+const WELCOME_BRAND_TAGLINE: &str = "一个人，一支 AI 研发团队";
+const WELCOME_HINT: &str = "点击左侧工作区自动打开默认会话，或点击顶部 + 选择客户端新建";
+
+// 与 `xtask/assets/krabo/icon.svg` 完全一致的 01 圆角代码双钳胶囊眼矢量参数。
+const KRABO_ICON_VIEWBOX: f32 = 1024.0;
+const KRABO_ICON_TILE_COLOR: Color = Color::hex(0xFD5541);
+const KRABO_ICON_INK_COLOR: Color = Color::hex(0x060D30);
+
+/// 在 `rect` 内按 `xtask/assets/krabo/icon.svg` 1:1 比例绘制 Krabo 01 圆角代码双钳胶囊眼图标。
+fn draw_krabo_logo(frame: &mut Frame<'_>, rect: Rect, clip: Rect) {
+    let size = rect.w.min(rect.h);
+    if size <= 0.0 {
+        return;
+    }
+    let s = size / KRABO_ICON_VIEWBOX;
+    let ox = rect.x + (rect.w - size) * 0.5;
+    let oy = rect.y + (rect.h - size) * 0.5;
+
+    let tile = Rect::new(ox + 52.0 * s, oy + 52.0 * s, 920.0 * s, 920.0 * s);
+    frame.rect_clipped(tile, 221.0 * s, KRABO_ICON_TILE_COLOR, clip);
+
+    let mut brackets = cpui_render::Path::new();
+    brackets
+        .move_to(ox + 328.0 * s, oy + 388.0 * s)
+        .line_to(ox + 181.0 * s, oy + 512.0 * s)
+        .line_to(ox + 328.0 * s, oy + 636.0 * s)
+        .move_to(ox + 696.0 * s, oy + 388.0 * s)
+        .line_to(ox + 843.0 * s, oy + 512.0 * s)
+        .line_to(ox + 696.0 * s, oy + 636.0 * s);
+    let style = StrokeStyle::new(101.0 * s)
+        .cap(LineCap::Round)
+        .join(LineJoin::Round);
+    frame.stroke_path(&brackets, style, KRABO_ICON_INK_COLOR, clip);
+
+    let left_eye = Rect::new(ox + 400.5 * s, oy + 437.5 * s, 80.0 * s, 149.0 * s);
+    let right_eye = Rect::new(ox + 543.5 * s, oy + 437.5 * s, 80.0 * s, 149.0 * s);
+    frame.rect_clipped(left_eye, 40.0 * s, KRABO_ICON_INK_COLOR, clip);
+    frame.rect_clipped(right_eye, 40.0 * s, KRABO_ICON_INK_COLOR, clip);
+}
+
+struct WelcomeLayout {
+    logo: Rect,
+    title_size: f32,
+    title_row: Rect,
+    tagline_size: f32,
+    tagline_y: f32,
+    tagline_line_h: f32,
+    hint_y: f32,
+    hint_line_h: f32,
+    add_project: Rect,
+    new_session: Rect,
+    #[cfg(test)]
+    stacked_buttons: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_welcome_layout(
+    body: Rect,
+    fonts: ShellFonts,
+    tagline_line_count: usize,
+    hint_line_count: usize,
+) -> WelcomeLayout {
+    let pad_x = 16.0_f32.min(body.w * 0.08);
+    let avail_w = (body.w - pad_x * 2.0).max(24.0);
+    let compact_h = body.h < 300.0;
+
+    let logo_size = if body.w >= 460.0 && body.h >= 360.0 {
+        64.0_f32
+    } else if body.w >= 300.0 && body.h >= 260.0 {
+        52.0
+    } else {
+        40.0
+    }
+    .min(avail_w)
+    .min((body.h * 0.24).max(24.0));
+
+    let title_size = fonts.ui + if body.w >= 460.0 { 9.0 } else { 6.0 };
+    let tagline_size = fonts.ui + if body.w >= 460.0 { 1.0 } else { 0.0 };
+    let title_h = (title_size * 1.25).ceil();
+    let tagline_line_h = (tagline_size * 1.45).ceil();
+    let hint_line_h = (fonts.ui_small * 1.5).ceil();
+
+    let gap_logo_title = if compact_h { 10.0 } else { 14.0 };
+    let gap_title_tagline = 6.0;
+    let gap_tagline_hint = 10.0;
+    let gap_hint_buttons = if compact_h { 12.0 } else { 18.0 };
+
+    let btn_h = 28.0;
+    let btn_gap = 12.0;
+    let stacked_buttons = avail_w < 204.0;
+    let (btn_w, buttons_h) = if stacked_buttons {
+        (avail_w.min(140.0), btn_h * 2.0 + 8.0)
+    } else if avail_w >= 212.0 {
+        (100.0, btn_h)
+    } else {
+        (((avail_w - btn_gap) * 0.5).floor(), btn_h)
+    };
+
+    let tagline_h = tagline_line_count.max(1) as f32 * tagline_line_h;
+    let hint_h = hint_line_count.max(1) as f32 * hint_line_h;
+    let total_h = logo_size
+        + gap_logo_title
+        + title_h
+        + gap_title_tagline
+        + tagline_h
+        + gap_tagline_hint
+        + hint_h
+        + gap_hint_buttons
+        + buttons_h;
+
+    let top_pad = 16.0_f32.min(body.h * 0.06);
+    let max_start_y = (body.bottom() - top_pad - total_h).max(body.y + top_pad);
+    let start_y = (body.y + (body.h - total_h) * 0.46).clamp(body.y + top_pad, max_start_y);
+
+    let cx = body.x + body.w * 0.5;
+    let logo = Rect::new(cx - logo_size * 0.5, start_y, logo_size, logo_size);
+    let title_row = Rect::new(body.x + pad_x, logo.bottom() + gap_logo_title, avail_w, title_h);
+    let tagline_y = title_row.bottom() + gap_title_tagline;
+    let hint_y = tagline_y + tagline_h + gap_tagline_hint;
+    let btn_y = hint_y + hint_h + gap_hint_buttons;
+
+    let (add_project, new_session) = if stacked_buttons {
+        let bx = cx - btn_w * 0.5;
+        (
+            Rect::new(bx, btn_y, btn_w, btn_h),
+            Rect::new(bx, btn_y + btn_h + 8.0, btn_w, btn_h),
+        )
+    } else {
+        let row_w = btn_w * 2.0 + btn_gap;
+        let bx = cx - row_w * 0.5;
+        (
+            Rect::new(bx, btn_y, btn_w, btn_h),
+            Rect::new(bx + btn_w + btn_gap, btn_y, btn_w, btn_h),
+        )
+    };
+
+    WelcomeLayout {
+        logo,
+        title_size,
+        title_row,
+        tagline_size,
+        tagline_y,
+        tagline_line_h,
+        hint_y,
+        hint_line_h,
+        add_project,
+        new_session,
+        #[cfg(test)]
+        stacked_buttons,
+    }
+}
+
+fn draw_welcome_state(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    body: Rect,
+    hover: (f32, f32),
+    out: &mut DrawOutput,
+) {
+    if body.w <= 0.0 || body.h <= 0.0 {
+        return;
+    }
+    let pad_x = 16.0_f32.min(body.w * 0.08);
+    let max_text_w = (body.w - pad_x * 2.0).clamp(24.0, 460.0);
+    let tagline_size = fonts.ui + if body.w >= 460.0 { 1.0 } else { 0.0 };
+    let tagline_lines = wrap_lines(frame, WELCOME_BRAND_TAGLINE, tagline_size, max_text_w);
+    let hint_lines = wrap_lines(frame, WELCOME_HINT, fonts.ui_small, max_text_w);
+
+    let wl = compute_welcome_layout(body, fonts, tagline_lines.len(), hint_lines.len());
+    draw_krabo_logo(frame, wl.logo, body);
+
+    let title_text = ellipsize(frame, WELCOME_BRAND_TITLE, wl.title_size, max_text_w);
+    let title_font = Font::ui(wl.title_size).bold();
+    let tw = frame.measure(title_font, &title_text);
+    frame.text(
+        title_font,
+        (
+            body.x + (body.w - tw) * 0.5,
+            fonts.ui_baseline(wl.title_row, wl.title_size),
+        ),
+        &title_text,
+        p.text,
+        body,
+    );
+
+    let tagline_font = Font::ui(wl.tagline_size);
+    for (idx, line) in tagline_lines.iter().enumerate() {
+        let row = Rect::new(
+            body.x + pad_x,
+            wl.tagline_y + idx as f32 * wl.tagline_line_h,
+            (body.w - pad_x * 2.0).max(24.0),
+            wl.tagline_line_h,
+        );
+        let lw = frame.measure(tagline_font, line);
+        frame.text(
+            tagline_font,
+            (
+                body.x + (body.w - lw) * 0.5,
+                fonts.ui_baseline(row, wl.tagline_size),
+            ),
+            line,
+            p.text_muted,
+            body,
+        );
+    }
+
+    let hint_font = Font::ui(fonts.ui_small);
+    for (idx, line) in hint_lines.iter().enumerate() {
+        let row = Rect::new(
+            body.x + pad_x,
+            wl.hint_y + idx as f32 * wl.hint_line_h,
+            (body.w - pad_x * 2.0).max(24.0),
+            wl.hint_line_h,
+        );
+        let lw = frame.measure(hint_font, line);
+        frame.text(
+            hint_font,
+            (
+                body.x + (body.w - lw) * 0.5,
+                fonts.ui_baseline(row, fonts.ui_small),
+            ),
+            line,
+            p.text_dim,
+            body,
+        );
+    }
+
+    draw_pill_button(frame, p, fonts, wl.add_project, "+ 项目", false, hover, body);
+    draw_pill_button(frame, p, fonts, wl.new_session, "+ 会话", true, hover, body);
+    push_hit(out, wl.add_project, body, HitTarget::AddProject);
+    push_hit(out, wl.new_session, body, HitTarget::ToggleClientPicker);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8100,6 +8310,157 @@ mod tests {
             ),
             Some(BotNavStatus::Waiting)
         );
+    }
+
+    #[test]
+    fn welcome_brand_copy_matches_krabo_spec() {
+        assert_eq!(WELCOME_BRAND_TITLE, "Krabo");
+        assert_eq!(WELCOME_BRAND_TAGLINE, "一个人，一支 AI 研发团队");
+        assert_eq!(
+            WELCOME_HINT,
+            "点击左侧工作区自动打开默认会话，或点击顶部 + 选择客户端新建"
+        );
+    }
+
+    #[test]
+    fn welcome_layout_adapts_wide_and_narrow_panes() {
+        let fonts = ShellFonts::default();
+
+        // 宽屏：双按钮并排且居中在主体区内。
+        let wide = Rect::new(260.0, 36.0, 980.0, 720.0);
+        let wl_wide = compute_welcome_layout(wide, fonts, 1, 1);
+        assert!(!wl_wide.stacked_buttons);
+        assert_eq!(wl_wide.logo.w, 64.0);
+        assert!(wl_wide.logo.y >= wide.y);
+        assert!(wl_wide.add_project.x >= wide.x);
+        assert!(wl_wide.new_session.right() <= wide.right());
+        assert!(wl_wide.new_session.bottom() <= wide.bottom());
+        assert!((wl_wide.add_project.y - wl_wide.new_session.y).abs() < 0.01);
+        assert!(wl_wide.add_project.right() < wl_wide.new_session.x);
+        assert!(wl_wide.logo.bottom() < wl_wide.title_row.y);
+        assert!(wl_wide.title_row.bottom() < wl_wide.tagline_y);
+        assert!(wl_wide.tagline_y < wl_wide.hint_y);
+        assert!(wl_wide.hint_y < wl_wide.add_project.y);
+
+        // 极窄面板：双按钮自动纵向堆叠，且所有元素均不越界、不重叠。
+        let narrow = Rect::new(10.0, 36.0, 190.0, 420.0);
+        let wl_narrow = compute_welcome_layout(narrow, fonts, 2, 3);
+        assert!(wl_narrow.stacked_buttons);
+        assert!(wl_narrow.logo.w <= 40.0);
+        assert!(wl_narrow.logo.x >= narrow.x && wl_narrow.logo.right() <= narrow.right());
+        assert!(wl_narrow.add_project.x >= narrow.x);
+        assert!(wl_narrow.add_project.right() <= narrow.right());
+        assert!(wl_narrow.new_session.x >= narrow.x);
+        assert!(wl_narrow.new_session.right() <= narrow.right());
+        assert!(wl_narrow.add_project.bottom() < wl_narrow.new_session.y);
+        assert!(wl_narrow.new_session.bottom() <= narrow.bottom());
+
+        // 超矮面板：起点夹紧到 body.y 下方，不会侵入顶部标签栏。
+        let short = Rect::new(0.0, 36.0, 600.0, 140.0);
+        let wl_short = compute_welcome_layout(short, fonts, 1, 1);
+        assert!(wl_short.logo.y >= short.y);
+    }
+
+    #[test]
+    fn krabo_logo_matches_icon_svg_geometry_and_colors() {
+        let size = 128.0_f32;
+        let bg = Color::hex(0xFFFFFF);
+        let mut renderer = cpui_render::Renderer::offscreen(size, size, 1.0, bg).unwrap();
+        let rect = Rect::new(0.0, 0.0, size, size);
+        renderer.draw(|frame| draw_krabo_logo(frame, rect, rect));
+        let snapshot = renderer.snapshot().expect("offscreen snapshot");
+        let px = |svg_x: f32, svg_y: f32| -> [u8; 3] {
+            let x = (svg_x * size / KRABO_ICON_VIEWBOX).round() as usize;
+            let y = (svg_y * size / KRABO_ICON_VIEWBOX).round() as usize;
+            let p = snapshot.pixels[y * snapshot.width as usize + x];
+            [((p >> 16) & 0xFF) as u8, ((p >> 8) & 0xFF) as u8, (p & 0xFF) as u8]
+        };
+        let near = |got: [u8; 3], want: [u8; 3]| {
+            got.iter()
+                .zip(want)
+                .all(|(a, b)| a.abs_diff(b) <= 6)
+        };
+        let coral = [0xFD, 0x55, 0x41];
+        let ink = [0x06, 0x0D, 0x30];
+        let white = [0xFF, 0xFF, 0xFF];
+
+        // 外部圆角留白应保持背景色。
+        assert!(near(px(20.0, 20.0), white), "outer corner should stay bg");
+        // 圆角珊瑚底块。
+        assert!(near(px(512.0, 160.0), coral), "tile top should be coral");
+        assert!(near(px(512.0, 864.0), coral), "tile bottom should be coral");
+        // 左/右圆角尖括号与双胶囊眼应为深海军蓝 #060D30。
+        assert!(near(px(181.0, 512.0), ink), "left bracket apex should be ink");
+        assert!(near(px(843.0, 512.0), ink), "right bracket apex should be ink");
+        assert!(near(px(440.5, 512.0), ink), "left capsule eye should be ink");
+        assert!(near(px(583.5, 512.0), ink), "right capsule eye should be ink");
+        // 双眼之间与括号和眼之间应透出珊瑚底色。
+        assert!(near(px(512.0, 512.0), coral), "gap between eyes should be coral");
+        assert!(near(px(330.0, 512.0), coral), "gap beside left eye should be coral");
+    }
+
+    #[test]
+    fn welcome_screen_renders_in_dark_and_light_across_widths() {
+        let fonts = ShellFonts::default();
+        for (name, palette) in [("dark", &winc_theme::DARK), ("light", &winc_theme::LIGHT)] {
+            for (w, h) in [(1280.0_f32, 800.0_f32), (740.0, 600.0), (420.0, 480.0)] {
+                let mut renderer =
+                    cpui_render::Renderer::offscreen(w, h, 1.0, palette.frame_bg).unwrap();
+                let bounds = Rect::new(0.0, 0.0, w, h);
+                let layout = AdeLayout::compute(bounds, false);
+                let body = Rect::new(
+                    layout.main.x + 1.0,
+                    layout.main.y + 1.0 + PANE_HEADER_HEIGHT.min(layout.main.h - 2.0),
+                    (layout.main.w - 2.0).max(0.0),
+                    (layout.main.h - 2.0 - PANE_HEADER_HEIGHT.min(layout.main.h - 2.0)).max(0.0),
+                );
+                let mut out = DrawOutput::default();
+                renderer.draw(|frame| {
+                    frame.rect(layout.main, palette.editor_bg);
+                    draw_welcome_state(frame, palette, fonts, body, (-1.0, -1.0), &mut out);
+                });
+                let add_btn = out
+                    .hits
+                    .iter()
+                    .find(|hit| matches!(hit.target, HitTarget::AddProject))
+                    .unwrap_or_else(|| panic!("{name} {w}x{h} missing AddProject hit"))
+                    .rect;
+                let session_btn = out
+                    .hits
+                    .iter()
+                    .find(|hit| matches!(hit.target, HitTarget::ToggleClientPicker))
+                    .unwrap_or_else(|| panic!("{name} {w}x{h} missing ToggleClientPicker hit"))
+                    .rect;
+                assert!(
+                    add_btn.x >= body.x && add_btn.right() <= body.right(),
+                    "{name} {w}x{h} add_btn overflow: {add_btn:?} vs {body:?}"
+                );
+                assert!(
+                    session_btn.x >= body.x && session_btn.right() <= body.right(),
+                    "{name} {w}x{h} session_btn overflow: {session_btn:?} vs {body:?}"
+                );
+                assert!(
+                    add_btn.intersect(session_btn).w <= 0.0
+                        || add_btn.intersect(session_btn).h <= 0.0,
+                    "{name} {w}x{h} welcome buttons should not overlap"
+                );
+                let snapshot = renderer.snapshot().expect("offscreen snapshot");
+                let coral_pixels = snapshot
+                    .pixels
+                    .iter()
+                    .filter(|&&p| {
+                        let r = ((p >> 16) & 0xFF) as u8;
+                        let g = ((p >> 8) & 0xFF) as u8;
+                        let b = (p & 0xFF) as u8;
+                        r.abs_diff(0xFD) <= 8 && g.abs_diff(0x55) <= 8 && b.abs_diff(0x41) <= 8
+                    })
+                    .count();
+                assert!(
+                    coral_pixels > 100,
+                    "{name} {w}x{h} should render visible Krabo 01 coral logo (got {coral_pixels})"
+                );
+            }
+        }
     }
 
     #[test]

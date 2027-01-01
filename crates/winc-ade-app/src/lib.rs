@@ -377,39 +377,39 @@ pub fn read_bot_file_preview(path: &Path, max_bytes: usize) -> BotFilePreview {
     }
 }
 
-/// ADE 默认窗口标题。
-pub const APP_TITLE: &str = "Winc ADE";
+/// Krabo 默认窗口标题。
+pub const APP_TITLE: &str = "Krabo";
 
-/// Krabo 独立试用版默认窗口标题。
-pub const KRABO_APP_TITLE: &str = "Krabo";
+/// Krabo 独立试用版默认窗口标题（与 [`APP_TITLE`] 一致）。
+pub const KRABO_APP_TITLE: &str = APP_TITLE;
 
-/// ADE 独立的 Windows `AppUserModelID`。
+/// ADE 独立的 Windows `AppUserModelID`（保留旧标识以兼容现有系统归并）。
 pub const APP_USER_MODEL_ID: &str = "DEEIX.Winc.ADE";
 
-/// ADE 独立的单实例锁与管道前缀。
+/// ADE 旧入口的单实例锁与管道前缀（保留兼容，避免与现有实例冲突）。
 pub const INSTANCE_NAME: &str = "winc-ade";
 
-/// Krabo 独立试用版的单实例锁与管道前缀（避免与运行中的 `winc-ade` 冲突）。
+/// Krabo 正式主程序与试用入口的单实例锁与管道前缀。
 pub const KRABO_INSTANCE_NAME: &str = "krabo";
 
-/// 按可执行文件名解析启动选项，仅 `krabo` 试用入口启用独立显示名与单实例锁。
+/// 按可执行文件名解析启动选项：显示标题统一为 `Krabo`，保留旧入口与 `krabo` 入口各自的单实例锁。
 #[must_use]
 fn shell_options_for_executable(exe_stem: Option<&str>) -> ShellOptions {
     let is_krabo = exe_stem.is_some_and(|stem| stem.eq_ignore_ascii_case("krabo"));
-    let (title, instance_name) = if is_krabo {
-        (KRABO_APP_TITLE, KRABO_INSTANCE_NAME)
+    let instance_name = if is_krabo {
+        KRABO_INSTANCE_NAME
     } else {
-        (APP_TITLE, INSTANCE_NAME)
+        INSTANCE_NAME
     };
     ShellOptions {
-        title: title.to_owned(),
+        title: APP_TITLE.to_owned(),
         app_id: Some(APP_USER_MODEL_ID.to_owned()),
         instance_name: Some(instance_name.to_owned()),
         skip_classic_restore: true,
     }
 }
 
-/// 构造 `winc-ade` 启动选项（与经典 `winc` 隔离进程身份与现场状态）。
+/// 构造 Krabo / `winc-ade` 启动选项（与经典 `winc` 隔离进程身份与现场状态）。
 #[must_use]
 pub fn shell_options() -> ShellOptions {
     let exe_stem = std::env::current_exe()
@@ -7321,28 +7321,43 @@ mod tests {
     #[test]
     fn shell_options_isolate_from_classic_winc() {
         let opts = shell_options();
+        assert_eq!(opts.title, "Krabo");
         assert_eq!(opts.title, APP_TITLE);
         assert_eq!(opts.app_id.as_deref(), Some(APP_USER_MODEL_ID));
-        assert_eq!(opts.instance_name.as_deref(), Some(INSTANCE_NAME));
+        assert!(matches!(
+            opts.instance_name.as_deref(),
+            Some(INSTANCE_NAME | KRABO_INSTANCE_NAME)
+        ));
         assert!(opts.skip_classic_restore);
     }
 
     #[test]
-    fn shell_options_use_krabo_identity_only_for_krabo_executable() {
-        let default_opts = shell_options_for_executable(Some("winc-ade"));
-        assert_eq!(default_opts.title, APP_TITLE);
-        assert_eq!(default_opts.instance_name.as_deref(), Some(INSTANCE_NAME));
-        assert!(default_opts.skip_classic_restore);
+    fn shell_options_display_krabo_and_preserve_instance_locks() {
+        assert_eq!(APP_TITLE, "Krabo");
+        assert_eq!(KRABO_APP_TITLE, APP_TITLE);
 
-        let krabo_opts = shell_options_for_executable(Some("krabo"));
-        assert_eq!(krabo_opts.title, KRABO_APP_TITLE);
-        assert_eq!(krabo_opts.instance_name.as_deref(), Some(KRABO_INSTANCE_NAME));
-        assert_eq!(krabo_opts.app_id.as_deref(), Some(APP_USER_MODEL_ID));
-        assert!(krabo_opts.skip_classic_restore);
+        let legacy_opts = shell_options_for_executable(Some("winc-ade"));
+        assert_eq!(legacy_opts.title, "Krabo");
+        assert_eq!(legacy_opts.instance_name.as_deref(), Some(INSTANCE_NAME));
+        assert_eq!(legacy_opts.app_id.as_deref(), Some(APP_USER_MODEL_ID));
+        assert!(legacy_opts.skip_classic_restore);
+
+        for stem in ["krabo", "KRABO", "Krabo"] {
+            let krabo_opts = shell_options_for_executable(Some(stem));
+            assert_eq!(krabo_opts.title, "Krabo");
+            assert_eq!(
+                krabo_opts.instance_name.as_deref(),
+                Some(KRABO_INSTANCE_NAME)
+            );
+            assert_eq!(krabo_opts.app_id.as_deref(), Some(APP_USER_MODEL_ID));
+            assert!(krabo_opts.skip_classic_restore);
+        }
 
         let none_opts = shell_options_for_executable(None);
-        assert_eq!(none_opts.title, APP_TITLE);
+        assert_eq!(none_opts.title, "Krabo");
         assert_eq!(none_opts.instance_name.as_deref(), Some(INSTANCE_NAME));
+        assert_eq!(none_opts.app_id.as_deref(), Some(APP_USER_MODEL_ID));
+        assert!(none_opts.skip_classic_restore);
     }
 
     #[test]
