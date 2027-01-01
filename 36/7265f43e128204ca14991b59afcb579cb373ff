@@ -1,0 +1,16 @@
+docs/architecture/upstream-sync.md
+  h_3731d806487ea6 1-125
+scripts/check-upstream-sync.sh
+  h_3731d806487ea6 1-278
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "367265f43e128204ca14991b59afcb579cb373ff",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
