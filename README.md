@@ -87,18 +87,28 @@ Krabo (`krabo`, built from crate `winc-ade`) builds directly on Winc's editor en
 
 ### Release & Website
 
-- Website: **[https://krabo.dev](https://krabo.dev)**
-- Release: **[https://github.com/iwho/krabo/releases/tag/ade-v0.6.0](https://github.com/iwho/krabo/releases/tag/ade-v0.6.0)**
+- Website (live): **[https://krabo.dev](https://krabo.dev)** — official download entry and release overview.
+- Official release: **[https://github.com/iwho/krabo/releases/tag/ade-v0.6.0](https://github.com/iwho/krabo/releases/tag/ade-v0.6.0)**
 
-The `.github/workflows/ade-release.yml` workflow builds **krabo-only** packages on `ade-v*` tags (creating a **draft release** for review before publishing) and generates `SHA256SUMS` covering all three archives:
+Consistent with `main`, Krabo uses **krabo-only** packaging (built from `winc-ade` and `winc-pty`, without the legacy `winc-ade` wrapper or `winc-aded`). The `.github/workflows/ade-release.yml` workflow builds the three platform archives on `ade-v*` tags, and the official `ade-v0.6.0` release also attaches the Apple Silicon DMG (`Krabo-v0.6.0-macos-arm64.dmg`). `SHA256SUMS` covers all four release files:
 
+- **macOS arm64 disk image (Apple Silicon)**: `Krabo-v0.6.0-macos-arm64.dmg` — ad-hoc signed, not notarized, and does **not** include the SSH remote server (`winc-server`).
 - **Windows x64 portable archive**: `Krabo-v0.6.0-windows-x64-portable.zip` — contains `krabo.exe`, `winc-pty.exe`, `conpty.dll`, `OpenConsole.exe`, `data/README.txt`, `LICENSE`, and `NOTICE`.
 - **macOS arm64 archive**: `Krabo-v0.6.0-macos-arm64.tar.gz` — contains `krabo`, `winc-pty`, `LICENSE`, and `NOTICE`.
 - **Linux x64 archive**: `Krabo-v0.6.0-linux-x64.tar.gz` — contains `krabo`, `winc-pty`, `LICENSE`, and `NOTICE`.
-- **Checksums (required)**: `SHA256SUMS` (generated and verified with `sha256sum -c SHA256SUMS` for the three archives by `.github/workflows/ade-release.yml`).
+- **Checksums (required)**: `SHA256SUMS` — covers all four release files listed above.
 
-> [!NOTE]
-> **macOS DMG naming note**: `.github/workflows/ade-release.yml` produces `Krabo-v0.6.0-macos-arm64.tar.gz` (not a `.dmg`). Local `cargo xtask dmg` outputs `target/release/bundle-krabo-dmg/Krabo-0.6.0-<arch>.dmg` (without `v` or `macos-`), `release/macos/package.sh` uses `Krabo-0.6.0-macos-<arch>.dmg`, and the website draft (`krabo.dev`) links `Krabo-v0.6.0-macos-arm64.dmg`. If publishing a standalone DMG, align and rename the uploaded asset (and update `SHA256SUMS`) before publishing.
+**Download & verify**: Download the package for your platform and `SHA256SUMS` from **[krabo.dev](https://krabo.dev)** or **[ade-v0.6.0 Releases](https://github.com/iwho/krabo/releases/tag/ade-v0.6.0)**, then verify its SHA-256 digest before launching:
+
+```bash
+# When all four release files and SHA256SUMS are in the same directory:
+sha256sum -c SHA256SUMS          # Linux (GNU coreutils)
+shasum -a 256 -c SHA256SUMS      # macOS
+
+# Or verify a single downloaded file against its matching line in SHA256SUMS:
+shasum -a 256 Krabo-v0.6.0-macos-arm64.dmg
+# Windows PowerShell: Get-FileHash Krabo-v0.6.0-windows-x64-portable.zip -Algorithm SHA256
+```
 
 ### Three-Platform `krabo` Entry & CLI
 
@@ -122,7 +132,7 @@ The `.github/workflows/ade-release.yml` workflow builds **krabo-only** packages 
 > [!WARNING]
 > **No Auto-Update & Not Notarized**
 > - **No in-app auto-update**: Krabo builds intentionally omit `WINC_UPDATE_CHANNELS`, `WINC_UPDATE_PUBLIC_KEY`, and macOS `Sparkle.framework` / `WincUpdateFeeds`, so official `winc.si` releases never overwrite your build. Upgrades are manual via GitHub Releases.
-> - **Not notarized**: Local and fork macOS builds are ad-hoc signed without Apple Developer ID notarization. Downloaded macOS copies may require manually allowing launch in system security settings on first open. Always check `SHA256SUMS` on the release page.
+> - **Not notarized**: The official `Krabo-v0.6.0-macos-arm64.dmg` and local macOS builds are ad-hoc signed without Apple Developer ID notarization (and the DMG does not include the SSH remote server). Downloaded macOS copies may require manually allowing launch in system security settings on first open. Always check `SHA256SUMS` on the release page.
 
 ## Upgrade & Rollback Guide
 
@@ -136,7 +146,14 @@ Standard installs now store Krabo state in a sibling `krabo/` directory (separat
 
 Key files inside the Krabo state directory: `krabo-state.json` (schema v1), `delivery.json`, `bots/`, `nav-tree.json`, and `krabo-ipc.json`.
 
-**Automatic legacy migration**: On startup, `krabo` runs a non-destructive, idempotent migration (`migrate_legacy_data()`) that copies legacy `winc/ade-*` data (`ade-state.json` -> `krabo-state.json`, `ade-delivery.json` -> `delivery.json`, `ade-nav-tree.json` -> `nav-tree.json`, and `ade-bots/` -> `bots/`) only when the legacy source exists and the destination does not. Existing files in `krabo/` are never overwritten, and the legacy `winc/` data is preserved for rollback. Portable Windows installs stay self-contained inside `<exe_dir>\data\`.
+**Automatic legacy migration**: On startup, `krabo` (and standalone `winc-aded`) runs a non-destructive, idempotent migration (`migrate_legacy_data()` in `crates/winc-ade-runtime/src/store.rs`) that copies legacy `ade-*` data only when the source exists and the destination does not:
+
+- `ade-state.json` → `krabo-state.json` (atomic file copy)
+- `ade-nav-tree.json` → `nav-tree.json` (atomic file copy)
+- `ade-delivery.json` → `delivery.json` (atomic file copy)
+- `ade-bots/` → `bots/` (staged via `.bots.migrating` then renamed; symlinks targeting paths under `ade-bots/` are rewritten to point under `bots/`)
+
+Existing destination files/directories are never overwritten, and legacy `winc/ade-*` sources are preserved for rollback. `winc-aded.json` is not migrated; CLI discovery prefers `krabo-ipc.json` and falls back to legacy `winc-aded.json` when absent. Portable Windows installs stay self-contained inside `<exe_dir>\data\`, where `krabo_state_dir()` resolves to the same directory and performs the same non-destructive `ade-*` copy in place.
 
 > [!IMPORTANT]
 > Follow these five rules whenever upgrading:
@@ -144,7 +161,7 @@ Key files inside the Krabo state directory: `krabo-state.json` (schema v1), `del
 > 2. **Close all old instances**: Fully quit every running `Krabo`, legacy `winc-ade`, and standalone `winc-aded` process before upgrading.
 > 3. **Let migration run**: Replace the app bundle or binaries and launch the new `krabo`. Legacy `winc/ade-*` data is copied automatically on first launch — do not delete it before verifying.
 > 4. **Never run two instances concurrently**: Do not run old `winc-ade` and new `krabo` (or multiple versions) simultaneously, to avoid conflicting state writes and IPC discovery files.
-> 5. **Rollbackable**: Keep the previous version's app/binaries and your backup. Because migration is non-destructive, to roll back simply quit `krabo`, restore the previous binaries (and backup if needed), and launch the previous version.
+> 5. **Rollbackable**: Keep the previous version's app/binaries and your backup. Because migration never deletes or modifies legacy `winc/ade-*` data, to roll back simply quit `krabo`, restore the previous binaries, and launch the previous version. Note that changes made after upgrading are written to `krabo/` (or the new filenames and `bots/` inside portable `data\`) and are not written back to legacy `ade-*` files; restore from your backup only if you need an earlier snapshot.
 
 ## Build from Source
 
@@ -226,7 +243,7 @@ Measured on macOS by upstream Winc; results vary with hardware and system load.
 | Git | Multi-repository support, worktrees, side-by-side diffs with word-level highlights, all uncommitted changes in one tab, staging area or checkbox commits, hunk staging, push, commit graph with branch tree and working-tree comparison, and blame |
 | Project | A file tree, quick open, and project search that follows `.gitignore` and `files.exclude`, in the sidebar or a dialog, with results as a list or a tree |
 | Terminal | An integrated terminal with split panes, tab groups, independent light/dark theme, and automatic project Python environments; save run configurations in `.winc/run.json`, or run the current Python or shell script in the terminal |
-| Remote | SSH remote: edit, search, format, use Git, and open terminals in folders on Linux, macOS and Windows hosts; on Windows, open folders in WSL distributions |
+| Remote | SSH remote: edit, search, format, use Git, and open terminals in folders on Linux, macOS and Windows hosts; on Windows, open folders in WSL distributions (`Krabo-v0.6.0-macos-arm64.dmg` does not include the SSH remote server `winc-server`) |
 | Plugins | Extensible plugin system for custom commands, themes, languages, and language servers |
 | Interface | Built-in light and dark themes, custom themes from JSON files, and a complete interface in English, Simplified Chinese, and Traditional Chinese |
 | Modules | Git, the terminal, SSH remote, LSP, and plugins can each be turned off; the start page sets up appearance, theme, language, and modules on first launch |

@@ -87,18 +87,28 @@ Krabo（主程序 `krabo`，由 `winc-ade` crate 构建）完整继承上游 Win
 
 ### 官网与发布页
 
-- 官网：**[https://krabo.dev](https://krabo.dev)**
-- 发布页：**[https://github.com/iwho/krabo/releases/tag/ade-v0.6.0](https://github.com/iwho/krabo/releases/tag/ade-v0.6.0)**
+- 官网（已上线）：**[https://krabo.dev](https://krabo.dev)** — 官方下载入口与版本说明。
+- 正式发布页：**[https://github.com/iwho/krabo/releases/tag/ade-v0.6.0](https://github.com/iwho/krabo/releases/tag/ade-v0.6.0)**
 
-`.github/workflows/ade-release.yml` 在推送 `ade-v*` 标签时构建 **krabo-only** 三平台发布归档并创建**草稿 Release**（供验收后再正式发布），同时生成覆盖这三个归档的 `SHA256SUMS`：
+与 `main` 主干保持一致，Krabo 采用 **krabo-only** 打包（基于 `winc-ade` 与 `winc-pty` 构建，不再随包附带旧版 `winc-ade` 或 `winc-aded`）。`.github/workflows/ade-release.yml` 在 `ade-v*` 标签上构建三平台归档，正式发布的 `ade-v0.6.0` 同时附带 Apple Silicon 安装镜像（`Krabo-v0.6.0-macos-arm64.dmg`），`SHA256SUMS` 最终覆盖全部四个文件：
 
+- **macOS arm64 安装镜像（Apple Silicon）**：`Krabo-v0.6.0-macos-arm64.dmg` — 临时签名（ad-hoc）、未经 Apple 公证，且**不含 SSH 远端服务（`winc-server`）**。
 - **Windows x64 便携归档**：`Krabo-v0.6.0-windows-x64-portable.zip` — 内含 `krabo.exe`、`winc-pty.exe`、`conpty.dll`、`OpenConsole.exe`、`data/README.txt`、`LICENSE` 与 `NOTICE`。
 - **macOS arm64 归档**：`Krabo-v0.6.0-macos-arm64.tar.gz` — 内含 `krabo`、`winc-pty`、`LICENSE` 与 `NOTICE`。
 - **Linux x64 归档**：`Krabo-v0.6.0-linux-x64.tar.gz` — 内含 `krabo`、`winc-pty`、`LICENSE` 与 `NOTICE`。
-- **校验清单（必附）**：`SHA256SUMS`（由 `.github/workflows/ade-release.yml` 对上述三个归档生成并执行 `sha256sum -c SHA256SUMS` 校验）。
+- **校验清单（必附）**：`SHA256SUMS` — 覆盖上述全部四个发布文件。
 
-> [!NOTE]
-> **macOS DMG 命名差异说明**：`.github/workflows/ade-release.yml` 产出的是 `Krabo-v0.6.0-macos-arm64.tar.gz`，而非 `.dmg`。本机 `cargo xtask dmg` 默认输出 `target/release/bundle-krabo-dmg/Krabo-0.6.0-<架构>.dmg`（不含 `v` 与 `macos-`），`release/macos/package.sh` 使用 `Krabo-0.6.0-macos-<架构>.dmg`，而官网草稿（`krabo.dev`）链接的是 `Krabo-v0.6.0-macos-arm64.dmg`。如正式发布需附带独立 DMG，请先对齐文件名并同步更新 `SHA256SUMS`。
+**下载与校验**：从 **[krabo.dev](https://krabo.dev)** 或 **[ade-v0.6.0 发布页](https://github.com/iwho/krabo/releases/tag/ade-v0.6.0)** 下载对应平台的安装包与 `SHA256SUMS`，启动前请核对 SHA-256 校验值：
+
+```bash
+# 四个发布文件与 SHA256SUMS 位于同一目录时：
+sha256sum -c SHA256SUMS          # Linux（GNU coreutils）
+shasum -a 256 -c SHA256SUMS      # macOS
+
+# 仅下载单个文件时，计算哈希并与 SHA256SUMS 中对应行比对：
+shasum -a 256 Krabo-v0.6.0-macos-arm64.dmg
+# Windows PowerShell：Get-FileHash Krabo-v0.6.0-windows-x64-portable.zip -Algorithm SHA256
+```
 
 ### 三平台 `krabo` 入口与 CLI
 
@@ -122,7 +132,7 @@ Krabo（主程序 `krabo`，由 `winc-ade` crate 构建）完整继承上游 Win
 > [!WARNING]
 > **无自动更新、非公证**
 > - **无应用内自动更新**：Krabo 构建刻意不注入 `WINC_UPDATE_CHANNELS`、`WINC_UPDATE_PUBLIC_KEY`，也不打包 macOS `Sparkle.framework` / `WincUpdateFeeds`，避免官方 `winc.si` 更新覆盖当前版本。升级请从 GitHub Releases 手动下载替换。
-> - **非公证（未通过 Apple 公证）**：本机与 Fork macOS 构建使用临时签名（ad-hoc），无 Apple Developer ID 公证；从网络下载的 macOS 副本首次打开可能需要在系统安全设置中手动放行。下载后请先核对发布页提供的 `SHA256SUMS`。
+> - **非公证（未通过 Apple 公证）**：正式发布的 `Krabo-v0.6.0-macos-arm64.dmg` 与本机 macOS 构建均使用临时签名（ad-hoc），无 Apple Developer ID 公证，且 DMG 不含 SSH 远端服务。从网络下载的 macOS 副本首次打开可能需要在系统安全设置中手动放行。下载后请先核对发布页提供的 `SHA256SUMS`。
 
 ## 升级与回退指南
 
@@ -136,7 +146,14 @@ Krabo（主程序 `krabo`，由 `winc-ade` crate 构建）完整继承上游 Win
 
 Krabo 状态目录内关键文件：`krabo-state.json`（schema v1）、`delivery.json`、`bots/`、`nav-tree.json` 与 `krabo-ipc.json`。
 
-**自动平滑迁移**：启动时 `krabo` 会执行一次非破坏性、幂等的迁移（`migrate_legacy_data()`），仅在旧位置存在且新位置不存在时，将 `winc/` 下的 `ade-state.json` → `krabo-state.json`、`ade-delivery.json` → `delivery.json`、`ade-nav-tree.json` → `nav-tree.json`、`ade-bots/` → `bots/` 复制到 `krabo/` 目录；不会覆盖新数据，也不会删除旧目录以便回退。Windows 便携版保持自包含在 `<exe_dir>\data\` 内。
+**自动平滑迁移**：启动时 `krabo`（以及独立 `winc-aded`）会执行一次非破坏性、幂等的迁移（`crates/winc-ade-runtime/src/store.rs` 中的 `migrate_legacy_data()`），仅在旧位置存在且新位置不存在时复制以下内容：
+
+- `ade-state.json` → `krabo-state.json`（原子文件复制）
+- `ade-nav-tree.json` → `nav-tree.json`（原子文件复制）
+- `ade-delivery.json` → `delivery.json`（原子文件复制）
+- `ade-bots/` → `bots/`（经 `.bots.migrating` 暂存后重命名；指向原 `ade-bots/` 路径的符号链接会重写到 `bots/` 下）
+
+迁移不会覆盖目标位置已有的文件或目录，也不会删除旧版 `winc/ade-*` 数据以便回退。`winc-aded.json` 不会迁移；CLI 发现逻辑优先读取 `krabo-ipc.json`，缺失时兼容回退至旧版 `winc-aded.json`。Windows 便携版保持自包含在 `<exe_dir>\data\` 内，`krabo_state_dir()` 与旧目录相同，启动时会在 `data\` 内就地执行相同的非破坏性复制。
 
 > [!IMPORTANT]
 > 升级时请严格遵循以下步骤：
@@ -144,7 +161,7 @@ Krabo 状态目录内关键文件：`krabo-state.json`（schema v1）、`deliver
 > 2. **关闭旧实例**：完全退出正在运行的 `Krabo`、旧版 `winc-ade` 以及任何独立的 `winc-aded` 守护进程。
 > 3. **让启动迁移完成**：替换应用包或可执行文件后启动新版 `krabo`，旧版 `winc/ade-*` 数据会自动复制到新目录——验证完成前请勿删除旧目录。
 > 4. **禁止双开**：请勿同时运行旧版 `winc-ade` 与新版 `krabo`（或多个版本实例），以免造成状态覆盖或 IPC 发现文件冲突。
-> 5. **可回退**：保留旧版程序与升级前备份。由于迁移是非破坏性的，如需回退只需完全退出新版 `krabo`，恢复旧版程序（必要时恢复备份目录）并重新启动即可。
+> 5. **可回退**：保留旧版程序与升级前备份。由于迁移不会删除或修改旧版 `winc/ade-*` 数据，如需回退只需完全退出新版 `krabo`，恢复旧版程序并重新启动即可。请注意，升级后在新版中产生的修改写入 `krabo/`（便携版为新文件名及 `bots/`），不会回写到旧版 `ade-*` 文件；如需回到某一历史状态，再从备份恢复。
 
 ## 从源代码构建
 
@@ -226,7 +243,7 @@ Windows 便携版在可执行文件（`krabo.exe` / `winc.exe`）同级存在 `d
 | Git | 多仓库与工作树支持、并排差异（词级高亮）、在一个标签页中查看全部未提交的更改、暂存区或勾选提交、按块暂存、推送、含分支树与工作区对比的提交图、逐行追溯 |
 | 项目 | 文件树、快速打开、遵循 `.gitignore` 与 `files.exclude` 的项目搜索，可在侧栏或对话框中使用，结果以列表或树形显示 |
 | 终端 | 内置终端，支持拆分窗格、标签页组、独立浅/深色主题，自动加载项目内的 Python 虚拟环境；在 `.winc/run.json` 中保存运行配置，或在终端中直接运行当前的 Python、shell 脚本 |
-| 远程 | SSH 远程：在 Linux、macOS 和 Windows 主机的目录中编辑、搜索、格式化、使用 Git 和终端；Windows 上可打开 WSL 发行版中的目录 |
+| 远程 | SSH 远程：在 Linux、macOS 和 Windows 主机的目录中编辑、搜索、格式化、使用 Git 和终端；Windows 上可打开 WSL 发行版中的目录（`Krabo-v0.6.0-macos-arm64.dmg` 不含 SSH 远端服务 `winc-server`） |
 | 插件 | 可扩展插件系统，支持自定义命令、主题、语言和语言服务器 |
 | 界面 | 多套内置浅色和深色主题，支持用 JSON 文件自定义主题，完整的英文、简体中文和繁体中文界面 |
 | 模块 | Git、终端、SSH 远程、LSP 和插件均可单独关闭；首次启动时在开始页设置外观、主题、语言和模块 |
