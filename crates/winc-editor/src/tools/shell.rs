@@ -55,6 +55,18 @@ impl Default for Shell {
     }
 }
 
+/// 需要透传给外部 Agent / 额度探测子进程的代理环境变量名。
+const PROXY_ENV_KEYS: [&str; 8] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+];
+
 impl Shell {
     /// 使用给定的环境变量创建，不运行登录 shell（测试用）。
     pub fn with_vars(vars: Vec<(OsString, OsString)>) -> Self {
@@ -178,6 +190,23 @@ impl Shell {
     pub fn path_now(&self) -> Option<OsString> {
         let vars = self.0.fixed.clone().or_else(|| self.current())?;
         path_value(&vars, cfg!(windows)).map(OsStr::to_os_string)
+    }
+
+    /// 返回取到的环境中的代理变量（`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`
+    /// 及其小写形式），不等待：尚未取到环境时返回 `None`。
+    pub fn proxy_vars_now(&self) -> Option<Vec<(OsString, OsString)>> {
+        let vars = self.0.fixed.clone().or_else(|| self.current())?;
+        Some(
+            vars.iter()
+                .filter(|(name, value)| {
+                    !value.is_empty()
+                        && name
+                            .to_str()
+                            .is_some_and(|key| PROXY_ENV_KEYS.contains(&key))
+                })
+                .cloned()
+                .collect(),
+        )
     }
 
     /// 重新列出 `PATH` 各目录的文件，返回清单是否有变化。

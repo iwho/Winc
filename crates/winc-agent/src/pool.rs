@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::codex::{
-    BATCH_INTERVAL, MAX_PENDING, PathResolver, ProcessGuard, Shutdown, init_wire_client,
+    BATCH_INTERVAL, EnvResolver, MAX_PENDING, ProcessGuard, Shutdown, init_wire_client,
     spawn_wire_backend,
 };
 use crate::{
@@ -113,7 +113,7 @@ pub(crate) fn connect_pooled(
     backend: Backend,
     root: PathBuf,
     executable: Option<PathBuf>,
-    resolve_path: Option<PathResolver>,
+    resolve_env: Option<EnvResolver>,
     skip_permissions: bool,
     wake: impl Fn() + Send + 'static,
 ) -> io::Result<Box<dyn AgentProvider>> {
@@ -148,7 +148,7 @@ pub(crate) fn connect_pooled(
                         key,
                         root.clone(),
                         executable,
-                        resolve_path,
+                        resolve_env,
                         skip_permissions,
                         attach,
                     )?
@@ -160,7 +160,7 @@ pub(crate) fn connect_pooled(
                 key,
                 root.clone(),
                 executable,
-                resolve_path,
+                resolve_env,
                 skip_permissions,
                 attach,
             )?
@@ -183,7 +183,7 @@ fn spawn_pool_entry(
     key: PoolKey,
     initial_root: PathBuf,
     executable: Option<PathBuf>,
-    resolve_path: Option<PathResolver>,
+    resolve_env: Option<EnvResolver>,
     skip_permissions: bool,
     initial_attach: SharedMsg,
 ) -> io::Result<SyncSender<SharedMsg>> {
@@ -202,7 +202,7 @@ fn spawn_pool_entry(
                 generation,
                 initial_root,
                 executable,
-                resolve_path,
+                resolve_env,
                 skip_permissions,
                 inbox_rx,
                 wire_inbox,
@@ -225,7 +225,7 @@ fn run_pool_supervisor(
     generation: u64,
     initial_root: PathBuf,
     executable: Option<PathBuf>,
-    resolve_path: Option<PathResolver>,
+    resolve_env: Option<EnvResolver>,
     skip_permissions: bool,
     inbox: Receiver<SharedMsg>,
     wire_inbox: SyncSender<SharedMsg>,
@@ -274,7 +274,7 @@ fn run_pool_supervisor(
         &initial_root,
         false,
         executable,
-        resolve_path,
+        resolve_env,
         skip_permissions,
         &shutdown,
         move |wire_msg| {

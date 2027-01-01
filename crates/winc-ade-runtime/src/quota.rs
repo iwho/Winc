@@ -5,21 +5,106 @@
 //! parses `command.data.groups[].buckets[]` with `winc_config::Json`, and
 //! ignores sentinel timestamps at/before epoch 2000-01-01.
 
+use std::ffi::OsStr;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use winc_agent::Backend;
 use winc_config::Json;
+use winc_editor::shell::Shell;
 
 /// Maximum UTF-8 bytes read from `agy -p "/usage"` stdout.
 const MAX_AGY_OUTPUT_BYTES: usize = 256 * 1024;
-/// Probe timeout for `agy -p "/usage"`.
-const AGY_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Probe timeout for `agy -p "/usage"` (leaves headroom above real ~16s runs).
+const AGY_PROBE_TIMEOUT: Duration = Duration::from_secs(35);
 /// Unix timestamp for `2000-01-01T00:00:00Z`; earlier values (like `1970-01-01`) mean unset.
 const MIN_VALID_RESET_EPOCH: u64 = 946_684_800;
+
+fn quota_shell() -> &'static Shell {
+    static SHELL: OnceLock<Shell> = OnceLock::new();
+    SHELL.get_or_init(|| {
+        let shell = Shell::default();
+        shell.resolve();
+        shell
+    })
+}
+
+fn extra_probe_bin_dirs(program: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(parent) = program.and_then(Path::parent)
+        && parent.is_absolute()
+    {
+        dirs.push(parent.to_path_buf());
+    }
+    if let Some(home) = std::env::home_dir()
+        && home.is_absolute()
+    {
+        dirs.push(home.join(".local").join("bin"));
+        dirs.push(home.join(".cargo").join("bin"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+    }
+    dirs
+}
+
+fn resolve_probe_program(name: &str, executable: Option<&Path>, shell: &Shell) -> PathBuf {
+    if let Some(path) = executable {
+        return path.to_path_buf();
+    }
+    if let Some(found) = shell.find(name) {
+        return found;
+    }
+    if name == "codex"
+        && let Some(found) = winc_agent::Backend::resolve_codex_executable(None)
+    {
+        return found;
+    }
+    let extensions: &[&str] = if cfg!(windows) {
+        &[".exe", ".cmd", ""]
+    } else {
+        &[""]
+    };
+    for dir in extra_probe_bin_dirs(None) {
+        for ext in extensions {
+            let candidate = dir.join(format!("{name}{ext}"));
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from(name)
+}
+
+fn merge_probe_path(base: Option<&OsStr>, program: &Path) -> Option<std::ffi::OsString> {
+    let mut dirs: Vec<PathBuf> = base
+        .map(std::env::split_paths)
+        .into_iter()
+        .flatten()
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    for dir in extra_probe_bin_dirs(Some(program)) {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    std::env::join_paths(dirs).ok()
+}
+
+fn build_probe_command(program: &Path, shell: &Shell) -> Command {
+    let mut cmd = shell.command(program);
+    let base_path = shell.path_now().or_else(|| std::env::var_os("PATH"));
+    if let Some(merged) = merge_probe_path(base_path.as_deref(), program) {
+        cmd.env("PATH", merged);
+    }
+    cmd
+}
 
 /// One quota window belonging to a model group or backend.
 #[derive(Debug, Clone, PartialEq)]
@@ -136,23 +221,22 @@ pub fn parse_agy_usage_json(raw: &str, now: u64) -> Result<AgentQuotaSnapshot, S
     })
 }
 
-/// Runs `agy -p "/usage" --output-format json --print-timeout 20s` without a terminal window.
+/// Runs `agy -p "/usage" --output-format json --print-timeout 30s` without a terminal window.
 ///
 /// # Errors
 ///
 /// Returns a short error message when `agy` is missing, times out, or emits invalid JSON.
 pub fn probe_agy_quota(executable: Option<&Path>) -> Result<AgentQuotaSnapshot, String> {
-    let program = executable
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| std::path::PathBuf::from("agy"));
-    let mut cmd = Command::new(program);
+    let shell = quota_shell();
+    let program = resolve_probe_program("agy", executable, shell);
+    let mut cmd = build_probe_command(&program, shell);
     cmd.args([
         "-p",
         "/usage",
         "--output-format",
         "json",
         "--print-timeout",
-        "20s",
+        "30s",
     ])
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
@@ -201,7 +285,7 @@ pub fn probe_agy_quota(executable: Option<&Path>) -> Result<AgentQuotaSnapshot, 
 }
 
 /// Probe timeout for `codex app-server` `account/rateLimits/read`.
-const CODEX_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const CODEX_PROBE_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// Parses a JSON-RPC `account/rateLimits/read` response (or raw result object) into an
 /// [`AgentQuotaSnapshot`] for [`Backend::Codex`].
@@ -295,11 +379,9 @@ pub fn parse_codex_rate_limits_json(raw: &str, now: u64) -> Result<AgentQuotaSna
 pub fn probe_codex_quota(executable: Option<&Path>) -> Result<AgentQuotaSnapshot, String> {
     use std::io::{BufRead, BufReader, Write};
 
-    let program = executable
-        .map(Path::to_path_buf)
-        .or_else(|| winc_agent::Backend::resolve_codex_executable(None))
-        .unwrap_or_else(|| std::path::PathBuf::from("codex"));
-    let mut cmd = Command::new(program);
+    let shell = quota_shell();
+    let program = resolve_probe_program("codex", executable, shell);
+    let mut cmd = build_probe_command(&program, shell);
     cmd.arg("app-server")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -895,5 +977,47 @@ mod tests {
             exhausted_retry_at(&snap, None, now),
             Some("恢复时间未知".to_owned())
         );
+    }
+
+    #[test]
+    fn build_probe_command_forwards_proxy_vars_and_merges_program_dir() {
+        use std::ffi::OsString;
+        let shell = Shell::with_vars(vec![
+            (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+            (
+                OsString::from("HTTP_PROXY"),
+                OsString::from("http://127.0.0.1:18080"),
+            ),
+            (
+                OsString::from("HTTPS_PROXY"),
+                OsString::from("http://127.0.0.1:18080"),
+            ),
+            (
+                OsString::from("NO_PROXY"),
+                OsString::from("localhost,127.0.0.1"),
+            ),
+        ]);
+        let program = Path::new("/opt/homebrew/bin/codex");
+        let cmd = build_probe_command(program, &shell);
+        let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
+        assert!(envs.contains(&(
+            OsStr::new("HTTP_PROXY"),
+            Some(OsStr::new("http://127.0.0.1:18080"))
+        )));
+        assert!(envs.contains(&(
+            OsStr::new("HTTPS_PROXY"),
+            Some(OsStr::new("http://127.0.0.1:18080"))
+        )));
+        assert!(envs.contains(&(
+            OsStr::new("NO_PROXY"),
+            Some(OsStr::new("localhost,127.0.0.1"))
+        )));
+        let path = envs
+            .into_iter()
+            .find_map(|(k, v)| (k == OsStr::new("PATH")).then_some(v).flatten())
+            .expect("PATH must be set");
+        let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
+        assert!(dirs.contains(&PathBuf::from("/opt/homebrew/bin")));
+        assert!(dirs.contains(&PathBuf::from("/usr/bin")));
     }
 }

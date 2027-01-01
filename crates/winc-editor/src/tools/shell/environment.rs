@@ -154,12 +154,13 @@ fn account_shell() -> Option<OsString> {
 
 /// 返回回退用的环境：继承来的环境，并在 `PATH` 之后补上存在且尚未包含的常见安装目录。
 ///
-/// 补充的目录为 `/opt/homebrew/bin`、`/usr/local/bin`、`$HOME/.cargo/bin` 和 `$HOME/go/bin`。
+/// 补充的目录为 `/opt/homebrew/bin`、`/usr/local/bin`、`$HOME/.local/bin`、`$HOME/.cargo/bin` 和 `$HOME/go/bin`。
 fn fallback() -> Vars {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let extra = [
         Some(PathBuf::from("/opt/homebrew/bin")),
         Some(PathBuf::from("/usr/local/bin")),
+        home.as_ref().map(|h| h.join(".local/bin")),
         home.as_ref().map(|h| h.join(".cargo/bin")),
         home.as_ref().map(|h| h.join("go/bin")),
     ];
