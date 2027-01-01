@@ -8,12 +8,13 @@
 //!
 //! 打开的目录和各个附加的目录各有自己的配置，依次列出；配置的工作目录相对于所属的目录。
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 
 use winc_config::{
-    ConfigProblem, RunConfig, affects_detected_configs, create_run_configs, detected_run_configs,
-    load_run_configs, run_configs_path,
+    ConfigProblem, RunConfig, RunPlanError, affects_detected_configs, create_run_configs,
+    detected_run_configs, load_run_configs, resolve_run_plan, run_configs_path,
 };
 use winc_i18n::t;
 use winc_pty::protocol::ToHelper;
@@ -25,13 +26,18 @@ use crate::app::debug::DebugEntry;
 use crate::app::input::context_menu::menu_below;
 use crate::app::input::context_menu::{MenuButton, MenuTarget};
 use crate::app::lifecycle::alert::AlertButton;
+use crate::app::plugins::native_debugger;
 use crate::app::{App, UserEvent};
 
+mod env;
 mod plugin;
 
+pub(super) use code_plugin::EnvWait;
+pub(in crate::app) use code_plugin::PluginTerminal;
+use env::{set_env, share_with_wsl};
 #[cfg(all(test, unix))]
 pub(in crate::app) use plugin::run_background;
-pub(in crate::app) use plugin::{PluginCommandContext, background_process};
+pub(in crate::app) use plugin::{Halt, PluginCommandContext, background_process};
 
 /// 传给辅助进程的环境变量，每项是（键，值）。
 type Env = Vec<(Vec<u8>, Vec<u8>)>;
@@ -56,17 +62,48 @@ pub(crate) struct RunEntry {
     pub config: RunConfig,
     /// 配置是从项目文件识别出来的，不是写在配置文件里的。
     pub detected: bool,
-    /// 安装任务在内置服务器表中的下标，与同名项目命令区分。
-    pub install: Option<u8>,
+    /// 安装任务所安装的语言服务器，与同名项目命令区分。
+    pub install: Option<Arc<winc_config::plugin::Server>>,
     /// 插件命令的完整标识，项目配置没有该标识。
     pub plugin: Option<Box<crate::app::plugins::PluginCommand>>,
+    /// 插件编译或监视的 LaTeX 主文件，命令展开后仍按文件区分不同预览。
+    pub(in crate::app) latex_root: Option<Arc<Path>>,
     /// 由调试模块启动，与同名的项目配置区分。
     pub debug: bool,
+    /// 由代码插件经 `winc/openTerminal` 打开，不是任何运行配置，也不能再次运行。
+    pub code: bool,
+    /// 插件创建终端时指定的图标，程序退出后与输出一同保留。
+    pub(in crate::app) icon: Option<crate::app::plugins::sidebar_pages::PageTabSymbol>,
+    /// 由代码插件管理的终端，值为插件的标识，见 `terminal/managed.rs`。
+    pub managed: Option<String>,
+    /// 本次运行确认的环境文件快照。交给终端后不随标签保留。
+    pub(in crate::app) file_env: Option<Arc<env::FileEnv>>,
 }
 
 impl RunEntry {
+    pub(in crate::app) fn new(folder: PathBuf, config: RunConfig) -> Self {
+        Self {
+            folder,
+            config,
+            detected: false,
+            install: None,
+            plugin: None,
+            latex_root: None,
+            debug: false,
+            code: false,
+            icon: None,
+            managed: None,
+            file_env: None,
+        }
+    }
+
     /// 展开配置后使用的工作目录。
     pub(in crate::app) fn working_directory(&self) -> PathBuf {
+        if self.plugin.is_none()
+            && let Some(dir) = remote::working_directory(&self.config, &self.folder)
+        {
+            return dir;
+        }
         run_working_directory(&self.config, &self.folder)
     }
 
@@ -75,17 +112,62 @@ impl RunEntry {
         self.install.is_none()
             && self.plugin.is_none()
             && !self.debug
+            && !self.code
             && self.folder == folder
             && self.config.name == name
     }
 
     /// 是否与 `entry` 是同一个项目配置，或同一个由调试模块启动的命令。
     fn matches(&self, entry: &Self) -> bool {
+        if self.code || entry.code || entry.install.is_some() || entry.plugin.is_some() {
+            return false;
+        }
         if self.debug && entry.debug {
             return self.folder == entry.folder && self.config.name == entry.config.name;
         }
         !entry.debug && self.same(&entry.folder, &entry.config.name)
     }
+}
+
+/// 正在执行的复合任务计划：阶段之间按顺序等待，同阶段内的任务并行启动。
+struct CompoundRun {
+    folder: PathBuf,
+    name: String,
+    pending_stages: VecDeque<Vec<RunEntry>>,
+    active: Vec<RunEntry>,
+    failed: bool,
+}
+
+impl CompoundRun {
+    /// 记录正在运行的任务以便停止和接续，文件值只交给启动请求。
+    fn active_entries(stage: &[RunEntry]) -> Vec<RunEntry> {
+        stage
+            .iter()
+            .map(|entry| RunEntry {
+                file_env: None,
+                ..entry.clone()
+            })
+            .collect()
+    }
+
+    fn is_for(&self, entry: &RunEntry) -> bool {
+        self.folder == entry.folder && self.name == entry.config.name
+    }
+}
+
+/// 纯组合配置没有自己的执行阶段；其他配置各自在所属阶段核验，包含本次环境文件的内容。
+fn plan_approvals(entry: &RunEntry, stages: &[Vec<RunEntry>]) -> Vec<(PathBuf, String)> {
+    std::iter::once(entry)
+        .filter(|root| root.config.command.is_empty())
+        .chain(stages.iter().flatten())
+        .map(|sub| {
+            let approval = sub
+                .file_env
+                .as_ref()
+                .map_or_else(|| sub.config.approval(), |file| file.approval.clone());
+            (trust_key(&sub.folder, &sub.config), approval)
+        })
+        .collect()
 }
 
 /// 窗口中各目录的运行配置。
@@ -96,11 +178,15 @@ pub(crate) struct RunConfigs {
     pub selected: Option<(PathBuf, String)>,
     /// 上一次同步运行配置时的活动终端标签 ID，只在切换到不同标签时跟随同步。
     synced_tab: Option<u16>,
+    /// 当前正在推进的复合任务（若有）。
+    compound: Option<CompoundRun>,
     /// 向后台发出过几次读取；只采用最后一次的结果。
     loads: u64,
+    /// 运行时锁定按钮所指的配置。配置和环境文件共用同一轮后台读取，只接受最后一次请求。
+    requested: Option<RunTarget>,
     /// 后台读好的配置的通道：发送端交给工作线程，接收端由界面线程轮询。
     results: (mpsc::Sender<Loaded>, mpsc::Receiver<Loaded>),
-    /// 等配置读好后在界面线程上继续做的事（运行、打开菜单）。
+    /// 等配置读好后在界面线程上继续做的事（例如打开菜单）。
     after: Vec<AfterLoad>,
 }
 
@@ -110,7 +196,9 @@ impl Default for RunConfigs {
             list: Vec::new(),
             selected: None,
             synced_tab: None,
+            compound: None,
             loads: 0,
+            requested: None,
             results: mpsc::channel(),
             after: Vec::new(),
         }
@@ -129,17 +217,96 @@ struct Loaded {
     debug: Vec<DebugEntry>,
     /// 遇到的问题，每项是一条完整的提示。
     problems: Vec<ConfigProblem>,
+    /// 仅在用户要求运行时准备。普通刷新不会读取环境文件。
+    plan: Option<Result<RunPlan, String>>,
     /// 读取之前新建了哪个目录的配置文件，以及结果（是否新建）：见 [`App::edit_run_configs`]。
     created: Option<(PathBuf, std::io::Result<bool>)>,
+}
+
+type RunPlan = (RunEntry, Vec<Vec<RunEntry>>);
+
+#[derive(Clone)]
+enum RunTarget {
+    /// 还没有读到配置时按下运行，先恢复上次的选择。
+    Initial(Option<(PathBuf, String)>),
+    /// 锁定目录、名称和来源，配置删除后不改跑首项或同名的自动识别命令。
+    Named(PathBuf, String, bool),
+}
+
+impl RunTarget {
+    fn prepare(self, list: &[RunEntry]) -> Option<Result<RunPlan, String>> {
+        let entry = match self {
+            Self::Initial(selected) => current_entry(list, selected.as_ref())?,
+            Self::Named(folder, name, detected) => {
+                let Some(entry) = list
+                    .iter()
+                    .find(|e| e.detected == detected && e.same(&folder, &name))
+                else {
+                    return Some(Err(t!("terminal-run-config-gone", name = name)));
+                };
+                entry
+            }
+        };
+        Some(entry.prepare_plan(list))
+    }
+}
+
+impl RunEntry {
+    /// 在启动第一个依赖之前读取并检查所有阶段的环境文件，后续阶段沿用确认时的快照。
+    fn prepare_plan(&self, list: &[RunEntry]) -> Result<RunPlan, String> {
+        let configs;
+        let stages = if self.config.depends_on.is_empty() {
+            vec![vec![&self.config]]
+        } else {
+            configs = list
+                .iter()
+                .filter(|e| e.folder == self.folder)
+                .map(|e| e.config.clone())
+                .collect::<Vec<_>>();
+            resolve_run_plan(&configs, &self.config.name).map_err(|error| match error {
+                RunPlanError::Missing(name) => t!("config-run-unknown-dependency", name = name),
+                RunPlanError::Cycle(cycle) => {
+                    t!("config-run-dependency-cycle", cycle = cycle.join(" -> "))
+                }
+            })?
+        };
+        let mut ready = Vec::with_capacity(stages.len());
+        for stage in stages {
+            let mut tasks = Vec::with_capacity(stage.len());
+            for config in stage {
+                let mut task = RunEntry {
+                    detected: self.detected,
+                    ..Self::new(self.folder.clone(), config.clone())
+                };
+                if let Some(path) = &config.env_file {
+                    task.file_env = Some(Arc::new(env::FileEnv::load(&task, path)?));
+                }
+                tasks.push(task);
+            }
+            ready.push(tasks);
+        }
+        Ok((self.clone(), ready))
+    }
+}
+
+fn current_entry<'a>(
+    list: &'a [RunEntry],
+    selected: Option<&(PathBuf, String)>,
+) -> Option<&'a RunEntry> {
+    selected
+        .and_then(|(folder, name)| list.iter().find(|e| e.same(folder, name)))
+        .or_else(|| list.first())
 }
 
 impl RunConfigs {
     /// 当前选中的配置。
     pub fn current(&self) -> Option<&RunEntry> {
-        let selected = self.selected.as_ref();
-        let chosen =
-            selected.and_then(|(folder, name)| self.list.iter().find(|e| e.same(folder, name)));
-        chosen.or_else(|| self.list.first())
+        current_entry(&self.list, self.selected.as_ref())
+    }
+
+    /// 是否存在来自 `.winc/run.json` 的显式运行配置（非自动识别）。
+    pub fn has_explicit(&self) -> bool {
+        self.list.iter().any(|entry| !entry.detected)
     }
 
     /// 返回配置 `entry` 显示的名字：配置来自不止一个目录时前面加上目录名，以「 · 」隔开（与菜单
@@ -167,12 +334,8 @@ fn load_folders(folders: &[PathBuf]) -> (Vec<RunEntry>, Vec<DebugEntry>, Vec<Con
             list = detected_run_configs(folder);
         }
         entries.extend(list.into_iter().map(|config| RunEntry {
-            folder: folder.clone(),
-            config,
             detected,
-            install: None,
-            plugin: None,
-            debug: false,
+            ..RunEntry::new(folder.clone(), config)
         }));
         debug.extend(debugs.into_iter().map(|config| DebugEntry {
             folder: folder.clone(),
@@ -197,11 +360,24 @@ pub(super) struct RunStart {
     pub(super) label: String,
     /// 启动后替换的旧标签（编号）。
     pub(super) replaces: Option<u16>,
+    /// 事先为标签保留的编号，没有时启动时再分配。
+    pub(super) reserved: Option<u16>,
+    /// 事先为标签保留的单调实例号，没有时启动时再分配。
+    pub(super) instance: Option<u64>,
+    /// 新标签放在后面，不切换面板正在看的标签。
+    pub(super) quiet: bool,
+}
+
+impl RunStart {
+    /// 是否是保留句柄为 `handle` 的插件终端。
+    pub(super) fn matches_handle(&self, (tab, instance): (u16, u64)) -> bool {
+        self.reserved == Some(tab) && self.instance == Some(instance)
+    }
 }
 
 /// 运行命令行用的 shell 属于哪一类：决定启动参数和引号规则。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ShellKind {
+pub(super) enum ShellKind {
     Posix,
     /// fish：单引号内的 `\` 和 `'` 前要加 `\`。
     Fish,
@@ -214,7 +390,7 @@ enum ShellKind {
 }
 
 /// 按程序名判断 shell 的类别，不认识的按 POSIX shell 处理。
-fn shell_kind(program: &[u8]) -> ShellKind {
+pub(super) fn shell_kind(program: &[u8]) -> ShellKind {
     let program = String::from_utf8_lossy(program).to_ascii_lowercase();
     let name = program.rsplit(['/', '\\']).next().unwrap_or_default();
     match name.strip_suffix(".exe").unwrap_or(name) {
@@ -230,8 +406,9 @@ fn shell_kind(program: &[u8]) -> ShellKind {
 /// 给参数加上 `kind` 对应的 shell 的引号，使它按原样传给程序。
 ///
 /// PowerShell 中的参数一律写成单引号字符串：未加引号的 `,` 构成数组，`@` 开头是展开，`--%`
-/// 之后不再解析。以 `=` 开头的参数也加引号，zsh 会把未加引号的 `=name` 换成程序的路径。
-fn quote(arg: &str, kind: ShellKind) -> String {
+/// 之后不再解析。旧版本会改变的参数另有写法，见 [`powershell_native`]。以 `=` 开头的参数也加引号，
+/// zsh 会把未加引号的 `=name` 换成程序的路径。
+pub(super) fn quote(arg: &str, kind: ShellKind) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "-_./=:@%+,".contains(c);
     if kind != ShellKind::PowerShell
         && !arg.is_empty()
@@ -241,15 +418,22 @@ fn quote(arg: &str, kind: ShellKind) -> String {
         return arg.to_owned();
     }
     match kind {
-        ShellKind::Posix | ShellKind::Wsl => format!("'{}'", arg.replace('\'', r"'\''")),
+        ShellKind::Posix | ShellKind::Wsl => winc_pty::scripts::single_quoted(arg),
         ShellKind::Fish => format!("'{}'", fish_single(arg)),
         ShellKind::Nu => format!("\"{}\"", nu_double(arg)),
+        ShellKind::PowerShell
+            if arg.is_empty()
+                || arg.contains('"')
+                || arg.ends_with('\\') && arg.contains(char::is_whitespace) =>
+        {
+            powershell_native(arg)
+        }
         ShellKind::PowerShell => format!("'{}'", powershell_single(arg)),
         ShellKind::Cmd => format!("\"{}\"", msvcrt_quoted(arg)),
     }
 }
 
-/// 返回 cmd 双引号内表示 `text` 的写法。程序按 Microsoft C 运行库的规则拆分命令行：`"` 前的
+/// 返回命令行的双引号内表示 `text` 的写法。程序按 Microsoft C 运行库的规则拆分命令行：`"` 前的
 /// 一串 `\` 要加倍才表示自身，包括结尾的右引号之前的那一串。`"` 本身写成 `""`。
 fn msvcrt_quoted(text: &str) -> String {
     let mut quoted = String::with_capacity(text.len() + 2);
@@ -275,9 +459,21 @@ fn msvcrt_quoted(text: &str) -> String {
     quoted
 }
 
+/// 返回 PowerShell 中把参数 `arg` 原样传给程序的写法，用于旧版本会改变的参数。
+///
+/// PowerShell 7.3 起按原样传递参数，`$PSNativeCommandArgumentPassing` 为真。更早的版本丢弃空参数，
+/// 不转义 `"` 和含空白的参数结尾的 `\`，参数要先写成程序拆分命令行时的写法。由运行命令行的
+/// PowerShell 选择写法。Windows 上 7.3 起的版本对 `.cmd`、`.bat` 等文件和 `cmd` 等少数程序仍丢弃
+/// 空参数，不转义 `"`，这里不处理。
+fn powershell_native(arg: &str) -> String {
+    let plain = powershell_single(arg);
+    let escaped = powershell_single(&msvcrt_quoted(arg));
+    format!("$(if($PSNativeCommandArgumentPassing){{'{plain}'}}else{{'\"{escaped}\"'}})")
+}
+
 /// 返回 PowerShell 单引号内表示 `text` 的写法：PowerShell 把 `'` 与 U+2018 至 U+201B 都当作
 /// 单引号，各自重复一次。
-fn powershell_single(text: &str) -> String {
+pub(super) fn powershell_single(text: &str) -> String {
     let mut literal = String::with_capacity(text.len());
     for c in text.chars() {
         if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
@@ -299,13 +495,34 @@ fn nu_double(text: &str) -> String {
 }
 
 /// 拼出交给 shell 的命令行：命令加上加了引号的参数。
+///
+/// cmd 把未加引号的程序名中的 `/` 当作选项的开头，以 `./` 或 `../` 开头的程序名改用 `\`。
 fn command_line(config: &RunConfig, kind: ShellKind) -> String {
     let mut line = config.command.clone();
+    if kind == ShellKind::Cmd && (line.starts_with("./") || line.starts_with("../")) {
+        let end = line.find(char::is_whitespace).unwrap_or(line.len());
+        line.replace_range(..end, &line[..end].replace('/', "\\"));
+    }
+    let script = kind == ShellKind::PowerShell && names_powershell_script(&config.command);
     for arg in &config.args {
         line.push(' ');
-        line.push_str(&quote(arg, kind));
+        match script {
+            true => line.push_str(&format!("'{}'", powershell_single(arg))),
+            false => line.push_str(&quote(arg, kind)),
+        }
     }
     line
+}
+
+/// 命令 `command` 运行的是否是 `.ps1` 脚本。脚本在 PowerShell 内执行，参数不经命令行拆分，各版本都
+/// 按原样收到。
+fn names_powershell_script(command: &str) -> bool {
+    let command = command.trim_start_matches(|c: char| c == '&' || c.is_whitespace());
+    let program = match command.chars().next() {
+        Some(quote @ ('\'' | '"')) => command[1..].split(quote).next(),
+        _ => command.split_whitespace().next(),
+    };
+    program.is_some_and(|program| program.to_ascii_lowercase().ends_with(".ps1"))
 }
 
 /// 返回启动方式 `launch` 使用的 shell 的类别。
@@ -317,13 +534,43 @@ fn launch_kind(launch: &Launch, windows: bool) -> ShellKind {
     }
 }
 
+impl Launch {
+    /// 菜单中选择的 WSL 和从 UNC 目录启动的默认终端都显式指定发行版。
+    /// 只识别启动参数开头的发行版选项，避免把其他命令里的 `-d` 当作目标。
+    pub(super) fn local_wsl(&self, windows: bool) -> Option<&str> {
+        let [flag, name, ..] = self.args.as_slice() else {
+            return None;
+        };
+        if windows
+            && matches!(flag.as_slice(), b"-d" | b"--distribution")
+            && launch_kind(self, windows) == ShellKind::Wsl
+        {
+            return std::str::from_utf8(name).ok().filter(|s| !s.is_empty());
+        }
+        None
+    }
+}
+
+/// 命令行中显示的参数 `arg`：有换行或超过 200 个字符的是整段的脚本，显示为 `...`。
+fn shown_arg(arg: &str) -> String {
+    if arg.contains('\n') || arg.chars().nth(200).is_some() {
+        "...".to_owned()
+    } else {
+        arg.to_owned()
+    }
+}
+
 /// 返回写在输出之前的一行：淡色的命令行，工作目录不是打开的目录时写在后面。
 ///
 /// 这一行带 shell 集成的命令边界标记（OSC 133 `A`、`B`，行尾 `C`），与终端里输入的命令一样
 /// 成为一个命令块：滚动时命令行吸顶，程序退出后由辅助进程写入结束标记和退出码。配置来自项目
-/// 仓库，控制字符换成空格，不能借此改写终端的内容。
+/// 仓库，控制字符换成空格，不能借此改写终端的内容。整段的脚本不逐字写出，见 [`shown_arg`]。
 fn banner(config: &RunConfig, kind: ShellKind) -> Vec<u8> {
-    let mut line = format!("▶ {}", command_line(config, kind));
+    let shown = RunConfig {
+        args: config.args.iter().map(|arg| shown_arg(arg)).collect(),
+        ..config.clone()
+    };
+    let mut line = format!("▶ {}", command_line(&shown, kind));
     if let Some(cwd) = config.cwd.as_deref().filter(|cwd| *cwd != ".") {
         line.push_str(&format!("  ({cwd})"));
     }
@@ -376,7 +623,7 @@ fn run_launch_mode(
     let dir = os_bytes(dir.as_os_str());
     // 默认 shell 是本机的命令：目录在 WSL 发行版中时命令在发行版内运行。
     let shell = shell.filter(|_| default_shell_applies(&dir, windows));
-    let mut launch = launch(shell, dir, windows, Integration::Off);
+    let mut launch = launch(shell, dir, windows, Integration::Off, false);
     let kind = launch_kind(&launch, windows);
     let line = command_line(config, kind);
     let args: Vec<String> = match kind {
@@ -397,6 +644,7 @@ fn run_launch_mode(
             "/C".into(),
             format!("\"{line}\""),
         ],
+        ShellKind::Cmd if windows => vec!["/S".into(), "/C".into(), format!("\"{line}\"")],
         ShellKind::Cmd => vec!["/C".into(), line],
         ShellKind::Wsl => {
             let script = if terminal {
@@ -430,7 +678,8 @@ fn run_launch_mode(
         }
     };
     launch.args.extend(args.into_iter().map(String::into_bytes));
-    if plugin && windows && kind == ShellKind::Cmd {
+    // cmd 不识别 `\"`，命令行原样传递，不按参数的规则加引号。
+    if windows && kind == ShellKind::Cmd {
         let index = launch.args.len() - 1;
         launch
             .args
@@ -439,19 +688,16 @@ fn run_launch_mode(
     // cmd 默认先在当前目录中查找程序，插件命令的工作目录可能是项目或插件目录，只按 `PATH` 查找。
     if plugin && windows && kind == ShellKind::Cmd {
         let key = b"NoDefaultCurrentDirectoryInExePath";
-        env.retain(|(old, _)| !old.eq_ignore_ascii_case(key));
-        env.push((key.to_vec(), b"1".to_vec()));
+        set_env(&mut env, key.to_vec(), b"1".to_vec(), windows);
     }
     let forwarded = |key: &str| kind != ShellKind::Wsl || secrets.contains(&key);
     for (key, value) in config.env.iter().filter(|(key, _)| forwarded(key)) {
-        env.retain(|(old, _)| {
-            if windows {
-                !old.eq_ignore_ascii_case(key.as_bytes())
-            } else {
-                old != key.as_bytes()
-            }
-        });
-        env.push((key.clone().into_bytes(), value.clone().into_bytes()));
+        set_env(
+            &mut env,
+            key.as_bytes().to_vec(),
+            value.as_bytes().to_vec(),
+            windows,
+        );
     }
     if kind == ShellKind::Wsl && !secrets.is_empty() {
         share_with_wsl(&mut env, secrets);
@@ -459,26 +705,7 @@ fn run_launch_mode(
     (launch, env)
 }
 
-/// 在 `WSLENV` 中列出 `names`，使 `wsl.exe` 把这些变量传入发行版。`env` 中没有 `WSLENV` 时沿用
-/// 本进程的值。
-fn share_with_wsl(env: &mut Env, names: &[&str]) {
-    let at = (env.iter()).position(|(key, _)| key.eq_ignore_ascii_case(b"WSLENV"));
-    let mut list = match at {
-        Some(at) => env.remove(at).1,
-        None => std::env::var("WSLENV").unwrap_or_default().into_bytes(),
-    };
-    for name in names {
-        if !list.is_empty() {
-            list.push(b':');
-        }
-        list.extend_from_slice(name.as_bytes());
-        // `u`：只在从 Windows 进入发行版时传递。
-        list.extend_from_slice(b"/u");
-    }
-    env.push((b"WSLENV".to_vec(), list));
-}
-
-fn run_working_directory(config: &RunConfig, root: &Path) -> PathBuf {
+pub(in crate::app) fn run_working_directory(config: &RunConfig, root: &Path) -> PathBuf {
     config
         .cwd
         .as_ref()
@@ -524,17 +751,21 @@ impl App {
         let folders = self.run_folders();
         if folders.is_empty() && create.is_none() {
             self.debug.entries.clear();
+            self.run.requested = None;
             self.run_configs_loaded(Vec::new(), Vec::new());
             return;
         }
         let sender = self.run.results.0.clone();
+        let requested = self.run.requested.clone();
         self.spawn_then(UserEvent::RunConfigsLoaded, move || {
             let created = create.map(|folder| {
-                let result = create_run_configs(&folder);
+                let result = create_run_configs(&folder, native_debugger());
                 (folder, result)
             });
             let (list, debug, problems) = load_folders(&folders);
+            let plan = requested.and_then(|target| target.prepare(&list));
             let _ = sender.send(Loaded {
+                plan,
                 load,
                 folders,
                 list,
@@ -564,11 +795,19 @@ impl App {
             if loaded.load != self.run.loads {
                 continue;
             }
-            if self.run_folders() == loaded.folders {
-                self.debug.entries = loaded.debug;
-                self.run_configs_loaded(loaded.list, loaded.problems);
-            } else {
+            let requested = self.run.requested.take();
+            if self.run_folders() != loaded.folders {
                 self.run.after.clear();
+                continue;
+            }
+            self.debug.entries = loaded.debug;
+            self.run_configs_loaded(loaded.list, loaded.problems);
+            if requested.is_some() {
+                match loaded.plan {
+                    Some(Ok((entry, stages))) => self.confirm_run_plan(entry, stages),
+                    Some(Err(error)) => self.notify(NoticeKind::Error, error),
+                    None => self.edit_run_configs(),
+                }
             }
         }
     }
@@ -599,8 +838,11 @@ impl App {
             .zip(folder.or(root))
             .map(|(name, folder)| (folder, name));
         self.run.synced_tab = None;
+        self.run.requested = None;
+        self.run.compound = None;
         self.run.list.clear();
         self.debug.entries.clear();
+        self.debug.selected = None;
         self.run.after.clear();
         self.reload_run_configs();
     }
@@ -641,8 +883,8 @@ impl App {
         }
     }
 
-    /// 配置 `entry` 的标签中程序还在运行时返回（标签在第几栏，在那一栏中的下标）。
-    fn running_config(&self, entry: &RunEntry) -> Option<(usize, usize)> {
+    /// 配置 `entry` 的程序还在运行时返回（终端在第几栏，终端的编号），终端可以是拆分出的。
+    fn running_config(&self, entry: &RunEntry) -> Option<(usize, u16)> {
         if self.terminal.crashed {
             return None;
         }
@@ -650,33 +892,56 @@ impl App {
             tab.ended.is_none() && tab.run.as_ref().is_some_and(|run| run.matches(entry))
         };
         (0..self.terminal.group_count()).find_map(|at| {
-            let index = self.terminal.group_tabs(at).iter().position(running)?;
-            Some((at, index))
+            let mut panes = self.terminal.group_tabs(at).iter().flat_map(TermTab::panes);
+            Some((at, panes.find(|tab| running(tab))?.id))
         })
     }
 
     /// 当前选中的配置是否正在运行。
     pub(crate) fn run_config_running(&self) -> bool {
-        (self.run.current()).is_some_and(|entry| self.running_config(entry).is_some())
+        (self.run.current()).is_some_and(|entry| {
+            self.running_config(entry).is_some()
+                || self.run.compound.as_ref().is_some_and(|compound| {
+                    compound.is_for(entry)
+                        && compound
+                            .active
+                            .iter()
+                            .any(|sub| self.running_config(sub).is_some())
+                })
+        })
     }
 
     /// 运行当前选中的配置，已在运行时结束后重新运行；还没有配置时打开配置文件。
     pub(in crate::app) fn run_current_config(&mut self) {
-        self.reload_run_configs_then(Self::run_loaded_config);
+        let target = match self.run.current() {
+            Some(e) => RunTarget::Named(e.folder.clone(), e.config.name.clone(), e.detected),
+            None => RunTarget::Initial(self.run.selected.clone()),
+        };
+        self.run.requested = Some(target);
+        self.reload_run_configs();
     }
 
-    /// 运行刚读好的配置里当前选中的一个：第一次运行或内容变了时先询问。
-    fn run_loaded_config(&mut self) {
-        let Some(entry) = self.run.current().cloned() else {
-            self.edit_run_configs();
-            return;
-        };
-        let config = &entry.config;
-        let key = trust_key(&entry.folder, config);
-        let trusted = self.state.command_approved(&key, &config.approval());
-        // 没有窗口（测试）时无法询问，也不会有用户的操作触发运行。
-        if trusted || self.window.handle.is_none() {
+    /// 从旧终端重跑时，环境文件和依赖必须重新读取并核对授权。
+    pub(super) fn rerun_config(&mut self, entry: RunEntry) {
+        if entry.config.env_file.is_some() || !entry.config.depends_on.is_empty() {
+            self.run.requested = Some(RunTarget::Named(
+                entry.folder,
+                entry.config.name,
+                entry.detected,
+            ));
+            self.reload_run_configs();
+        } else if !entry.code {
+            // 代码插件打开的程序由插件自行重启。
             self.start_run(entry);
+        }
+    }
+
+    fn confirm_run_plan(&mut self, entry: RunEntry, stages: Vec<Vec<RunEntry>>) {
+        let all_trusted = plan_approvals(&entry, &stages)
+            .iter()
+            .all(|(key, approval)| self.state.command_approved(key, approval));
+        if all_trusted {
+            self.start_resolved_run(entry, stages);
             return;
         }
         let label = self.run.label(&entry);
@@ -686,38 +951,135 @@ impl App {
         } else {
             t!("terminal-run-confirm-detail").to_owned()
         };
-        let command = command_line(config, ShellKind::Posix);
-        detail.push_str("\n\n");
-        detail.push_str(&t!("terminal-run-confirm-command", command = command));
-        if let Some(cwd) = config.cwd.as_deref().filter(|cwd| *cwd != ".") {
-            detail.push('\n');
-            detail.push_str(&t!("terminal-run-confirm-cwd", cwd = cwd));
-        }
-        for (key, value) in &config.env {
-            detail.push('\n');
-            let variable = format!("{key}={value}");
-            detail.push_str(&t!("terminal-run-confirm-env", variable = variable));
+        for sub in stages.iter().flatten() {
+            let config = &sub.config;
+            let command = command_line(config, ShellKind::Posix);
+            detail.push_str("\n\n");
+            detail.push_str(&t!("terminal-run-confirm-command", command = command));
+            if let Some(cwd) = config.cwd.as_deref().filter(|cwd| *cwd != ".") {
+                detail.push('\n');
+                detail.push_str(&t!("terminal-run-confirm-cwd", cwd = cwd));
+            }
+            if let (Some(path), Some(file)) = (&config.env_file, &sub.file_env) {
+                detail.push('\n');
+                detail.push_str(&file.summary(path));
+            }
+            for (key, value) in &config.env {
+                detail.push('\n');
+                let variable = format!("{key}={value}");
+                detail.push_str(&t!("terminal-run-confirm-env", variable = variable));
+            }
         }
         // 运行不是破坏性操作，按钮用普通样式。
         let buttons = vec![
             AlertButton::new(t!("terminal-run-confirm-action")),
             AlertButton::cancel(t!("common-cancel")),
         ];
+        // 运行确认框列出的内容：等待确认期间配置文件可能已修改。
+        let plan = Box::new((entry, stages));
         self.show_alert(&message, &detail, buttons, None, move |index, _| {
-            (index == 0).then(|| UserEvent::RunApproved(Box::new(entry.clone())))
+            (index == 0).then(|| UserEvent::RunApproved(plan.clone()))
         });
     }
 
-    /// 确认框上同意运行 `entry`：记下来，内容不变时不再询问。
-    pub(crate) fn approved_run(&mut self, entry: RunEntry) {
-        let key = trust_key(&entry.folder, &entry.config);
-        let approval = entry.config.approval();
-        self.update_state(move |state| state.approve_command_only(&key, &approval));
-        self.start_run(entry);
+    /// 确认框上同意按 `stages` 运行 `entry`：记下来，内容不变时不再询问。
+    pub(crate) fn approved_run(&mut self, entry: RunEntry, stages: Vec<Vec<RunEntry>>) {
+        self.approve_run_commands(plan_approvals(&entry, &stages));
+        self.start_resolved_run(entry, stages);
     }
 
-    /// 启动 `entry`：还在运行时先停止，退出后再启动；已退出的标签被新标签替换。
+    fn approve_run_commands(&mut self, approvals: Vec<(PathBuf, String)>) {
+        self.update_state(move |state| {
+            for (key, approval) in approvals {
+                state.approve_command_only(&key, &approval);
+            }
+        });
+    }
+
+    /// 按已解析的阶段列表启动运行；单任务直接走 `start_run`，多阶段由 `CompoundRun` 接力推进。
+    fn start_resolved_run(&mut self, entry: RunEntry, stages: Vec<Vec<RunEntry>>) {
+        let mut pending: VecDeque<Vec<RunEntry>> = stages.into();
+        let Some(first) = pending.pop_front() else {
+            return;
+        };
+        if entry.config.depends_on.is_empty() && pending.is_empty() && first.len() == 1 {
+            if let Some(single) = first.into_iter().next() {
+                self.start_run(single);
+            }
+            return;
+        }
+        self.run.compound = Some(CompoundRun {
+            folder: entry.folder,
+            name: entry.config.name,
+            pending_stages: pending,
+            active: CompoundRun::active_entries(&first),
+            failed: false,
+        });
+        for sub in first {
+            self.start_run_as(sub, true);
+        }
+    }
+
+    /// 某个终端标签退出后推进当前复合任务：同阶段全部以 0 退出后启动下一阶段，失败或被停止则中止。
+    pub(super) fn advance_compound_run(&mut self, id: u16, code: i32) {
+        let Some((run, stopped)) = self
+            .terminal
+            .by_id(id)
+            .and_then(|tab| tab.run.clone().map(|run| (run, tab.stopped)))
+        else {
+            return;
+        };
+        self.finish_compound_step(&run, code != 0 || stopped);
+    }
+
+    /// 复合任务的当前阶段中 `run` 已结束，`failed` 为真时不再启动后面的阶段。
+    fn finish_compound_step(&mut self, run: &RunEntry, failed: bool) {
+        let next_stage = {
+            let Some(compound) = self.run.compound.as_mut() else {
+                return;
+            };
+            let Some(pos) = compound.active.iter().position(|item| item.matches(run)) else {
+                return;
+            };
+            compound.active.remove(pos);
+            if failed {
+                compound.failed = true;
+                compound.pending_stages.clear();
+            }
+            if !compound.active.is_empty() {
+                None
+            } else if !compound.failed {
+                if let Some(next) = compound.pending_stages.pop_front() {
+                    compound.active = CompoundRun::active_entries(&next);
+                    Some(next)
+                } else {
+                    self.run.compound = None;
+                    None
+                }
+            } else {
+                self.run.compound = None;
+                None
+            }
+        };
+        if let Some(stage) = next_stage {
+            for sub in stage {
+                self.start_run_as(sub, false);
+            }
+        }
+    }
+
+    /// 按用户的操作启动 `entry`，见 [`App::start_run_as`]。
     pub(in crate::app) fn start_run(&mut self, entry: RunEntry) {
+        // 复合任务等待的终端已经关闭时，单独启动的同一配置退出后不推进该任务。
+        if self.running_config(&entry).is_none() {
+            self.finish_compound_step(&entry, true);
+        }
+        self.start_run_as(entry, true);
+    }
+
+    /// 启动 `entry`：还在运行时先停止，退出后再启动；已退出的标签被新标签替换。`asked` 为假时
+    /// 不是用户刚刚要求的（停止之后重新启动、复合任务的下一阶段），不切换编辑区的标签。
+    pub(super) fn start_run_as(&mut self, mut entry: RunEntry, asked: bool) {
         if entry.install.is_some() && (!self.lsp_enabled() || !self.terminal_enabled()) {
             return;
         }
@@ -739,39 +1101,53 @@ impl App {
                 } else if let Some(plugin) = &entry.plugin {
                     run.plugin.as_ref().is_some_and(|old| old.id == plugin.id)
                         && run.folder == *folder
+                        && run.config.command == entry.config.command
+                        && run.config.args == entry.config.args
+                        && run.config.cwd == entry.config.cwd
                 } else {
                     run.matches(&entry)
                 }
             })
         };
-        let column = (0..self.terminal.group_count())
-            .find(|&at| self.terminal.group_tabs(at).iter().any(has));
-        if let Some(at) = column {
+        // 还在运行的优先于已退出的。
+        let find = |running: bool| {
+            (0..self.terminal.group_count()).find_map(|at| {
+                (self.terminal.group_tabs(at).iter().flat_map(TermTab::panes))
+                    .find(|pane| has(pane) && pane.ended.is_none() == running)
+                    .map(|pane| (at, pane.id, running))
+            })
+        };
+        let old = find(true).or_else(|| find(false));
+        if let Some((at, ..)) = old
+            && (asked || self.terminal.editor_at(at).is_none())
+        {
             self.focus_terminal_group(at);
         }
-        let t = &mut self.terminal;
-        let old = (t.tabs.iter().enumerate())
-            .find(|(_, tab)| has(tab))
-            .map(|(index, tab)| (index, tab.id, tab.ended.is_none()));
-        if let Some((index, id, true)) = old {
-            t.active = index;
+        if let Some((_, id, true)) = old {
+            if let Some(index) = self.terminal.index_of(id) {
+                self.activate_terminal_tab(index);
+            }
             if entry.install.is_some() {
-                self.reveal_run_panel();
+                self.reveal_run_panel(Some(id), asked);
                 return;
             }
-            t.tabs[index].rerun = true;
-            // 退出后按这一次的配置启动：配置文件在运行期间可能已修改。
-            t.tabs[index].run = Some(entry);
+            let t = &mut self.terminal;
+            if let Some(tab) = t.by_id(id) {
+                tab.rerun = true;
+                // 退出后按这一次的配置启动：配置文件在运行期间可能已修改。
+                tab.run = Some(entry);
+            }
             if let Some(client) = &t.client {
                 client.send(&ToHelper::Stop { tab: id });
             }
             self.drop_other_tab_state();
-            self.reveal_run_panel();
+            self.reveal_run_panel(Some(id), asked);
             return;
         }
         // 运行配置不经过交互式 shell 的集成脚本，不涉及 Python 环境的加载。
         let prompt = self.config.terminal_prompt != Some(false);
-        let mut env = environment(prompt, &super::python::TermPython::Found, false);
+        let base = winc_editor::shell::local_environment();
+        let mut env = environment(base, prompt, &super::python::TermPython::Found, false);
         let proxy_notice = if !winc_backend::is_remote(&entry.folder) {
             super::helper::apply_local_proxy(&mut env)
         } else {
@@ -793,7 +1169,7 @@ impl App {
             .and_then(|_| plugin::plugin_local_shell(&entry.folder, shell));
         let shell = plugin_shell.as_deref().or(shell);
         let secrets = (entry.plugin.as_deref()).map(crate::app::plugins::secrets::secret_env);
-        let (launch, env) = run_launch_mode(
+        let (launch, mut env) = run_launch_mode(
             config,
             &entry.folder,
             shell,
@@ -802,6 +1178,9 @@ impl App {
             true,
             secrets.as_deref(),
         );
+        if let Some(file) = entry.file_env.take() {
+            file.apply(&mut env, launch_kind(&launch, cfg!(windows)));
+        }
         let mut display;
         let shown = match &entry.plugin {
             Some(plugin)
@@ -821,23 +1200,42 @@ impl App {
         };
         let banner = banner(shown, kind.unwrap_or(launch_kind(&launch, cfg!(windows))));
         let label = self.run.label(&entry);
+        let replaces = old.map(|(_, id, _)| id);
+        self.preview.latex.plugin_run(&entry);
         self.terminal.run_queue.push(RunStart {
             entry,
             launch,
             env,
             banner,
             label,
-            replaces: old.map(|(_, id, _)| id),
+            replaces,
+            reserved: None,
+            instance: None,
+            quiet: false,
         });
-        self.reveal_run_panel();
+        self.reveal_run_panel(replaces, asked);
     }
 
-    /// 显示终端面板并启动辅助进程。焦点留在原处，不打断正在进行的编辑。
-    fn reveal_run_panel(&mut self) {
-        self.ensure_terminal_panel_group();
-        self.reveal_terminal_dock(super::Dock::Primary);
-        self.set_terminal_open(true);
-        self.hide_aux_tab(super::Dock::Primary);
+    /// 显示终端 `old` 所在的面板并启动辅助进程，`old` 不存在时显示默认面板，在编辑区中时切到它的
+    /// 标签，不动面板。`switch` 为假时编辑区的标签也不动。面板中的终端不取得焦点，不打断正在进行
+    /// 的编辑。
+    fn reveal_run_panel(&mut self, old: Option<u16>, switch: bool) {
+        let at = (old.and_then(|id| self.terminal.group_of(id)))
+            .unwrap_or_else(|| self.ensure_terminal_panel_group());
+        match self.terminal.editor_at(at) {
+            Some(document) if switch && !self.terminal.group_shown(at) => {
+                let focus = self.focus;
+                self.focus_editor_terminal_document(document);
+                self.set_focus(focus);
+            }
+            Some(_) => {}
+            None => {
+                let dock = self.terminal.group_dock(at);
+                self.reveal_terminal_dock(dock);
+                self.set_dock_open(dock, true);
+                self.hide_aux_tab(dock);
+            }
+        }
         if self.terminal.height <= 0.0 {
             self.terminal.height = super::DEFAULT_HEIGHT;
         }
@@ -856,17 +1254,31 @@ impl App {
 
     /// 停止配置 `entry`，没有运行时不做任何事。
     fn stop_config(&mut self, entry: &RunEntry) {
-        let Some((at, index)) = self.running_config(entry) else {
+        if let Some(compound) = self.run.compound.take() {
+            if compound.is_for(entry) {
+                for sub in &compound.active {
+                    self.stop_single_config(sub);
+                }
+                return;
+            }
+            self.run.compound = Some(compound);
+        }
+        self.stop_single_config(entry);
+    }
+
+    /// 停止单个运行配置对应的终端标签。
+    fn stop_single_config(&mut self, entry: &RunEntry) {
+        let Some((at, id)) = self.running_config(entry) else {
             return;
         };
         self.with_terminal_group(at, |app| {
             let t = &mut app.terminal;
-            t.tabs[index].rerun = false;
-            t.tabs[index].stopped = true;
+            if let Some(tab) = t.by_id(id) {
+                tab.rerun = false;
+                tab.stopped = true;
+            }
             if let Some(client) = &t.client {
-                client.send(&ToHelper::Stop {
-                    tab: t.tabs[index].id,
-                });
+                client.send(&ToHelper::Stop { tab: id });
             }
         });
     }
@@ -886,6 +1298,18 @@ impl App {
             RunButton::Start => self.run_current_config(),
             RunButton::Stop => self.stop_current_config(),
         }
+    }
+
+    /// 是否在终端标签栏右侧显示运行配置控件：仅当项目显式配置了非空 `.winc/run.json` 或任一运行配置
+    /// 正在运行时显示，否则收进右上角「⋯」菜单以保持标签栏简洁。
+    pub(crate) fn show_terminal_run_controls(&self) -> bool {
+        self.editor.root().is_some()
+            && (self.run.has_explicit()
+                || self
+                    .run
+                    .list
+                    .iter()
+                    .any(|e| self.running_config(e).is_some()))
     }
 
     /// 选中第 `index` 个配置。
@@ -922,6 +1346,7 @@ impl App {
         if run.install.is_some()
             || run.plugin.is_some()
             || run.debug
+            || run.code
             || !self
                 .run
                 .list
@@ -973,8 +1398,7 @@ impl App {
         }
     }
 
-    /// 保存了文档 `id`：是某个目录的运行配置文件时重新读取，并视为用户已经看过其中的命令，运行时
-    /// 不再询问。
+    /// 保存运行配置文件视为用户已看过其中的命令；引用的环境文件仍需在运行前确认。
     pub(in crate::app) fn run_file_saved(&mut self, id: winc_editor::DocumentId) {
         let doc = self.editor.document(id).and_then(|doc| doc.path.as_ref());
         let folder = (self.run_folders().into_iter())
@@ -984,17 +1408,13 @@ impl App {
         }
     }
 
-    /// 记下目录 `folder` 的配置文件中所有配置的内容，运行时不再询问。
+    /// 只批准内容完全写在运行配置中的命令。
     fn trust_run_configs(&mut self, folder: &Path) {
         let trusted: Vec<(PathBuf, String)> = (self.run.list.iter())
-            .filter(|entry| entry.folder == folder)
+            .filter(|entry| entry.folder == folder && entry.config.env_file.is_none())
             .map(|entry| (trust_key(folder, &entry.config), entry.config.approval()))
             .collect();
-        self.update_state(move |state| {
-            for (key, approval) in &trusted {
-                state.approve_command_only(key, approval);
-            }
-        });
+        self.approve_run_commands(trusted);
     }
 
     /// 配置 `entry` 的程序是否正在运行。
@@ -1009,8 +1429,20 @@ impl App {
     }
 
     /// 编号是 `id` 的运行配置标签的程序退出了：不在眼前时用标签上的小点提醒，失败时再提示一声。
-    pub(super) fn run_tab_exited(&mut self, id: u16, code: i32) {
+    pub(super) fn run_tab_exited(&mut self, id: u16, code: i32, signal: Option<u8>) {
         self.debug_build_exited(id, code);
+        let seen = self.terminal_pane_in_front(id);
+        let instance = self.terminal.by_id(id).map(|tab| {
+            // 代码插件自己接收退出通知，未读点仍和普通运行标签一样取实际退出码。
+            if !seen && !tab.stopped && tab.run.is_some() {
+                tab.unseen = Some(code != 0);
+            }
+            tab.instance
+        });
+        self.code_terminal_exited(id, instance, Some(code), signal);
+        if self.code_owns_terminal(id, instance) {
+            return;
+        }
         let ran = (code == 0)
             .then(|| self.terminal.by_id(id).filter(|tab| !tab.stopped))
             .flatten()
@@ -1019,22 +1451,19 @@ impl App {
         if let Some((command, folder)) = ran {
             self.plugin_command_installed(&command, Some(folder));
         }
-        let t = &mut self.terminal;
-        let seen = t.group_shown(t.group_at) && t.index_of(id) == Some(t.active);
-        let Some(tab) = t.by_id(id).filter(|tab| !tab.stopped) else {
+        let lsp = self.lsp_enabled();
+        let Some(tab) = self.terminal.by_id(id).filter(|tab| !tab.stopped) else {
             return;
         };
         let Some(run) = &tab.run else { return };
-        if !seen {
-            tab.unseen = Some(code != 0);
-        }
-        if let Some(index) = run.install {
-            if self.config.lsp_enabled != Some(true) {
+        self.preview.latex.plugin_run(run);
+        if let Some(server) = run.install.clone() {
+            if !lsp {
                 return;
             }
             if code == 0 {
                 let dir = run.folder.clone();
-                self.recheck_lsp_install(index, dir);
+                self.recheck_lsp_install(server, dir);
                 return;
             }
         } else if seen {
@@ -1049,36 +1478,18 @@ impl App {
         }
     }
 
-    /// 替换已退出的旧标签：新标签放回旧标签的位置，旧标签的终端随之关闭。
-    pub(super) fn retire_run_tabs(&mut self, replaced: Vec<(u16, u16)>) {
-        for (new, old) in replaced {
-            let t = &mut self.terminal;
-            let (Some(from), Some(to)) = (t.index_of(new), t.index_of(old)) else {
-                continue;
-            };
-            if let Some(client) = &t.client {
+    /// 关闭已被新终端换下的旧终端 `replaced`。
+    pub(super) fn retire_run_tabs(&mut self, replaced: Vec<u16>) {
+        for old in replaced {
+            if let Some(client) = &self.terminal.client {
                 client.send(&ToHelper::Close { tab: old });
             }
-            let tab = t.tabs.remove(from);
-            let to = if from < to { to - 1 } else { to };
-            t.tabs[to] = tab;
-            t.active = to;
             self.forget_terminal_tab(old);
         }
     }
 }
 
-#[cfg(test)]
-impl super::TerminalPanel {
-    /// 测试用：返回等待启动的运行配置列表。
-    pub(crate) fn queued_run_configs(&self) -> Vec<&winc_config::RunConfig> {
-        self.run_queue
-            .iter()
-            .map(|start| &start.entry.config)
-            .collect()
-    }
-}
-
+mod code_plugin;
 mod debug;
 mod remote;
 mod script;

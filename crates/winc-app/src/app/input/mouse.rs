@@ -3,6 +3,7 @@
 //! 绘制每帧把可点击的区域记入 `*_hits` 表（标签、文件树、编辑区、按钮等），鼠标事件按当前
 //! 焦点和这些表找到目标。拖动包括标签排序、文件树拖动、滚动条和文本选区。
 
+mod canvas;
 mod click;
 mod cursor;
 mod drag;
@@ -13,12 +14,24 @@ mod text_drag;
 
 use target::*;
 
+/// 保留按下时的坐标和动作，页面按钮还要核对文档、标识和地址。
+pub(in crate::app) struct DeferredPress {
+    pub(in crate::app) at: (f32, f32),
+    target: Target,
+    /// 页面按下时已改变选区，松开时的点击应带上同一组修饰键。
+    modifiers: ModifiersState,
+    page: Option<crate::app::plugins::page_input::PageHit>,
+    /// 按在页面的树形列表上时所按的项。
+    row: Option<crate::app::plugins::page_input::PageItem>,
+}
+
 use std::time::Instant;
 
 use winit::event::{MouseButton, MouseScrollDelta, TouchPhase};
+use winit::keyboard::ModifiersState;
 use winit::window::CursorIcon;
 
-use winc_core::{Lines, Selection, movement};
+use winc_core::{Lines, Selection};
 
 use crate::app::{
     App, Click, DOUBLE_CLICK, Drag, Focus, Hover, MenuCommand, TreeDrag, WindowControl,
@@ -46,11 +59,26 @@ impl App {
     /// 左键按在关闭按钮上、或中键按在标签上之后，松开时鼠标仍在同一个标签上才关闭该标签；
     /// 左键按在窗口按钮上之后，松开时鼠标仍在同一个按钮上才执行该按钮。
     pub(in crate::app) fn on_mouse_up(&mut self, button: MouseButton) {
+        if self.pointer.drag == Drag::PageCanvas {
+            return self.release_canvas(button);
+        }
         if button == MouseButton::Left && self.alert_mouse_up() {
             return;
         }
+        if button == MouseButton::Left && self.form_dialog_mouse_up() {
+            return;
+        }
+        if self.popup_mouse_up(button) {
+            return;
+        }
         if button == MouseButton::Left {
+            if let Drag::PageText { doc, code: None } = self.pointer.drag {
+                self.release_document(doc)
+            }
             self.release_button();
+            if let Drag::PageSlider { doc, rect, high } = self.pointer.drag {
+                self.drag_page_slider(doc, rect, high, true);
+            }
         }
         if matches!(self.pointer.drag, Drag::AgentPet(_)) {
             if button == MouseButton::Left {
@@ -112,13 +140,29 @@ impl App {
             let (x, y) = self.pointer.mouse;
             match self.aux_drop_at(tab, x, y).filter(|_| moving) {
                 Some((drop, _)) => self.drop_aux_tab(tab, drop),
-                // 没有拖动：按在文件树下方大纲的标题行上是展开或收起。
+                // 没有拖动：按在文件树下方大纲或上方「已打开的编辑器」的标题行上是展开或收起。
                 None if !moving && tab == crate::app::AuxTab::Outline && !self.outline_docked() => {
                     self.toggle_outline_section();
+                }
+                None if !moving
+                    && tab == crate::app::AuxTab::OpenEditors
+                    && !self.open_editors_docked() =>
+                {
+                    self.press_open_editors(crate::app::OpenEditorTarget::Header);
                 }
                 None => {}
             }
             self.request_redraw();
+        }
+        // 在日志详情中单击链接（未拖选文字）时打开链接。
+        if button == MouseButton::Left
+            && matches!(self.pointer.drag, Drag::LogText)
+            && self.git.log.text_sel.is_none_or(|(a, b)| a == b)
+            && let Some(url) = self
+                .log_link_at(self.pointer.mouse.0, self.pointer.mouse.1)
+                .map(str::to_owned)
+        {
+            self.open_link(&url);
         }
         // 拖动块时松开左键放下；松开其他按键时取消拖动，不改写原文。
         let was_block = matches!(self.pointer.drag, Drag::MarkdownBlock);
@@ -128,34 +172,37 @@ impl App {
             self.cancel_markdown_block_drag();
         }
         let was_scrollbar = matches!(self.pointer.drag, Drag::Scrollbar { .. });
-        let was_diff_split = matches!(self.pointer.drag, Drag::DiffSplit { .. });
+        let was_split = matches!(
+            self.pointer.drag,
+            Drag::DiffSplit { .. } | Drag::CallDivider { .. }
+        );
         let was_divider = matches!(
             self.pointer.drag,
             Drag::AgentDivider(_)
                 | Drag::Splitter { .. }
                 | Drag::TerminalDivider { .. }
+                | Drag::PluginPanelDivider { .. }
                 | Drag::GitPanelDivider { .. }
                 | Drag::SplitDivider { .. }
+                | Drag::MarkdownTocDivider { .. }
                 | Drag::PaneDivider { .. }
                 | Drag::TerminalSplit { .. }
                 | Drag::TerminalGroupSplit { .. }
                 | Drag::TerminalListEdge { .. }
                 | Drag::OutlineDivider { .. }
+                | Drag::OpenEditorsDivider { .. }
+                | Drag::SectionDivider { .. }
                 | Drag::CommitDrawerDivider { .. }
+                | Drag::LogCommitInfoDivider { .. }
         );
-        let persist_layout = matches!(
-            self.pointer.drag,
-            Drag::TerminalDivider { .. }
-                | Drag::TerminalListEdge { .. }
-                | Drag::OutlineDivider { .. }
-        );
+        if let Drag::LogCommitInfoDivider { start_height, .. } = self.pointer.drag
+            && let Some(h) = self.state.log_commit_info_height
+            && (h - start_height).abs() >= 0.5
+        {
+            self.update_state(move |s| s.log_commit_info_height = Some(h));
+        }
         if matches!(self.pointer.drag, Drag::TerminalDivider { .. }) {
             self.terminal_dragging(false);
-        }
-        if matches!(self.pointer.drag, Drag::Splitter { .. }) {
-            self.remember_panel_width();
-        }
-        if persist_layout {
             self.remember_session();
         }
         if matches!(self.pointer.drag, Drag::ImageResize) {
@@ -167,19 +214,25 @@ impl App {
         // 拖动文字时放下的位置按拖动状态计算，在结束拖动之前取得；文档在拖动期间改变时不放下。
         self.end_stale_text_drag();
         let (text_drag, dropped) = (self.pointer.drag, self.text_drop());
-        self.pointer.drag = Drag::None;
+        self.end_pointer_drag();
+        if button == MouseButton::Left
+            && let Drag::AltClick { origin, pos, shift } = text_drag
+        {
+            if shift {
+                self.select_columns(origin, None);
+            } else {
+                self.toggle_cursor(pos);
+            }
+        }
         if let Drag::MoveText { at, .. } = text_drag {
             self.release_text_drag(at, dropped);
         }
         // 拖动分隔条期间不重新断行（`sync_wrap`）；松开后重绘，重绘前的布局按最终宽度断行。
-        if was_divider {
+        // 松开分栏时去掉拖动高亮，松开表格选区时恢复完整文字卡片。
+        if was_divider || was_split || matches!(text_drag, Drag::Table { card: false, .. }) {
             self.request_redraw();
         }
-        // 松开连接带后重绘，去掉拖动时的强调色竖线。
-        if was_diff_split {
-            self.request_redraw();
-        }
-        if was_scrollbar || was_tab || was_block || was_diff_split {
+        if was_scrollbar || was_tab || was_block || was_split {
             self.refresh_pointer_hover();
         }
         self.update_cursor_icon();
@@ -190,17 +243,26 @@ impl App {
     /// 面板。滚轮先交给它们（见 [`App::scroll_target_at`]）。
     pub(in crate::app) fn covered_by_overlay(&self, x: f32, y: f32) -> bool {
         self.overlays.alert.is_some()
+            || self.overlays.project_icon_dialog.is_some()
+            || self.overlays.plugin_input.is_some()
             || self.popup().is_some()
             || self.overlays.form_dialog.is_some()
             || self.settings.open
-            || (self.overlays.picker.open && self.layout.picker.contains(x, y))
+            || self.over_picker(x, y)
     }
 
     /// 处理窗口的滚轮事件：按住主修饰键时调整字号（见 [`Self::wheel_zoom`]），否则滚动。
     ///
     /// 触控板的手势阶段 `phase` 用于区分两次手势：调整字号与滚动的方向都在手势开始时确定。
     pub(in crate::app) fn on_wheel_event(&mut self, delta: MouseScrollDelta, phase: TouchPhase) {
+        if self.plugins.is_some() {
+            self.page_interaction(None);
+        }
         let (continuous, fresh) = self.note_wheel_gesture(delta, phase);
+        // 按住修饰键转动滚轮不算单按修饰键。触控板的惯性事件在手指离开后仍会到达，不计入。
+        if !continuous {
+            self.input.taps = Default::default();
+        }
         let (x, y) = self.pointer.mouse;
         if !self.covered_by_overlay(x, y)
             && !self.overlays.picker.open
@@ -237,21 +299,28 @@ impl App {
         }
         if let Some(i) = tip {
             if scrollable && (!continuous || self.scroll.wheel.on_tip) {
-                self.lsp_tip_wheel(i, delta);
+                self.lsp_tip_wheel(i, delta, continuous);
             }
             return;
         }
-        // 诊断卡片和追溯卡片也接收滚轮，避免滚动下方的编辑区。
+        // 诊断卡片、追溯卡片和提交历史卡片也接收滚轮，避免滚动下方内容。
         if !covered
             && ((self.hits.lsp_diagnostic_card).is_some_and(|card| card.zone.contains(x, y))
-                || (self.hits.blame_card).is_some_and(|card| card.card.contains(x, y)))
+                || (self.hits.blame_card)
+                    .as_ref()
+                    .is_some_and(|card| card.card.contains(x, y))
+                || (self.hits.history_card)
+                    .as_ref()
+                    .is_some_and(|card| card.card.contains(x, y)))
         {
             return;
         }
         self.dismiss_hover_card();
         if self.git.log.refs_popover.is_some() && !covered {
             let dy = match delta {
-                MouseScrollDelta::LineDelta(_, lines) => lines * 3.0 * crate::app::PICKER_ROW,
+                MouseScrollDelta::LineDelta(_, lines) => {
+                    lines * 3.0 * crate::app::PICKER_ROW * self.wheel_sensitivity(continuous)
+                }
                 MouseScrollDelta::PixelDelta(p) => {
                     let scale =
                         (self.frame.renderer.as_ref()).map_or(1.0, |renderer| renderer.scale());
@@ -269,7 +338,7 @@ impl App {
         if search && !covered {
             let (dx, dy) = match delta {
                 MouseScrollDelta::LineDelta(cols, lines) => {
-                    let line = 3.0 * crate::app::PICKER_ROW;
+                    let line = 3.0 * crate::app::PICKER_ROW * self.wheel_sensitivity(continuous);
                     (cols * line, -lines * line)
                 }
                 MouseScrollDelta::PixelDelta(p) => {
@@ -288,7 +357,7 @@ impl App {
             return;
         }
         let wheel = move |app: &mut App| {
-            if !app.wheel_zoom(delta, fresh) {
+            if !app.wheel_canvas(delta, continuous, fresh) && !app.wheel_zoom(delta, fresh) {
                 app.scroll_by_wheel(delta, true);
             }
         };
@@ -298,6 +367,7 @@ impl App {
             self.with_pane(pane, wheel);
             self.refresh_pointer_hover();
             self.request_redraw();
+            self.pace_wheel_frame();
         } else if let Some(group) = self.terminal_group_at(x, y) {
             self.with_terminal_group(group, |app| {
                 if let Some(at) = app.terminal_pane_at(x, y) {
@@ -307,6 +377,7 @@ impl App {
                 }
             });
             self.request_redraw();
+            self.pace_wheel_frame();
         } else {
             wheel(self);
         }
@@ -324,7 +395,11 @@ impl App {
             && keys.control_key() != keys.super_key()
             && !keys.shift_key()
             && !keys.alt_key();
-        let zoomed = match self.target_at(self.pointer.mouse.0, self.pointer.mouse.1) {
+        let (x, y) = self.pointer.mouse;
+        // 全屏查看的图自行缩放，浮层下面的内容不缩放：都交给滚动处理。
+        let zoomed = match self.target_at(x, y) {
+            _ if self.on_diagram_view(x, y) || self.overlay_covers(x, y) => None,
+            _ if self.on_document_view(x, y) => Some(Zoomed::Document),
             Target::Editor if self.on_pdf_body() => Some(Zoomed::Pdf),
             Target::Picture => Some(Zoomed::Picture),
             Target::MarkdownText(_) => Some(Zoomed::Markdown),
@@ -389,9 +464,28 @@ impl App {
     }
 
     /// 处理双指捏合 `delta`（放大为正，相对变化）：交给鼠标所在的图、PDF、图片，或调整编辑区、
-    /// 终端、Markdown 预览的字号。
+    /// 终端、Markdown 预览的字号。被浮层遮住时不处理。
     pub(in crate::app) fn pinch(&mut self, delta: f32) {
         if self.diagram_view_pinch(delta) {
+            return;
+        }
+        let (x, y) = self.pointer.mouse;
+        if self.overlay_covers(x, y) {
+            return;
+        }
+        if let Some(pane) = self.background_pane_at(x, y) {
+            self.with_pane(pane, |app| app.pinch_in_pane(delta));
+            self.refresh_pointer_hover();
+            self.request_redraw();
+        } else {
+            self.pinch_in_pane(delta);
+        }
+    }
+
+    fn pinch_in_pane(&mut self, delta: f32) {
+        if self.plugins.is_some()
+            && (self.pinch_canvas(delta) || self.document_zoom(None, Some(delta)))
+        {
             return;
         }
         self.pdf_pinch(delta);
@@ -422,13 +516,14 @@ impl App {
         match zoomed {
             Zoomed::Pdf => drop(self.zoom_pdf(Some(up), Some(self.pointer.mouse))),
             Zoomed::Picture => drop(self.zoom_picture(Some(up), Some(self.pointer.mouse))),
+            Zoomed::Document => drop(self.document_zoom(None, Some(if up { 0.25 } else { -0.2 }))),
             Zoomed::Editor | Zoomed::Terminal | Zoomed::Markdown => {}
         }
         if zoomed == Zoomed::Markdown {
             self.settings_adjust(winc_layout::Setting::MarkdownSize, up);
             return;
         }
-        if matches!(zoomed, Zoomed::Pdf | Zoomed::Picture) {
+        if matches!(zoomed, Zoomed::Pdf | Zoomed::Picture | Zoomed::Document) {
             return;
         }
         // 调整字号会把光标滚入视野；这里保持编辑区顶部的行不变。
@@ -438,6 +533,18 @@ impl App {
             self.set_active_scroll(top);
             self.clamp_scroll();
         }
+    }
+
+    /// 同时结束指针和页面上的滑钮拖动。
+    pub(in crate::app) fn end_pointer_drag(&mut self) {
+        self.remember_dragged_size();
+        if let Drag::PageSlider { doc, .. } = self.pointer.drag
+            && let Some(page) = self.plugin_page_mut(doc)
+        {
+            page.controls.drag = None;
+        }
+        self.pointer.drag = Drag::None;
+        self.apply_due_panel_sizes();
     }
 }
 
@@ -449,4 +556,6 @@ enum Zoomed {
     Markdown,
     Pdf,
     Picture,
+    /// 插件页面中的文档视图。
+    Document,
 }

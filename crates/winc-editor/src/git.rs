@@ -14,6 +14,7 @@ mod branch;
 mod commit;
 mod contents;
 mod ignore_rules;
+mod operation;
 mod output;
 mod parse;
 mod pathspec;
@@ -28,15 +29,19 @@ pub use blame::{
 };
 pub use branch::BranchDeleted;
 pub use commit::RecentHistory;
-pub use contents::VersionContent;
+pub use contents::{SubmoduleCommits, VersionContent};
 pub use ignore_rules::{IgnoreFile, add_ignore_rule};
+pub use operation::Operation;
 pub use output::{on_output, output_since, output_snapshot, output_text};
 pub use pending::{FilePatch, PatchLimits, PendingPatch};
 pub use rebase::{RebaseAction, RebaseCommit, RebasePlan, RebaseStep, rebase_todo};
 pub use remote::{
     CloneProgress, PluginTrees, Remote, TagTarget, repository_dir_name, valid_dir_name,
 };
-pub use sync::{Carried, MINIMUM_VERSION, Outgoing, SyncSettings, Synced, TransferPreview};
+pub use sync::{
+    Carried, MINIMUM_VERSION, Outgoing, Pushed, REVIEW_PREFIX, RejectedPush, SyncSettings, Synced,
+    TransferPreview, review_branch,
+};
 pub use web::{Forge, WebRepo};
 mod discover;
 pub use discover::{
@@ -44,6 +49,7 @@ pub use discover::{
     repository_presence, scan_repositories,
 };
 mod history;
+pub use history::has_commit_graph;
 mod hosts;
 pub use hosts::{address_host, remote_host, remote_hosts};
 mod identity;
@@ -60,7 +66,7 @@ use pathspec::{merge_folders, nul_separated, path_batches};
 pub use trust::*;
 pub use worktree::*;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -82,7 +88,8 @@ pub(crate) const STATUS_TIMEOUT: Duration = Duration::from_secs(30);
 /// 本机时区的换算由 `git` 完成（`format-local`），不需要读取时区数据库。
 const LOG_DATE: &str = "--date=format-local:%Y-%m-%d %H:%M";
 /// 日志中单个提交的输出格式，由 [`parse_log`] 解析。
-const LOG_FORMAT: &str = "--format=%H%x1f%P%x1f%aN%x1f%aE%x1f%at%x1f%ad%x1f%D%x1f%s%x1f%ct%x1e";
+const LOG_FORMAT: &str =
+    "--format=%H%x1f%P%x1f%aN%x1f%aE%x1f%at%x1f%ad%x1f%D%x1f%s%x1f%ct%x1f%cd%x1e";
 /// 取文件内容最长的运行时间（10 秒）。
 ///
 /// 读取大仓库里的对象通常在毫秒级；超过该时间视为 `git` 失去响应。
@@ -194,8 +201,10 @@ pub struct Commit {
     pub committed: i64,
     /// 合并日志中的来源仓库；单仓库日志沿用视图的根目录。
     pub repository: Option<Arc<PathBuf>>,
-    /// 同一时间换成本机时区的写法：「2026-10-26 14:32」。
+    /// 作者时间换成本机时区的写法：「2026-10-26 14:32」。
     pub local: String,
+    /// 提交者时间换成本机时区的写法，与 [`Commit::local`] 相同时为 `None`。
+    pub committed_local: Option<String>,
     /// 指向该提交的引用：分支、远程分支、标签、`HEAD`。
     pub refs: Vec<Ref>,
     /// 说明的第一行。
@@ -284,6 +293,9 @@ pub struct LogQuery {
     pub text: String,
     /// 只看这些分支（本地或远程，如 `origin/main`）能走到的提交，为空时按 `branch_scope` 决定范围。
     pub branches: Vec<String>,
+    /// 合并日志中选中的仓库根目录与完整引用名（如 `refs/heads/main`）。非空时只读取这些
+    /// 仓库中各自选中的引用，优先于 `branches` 和 `branch_scope`。
+    pub repository_branches: Vec<(PathBuf, String)>,
     /// 未指定具体分支时按全部分支、仅本地分支或仅远程分支筛选。
     pub branch_scope: BranchScope,
     /// 作者名字或邮箱里含有其中任一段文字（不分大小写，按字面找）；空着是全部作者。
@@ -328,6 +340,7 @@ impl LogQuery {
     pub fn filtered(&self) -> bool {
         !self.text.trim().is_empty()
             || !self.branches.is_empty()
+            || !self.repository_branches.is_empty()
             || self.branch_scope != BranchScope::All
             || !self.authors.is_empty()
             || self.pin.is_some()
@@ -404,6 +417,8 @@ pub struct Entry {
     /// 该条目是整个未被跟踪的目录（`git` 只报一项，路径以 `/` 结尾）；读状态时记下，绘制时
     /// 不再查询文件系统。
     pub is_dir: bool,
+    /// 该条目是子模块（gitlink）；工作区路径是子模块目录，不是普通文件。
+    pub is_submodule: bool,
 }
 
 impl Entry {
@@ -462,6 +477,15 @@ pub enum Head {
 /// 没被忽略的数据目录、虚拟环境可以有数十万个文件，每次刷新都重建全部条目会占用数百 MB 内存。
 pub const STATUS_LIMIT: usize = 10_000;
 
+/// 解决整个文件冲突时采用哪一侧的版本。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConflictSide {
+    /// 当前一侧（`--ours` / 暂存阶段 `:2`）。
+    Ours,
+    /// 传入一侧（`--theirs` / 暂存阶段 `:3`）。
+    Theirs,
+}
+
 /// 一次 `git status` 的结果。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Status {
@@ -480,6 +504,8 @@ pub struct Status {
     pub behind: u32,
     /// 有变化的文件，按 `git` 输出的顺序（路径排序）。
     pub entries: Vec<Entry>,
+    /// 暂存删除后又在原路径新建的文件数。每个这样的路径在 `entries` 里有两条记录。
+    pub recreated: usize,
     /// 各已跟踪文件的文本增删行数。读取状态时不统计，由调用方在此之后用 [`Git::line_counts`]
     /// 另行填入；未统计时为空。
     pub line_counts: LineCounts,
@@ -489,95 +515,28 @@ pub struct Status {
     pub ignored: Vec<PathBuf>,
     /// 正在进行、停下来等用户处理冲突的操作（合并、变基……）；没有时为 `None`。
     pub operation: Option<Operation>,
+    /// 合并、拣选、还原停在的提交，即标记文件的内容，没有这些操作时为 `None`。
+    pub stopped_at: Option<String>,
+    /// 这些操作的提交信息草稿（`MERGE_MSG`，去掉 `git` 附加的说明行），没有时为 `None`。
+    pub message: Option<String>,
     /// 进行中的变基的进度：（正在处理第几个提交，共几个）；不在变基中、无法读取时为 `None`。
     pub progress: Option<(u32, u32)>,
+    /// 变基期间正在重放的原分支或提交标识（用于提示冲突中「传入」一侧的来源）。
+    pub rebase_head: Option<String>,
     /// 有变化的文件超过 [`STATUS_LIMIT`] 个、`entries` 只含前一部分时为 `true`。
     pub truncated: bool,
     /// 仍含冲突标记（`<<<<<<<` … `>>>>>>>`）的冲突文件。
     ///
     /// 提交这些文件会将冲突标记一并提交。读取状态时在后台同时读取这些文件。
     pub unresolved: Vec<PathBuf>,
+    /// 有冲突而 `git` 没有写入冲突标记，或标记不能识别的文件（见
+    /// [`Status::unmarked_conflicts`]）。
+    pub unmarked: HashSet<PathBuf>,
     /// 仓库的 `.git` 目录；工作树和子模块里是 `.git` 文件所指的目录。读不到时为 `None`。
     pub git_dir: Option<PathBuf>,
     /// 嵌套在仓库中、未被跟踪的其他仓库的根目录（见 [`nested_repositories`]）；它们不列在
     /// `entries` 中。
     pub nested: Vec<PathBuf>,
-}
-
-/// 停下来等用户处理冲突的操作。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Operation {
-    /// `git merge`（还有 `pull` 时的合并）。
-    Merge,
-    /// `git rebase`。
-    Rebase,
-    /// `git cherry-pick`。
-    CherryPick,
-    /// `git revert`。
-    Revert,
-}
-
-impl Operation {
-    /// 命令的名字，例如「合并」「变基」。
-    pub fn label(self) -> &'static str {
-        match self {
-            Operation::Merge => winc_i18n::t!("git-operation-merge"),
-            Operation::Rebase => winc_i18n::t!("git-operation-rebase"),
-            Operation::CherryPick => winc_i18n::t!("git-operation-cherry-pick"),
-            Operation::Revert => winc_i18n::t!("git-operation-revert"),
-        }
-    }
-
-    fn command(self) -> &'static str {
-        match self {
-            Operation::Merge => "merge",
-            Operation::Rebase => "rebase",
-            Operation::CherryPick => "cherry-pick",
-            Operation::Revert => "revert",
-        }
-    }
-
-    /// 从仓库目录 `git_dir` 里的标记文件看出正在进行的操作。
-    fn detect(git_dir: &Path) -> Option<Operation> {
-        // 各标记的文件信息一次取回：远端的仓库只需一次往返。先列出的优先。
-        let markers = [
-            ("rebase-merge", true, Operation::Rebase),
-            ("rebase-apply", true, Operation::Rebase),
-            ("MERGE_HEAD", false, Operation::Merge),
-            ("CHERRY_PICK_HEAD", false, Operation::CherryPick),
-            ("REVERT_HEAD", false, Operation::Revert),
-        ];
-        let paths = markers.map(|(name, _, _)| git_dir.join(name));
-        let found = winc_backend::fs::metadata_many(&paths);
-        (markers.into_iter().zip(found)).find_map(|((_, dir, operation), metadata)| {
-            let metadata = metadata.ok()?;
-            let present = if dir {
-                metadata.is_dir()
-            } else {
-                metadata.is_file()
-            };
-            present.then_some(operation)
-        })
-    }
-}
-
-/// 返回仓库目录 `git_dir` 中进行中的变基的进度：（正在处理第几个提交，共几个）。
-///
-/// 两种变基方式各用一个目录记录，文件名不同：`rebase-merge` 中是 `msgnum` 和 `end`，
-/// `rebase-apply` 中是 `next` 和 `last`。
-fn rebase_progress(git_dir: &Path) -> Option<(u32, u32)> {
-    let number = |path: PathBuf| -> Option<u32> {
-        let text = winc_backend::fs::read_to_string(path).ok()?;
-        text.trim().parse().ok()
-    };
-    let layouts = [
-        ("rebase-merge", "msgnum", "end"),
-        ("rebase-apply", "next", "last"),
-    ];
-    layouts.into_iter().find_map(|(dir, at, total)| {
-        let dir = git_dir.join(dir);
-        Some((number(dir.join(at))?, number(dir.join(total))?))
-    })
 }
 
 /// 仓库 `root` 的 `.git` 目录：工作树和子模块里 `.git` 是一个内容为 `gitdir: <路径>` 的文件。
@@ -715,7 +674,7 @@ impl Git {
     /// 仓库 `root` 是否有可用的 `git`：本机的仓库需要本机的 `git`，发行版和远端主机上的仓库
     /// 使用各自系统中的 `git`。
     pub fn reaches(&self, root: &Path) -> bool {
-        self.local || winc_backend::is_remote(root) || crate::wsl::locate_here(root).is_some()
+        self.local || winc_backend::is_remote(root)
     }
 
     /// 在仓库 `root` 里运行 `git status`。
@@ -754,58 +713,16 @@ impl Git {
         let ((dir, operation), stdout) = crate::background::both(remote, marks, run);
         let mut status = parse_status(&stdout?, root)
             .ok_or_else(|| winc_i18n::t!("git-status-unreadable").to_owned())?;
-        if operation == Some(Operation::Rebase) {
-            status.progress = dir.as_deref().and_then(rebase_progress);
-        }
         status.user_email = email;
         (status.git_dir, status.operation) = (dir, operation);
+        status.read_operation(remote);
         // 嵌套的仓库是另一个仓库，不是当前仓库未跟踪的文件：回滚未跟踪的文件时不得删除它。
         status.nested = nested_repositories(&mut status.entries);
-        status.unresolved = status
-            .entries
-            .iter()
-            .filter(|e| e.conflicted() && merge::file_has_conflicts(&e.path))
-            .map(|e| e.path.clone())
-            .collect();
+        let conflicted = status.entries.iter().filter(|e| e.conflicted());
+        let conflicted = conflicted.map(|e| e.path.clone()).collect();
+        status.unresolved = merge::unresolved_files(root, conflicted);
+        self.find_unmarked(root, &mut status, cancel);
         Ok(status)
-    }
-
-    /// 处理完冲突以后继续 `operation`（例如 `git rebase --continue`）。
-    ///
-    /// 合并的继续由提交视图提交完成，不经过该函数。
-    ///
-    /// # Errors
-    ///
-    /// 还有未解决的冲突、hooks 拒绝时返回 `git` 给出的原因。
-    pub fn continue_operation(&self, root: &Path, operation: Operation) -> Result<String, String> {
-        self.operate(root, &[operation.command(), "--continue"])
-    }
-
-    /// 跳过 `operation` 正在处理的提交，继续处理其后的提交（例如 `git rebase --skip`）。
-    ///
-    /// 该提交的更改和已经解决的冲突被丢弃。合并没有可以跳过的提交。
-    ///
-    /// # Errors
-    ///
-    /// `git` 报错时返回它的说明。
-    pub fn skip_operation(&self, root: &Path, operation: Operation) -> Result<String, String> {
-        self.operate(root, &[operation.command(), "--skip"])
-    }
-
-    /// 放弃 `operation`，回到开始之前的状态（例如 `git merge --abort`）。
-    ///
-    /// # Errors
-    ///
-    /// `git` 报错时返回它的说明。
-    pub fn abort_operation(&self, root: &Path, operation: Operation) -> Result<String, String> {
-        self.operate(root, &[operation.command(), "--abort"])
-    }
-
-    /// 合并的提交信息草稿（`.git/MERGE_MSG`，去掉 `#` 开头的说明行）；不在合并中时为 `None`。
-    pub fn merge_message(&self, root: &Path) -> Option<String> {
-        let text = winc_backend::fs::read_to_string(git_dir(root)?.join("MERGE_MSG")).ok()?;
-        let kept: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
-        Some(kept.join("\n").trim().to_owned())
     }
 
     /// 本地和远程分支，本地的在前，各自按名字排列。
@@ -935,12 +852,13 @@ impl Git {
     pub fn fetch_unattended(&self, root: &Path) -> Result<String, String> {
         self.require_trust(root)?;
         let args = ["fetch", "--all", "--prune"];
-        self.run_prepared(root, &args, Vec::new(), OPERATION_TIMEOUT, |command| {
-            command
-                .env("GIT_ASKPASS", "false")
-                .env("SSH_ASKPASS", "false")
-                .env("SSH_ASKPASS_REQUIRE", "force");
-        })
+        self.run_prepared(
+            root,
+            &args,
+            Vec::new(),
+            OPERATION_TIMEOUT,
+            remote::unattended,
+        )
     }
 
     /// 把 `paths` 的当前状态加入暂存区（`git add --all`），已删除的文件记为删除。
@@ -951,6 +869,9 @@ impl Git {
     ///
     /// 同 [`Git::operate`]；某一批失败时不再暂存其后的各批。
     pub fn stage(&self, root: &Path, paths: &[PathBuf]) -> Result<String, String> {
+        if self.sparse(root) {
+            return self.stage_sparse(root, paths);
+        }
         let mut said = String::new();
         for batch in path_batches(root, paths) {
             let mut args: Vec<OsString> = ["add", "--all", "--"].map(OsString::from).into();
@@ -996,7 +917,7 @@ impl Git {
             args.extend(batch.iter().cloned());
             return self.operate(root, &args);
         }
-        let native = !winc_backend::is_remote(root) && crate::wsl::locate_here(root).is_none();
+        let native = !winc_backend::is_remote(root);
         if cfg!(windows) && native {
             return Err(winc_i18n::t!("git-stash-too-many").to_owned());
         }
@@ -1038,11 +959,8 @@ impl Git {
         prepare: impl FnOnce(&mut Command),
         control: Control,
     ) -> Result<String, String> {
-        let mut command = self.command(root);
-        self.ask_through(root, &mut command);
-        // 本机的 `git`（不是远端主机和 WSL 里的）在联网的命令上跟随系统的代理设置；暂存、提交
-        // 这些不联网的命令不读系统设置，不为它们多跑一个进程。
         let online = online(args.iter().map(AsRef::as_ref));
+        let mut command = self.command_with(root, online);
         if online && !winc_backend::is_remote(root) && crate::wsl::locate_here(root).is_none() {
             if self.plugin {
                 crate::proxy::apply_checked(&mut command)?;
@@ -1050,6 +968,7 @@ impl Git {
                 crate::proxy::apply_for_checked(&mut command, crate::proxy::Scope::Git)?;
             }
         }
+        self.ask_through(root, &mut command);
         prepare(&mut command);
         command.args(args).stderr(Stdio::piped());
         // 命令一开始就记下，输出随到随记：开着的输出标签不用等命令结束。
@@ -1101,9 +1020,12 @@ impl Git {
     /// 为 `command` 设置 [`Git::with_askpass`] 指定的 askpass 程序。
     ///
     /// `git` 优先使用凭据助手，没有结果时才运行该程序。`SSH_ASKPASS_REQUIRE` 使 `ssh` 不依赖
-    /// `DISPLAY` 和控制终端。WSL 发行版内的 `git` 经互操作运行该程序，`WSLENV` 另外列出
-    /// [`crate::wsl::ASKPASS_ENV`]；发行版禁用了互操作时程序无法运行，需要输入时 `git` 报错。
+    /// 控制终端。
     fn ask_through(&self, root: &Path, command: &mut Command) {
+        // 没有 askpass 程序时也设置：`ssh` 需要输入时直接失败，不等待。
+        if locate::runs_here(root) {
+            winc_backend::remote::set_askpass_display(command);
+        }
         let Some(askpass) = &self.askpass else {
             return;
         };
@@ -1114,10 +1036,7 @@ impl Git {
             .env("SSH_ASKPASS", &askpass.program)
             .env("SSH_ASKPASS_REQUIRE", "force")
             .env(ASKPASS_ENDPOINT, &askpass.endpoint);
-        if crate::wsl::locate_here(root).is_some() {
-            let list = format!("{}:{}", crate::wsl::GIT_ENV, crate::wsl::ASKPASS_ENV);
-            command.env("WSLENV", list);
-        } else if askpass.credential_helper && locate::runs_here(root) {
+        if askpass.credential_helper && locate::runs_here(root) {
             locate::add_credential_helper(command, &askpass.program);
         }
     }
@@ -1167,6 +1086,12 @@ impl Git {
     }
 
     fn command(&self, root: &Path) -> Command {
+        self.command_with(root, false)
+    }
+
+    /// 同 [`Git::command`]。`online` 表示命令本身就要访问网络（获取、推送、克隆），不受下面对
+    /// 不可信配置的联网限制，调用方已完成信任检查或不使用 `root` 的配置。
+    fn command_with(&self, root: &Path, online: bool) -> Command {
         let mut command = self.at(root);
         command
             // 不获取可选的锁（例如刷新索引）：后台运行的 `git` 不能和用户在同一仓库里运行的
@@ -1184,7 +1109,7 @@ impl Git {
             .args(["-c", "log.showSignature=false"]);
         // 配置不可信：fsmonitor 和仓库里定义的过滤器都不运行；必需的过滤器被清空命令后 `git` 会
         // 报错，不会把没经过过滤的内容当成结果。会改仓库的操作在此之前已经被拒绝，剩下的只读命令
-        // 中只有 `diff.*.textconv` 会运行仓库配置的命令，`blame`、`diff` 总是带 `--no-textconv`。
+        // 还会运行 `diff.*.textconv`，`blame`、`diff` 总是带 `--no-textconv`。
         if let Some(risks) = self.untrusted(root) {
             command.args(["-c", "core.fsmonitor=false"]);
             for name in &risks.filters {
@@ -1192,6 +1117,18 @@ impl Git {
                     command.arg("-c").arg(format!("filter.{name}.{key}="));
                 }
             }
+            // 部分克隆的仓库缺少对象时，只读命令也会连接远程补取，运行 `core.sshCommand`、
+            // `remote.*.uploadpack`。不识别前一个变量的 `git` 由后一个变量禁用全部协议。
+            if !online {
+                command
+                    .env("GIT_NO_LAZY_FETCH", "1")
+                    .env("GIT_ALLOW_PROTOCOL", "none");
+            }
+        }
+        // 本机的 `git`（不是远端主机和 WSL 里的）在联网命令上由调用方执行 `proxy::apply_checked`
+        // 或 `proxy::apply_for_checked`，避免在这里静默跳过托管代理错误。
+        if online && !winc_backend::is_remote(root) && self.plugin {
+            remote::plugin_transport(&mut command);
         }
         command
     }
@@ -1205,63 +1142,43 @@ impl Git {
     /// 在返回的命令上另行设置。
     pub(super) fn at(&self, root: &Path) -> Command {
         // 远端主机上的仓库：以仓库为工作目录运行远端的 `git`，按名字在远端的 `PATH` 中查找
-        // （本机 `git` 的路径和本机 shell 的环境在远端没有意义），带上用户为那台主机设置的
-        // 变量。命令经 `process::run` 在该目录所在的主机上运行。
+        // （本机 `git` 的路径和本机 shell 的环境在远端没有意义），带上那台主机上登录 shell 的
+        // 环境和用户为它设置的变量。命令经 `process::run` 在该目录所在的主机上运行。
         if winc_backend::is_remote(root) {
             let mut command = Command::new("git");
+            let env = crate::remote_env::tool_env(root).into_iter();
             command
                 .current_dir(root)
-                .envs(crate::remote_env::tool_env(root, false));
+                .envs(env.filter(|(name, _)| !REPOSITORY_ENV.contains(&name.as_str())));
             return command;
         }
-        let mut command = match crate::wsl::locate_here(root) {
-            None => {
-                let mut command = self.shell.command(&self.program);
-                // 只对本机依赖 MSYS2 运行时的 `git` 关掉参数展开，原因见 `msys` 模块。
-                if self.msys {
-                    msys::set_options(&mut command);
-                }
-                command.arg("-C").arg(root);
-                command
-            }
-            Some(place) => {
-                let mut command = self.shell.command(Path::new("wsl.exe"));
-                crate::wsl::enter(&mut command, &place.distro);
-                command
-                    .args(["--exec", "git", "-C", &place.path])
-                    .env("WSLENV", crate::wsl::GIT_ENV);
-                command
-            }
-        };
+        let mut command = self.shell.command(&self.program);
+        // 只对本机依赖 MSYS2 运行时的 `git` 关掉参数展开，原因见 `msys` 模块。
+        if self.msys {
+            msys::set_options(&mut command);
+        }
+        command.arg("-C").arg(root);
         for name in REPOSITORY_ENV {
             command.env_remove(name);
         }
         command
     }
 
-    /// 返回文件在 `git` 中的模式：可执行文件为 `100755`，其余为 `100644`。
+    /// 返回普通文件在 `git` 中的模式：可执行文件为 `100755`，其余为 `100644`。
     ///
-    /// Windows 无法读取发行版中文件的可执行位，因此在发行版内查询；文件系统没有可执行位时沿用
-    /// 暂存区中记录的模式。查询失败时返回错误：按不可执行处理会使提交移除文件的可执行位。
+    /// 暂存时用 `tracked` 缓存 `core.fileMode`。取消暂存时不传，直接沿用索引中的模式。
     fn file_mode(
         &self,
         root: &Path,
         path: &Path,
         relative: &OsStr,
+        tracked: Option<&std::cell::OnceCell<bool>>,
         cancel: &Cancel,
     ) -> Result<&'static str, String> {
-        if let Some(place) = crate::wsl::locate_here(path) {
-            let mut command = self.shell.command(Path::new("wsl.exe"));
-            crate::wsl::enter(&mut command, &place.distro);
-            command
-                .args(["--exec", "test", "-x", &place.path])
-                .stderr(Stdio::piped());
-            let output = process::run(&mut command, Vec::new(), SHOW_TIMEOUT, cancel)
-                .map_err(|e| describe(&e))?;
-            return mode_from_test(output.status.code()).ok_or_else(|| failure(&output.stderr));
-        }
-        if let Ok(meta) = winc_backend::fs::metadata(path)
+        if let Some(tracked) = tracked
+            && let Ok(meta) = winc_backend::fs::metadata(path)
             && let Some(unix) = meta.unix
+            && *tracked.get_or_init(|| self.enabled(root, "core.fileMode", cancel))
         {
             return Ok(if unix.mode & 0o111 != 0 {
                 "100755"
@@ -1274,11 +1191,26 @@ impl Git {
             .args(["--literal-pathspecs", "ls-files", "--stage", "--"])
             .arg(relative);
         let entry = self.run(&mut command, SHOW_TIMEOUT, cancel)?;
-        Ok(if entry.starts_with(b"100755 ") {
-            "100755"
-        } else {
-            "100644"
+        // 磁盘上不建立符号链接（`core.symlinks` 为假）时，链接是一个内容为目标的普通文件。其他
+        // 情况下磁盘上的普通文件已经取代了链接。
+        Ok(match entry.get(..7) {
+            Some(b"100755 ") => "100755",
+            Some(b"120000 ")
+                if tracked.is_none() || !self.enabled(root, "core.symlinks", cancel) =>
+            {
+                "120000"
+            }
+            _ => "100644",
         })
+    }
+
+    /// 仓库 `root` 是否开启配置 `key`（`core.fileMode`、`core.symlinks`），没有设置、读取失败时
+    /// 为真。
+    fn enabled(&self, root: &Path, key: &str, cancel: &Cancel) -> bool {
+        let mut command = self.command(root);
+        command.args(["config", "--type=bool", "--get", key]);
+        self.run(&mut command, SHOW_TIMEOUT, cancel)
+            .map_or(true, |value| value.trim_ascii() != b"false")
     }
 
     fn run(
@@ -1416,15 +1348,6 @@ fn joined_arg(parts: &[&OsStr]) -> OsString {
         out.push(part);
         out
     })
-}
-
-/// 把 `test -x` 的退出码转换为文件在 `git` 中的模式；其他退出码表示查询失败，返回 `None`。
-fn mode_from_test(code: Option<i32>) -> Option<&'static str> {
-    match code {
-        Some(0) => Some("100755"),
-        Some(1) => Some("100644"),
-        _ => None,
-    }
 }
 
 /// 会访问网络、需要代理的 `git` 子命令。

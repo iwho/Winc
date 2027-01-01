@@ -212,6 +212,43 @@ fn only_the_staged_lines_are_committed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 从「暂存的更改」取消暂存一段改动，只改写暂存区，保留另一段和编辑器中的未保存内容。
+#[test]
+fn unstaging_a_hunk_keeps_the_worktree_draft_unsaved() {
+    use crate::app::git::DiffKind;
+
+    let Some((mut app, root)) = git_app("git-unstage-draft", true) else {
+        return;
+    };
+    app.git.commit.set_staging(true);
+    let file = root.join("src/main.rs");
+    // 暂存区与磁盘上的执行位不同，取消暂存正文也不应改变该位。
+    git_in(&root, &["add", "--chmod=+x", "src/main.rs"]);
+    app.git_refresh();
+    let disk = std::fs::read_to_string(&file).unwrap();
+    app.open_path(&file);
+    app.run(winc_editor::Command::Insert("// draft\n".into()));
+    let id = app.editor.active().unwrap().id;
+    assert!(app.editor.document(id).unwrap().is_dirty());
+
+    app.fetch_diff(&file, Target::Open, DiffKind::Staged);
+    app.press_diff(DiffTarget::Include(0));
+
+    let index = git_output(&root, &["show", ":src/main.rs"]);
+    assert!(
+        git_output(&root, &["ls-files", "--stage", "--", "src/main.rs"]).starts_with("100755 ")
+    );
+    assert_eq!(
+        index,
+        disk.replace("value_5 = 500", "value_5 = 5").trim_end()
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), disk);
+    let draft = app.editor.document(id).unwrap();
+    assert!(draft.is_dirty());
+    assert_eq!(draft.text_range(0, 8).as_deref(), Some("// draft"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// 暂存区视图中回滚「更改」只放弃未暂存的更改，未跟踪的文件移到废纸篓；「暂存的更改」没有回滚
 /// 按钮。
 #[test]
@@ -268,5 +305,85 @@ fn rolling_back_changes_keeps_what_is_staged() {
     );
     let status = app.git.status.as_ref().unwrap();
     assert!(status.entries.iter().all(|e| e.unstaged.is_none()));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn tree_and_changelist_git_actions_scope_add_and_commit_to_selected_targets() {
+    use crate::app::input::context_menu::MenuCommand;
+
+    let Some((mut app, root)) = git_app("git-3228-scope", false) else {
+        return;
+    };
+    let sub = root.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let (sub_new, one, two, outside, src_new) = (
+        sub.join("a.rs"),
+        root.join("one.rs"),
+        root.join("two.rs"),
+        root.join("outside.rs"),
+        root.join("src/new.rs"),
+    );
+    for (p, text) in [
+        (&sub_new, "fn a() {}\n"),
+        (&one, "1\n"),
+        (&two, "2\n"),
+        (&outside, "out\n"),
+    ] {
+        std::fs::write(p, text).unwrap();
+    }
+    app.editor.workspace.as_mut().unwrap().refresh();
+    app.git_refresh();
+    let is_untracked = |app: &App, path: &Path| {
+        app.git
+            .status
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .find(|e| e.path == path)
+            .unwrap()
+            .untracked()
+    };
+
+    // 文件树目录：仅添加 sub/ 下的未跟踪文件，提交范围仅勾选 sub/ 下的变更。
+    app.run_tree_command(MenuCommand::GitAddFile, Some(sub.clone()));
+    assert!(!is_untracked(&app, &sub_new));
+    assert!(is_untracked(&app, &outside));
+
+    app.run_tree_command(MenuCommand::GitCommitFile, Some(sub));
+    let status = app.git.status.as_ref().unwrap();
+    let find = |p: &Path| status.entries.iter().find(|e| e.path == p).unwrap();
+    assert!(app.git.commit.checked(find(&sub_new)));
+    assert!(!app.git.commit.checked(find(&root.join("src/main.rs"))));
+
+    // 文件树多选：仅添加选中的 one.rs 和 two.rs。
+    app.editor
+        .workspace
+        .as_mut()
+        .unwrap()
+        .select_paths(&[one.clone(), two.clone()]);
+    app.run_tree_command(MenuCommand::GitAddFile, Some(one.clone()));
+    assert!(!is_untracked(&app, &one));
+    assert!(!is_untracked(&app, &two));
+    assert!(is_untracked(&app, &outside));
+    assert!(is_untracked(&app, &src_new));
+
+    // 提交面板（变更列表模式）：右键仅添加 src/new.rs，分组 `+` 添加剩余未跟踪文件。
+    app.run_commit_file_command(MenuCommand::GitAddFile, root.clone(), vec![src_new.clone()]);
+    assert!(!is_untracked(&app, &src_new));
+    assert!(is_untracked(&app, &outside));
+
+    app.press_commit(CommitTarget::GroupStage(CommitGroup::Untracked));
+    assert!(
+        app.git
+            .status
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .all(|e| !e.untracked())
+    );
+
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -23,6 +23,10 @@ enum Origin {
     Shown(Arc<Picture>, Option<PathBuf>),
     /// 图片文件：位图或 SVG。
     File(PathBuf),
+    /// 文档包（docx、EPUB）中的图片字节，以及是否为 SVG。
+    Embedded(Arc<[u8]>, bool),
+    /// 插件页面上的图片字节及 SVG 着色前景色。
+    Blob(crate::app::plugins::pages::Blob, [u8; 4]),
 }
 
 /// 是否为可以复制图片的文件：位图或 SVG（按扩展名判断）。
@@ -52,9 +56,31 @@ impl App {
         self.copy_image(Origin::File(path));
     }
 
+    /// 复制 Markdown 预览中键为 `path` 的图片：文档包中的取包内的字节，其余为磁盘上的文件。
+    pub(in crate::app) fn copy_markdown_image(&mut self, path: PathBuf) {
+        match self.preview.markdown.embedded_image(&path).cloned() {
+            Some(bytes) => self.copy_image(Origin::Embedded(bytes, image::is_svg(&path))),
+            None => self.copy_image_file(path),
+        }
+    }
+
+    /// 复制插件页面 `doc` 中的图片 `source`（位图原分辨率或 SVG 绘制结果）。
+    pub(in crate::app) fn copy_page_image(
+        &mut self,
+        doc: winc_editor::DocumentId,
+        source: &crate::app::plugins::pages::MediaSource,
+    ) {
+        let Some(blob) = self.page_image_blob(doc, source) else {
+            return;
+        };
+        let c = self.palette.text;
+        let tint = [c.r, c.g, c.b, c.a].map(|v| (v * 255.0).round() as u8);
+        self.copy_image(Origin::Blob(blob, tint));
+    }
+
     /// 在后台线程取出 `origin` 的像素并写入剪贴板，完成后由 [`Self::poll_copied_images`] 收下。
     fn copy_image(&mut self, origin: Origin) {
-        let ticket = self.clipboard.image_ticket();
+        let ticket = self.clipboard.write_ticket();
         let at = ticket.at();
         let (sender, proxy) = (
             self.preview.images.copied_sender.clone(),
@@ -122,6 +148,22 @@ fn pixels_of(origin: Origin) -> Result<Pixels, String> {
             Ok(render(&drawing))
         }
         Origin::File(path) => image::load_full(&path),
+        Origin::Embedded(bytes, true) => {
+            let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+            Ok(render(&Drawing::parse(text, None, Some(system_glyphs()))?))
+        }
+        Origin::Embedded(bytes, false) => image::load_full_bytes(&bytes, None),
+        Origin::Blob(blob, tint) if blob.mime == "image/svg+xml" => {
+            let text = std::str::from_utf8(&blob.bytes).map_err(|e| e.to_string())?;
+            let picture = svg::load_tinted(text, None, Some(system_glyphs()), tint)?;
+            match &picture.source {
+                Source::Vector(drawing) => Ok(render(drawing)),
+                Source::Raster(pixels) => Ok(pixels.clone()),
+            }
+        }
+        Origin::Blob(blob, _) => {
+            image::load_full_bytes(&blob.bytes, Some(crate::app::plugins::pages::MAX_PIXELS))
+        }
     }
 }
 

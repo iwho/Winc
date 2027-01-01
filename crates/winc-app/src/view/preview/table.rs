@@ -8,6 +8,7 @@
 mod filter_popover;
 
 use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::Arc;
 
 use unicode_segmentation::UnicodeSegmentation;
@@ -15,10 +16,14 @@ use unicode_segmentation::UnicodeSegmentation;
 use cpui_render::{Font, Frame, Rect};
 use winc_editor::DocumentId;
 use winc_i18n::t;
-use winc_preview::table::{Area, Sheet, SortOrder, Table, column_name, parse_numeric};
+use winc_preview::table::{
+    Area, ColumnHeader, Sheet, SortOrder, Table, column_name, parse_numeric,
+};
 
 use crate::app::App;
+use crate::app::preview::tables::CellLine;
 use crate::icons::{self, Direction};
+use crate::view::find_bar::draw_match;
 use crate::view::workspace::top_bar::TAB_FADE;
 use crate::view::{ScrollArea, fade, fit, ui_baseline};
 use winc_layout::drawn_scroll;
@@ -40,12 +45,18 @@ const CARD_MIN_W: f32 = 280.0;
 const CARD_MAX_W: f32 = 480.0;
 /// 当前格卡片的最大高度（逻辑像素，取自调参）；文字更多时在卡片中滚动。
 const CARD_MAX_H: f32 = 320.0;
-/// 不放在行首的字符：换行时留在上一行末尾，含常见的中英文标点和百分号。
-const NO_LINE_START: &str = "，。、；：！？）」』》】〕,.;:!?)]}%";
 /// 当前格卡片的内边距（逻辑像素，取自调参）。
 const CARD_PAD: f32 = 12.0;
 /// 卡片与格子、与表格边缘的间距（逻辑像素，取自调参）。
 const CARD_GAP: f32 = 4.0;
+/// 独立列头中 `PK` 标记与列名之间的间距（逻辑像素）。
+const HEADER_PK_GAP: f32 = 5.0;
+/// 独立列头中列名与类型名之间的间距（逻辑像素）。
+const HEADER_TYPE_GAP: f32 = 6.0;
+
+fn header_meta_size(app: &App) -> f32 {
+    (app.fonts.ui_small - 1.0).max(10.0)
+}
 
 /// 在 `area`（窗口坐标，逻辑像素）中绘制第 `index` 个文档读好的表格。
 ///
@@ -70,10 +81,15 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, index: usize, 
     let Some(sheet) = table.sheets.get(sheet_index) else {
         return;
     };
+    app.preview.table_layout.begin_sheet(id, view);
+    let current = view.cell_area(view.selection.1);
+    let selected_bytes = view.selected_bytes();
+    let selected_cell = (current.top, current.left);
+    // 只在拖选发生的位置绘制选区。格内选字时保持卡片收起，单击整格后再显示全文。
+    let in_card = matches!(view.text_selection, Some((_, _, true)));
+    let cell_selection = selected_bytes.as_ref().filter(|_| !in_card);
     let filtered = visible_rows.is_some();
-    let display_rows = visible_rows
-        .as_ref()
-        .map_or_else(|| sheet.row_count(), Vec::len);
+    let display_rows = view.display_row_count(sheet);
     let sheet_row = |display: usize| {
         visible_rows.as_ref().map_or(display, |rows| {
             rows.get(display).copied().unwrap_or(display)
@@ -85,10 +101,9 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, index: usize, 
     let p = &*palette;
     app.preview.table_layout.area = area;
     frame.surface(area, p.editor_bg);
-    let bar = (table.sheets.len() > 1 || sheet.truncated || filtered)
+    let bar = (table.sheets.len() > 1 || sheet.has_headers() || sheet.truncated || filtered)
         .then(|| Rect::new(area.x, area.bottom() - BAR, area.w, BAR));
 
-    let head = selection.1;
     let grid = Rect::new(area.x, area.y, area.w, area.h - bar.map_or(0.0, |b| b.h));
 
     let size = app.fonts.ui;
@@ -138,6 +153,7 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, index: usize, 
     layout.size = (display_rows, sheet.columns);
     // 第 `row` 行上边缘的纵坐标（窗口坐标）：先用 `f64` 求出相对视口的位置，行数很多时不失精度。
     let drawn_sy = sy.round();
+    layout.scroll = (sx, drawn_sy);
     let row_y = |row: usize| body.y + (row as f64 * f64::from(row_h) - drawn_sy) as f32;
     // 区域在窗口中的矩形（逻辑像素）：左上角的横纵坐标由列边界和行号换算。列号超出表格时取
     // 最右的边界，区域的宽度为 0。
@@ -193,13 +209,6 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, index: usize, 
     } else {
         sheet.cover_merges(Area::spanning(selection.0, selection.1))
     };
-    let current = if filtered {
-        Area::spanning(head, head)
-    } else {
-        sheet
-            .merge_at(head.0, head.1)
-            .unwrap_or(Area::spanning(head, head))
-    };
     let has_cells = sheet.columns > 0 && display_rows > 0;
     let selected_rect = has_cells.then(|| {
         area_rect(&Area {
@@ -217,26 +226,31 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, index: usize, 
 
     // 表格查找的命中：直接在有序切片上二分，零堆分配且不遗漏顶行滚出视口的合并单元格。
     let table_find = app.table_find_active() && app.preview.table_search.is_for(id, sheet_index);
-    let find_color = |cell: (usize, usize)| {
+    // 命中的格子返回是否为当前一处。
+    let found = |app: &App, cell: (usize, usize)| {
         if !table_find {
             return None;
         }
         let search = &app.preview.table_search;
         search.matches().binary_search(&cell).ok()?;
-        Some(if search.current_match() == Some(cell) {
-            p.search_current
-        } else {
-            p.search_match
-        })
+        Some(search.current_match() == Some(cell))
     };
 
-    // 单元格和格线；合并区域中的格之后整个画。
+    let paint_cell = |app: &mut App, frame: &mut Frame<'_>, cell: Rect, at: (usize, usize)| {
+        let text = sheet.cell(sheet_row(at.0), at.1);
+        if !text.is_empty() {
+            let selected = cell_selection.filter(|_| at == selected_cell);
+            draw_cell(app, frame, cell, text, cell.intersect(body), at, selected);
+        }
+    };
+    // 单元格和格线；合并区域中的格之后整个画。横向格线止于数据列最右边界，不在右侧空白区拖尾。
+    let grid_w = (content.0 - sx).clamp(0.0, body.w);
     for row in first..last {
         let y = row_y(row);
-        let raw_row = sheet_row(row);
-        if filtered && row == 0 {
+        let header_row = filtered && !sheet.has_headers() && row == 0;
+        if header_row {
             frame.rect_clipped(
-                Rect::new(body.x, y, body.w, row_h),
+                Rect::new(body.x, y, grid_w, row_h),
                 0.0,
                 p.sidebar_bg.alpha(0.5),
                 body,
@@ -244,23 +258,17 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, index: usize, 
         }
         for &(column, x, w) in &columns {
             let cell = Rect::new(x, y, w, row_h);
-            // 查找命中铺在文字下面，当前一处用更浓的底色。
-            if let Some(color) = find_color((row, column)) {
-                frame.rect_clipped(cell, 0.0, color, body);
+            // 查找命中铺在文字下面，当前一处加上描边。
+            if let Some(current) = found(app, (row, column)) {
+                draw_match(frame, p, cell, 0.0, current, body);
             }
-            let text = sheet.cell(raw_row, column);
-            if text.is_empty() || merges.iter().any(|m| m.contains(row, column)) {
-                continue;
+            if !merges.iter().any(|m| m.contains(row, column)) {
+                paint_cell(app, frame, cell, (row, column));
             }
-            draw_cell(app, frame, cell, text, cell.intersect(body));
         }
-        let line_color = if filtered && row == 0 {
-            p.border
-        } else {
-            p.separator
-        };
+        let line_color = if header_row { p.border } else { p.separator };
         frame.rect_clipped(
-            Rect::new(body.x, y + row_h - 1.0, body.w, 1.0),
+            Rect::new(body.x, y + row_h - 1.0, grid_w, 1.0),
             0.0,
             line_color,
             body,
@@ -276,6 +284,7 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, index: usize, 
             Rect::new(body.x, grid.y, body.w, grid.h),
         );
     }
+    app.preview.table_layout.regular_cells = app.preview.table_layout.cells.len();
     // 合并区域：遮住内部的格线（在选区中的用选区的底色），文字放在整个区域中。
     for merge in &merges {
         let rect = area_rect(merge);
@@ -287,26 +296,10 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, index: usize, 
             frame.surface_clipped(inner, 0.0, p.editor_bg, body);
         }
         // 合并区域的文字在左上角那一格上，命中按这一格记。
-        if let Some(color) = find_color((merge.top, merge.left)) {
-            frame.rect_clipped(inner, 0.0, color, body);
+        if let Some(current) = found(app, (merge.top, merge.left)) {
+            draw_match(frame, p, inner, 0.0, current, body);
         }
-        let text = sheet.cell(merge.top, merge.left);
-        if !text.is_empty() {
-            draw_cell(app, frame, rect, text, rect.intersect(body));
-        }
-    }
-
-    // 选中的区域外面一圈边框。
-    if let Some(rect) = selected_rect {
-        let edge = 2.0;
-        for side in [
-            Rect::new(rect.x - 1.0, rect.y - 1.0, rect.w + 1.0, edge),
-            Rect::new(rect.x - 1.0, rect.bottom() - 1.0, rect.w + 1.0, edge),
-            Rect::new(rect.x - 1.0, rect.y - 1.0, edge, rect.h + 1.0),
-            Rect::new(rect.right() - 1.0, rect.y - 1.0, edge, rect.h + 2.0),
-        ] {
-            frame.rect_clipped(side, 0.0, p.accent, body);
-        }
+        paint_cell(app, frame, rect, (merge.top, merge.left));
     }
 
     // 列名一行和行号一列：底色遮住滚到下面的单元格，选中的列、行加底色。
@@ -318,7 +311,7 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, index: usize, 
         .as_ref()
         .filter(|pop| pop.doc == id && pop.sheet == sheet_index)
         .map(|pop| pop.column);
-    let can_filter = sheet.row_count() > 1;
+    let can_filter = sheet.row_count() > sheet.data_start_row();
     let mut header_filters = Vec::new();
     let mut popover_anchor = None;
 
@@ -332,7 +325,7 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, index: usize, 
     frame.surface(header, p.sidebar_bg);
     for &(column, x, w) in &columns {
         let cell = Rect::new(x, grid.y, w, row_h);
-        let picked = (selected.left..=selected.right).contains(&column);
+        let picked = has_cells && (selected.left..=selected.right).contains(&column);
         let sort = active_filter.as_ref().and_then(|f| f.column_sort(column));
         let col_filtered = active_filter
             .as_ref()
@@ -341,19 +334,23 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, index: usize, 
         let hovered = !popover_blocks_hover && cell.intersect(header).contains(mx, my);
         let show_trigger =
             can_filter && w >= 32.0 && (is_open || hovered || sort.is_some() || col_filtered);
-        // 有筛选/排序图标时列名在左侧余下宽度内居中，避免与图标拥挤。
-        let label_pad = if show_trigger { 18.0 } else { 0.0 };
-        draw_label(
-            app,
-            frame,
-            cell,
-            header,
-            &column_name(column),
-            picked,
-            true,
-            false,
-            label_pad,
-        );
+        // 有筛选/排序图标时列名在左侧余下宽度内绘制，避免与图标拥挤。
+        let label_pad = if show_trigger { 20.0 } else { 0.0 };
+        if let Some(col_header) = sheet.headers.get(column) {
+            draw_column_header(app, frame, cell, header, col_header, picked, label_pad);
+        } else {
+            draw_label(
+                app,
+                frame,
+                cell,
+                header,
+                &column_name(column),
+                picked,
+                true,
+                false,
+                label_pad,
+            );
+        }
         if can_filter && w >= 32.0 {
             let btn_w = 18.0_f32.min(w - 4.0);
             let trigger = Rect::new(cell.right() - btn_w - 3.0, cell.y + 4.0, btn_w, row_h - 8.0);
@@ -400,9 +397,9 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, index: usize, 
     for row in first..last {
         let y = row_y(row);
         let cell = Rect::new(grid.x, y, numbers_w, row_h);
-        let picked = (selected.top..=selected.bottom).contains(&row);
+        let picked = has_cells && (selected.top..=selected.bottom).contains(&row);
         let raw_row = sheet_row(row);
-        let accent = has_col_filter && row > 0;
+        let accent = has_col_filter && row >= sheet.data_start_row();
         draw_label(
             app,
             frame,
@@ -419,8 +416,27 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, index: usize, 
     frame.rect(Rect::new(grid.x, body.y - 1.0, grid.w, 1.0), p.border);
     frame.rect(Rect::new(body.x - 1.0, grid.y, 1.0, grid.h), p.border);
 
-    if sheet.columns == 0 {
-        let message = t!("preview-table-empty");
+    // 选中的区域四边等宽 2px 边框：画在列头与行号分隔线之上，左上允许压住 1px 灰线，
+    // 确保贴着第 1 行或第 1 列时四边粗细仍然严格一致。
+    if let Some(rect) = selected_rect {
+        let edge = 2.0;
+        let clip = Rect::new(body.x - 1.0, body.y - 1.0, body.w + 1.0, body.h + 1.0);
+        for side in [
+            Rect::new(rect.x - 1.0, rect.y - 1.0, rect.w + 1.0, edge),
+            Rect::new(rect.x - 1.0, rect.bottom() - edge, rect.w + 1.0, edge),
+            Rect::new(rect.x - 1.0, rect.y - 1.0, edge, rect.h + 1.0),
+            Rect::new(rect.right() - edge, rect.y - 1.0, edge, rect.h + 1.0),
+        ] {
+            frame.rect_clipped(side, 0.0, p.accent, clip);
+        }
+    }
+
+    if sheet.columns == 0 || display_rows == 0 {
+        let message = if filtered {
+            t!("preview-table-filter-empty")
+        } else {
+            t!("preview-table-empty")
+        };
         let text_w = frame.measure(Font::ui(size), message);
         let row = Rect::new(body.x, body.y + 24.0, body.w, row_h);
         let left = (body.x + (body.w - text_w) / 2.0).round();
@@ -431,28 +447,28 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, index: usize, 
     // 当前格的卡片：只选了一格（或一个合并区域）、文字没有显示全时浮在格子旁边；拖着选的
     // 时候、按 Esc 收起以后不显示。
     app.preview.table_layout.card = Rect::default();
-    let text = if has_cells {
-        sheet.cell(sheet_row(current.top), current.left)
-    } else {
-        ""
-    };
-    let cell = area_rect(&current);
-    let show_card = has_cells
-        && selected == current
+    if selected == current
         && !card_closed
+        && cell_selection.is_none()
         && open_filter_col.is_none()
-        && !text.is_empty()
         && !app.table_dragging()
-        && cell.intersect(body).w > 0.0
-        && cell.intersect(body).h > 0.0
-        && cut_off(frame, text, size, cell);
-    if show_card {
-        let key = (
-            Arc::as_ptr(&table) as usize,
-            sheet_index,
-            (sheet_row(current.top), current.left),
+        && app
+            .preview
+            .table_layout
+            .cell_line(selected_cell)
+            .is_some_and(|line| line.fitted.is_some())
+    {
+        let cell = area_rect(&current);
+        let text = sheet.cell(sheet_row(current.top), current.left);
+        draw_cell_card(
+            app,
+            frame,
+            (body, cell),
+            selected_cell,
+            text,
+            card_scroll,
+            selected_bytes.as_ref(),
         );
-        draw_cell_card(app, frame, (body, cell), (id, key), text, card_scroll);
     }
 
     let content = (body.w + max_scroll.0, body.h + max_scroll.1 as f32);
@@ -469,13 +485,15 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, index: usize, 
     layout.edges = edges;
     layout.header_filters = header_filters;
     layout.clear_filters_btn = Rect::default();
+    layout.sheets_btn = Rect::default();
     layout.sheets.clear();
     (layout.bar, layout.bar_max) = (Rect::default(), 0.0);
     if let Some(bar) = bar {
+        let start = sheet.data_start_row();
         let filter_counts = filtered.then(|| {
             (
-                display_rows.saturating_sub(1),
-                sheet.row_count().saturating_sub(1),
+                display_rows.saturating_sub(start),
+                sheet.row_count().saturating_sub(start),
             )
         });
         draw_bar(app, frame, bar, index, &table, filter_counts);
@@ -526,21 +544,83 @@ fn draw_label(
     if centered {
         let line = Rect::new(cell.right() - 1.0, cell.y, 1.0, cell.h);
         frame.rect_clipped(line, 0.0, p.border, clip);
+    } else {
+        let line = Rect::new(cell.x, cell.bottom() - 1.0, cell.w, 1.0);
+        frame.rect_clipped(line, 0.0, p.separator, clip);
     }
+}
+
+/// 绘制 SQLite 数据表的固定列头：列名 + 弱化声明类型名（主键带紧凑 `PK` 标记）。
+fn draw_column_header(
+    app: &App,
+    frame: &mut Frame<'_>,
+    cell: Rect,
+    header_clip: Rect,
+    col: &ColumnHeader,
+    picked: bool,
+    right_reserve: f32,
+) {
+    let p = &*app.palette;
+    let clip = cell.intersect(header_clip);
+    if picked {
+        frame.rect_clipped(cell, 0.0, p.selected, clip);
+    }
+    let name_size = app.fonts.ui;
+    let meta_size = header_meta_size(app);
+    let baseline = ui_baseline(app, cell, name_size);
+    let mut x = cell.x + PAD;
+    let right_limit = (cell.right() - PAD - right_reserve).max(x);
+
+    if col.primary_key {
+        let pk_w = frame.measure(Font::ui(meta_size), "PK");
+        if x + pk_w + HEADER_PK_GAP < right_limit {
+            frame.text(Font::ui(meta_size), (x, baseline), "PK", p.accent, clip);
+            x += pk_w + HEADER_PK_GAP;
+        }
+    }
+
+    let avail = (right_limit - x).max(0.0);
+    let name_w = frame.measure(Font::ui(name_size), &col.name);
+    let fitted_name = fit(frame, &col.name, name_size, avail, false);
+    frame.text(
+        Font::ui(name_size),
+        (x, baseline),
+        &fitted_name,
+        p.text,
+        clip,
+    );
+
+    if !col.type_name.is_empty() && name_w + HEADER_TYPE_GAP < avail {
+        let tx = x + name_w + HEADER_TYPE_GAP;
+        let type_avail = (right_limit - tx).max(0.0);
+        if type_avail >= 16.0 {
+            let fitted_type = fit(frame, &col.type_name, meta_size, type_avail, false);
+            frame.text(
+                Font::ui(meta_size),
+                (tx, baseline),
+                &fitted_type,
+                p.text_dim,
+                clip,
+            );
+        }
+    }
+
+    let line = Rect::new(cell.right() - 1.0, cell.y, 1.0, cell.h);
+    frame.rect_clipped(line, 0.0, p.border, clip);
 }
 
 /// 绘制当前格的卡片，显示单元格 `cell` 中完整的文字 `text`。
 ///
 /// 卡片浮在 `cell` 下方，下方放不下时在上方，浮在表格上、不挤动表格；文字按卡片宽度换行，
-/// 高过 [`CARD_MAX_H`] 时在卡片中按 `scroll` 滚动。第四个参数是（文档，（表格的 `Arc` 指针
-/// 地址，工作表序号，单元格））：同一格、同一宽度下换行的结果缓存起来，不必每帧重新量文字。
+/// 高过 [`CARD_MAX_H`] 时在卡片中按 `scroll` 滚动。同一格、同一宽度下复用换行结果。
 fn draw_cell_card(
     app: &mut App,
     frame: &mut Frame<'_>,
     (body, cell): (Rect, Rect),
-    (id, (table, sheet, at)): (DocumentId, (usize, usize, (usize, usize))),
+    at: (usize, usize),
     text: &str,
     scroll: f32,
+    selected: Option<&Range<usize>>,
 ) {
     let p = &*app.palette;
     let size = app.fonts.ui;
@@ -550,7 +630,7 @@ fn draw_cell_card(
     if w <= 2.0 * CARD_PAD || room.h <= 0.0 {
         return;
     }
-    let key = (id, table, sheet, at, w.to_bits(), size.to_bits());
+    let key = (at, w.to_bits(), size.to_bits());
     let lines = match app.preview.table_layout.card_lines.take() {
         Some((cached, lines)) if cached == key => lines,
         _ => wrap(frame, text, size, w - 2.0 * CARD_PAD),
@@ -576,12 +656,29 @@ fn draw_cell_card(
 
     crate::view::draw_floating_bar(frame, p, card, body);
     let clip = card.inset(1.0, CARD_PAD - 4.0).intersect(body);
-    for (i, line) in lines.iter().enumerate() {
-        let top = card.y + CARD_PAD + i as f32 * line_h - drawn_scroll(scroll);
-        if top + line_h < card.y || top > card.bottom() {
-            continue;
+    let first = Rect::new(
+        card.x + CARD_PAD,
+        card.y + CARD_PAD - drawn_scroll(scroll),
+        w - 2.0 * CARD_PAD,
+        line_h,
+    );
+    app.preview.table_layout.card_first = first;
+    let start = ((clip.y - first.y) / line_h).floor() as usize;
+    let end = ((clip.bottom() - first.y) / line_h).ceil() as usize;
+    let visible = start..end.min(lines.len());
+    app.preview.table_layout.card_visible = visible.clone();
+    for i in visible {
+        let bytes = &lines[i];
+        let row = Rect {
+            y: first.y + i as f32 * line_h,
+            ..first
+        };
+        let line = &text[bytes.clone()];
+        if let Some(selection) = selected {
+            let from = selection.start.saturating_sub(bytes.start);
+            let to = selection.end.min(bytes.end).saturating_sub(bytes.start);
+            draw_text_selection(app, frame, row, clip, line, from..to);
         }
-        let row = Rect::new(card.x + CARD_PAD, top, w - 2.0 * CARD_PAD, line_h);
         let baseline = ui_baseline(app, row, size);
         frame.text(Font::ui(size), (row.x, baseline), line, p.text, clip);
     }
@@ -594,12 +691,6 @@ fn draw_cell_card(
         frame.rect_clipped(thumb, 1.5, p.scrollbar, card);
     }
     app.preview.table_layout.card_lines = Some((key, lines));
-}
-
-/// 单元格 `cell` 中的文字 `text` 是否没有显示全：有多行，或者第一行放不下。
-fn cut_off(frame: &mut Frame<'_>, text: &str, size: f32, cell: Rect) -> bool {
-    let (_, over, more) = visible(frame, text, size, cell.w - 2.0 * PAD);
-    over || more
 }
 
 /// 返回单元格文字的第一行中显示得到的部分。
@@ -615,7 +706,7 @@ fn visible<'a>(
 ) -> (&'a str, bool, bool) {
     let mut width = 0.0;
     for (i, g) in text.grapheme_indices(true) {
-        if g.ends_with('\n') {
+        if matches!(g, "\n" | "\r" | "\r\n") {
             let more = !text[i..].trim_start().is_empty();
             return (&text[..i], false, more);
         }
@@ -627,65 +718,127 @@ fn visible<'a>(
     (text, false, false)
 }
 
-/// 把 `text` 按宽度 `max`（逻辑像素）换成多行。
-///
-/// 先按原有的换行分段，段内在放不下的地方断开：有空格时在最后一个空格处断，没有空格（如中文）
-/// 时在字与字之间断。逗号、句号、右括号这类不放在行首的标点留在上一行末尾，允许稍微超出宽度。
-fn wrap(frame: &mut Frame<'_>, text: &str, size: f32, max: f32) -> Vec<String> {
+/// 卡片按字素折行。保留各行在原文中的字节范围，拖选跨行时只复制原有的换行符。
+fn wrap(frame: &mut Frame<'_>, text: &str, size: f32, max: f32) -> Vec<Range<usize>> {
     let mut lines = Vec::new();
-    for paragraph in text.split('\n') {
-        let paragraph = paragraph.strip_suffix('\r').unwrap_or(paragraph);
-        let mut line = String::new();
-        let mut width = 0.0;
-        for c in paragraph.chars() {
-            let w = frame.measure(Font::ui(size), c.encode_utf8(&mut [0; 4]));
-            if width + w > max && !line.is_empty() && !NO_LINE_START.contains(c) {
-                let rest = match line.rfind(' ') {
-                    Some(at) if at > 0 && !c.is_whitespace() => line.split_off(at + 1),
-                    _ => String::new(),
-                };
-                lines.push(std::mem::replace(&mut line, rest));
-                width = frame.measure(Font::ui(size), &line);
-                // 断在空格处时，空格不留到下一行的开头。
-                if c == ' ' {
-                    continue;
-                }
-            }
-            line.push(c);
-            width += w;
+    let font = Font::ui(size);
+    let (mut start, mut width) = (0, 0.0);
+    let mut opportunity = None;
+    let mut previous = None;
+    for (at, g) in text.grapheme_indices(true) {
+        if matches!(g, "\n" | "\r" | "\r\n") {
+            lines.push(start..at);
+            start = at + g.len();
+            width = 0.0;
+            previous = None;
+            opportunity = None;
+            continue;
         }
-        lines.push(line);
+        let first = g.chars().next().unwrap_or(' ');
+        if previous.is_some_and(|c| winc_core::wrap::can_break(c, first)) {
+            opportunity = Some(at);
+        }
+        let w = frame.measure(font, g);
+        while at > start && width + w > max {
+            let end = opportunity.take().unwrap_or(at);
+            lines.push(start..end);
+            start = end;
+            width = frame.measure(font, &text[start..at]);
+        }
+        width += w;
+        previous = g.chars().next_back();
     }
+    lines.push(start..text.len());
     lines
 }
 
+/// 单元格和卡片共用排版引擎的选区范围，混排双向文字时一段选区可对应多块底色。
+fn draw_text_selection(
+    app: &App,
+    frame: &mut Frame<'_>,
+    row: Rect,
+    clip: Rect,
+    line: &str,
+    range: Range<usize>,
+) {
+    if range.is_empty() {
+        return;
+    }
+    let mut spans = Vec::new();
+    frame.selection_spans(
+        Font::ui(app.fonts.ui),
+        line,
+        cpui_render::Direction::of(line),
+        range,
+        |left, right| {
+            spans.push(Rect::new(row.x + left, row.y, right - left, row.h));
+        },
+    );
+    for band in spans {
+        frame.rect_clipped(band, 0.0, app.palette.selection, clip);
+    }
+}
+
 /// 绘制一个单元格的文字：只取第一行，放不下时截短；看起来是数字的靠右。
-fn draw_cell(app: &App, frame: &mut Frame<'_>, cell: Rect, text: &str, clip: Rect) {
+fn draw_cell(
+    app: &mut App,
+    frame: &mut Frame<'_>,
+    cell: Rect,
+    text: &str,
+    clip: Rect,
+    at: (usize, usize),
+    selected: Option<&Range<usize>>,
+) {
     let size = app.fonts.ui;
     let room = cell.w - 2.0 * PAD;
     if room <= 0.0 {
         return;
     }
     let (first, over, more) = visible(frame, text, size, room);
-    let shown = if over || more {
-        Cow::Owned(format!("{first}…"))
-    } else {
-        Cow::Borrowed(first)
+    let shown = (over || more).then(|| format!("{first}…"));
+    let fitted = match fit(frame, shown.as_deref().unwrap_or(first), size, room, false) {
+        Cow::Borrowed(_) => shown,
+        Cow::Owned(short) => Some(short),
     };
-    let fitted = fit(frame, &shown, size, room, false);
+    let line = fitted.as_deref().unwrap_or(first);
     let baseline = ui_baseline(app, cell, size);
     let left = if !over && parse_numeric(first).is_some() {
-        cell.right() - PAD - frame.measure(Font::ui(size), &fitted)
+        cell.right() - PAD - frame.measure(Font::ui(size), line)
     } else {
         cell.x + PAD
     };
-    frame.text(
+    // 只有截短过的文字带合成省略号，原文本身的省略号可选。
+    let end = if fitted.is_some() {
+        line.len() - '…'.len_utf8()
+    } else {
+        line.len()
+    };
+    let h = (size * 1.5).round();
+    let mut bounds = Rect::new(left, cell.y + (cell.h - h) * 0.5, 0.0, h);
+    if let Some(range) = selected {
+        draw_text_selection(
+            app,
+            frame,
+            bounds,
+            clip,
+            line,
+            range.start..range.end.min(end),
+        );
+    }
+    let right = frame.text(
         Font::ui(size),
         (left, baseline),
-        &fitted,
+        line,
         app.palette.text,
         clip,
     );
+    bounds.w = right - left;
+    app.preview.table_layout.cells.push(CellLine {
+        cell: at,
+        bounds,
+        end,
+        fitted,
+    });
 }
 
 /// 绘制第 `index` 个文档底部的一栏：左边各张工作表的标签（当前的一张有底色），右边说明表格
@@ -749,17 +902,48 @@ fn draw_bar(
         frame.text(Font::ui(size), (right, baseline), note, p.text_dim, bar);
         right -= 16.0;
     }
-    let strip = Rect::new(bar.x + 8.0, bar.y, (right - bar.x - 8.0).max(0.0), bar.h);
-
-    // 仅有多张工作表时绘制工作表标签；单表（如 CSV/TSV）只展示右侧的筛选摘要或截断提示。
-    if table.sheets.len() <= 1 {
+    // 多张工作表、或带独立列头的单表（如单表 SQLite 数据库）显示底栏表名标签；
+    // 单张 CSV/TSV 只展示右侧的筛选摘要或截断提示。
+    let show_single_tab = table.sheets.first().is_some_and(Sheet::has_headers);
+    if table.sheets.len() <= 1 && !show_single_tab {
         let layout = &mut app.preview.table_layout;
         layout.sheets.clear();
+        layout.sheets_btn = Rect::default();
         layout.bar = Rect::default();
         layout.bar_max = 0.0;
         layout.clear_filters_btn = clear_btn;
         return;
     }
+
+    // 多张表时在底栏最左侧放一个紧凑的列表图标按钮，点击向上弹出所有表的菜单，方便快速切换。
+    let mut sheets_btn = Rect::default();
+    let strip_x = if table.sheets.len() > 1 {
+        let side = bar.h - 12.0;
+        let btn = Rect::new(bar.x + 6.0, bar.y + 6.0, side, side);
+        let open = app.overlays.menu_button == Some(crate::app::MenuButton::TableSheets);
+        let hovered = btn.contains(mx, my);
+        if open {
+            frame.rect_clipped(btn, [RADIUS_ROW; 4], p.selected, bar);
+        } else if hovered {
+            frame.rect_clipped(btn, [RADIUS_ROW; 4], p.hover, bar);
+        }
+        let icon_color = if open || hovered {
+            p.text
+        } else {
+            p.text_muted
+        };
+        icons::list_view(
+            frame,
+            (btn.x + btn.w / 2.0, btn.y + btn.h / 2.0),
+            icon_color,
+            bar,
+        );
+        sheets_btn = btn;
+        btn.right() + 4.0
+    } else {
+        bar.x + 8.0
+    };
+    let strip = Rect::new(strip_x, bar.y, (right - strip_x).max(0.0), bar.h);
 
     // 各标签的名字、宽度和相对第一个标签的偏移。
     let names: Vec<(String, f32)> = (table.sheets.iter().enumerate())
@@ -836,6 +1020,7 @@ fn draw_bar(
 
     let layout = &mut app.preview.table_layout;
     layout.sheets = tabs;
+    layout.sheets_btn = sheets_btn;
     layout.bar = strip;
     layout.bar_max = max;
     layout.clear_filters_btn = clear_btn;
@@ -857,7 +1042,18 @@ fn column_widths(
         return widths.clone();
     }
     let size = app.fonts.ui;
+    let meta_size = header_meta_size(app);
     let mut widths = vec![COLUMN_MIN; sheet.columns];
+    for (column, header) in sheet.headers.iter().enumerate().take(sheet.columns) {
+        let mut w = frame.measure(Font::ui(size), &header.name) + 2.0 * PAD + 14.0;
+        if header.primary_key {
+            w += frame.measure(Font::ui(meta_size), "PK") + HEADER_PK_GAP;
+        }
+        if !header.type_name.is_empty() {
+            w += frame.measure(Font::ui(meta_size), &header.type_name) + HEADER_TYPE_GAP;
+        }
+        widths[column] = widths[column].max(w.min(COLUMN_MAX).ceil());
+    }
     for r in 0..sheet.row_count().min(MEASURED_ROWS) {
         for (column, text) in sheet.row(r).enumerate() {
             let first = text.lines().next().unwrap_or_default();

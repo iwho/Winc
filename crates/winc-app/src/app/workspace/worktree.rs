@@ -326,9 +326,8 @@ impl App {
         self.caches.wraps = Arc::default();
         self.caches.compares = Default::default();
         *self.caches.minimap.borrow_mut() = Default::default();
-        self.caches.line_widths = ((winc_editor::DocumentId(0), 0, 0, 0), Default::default());
-        self.caches.max_scroll_x = None;
-        self.caches.ruler_cache = None;
+        self.caches.line_widths = Default::default();
+        self.caches.ruler_cache.clear();
         self.caches.highlight_pending = false;
         self.caches.brace_cache.clear();
         self.preview = Default::default();

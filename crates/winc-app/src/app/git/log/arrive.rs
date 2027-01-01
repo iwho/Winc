@@ -9,9 +9,17 @@ use crate::app::NoticeKind;
 /// 上限；更远的提交用「转到修订版」直接定位。
 pub(super) const LOG_SEEK_LIMIT: usize = 10_000;
 
+/// 全部分支日志打开或切换仓库时自动定位 `HEAD` 最多读取的提交数（个）。
+///
+/// 避免检出较老分支/标签时在百万提交仓库中无上限拉取几十万提交；超出上限时停止自动追查，
+/// 用户可点击「定位到 HEAD」或按当前分支筛选。
+pub(super) const LOG_HEAD_SEEK_LIMIT: usize = 2_000;
+
 /// 自动读取更多历史以定位提交的目标。
 #[derive(Debug, Clone)]
 pub(super) enum SeekTarget {
+    /// 全部分支模式首次加载时定位 `HEAD`（直接从 `--decorate=full` 的提交标签识别，不依赖状态）。
+    Head { limit: usize },
     /// 转到指定提交。刷新跟随 HEAD 的日志时只恢复到原来读过的深度。
     Commit { key: CommitKey, limit: usize },
     /// 点击父提交或提交图连线后定位，读取到 `limit` 个提交时放弃。
@@ -83,9 +91,20 @@ impl App {
     pub(in crate::app) fn poll_log(&mut self) {
         while let Ok(loaded) = self.git.log.results.1.try_recv() {
             match loaded {
-                Loaded::Choices { cancel, result } => {
+                Loaded::HistoryRoot { path, lines, root } => {
+                    match root {
+                        Some(root) => self.open_history_in(root, path, lines),
+                        None => self.flash_no_history_repository(),
+                    }
+                    self.request_redraw();
+                }
+                Loaded::Choices {
+                    cancel,
+                    items,
+                    error,
+                } => {
                     if !cancel.is_cancelled() {
-                        self.log_choices_arrived(result);
+                        self.log_choices_arrived(items, error);
                     }
                 }
                 Loaded::GoTo {
@@ -118,6 +137,70 @@ impl App {
                     result,
                     stream,
                 } => self.log_commits_arrived(doc, generation, result, stream),
+                Loaded::LogMetadata {
+                    doc,
+                    generation,
+                    unmerged,
+                    suggest_graph,
+                } => self.log_metadata_arrived(doc, generation, unmerged, suggest_graph),
+                Loaded::CommitGraph {
+                    root,
+                    cancel,
+                    result,
+                } => {
+                    if cancel.is_cancelled() {
+                        continue;
+                    }
+                    if self
+                        .git
+                        .log
+                        .commit_graph_building
+                        .as_ref()
+                        .is_some_and(|(r, _)| r == &root)
+                    {
+                        self.git.log.commit_graph_building = None;
+                        self.dismiss_notice(crate::app::NoticeKey::GitCommitGraph);
+                    }
+                    let name = self.log_repository_name(&root);
+                    match result {
+                        Ok(()) => {
+                            self.git.log.invalidate_repo_cache(&root);
+                            self.notify(
+                                NoticeKind::Done,
+                                t!("git-commit-graph-done", name = name.as_str()),
+                            );
+                            // 若该仓库此前因缺少索引超时报错，建完索引后自动重拉以立即恢复。
+                            let errored: Vec<DocumentId> = self
+                                .log_documents()
+                                .filter(|d| {
+                                    d.log.as_deref().is_some_and(|v| {
+                                        v.error.is_some() && v.roots().contains(&root)
+                                    })
+                                })
+                                .map(|d| d.id)
+                                .collect();
+                            for id in errored {
+                                self.reload_log(id);
+                            }
+                        }
+                        Err(error) => {
+                            let action = self.git_trust_action(Some(&root));
+                            if action.is_some() {
+                                self.git.log.commit_graph_prompted.remove(&root);
+                            }
+                            self.notify_optional(
+                                NoticeKind::Error,
+                                t!(
+                                    "git-commit-graph-failed",
+                                    name = name.as_str(),
+                                    error = error
+                                ),
+                                None,
+                                action,
+                            );
+                        }
+                    }
+                }
                 Loaded::Pinned {
                     doc,
                     generation,
@@ -254,6 +337,15 @@ impl App {
                         t!("git-log-file-restore-failed", error = e),
                     ),
                 },
+                Loaded::RepositoryRefs {
+                    root,
+                    cancel,
+                    result,
+                } => {
+                    if !cancel.is_cancelled() {
+                        self.log_refs_arrived(root, result);
+                    }
+                }
                 Loaded::Branches {
                     doc,
                     generation,
@@ -329,11 +421,12 @@ impl App {
                     }
                 }
                 Loaded::Diff { request, .. } if request != self.git.log.diff_request => {}
-                // 等待结果期间关掉了那个仓库的日志：不在此处打开标签。
-                Loaded::Diff { source, .. } if !self.log_open_in(&source.root) => {}
+                // 等待结果期间关掉了那个仓库的日志或更换了目录：不在此处打开标签。
+                Loaded::Diff { source, .. } if !self.log_diff_open(&source) => {}
                 Loaded::Diff {
                     source,
                     file,
+                    line,
                     title,
                     view,
                     ..
@@ -369,8 +462,11 @@ impl App {
                         self.reveal_log_files_selected();
                         self.notify_shell_file_opened(crate::shell::ShellFileOpenSource::Tools);
                         self.relayout();
-                        self.clamp_scroll();
-                        self.land_diff_file();
+                        self.show_first_hunk(index);
+                        match line {
+                            Some(line) => self.land_diff_line(line),
+                            None => self.land_diff_file(),
+                        }
                     }
                     Err(e) => {
                         self.diff.land = None;
@@ -419,6 +515,51 @@ impl App {
         }
     }
 
+    /// 只向原来的日志补上合并标记，加载较慢且缺少索引的仓库每次会话只提示一次。
+    fn log_metadata_arrived(
+        &mut self,
+        doc: DocumentId,
+        generation: u64,
+        unmerged: Option<HashSet<String>>,
+        suggest_graph: bool,
+    ) {
+        // 隐藏的日志要等再次显示才刷新，此时版本号还没变化。
+        if self.git.log.dirty.contains(&doc) {
+            return;
+        }
+        let Some(view) = self
+            .log_document_mut(doc)
+            .and_then(|d| d.log.as_deref_mut())
+            .filter(|view| view.generation() == generation)
+        else {
+            return;
+        };
+        // 补标记期间翻页失败会清空提交，此时只保留建立索引的建议。
+        if !view.commits.is_empty() {
+            view.unmerged = unmerged;
+        }
+        let Some(root) = view.root.as_ref().filter(|_| suggest_graph).cloned() else {
+            return;
+        };
+        if self
+            .git
+            .log
+            .commit_graph_building
+            .as_ref()
+            .is_some_and(|(r, _)| r == &root)
+            || !self.git.log.commit_graph_prompted.insert(root.clone())
+        {
+            return;
+        }
+        let name = self.log_repository_name(&root);
+        self.notify_detailed(
+            NoticeKind::Info,
+            t!("git-commit-graph-slow", name = name.as_str()),
+            t!("git-commit-graph-slow-detail"),
+            crate::app::NoticeAction::WriteCommitGraph(root),
+        );
+    }
+
     /// 文档 `doc` 的日志接上了一批提交（`first` 为重取之后的第一批）：处理等待定位的目标，
     /// 第一批到达时选中提交。
     fn log_batch_applied(&mut self, doc: DocumentId, first: bool) {
@@ -438,6 +579,15 @@ impl App {
             .take_if(|(id, _)| *id == doc)
             .map(|(_, target)| target);
         let found = match seek {
+            Some(SeekTarget::Head { limit }) => {
+                let row = view.head_row();
+                if row.is_none() && !view.complete && view.commits.len() < limit {
+                    self.git.log.seek = Some((doc, SeekTarget::Head { limit }));
+                    self.load_log(doc);
+                    return;
+                }
+                row
+            }
             Some(SeekTarget::Commit { key, limit }) => {
                 let row = view.commits.iter().position(|c| key.matches(c));
                 if row.is_none() && !view.complete && view.commits.len() < limit {

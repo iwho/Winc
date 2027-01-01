@@ -1,4 +1,4 @@
-//! 转换 limn 的连续词法范围，保留正则字面量的范围供编辑功能使用。
+//! 转换 limn 的连续词法范围，保留宿主语言的字面量范围供编辑功能使用。
 
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
@@ -11,10 +11,11 @@ mod jsx;
 mod makefile;
 pub(crate) mod markup;
 
-/// 正则字面量的内容及其定界符。
-pub(crate) const REGEX: u8 = 1;
+/// 按原类别着色，但代码分析视为字符串（正则字面量、嵌入代码的 heredoc）。
+pub(crate) const AS_STRING: u8 = 1;
 /// 该范围的括号不参与代码配对。
 pub(crate) const NO_BRACKETS: u8 = 2;
+const STRING_FLAGS: u8 = AS_STRING | NO_BRACKETS;
 
 /// 范围转换跨行保留的状态，与 limn 的续扫状态一起保存在行首。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -22,17 +23,36 @@ pub(crate) struct State {
     jsx: jsx::Jsx,
     markup: markup::State,
     make: makefile::State,
+    /// 位于 `/**` 与 `*/` 之间。
+    doc: bool,
 }
 
 impl State {
     pub(crate) fn is_initial(&self) -> bool {
-        self.jsx.is_initial()
+        !self.doc
+            && self.jsx.is_initial()
             && self.markup == markup::State::default()
             && self.make == makefile::State::default()
     }
 
+    /// 文档注释中只保留标签与类型的类别，其余范围一律归为注释。
+    fn doc_comment(&mut self, token: &str, kind: L) -> L {
+        if kind == L::Comment {
+            self.doc = !token.contains("*/") && (self.doc || token.starts_with("/**"));
+            kind
+        } else if self.doc && !matches!(kind, L::Keyword | L::Type) {
+            L::Comment
+        } else {
+            kind
+        }
+    }
+
     pub(crate) fn comment_language(&self, host: &'static Language) -> &'static Language {
         self.markup.comment_language(host)
+    }
+
+    pub(crate) fn in_jsx_text(&self) -> bool {
+        self.jsx.in_text()
     }
 }
 
@@ -70,6 +90,10 @@ pub(crate) fn each_from(
         return;
     }
     let registry = registry(language);
+    let mut boundaries = heredoc_boundaries(language, grammar, source, base, checkpoint)
+        .into_iter()
+        .peekable();
+    let mut embedded = false;
     let state = RefCell::new(initial.clone());
     convert(language, source, base, &state, &mut emit, |_, scan| {
         let stopped = Cell::new(false);
@@ -82,9 +106,18 @@ pub(crate) fn each_from(
             |token| {
                 let (start, end) = token.span();
                 if !stopped.get()
-                    && let Some(span) = clip_to_chars(source, start, end)
+                    && let Some(mut span) = clip_to_chars(source, start, end)
                 {
-                    stopped.set(!scan(span, token.kind));
+                    // limn 会合并相邻的同色范围，跨过正文边界时分别转换。
+                    while let Some(at) = boundaries.next_if(|&at| at < span.end) {
+                        if span.start < at && !scan(span.start..at, token.kind, embedded) {
+                            stopped.set(true);
+                            return;
+                        }
+                        span.start = at;
+                        embedded = !embedded;
+                    }
+                    stopped.set(!scan(span, token.kind, embedded));
                 }
             },
             |offset, checkpoint| !stopped.get() && save(offset, checkpoint, &state.borrow()),
@@ -92,9 +125,45 @@ pub(crate) fn each_from(
     });
 }
 
+fn has_heredocs(language: &Language) -> bool {
+    matches!(language.id, "php" | "ruby" | "shell" | "perl")
+}
+
+/// limn 展开嵌入语言后不再报告外层字符串。仅在可能含 heredoc 的片段中从同一检查点
+/// 不带注册表扫描，利用宿主规则返回的整行字符串范围，不自行解析定界符和插值。
+fn heredoc_boundaries(
+    language: &Language,
+    grammar: &limn::Grammar,
+    source: &str,
+    base: usize,
+    checkpoint: &limn::Checkpoint,
+) -> Vec<usize> {
+    let mut boundaries = Vec::new();
+    if has_heredocs(language) && (!checkpoint.is_initial() || source[base..].contains("<<")) {
+        limn::scan_from(
+            &source[base..],
+            base,
+            checkpoint,
+            Some(grammar),
+            None,
+            |token| {
+                let (start, end) = token.span();
+                if token.kind == L::String
+                    && (start == base || source.as_bytes()[start - 1] == b'\n')
+                    && (end == source.len() || source.as_bytes()[end - 1] == b'\n')
+                {
+                    boundaries.extend([start, end]);
+                }
+            },
+            |_, _| true,
+        );
+    }
+    boundaries
+}
+
 /// 含有嵌入代码的语言按名称查找嵌入区域的规则。
 pub(crate) fn registry(language: &Language) -> Option<&'static limn::Registry> {
-    (markup::embeds(language) || language.id == "php").then(limn::lang::all)
+    (markup::embeds(language) || has_heredocs(language)).then(limn::lang::all)
 }
 
 /// 把 `scan` 给出的 limn 范围转换成编辑器的着色范围，`first` 之前的范围只用于推算状态。
@@ -104,7 +173,7 @@ fn convert(
     first: usize,
     state: &RefCell<State>,
     emit: &mut impl FnMut(Range<usize>, Option<TokenKind>, u8) -> bool,
-    scan: impl FnOnce(usize, &mut dyn FnMut(Range<usize>, L) -> bool),
+    scan: impl FnOnce(usize, &mut dyn FnMut(Range<usize>, L, bool) -> bool),
 ) {
     let grammar = language.limn.expect("缺少词法规则")();
     let markup = markup::embeds(language) || language.id == "xml";
@@ -117,7 +186,13 @@ fn convert(
     let verilog = language.id == "verilog";
     let types = language.capitalized_types || markup;
     if regex_flags.is_empty() && !(verilog || types) {
-        scan(first, &mut |span, raw| {
+        // PowerShell 的 `$(` 和 Clojure 的 `#{` 归为关键字，对应的闭括号归为标点，两者都参与配对。
+        let keyword_brackets = matches!(language.id, "powershell" | "clojure");
+        scan(first, &mut |span, raw, embedded| {
+            if embedded {
+                return emit(span, color(raw), STRING_FLAGS);
+            }
+            let raw = state.borrow_mut().doc_comment(&source[span.clone()], raw);
             let kind = match raw {
                 L::String | L::Variable
                     if language.id == "sql" && source[span.clone()].starts_with(['"', '`']) =>
@@ -127,7 +202,8 @@ fn convert(
                 L::Variable => variable(language, source, &span),
                 _ => language_color(language, &source[span.clone()], raw),
             };
-            emit(span, kind, if kind.is_some() { NO_BRACKETS } else { 0 })
+            let brackets = kind.is_none() || (keyword_brackets && raw == L::Keyword);
+            emit(span, kind, if brackets { 0 } else { NO_BRACKETS })
         });
         return;
     }
@@ -136,7 +212,10 @@ fn convert(
     let mut through = 0;
     let jsx = matches!(grammar.name(), "jsx" | "tsx");
     let mut emit = |span: Range<usize>, kind, flags| span.end <= first || emit(span, kind, flags);
-    scan(first, &mut |mut span, kind| {
+    scan(first, &mut |mut span, kind, embedded| {
+        if embedded {
+            return emit(span, color(kind), STRING_FLAGS);
+        }
         span.start = span.start.max(through);
         if span.is_empty() {
             return true;
@@ -146,7 +225,11 @@ fn convert(
             in_regex = false;
         }
         let mut state = state.borrow_mut();
-        let tint = if language.id == "arkts" && source[span.clone()] == *"constructor" {
+        let kind = state.doc_comment(&source[span.clone()], kind);
+        let tint = if kind != L::Comment
+            && language.id == "arkts"
+            && source[span.clone()] == *"constructor"
+        {
             Some(TokenKind::Keyword)
         } else if kind == L::Variable {
             let prefix = &source[..span.start];
@@ -155,6 +238,8 @@ fn convert(
             } else {
                 variable(language, source, &span)
             }
+        } else if jsx && kind == L::Property && state.jsx.in_tag() {
+            Some(TokenKind::Attribute)
         } else if markup {
             state.markup.color(language, source, &span, kind)
         } else {
@@ -168,7 +253,7 @@ fn convert(
                 .count();
             if count != 0 {
                 let end = span.start + count;
-                if !emit(span.start..end, tint, REGEX | NO_BRACKETS) {
+                if !emit(span.start..end, tint, STRING_FLAGS) {
                     return false;
                 }
                 span.start = end;
@@ -196,7 +281,7 @@ fn convert(
                 let slash = span.start + i;
                 let (end, flags) = if in_regex {
                     flags_start = slash + 1;
-                    (slash + 1, REGEX | NO_BRACKETS)
+                    (slash + 1, STRING_FLAGS)
                 } else {
                     (slash, 0)
                 };
@@ -216,11 +301,11 @@ fn convert(
                 || emit(
                     start..span.end,
                     None,
-                    if in_regex { REGEX | NO_BRACKETS } else { 0 },
+                    if in_regex { STRING_FLAGS } else { 0 },
                 );
         }
         if in_regex {
-            return emit(span, tint, REGEX | NO_BRACKETS);
+            return emit(span, tint, STRING_FLAGS);
         }
         if kind == L::Operator
             && let Some(jsx) = jsx.as_deref_mut()
@@ -231,7 +316,10 @@ fn convert(
             if kind == L::Plain && jsx.as_deref().is_some_and(jsx::Jsx::in_text) {
                 return emit(span, None, NO_BRACKETS);
             }
-            if (language.capitalized_types || state.markup.in_script()) && span.end > first {
+            // GDScript 的节点引用是一个整体，路径中大写开头的节点名不是类型。
+            let node = language.id == "gdscript" && tint == Some(TokenKind::Variable);
+            if !node && (language.capitalized_types || state.markup.in_script()) && span.end > first
+            {
                 return capitalized(source, span, tint, &mut emit);
             }
         }
@@ -312,7 +400,7 @@ fn variable(language: &Language, source: &str, span: &Range<usize>) -> Option<To
     if language.id == "julia" && token.starts_with('@') {
         return Some(TokenKind::Decorator);
     }
-    if matches!(language.id, "arkts" | "cangjie") && token.starts_with('@') {
+    if matches!(language.id, "arkts" | "cangjie" | "gdscript") && token.starts_with('@') {
         return Some(TokenKind::Decorator);
     }
     (token.starts_with(['$', '@', '%', '&', '*'])

@@ -48,9 +48,8 @@ pub(super) struct Session {
     open: Option<bool>,
     /// 命令在可视模式下执行时选区覆盖的范围。
     pub(super) extent: Option<Extent>,
-    /// 替换模式下被覆盖的字符，按键入的顺序排列；`None` 表示键入时没有覆盖字符。不在替换
-    /// 模式时为 `None`。
-    replaced: Option<Vec<Option<String>>>,
+    /// 替换模式下每次写入的字符数与被覆盖的原文，换行记为 `None`。不在替换模式时为 `None`。
+    replaced: Option<Vec<Option<(usize, String)>>>,
     /// 离开时光标的位置。
     after: After,
     /// 插入开始的位置。
@@ -89,7 +88,7 @@ fn size(input: &Input) -> usize {
 }
 
 /// 返回由不带范围的命令 `action` 组成的命令。
-fn plain(action: Action) -> Command {
+pub(super) fn plain(action: Action) -> Command {
     Command {
         register: None,
         count: None,
@@ -162,7 +161,7 @@ impl Vim {
     }
 
     /// 在第 `line` 行的下方（`below` 为真）或上方新开一行，光标放在新行上。
-    fn open_line(&mut self, host: &mut impl Host, line: usize, below: bool) {
+    pub(super) fn open_line(&mut self, host: &mut impl Host, line: usize, below: bool) {
         let text = host.text();
         if below {
             host.open_line(text.line_end(line));
@@ -171,12 +170,8 @@ impl Vim {
         }
         let cursor = self.caret(host);
         let start = text.line_start(line);
-        let indent = if host.keeps_indent() {
-            text.substring(start, start + text::indent_chars(text, line))
-        } else {
-            String::new()
-        };
-        let pos = start + indent.chars().count();
+        let pos = super::operate::kept_indent(host, line);
+        let indent = text.substring(start, pos);
         let change = Change {
             start,
             removed: String::new(),
@@ -233,6 +228,9 @@ impl Vim {
             && self.parser.pending().is_empty()
         {
             self.play(host, &Input::Backspace { word: false });
+            return true;
+        }
+        if self.helix.on && self.helix_insert_key(host, key) {
             return true;
         }
         match self.parser.feed(Mode::Insert, key) {
@@ -309,6 +307,8 @@ impl Vim {
                     }
                 }
             }
+            Action::InsertBreakUndo => host.break_undo(),
+            Action::InsertNormal if self.helix.on => {}
             Action::InsertNormal => self.suspend_insert(shared, host),
             _ => {}
         }
@@ -336,36 +336,40 @@ impl Vim {
         self.play(host, &Input::Text(text.to_owned()));
     }
 
-    /// 记下替换模式中一次键入覆盖的字符。
-    fn note_replaced(&mut self, old: Option<String>) {
+    /// 记下替换模式中一次键入的长度与原文。
+    fn note_replaced(&mut self, old: Option<(usize, String)>) {
         if let Some(replaced) = self.insert.as_mut().and_then(|s| s.replaced.as_mut()) {
             replaced.push(old);
         }
     }
 
-    /// 以 `typed` 的各个字符依次覆盖光标处的字符。
+    /// 以 `typed` 的各个字素依次覆盖光标处的字素。
     fn overwrite(&mut self, host: &mut impl Host, typed: &str) {
-        for c in typed.chars() {
+        for grapheme in movement::graphemes(typed) {
             let text = host.text();
             let pos = host.selection().head.min(text.end_pos());
-            if c == '\n' || c == '\r' {
+            if matches!(grapheme, "\n" | "\r" | "\r\n") {
                 host.input(&Input::Newline);
                 self.note_replaced(None);
                 continue;
             }
             let next = text::next_in_line(text, pos);
-            let old = next.map(|next| text.substring(pos, next));
+            let old = next
+                .map(|next| text.substring(pos, next))
+                .unwrap_or_default();
             let change = Change {
                 start: pos,
-                removed: old.clone().unwrap_or_default(),
-                inserted: c.to_string(),
+                removed: old.clone(),
+                inserted: grapheme.to_owned(),
             };
-            if !host.apply(vec![change], pos, pos + 1) {
+            let len = grapheme.chars().count();
+            let after = pos + len;
+            if !host.apply(vec![change], pos, after) {
                 self.error(host, Message::TooLarge);
                 return;
             }
-            host.set_selection(Selection::point(pos + 1));
-            self.note_replaced(old);
+            host.set_selection(Selection::point(after));
+            self.note_replaced(Some((len, old)));
         }
     }
 
@@ -386,11 +390,15 @@ impl Vim {
             host.set_selection(Selection::point(left));
             return;
         };
-        let start = movement::prev_grapheme(text, pos);
+        // 写入的组合字符可能并入前一个字素，退格只移除本次写入的部分。
+        let (start, inserted) = match old {
+            Some((len, old)) => (pos.saturating_sub(len), old),
+            None => (movement::prev_grapheme(text, pos), String::new()),
+        };
         let change = Change {
             start,
             removed: text.substring(start, pos),
-            inserted: old.unwrap_or_default(),
+            inserted,
         };
         if host.apply(vec![change], pos, start) {
             host.set_selection(Selection::point(start));
@@ -412,6 +420,7 @@ impl Vim {
     ///
     /// 此前的输入结束一个撤销单元；之后的输入另起一个，点重复只重放之后的输入。
     pub fn insert_moved(&mut self, host: &mut impl Host) {
+        self.helix_insert_moved();
         let Some(session) = &mut self.insert else {
             return;
         };
@@ -500,11 +509,14 @@ impl Vim {
 
     /// 离开插入模式：按次数重复输入，光标左移一个字符，并把这次插入记为上一次修改。
     pub(super) fn leave_insert(&mut self, shared: &mut Shared, host: &mut impl Host) {
+        if self.helix.on {
+            return self.helix_leave_insert(shared, host);
+        }
         self.finish_insert(shared, host, true);
     }
 
     /// 结束进行中的插入；`left` 为真时光标左移一个字符，否则只从行尾之后退到字符上。
-    fn finish_insert(&mut self, shared: &mut Shared, host: &mut impl Host, left: bool) {
+    pub(super) fn finish_insert(&mut self, shared: &mut Shared, host: &mut impl Host, left: bool) {
         let Some(mut session) = self.insert.take() else {
             return;
         };
@@ -566,7 +578,7 @@ impl Vim {
             self.change_index = None;
         }
         self.mode = Mode::Normal;
-        let all = host.selections();
+        let (all, index) = super::selections(host);
         let text = host.text();
         // 没有输入时光标按通常的方式左移。
         let after = match session.after {
@@ -577,8 +589,6 @@ impl Vim {
             After::Left if all.len() > 1 => {
                 // 多个光标：各自左移一个字符。
                 let text = host.text();
-                let primary = host.selection();
-                let index = all.iter().position(|s| *s == primary).unwrap_or(0);
                 let moved: Vec<Selection> = (all.iter())
                     .map(|s| {
                         let head = s.head.min(text.end_pos());

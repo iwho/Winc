@@ -104,6 +104,45 @@ fn errors_are_reported_and_leave_the_text_alone() {
 }
 
 #[test]
+fn sort_unique_keeps_distinct_lines_with_equal_sort_keys() {
+    let mut s = Session::new("2 b\n1 a\n1 b\n1 b");
+    s.ex("sort nu");
+    assert_eq!(s.text(), "1 a\n1 b\n2 b");
+}
+
+#[test]
+fn edits_do_not_run_on_a_bad_pattern_or_after_a_command_left_to_the_host() {
+    let mut s = Session::new("one\ntwo\nthree");
+    for (line, message, apps) in [
+        (r"v/\1/d", Message::BadArgument, 0),
+        ("w copy.txt | %d", Message::Unsupported, 1),
+        ("bn | %d", Message::Unsupported, 1),
+    ] {
+        s.ex(line);
+        assert_eq!(s.messages(), [message], "{line}");
+        assert_eq!(s.text(), "one\ntwo\nthree", "{line}");
+        assert_eq!(std::mem::take(&mut s.host.apps).len(), apps, "{line}");
+    }
+    // 之后的按键不受影响。
+    s.keys("x");
+    assert_eq!(s.text(), "ne\ntwo\nthree");
+}
+
+#[test]
+fn pending_writes_and_jumps_keep_the_source_text() {
+    let mut s = Session::new("one\ntwo");
+    s.keys("x");
+    for line in ["w copy.txt | undo", "normal 'Add", "normal gtu"] {
+        s.ex(line);
+        assert_eq!(s.text(), "ne\ntwo", "{line}");
+        assert_eq!(s.messages(), [Message::Unsupported], "{line}");
+    }
+    s.keys("u").ex("bn | redo");
+    assert_eq!(s.text(), "one\ntwo");
+    assert_eq!(s.messages(), [Message::Unsupported]);
+}
+
+#[test]
 fn playback_stops_at_the_limits() {
     let mut s = Session::new("@a");
     s.vim.limit_playback(10_000, Duration::from_secs(60));
@@ -201,6 +240,24 @@ fn mapping(mode: Mode, keys: &str, to: &str) -> Mapping {
 }
 
 #[test]
+fn a_mapping_can_split_the_undo_unit_while_inserting() {
+    let mut s = Session::new("");
+    s.shared
+        .set_mappings(vec![mapping(Mode::Insert, "<Space>", "<Space><C-g>u")]);
+    s.keys("ione two three<Esc>");
+    // 点重复仍重放整次插入。
+    s.keys("$.");
+    assert_eq!(s.text(), "one two threone two threee");
+    s.keys("u");
+    s.keys("u");
+    assert_eq!(s.text(), "one two ");
+    s.keys("u");
+    assert_eq!(s.text(), "one ");
+    s.keys("<C-r>");
+    assert_eq!(s.text(), "one two ");
+}
+
+#[test]
 fn mappings_wait_for_more_keys_and_do_not_recurse() {
     let mut s = Session::new("one two\nthree");
     s.shared.set_mappings(vec![
@@ -218,12 +275,12 @@ fn mappings_wait_for_more_keys_and_do_not_recurse() {
             to: Mapped::Command("Save".into()),
         },
     ]);
-    // 插入模式下等待中的字符先显示，匹配之后撤回。
+    // 插入模式下等待中的字符尚不写入文本，匹配映射不会改动文本或撤销记录。
     s.keys("ij");
     assert!(s.vim.awaits_mapping());
     assert_eq!(
         (s.text().as_str(), s.vim.mode()),
-        ("jone two\nthree", Mode::Insert)
+        ("one two\nthree", Mode::Insert)
     );
     s.keys("k");
     assert!(!s.vim.awaits_mapping());
@@ -231,10 +288,11 @@ fn mappings_wait_for_more_keys_and_do_not_recurse() {
         (s.text().as_str(), s.vim.mode()),
         ("one two\nthree", Mode::Normal)
     );
-    // 没有匹配时已显示的字符留下，后面的按键按原样处理。
+    assert!(!s.host.history.is_dirty());
+    // 没有匹配时保存的字符与后面的按键按原样处理。
     s.keys("ijx<Esc>");
     assert_eq!(s.text(), "jxone two\nthree");
-    // 等待超时：已显示的字符留下。
+    // 等待超时：保存的字符写入文本。
     s.keys("uij");
     s.vim.timeout(&mut s.shared, &mut s.host);
     assert!(!s.vim.awaits_mapping());
@@ -278,4 +336,28 @@ fn mappings_wait_for_more_keys_and_do_not_recurse() {
         (s.register('a').as_str(), s.register('0').as_str()),
         ("Y", "three")
     );
+}
+
+#[test]
+fn writing_and_closing_never_fall_back_to_the_current_document() {
+    let mut s = Session::new("one\ntwo");
+    for line in [
+        "w !sudo tee %",
+        "%w !cat",
+        "up !cat",
+        "w >> log.txt",
+        "w! >>log.txt",
+        "wq other.txt",
+        "x other.txt",
+        "bd! 2",
+        "2bd",
+        "bd main.rs",
+        "tabc 2",
+    ] {
+        s.ex(line);
+        assert_eq!(s.host.apps, [], "{line}");
+        assert_eq!(s.messages(), [Message::Unsupported], "{line}");
+    }
+    s.ex("w other.txt").ex("wq").ex("bd!");
+    assert_eq!(s.host.apps.len(), 3);
 }

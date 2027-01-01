@@ -3,7 +3,8 @@
 //! 文件为 JSONC，`folders` 列出各目录：`path` 为相对项目文件所在目录的路径或绝对路径，`name`
 //! 为可选的显示名；远端目录另写 `host`（`ssh` 主机名），`path` 为远端绝对路径。第一项为打开的
 //! 目录，其余为附加目录。打开的标签等现场记在状态文件中（见 [`crate::Session`]），不写入项目
-//! 文件。改写时只替换 `folders` 的值，保留其余内容和注释。
+//! 文件。本机项目文件的顶层布尔值 `watch` 覆盖主机的递归监视和快速打开索引开关。
+//! 改写时只替换 `folders` 的值，保留其余内容和注释。
 //!
 //! 其他编辑器的项目文件只读：VS Code 的 `.code-workspace`、Sublime Text 的 `.sublime-project`
 //! 同样列出 `folders`；IDEA 的项目见 [`foreign`]。
@@ -87,14 +88,33 @@ pub fn is_project_file(path: &Path) -> bool {
 ///
 /// 读不了文件时返回 [`ProjectError::Io`]，内容无效或不是项目文件时返回 [`ProjectError::Invalid`]。
 pub fn read_project(path: &Path) -> Result<Vec<ProjectFolder>, ProjectError> {
+    read_project_with_watch(path).map(|(folders, _)| folders)
+}
+
+/// 同 [`read_project`]，一并返回本机 `.winc-project` 中指定的监视开关。
+///
+/// # Errors
+///
+/// 同 [`read_project`]。
+pub fn read_project_with_watch(
+    path: &Path,
+) -> Result<(Vec<ProjectFolder>, Option<bool>), ProjectError> {
     let kind = project_kind(path).ok_or(ProjectError::Invalid)?;
     let text = winc_backend::fs::read_to_string(path).map_err(ProjectError::Io)?;
     let dir = path.parent().unwrap_or(Path::new(""));
-    let folders = match kind {
-        ProjectKind::Idea => foreign::parse_ipr(&text, dir),
-        ProjectKind::Winc | ProjectKind::VsCode | ProjectKind::Sublime => parse_project(&text, dir),
+    if kind == ProjectKind::Idea {
+        return foreign::parse_ipr(&text, dir)
+            .map(|folders| (folders, None))
+            .ok_or(ProjectError::Invalid);
+    }
+    let (root, _) = Json::parse_jsonc(&text).ok_or(ProjectError::Invalid)?;
+    let folders = project_folders(&root, dir).ok_or(ProjectError::Invalid)?;
+    let watch = if kind == ProjectKind::Winc && !winc_backend::is_remote(path) {
+        root.get("watch").and_then(Json::as_bool)
+    } else {
+        None
     };
-    folders.ok_or(ProjectError::Invalid)
+    Ok((folders, watch))
 }
 
 /// 解析项目文件的内容 `text`，相对路径按目录 `dir` 展开；无效或没有目录时返回 `None`。
@@ -104,6 +124,10 @@ pub fn read_project(path: &Path) -> Result<Vec<ProjectFolder>, ProjectError> {
 /// 按 POSIX 的写法解析在同一主机上（见 [`winc_backend::resolve`]）。
 pub fn parse_project(text: &str, dir: &Path) -> Option<Vec<ProjectFolder>> {
     let (root, _) = Json::parse_jsonc(text)?;
+    project_folders(&root, dir)
+}
+
+fn project_folders(root: &Json, dir: &Path) -> Option<Vec<ProjectFolder>> {
     let entries = root.as_object()?.get("folders")?.as_array()?;
     let folders: Vec<ProjectFolder> = entries
         .iter()
@@ -193,11 +217,23 @@ pub fn write_project(path: &Path, folders: &[PathBuf]) -> io::Result<bool> {
     Ok(true)
 }
 
-/// `a` 和 `b` 是否为同一个目录：都能规范化时比较规范化后的路径。
+/// `a` 和 `b` 是否为同一个目录：都能规范化时比较规范化后的路径，否则按字面消去 `.` 和 `..`
+/// 后比较。
 fn same_dir(a: &Path, b: &Path) -> bool {
+    let lexical = |path: &Path| {
+        let mut out = PathBuf::new();
+        for part in path.components() {
+            match part {
+                Component::CurDir => {}
+                Component::ParentDir => _ = out.pop(),
+                other => out.push(other),
+            }
+        }
+        out
+    };
     match (crate::files::canonicalize(a), crate::files::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
+        _ => lexical(a) == lexical(b),
     }
 }
 
@@ -230,10 +266,12 @@ fn folders_value(entries: &[Entry]) -> String {
 
 /// 在顶层对象中把 `folders` 的值换成 `value`；没有这一项时加在对象开头。
 fn replace_folders(text: &str, value: &str) -> String {
-    match folders_span(text) {
+    let bom = if text.starts_with('\u{feff}') { 3 } else { 0 };
+    let root = skip_blank(text.as_bytes(), bom);
+    match folders_span(text, root) {
         Some((start, end)) => format!("{}{value}{}", &text[..start], &text[end..]),
         None => {
-            let open = text.find('{').map_or(0, |at| at + 1);
+            let open = text[root..].find('{').map_or(0, |at| root + at + 1);
             let rest = text[open..].trim_start();
             let comma = if rest.starts_with('}') { "" } else { "," };
             format!(
@@ -245,10 +283,9 @@ fn replace_folders(text: &str, value: &str) -> String {
     }
 }
 
-/// 返回顶层对象中 `folders` 的值在 `text` 中的字节范围；没有这一项时返回 `None`。
-fn folders_span(text: &str) -> Option<(usize, usize)> {
+/// 返回从 `at` 开始的顶层对象中 `folders` 的值在 `text` 中的字节范围，没有这一项时返回 `None`。
+fn folders_span(text: &str, mut at: usize) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
-    let mut at = skip_blank(bytes, 0);
     if bytes.get(at) != Some(&b'{') {
         return None;
     }

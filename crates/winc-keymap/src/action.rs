@@ -5,6 +5,7 @@ use super::*;
 mod english;
 mod group;
 mod list;
+mod pinyin;
 mod title;
 
 pub use list::ACTIONS;
@@ -44,6 +45,8 @@ pub enum Action {
     ExportSettings,
     /// 打开全局配置文件（`config.json`）。
     OpenConfigFile,
+    /// 打开或新建当前项目的配置文件（`.winc/config.json`）。
+    OpenProjectConfigFile,
     ImportSettings,
     ReleaseNotes,
     RecentNotices,
@@ -51,6 +54,8 @@ pub enum Action {
     RecordKeys,
     /// 新建插件：填写标识、名称和位置后生成插件目录，并登记为开发插件。
     NewPlugin,
+    /// 新建代码插件：同新建插件，生成带页面和 Python 主进程的插件目录。
+    NewCodePlugin,
     /// 打开当前语言的用户片段文件，文件不存在时新建。
     EditSnippets,
     /// 打开当前语言的项目片段文件，文件不存在时新建。
@@ -106,6 +111,8 @@ pub enum Action {
     FocusTab7,
     FocusTab8,
     FocusTab9,
+    /// 切到当前窗格的最后一个标签页。
+    SelectLastTab,
     /// 按最近使用的顺序切换标签页（见 `App::switch_tab`）。
     SwitchTab,
     /// 按最近使用的顺序反向切换标签页。
@@ -116,6 +123,8 @@ pub enum Action {
     MoveToSplitDown,
     /// 把当前标签（多选时为选中的各个）连同未保存的修改移到新窗口。
     MoveToNewWindow,
+    /// 在新窗口中打开当前标签（多选时为选中的各个）的副本，保留原窗口中的标签。
+    CopyToNewWindow,
     /// 将选中的标签移到另一个已打开的窗口。
     MoveToOtherWindow,
     Unsplit,
@@ -132,6 +141,10 @@ pub enum Action {
     /// 将文件树中选中的文件或目录复制为提示词。
     CopyAsPrompt,
     CopyReference,
+    /// 复制当前文件及选中行在远程仓库中的网页链接（`HEAD` 永久链接）。
+    CopyGitWebLink,
+    /// 在浏览器中打开当前文件及选中行在远程仓库中的网页。
+    OpenGitWebLink,
     CopyAbsoluteReference,
     RevealInFinder,
     CopyActivePath,
@@ -231,12 +244,18 @@ pub enum Action {
     InsertLineAbove,
     /// 把光标所在行滚到编辑区中间。
     ScrollToCenter,
+    /// 编辑区向上滚动一行，光标不动。
+    ScrollLineUp,
+    /// 编辑区向下滚动一行，光标不动。
+    ScrollLineDown,
     IndentLines,
     OutdentLines,
     MoveLinesUp,
     MoveLinesDown,
     CopyLinesUp,
     CopyLinesDown,
+    /// 重复选中的文字，没有选区时向下复制整行。
+    DuplicateLineOrSelection,
     JoinLines,
     ExpandSelection,
     ShrinkSelection,
@@ -305,11 +324,15 @@ pub enum Action {
     ClearBookmarks,
     Format,
     FormatSelection,
+    /// 选择一种语言来格式化当前选中的内容，不改变文件本身的语言。
+    FormatSelectionWith,
     Fix,
     /// 把当前文档（有选区时是选中部分）与剪贴板中的文字比较。
     CompareWithClipboard,
     /// 把当前文档与磁盘上已保存的版本比较。
     CompareWithSaved,
+    /// 比较选中的两个标签，或为当前标签选择另一个标签比较。
+    CompareOpenTabs,
 
     Find,
     Replace,
@@ -339,6 +362,8 @@ pub enum Action {
     FindInFolder,
     /// 折叠文件树中的所有已展开目录。
     CollapseAllFolders,
+    /// 显示或隐藏文件树中以 `.` 开头的隐藏文件。
+    ToggleHiddenFiles,
 
     ToggleSidebar,
     ToggleAgent,
@@ -346,6 +371,8 @@ pub enum Action {
     AgentAttachSelection,
     FocusSidebar,
     ShowFiles,
+    /// 显示或隐藏「已打开」列表。
+    ShowOpenEditors,
     ShowOutline,
     /// 显示或隐藏问题面板。
     ToggleProblems,
@@ -381,6 +408,12 @@ pub enum Action {
     ShowPreviewSplit,
     ShowPreviewVisual,
     ShowPreviewOnly,
+    /// 选择当前文档的预览提供者。
+    PreviewWith,
+    /// 在预览中定位源文档的插入点。
+    RevealInPreview,
+    /// 返回预览位置对应的源代码。
+    GoToSource,
     /// 把当前标签设为只读或恢复为可以编辑。
     ToggleReadOnly,
     /// 把窗口里的全部标签设为只读或恢复。
@@ -455,6 +488,8 @@ pub enum Action {
     GitSwitchBranch,
     /// 打开新建分支的对话框（从当前分支）。
     GitNewBranch,
+    /// 选择一个分支合并到当前分支。
+    GitMergeBranch,
     /// 获取远程仓库的更新。
     GitFetch,
     /// 拉取当前分支的上游。
@@ -527,6 +562,8 @@ pub enum Action {
     /// 发送 `.http` 文件中光标所在的请求（见 `App::send_http_request`）。
     SendHttpRequest,
     ClearTerminal,
+    /// 打开当前终端最近访问过的目录列表并切换工作目录。
+    TerminalRecentDirs,
     /// 复制终端的选区。
     TerminalCopy,
     /// 把剪贴板粘贴到终端（见 `App::terminal_paste`）。
@@ -540,6 +577,8 @@ pub enum Action {
     NextTerminal,
     PreviousTerminal,
     SplitTerminal,
+    SplitTerminalRight,
+    SplitTerminalDown,
     /// 终端：把正在看的标签移到正在用的一栏后面新加的一栏（见 `App::move_terminal_to_new_group`）。
     MoveTerminalToGroup,
     /// 将终端标签移到另一侧的停靠面板。
@@ -662,13 +701,17 @@ impl Action {
             Self::DiffCopyToLeft
             | Self::DiffCopyToRight
             | Self::DiffOpenSource
+            | Self::GoToDefinitionBeside
             | Self::GoToSupertypes
             | Self::GoToDeclaration
             | Self::GoToTypeDefinition
+            | Self::OpenLink
             | Self::SwitchHeaderSource
             | Self::SendToTerminal => super::When::Editor,
             Self::RenameTerminal
             | Self::SplitTerminal
+            | Self::SplitTerminalRight
+            | Self::SplitTerminalDown
             | Self::MoveTerminalToGroup
             | Self::MoveTerminalToOtherDock
             | Self::MoveTerminalToEditor
@@ -763,6 +806,7 @@ impl Action {
             | InsertSnippet
             | CompareWithClipboard
             | CompareWithSaved
+            | CompareOpenTabs
             | CursorLeft
             | CursorRight
             | CursorUp

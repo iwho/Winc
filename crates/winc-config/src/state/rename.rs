@@ -29,7 +29,9 @@ impl Session {
         // 终端标签的空路径表示打开的目录，不必改。
         paths.extend(self.terminal.iter_mut().flat_map(|t| t.tabs.iter_mut()));
         paths.extend(self.folders.iter_mut());
+        paths.extend(self.chosen_folders.iter_mut());
         paths.extend(self.run_folder.iter_mut());
+        paths.extend(self.python.iter_mut());
         paths.extend(self.project.iter_mut());
         paths.extend(self.readonly.iter_mut());
         paths.extend(self.pinned.iter_mut());
@@ -37,6 +39,23 @@ impl Session {
         paths.extend(self.encodings.iter_mut().map(|(path, _)| path));
         paths.extend(self.repositories.added.iter_mut());
         paths.extend(self.repositories.removed.iter_mut());
+        paths.extend(self.recent_files.iter_mut());
+        paths.extend(
+            self.lsp_origins
+                .iter_mut()
+                .flat_map(|(file, root)| [file, root]),
+        );
+        if let Some(aux) = &mut self.aux {
+            paths.extend(aux.bookmarks.iter_mut());
+            paths.extend(
+                aux.search
+                    .iter_mut()
+                    .flat_map(|search| search.dir.iter_mut()),
+            );
+        }
+        if let Some(search) = &mut self.search {
+            paths.extend(search.mask_root.iter_mut());
+        }
         for path in paths {
             rebase(path, from, to);
         }

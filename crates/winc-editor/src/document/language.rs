@@ -4,11 +4,11 @@ use super::*;
 use winc_syntax::{FileAssociations, Language, LanguageRegistry};
 
 impl Document {
-    /// 按文件名或首行中的 `#!` 确定语言并重建高亮状态。
+    /// 按路径、文件名或首行中的 `#!` 确定语言并重建高亮状态。
     ///
     /// 语言变化会影响列对齐和折叠，因此递增 `revision`，使相关缓存失效。
     pub fn set_language(&mut self, file_name: &str) {
-        self.detect_language(file_name, None, true);
+        self.detect_language(Some(file_name), None, true);
     }
 
     /// 改用指定的语言并重建高亮状态。换用预览方式不同的语言时回到源代码。
@@ -37,6 +37,7 @@ impl Document {
             self.set_preview_mode(PreviewMode::Source);
         }
         self.highlighter = highlighter;
+        self.plugin_changed();
         self.lookup_defaults();
         // 文件内容即使不变，列对齐、折叠和粘滞滚动的缓存也依赖所选语言。
         self.revision += 1;
@@ -65,8 +66,12 @@ impl Document {
             return true;
         }
         let previous = self.highlighter.language();
-        if self.language_chosen && !previous.has_highlighting() && previous.id != "text" {
-            match associations.and_then(|types| types.by_id(previous.id)) {
+        if self.language_chosen && previous.id != "text" {
+            // 最后一份插件规则移除后仍按手选的语言重建高亮器，解除对旧注册表的引用。
+            match associations
+                .unwrap_or(FileAssociations::empty())
+                .by_id(previous.id)
+            {
                 Some(language) => {
                     if !self.matches_language(language, associations) {
                         self.choose_window_language(language, associations);
@@ -86,42 +91,33 @@ impl Document {
         if self.language_chosen || self.is_pending() {
             return false;
         }
-        let Some(name) = self
-            .path
-            .as_deref()
-            .and_then(crate::file_name)
-            .map(std::borrow::Cow::into_owned)
-        else {
-            return false;
-        };
-        self.detect_language(&name, associations, false)
+        self.detect_language(None, associations, false)
     }
 
     pub(crate) fn reset_detected_language(
         &mut self,
-        name: &str,
+        name: Option<&str>,
         associations: Option<&FileAssociations>,
     ) -> bool {
         self.restored_language = None;
         self.detect_language(name, associations, true)
     }
 
-    pub(super) fn detect_language(
+    /// 差异视图可指定源文件名。普通文档保留路径中的目录，未保存的文档使用标签上的文件名。
+    fn detect_language(
         &mut self,
-        name: &str,
+        name: Option<&str>,
         associations: Option<&FileAssociations>,
         force: bool,
     ) -> bool {
-        let first: String = self
-            .text
-            .line_prefix(0, SHEBANG_CHARS * 4)
-            .slice()
-            .chars()
-            .take(SHEBANG_CHARS)
-            .collect();
-        let language = associations
-            .unwrap_or(FileAssociations::empty())
-            .detect(name, &first);
+        let path = name
+            .map(Cow::Borrowed)
+            .or_else(|| self.path.as_deref().map(winc_backend::native_lossy))
+            .or_else(|| self.untitled_name.as_deref().map(Cow::Borrowed));
+        let Some(path) = path else {
+            return false;
+        };
+        let language = detect(&self.text, &path, associations);
         let changed = !self.matches_language(language, associations);
         if changed || force {
             self.language_chosen = false;
@@ -136,11 +132,24 @@ impl Document {
         associations: Option<&FileAssociations>,
     ) -> bool {
         std::ptr::eq(language, self.highlighter.language())
-            && (language.has_highlighting()
-                || self
-                    .highlighter
-                    .uses_runtime(associations.and_then(|types| types.registry(language))))
+            && self
+                .highlighter
+                .uses_runtime(associations.and_then(|types| types.registry(language)))
     }
+}
+
+/// 文档和搜索预览按同一规则识别语言。只取首行的开头，跨文本块时才复制。
+pub(super) fn detect(
+    text: &Content,
+    path: &str,
+    associations: Option<&FileAssociations>,
+) -> &'static Language {
+    let first = text.line_prefix(0, SHEBANG_CHARS * 4);
+    let first = first.slice();
+    let prefix = first.slice(..first.len_chars().min(SHEBANG_CHARS));
+    associations
+        .unwrap_or(FileAssociations::empty())
+        .detect(path, &Cow::<str>::from(prefix))
 }
 
 pub(crate) fn make_highlighter(

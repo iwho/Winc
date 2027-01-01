@@ -101,7 +101,7 @@ fn shell_terminal_fixed_layout_header_and_action_entries_preserve_session_and_co
     for (_, hit) in &app.hits.terminal {
         assert!(!matches!(
             hit,
-            HeaderHit::Editor | HeaderHit::Maximize | HeaderHit::Position
+            HeaderHit::Maximize
         ));
     }
     for action in [
@@ -196,7 +196,7 @@ fn shell_terminal_classic_layout_keeps_header_and_editor_move_available() {
     app.terminal.primary.open = true;
     app.relayout();
     paint(&mut app);
-    for expected in [HeaderHit::Editor, HeaderHit::Maximize, HeaderHit::Position] {
+    for expected in [HeaderHit::Maximize] {
         assert!(app.hits.terminal.iter().any(|(_, hit)| *hit == expected));
     }
     app.focus = Focus::Terminal;
@@ -228,7 +228,7 @@ fn shell_terminal_native_geometry_drawing_tabs_and_hidden_focus() {
         "native terminal header was drawn"
     );
     let original = app.terminal.tab().unwrap().id;
-    let files = app.sidebar_tabs()[0].0;
+    let files = app.sidebar_tabs().next().unwrap().0;
     click(&mut app, (files.x + 1.0, files.y + 1.0));
     assert_eq!(app.focus, Focus::Tree);
     assert_eq!(app.layout.terminal, Rect::default());
@@ -284,7 +284,7 @@ fn shell_terminal_real_helper_cwd_and_process_survive_hidden_sidebar() {
     app.on_ime(winit::event::Ime::Commit(
         "ping -n 3 127.0.0.1 >nul & echo %ADE_RETAINED%>terminal-survived.txt\r".into(),
     ));
-    let files = app.sidebar_tabs()[0].0;
+    let files = app.sidebar_tabs().next().unwrap().0;
     click(&mut app, (files.x + 1.0, files.y + 1.0));
     assert_eq!(app.focus, Focus::Tree);
     assert_eq!(app.layout.terminal, Rect::default());

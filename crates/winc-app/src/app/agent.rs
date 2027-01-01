@@ -4166,7 +4166,7 @@ impl App {
                     .map(|w| w.path.as_path())
                     .unwrap_or(repo.as_path());
                 let branch = next_agent_worktree_branch(&branches, &existing);
-                let home = winc_editor::wsl::home_dir(main);
+                let home = winc_editor::remote_env::home_dir(main);
                 let dir = winc_editor::git::worktree_dir(
                     main,
                     worktree_root.as_deref(),

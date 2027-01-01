@@ -11,7 +11,10 @@
 
 #[path = "conpty/api.rs"]
 mod api;
+#[path = "conpty/link.rs"]
+mod link;
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -22,7 +25,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
-use windows_sys::Win32::System::Console::{COORD, HPCON};
+use windows_sys::Win32::System::Console::{COORD, HPCON, SetConsoleCtrlHandler};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -37,6 +40,8 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use winc_pty::protocol::{RAW_CMD_TAIL, Size};
+
+pub use link::{Listener, Stream, connect, detach};
 
 /// 进程号（Windows 上即进程 ID）。
 ///
@@ -84,7 +89,7 @@ const WRITE_CHUNK: usize = 64 << 10;
 #[derive(Default)]
 struct Pending {
     /// 读线程读到的、还没取走的字节。
-    bytes: Vec<u8>,
+    bytes: VecDeque<u8>,
     /// 读到了结尾（管道的另一端都关了）或出错。
     closed: bool,
     /// 不会再有人来取：读线程读到的直接丢弃，只为不让写的一端停住。
@@ -103,6 +108,12 @@ impl Buffer {
     fn lock(&self) -> std::sync::MutexGuard<'_, Pending> {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// 不再取走读到的字节，读线程继续读到管道关闭并丢弃它们。
+    fn abandon(&self) {
+        self.lock().abandoned = true;
+        self.room.notify_all();
+    }
 }
 
 /// 等写线程写进伪终端的一段输入。
@@ -112,6 +123,38 @@ struct Outgoing {
     chunk: Mutex<(Option<Vec<u8>>, bool)>,
     /// 放进了一段，或不再写入（元组的第二项）时通知。
     ready: Condvar,
+}
+
+impl Outgoing {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (Option<Vec<u8>>, bool)> {
+        self.chunk.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 把 `buf` 开头最多 [`WRITE_CHUNK`] 个字节交给写线程，返回交出的个数，写完时唤醒事件循环。
+    ///
+    /// # Errors
+    ///
+    /// 上一段还没写完时返回 `io::ErrorKind::WouldBlock`，不再写入时返回
+    /// `io::ErrorKind::BrokenPipe`。
+    fn write(&self, buf: &[u8]) -> io::Result<usize> {
+        let mut chunk = self.lock();
+        match &*chunk {
+            (_, true) => Err(io::ErrorKind::BrokenPipe.into()),
+            (Some(_), false) => Err(io::ErrorKind::WouldBlock.into()),
+            (None, false) => {
+                let n = buf.len().min(WRITE_CHUNK);
+                chunk.0 = Some(buf[..n].to_vec());
+                self.ready.notify_one();
+                Ok(n)
+            }
+        }
+    }
+
+    /// 不再写入，写线程关闭管道后退出。
+    fn close(&self) {
+        self.lock().1 = true;
+        self.ready.notify_one();
+    }
 }
 
 /// 一个伪终端和在其中运行的进程。
@@ -195,6 +238,11 @@ impl Pty {
         !pending.bytes.is_empty() || pending.closed
     }
 
+    /// 标签移除后唤醒等候缓冲区腾出空间的读线程，让它继续读到管道关闭。
+    pub fn abandon_output(&self) {
+        self.output.abandon();
+    }
+
     /// 把 `buf` 开头最多 [`WRITE_CHUNK`] 个字节交给写线程，返回交出的个数；不等它写完，
     /// 写完时唤醒事件循环。
     ///
@@ -203,17 +251,7 @@ impl Pty {
     /// 上一段还没写完时返回 `io::ErrorKind::WouldBlock`；伪终端已经关了时返回
     /// `io::ErrorKind::BrokenPipe`。
     pub fn write(&self, buf: &[u8]) -> io::Result<usize> {
-        let mut chunk = (self.input.chunk.lock()).unwrap_or_else(PoisonError::into_inner);
-        match &*chunk {
-            (_, true) => Err(io::ErrorKind::BrokenPipe.into()),
-            (Some(_), false) => Err(io::ErrorKind::WouldBlock.into()),
-            (None, false) => {
-                let n = buf.len().min(WRITE_CHUNK);
-                chunk.0 = Some(buf[..n].to_vec());
-                self.input.ready.notify_one();
-                Ok(n)
-            }
-        }
+        self.input.write(buf)
     }
 
     /// 改伪终端的尺寸。
@@ -279,12 +317,12 @@ impl Pty {
         }
     }
 
-    /// 返回 shell 的退出码；还在运行、或者它的输出尚未读到结尾时返回 `None`。
+    /// 返回 shell 的退出码，没有信号。还在运行、或者它的输出尚未读到结尾时返回 `None`。
     ///
     /// shell 退出时，控制台可能尚未把它最后的输出写进管道。这时挂断伪终端并结束剩下的进程
     /// （范围同 [`Self::kill`]）：控制台写完剩余的输出后退出，管道随之关闭，读线程读到结尾并唤醒
     /// 事件循环，此后才返回退出码。调用方因此能在报告退出之前取到全部输出。
-    pub fn try_wait(&self) -> Option<i32> {
+    pub fn try_wait(&self) -> Option<(i32, Option<u8>)> {
         let handle = self.process.as_raw_handle() as HANDLE;
         // SAFETY: 进程句柄有效；超时为 0，只查询不等待。
         if unsafe { WaitForSingleObject(handle, 0) } != WAIT_OBJECT_0 {
@@ -301,7 +339,7 @@ impl Pty {
         // SAFETY: 进程句柄由本结构体持有、仍然有效，`code` 指向本地变量；进程已经退出，只读取
         // 退出码，不等待。
         unsafe { GetExitCodeProcess(handle, &mut code) };
-        Some(code as i32)
+        Some((code as i32, None))
     }
 
     /// 返回前台作业：Windows 上没有前台进程组，总是 `None`；关掉时结束的范围见 [`Self::hang_up`]。
@@ -325,12 +363,8 @@ impl Drop for Pty {
         // 作业的句柄随后关闭：挂断时撤销了限制的，其中剩下的进程继续运行，否则由系统结束。
         self.hang_up();
         // 写线程不再等下一段，随后关闭管道的写入端；读线程读到的不再有人取，直接丢弃。
-        (self.input.chunk.lock())
-            .unwrap_or_else(PoisonError::into_inner)
-            .1 = true;
-        self.input.ready.notify_one();
-        self.output.lock().abandoned = true;
-        self.output.room.notify_all();
+        self.input.close();
+        self.abandon_output();
     }
 }
 
@@ -410,6 +444,14 @@ fn stdin() -> &'static Arc<Buffer> {
     STDIN.get_or_init(Arc::default)
 }
 
+/// 恢复本进程对 Ctrl+C 的处理，之后启动的 shell 及其中的程序继承这一设置。
+///
+/// 从命令行启动的主程序位于新的进程组，其中的进程及其子进程默认忽略 Ctrl+C。
+pub fn restore_ctrl_c() {
+    // SAFETY: 处理函数为空时只设置本进程的忽略标志，不传递指针。
+    unsafe { SetConsoleCtrlHandler(None, 0) };
+}
+
 /// 开始在后台读 stdin（主程序的消息）。
 pub fn read_stdin_in_background() {
     read_in_background(io::stdin(), stdin().clone());
@@ -440,9 +482,7 @@ fn take(buffer: &Buffer, buf: &mut [u8]) -> io::Result<usize> {
             Err(io::ErrorKind::WouldBlock.into())
         };
     }
-    let n = buf.len().min(pending.bytes.len());
-    buf[..n].copy_from_slice(&pending.bytes[..n]);
-    pending.bytes.drain(..n);
+    let n = pending.bytes.read(buf)?;
     buffer.room.notify_all();
     Ok(n)
 }
@@ -459,7 +499,7 @@ fn read_in_background(mut source: impl Read + Send + 'static, buffer: Arc<Buffer
             let read = source.read(&mut buf);
             let mut shared = buffer.lock();
             match read {
-                Ok(n) if n > 0 && !shared.abandoned => shared.bytes.extend_from_slice(&buf[..n]),
+                Ok(n) if n > 0 && !shared.abandoned => shared.bytes.extend(&buf[..n]),
                 Ok(n) if n > 0 => continue,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 _ => {
@@ -770,17 +810,19 @@ pub(crate) fn quote(arg: &str) -> String {
 
 /// 返回 `CREATE_UNICODE_ENVIRONMENT` 要的环境块。
 ///
-/// `名=值` 各以 NUL 结尾，按名字（不分大小写）排序，最后再一个 NUL。
+/// `名=值` 各以 NUL 结尾，按名字（不分大小写）排序，最后再一个 NUL。值只取到第一个 NUL：多出的
+/// NUL 使环境块提前结束，或留下没有 `=` 的一项，进程因此缺少 `SystemRoot` 等变量或无法启动。
 fn environment_block(env: &[(Vec<u8>, Vec<u8>)]) -> Vec<u16> {
     let mut pairs: Vec<(String, String)> = env
         .iter()
         .map(|(k, v)| {
+            let end = v.iter().position(|&b| b == 0).unwrap_or(v.len());
             (
                 String::from_utf8_lossy(k).into_owned(),
-                String::from_utf8_lossy(v).into_owned(),
+                String::from_utf8_lossy(&v[..end]).into_owned(),
             )
         })
-        .filter(|(k, _)| !k.is_empty() && !k.contains('='))
+        .filter(|(k, _)| !k.is_empty() && !k.contains(['=', '\0']))
         .collect();
     pairs.sort_by_key(|(k, _)| k.to_uppercase());
     let mut block: Vec<u16> = Vec::new();

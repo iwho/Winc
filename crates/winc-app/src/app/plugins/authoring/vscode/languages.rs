@@ -8,32 +8,9 @@ use std::collections::BTreeMap;
 use winc_config::Json;
 use winc_config::plugin::{relative_path, valid_id};
 use winc_i18n::t;
+use winc_syntax::Language;
 
 use super::{Extension, Output, clean};
-
-/// VS Code 语言标识与 Winc 语言标识不同的内置语言。
-const ALIASES: [(&str, &str); 20] = [
-    ("bat", "batch"),
-    ("shellscript", "shell"),
-    ("javascriptreact", "javascript"),
-    ("typescriptreact", "tsx"),
-    ("jsonc", "json"),
-    ("json5", "json"),
-    ("snippets", "json"),
-    ("tex", "latex"),
-    ("proto", "protobuf"),
-    ("proto3", "protobuf"),
-    ("terraform", "hcl"),
-    ("commonlisp", "common-lisp"),
-    ("lisp", "common-lisp"),
-    ("dockercompose", "yaml"),
-    ("github-actions-workflow", "yaml"),
-    ("cuda-cpp", "cpp"),
-    ("octave", "matlab"),
-    ("xsl", "xml"),
-    ("pwsh", "powershell"),
-    ("plaintext", "text"),
-];
 
 /// 转换的 `contributes.languages` 条目中处理的字段。
 const LANGUAGE_FIELDS: [&str; 5] = ["id", "aliases", "extensions", "filenames", "configuration"];
@@ -71,7 +48,7 @@ impl Languages {
         if let Some(winc) = self.ids.get(id) {
             return Some(winc.clone());
         }
-        builtin(id).map(str::to_owned)
+        Language::from_vscode(id).map(|language| language.id.to_owned())
     }
 
     /// 转换扩展的语言条目，加入 `result`。
@@ -107,7 +84,8 @@ impl Languages {
         let mut ids = BTreeMap::new();
         for id in order {
             let group = &groups[&id];
-            let winc = builtin(&id).map_or_else(|| sanitize(&id), str::to_owned);
+            let winc = Language::from_vscode(&id)
+                .map_or_else(|| sanitize(&id), |language| language.id.to_owned());
             ids.insert(id.clone(), winc.clone());
             let extensions = extensions(&winc, &group.extensions, result);
             let file_names: Vec<Json> = (group.file_names.iter())
@@ -149,15 +127,6 @@ impl Languages {
         }
         Self { ids }
     }
-}
-
-/// VS Code 语言标识对应的 Winc 内置语言标识。
-fn builtin(id: &str) -> Option<&'static str> {
-    let id = ALIASES
-        .iter()
-        .find(|(vscode, _)| *vscode == id)
-        .map_or(id, |(_, winc)| winc);
-    winc_syntax::by_id(id).map(|language| language.id)
 }
 
 /// 把扩展定义的语言标识转为合法的 Winc 语言标识：转为小写，不允许的字符换成 `-`。

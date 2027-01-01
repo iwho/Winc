@@ -4,12 +4,14 @@
 //! 项目里的迹象自动选择），[`Formatter`] 在后台线程里运行该命令，[`Job`] 携带一次运行所需的
 //! 全部输入。工具不支持时返回 [`FormatError`]，不会修改文档。
 
+pub(crate) mod budget;
 pub(super) mod command;
 mod discover;
 mod fragment;
 mod install;
 pub mod json;
 mod large;
+mod passed;
 mod place;
 mod required;
 mod temp;
@@ -22,7 +24,7 @@ pub use install::{
 };
 pub use place::ToolPlace;
 pub use required::ProgramDirs;
-pub use tools::{Auto, PRESETS, Preset, Survey, presets, presets_for};
+pub use tools::{Auto, PRESETS, Preset, Survey, has_signs, presets, presets_for};
 pub(crate) use tools::{find_in_bins, find_in_project};
 
 /// 把可以任选其一的工具名写成一句话中的并列项：最后两个之间写「或」，其余用顿号（英文逗号）。
@@ -46,7 +48,8 @@ use std::time::Duration;
 use ropey::Rope;
 use winc_config::Json;
 use winc_core::diff;
-use winc_core::{Change, EditKind, LineEnding, Selection, Transaction, indent};
+use winc_core::text::keeps_words;
+use winc_core::{Change, EditKind, Indent, LineEnding, Lines, Selection, Transaction, indent};
 use winc_i18n::t;
 use winc_syntax::Language;
 
@@ -56,6 +59,7 @@ use crate::tools::shell::process::{self, MAX_OUTPUT, RunError};
 use crate::tools::shell::{Shell, is_executable};
 use crate::{Document, display_name};
 use fragment::Fragment;
+use passed::{Snapshot, is_passed_file, passes_file};
 use tools::Detected;
 
 /// `ESLint` 的这个参数使它输出 JSON 报告而不是修好的全文。
@@ -208,25 +212,29 @@ pub struct Plan {
     /// 运行前（[`Formatter::resolve`]）确定为第一个
     /// 已安装的；在那之前命令取自第一个预设。
     guesses: Vec<&'static Preset>,
-    /// 语言显示名，用于提示信息。
-    language: &'static str,
+    /// 文档当前使用的语言，可能与按文件名识别的语言不同。
+    language: &'static Language,
     /// 这次要做的是格式化还是修复。
     task: Task,
     /// 只格式化一部分时，是否只把所选内容交给命令（见 [`Fragment`]）。
     fragment: bool,
+    /// 内置预设如何识别文档的语言。
+    hint: command::Hint,
+    /// 文档的一级缩进及其宽度（显示列），见 [`Plan::set_indent`]。
+    indent: Option<(Indent, usize)>,
 }
 
 impl Plan {
     /// 为格式化 `file` 创建计划：使用 `configured`（设置里写的命令），没有写则自动选择工具。
     ///
-    /// `root` 是打开的目录，命令中的相对路径从该目录起算。
+    /// `root` 是打开的目录，命令中的相对路径从该目录起算，`{winc-dir}` 替换为存放 winc 的目录。
     /// 逐级检查项目中的文件，应在后台线程调用。
     ///
     /// # Errors
     ///
     /// 无法识别语言、项目里看不出该用哪个工具、命令为空或解析失败时返回 [`FormatError`]。
     pub fn new(
-        language: &Language,
+        language: &'static Language,
         file: &Path,
         root: Option<&Path>,
         configured: Option<&str>,
@@ -241,7 +249,7 @@ impl Plan {
     /// 与 [`Plan::new`] 相同。
     pub fn for_task(
         task: Task,
-        language: &Language,
+        language: &'static Language,
         file: &Path,
         root: Option<&Path>,
         configured: Option<&str>,
@@ -258,7 +266,7 @@ impl Plan {
     /// 命令无法解析或不适用于文档时返回错误。
     pub fn for_plugin(
         task: Task,
-        language: &Language,
+        language: &'static Language,
         file: &Path,
         root: Option<&Path>,
         command: &str,
@@ -278,6 +286,7 @@ impl Plan {
     fn with_command(
         command: &str,
         auto: Option<(&'static str, Option<String>)>,
+        language: &'static Language,
         file: &Path,
         root: Option<&Path>,
         survey: Option<&mut Survey>,
@@ -290,10 +299,13 @@ impl Plan {
         let dir = file.parent().unwrap_or(Path::new("/"));
         let home = command_home(command, file);
         let mut args = command::split(command, home.as_deref()).map_err(FormatError::Failed)?;
+        let place = ToolPlace::of(file);
+        if !plugin {
+            command::expand_winc_dir(&mut args, &place)?;
+        }
         let Some(name) = args.first_mut().filter(|name| !name.is_empty()) else {
             return Err(FormatError::Failed(t!("format-command-empty").to_owned()));
         };
-        let place = ToolPlace::of(file);
         let exact_program = plugin && place.windows_programs();
         if exact_program {
             *name = winc_config::plugin::windows_program(name).into_owned();
@@ -318,15 +330,17 @@ impl Plan {
 
         Ok(Plan {
             exact_program,
+            hint: command::Hint::Original,
             args,
             range: None,
             program,
             auto,
             file: file.to_path_buf(),
             guesses: Vec::new(),
-            language: "",
+            language,
             task: Task::Format,
             fragment: false,
+            indent: None,
         })
     }
 
@@ -339,6 +353,11 @@ impl Plan {
     /// （见 [`Formatter::resolve`]）。
     pub fn is_guess(&self) -> bool {
         !self.guesses.is_empty()
+    }
+
+    /// 是否因项目中有使用该工具的迹象而自动选中。
+    pub fn has_sign(&self) -> bool {
+        matches!(self.auto, Some((_, Some(_))))
     }
 
     /// 返回自动选择需要按 `PATH` 查找的候选程序。
@@ -365,24 +384,31 @@ impl Plan {
                 let mut plan = Plan::with_command(
                     preset.command,
                     auto,
+                    self.language,
                     &self.file,
                     None,
                     None,
                     Origin::Settings,
                 )
                 .ok()?;
-                plan.language = self.language;
                 plan.task = self.task;
-                if let Some(range) = &self.range
-                    && let Err(e) = plan.restrict(range)
-                {
-                    return Some(Err(e));
+                plan.hint = plan.preset_hint(preset, None);
+                plan.indent = self.indent;
+                if let Some(range) = &self.range {
+                    let restricted = if self.fragment {
+                        plan.restrict_fragment(range)
+                    } else {
+                        plan.restrict(range)
+                    };
+                    if let Err(e) = restricted {
+                        return Some(Err(e));
+                    }
                 }
                 return Some(Ok(plan));
             }
         }
         let names: Vec<&str> = self.guesses.iter().map(|p| p.name).collect();
-        let (language, names) = (self.language, tool_list(&names));
+        let (language, names) = (self.language.name, tool_list(&names));
         Some(Err(FormatError::NoTool {
             message: t!(
                 "format-no-formatter-installed",
@@ -424,19 +450,45 @@ impl Plan {
         if !self.is_guess()
             && let Err(unsupported) = self.range_args()
         {
-            if (self.auto.is_some() && self.language != "Markdown")
-                || self.args.iter().any(|a| a == ESLINT_DRY_RUN)
-            {
+            if self.auto.is_some() && self.language.id != "markdown" {
                 return Err(unsupported);
             }
-            if passes_file(&self.args) || uses_temp_file(&self.args) {
-                let tool = self.tool();
-                let message = t!("format-range-reads-file", tool = tool.as_ref());
-                return Err(FormatError::Unavailable(message));
-            }
+            self.check_fragment_supported()?;
             self.fragment = true;
         }
         self.range = Some(range.clone());
+        Ok(())
+    }
+
+    /// 强制按片段方式只格式化 `range` 这一区段，即使工具本身支持区段参数（用于跨语言格式化
+    /// 混排文本中的选中片段）。
+    ///
+    /// # Errors
+    ///
+    /// 命令处理整个文件（读磁盘上的文件或用临时文件），或输出不是修好的全文时返回
+    /// [`FormatError::Unavailable`]。
+    pub fn restrict_fragment(&mut self, range: &FormatRange) -> Result<(), FormatError> {
+        if !self.is_guess() {
+            self.check_fragment_supported()?;
+        }
+        self.fragment = true;
+        self.range = Some(range.clone());
+        Ok(())
+    }
+
+    fn check_fragment_supported(&self) -> Result<(), FormatError> {
+        if self.args.iter().any(|a| a == ESLINT_DRY_RUN) {
+            let tool = self.tool();
+            return Err(FormatError::Unavailable(t!(
+                "format-no-range",
+                tool = tool.as_ref()
+            )));
+        }
+        if passes_file(&self.args) || uses_temp_file(&self.args) {
+            let tool = self.tool();
+            let message = t!("format-range-reads-file", tool = tool.as_ref());
+            return Err(FormatError::Unavailable(message));
+        }
         Ok(())
     }
 
@@ -450,7 +502,7 @@ impl Plan {
         let tool = self.tool();
         // Prettier 的 `--range-start`/`--range-end` 不支持 Markdown（返回原文不变），
         // 交由调用方按片段切出所选内容格式化。
-        if tool == "prettier" && self.language == "Markdown" {
+        if tool == "prettier" && self.language.id == "markdown" {
             return Err(FormatError::Unavailable(t!(
                 "format-no-range",
                 tool = tool.as_ref()
@@ -474,7 +526,7 @@ impl Plan {
     /// 是否 `command` 把 `{file}` 当成要处理的文件交给了工具（`gofmt {file}`），而不是某个
     /// 选项的值（`--stdin-filepath {file}`）。
     ///
-    /// 是则工具会读取磁盘上的文件，而不是编辑器里的内容。
+    /// 是则工具从文件读取内容：本机的文件交给它临时副本，远端的文件读到的是磁盘上的内容。
     pub fn reads_file_from_disk(command: &str) -> bool {
         passes_file(&command::split(command, None).unwrap_or_default())
     }
@@ -491,7 +543,7 @@ impl Survey {
     pub fn plan(
         &mut self,
         task: Task,
-        language: &Language,
+        language: &'static Language,
         file: &Path,
         root: Option<&Path>,
         configured: Option<&str>,
@@ -509,7 +561,7 @@ impl Survey {
     pub fn plan_plugin(
         &mut self,
         task: Task,
-        language: &Language,
+        language: &'static Language,
         file: &Path,
         root: Option<&Path>,
         command: &str,
@@ -522,18 +574,19 @@ impl Survey {
     fn plan_mode(
         &mut self,
         task: Task,
-        language: &Language,
+        language: &'static Language,
         file: &Path,
         root: Option<&Path>,
         configured: Option<&str>,
         origin: Origin<'_>,
     ) -> Result<Plan, FormatError> {
-        if language.id == "text" {
+        if language.id == "text" && configured.is_none() {
             return Err(FormatError::Unavailable(
                 t!("format-unknown-language").to_owned(),
             ));
         }
         let dir = file.parent().unwrap_or(Path::new("/"));
+        let mut selected = None;
         let (command, auto, guesses) = match configured {
             // 设置中停用了这种语言的工具：与无法执行一样，保存时不提示。
             Some(winc_config::NO_TOOL) => {
@@ -541,9 +594,16 @@ impl Survey {
                 let message = t!("format-tool-turned-off", language = language, task = task);
                 return Err(FormatError::Unavailable(message));
             }
-            Some(command) => (command, None, Vec::new()),
+            Some(command) => {
+                // 手选预设保存的是原始命令。自定义路径和插件命令即使程序名相同也按原样运行。
+                if matches!(origin, Origin::Settings) {
+                    selected = presets(task, language.id).find(|p| p.command == command);
+                }
+                (command, None, Vec::new())
+            }
             None => match tools::detect(self, task, language.id, dir) {
                 Detected::Preset(preset, reason) => {
+                    selected = Some(preset);
                     (preset.command, Some((preset.name, reason)), Vec::new())
                 }
                 Detected::Installed(presets) => {
@@ -569,9 +629,11 @@ impl Survey {
             },
         };
         // 运行前才确定工具时，使用系统中安装的程序，不在项目中查找（见 `Plan::settle`）。
-        let survey = guesses.is_empty().then_some(self);
-        let mut plan = Plan::with_command(command, auto, file, root, survey, origin)?;
-        plan.language = language.name;
+        let survey = guesses.is_empty().then_some(&mut *self);
+        let mut plan = Plan::with_command(command, auto, language, file, root, survey, origin)?;
+        if let Some(preset) = selected {
+            plan.hint = plan.preset_hint(preset, Some(self));
+        }
         plan.task = task;
         plan.guesses = guesses;
         Ok(plan)
@@ -588,25 +650,19 @@ enum Origin<'a> {
 }
 
 /// 返回展开命令 `command` 中开头的 `~/` 所用的主目录：文件 `file` 在远端主机上时是那台主机上
-/// 用户的主目录（那台主机上的写法），否则是本机的 `HOME`。
+/// 用户的主目录（那台主机上的写法），否则是本机用户的主目录。
 ///
 /// 远端的主目录只在命令中有 `~` 时查询，第一次要等远端应答。不允许等待的线程上、Windows 主机
 /// 上或问不出来时返回 `None`，`~` 原样保留。
 fn command_home(command: &str, file: &Path) -> Option<PathBuf> {
     if !winc_backend::is_remote(file) {
-        return std::env::var_os("HOME").map(PathBuf::from);
+        return (std::env::var_os("HOME").map(PathBuf::from)).or_else(std::env::home_dir);
     }
     if !command.contains('~') || !winc_backend::remote::may_block() {
         return None;
     }
     let home = winc_backend::locate(&crate::remote_env::home_dir(file)?)?;
     String::from_utf8(home.path).ok().map(PathBuf::from)
-}
-
-/// 拆分后的命令 `args` 是否把 `{file}` 当成要处理的文件，见 [`Plan::reads_file_from_disk`]。
-fn passes_file(args: &[String]) -> bool {
-    args.windows(2)
-        .any(|pair| pair[1] == command::FILE && !pair[0].starts_with('-'))
 }
 
 /// 拆分后的命令 `args` 是否用了 `{temp-file}`：工具改写临时文件，结果从中读回。
@@ -647,25 +703,37 @@ impl FormatRange {
         if to > from && end > start && to == text.line_to_char(end) {
             end -= 1;
         }
-        let last = text.line(end);
-        let last_len = last.chars().filter(|c| !matches!(c, '\n' | '\r')).count();
-        // 送给工具的内容统一为 LF，因此每个 `\r\n` 少算一个字符。
-        let utf16 = |pos: usize| {
-            let before = text.slice(..pos);
-            let crlf = before
-                .chars()
-                .zip(before.chars().skip(1))
-                .filter(|&(a, b)| a == '\r' && b == '\n')
-                .count();
-            before.chars().map(char::len_utf16).sum::<usize>() - crlf
-        };
+        // 送给工具的内容统一为 LF。Rope 的块边界不会拆开 CRLF，逐块扣除多计的码元。
+        let mut start_offset = text.char_to_utf16_cu(from);
+        let mut end_offset = text.char_to_utf16_cu(to);
+        let first = text.char_to_byte(from);
+        let mut byte = 0;
+        for chunk in text.slice(..to).chunks() {
+            let bytes = chunk.as_bytes();
+            for i in memchr::memchr_iter(b'\r', bytes) {
+                if bytes.get(i + 1) == Some(&b'\n') {
+                    start_offset -= usize::from(byte + i + 1 < first);
+                    end_offset -= 1;
+                }
+            }
+            byte += bytes.len();
+        }
         FormatRange {
             start_line: start + 1,
             end_line: end + 1,
-            end_column: last_len + 1,
-            start_offset: utf16(from),
-            end_offset: utf16(to),
+            end_column: text.line_len(end) + 1,
+            start_offset,
+            end_offset,
         }
+    }
+
+    /// 选区以外的文本未变时，只比较选中的行。相邻行相同时，全文差分可能把插入点推到选区之外。
+    fn changes(&self, text: &Rope, old: &str, new: &str) -> Option<Vec<Change>> {
+        let start = text.line_to_char(self.start_line - 1);
+        let from = text.char_to_byte(start);
+        let to = text.char_to_byte(text.line_end(self.end_line - 1));
+        let output = new.strip_prefix(&old[..from])?.strip_suffix(&old[to..])?;
+        Some(diff::line_changes_at(start, &old[from..to], output))
     }
 
     fn expand(&self, arg: &str) -> String {
@@ -723,6 +791,21 @@ pub struct Formatted {
     pub tool: String,
 }
 
+impl Formatted {
+    /// 汇总 `tool` 给出的逐行修改，按替换前后较多的行数统计。
+    pub fn new(changes: Vec<Change>, tool: String) -> Self {
+        let lines = changes
+            .iter()
+            .map(|c| c.removed.lines().count().max(c.inserted.lines().count()))
+            .sum();
+        Self {
+            changes,
+            lines,
+            tool,
+        }
+    }
+}
+
 /// 运行格式化工具所用的环境（用户 shell 的 [`Shell`]，加上 macOS 上 xcrun 的查询结果），
 /// 各线程共用同一个实例；克隆得到的是同一个实例。
 #[derive(Debug, Clone)]
@@ -732,7 +815,7 @@ pub struct Formatter(Arc<Shared>);
 struct Shared {
     /// 用户 shell 的环境：在 `PATH` 里找工具、运行工具都用它。
     shell: Shell,
-    /// 已通过 xcrun 查询过的程序及其结果，每个程序只查询一次。
+    /// 已通过 xcrun 查询过的程序及其最近一次的结果，查到路径后不再查询。
     xcrun: Mutex<Vec<(String, Option<PathBuf>)>>,
     /// 本轮在 WSL 发行版和远端主机上查找程序的结果，见 [`place`]。
     places: Mutex<place::Probes>,
@@ -772,16 +855,19 @@ impl Formatter {
 
     /// 在后台获取环境并更新 `PATH` 的清单，完成后调用 `done`。
     ///
-    /// 环境已取到时重新列出清单，反映期间安装或卸载的工具。同时通过 xcrun 查询需要查询才能
+    /// 环境已取到时重新列出清单，反映期间安装或卸载的工具。Windows 上安装程序会改动系统记录的
+    /// `PATH`，取环境也不运行 shell，因此连同环境一起重新读取。同时通过 xcrun 查询需要查询才能
     /// 确定是否安装的工具，使设置页能显示 C 和 Swift 所用的工具。
     pub fn prepare(&self, done: impl FnOnce() + Send + 'static) {
         let formatter = self.clone();
         crate::background::spawn(move || {
             // 第一次取到环境时已列出清单，不必再列一次。
-            if formatter.is_ready() {
-                formatter.0.shell.list();
-            } else {
+            if !formatter.is_ready() {
                 formatter.0.shell.resolve();
+            } else if cfg!(windows) {
+                formatter.0.shell.refresh();
+            } else {
+                formatter.0.shell.list();
             }
             for name in ["clang-format", "swift-format"] {
                 if tools::needs_xcrun(name) && formatter.in_path(name).is_none() {
@@ -844,7 +930,7 @@ impl Formatter {
             return None;
         };
         ToolPlace::of(&plan.file)
-            .locate_path(&plan.file, path)
+            .locate_path(path)
             .map(|path| path.is_some())
     }
 
@@ -852,9 +938,7 @@ impl Formatter {
     fn locate_for(&self, plan: &Plan) -> Option<Option<PathBuf>> {
         let place = ToolPlace::of(&plan.file);
         match &plan.program {
-            Program::Project { path, .. } | Program::Path(path) => {
-                place.locate_path(&plan.file, path)
-            }
+            Program::Project { path, .. } | Program::Path(path) => place.locate_path(path),
             Program::Search(name) if plan.exact_program => match place {
                 ToolPlace::Local => Some(self.0.shell.find_exact(name)),
                 ToolPlace::Remote(target) => crate::remote_env::find_programs_mode(
@@ -863,7 +947,6 @@ impl Formatter {
                     true,
                 )?
                 .pop(),
-                ToolPlace::Wsl(_) => self.find_for(&place, name),
             },
             Program::Search(name) => self.find_for(&place, name),
         }
@@ -884,11 +967,12 @@ impl Formatter {
     }
 
     fn xcrun(&self, name: &str) -> Option<PathBuf> {
-        if let Some(path) = self.xcrun_asked(name) {
-            return path;
+        if let Some(Some(path)) = self.xcrun_asked(name) {
+            return Some(path);
         }
         let path = tools::find_with_xcrun(name);
         let mut asked = self.0.xcrun.lock().unwrap_or_else(PoisonError::into_inner);
+        asked.retain(|(known, _)| known != name);
         asked.push((name.to_owned(), path.clone()));
         path
     }
@@ -917,59 +1001,58 @@ impl Formatter {
             })
     }
 
-    /// 展开命令参数并构造本机/WSL/远端可执行命令。
+    /// 展开命令参数并构造本机/远端可执行命令。
     fn build_command(
         &self,
         plan: &Plan,
         program: &Path,
-        file: &Path,
         temp: Option<&Path>,
+        snapshot: Option<&Path>,
         range_args: &[String],
-        place: Option<&crate::wsl::Location>,
-    ) -> (std::process::Command, Vec<OsString>) {
+    ) -> Result<(std::process::Command, Vec<OsString>), FormatError> {
         let remote = winc_backend::is_remote(&plan.file);
         let dir = plan.file.parent().unwrap_or(Path::new("/"));
+        // 进程按工作目录选择执行主机。即使定位程序后连接中断，也不能越过远端根目录。
+        let cwd = tools::same_host_ancestors(&plan.file)
+            .skip(1)
+            .find(|d| winc_backend::fs::is_dir(d))
+            .or_else(|| (!remote).then_some(Path::new("/")))
+            .ok_or_else(|| FormatError::Failed(t!("format-remote-cwd-unavailable").to_owned()))?;
         let edition = plan
             .args
             .iter()
             .any(|arg| arg.contains(command::RUST_EDITION))
             .then(|| tools::rust_edition(dir))
             .flatten();
-        let args: Vec<_> = plan.args[1..]
-            .iter()
-            .chain(range_args)
-            .map(|arg| command::expand(arg, file, temp, edition.as_deref()))
+        // 路径提示只传给读取标准输入的预设，工作目录和 WINC_FILE 始终取自真实文件。
+        let host = remote.then(|| PathBuf::from(winc_backend::host_text(&plan.file)));
+        let file = host.as_deref().unwrap_or(&plan.file);
+        let hint = match plan.hint {
+            command::Hint::Extension(ext) if temp.is_none() => Some(file.with_added_extension(ext)),
+            _ => None,
+        };
+        let mut args: Vec<_> = (plan.args.iter().enumerate().skip(1))
+            .map(|(at, arg)| match snapshot {
+                Some(snapshot) if is_passed_file(&plan.args, at) => (snapshot, arg),
+                _ => (hint.as_deref().unwrap_or(file), arg),
+            })
+            .chain(range_args.iter().map(|arg| (file, arg)))
+            .map(|(file, arg)| command::expand(arg, file, temp, edition.as_deref()))
             .collect();
-        let cwd = dir
-            .ancestors()
-            .find(|d| winc_backend::fs::is_dir(d))
-            .unwrap_or(Path::new("/"));
-
-        let mut command = match place.zip(crate::wsl::locate_here(cwd)) {
-            Some((place, cwd)) => {
-                let mut command = self.0.shell.command(Path::new("wsl.exe"));
-                let path = crate::wsl::login_path(&place.distro);
-                crate::wsl::enter_login(&mut command, &place.distro, &cwd.path, path.as_deref());
-                command.env("WSLENV", crate::wsl::FORMAT_ENV).arg(program);
-                command
-            }
-            None if remote => {
-                let mut command = std::process::Command::new(program);
-                command.current_dir(cwd);
-                command.envs(crate::remote_env::tool_env(cwd, true));
-                command
-            }
-            None => {
-                let mut command = self.0.shell.command(program);
-                command.current_dir(cwd);
-                command
-            }
+        plan.append_preset_args(&mut args);
+        let mut command = if remote {
+            let mut command = std::process::Command::new(program);
+            command.envs(crate::remote_env::tool_env(cwd));
+            command
+        } else {
+            self.0.shell.command(program)
         };
         command
+            .current_dir(cwd)
             .args(&args)
             .env("WINC_FILE", file)
             .stderr(Stdio::piped());
-        (command, args)
+        Ok((command, args))
     }
 
     /// 运行格式化工具，检查并整理输出，算出逐行的修改。
@@ -990,71 +1073,63 @@ impl Formatter {
         };
         let program = self.locate_program(plan, &tool)?;
 
-        // 发行版内的工具只接受发行版内的路径，远端主机上的工具只接受那台主机上的路径。
-        let remote = winc_backend::is_remote(&plan.file);
-        let place = crate::wsl::locate_here(&plan.file);
-        let file = match &place {
-            Some(place) => PathBuf::from(&place.path),
-            None if remote => PathBuf::from(winc_backend::native_lossy(&plan.file).into_owned()),
-            None => plan.file.clone(),
-        };
         // 工具收到的内容统一为 LF，使只用 CR 换行的旧文件不会被当作一整行；输出再转换回文件
         // 原有的换行符。`old` 留着和输出比较；送去格式化的输入直接移交给写标准输入的线程。
         let old = job.text.to_string();
-        let unified = unify_newlines(&old, "\n");
+        let unified = crate::normalize_newlines(&old, "\n");
         let range = plan.range.as_ref().filter(|_| plan.fragment);
-        let fragment = range.map(|range| Fragment::cut(&unified, range));
+        let mut fragment = range.map(|range| Fragment::cut(&unified, range));
         // 只交出所选内容时留着全文，输出放回原处时要用。
-        let (input, whole) = match &fragment {
-            Some(fragment) => (fragment.sent.clone(), Some(unified)),
+        let (input, whole) = match &mut fragment {
+            Some(fragment) => (std::mem::take(&mut fragment.sent), Some(unified)),
             None => (unified.into_owned(), None),
         };
 
         // 用临时文件的命令把内容交给文件而不是标准输入，结果也从文件读回；只有本机的文件能这样
         // 处理。
+        let remote = winc_backend::is_remote(&plan.file);
         let temp = if uses_temp_file(&plan.args) {
-            if remote || place.is_some() {
+            if remote {
                 let message = t!("format-temp-file-local-only", tool = tool.as_str());
                 return Err(FormatError::Failed(message));
             }
-            let created = temp::TempFile::create(&plan.file, &input);
+            let created = temp::TempFile::create(plan, &input);
             Some(created.map_err(|e| temp_file_failed(&e))?)
         } else {
             None
         };
-        // 读磁盘文件的命令可能直接改写那个文件，并只在标准输出里打印提示。运行前记下文件内容，
-        // 运行后比较。
-        let on_disk = (passes_file(&plan.args) && !remote && place.is_none())
-            .then(|| winc_backend::fs::read(&plan.file).ok())
-            .flatten();
+        let snapshot = match &temp {
+            Some(_) => None,
+            None => Snapshot::create(plan, &input)?,
+        };
         let (mut command, args) = self.build_command(
             plan,
             &program,
-            &file,
             temp.as_ref().map(temp::TempFile::path),
+            snapshot.as_ref().map(Snapshot::path),
             &range_args,
-            place.as_ref(),
-        );
+        )?;
 
         let input = if temp.is_some() {
             Vec::new()
         } else {
             input.into_bytes()
         };
-        let output = process::run(&mut command, input, job.timeout, cancel)
-            .map_err(|e| map_run_error(e, &tool, job.timeout))?;
-
-        if on_disk.is_some_and(|before| winc_backend::fs::read(&plan.file).ok() != Some(before)) {
-            return Err(FormatError::Failed(t!(
-                "format-tool-edited-file",
-                tool = tool.as_str()
-            )));
+        let (output, written) = if remote || temp.is_some() || snapshot.is_some() {
+            process::run(&mut command, input, job.timeout, cancel).map(|out| (out, Ok(())))
+        } else {
+            process::run_checked(&mut command, input, job.timeout, cancel)
         }
+        .map_err(|e| map_run_error(e, &tool, job.timeout))?;
 
-        let stderr = if place.is_none() && !winc_backend::is_remote(&plan.file) {
+        let stderr = if !remote {
             winc_backend::local::decode_console_output(&output.stderr)
         } else {
             String::from_utf8_lossy(&output.stderr)
+        };
+        let stderr = match &snapshot {
+            Some(snapshot) => snapshot.restore_name(stderr, &plan.file),
+            None => stderr,
         };
         let name = display_name(&plan.file);
         let transcript = || build_transcript(&tool, &args, &name, output.status, &stderr);
@@ -1072,12 +1147,23 @@ impl Formatter {
                 transcript(),
             ));
         }
-        // 用临时文件的命令在标准输出里只打印处理情况，结果在临时文件里。
+        // 用临时文件或改写了副本的命令在标准输出里只打印处理情况，结果在文件里。
+        let rewritten = snapshot
+            .as_ref()
+            .map(|s| s.rewritten(&tool))
+            .transpose()?
+            .flatten();
+        let printed = temp.is_none() && rewritten.is_none() && passes_file(&plan.args);
         let stdout = match &temp {
-            Some(temp) => temp.read().map_err(|e| temp_file_failed(&e))?,
-            None => output.stdout,
+            Some(temp) => temp.read(&tool)?,
+            None => rewritten.unwrap_or(output.stdout),
         };
-        if stdout.is_empty() && !old.is_empty() {
+        let empty = stdout.is_empty() || stdout == winc_search::text::UTF8_BOM;
+        // 原地工具未改写副本时，即使有输出也不要用报告替换正文。
+        if printed && snapshot.is_some() && (empty || passed::writes_in_place(&plan.args)) {
+            return Ok(Formatted::new(Vec::new(), tool));
+        }
+        if empty && !old.is_empty() {
             let message = t!("format-no-output", tool = tool.as_str());
             return Err(if stderr.trim().is_empty() {
                 FormatError::Failed(message)
@@ -1093,27 +1179,56 @@ impl Formatter {
             return Err(FormatError::Failed(message));
         };
 
+        written.map_err(|e| input_failed(&tool, &e))?;
         let formatted = if eslint {
-            eslint_output(&formatted, &unify_newlines(&old, "\n"), &tool)?
+            eslint_output(&formatted, &crate::normalize_newlines(&old, "\n"), &tool)?
         } else {
             formatted
         };
         let formatted = formatted.strip_prefix('\u{feff}').unwrap_or(&formatted);
-        let joined =
-            (fragment.zip(whole)).map(|(fragment, whole)| fragment.join(&whole, formatted));
+        if printed && !keeps_words(&old, formatted) {
+            // 有副本时原文件没有变化；远端的命令直接处理原文件，是否改写过无从得知。
+            return match snapshot {
+                Some(_) => Ok(Formatted::new(Vec::new(), tool)),
+                None => Err(FormatError::Failed(t!(
+                    "format-output-unrelated",
+                    tool = tool.as_str()
+                ))),
+            };
+        }
+        if fragment.is_none() && !fragment::fits_output(formatted, 0, job.line_ending, MAX_OUTPUT) {
+            return Err(output_too_large(&tool, MAX_OUTPUT as u64));
+        }
+        let joined = fragment
+            .zip(whole)
+            .map(|(fragment, whole)| {
+                fragment
+                    .join(&whole, formatted, job.line_ending)
+                    .ok_or_else(|| output_too_large(&tool, MAX_OUTPUT as u64))
+            })
+            .transpose()?;
         let formatted = joined.as_deref().unwrap_or(formatted);
-        let new = unify_newlines(formatted, job.line_ending.as_str());
-        let changes = diff::line_changes(&old, &new);
-        let lines = changes
-            .iter()
-            .map(|c| line_count(&c.removed).max(line_count(&c.inserted)))
-            .sum();
-        Ok(Formatted {
-            changes,
-            lines,
-            tool,
-        })
+        let new = crate::normalize_newlines(formatted, job.line_ending.as_str());
+        let changes = plan
+            .range
+            .as_ref()
+            .and_then(|range| range.changes(&job.text, &old, &new))
+            .unwrap_or_else(|| diff::line_changes(&old, &new));
+        Ok(Formatted::new(changes, tool))
     }
+}
+
+fn output_too_large(tool: &str, limit: u64) -> FormatError {
+    FormatError::Failed(t!(
+        "format-output-too-large",
+        tool = tool,
+        size = limit >> 20
+    ))
+}
+
+fn input_failed(tool: &str, error: &std::io::Error) -> FormatError {
+    let error = error.to_string();
+    FormatError::Failed(t!("format-input-failed", tool = tool, error = error))
 }
 
 /// 把底层进程运行错误转换为面向用户的 [`FormatError`]。
@@ -1134,10 +1249,7 @@ fn map_run_error(err: RunError, tool: &str, timeout: Duration) -> FormatError {
             let count = timeout.as_secs_f32().round() as u64;
             FormatError::Failed(t!("format-timeout", tool = tool, count = count))
         }
-        RunError::TooLarge => {
-            let size = MAX_OUTPUT >> 20;
-            FormatError::Failed(t!("format-output-too-large", tool = tool, size = size))
-        }
+        RunError::TooLarge => output_too_large(tool, MAX_OUTPUT as u64),
         RunError::Cancelled => FormatError::Cancelled,
     }
 }
@@ -1238,23 +1350,6 @@ fn eslint_output(json: &str, input: &str, tool: &str) -> Result<String, FormatEr
     Ok(input.to_owned())
 }
 
-/// 把 `\r\n`、`\r`、`\n` 都换成 `ending`。
-fn unify_newlines<'a>(text: &'a str, ending: &str) -> Cow<'a, str> {
-    if !text.contains('\r') && ending == "\n" {
-        return Cow::Borrowed(text);
-    }
-    let unified = text.replace("\r\n", "\n").replace('\r', "\n");
-    Cow::Owned(if ending == "\n" {
-        unified
-    } else {
-        unified.replace('\n', ending)
-    })
-}
-
-fn line_count(text: &str) -> usize {
-    text.lines().count()
-}
-
 /// 返回工具出错时提示给用户的一句话，取自标准错误中第一行有内容的。
 ///
 /// 去掉颜色控制符和 `error:` 这类前缀，把 `<standard input>` 换成文件名；这一行没写位置、
@@ -1351,71 +1446,11 @@ impl Document {
         }
     }
 
-    /// 当前大文件是否允许仅因「超长行」只读而被内置流式格式化器改写。
-    fn large_format_allowed(&self) -> bool {
-        self.is_overlong_large_only() || self.readonly_reason().is_none()
-    }
-
-    /// 是否支持流式格式化当前大文档（含仅因超长行只读打开的单行大文件）。
-    pub fn can_format_large(&self) -> bool {
-        matches!(&self.text, Content::Large(large) if large.is_utf8())
-            && self.large_format_allowed()
-    }
-
-    /// 返回要交给内置流式格式化器的大文件内容（深拷贝文件句柄和片段表）。
-    ///
-    /// 允许仅因「存在超长行」而只读打开的 UTF-8 大文件（如单行压缩 JSON）直接格式化，格式化
-    /// 换行后自动恢复可编辑；其他只读原因（用户锁定、二进制、非 UTF-8 等）仍拒绝。
-    ///
-    /// # Errors
-    ///
-    /// 文档不可格式化、不是 UTF-8 大文件或复制文件句柄失败时返回原因。
-    pub fn large_format_source(&self) -> Result<LargeText, String> {
-        if !self.large_format_allowed()
-            && let Some(reason) = self.readonly_reason()
-        {
-            return Err(reason.to_owned());
-        }
-        match &self.text {
-            Content::Large(large) if large.is_utf8() => {
-                large.try_clone().map_err(|e| e.to_string())
-            }
-            Content::Large(_) => Err(t!("editor-readonly-not-utf8").to_owned()),
-            Content::Rope(_) => Err(t!("format-file-too-large").to_owned()),
-        }
-    }
-
-    /// 用流式格式化产生的新 [`LargeText`] 替换当前大文件内容，并标记为未保存。
-    ///
-    /// 文档版本号与发起格式化时的 `expected_revision` 不一致、或期间被锁定为只读时不做改动，
-    /// 返回 `false`。替换后按新内容重算只读状态（超长行拆开后自动恢复可编辑）。
-    pub fn apply_formatted_large(
-        &mut self,
-        expected_revision: u64,
-        formatted: LargeText,
-        line_ending: LineEnding,
-    ) -> bool {
-        if self.revision != expected_revision || self.is_user_locked() {
-            return false;
-        }
-        let readonly = formatted.has_overlong_lines() || !formatted.is_utf8();
-        self.replace_text(Content::Large(Box::new(formatted)), line_ending);
-        self.readonly = readonly;
-        self.history.clear();
-        self.forget_replaced();
-        self.history.mark_unsaved();
-        self.selection = Selection::point(0);
-        self.goal_cell = None;
-        self.after_change(0);
-        true
-    }
-
     /// 用格式化的结果替换内容：算一次修改，⌘Z 一次还原；选区跟随原来的文字移动，并重新检测缩进。
     ///
     /// `top` 是窗口第一行的行首位置（字符偏移），与选区一起换算，返回换算后的位置。
     ///
     /// 内容与送去格式化时不一样（期间又被修改，或从磁盘重新加载过）时不做任何改动，返回 `None`。
-    /// 不能用撤销记录的版本号判断：重新加载会清空撤销记录，版本号可能回到原来的值。
     pub fn apply_formatted(
         &mut self,
         sent: &Rope,
@@ -1430,10 +1465,21 @@ impl Document {
         }
 
         let before = self.selection;
-        // `map_positions` 按输入的数量返回位置，因此这里正好取到三个。
-        let mapped = diff::map_positions(&changes, &[before.anchor, before.head, top]);
+        // 同一段改动中的各选区共用行对齐结果，撤销与重做都保留主、副选区。
+        let extra = self.extra_selections();
+        let mut positions = vec![before.anchor, before.head, top];
+        positions.extend(extra.iter().flat_map(|s| [s.anchor, s.head]));
+        let mapped = diff::map_positions(&changes, &positions);
         let after = Selection::new(mapped[0], mapped[1]);
-        self.apply(Transaction::new(changes, before, after, EditKind::Other));
+        let mut transaction = Transaction::new(changes, before, after, EditKind::Other);
+        transaction.extra_before = extra.to_vec();
+        transaction.extra_after = mapped[3..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[anchor, head]| Selection::new(anchor, head))
+            .collect();
+        self.apply(transaction);
         self.goal_cell = None;
         self.detected_indent = indent::detect(&self.text);
         Some(mapped[2])

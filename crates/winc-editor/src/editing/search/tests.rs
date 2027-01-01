@@ -12,6 +12,33 @@ fn query(text: &str) -> Search {
 }
 
 #[test]
+fn regex_replacement_keeps_original_match_context_and_undo() {
+    let check = |original: &str, pattern: &str, replacement: &str, count, expected: &str| {
+        let mut doc = Document::from_text(DocumentId(1), original);
+        doc.line_ending = winc_core::LineEnding::CrLf;
+        let mut search = query(pattern);
+        search.regex = true;
+        search.replacement = replacement.into();
+        assert_eq!(search.replace_all(&mut doc), Ok(count), "{pattern}");
+        assert_eq!(doc.text().substring(0, 100), expected, "{pattern}");
+        doc.execute(Command::Undo, 10, 4);
+        assert_eq!(doc.text().substring(0, 100), original);
+    };
+    for pattern in [r"BEGIN(?!(?s:.*END))", r"BEGIN(?!\REND)", r"BEGIN(?!\OEND)"] {
+        check(
+            "BEGIN\r\nEND\r\nBEGIN",
+            pattern,
+            r"missing\n",
+            1,
+            "BEGIN\r\nEND\r\nmissing\r\n",
+        );
+    }
+    for pattern in [r"名=\K(\d+)|(\d+)", r"名=\K(\d+)"] {
+        check("名=12 名=34", pattern, "[$1]", 2, "名=[12] 名=[34]");
+    }
+}
+
+#[test]
 fn replacing_zero_width_anchors_inserts_and_can_be_undone() {
     let original = "甲\r\n\r\ny\n";
     for (pattern, pos, one, all) in [
@@ -102,4 +129,223 @@ fn regex_backtracking_limits_are_reported() {
     search.update(&doc);
     assert!(!search.gave_up());
     assert_eq!(search.matches(), &[(43, 46)]);
+}
+
+/// 回归：大文件按 128 KiB 整块预筛跳过无候选块后，跨块半行、多字节字符偏移和含独立 `\r` 的正则
+/// 匹配结果仍与逐行 `Rope` 完全一致。
+#[test]
+fn large_text_filtered_scan_matches_rope_across_chunks_and_lone_cr() {
+    use crate::document::large::LargeText;
+
+    let filler = "中文填充文本_0123456789_abcdefghijklmnopqrstuvwxyz\n";
+    let mut raw = String::new();
+    // 先铺满超过一整块（> 128 KiB），让块跳过路径与跨块 carry 同时命中。
+    while raw.len() < 131_050 {
+        raw.push_str(filler);
+    }
+    // 故意让 `NEEDLE` 横跨 128 KiB 块边界（131_072）。
+    raw.push_str("prefix_NEEDLE_suffix\n");
+    // 再跳过一整块无命中区，核对跳过后的行号与字符偏移。
+    let mark = raw.len();
+    while raw.len() - mark < 150_000 {
+        raw.push_str(filler);
+    }
+    raw.push_str("tail_needle_end\n");
+    raw.push_str("lone_cr_a\rb_end\n");
+
+    let path = std::env::temp_dir().join(format!(
+        "winc-search-large-filtered-{}.txt",
+        std::process::id()
+    ));
+    std::fs::write(&path, raw.as_bytes()).unwrap();
+    let large = LargeText::open(std::fs::File::open(&path).unwrap()).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let rope = ropey::Rope::from_str(&raw);
+
+    let make = |q: &str, regex: bool| {
+        let mut search = query(q);
+        search.regex = regex;
+        search.ensure_matcher();
+        search
+    };
+
+    let mut large_lit = make("needle", false);
+    large_lit.scan_lines(&large, Resume::default(), Duration::MAX);
+    let mut rope_lit = make("needle", false);
+    rope_lit.scan_lines(&rope, Resume::default(), Duration::MAX);
+    assert_eq!(large_lit.total_matches(), 2);
+    assert_eq!(large_lit.matches(), rope_lit.matches());
+    assert_eq!(large_lit.lines(), rope_lit.lines());
+
+    // 独立 `\r` 行：大文件按 `\n` 分行（不像 `Rope` 把 `\r` 也当换行），整块预筛必须退回逐行匹配，
+    // `.` 仍能匹配独立 `\r` 且字符偏移准确。
+    let mut large_cr = make(r"a.b", true);
+    large_cr.scan_lines(&large, Resume::default(), Duration::MAX);
+    let cr_byte = raw.find("a\rb").unwrap();
+    let cr_char = raw[..cr_byte].chars().count();
+    let cr_line = raw[..cr_byte].bytes().filter(|&b| b == b'\n').count();
+    assert_eq!(large_cr.total_matches(), 1);
+    assert_eq!(large_cr.matches(), &[(cr_char, cr_char + 3)]);
+    assert_eq!(large_cr.lines(), &[cr_line]);
+}
+
+fn background_job(search: &mut Search, doc: &mut Document) -> Box<ReplaceAllJob> {
+    let ReplaceAll::Background(job) = search.start_replace_all(doc).unwrap() else {
+        panic!("应在后台构造候选文本");
+    };
+    job
+}
+
+#[test]
+fn replace_windows_keep_newlines_and_undo_all_cursors_together() {
+    let n = MAX_MATCHES * 2 + 1;
+    let original = "前甲\r\n乙后\r\n".repeat(n);
+    let mut doc = Document::from_text(DocumentId(1), &original);
+    doc.line_ending = winc_core::LineEnding::CrLf;
+    let cursors = vec![Selection::point(1), Selection::point(9)];
+    doc.set_selections(cursors.clone(), 0);
+    let mut search = query("甲\n乙");
+    search.replacement = "🙂\n达".into();
+    search_all(&mut search, &doc);
+    search.follow_visible_range(n * 8 - 8, n * 8);
+    let job = background_job(&mut search, &mut doc);
+    let ready = job.prepare(&false.into()).unwrap();
+    assert!(!doc.is_dirty());
+    assert_eq!(ready.apply(&search, &mut doc), Ok(n));
+    assert_eq!(doc.selection, Selection::point(1));
+    assert_eq!(doc.all_selections().count(), 1);
+    let expected = "前🙂\r\n达后\r\n".repeat(n);
+    assert_eq!(doc.text().substring(0, usize::MAX), expected);
+    // 重开后事务还要能找到整体替换前的快照。只保留普通的撤销栈会丢失这份正文。
+    let dir = crate::test_util::scratch("reopen-replaced");
+    let path = dir.join("file.txt");
+    doc.save_as(path.clone()).unwrap();
+    let mut editor = crate::Editor::default();
+    editor.keep_history(&mut doc);
+    editor.open(&path);
+    let doc = &mut editor.documents[0];
+    doc.execute(Command::Undo, 10, 4);
+    assert_eq!(doc.text().substring(0, usize::MAX), original);
+    assert_eq!(doc.all_selections().collect::<Vec<_>>(), cursors);
+    assert!(doc.is_dirty());
+    doc.execute(Command::Redo, 10, 4);
+    assert_eq!(doc.text().substring(0, usize::MAX), expected);
+    assert!(!doc.is_dirty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn replacement_checks_the_original_and_current_editing_state() {
+    let text = "a ab ".repeat(256);
+    let mut doc = Document::from_text(DocumentId(1), &text);
+    let mut search = query("a");
+    search.whole_word = true;
+    search.replacement = "b".repeat(1024);
+    search_all(&mut search, &doc);
+    let prepare = |search: &mut Search, doc: &mut Document| {
+        background_job(search, doc).prepare(&false.into()).unwrap()
+    };
+    let stale = Err(t!("editor-replace-all-changed"));
+    let ready = prepare(&mut search, &mut doc);
+    let mut other = Document::from_text(doc.id, &text);
+    assert_eq!(ready.apply(&search, &mut other), stale);
+    assert!(!other.is_dirty());
+    let ready = prepare(&mut search, &mut doc);
+    search.whole_word = false;
+    assert_eq!(ready.apply(&search, &mut doc), stale);
+    search.whole_word = true;
+    let ready = prepare(&mut search, &mut doc);
+    search.replacement.push('c');
+    assert_eq!(ready.apply(&search, &mut doc), stale);
+    let ready = prepare(&mut search, &mut doc);
+    doc.toggle_bookmark();
+    assert_eq!(ready.apply(&search, &mut doc), stale);
+    doc.toggle_bookmark();
+    assert!(!doc.is_dirty());
+    let ready = prepare(&mut search, &mut doc);
+    doc.execute(Command::Insert("x".into()), 10, 4);
+    assert_eq!(ready.apply(&search, &mut doc), stale);
+    assert_eq!(doc.text().substring(0, usize::MAX), format!("x{text}"));
+    doc.execute(Command::Undo, 10, 4);
+    assert!(!doc.is_dirty());
+}
+
+#[test]
+fn cancelled_or_incomplete_windows_never_modify_the_document() {
+    let text = "a".repeat(MAX_MATCHES + 1);
+    let mut doc = Document::from_text(DocumentId(1), &text);
+    let mut search = query("a");
+    search_all(&mut search, &doc);
+    let job = background_job(&mut search, &mut doc);
+    assert_eq!(
+        job.prepare(&true.into()).err(),
+        Some(t!("editor-replace-all-cancelled"))
+    );
+    search.checkpoints.pop();
+    let job = background_job(&mut search, &mut doc);
+    assert_eq!(
+        job.prepare(&false.into()).err(),
+        Some(t!("editor-replace-all-incomplete"))
+    );
+    assert!(doc.history.last().is_none());
+    assert_eq!(doc.text().substring(0, usize::MAX), text);
+}
+
+#[test]
+fn tracked_positions_and_regex_captures_keep_per_match_edits() {
+    let text = "ab\n".repeat(2048);
+    for regex in [false, true] {
+        let mut doc = Document::from_text(DocumentId(1), &text);
+        if !regex {
+            doc.toggle_bookmark();
+        }
+        let mut search = query(if regex { "(a)b" } else { "ab" });
+        search.regex = regex;
+        search.replacement = if regex { "$1-" } else { "a-" }.into();
+        search_all(&mut search, &doc);
+        assert!(matches!(
+            search.start_replace_all(&mut doc),
+            Ok(ReplaceAll::Done(2048))
+        ));
+        assert_eq!(doc.text().substring(0, usize::MAX), "a-\n".repeat(2048));
+        doc.execute(Command::Undo, 10, 4);
+        assert_eq!(doc.text().substring(0, usize::MAX), text);
+    }
+}
+
+#[test]
+fn large_insertions_ask_once_for_the_normalized_size_and_recheck_before_allocating() {
+    let mut doc = Document::from_text(DocumentId(1), &"a".repeat(4096));
+    doc.line_ending = winc_core::LineEnding::CrLf;
+    let mut search = query("a");
+    search_all(&mut search, &doc);
+    search.replacement = "\n".repeat(32_768);
+    // 恰好 256 MiB 无需额外确认。仅取得快照，不在单元测试中生成大文本。
+    drop(background_job(&mut search, &mut doc));
+    search.replacement.push('a');
+    let ReplaceAll::Confirm(prior) = search.start_replace_all(&mut doc).unwrap() else {
+        panic!("换行转换后超过 256 MiB 应先确认");
+    };
+    assert_eq!(prior.bytes(), (256 << 20) + 4096);
+    assert!(matches!(
+        search.confirm_replace_all(&mut doc, &prior),
+        Ok(ReplaceAll::Background(_))
+    ));
+    search.replacement.clear();
+    assert_eq!(
+        search.confirm_replace_all(&mut doc, &prior).err(),
+        Some(t!("editor-replace-all-changed"))
+    );
+    // 需要逐处跟踪或使用正则查询时同样先确认，不分配 4096 份固定替换文字。
+    doc.toggle_bookmark();
+    search.replacement = "x".repeat(65_537);
+    for regex in [false, true] {
+        search.regex = regex;
+        search_all(&mut search, &doc);
+        assert!(matches!(
+            search.start_replace_all(&mut doc),
+            Ok(ReplaceAll::Confirm(_))
+        ));
+    }
+    assert!(!doc.is_dirty());
 }

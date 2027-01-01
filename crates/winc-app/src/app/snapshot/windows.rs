@@ -7,6 +7,26 @@
 use super::*;
 use crate::winc::{Request, Winc};
 
+#[test]
+fn remote_reads_follow_the_submitting_window_across_focus_changes_and_reused_threads() {
+    use winc_backend::remote::read_window;
+
+    let mut winc = Winc::new(None, None);
+    let first = winc.add_detached(blank_app(false));
+    let second = winc.add_detached(blank_app(false));
+    let check = |key: crate::winc::WindowKey| move || assert_eq!(read_window(), Some(key.number()));
+    let delayed = winc.app(first).window_job(check(first));
+    winc.set_active(second);
+    let active = winc.app(second).window_job(check(second));
+    std::thread::spawn(move || {
+        delayed();
+        active();
+        assert_eq!(read_window(), None);
+    })
+    .join()
+    .unwrap();
+}
+
 /// 两个窗口：第一个开着 `name` 目录里的 `src/main.rs`，第二个在开始页。
 fn two_windows(
     name: &str,
@@ -155,6 +175,7 @@ fn open_project_rows_show_in_search_and_commit_views() {
                 SidebarView::Search => {
                     assert!(app.panel_parts().results.bottom() <= section.y);
                 }
+                SidebarView::Plugin(_) => {}
                 SidebarView::Commit => {
                     let parts = app.commit_parts();
                     assert!(parts.list.bottom() <= section.y);
@@ -266,6 +287,49 @@ fn closing_a_window_without_a_folder_asks_about_unsaved_files() {
 }
 
 #[test]
+fn a_destroyed_window_keeps_its_unsaved_document_in_the_original_slot() {
+    let mut winc = Winc::new(None, None);
+    let key = winc.add_detached(blank_app(false));
+    let other = winc.add_detached(blank_app(false));
+    winc.set_active(other);
+
+    let app = winc.app(key);
+    app.new_file();
+    app.run(Command::Insert("未保存".into()));
+    app.window_destroyed();
+    assert!(app.frame.renderer.is_none());
+
+    // 按焦点重建会把编辑会话交给另一个窗口，标成已关闭则会在收尾时丢弃它。
+    let (requests, exit) = winc.settle_for_test();
+    assert!(!exit && requests.contains(&Request::Focus(key, None)));
+    let doc = winc.app(key).editor.active().unwrap();
+    assert_eq!(doc.text().rope().unwrap(), "未保存");
+}
+
+#[test]
+fn quitting_still_asks_if_a_terminal_becomes_busy_after_window_destruction() {
+    use winit::keyboard::{Key, NamedKey};
+
+    let mut winc = Winc::new(None, None);
+    let key = winc.add_detached(blank_app(false));
+    let app = winc.app(key);
+    let tab = crate::app::terminal::TermTab::new(1, app.terminal_size());
+    app.terminal.tabs.push(tab);
+    app.config.confirm_close = Some(false);
+    app.window_destroyed();
+    winc.settle_for_test();
+
+    let app = winc.app(key);
+    app.terminal.tabs[0].process = "vim".into();
+    app.ask_quit();
+    let (requests, exit) = winc.settle_for_test();
+    assert!(!exit && requests.contains(&Request::Focus(key, None)));
+    let app = winc.app(key);
+    assert!(app.alert_key(&Key::Named(NamedKey::Escape), false));
+    assert!(!app.closing_pending() && app.terminal_busy());
+}
+
+#[test]
 fn reopening_a_hidden_window_shows_the_startup_view() {
     let (mut winc, _a, b, dir) = two_windows("windows-reopen-startup");
     winc.app(b).config.startup_view = Some(winc_config::StartupView::NewFile);
@@ -353,6 +417,27 @@ fn a_window_edited_after_agreeing_to_quit_is_asked_again() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 退出询问期间新开的窗口也要询问，其中未保存的内容不随退出丢失。
+#[test]
+fn a_window_opened_while_quitting_is_asked_too() {
+    let (mut winc, a, b, dir) = two_windows("windows-quit-opened");
+    winc.app(b).config.hot_exit = Some(false);
+    winc.app(b).new_file();
+    winc.app(b).run(Command::Insert("x".into()));
+    winc.app(a).request_quit();
+    winc.settle_for_test();
+    assert!(winc.app(b).closing.prompt.is_some());
+
+    let c = winc.add_detached(blank_app(false));
+    winc.app(c).config.hot_exit = Some(false);
+    winc.app(c).new_file();
+    winc.app(c).run(Command::Insert("后来写的".into()));
+    winc.app(b).answer_save_prompt(SaveChoice::Discard);
+    let (_, exit) = winc.settle_for_test();
+    assert!(!exit && winc.app(c).closing.prompt.is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn settings_written_back_keep_what_was_edited_in_the_file_meanwhile() {
     let (mut winc, a, b, dir) = two_windows("windows-config-edits");
@@ -392,6 +477,8 @@ fn standalone_tabs_reopen_in_order_and_keep_the_requested_file_active() {
     app.open_path(&b);
     assert!(app.editor.root().is_none());
     app.activate_tab(0);
+    app.panels.sidebar.visible = true;
+    app.panels.open_editors.visible = true;
     let template = crate::winc::Template {
         config_path: None,
         state_path: Some(state_path.clone()),
@@ -404,6 +491,14 @@ fn standalone_tabs_reopen_in_order_and_keep_the_requested_file_active() {
     winc.remember_windows_for_test();
     let state = State::load_from(&state_path);
     assert!(state.last.is_none() && state.sessions.is_empty());
+
+    // 没有记录开关的无目录窗口默认收起，手动展开后保存的现场应恢复两个面板。
+    let legacy = State::parse(r#"{"standalone":{"files":["a.txt"]}}"#);
+    let app = winc.app(window);
+    app.restore_standalone_panels(legacy.standalone.as_ref().unwrap());
+    assert!(!app.sidebar_open() && !app.open_editors_enabled());
+    app.restore_standalone_panels(state.standalone.as_ref().unwrap());
+    assert!(app.sidebar_open() && app.open_editors_enabled());
 
     let launch = |args: &crate::cli::Args, config: &Config| {
         let mut editor = Editor::default();
@@ -558,6 +653,45 @@ fn two_folders(
     paint(winc.app(a));
     paint(winc.app(b));
     (winc, a, b, from, into)
+}
+
+/// 「复制到新窗口」在新窗口中打开所选标签的副本（含未保存内容与未命名文档），同时保留原窗口中的标签。
+#[test]
+fn tabs_copied_to_a_new_window_keep_source_and_unsaved_content() {
+    let (mut winc, a, _, dir) = two_windows("windows-tab-copy");
+    let app = winc.app(a);
+    let main = app.editor.active().unwrap().id;
+    app.select(0, 0);
+    app.run(Command::Insert("// 副本测试\n".into()));
+    app.new_file();
+    app.run(Command::Insert("未保存草稿".into()));
+    let draft = app.editor.active().unwrap().id;
+    app.tabs.marked = vec![main, draft];
+    app.open_context_menu(MenuTarget::Tab(draft), (0.0, 0.0));
+    assert!(menu_commands(app).contains(&(MenuCommand::CopyToNewWindow, true)));
+    app.run_menu_command(MenuCommand::CopyToNewWindow);
+
+    let (requests, _) = winc.settle_for_test();
+    let [Request::CopyToNewWindow(handoff)] = requests.as_slice() else {
+        panic!("{requests:?}");
+    };
+    let source = winc.app(a);
+    assert!(source.editor.document(main).is_some() && source.editor.document(draft).is_some());
+
+    let c = winc.add_detached(blank_app(false));
+    winc.app(c).adopt_documents(handoff.take());
+    let copied = winc.app(c);
+    let texts: Vec<String> = (copied.editor.tabs().iter())
+        .map(|d| d.text_range(0, usize::MAX).unwrap())
+        .collect();
+    assert!(texts[0].starts_with("// 副本测试\nfn main"), "{texts:?}");
+    assert_eq!(texts[1], "未保存草稿");
+    assert_eq!(
+        copied.editor.tabs()[0].path.as_deref(),
+        Some(dir.join("src/main.rs").as_path())
+    );
+    assert!(copied.editor.tabs().iter().all(|d| d.is_dirty()));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 选定目标之后目标窗口才打开同一文件时，原文档留在来源窗口，草稿仍可移入。

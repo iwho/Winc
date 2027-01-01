@@ -18,10 +18,10 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, PoisonError};
 
 use ed25519_dalek::VerifyingKey;
-use sha2::{Digest, Sha256};
 use winc_i18n::t;
 
 use super::{Item, cannot_write, download, verify};
+use crate::digest::sha256;
 
 /// appcast 中本平台更新包的系统名称。
 pub const OS: &str = "windows";
@@ -34,12 +34,6 @@ pub const FEED_FILE: &str = if cfg!(all(target_os = "windows", target_arch = "aa
 
 /// 通过了签名核对的更新包和它内容的 SHA-256（小写十六进制）；只记在内存里。
 static VERIFIED: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
-
-/// 返回 `bytes` 的 SHA-256，小写十六进制。
-fn digest(bytes: &[u8]) -> String {
-    let hash = Sha256::digest(bytes);
-    hash.iter().map(|byte| format!("{byte:02x}")).collect()
-}
 
 /// 安装包在主程序旁写入的安装类型。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,7 +63,7 @@ impl Kind {
 }
 
 /// 读取主程序旁的标记；没有标记或类型不认识时视为便携版。
-fn kind_at(exe: &Path) -> Option<Kind> {
+pub(super) fn kind_at(exe: &Path) -> Option<Kind> {
     let marker = std::fs::read_to_string(exe.parent()?.join("winc-installation")).ok()?;
     match marker.trim() {
         "nsis" => Some(Kind::Nsis),
@@ -119,7 +113,7 @@ fn prepare_in(
     let result = download(&item.url, &setup, item.length, progress).and_then(|()| {
         let bytes = std::fs::read(&setup).map_err(|e| e.to_string())?;
         verify(item, &bytes, key)?;
-        Ok(digest(&bytes))
+        Ok(sha256(&bytes))
     });
     match result {
         Ok(digest) => {
@@ -175,6 +169,9 @@ pub(crate) fn system_powershell() -> PathBuf {
 /// 脚本以 `-Command` 传入，参数经环境变量传递：执行策略只限制脚本文件，不限制命令行输入，
 /// 因此不需要 `-ExecutionPolicy Bypass`。安全软件的行为规则会拦截由图形界面程序发起、带
 /// `-ExecutionPolicy Bypass` 的 PowerShell 进程。
+///
+/// 从 PowerShell 7 启动时继承来的 `PSModulePath` 指向 Windows PowerShell 无法加载的模块，移除后
+/// 使用默认值。
 pub fn after_exit(setup: &Path, relaunch: bool) -> bool {
     let result = (|| -> Result<(), String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -195,6 +192,7 @@ pub fn after_exit(setup: &Path, relaunch: bool) -> bool {
             .env("WINC_UPDATE_EXE", exe)
             .env("WINC_UPDATE_KIND", kind.name())
             .env("WINC_UPDATE_RELAUNCH", if relaunch { "1" } else { "0" })
+            .env_remove("PSModulePath")
             .creation_flags(0x0800_0000)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

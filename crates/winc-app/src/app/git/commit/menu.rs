@@ -5,42 +5,42 @@ use crate::app::PickerPart;
 use winc_keymap::Action;
 
 impl App {
-    /// 提交视图标题行「⋯」的菜单，自上而下：进行中的操作的继续、跳过和中止；拉取、推送、获取；储藏
-    /// 更改、远程仓库（见 [`branch_menu`]），提交、更改、分支、标签、工作树、仓库几个子菜单（更改一
-    /// 项的内容随视图不同）；以树形显示（排成树时打勾）、显示暂存区、显示全部仓库（有多个仓库时
-    /// 才有）、全部展开、全部折叠（已经是那样的灰显）；显示 Git 日志、显示 Git 输出。
-    pub(in crate::app) fn commit_more_menu(
-        &self,
-    ) -> Vec<crate::app::input::context_menu::MenuEntry> {
-        use crate::app::input::context_menu::MenuEntry;
-        // 没有文件的组不显示，不算在内（存在自定义变更列表时默认列表和自定义列表始终显示）。
+    /// 返回提交视图中是否有可折叠项、是否已全部折叠、是否已全部展开。
+    ///
+    /// 没有文件的分组不显示，不算在内（存在自定义变更列表时默认列表和自定义列表始终显示）。
+    fn commit_fold_state(&self) -> (bool, bool, bool) {
         let root = self.git.root.as_deref();
-        let shown = || {
-            let status = self.git.status.as_ref();
-            let has_custom = !self.git.commit.staging()
-                && root.is_some_and(|r| self.git.commit.has_custom_changelists(r));
-            self.git
-                .commit
-                .groups_for(root)
-                .into_iter()
-                .filter(move |&group| {
-                    (has_custom && matches!(group, CommitGroup::Changes | CommitGroup::Custom(_)))
-                        || status.is_some_and(|s| {
-                            s.entries
-                                .iter()
-                                .any(|e| self.git.commit.group_holds(root, group, e))
-                        })
-                })
-        };
-        let others_collapsed = !self.commit_shows_others()
+        let status = self.git.status.as_ref();
+        let has_custom = !self.git.commit.staging()
+            && root.is_some_and(|r| self.git.commit.has_custom_changelists(r));
+        let (mut has_shown, mut groups_collapsed, mut groups_expanded) = (false, true, true);
+        for group in self.git.commit.groups_for(root) {
+            let visible = (has_custom
+                && matches!(group, CommitGroup::Changes | CommitGroup::Custom(_)))
+                || status.is_some_and(|s| {
+                    s.entries
+                        .iter()
+                        .any(|e| self.git.commit.group_holds(root, group, e))
+                });
+            if !visible {
+                continue;
+            }
+            has_shown = true;
+            if self.git.commit.group_collapsed(group) {
+                groups_expanded = false;
+            } else {
+                groups_collapsed = false;
+            }
+        }
+        let shows_others = self.commit_shows_others();
+        let others_collapsed = !shows_others
             || self
                 .git
                 .repositories
                 .iter()
                 .all(|repo| self.git.commit.other_folds.contains(&(repo.clone(), None)));
-        let all_collapsed =
-            shown().all(|group| self.git.commit.group_collapsed(group)) && others_collapsed;
-        let all_expanded = shown().all(|group| !self.git.commit.group_collapsed(group))
+        let all_collapsed = groups_collapsed && others_collapsed;
+        let all_expanded = groups_expanded
             && self
                 .git
                 .commit
@@ -49,12 +49,45 @@ impl App {
                 .all(HashSet::is_empty)
             && self.git.commit.other_folds.is_empty()
             && self.git.commit.other_collapsed_dirs.is_empty();
+        (has_shown || shows_others, all_collapsed, all_expanded)
+    }
+
+    /// 提交视图中当前显示的分组与仓库是否已全部折叠；没有可折叠项时为 `false`。
+    pub(crate) fn commit_all_collapsed(&self) -> bool {
+        let (has_any, all_collapsed, _) = self.commit_fold_state();
+        has_any && all_collapsed
+    }
+
+    /// 提交视图标题行「⋯」的菜单，自上而下：进行中的操作的继续、跳过和中止；拉取、推送、获取；储藏
+    /// 更改、远程仓库（见 [`branch_menu`]），提交、更改、分支、标签、工作树、仓库几个子菜单（更改一
+    /// 项的内容随视图不同）；以树形显示（排成树时打勾）、暂存区布局、显示全部仓库（有多个仓库时
+    /// 才有）、全部展开、全部折叠（已经是那样的灰显）；显示 Git 日志、显示 Git 输出。
+    pub(in crate::app) fn commit_more_menu(
+        &self,
+    ) -> Vec<crate::app::input::context_menu::MenuEntry> {
+        use crate::app::input::context_menu::MenuEntry;
+        let (_, all_collapsed, all_expanded) = self.commit_fold_state();
         let busy = self.git.branch.running.is_some();
         let mut entries = branch_menu(
             &self.git.remote_list,
             self.git.status.as_ref().and_then(|s| s.operation),
             busy,
         );
+        // 日志和展开、折叠已有菜单项，刷新只在工具栏收起它时补入。
+        if !self
+            .commit_parts()
+            .tools
+            .iter()
+            .any(|(rect, tool)| rect.w > 0.0 && *tool == CommitTarget::Refresh)
+        {
+            entries.splice(
+                0..0,
+                [
+                    MenuEntry::Item(MenuCommand::CommitRefresh, true),
+                    MenuEntry::Separator,
+                ],
+            );
+        }
         // 与远程交换提交的各项排在最前（进行中的操作之后）：不用先展开分支选择面板。
         let sync = [
             MenuCommand::GitPull,
@@ -174,6 +207,8 @@ impl App {
         if self.git.repositories.len() >= 2 {
             let all = MenuCommand::CommitAllRepositories;
             view.push(MenuEntry::Item(all, true));
+            let group = MenuCommand::CommitGroupRepositories;
+            view.push(MenuEntry::Item(group, self.commit_all_repositories()));
         }
         view.extend([
             MenuEntry::Item(MenuCommand::CommitExpandAll, !all_expanded),
@@ -191,7 +226,7 @@ impl App {
 
     /// 「提交 ⌄」拆分按钮右边箭头的菜单：提交并推送（只在卡片里没有并排的「提交并推送…」按钮时
     /// 列出，不重复；合并、变基停着时没有推送这回事，没有要提交的更改时与主按钮一样不能提交，
-    /// 都灰显）；随后是签署和本次跳过钩子两个开关。
+    /// 都灰显）；随后是提交范围、签署和本次跳过钩子等选项。
     pub(in crate::app) fn commit_button_menu(
         &self,
     ) -> Vec<crate::app::input::context_menu::MenuEntry> {
@@ -205,7 +240,7 @@ impl App {
         let idle = !self.git.commit.busy && status.is_none_or(|s| s.operation.is_none());
         let clean = status.is_some_and(|s| s.entries.is_empty());
         let mut entries = Vec::new();
-        let enabled = idle && (!clean || self.git.commit.amend);
+        let enabled = idle && (!clean || self.git.commit.amend || self.commit_scope().is_some());
         // 并入历史提交时提交以后要变基，不再推送、同步。
         let pushes = enabled && self.git.commit.into.is_none();
         if push {
@@ -215,6 +250,13 @@ impl App {
             MenuEntry::Item(MenuCommand::CommitSync, pushes),
             MenuEntry::Separator,
         ]);
+        if self.git.commit.staging() && self.commit_shows_others() {
+            let available = !self.git.commit.pending()
+                && !self.git.commit.amend
+                && self.git.commit.into.is_none()
+                && status.is_some_and(|s| s.operation.is_none());
+            entries.push(MenuEntry::Item(MenuCommand::CommitOtherStaged, available));
+        }
         entries.extend([
             MenuEntry::Item(MenuCommand::CommitSignOff, true),
             MenuEntry::Item(MenuCommand::CommitNoVerify, idle),
@@ -248,6 +290,9 @@ impl App {
             MenuCommand::CommitPush => self.confirm_commit_and_push(),
             MenuCommand::CommitSync => self.confirm_commit_and_sync(),
             MenuCommand::CommitAmend => self.toggle_amend(),
+            MenuCommand::CommitOtherStaged => {
+                self.set_commit_repositories((!self.commit_together()).then_some(true));
+            }
             MenuCommand::CommitSignOff => self.toggle_sign_off(),
             MenuCommand::CommitCheckTodo => self.toggle_check_todo(),
             MenuCommand::CommitReformat => self.toggle_reformat(),
@@ -258,25 +303,6 @@ impl App {
             _ => {}
         }
         self.request_redraw();
-    }
-
-    /// 提交勾上的文件，成功以后继续推送。
-    pub(in crate::app) fn git_commit_and_push(&mut self) {
-        self.git_commit_then(false);
-    }
-
-    /// 提交勾上的文件，成功以后与上游同步（先拉取再推送）。
-    pub(in crate::app) fn git_commit_and_sync(&mut self) {
-        self.git_commit_then(true);
-    }
-
-    /// 提交，成功以后推送（`sync` 时同步）。
-    pub(super) fn git_commit_then(&mut self, sync: bool) {
-        // 并入历史提交时提交以后要变基，不推送。
-        let push = self.git.commit.into.is_none();
-        self.git.commit.push_after = push;
-        self.git.commit.sync_after = sync && push;
-        self.git_commit_resumed();
     }
 
     /// 提交视图是否按目录树显示更改列表：优先读配置 `git.commitTree`，未配置时兼容旧状态文件。
@@ -308,12 +334,14 @@ impl App {
     /// 提交视图标题行「⋯」的菜单选了 `command`。
     pub(in crate::app) fn run_commit_more_command(&mut self, command: MenuCommand) {
         match command {
+            MenuCommand::CommitRefresh => self.press_commit(CommitTarget::Refresh),
             MenuCommand::CommitTree | MenuCommand::CommitList => {
                 if self.git.commit.flat() != (command == MenuCommand::CommitList) {
                     self.toggle_commit_layout();
                 }
             }
             MenuCommand::CommitAllRepositories => self.toggle_all_repositories(),
+            MenuCommand::CommitGroupRepositories => self.toggle_repository_groups(),
             MenuCommand::CommitStagingArea | MenuCommand::CommitChangeList => {
                 if self.git.commit.staging() != (command == MenuCommand::CommitStagingArea) {
                     self.toggle_staging_area();
@@ -326,6 +354,7 @@ impl App {
             MenuCommand::CommitPush
             | MenuCommand::CommitSync
             | MenuCommand::CommitAmend
+            | MenuCommand::CommitOtherStaged
             | MenuCommand::CommitSignOff
             | MenuCommand::CommitNoVerify => self.run_commit_button_command(command),
             MenuCommand::CommitUndo => self.run_last_commit_command(command),
@@ -463,7 +492,7 @@ impl App {
             return;
         }
         match command {
-            MenuCommand::GitShowDiff => self.preview_commit_selection(path.clone()),
+            MenuCommand::GitShowDiff => self.preview_commit_selection(path.clone(), true),
             MenuCommand::GitOpenFile => {
                 for path in &paths {
                     if self.may_be_file(path) {
@@ -473,12 +502,20 @@ impl App {
                 self.set_focus(Focus::Editor);
             }
             MenuCommand::GitRollbackFile => self.confirm_commit_rollback(paths),
+            MenuCommand::GitResolveConflict(side) => {
+                self.confirm_resolve_conflicts(root, paths, side);
+            }
+            MenuCommand::GitMarkResolved => self.mark_conflicts_resolved(root, paths),
             MenuCommand::GitStashFiles => self.ask_stash_files(root, paths),
             MenuCommand::CommitChangelistNew => self.open_new_changelist_prompt(root, paths),
             MenuCommand::CommitChangelistMove(target) => {
                 self.move_paths_to_changelist(root, paths, target)
             }
             MenuCommand::CommitCheck(on) => self.check_commit_paths(&root, &paths, on),
+            MenuCommand::GitAddFile => {
+                let untracked = self.untracked_in(&root, &paths);
+                self.stage_paths_in(&root, &untracked, true);
+            }
             MenuCommand::GitIgnore(file, kind) => self.git_ignore(path, file, kind),
             MenuCommand::CopyPath | MenuCommand::CopyRelativePath => {
                 self.copy_paths(&paths, command == MenuCommand::CopyRelativePath);

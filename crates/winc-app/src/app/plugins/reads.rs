@@ -75,6 +75,20 @@ impl ReadDirs {
                 }
             }
         }
+        // 界面语言包可以是目录，其中的语言文件同样读取。
+        let packs = (plugin.into_iter())
+            .filter(|plugin| plugin.compatible)
+            .flat_map(|plugin| &plugin.localizations);
+        for pack in packs {
+            let Some(dir) = inside(&root, &root.join(&pack.path)) else {
+                continue;
+            };
+            if dirs.0.contains_key(&dir) || dirs.0.len() < MAX_READ_DIRS {
+                dirs.0.entry(dir).or_default().all = true;
+            } else {
+                partial = true;
+            }
+        }
         (dirs, partial)
     }
 
@@ -129,20 +143,30 @@ fn inside(root: &Path, path: &Path) -> Option<PathBuf> {
 fn referenced(plugin: &Plugin) -> impl Iterator<Item = &Path> {
     let grammars =
         (plugin.definitions.iter()).filter_map(|spec| spec.grammar.as_ref()?.as_ref().ok());
-    let icons = plugin
-        .buttons
-        .iter()
-        .filter_map(|button| match &button.icon {
-            Some(ButtonIcon::File(path)) => Some(path),
-            _ => None,
-        });
     // 与当前版本不兼容的插件只读清单、译文和文档。
     (plugin.compatible.then_some(()).into_iter()).flat_map(move |()| {
         (plugin.themes.iter())
             .chain(grammars.clone())
             .chain(&plugin.grammar_fragments)
             .chain(plugin.snippets.iter().map(|file| &file.path))
-            .chain(icons.clone())
+            .chain(icon_paths(plugin))
+            .chain(plugin.localizations.iter().map(|pack| &pack.path))
             .map(PathBuf::as_path)
     })
+}
+
+/// 清单中引用的图标文件，开发时的校验、打包和热重载共用这份列表。
+pub(super) fn icon_paths(plugin: &Plugin) -> impl Iterator<Item = &PathBuf> {
+    plugin
+        .buttons
+        .iter()
+        .filter_map(|button| button.icon.as_ref())
+        .chain(plugin.pages.iter().filter_map(|page| page.icon.as_ref()))
+        .chain(plugin.agent_icons.iter().map(|entry| &entry.icon))
+        .filter_map(|icon| match icon {
+            ButtonIcon::File(path) => Some(path),
+            ButtonIcon::Builtin(_) => None,
+        })
+        .chain(plugin.file_icons.iter().map(|entry| &entry.icon))
+        .chain(plugin.directory_icons.iter().map(|entry| &entry.icon))
 }

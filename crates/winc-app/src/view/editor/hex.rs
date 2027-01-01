@@ -10,11 +10,20 @@ use winc_editor::hex::{ROW, ascii};
 
 use super::*;
 use crate::app::editor::hex::HexParts;
-use winc_layout::editor_content_height;
+use winc_layout::scroll_content_height;
+
+mod page;
 
 /// 绘制第 `index` 个标签的十六进制视图。
 pub(super) fn draw_hex(app: &mut App, frame: &mut Frame<'_>, index: usize) {
     let parts = app.hex_parts();
+    if app.editor.documents[index]
+        .hex
+        .as_deref()
+        .is_some_and(|v| v.paged())
+    {
+        return page::draw(app, frame, index, &parts);
+    }
     let lh = app.fonts.line_height;
     let (p, size) = (&*app.palette, app.fonts.code);
     let doc = &app.editor.documents[index];
@@ -24,11 +33,19 @@ pub(super) fn draw_hex(app: &mut App, frame: &mut Frame<'_>, index: usize) {
         return;
     };
     frame.surface(app.layout.editor, p.editor_bg);
-    if let Some(error) = view.error.clone() {
-        draw_placeholder(app, frame, error, &[]);
+    if let Some(error) = view.failure() {
+        let retry = [(PlaceholderAction::ShowHex, t!("editor-retry"))];
+        draw_placeholder(
+            app,
+            frame,
+            t!("editor-unreadable-failed", error = error),
+            &retry,
+        );
         return;
     }
-    draw_header(app, frame, &parts);
+    if let Some(hit) = draw_header(app, frame, &parts) {
+        app.hits.placeholder.push(hit);
+    }
 
     let body = parts.body;
     let (ascent, descent) = (app.metrics.mono.ascent, app.metrics.mono.descent);
@@ -68,9 +85,10 @@ pub(super) fn draw_hex(app: &mut App, frame: &mut Frame<'_>, index: usize) {
         }
 
         let offset = format!("{start:0width$X}", width = parts.digits);
-        frame.text(
+        frame.cell_ascii_run(
             Font::mono(size),
             (parts.offset_x, baseline),
+            parts.cell,
             &offset,
             p.gutter_text,
             body,
@@ -97,7 +115,7 @@ pub(super) fn draw_hex(app: &mut App, frame: &mut Frame<'_>, index: usize) {
         }
     }
 
-    let content = editor_content_height(rows, body.h, lh);
+    let content = scroll_content_height(app.text_max_scroll(rows, body.h), body.h, lh);
     let track = Rect::new(body.x, body.y, body.w, body.h);
     draw_scrollbar(
         app,
@@ -147,7 +165,15 @@ fn draw_row(
                 true => parts.ascii_at(start as u64),
                 false => parts.hex_at(start as u64),
             };
-            frame.text(Font::mono(size), (x, baseline), run, shade, clip);
+            // 逐格绘制：格宽按像素取整，与字体的字宽不同，按字宽排列会逐渐偏离底色。
+            frame.cell_ascii_run(
+                Font::mono(size),
+                (x, baseline),
+                parts.cell,
+                run,
+                shade,
+                clip,
+            );
         }
     }
 }
@@ -169,11 +195,15 @@ fn draw_missing(
         run.push_str("··");
     }
     let x = parts.hex_at(missing.start);
-    frame.text(Font::mono(size), (x, baseline), run, dim, clip);
+    frame.cell_ascii_run(Font::mono(size), (x, baseline), parts.cell, run, dim, clip);
 }
 
 /// 绘制顶上的列标题：「偏移」，以及十六进制一栏各列的序号 `00`…`0F`；下边一条分隔线。
-fn draw_header(app: &App, frame: &mut Frame<'_>, parts: &HexParts) {
+fn draw_header(
+    app: &App,
+    frame: &mut Frame<'_>,
+    parts: &HexParts,
+) -> Option<(Rect, PlaceholderAction)> {
     let p = &*app.palette;
     let header = parts.header;
     let (ascent, descent) = (app.metrics.mono.ascent, app.metrics.mono.descent);
@@ -188,12 +218,40 @@ fn draw_header(app: &App, frame: &mut Frame<'_>, parts: &HexParts) {
         p.text_dim,
         header,
     );
+    let remote = app
+        .editor
+        .active()
+        .and_then(|d| d.path.as_deref())
+        .is_some_and(winc_backend::is_remote);
+    let hit = if remote {
+        page::button(
+            app,
+            frame,
+            header,
+            parts.ascii_x,
+            PlaceholderAction::BrowseText,
+            t!("hex-page-open"),
+            true,
+        )
+    } else {
+        ui_text_small(
+            frame,
+            app,
+            parts.ascii_x,
+            header,
+            t!("workspace-status-readonly"),
+            p.text_dim,
+            header,
+        );
+        None
+    };
     for i in 0..ROW {
         let text = format!("{i:02X}");
         let x = parts.hex_at(i);
-        frame.text(
+        frame.cell_ascii_run(
             Font::mono(app.fonts.code),
             (x, baseline),
+            parts.cell,
             &text,
             p.text_dim,
             header,
@@ -201,4 +259,5 @@ fn draw_header(app: &App, frame: &mut Frame<'_>, parts: &HexParts) {
     }
     let line = Rect::new(header.x, header.bottom() - 1.0, header.w, 1.0);
     frame.rect(line, p.border);
+    hit
 }

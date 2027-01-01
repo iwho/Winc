@@ -1,5 +1,7 @@
 //! 编辑器的词法范围与着色类别。
 
+use crate::TokenScope;
+
 /// [`Token`] 的类别，决定高亮使用主题中的哪种颜色。
 ///
 /// 类别按词法结构划分，主题可以把几种类别映射到同一种颜色。
@@ -33,8 +35,10 @@ pub enum TokenKind {
     Variable,
     /// 函数参数。
     Parameter,
-    /// 常量、只读变量与枚举成员。
+    /// 常量、只读变量与只读属性。
     Constant,
+    /// 枚举成员。
+    Variant,
     /// 命名空间、模块与包名。
     Namespace,
     /// 运算符。
@@ -59,7 +63,7 @@ pub enum TokenKind {
     Deleted,
     /// 日志中的警告级别。
     Warning,
-    /// 表格（CSV、TSV）中分列的字符，颜色较淡（见 [`crate::columns`]）。
+    /// 表格（CSV、TSV）中分列的字符，颜色较淡（见 [`crate::Highlighter::column_tokens`]）。
     Separator,
 }
 
@@ -74,6 +78,23 @@ pub struct Token {
     pub end: usize,
     /// 着色使用的类别。
     pub kind: TokenKind,
+    /// 主题可单独指定颜色的细分类别和所在的语言。
+    pub scope: TokenScope,
+}
+
+impl Token {
+    /// 按列递增查询一行的着色类别，`at` 从零或本段起始记号开始，推进到覆盖 `col` 或其后的
+    /// 第一个记号。未被覆盖的字符按普通文本处理。
+    #[inline]
+    pub fn class_at(tokens: &[Self], at: &mut usize, col: usize) -> (TokenKind, TokenScope) {
+        while tokens.get(*at).is_some_and(|t| t.end <= col) {
+            *at += 1;
+        }
+        tokens
+            .get(*at)
+            .filter(|t| t.start <= col)
+            .map_or((TokenKind::Text, TokenScope::PLAIN), |t| (t.kind, t.scope))
+    }
 }
 
 /// 类型命名角色要求首字符大写，且至少含一个小写字符。

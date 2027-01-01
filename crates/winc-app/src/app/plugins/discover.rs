@@ -134,7 +134,7 @@ fn distinct(rows: &mut [Row], shortened: &[usize]) {
 
 /// 读取列出命令的输出：每行一个值，去掉无效的行与重复的值，最多 [`MAX_DISCOVERED`] 项。
 fn parse_listing(output: &[u8]) -> Vec<(String, Option<String>)> {
-    let text = String::from_utf8_lossy(output);
+    let text = winc_backend::local::decode_console_output(output);
     let mut found: Vec<(String, Option<String>)> = Vec::new();
     for (value, label) in text.lines().filter_map(plugin::parse_discovered_line) {
         if found.len() == MAX_DISCOVERED {
@@ -384,8 +384,8 @@ impl App {
         if !self.plugin_on(index) {
             return None;
         }
-        let (values, arguments) =
-            setting_values(plugin, self.config.plugins_settings.get(plugin_id));
+        let config = self.project_plugin_config();
+        let (values, arguments) = setting_values(plugin, config.plugins_settings.get(plugin_id));
         let (source, bins) = (Arc::from(plugin.name.as_str()), plugin_bins(plugin));
         let from = CommandFrom {
             installed,
@@ -429,27 +429,29 @@ impl App {
     /// 字段的标题。输入的默认值恰为 `${setting:<key>}` 时跟随该设置，设置跟随它自己。
     fn discover_need(&self, plugin_id: &str, spec: &Input, platform: Option<Platform>) -> Need {
         let manifest = self.input_plugin_manifest(plugin_id);
-        let listed: Vec<&Requirement> = manifest.map_or_else(Vec::new, |manifest| {
+        let mut listed = manifest.into_iter().flat_map(|manifest| {
             let commands = manifest
                 .commands
                 .iter()
                 .flat_map(|command| &command.requires);
-            manifest.requires.iter().chain(commands).collect()
+            manifest.requires.iter().chain(commands)
         });
         let followed = spec.default_setting().unwrap_or(&spec.key);
         let patterns = spec
             .discover
             .as_ref()
             .map_or(&[][..], |d| d.path.on(platform));
-        let named = |requirement: &&&Requirement| {
-            let name = requirement.unset(platform).unwrap_or(&requirement.program);
-            patterns
-                .iter()
-                .any(|pattern| plugin::glob_matches(pattern, name, false))
+        let named = |requirement: &&Requirement| {
+            requirement.unset(platform).is_some_and(|name| {
+                patterns
+                    .iter()
+                    .any(|pattern| plugin::glob_matches(pattern, name, false))
+            })
         };
-        let found = (listed.iter())
+        let found = listed
+            .clone()
             .find(|requirement| requirement.setting.as_deref() == Some(followed))
-            .or_else(|| listed.iter().find(named));
+            .or_else(|| listed.find(named));
         let wanted = found.and_then(|requirement| requirement.wanted(|_| Some(""), platform));
         Need {
             wanted: wanted.unwrap_or_else(|| Wanted::Program(spec.title.clone())),
@@ -514,7 +516,7 @@ impl App {
         if let Some(open) = self.overlays.context_menu.as_mut() {
             open.entries = entries;
             if let Some(popup) = open.popup.as_mut() {
-                popup.replace_rows(rows);
+                popup.replace_rows(rows, self.pointer.mouse);
             }
         }
         self.request_redraw();
@@ -629,7 +631,12 @@ impl App {
         let (dir, _) = super::inputs::paths::browse_start(kind, &typed, None, None);
         let dir = dir.or(home);
         let field = match target {
-            MenuTarget::PluginChoice(row) => PickField::Setting(Box::new(row)),
+            MenuTarget::PluginChoice(row) => {
+                let Some((id, setting)) = self.plugin_setting(row) else {
+                    return;
+                };
+                PickField::Setting(Box::new((row, id.to_owned(), setting.key.clone())))
+            }
             MenuTarget::PluginInputChoice(index) => PickField::Input(index),
             _ => return,
         };

@@ -12,6 +12,28 @@ fn manifest(contributes: &str) -> String {
 }
 
 #[test]
+fn rejected_agent_icon_does_not_claim_names() {
+    let text = manifest(
+        r#"{"agentIcons":[
+            {"icon":"winc:terminal","names":["Pi.EXE"]},
+            {"icon":"winc:cloud","names":["other","pi"]},
+            {"icon":"../outside.svg","names":["other"]},
+            {"icon":"icons/other.svg","names":["Other.cmd"]}
+        ]}"#,
+    );
+    let plugin = Plugin::parse(&text, "0.2.500").unwrap();
+    assert_eq!(plugin.problems.len(), 2);
+    assert_eq!(plugin.agent_icons.len(), 2);
+    assert_eq!(plugin.agent_icons[0].names, ["pi"]);
+    assert_eq!(plugin.agent_icons[0].icon, ButtonIcon::Builtin("terminal"));
+    assert_eq!(plugin.agent_icons[1].names, ["other"]);
+    assert_eq!(
+        plugin.agent_icons[1].icon,
+        ButtonIcon::File("icons/other.svg".into())
+    );
+}
+
+#[test]
 fn bare_targets_name_commands_of_the_same_plugin() {
     let text = manifest(
         r#"{
@@ -23,7 +45,7 @@ fn bare_targets_name_commands_of_the_same_plugin() {
   ],
   "keybindings": [{"key":"ctrl+alt+b","command":"build"}],
   "menus": [{"command":"copy","where":["editor"]}],
-  "buttons": [{"command":"paste","where":"toolbar","title":"Paste"}],
+  "buttons": [{"command":"paste","where":"toolbar","title":"Paste"},{"command":"acme.lua.copy","where":"gitCommit","title":"Emoji"}],
   "dialogs": [{"id":"setup","title":"Setup","footer":{
     "left":{"title":"Copy","command":"copy"},"right":[{"title":"Build","command":"build"}]
   }}]
@@ -45,6 +67,8 @@ fn bare_targets_name_commands_of_the_same_plugin() {
     assert_eq!(plugin.keybindings[0].target.id(), "acme.lua.build");
     assert_eq!(plugin.menus[0].target.id(), "acme.lua.copy");
     assert_eq!(plugin.buttons[0].target.id(), "paste");
+    assert_eq!(plugin.buttons[1].location, ButtonLocation::GitCommit);
+    assert_eq!(plugin.buttons[1].target.id(), "acme.lua.copy");
     let footer = &plugin.dialogs[0].footer;
     let command = |button: &DialogFooterButton| match button {
         DialogFooterButton::Command { command, .. } => command.clone(),
@@ -88,8 +112,15 @@ fn a_language_extends_a_built_in_language() {
             .map(|problem| problem.message)
             .collect::<Vec<_>>()
     };
-    let both = messages(r#"{"id":"p","name":"P","extends":"java","grammar":"p.syntax"}"#);
-    assert!(both.len() == 1 && both[0].contains("extends") && both[0].contains("grammar"));
+    for id in ["p", "rust"] {
+        let both = messages(&format!(
+            r#"{{"id":"{id}","extends":"java","grammar":"p.syntax"}}"#
+        ));
+        assert!(
+            both.len() == 1 && both[0].contains("extends") && both[0].contains("grammar"),
+            "{id}"
+        );
+    }
     let unknown = messages(r#"{"id":"p","name":"P","extends":"nonesuch"}"#);
     assert!(unknown.len() == 1 && unknown[0].contains("nonesuch"));
 }

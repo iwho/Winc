@@ -26,6 +26,8 @@ pub enum DropZone {
     Terminal(usize),
     /// Agent 面板：作为上下文附件或图片附到输入框。
     Agent,
+    /// 插件页面上接收文件的输入框或容器：文件交给页面所属的插件。
+    Page(winc_editor::DocumentId, std::sync::Arc<str>),
     /// 其他位置：文件在编辑区打开，目录切换为工作区。落在编辑区里时记着落点所在的窗格，
     /// 以及贴近的那条边（文件在那一侧拆出的新窗格里打开）。
     Open(Option<PaneDrop>),
@@ -44,11 +46,23 @@ impl App {
     /// 返回在 (`x`, `y`) 处松手时拖入的文件或目录的落点。
     ///
     /// 文件树显示搜索面板或侧栏收起时，落在侧栏位置上也算打开。
+    /// 编辑器终端的正文接收拖放，标签栏和拆分边缘仍按编辑区处理。
     pub(in crate::app) fn drop_zone(&self, x: f32, y: f32) -> DropZone {
         if self.agent_takes_drop(x, y) {
             return DropZone::Agent;
         }
+        if let Some((doc, id)) = self.page_drop_at(x, y) {
+            return DropZone::Page(doc, id);
+        }
         if let Some(group) = self.terminal_drop_group(x, y) {
+            if self.terminal.editor_at(group).is_some()
+                && let Some((pane, Some(edge))) = self.pane_drop_at((x, y))
+            {
+                return DropZone::Open(Some(PaneDrop {
+                    pane: pane.id,
+                    edge: Some(edge),
+                }));
+            }
             return DropZone::Terminal(group);
         }
         let on_tree =
@@ -104,12 +118,11 @@ impl App {
         let (x, y) = self.drop_point();
         match self.dragged_in_zone(&paths, copy, x, y) {
             Some(DropZone::Tree(dir)) => self.drop_entries(paths, dir, copy),
+            Some(DropZone::Page(doc, id)) => self.send_page_drop(doc, &id, paths),
             Some(DropZone::Terminal(group)) => {
                 // 光标的移动事件都发给了发起拖动的窗口，本窗口记着的位置是旧的。
                 self.pointer.mouse = (x, y);
-                for path in &paths {
-                    self.drop_path_on_terminal(group, path);
-                }
+                self.drop_paths_on_terminal(group, x, y, &paths);
             }
             Some(DropZone::Agent) => {
                 self.focus_agent_pane_at(x, y);
@@ -127,7 +140,7 @@ impl App {
     fn dragged_in_zone(&self, paths: &[PathBuf], copy: bool, x: f32, y: f32) -> Option<DropZone> {
         match self.drop_zone(x, y) {
             DropZone::Tree(dir) => super::tree_drag::drop_dir(paths, dir, copy).map(DropZone::Tree),
-            zone @ DropZone::Terminal(_) => Some(zone),
+            zone @ (DropZone::Terminal(_) | DropZone::Page(..)) => Some(zone),
             DropZone::Agent => Some(DropZone::Agent),
             DropZone::Open(_) => None,
         }
@@ -186,6 +199,21 @@ impl App {
         self.drop_file_at(path, x, y);
     }
 
+    /// 处理在窗口客户区 `at` 处（系统逻辑像素）松手的各个文件或目录，规则见
+    /// [`Self::drop_file_at`]。
+    #[cfg(windows)]
+    pub(in crate::app) fn drop_files(&mut self, paths: &[PathBuf], at: (f32, f32)) {
+        self.end_file_hover();
+        let (x, y) = (at.0 / self.zoom(), at.1 / self.zoom());
+        if let DropZone::Terminal(group) = self.drop_zone(x, y) {
+            self.drop_paths_on_terminal(group, x, y, paths);
+            return;
+        }
+        for path in paths {
+            self.drop_file_at(path, x, y);
+        }
+    }
+
     /// 处理在 (`x`, `y`) 处放下的外部文件或目录 `path`，按 [`Self::drop_zone`] 的结果选择处理方式。
     ///
     /// 可以加为附加目录的目录先按设置询问或添加（见 [`App::drop_folder`]）。
@@ -199,7 +227,7 @@ impl App {
                     return;
                 }
                 DropZone::Terminal(group) => {
-                    self.drop_path_on_terminal(group, path);
+                    self.drop_paths_on_terminal(group, x, y, &[path.to_owned()]);
                     return;
                 }
                 DropZone::Agent
@@ -221,8 +249,8 @@ impl App {
         }
         let into = match self.drop_zone(x, y) {
             DropZone::Tree(dir) => Some(dir),
-            DropZone::Terminal(group) => {
-                self.drop_path_on_terminal(group, path);
+            DropZone::Page(doc, id) => {
+                self.queue_page_drop(doc, id, path);
                 return;
             }
             DropZone::Agent => {
@@ -230,11 +258,16 @@ impl App {
                 self.agent_drop_file(path);
                 return;
             }
-            DropZone::Open(Some(PaneDrop {
-                pane,
-                edge: Some(edge),
-            })) if winc_backend::fs::is_file(path) => {
-                self.open_dropped_in_split(path, pane, edge);
+            DropZone::Terminal(group) => {
+                self.drop_paths_on_terminal(group, x, y, &[path.to_owned()]);
+                return;
+            }
+            DropZone::Open(Some(drop))
+                if drop.edge.is_some() && winc_backend::fs::is_file(path) =>
+            {
+                let mapped = (self.link.shared).wsl_project_file(path, self.link.key);
+                let path = mapped.as_deref().unwrap_or(path);
+                self.open_dropped(path, drop);
                 self.note_opened_file(path);
                 return;
             }
@@ -246,6 +279,17 @@ impl App {
             }
         };
         self.drop_folder(path, into);
+    }
+
+    /// 在编辑区的落点 `drop` 打开文件 `path`：贴近窗格的一边时在那一侧拆出的新窗格里打开，否则在
+    /// 落点所在的窗格里打开。
+    pub(super) fn open_dropped(&mut self, path: &Path, drop: PaneDrop) {
+        if let Some(edge) = drop.edge {
+            self.open_dropped_in_split(path, drop.pane, edge);
+        } else {
+            self.focus_pane(drop.pane);
+            self.open_path(path);
+        }
     }
 
     /// 按落点处理放下的 `path`：`into` 是文件树上的目标目录，为 `None` 时落在编辑区。
@@ -264,7 +308,7 @@ impl App {
             return;
         };
         if path.parent() != Some(dir.as_path()) {
-            self.copy_entries_into(vec![path.to_path_buf()], dir);
+            self.queue_dropped_copy(path.to_path_buf(), dir);
             return;
         }
         ws.reveal(path);

@@ -83,19 +83,26 @@ pub fn make_invisible(window: &Window) {
     }
 }
 
-/// 是否有提示框或面板（sheet）挂在窗口上。
-///
+/// 主线程上取得由此 `NSWindow` 持有的面板或提示框。
+pub(super) fn attached_sheet(parent: &AnyObject) -> Option<Retained<AnyObject>> {
+    // SAFETY: parent 来自 ns_window，attachedSheet 返回 NSWindow 或 nil。
+    unsafe { msg_send![parent, attachedSheet] }
+}
+
 /// 弹出 sheet 时窗口会失去键盘焦点，但用户并没有离开窗口。
 pub fn has_sheet(window: &Window) -> bool {
-    let Some(ns_window) = ns_window(window) else {
-        return false;
-    };
+    ns_window(window).and_then(attached_sheet).is_some()
+}
 
-    // SAFETY: `ns_window` 来自仍然存活的 winit 窗口，调用方在主线程调用；`attachedSheet` 是
-    // NSWindow 的公开 getter，返回可能为空的指针，只判空不解引用。
-    unsafe {
-        let sheet: *mut AnyObject = msg_send![ns_window, attachedSheet];
-        !sheet.is_null()
+/// 宿主被直接关闭时 `AppKit` 可能仍保留 sheet。按取消结束，让原来的回调收尾。
+pub fn cancel_sheet(window: &Window) {
+    if let Some(parent) = ns_window(window)
+        && let Some(sheet) = attached_sheet(parent)
+    {
+        // SAFETY: 在主线程结束 parent 当前挂接的 sheet。NSModalResponseCancel 为 0。
+        unsafe {
+            let () = msg_send![parent, endSheet: &*sheet, returnCode: 0_isize];
+        }
     }
 }
 
@@ -115,6 +122,55 @@ pub fn show_without_focus(window: &Window) {
     }
 }
 
+/// 监听应用的隐藏与恢复。由事件循环持有，所有窗口共用一份。
+pub(crate) fn watch_app_visibility(changed: impl Fn() + Clone + 'static) -> Observers {
+    let mut observers = Observers::default();
+    for name in [
+        "NSApplicationDidHideNotification",
+        "NSApplicationDidUnhideNotification",
+    ] {
+        observers.add(name, None, changed.clone());
+    }
+    observers
+}
+
+/// 在主线程上注册并随所有者一起注销的 `AppKit` 通知。
+#[derive(Default)]
+pub(crate) struct Observers(Vec<Retained<AnyObject>>);
+
+impl Observers {
+    fn add(&mut self, name: &str, sender: Option<&AnyObject>, notify: impl Fn() + 'static) {
+        let Some(name) = ns_string(name) else { return };
+        let block = RcBlock::new(move |_note: *mut AnyObject| notify());
+        // SAFETY: name 是有效的 NSString；sender 限定到指定窗口或为空（应用通知）。
+        // 这里监听的 AppKit 通知均由主线程发出。queue 为空，回调由通知中心复制并同步执行。
+        let token: Option<Retained<AnyObject>> = unsafe {
+            let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+            let queue: *mut AnyObject = std::ptr::null_mut();
+            msg_send![
+                center,
+                addObserverForName: &*name,
+                object: sender,
+                queue: queue,
+                usingBlock: &*block
+            ]
+        };
+        self.0.extend(token);
+    }
+}
+
+impl Drop for Observers {
+    fn drop(&mut self) {
+        // SAFETY: defaultCenter 返回有效的通知中心，token 是上面注册时取得的监听对象。
+        unsafe {
+            let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+            for token in &self.0 {
+                let () = msg_send![center, removeObserver: &**token];
+            }
+        }
+    }
+}
+
 /// `NSWindowStyleMaskFullScreen`：窗口处于全屏（或正在进入全屏）时 `styleMask` 含这一位。
 const STYLE_FULL_SCREEN: usize = 1 << 14;
 
@@ -126,7 +182,7 @@ const STYLE_FULL_SCREEN: usize = 1 << 14;
 /// 指定队列，通知中心在主线程上直接调用回调。释放时注销监听。
 pub struct TrafficLights {
     shared: std::rc::Rc<Lights>,
-    tokens: Vec<Retained<AnyObject>>,
+    _observers: Observers,
 }
 
 /// [`TrafficLights`] 与通知回调共用的状态。
@@ -185,32 +241,19 @@ impl TrafficLights {
             exiting: std::cell::Cell::new(false),
             moved: Box::new(moved),
         });
-        let mut tokens = Vec::new();
+        let mut observers = Observers::default();
         for (name, step) in [
             ("NSWindowWillEnterFullScreenNotification", Step::WillEnter),
             ("NSWindowWillExitFullScreenNotification", Step::WillExit),
             ("NSWindowDidExitFullScreenNotification", Step::DidExit),
         ] {
-            let name = ns_string(name)?;
             let lights = std::rc::Rc::clone(&shared);
-            let block = RcBlock::new(move |_note: *mut AnyObject| lights.transition(step));
-            // SAFETY: `shared.window` 是仍然存活的 NSWindow，`name` 是有效的 NSString。监听只接收
-            // 该窗口的通知；`queue` 为空，`block` 在发出通知的线程（主线程）上同步执行，由通知
-            // 中心复制并持有。返回的监听对象由本结构持有，释放时注销。
-            let token: Option<Retained<AnyObject>> = unsafe {
-                let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
-                let queue: *mut AnyObject = std::ptr::null_mut();
-                msg_send![
-                    center,
-                    addObserverForName: &*name,
-                    object: &*shared.window,
-                    queue: queue,
-                    usingBlock: &*block
-                ]
-            };
-            tokens.extend(token);
+            observers.add(name, Some(&shared.window), move || lights.transition(step));
         }
-        Some(TrafficLights { shared, tokens })
+        Some(TrafficLights {
+            shared,
+            _observers: observers,
+        })
     }
 
     /// 按当前状态摆放红绿灯，记下最后一个按钮右边缘的位置（见 [`Self::end`]），返回该位置是否
@@ -235,20 +278,6 @@ impl TrafficLights {
     /// 设置界面缩放倍数 `zoom`，之后的 [`Self::place`] 按缩放后的顶栏摆放。
     pub fn set_zoom(&self, zoom: f64) {
         self.shared.zoom.set(zoom);
-    }
-}
-
-impl Drop for TrafficLights {
-    fn drop(&mut self) {
-        // SAFETY: `defaultCenter` 始终返回有效的通知中心；每个 `token` 都是
-        // `addObserverForName:object:queue:usingBlock:` 返回并由本结构持有的监听对象，注销已失效
-        // 的监听同样安全。本结构随窗口在主线程上释放。
-        unsafe {
-            let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
-            for token in &self.tokens {
-                let () = msg_send![center, removeObserver: &**token];
-            }
-        }
     }
 }
 

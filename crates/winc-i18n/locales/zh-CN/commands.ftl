@@ -20,6 +20,7 @@ cmd-jump-history = 显示跳转历史
 cmd-settings = 设置
 cmd-export-settings = 导出设置…
 cmd-open-config = 打开全局配置文件
+cmd-open-project-config = 打开项目配置文件
 cmd-import-settings = 导入设置…
 cmd-release-notes = 更新日志
 cmd-recent-notices = 最近的提示
@@ -60,12 +61,15 @@ cmd-split-down = 向下拆分
 cmd-move-to-split-right = 移到右侧新窗格
 cmd-move-to-split-down = 移到下方新窗格
 cmd-move-to-new-window = 移到新窗口
+cmd-copy-to-new-window = 复制到新窗口
 cmd-move-to-other-window = 移到其他窗口…
 cmd-unsplit = 合并全部窗格
 cmd-next-pane = 下一个窗格
 cmd-previous-pane = 上一个窗格
 cmd-toggle-expanded-pane = 切换展开当前窗格
 cmd-split-terminal = 拆分终端
+cmd-split-terminal-right = 向右拆分终端
+cmd-split-terminal-down = 向下拆分终端
 cmd-move-terminal-to-group = 终端：移到新分栏
 cmd-move-terminal-to-other-dock = 终端：移到另一侧面板
 cmd-move-terminal-to-editor = 终端：移到编辑区
@@ -85,6 +89,7 @@ cmd-tab-6 = 转到第 6 个标签页
 cmd-tab-7 = 转到第 7 个标签页
 cmd-tab-8 = 转到第 8 个标签页
 cmd-tab-9 = 转到第 9 个标签页
+cmd-tab-last = 转到最后一个标签页
 cmd-switch-tab = 按最近使用切换标签页
 cmd-switch-tab-back = 按最近使用反向切换标签页
 cmd-close-folder = 关闭目录
@@ -93,6 +98,8 @@ cmd-copy-path = 复制路径
 cmd-copy-relative-path = 复制相对路径
 cmd-copy-file-name = 复制文件名
 cmd-copy-reference = 复制代码引用
+cmd-copy-git-web-link = 复制仓库网页链接
+cmd-open-git-web-link = 在远程仓库中打开
 cmd-copy-absolute-reference = 复制代码引用（绝对路径）
 cmd-copy-active-path = 复制当前文件的路径
 cmd-copy-key-path = 复制键路径
@@ -158,12 +165,15 @@ cmd-insert-line-break = 插入换行，光标不动
 cmd-insert-line-below = 在下方插入行
 cmd-insert-line-above = 在上方插入行
 cmd-scroll-to-center = 光标所在行滚到中间
+cmd-scroll-line-up = 向上滚动一行
+cmd-scroll-line-down = 向下滚动一行
 cmd-indent-lines = 增加缩进
 cmd-outdent-lines = 减少缩进
 cmd-move-lines-up = 向上移动行
 cmd-move-lines-down = 向下移动行
 cmd-copy-lines-up = 向上复制行
 cmd-copy-lines-down = 向下复制行
+cmd-duplicate-line-or-selection = 重复行或所选内容
 cmd-join-lines = 合并行
 cmd-expand-selection = 扩大选区
 cmd-shrink-selection = 缩小选区
@@ -223,9 +233,11 @@ cmd-list-bookmarks = 列出书签
 cmd-clear-bookmarks = 清除所有书签
 cmd-format = 格式化文档
 cmd-format-selection = 格式化所选内容
+cmd-format-selection-with = 使用指定语言格式化所选内容
 cmd-fix = 修复问题
 cmd-compare-with-clipboard = 与剪贴板比较
 cmd-compare-with-saved = 与已保存的版本比较
+cmd-compare-open-tabs = 比较已打开的标签
 cmd-find = 查找
 cmd-replace = 替换
 cmd-find-next = 查找下一个
@@ -252,9 +264,11 @@ cmd-open-selected = 打开
 cmd-preview-selected = 打开（焦点保留在文件树）
 cmd-find-in-folder = 在目录中查找…
 cmd-collapse-all-folders = 折叠所有目录
+cmd-toggle-hidden-files = 显示或隐藏隐藏文件
 cmd-toggle-sidebar = 显示或隐藏侧栏
 cmd-focus-sidebar = 聚焦到侧栏
-cmd-show-files = 显示文件
+cmd-show-files = 显示或隐藏文件
+cmd-show-open-editors = 显示或隐藏已打开
 cmd-show-outline = 显示或隐藏大纲
 cmd-toggle-problems = 显示或隐藏问题面板
 cmd-open-in-browser = 在浏览器中打开
@@ -317,6 +331,7 @@ cmd-git-switch-worktree = Git：切换工作树…
 cmd-git-new-worktree = Git：新建工作树…
 cmd-git-switch-branch = Git：切换分支…
 cmd-git-new-branch = Git：新建分支…
+cmd-git-merge-branch = Git：合并分支…
 cmd-git-fetch = Git：获取
 cmd-git-pull = Git：拉取
 cmd-git-pull-rebase = Git：拉取并变基
@@ -356,6 +371,7 @@ cmd-toggle-breakpoint = 切换断点
 cmd-show-debug-panel = 显示调试面板
 cmd-send-http-request = 发送请求
 cmd-clear-terminal = 终端：清除
+cmd-terminal-recent-dirs = 终端：转到最近使用的目录
 cmd-terminal-copy = 终端：复制
 cmd-terminal-paste = 终端：粘贴
 cmd-new-terminal = 新建终端
@@ -400,6 +416,11 @@ cmd-show-preview-split = 分栏显示源代码与预览
 cmd-show-preview-visual = 可视化编辑
 cmd-show-preview-only = 仅显示纯预览
 
+cmd-preview-with = 选择预览方式…
+cmd-preview-reveal = 在预览中显示
+cmd-preview-source = 转到源代码
+cmd-preview-builtin = Winc 内置预览
+
 ## 执行命令时的提示
 
 cmd-no-selected-file = 未选中文件
@@ -424,8 +445,8 @@ cmd-cli-usage =
       winc ssh://主机/目录 [ssh://主机/文件:行[:列]]
                             打开远端主机上的目录和其中的文件（需要启用远程模块）
       winc -                读取标准输入（例如 cargo build 2>&1 | winc -）
-      winc plugin new 插件标识 [-o 目录]
-                            创建含示例命令、插件栏按钮和翻译的插件目录（默认以标识命名）
+      winc plugin new [--code] 插件标识 [-o 目录]
+                            创建含示例命令、插件栏按钮和翻译的插件目录（默认以标识命名）。加上 --code 则创建代码插件：页面由 Python 脚本绘制，含标签栏按钮、选项和键盘动作
       winc plugin check [目录]
                             检查插件目录（默认为当前目录）并列出问题
       winc plugin pack [目录] [-o 文件.zip]
@@ -475,6 +496,8 @@ cmd-cli-plugin-summary = { $errors } 个错误，{ $warnings } 个警告
 cmd-cli-plugin-pack-stopped = 插件存在错误，未打包
 cmd-cli-plugin-pack-several = 此目录包含多个插件，请分别打包每个插件目录
 cmd-cli-plugin-checking = 检查 { $path }
+cmd-cli-plugin-entry-uncertain = main.command 中的选项使 Winc 无法确定脚本入口。如果插件需要「{ $file }」，请在 main.files 中列出该文件。
+cmd-cli-plugin-entry-file = 「{ $file }」必须是插件目录内的普通文件。请在 main.command 中写明脚本路径，在 main.files 中列出依赖文件。
 cmd-cli-plugin-pack-unpackable = 无法打包「{ $file }」：以点号开头的文件、符号链接和插件目录之外的文件不会打包
 cmd-cli-plugin-pack-case = 「{ $file }」与「{ $other }」仅大小写不同，安装时会被拒绝
 cmd-cli-plugin-pack-too-large = 插件过大，无法打包为压缩包
@@ -504,7 +527,7 @@ cmd-cli-plugin-import-converted = 已写入 { $path }：{ $snippets } 个代码�
 ## 「快捷键」页：命令的生效范围和分组
 
 cmd-when-editor = 编辑区
-cmd-when-markdown = Markdown 预览
+cmd-when-markdown = Markdown 编辑
 cmd-when-editor-or-find = 编辑区、查找栏
 cmd-when-replace-input = 替换框
 cmd-when-panel = 搜索视图
@@ -529,6 +552,7 @@ cmd-clear-recent = 清空最近列表
 
 cmd-insert-snippet = 插入代码片段…
 cmd-new-plugin = 插件：新建插件…
+cmd-new-code-plugin = 插件：新建代码插件…
 cmd-edit-snippets = 编辑代码片段
 cmd-edit-project-snippets = 编辑项目代码片段
 completion-kind-snippet = 代码片段

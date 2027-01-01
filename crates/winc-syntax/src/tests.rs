@@ -8,6 +8,94 @@ mod repairs;
 pub(crate) mod snapshots;
 
 #[test]
+fn bounded_highlighting_caches_the_target_and_preserves_multiline_context() {
+    for size in [256, 257] {
+        let pad = " ".repeat(size * 1024 - 3);
+        let text = Rope::from_str(&format!("{pad}  \n{pad}/*\nlet x = 1; */"));
+        let mut highlighter = Highlighter::new(detect("a.rs"));
+        let mut tokens = Vec::new();
+        highlighter.prepare(&text, 1);
+        assert!(highlighter.known_tokens(1, &mut tokens), "{size} KiB");
+        assert!(tokens.is_empty());
+        highlighter.tokens(&text, 2, &mut tokens);
+        assert_eq!(tokens[0].kind, TokenKind::Comment);
+        assert_eq!(tokens[0].start, 0);
+    }
+
+    // 正文恰好占满窗口，换行符放不下。不能反复缓存空窗口，也不能吞掉下一行。
+    let text = Rope::from_str(&format!(
+        "{}\nlet x = 1;",
+        " ".repeat(limn_cache::EXACT_LIMIT)
+    ));
+    let mut highlighter = Highlighter::new(detect("a.rs"));
+    highlighter.prepare(&text, 0);
+    assert!(highlighter.token_context(0).is_some());
+    let mut tokens = Vec::new();
+    highlighter.tokens(&text, 1, &mut tokens);
+    assert_eq!(tokens[0].kind, TokenKind::Keyword);
+}
+
+#[test]
+fn adjacent_window_continues_a_comment_across_the_byte_limit() {
+    // 首行隔开精确分析。后续每行 4 KiB，跨过预算后缩小回看范围会漏掉注释开头。
+    let mut source = " ".repeat(limn_cache::EXACT_LIMIT + 1);
+    source.push('\n');
+    for line in 1..=128 {
+        let code = if line == 16 { "/*" } else { "let x = 1;" };
+        source.push_str(&format!("{code:<4095}\n"));
+    }
+    let text = Rope::from_str(&source);
+    let mut highlighter = Highlighter::new(detect("a.rs"));
+    highlighter.prepare(&text, 96);
+    let mut tokens = Vec::new();
+    highlighter.tokens(&text, 128, &mut tokens);
+    assert_eq!(tokens[0].kind, TokenKind::Comment);
+}
+
+#[test]
+fn shortening_a_line_restores_lookback_for_cached_tokens() {
+    let pad = " ".repeat(300 * 1024);
+    let mut text = Rope::from_str(&format!(
+        "{}\n{pad}/*\n\n{pad}\nlet x = 1;",
+        " ".repeat(limn_cache::EXACT_LIMIT + 1)
+    ));
+    let mut highlighter = Highlighter::new(detect("a.rs"));
+    let mut tokens = Vec::new();
+    highlighter.tokens(&text, 4, &mut tokens);
+    assert_eq!(tokens[0].kind, TokenKind::Keyword);
+    // 行号不变，先前回看范围之外的注释开头现在落入预算内。
+    let start = text.line_to_char(1);
+    text.remove(start..start + pad.len());
+    highlighter.invalidate_edit(&text, 1, 2, 2);
+    highlighter.tokens(&text, 4, &mut tokens);
+    assert_eq!(tokens[0].kind, TokenKind::Comment);
+}
+
+#[test]
+fn heredoc_colors_belong_to_sql_but_code_and_brackets_belong_to_shell() {
+    let text = Rope::from_str("cat <<'SQL'\nSELECT (\nFROM users\nSQL\nusers\n");
+    let mut highlighter = Highlighter::new(detect("example.sh"));
+    let mut tokens = Vec::new();
+    highlighter.tokens(&text, 1, &mut tokens);
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.start == 0 && t.kind == TokenKind::Keyword)
+    );
+
+    // 同名的表不应出现在 Shell 命令的用法中，正文里的左括号也不参与宿主配对。
+    highlighter.code_tokens(&text, 2, &mut tokens);
+    assert!(
+        tokens
+            .iter()
+            .any(|t| (t.start..t.end).contains(&5) && t.kind == TokenKind::String)
+    );
+    highlighter.code_tokens(&text, 4, &mut tokens);
+    assert!(!tokens.iter().any(|t| t.kind == TokenKind::String));
+    assert!(highlighter.quoted_brackets(&text)(1, 7));
+}
+
+#[test]
 fn limn_cache_matches_fresh_scan_after_edits() {
     let language = detect("a.rs");
     let mut source = Rope::from_str("fn main() {\r\n\tlet 名字 = 1;\r\n\tlet y = 2;\r\n}\r\n");
@@ -38,6 +126,7 @@ fn limn_cache_matches_fresh_scan_after_edits() {
             start: 4,
             end: 7,
             kind: TokenKind::Keyword,
+            scope: TokenScope::PLAIN.in_language(LanguageKey::of(language.id)),
         })
     );
 
@@ -104,14 +193,30 @@ fn compound_extension_takes_the_file_before_its_last_extension() {
 }
 
 #[test]
-fn user_extension_overrides_both_builtin_and_window_associations() {
+fn user_file_associations_override_builtin_and_window_rules() {
     let original = detect("sample.m");
     let mut files = FileAssociations::default();
     files.insert("m", false, detect("a.rs"));
-    set_extension_languages([("m", "MATLAB")]);
+    set_extension_languages([
+        ("m", "MATLAB"),
+        ("tsconfig.json", "json"),
+        ("configs/**/*.json", "jsonc"),
+        ("configs/*.json.in", "jsonc"),
+    ]);
     let single = detect("sample.M");
     let project = files.detect("sample.m", "");
+    let explicit = detect("work/configs/tsconfig.json");
+    let direct = detect("work/configs/custom.json");
+    let nested = detect("work/configs/sub/dir/custom.json");
+    let outside = detect("work/custom.json");
+    let globs = files.related_file_globs(direct);
     set_extension_languages([]);
+    assert_eq!(
+        (explicit.id, direct.id, nested.id, outside.id),
+        ("json", "jsonc", "jsonc", "json")
+    );
+    assert!(globs.iter().any(|glob| glob == "*.json.in"));
+    assert_eq!(detect("work/configs/tsconfig.json").id, "jsonc");
     assert_eq!((single.id, project.id), ("matlab", "matlab"));
     assert_eq!(detect("sample.m").id, original.id);
     assert_ne!(original.id, single.id);

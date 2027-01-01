@@ -69,6 +69,10 @@ fn shoot_git_log() {
         app.select_log_row(row);
         shoot(&mut app, &format!("log-{theme}"));
 
+        app.toggle_log_commit_info();
+        shoot(&mut app, &format!("log-collapsed-{theme}"));
+        app.toggle_log_commit_info();
+
         // 在详情中选中正文的一段（可以选中并复制）。
         paint(&mut app);
         let body = app.git.log.runs[1].clone();
@@ -214,6 +218,19 @@ fn merged_log_opens_files_in_the_selected_worktree() {
     app.press_log(LogTarget::File(0));
     git_wait(&mut app, |app| app.log_diff_tree_source().is_some());
     assert_eq!(app.log_diff_tree_source().unwrap().1, other);
+
+    // 定位被筛掉的 HEAD 后，提交和分支仍须归属该工作树。
+    git_in(&other, &["commit", "-q", "--allow-empty", "-m", "detached"]);
+    app.run_action(Action::GitShowLog);
+    app.change_log_query(|q| {
+        q.repository_branches = vec![(other.clone(), "refs/heads/main".into())]
+    });
+    app.press_log(LogTarget::LocateHead);
+    let view = app.log_view().unwrap();
+    let head = &view.commits[view.selected.unwrap()];
+    assert!(head.is_head());
+    assert_eq!(head.repository.as_deref(), Some(&other));
+    assert_eq!(app.git.root.as_ref(), Some(&root));
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -542,6 +559,23 @@ fn selecting_a_log_range_across_branches_merges_its_changes() {
         );
     }
 
+    paint(&mut app);
+    let header = app.log_parts().details_header;
+    let close = app
+        .hits
+        .log
+        .iter()
+        .find(|(_, t)| *t == crate::app::git::log::LogTarget::CloseCompare)
+        .expect("missing CloseCompare hit")
+        .0;
+    assert!(header.w > 0.0, "expected side-by-side details header");
+    assert!(
+        close.y >= header.y && close.bottom() <= header.bottom(),
+        "CloseCompare ({close:?}) should sit inside details_header ({header:?})"
+    );
+    app.press_log(crate::app::git::log::LogTarget::CloseCompare);
+    assert!(app.log_view().unwrap().compare.is_none());
+
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -847,5 +881,231 @@ fn log_image_diff_keeps_the_old_preview_when_the_new_image_is_corrupt() {
     ));
     assert_eq!(view.file_path(), Some(path.as_path()));
     assert!(view.editable_path(0).is_none() && view.editable_path(1).is_none());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn single_file_window_can_open_git_file_history_without_opening_folder() {
+    let root = search_folder("git-single-file-history");
+    if !make_repo(&root) {
+        return;
+    }
+    let file = root.join("src/example.rs");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "fn one() {}\n").unwrap();
+    git_in(&root, &["add", "src/example.rs"]);
+    git_in(&root, &["commit", "-qm", "first example"]);
+    fs::write(&file, "fn two() {}\n").unwrap();
+    git_in(&root, &["add", "src/example.rs"]);
+    git_in(&root, &["commit", "-qm", "second example"]);
+
+    let mut app = blank_app(false);
+    app.settings_toggle(Setting::GitModule);
+    app.open_path(&file);
+    assert!(app.editor.root().is_none());
+    assert!(app.git.root.is_none());
+
+    app.git_current_file_history();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.poll_log();
+        if let Some(view) = app.log_view()
+            && !view.commits.is_empty()
+        {
+            assert_eq!(view.commits[0].subject, "second example");
+            assert!(view.commits.iter().any(|c| c.subject == "first example"));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "single-file history did not load"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(app.editor.root().is_none());
+    assert!(app.git.root.is_none());
+    assert!(app.git.repositories.is_empty());
+
+    // 仓库外单独打开的文件仍提示不在 Git 仓库中。
+    let outside_dir = search_folder("git-single-file-outside");
+    let outside_file = outside_dir.join("plain.txt");
+    fs::write(&outside_file, "hello\n").unwrap();
+    let mut outside = blank_app(false);
+    outside.settings_toggle(Setting::GitModule);
+    outside.open_path(&outside_file);
+    outside.git_current_file_history();
+    assert!(outside.log_view().is_none());
+    assert!(outside.status.message.is_some());
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&outside_dir);
+}
+
+/// 回归：日志面板隐藏期间发生提交或切分支时只标脏、不在后台重跑 `git log`，重新打开面板后立即刷新。
+#[test]
+fn hidden_log_defers_reload_until_reopened() {
+    let Some((mut app, root)) = git_app("git-log-hidden-defer", false) else {
+        return;
+    };
+    app.git.panel.docked = true;
+    app.git_show_log();
+    paint(&mut app);
+    let initial_gen = app.log_view().unwrap().generation();
+    let initial_oid = app.log_view().unwrap().commits[0].oid.clone();
+
+    app.hide_git_panel();
+    git_in(
+        &root,
+        &["commit", "-q", "--allow-empty", "-m", "隐藏期间新提交"],
+    );
+    app.git_refresh();
+    paint(&mut app);
+    // 面板隐藏期间 `reload_logs` 只标脏，不触发重新读取。
+    assert_eq!(app.log_view().unwrap().generation(), initial_gen);
+    assert_eq!(app.log_view().unwrap().commits[0].oid, initial_oid);
+
+    // 重新打开面板后立刻触发刷新并显示最新提交。
+    app.toggle_git_panel();
+    paint(&mut app);
+    let view = app.log_view().unwrap();
+    assert!(view.generation() > initial_gen);
+    assert_eq!(view.commits[0].subject, "隐藏期间新提交");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// 回归：多仓库来回切换时直接恢复最近缓存的默认日志视图（无需重跑 `git log`），
+/// 离开期间若有新提交则在后台状态刷新发现变化后自动重拉。
+#[test]
+fn switching_repositories_restores_cached_log_and_reloads_on_ref_change() {
+    let Some((mut app, root_a)) = git_app("git-log-repo-cache-a", false) else {
+        return;
+    };
+    git_in(
+        &root_a,
+        &["commit", "-q", "--allow-empty", "-m", "repo-a-1"],
+    );
+    git_in(&root_a, &["tag", "v1"]);
+
+    let root_b = search_folder("git-log-repo-cache-b");
+    if !make_repo(&root_b) {
+        let _ = fs::remove_dir_all(&root_a);
+        return;
+    }
+    git_in(
+        &root_b,
+        &["commit", "-q", "--allow-empty", "-m", "repo-b-1"],
+    );
+
+    app.git_refresh();
+    app.git_show_log();
+    paint(&mut app);
+    assert_eq!(app.log_view().unwrap().commits[0].subject, "repo-a-1");
+
+    // 切换到仓库 B 并加载完成。
+    app.git_set_root(Some(root_b.clone()));
+    paint(&mut app);
+    assert_eq!(app.log_view().unwrap().commits[0].subject, "repo-b-1");
+
+    // 切回仓库 A：未轮询后台即应命中缓存恢复提交且未启动新抓取。
+    app.git_set_root(Some(root_a.clone()));
+    let restored = app.log_view().unwrap();
+    assert_eq!(restored.root.as_deref(), Some(root_a.as_path()));
+    assert!(!restored.is_loading());
+    assert_eq!(restored.commits[0].subject, "repo-a-1");
+    let gen_after_restore = restored.generation();
+
+    // 后台状态与引用刷新完成后，因仓库 A 未发生变化，不应触发多余重拉。
+    paint(&mut app);
+    assert_eq!(app.log_view().unwrap().generation(), gen_after_restore);
+
+    // 再次切到 B，离开期间在 A 上产生新提交，切回 A 后状态刷新应自动重拉出最新提交。
+    app.git_set_root(Some(root_b.clone()));
+    paint(&mut app);
+    git_in(
+        &root_a,
+        &["commit", "-q", "--allow-empty", "-m", "repo-a-2"],
+    );
+    app.git_set_root(Some(root_a.clone()));
+    paint(&mut app);
+    let updated = app.log_view().unwrap();
+    assert_eq!(updated.commits[0].subject, "repo-a-2");
+
+    // 隐藏面板期间在 A 上产生新提交（标脏）后再切仓往返，不得将已过期的脏视图写入缓存。
+    app.git.panel.docked = true;
+    app.hide_git_panel();
+    git_in(
+        &root_a,
+        &["commit", "-q", "--allow-empty", "-m", "repo-a-3"],
+    );
+    app.git_refresh();
+    paint(&mut app);
+    app.git_set_root(Some(root_b.clone()));
+    paint(&mut app);
+    app.git_set_root(Some(root_a.clone()));
+    paint(&mut app);
+    app.toggle_git_panel();
+    paint(&mut app);
+    assert_eq!(app.log_view().unwrap().commits[0].subject, "repo-a-3");
+
+    let _ = fs::remove_dir_all(&root_a);
+    let _ = fs::remove_dir_all(&root_b);
+}
+
+/// 详情栏改为「文件列表在上、提交信息抽屉在下」：默认即可直接看到改动文件；拖动分隔线
+/// 与折叠抽屉都会更新高度并跨序列化保留状态。
+#[test]
+fn log_commit_info_collapse_lifts_files_and_persists_state() {
+    use crate::app::git::log::LogTarget;
+
+    let Some((mut app, root)) = history_app("git-log-collapse-commit-info", 3, false) else {
+        return;
+    };
+    assert!(show_all_log(&mut app));
+    paint(&mut app);
+
+    let find_y = |app: &App, target: LogTarget| {
+        app.hits
+            .log
+            .iter()
+            .find(|(_, t)| *t == target)
+            .unwrap_or_else(|| panic!("missing {target:?}"))
+            .0
+            .y
+    };
+    let file_y = find_y(&app, LogTarget::File(0));
+    let toggle_y_open = find_y(&app, LogTarget::ToggleCommitInfo);
+    assert!(
+        file_y < toggle_y_open,
+        "changed files should appear above the commit info drawer ({file_y} < {toggle_y_open})"
+    );
+    let divider_y = find_y(&app, LogTarget::CommitInfoDivider);
+
+    // 拖动抽屉分隔线调整高度并持久化。
+    let start_h = app.log_details_split(app.log_parts().details).1.h;
+    app.drag_log_commit_info_divider(divider_y, start_h, divider_y - 40.0);
+    assert!(app.state.log_commit_info_height.is_some());
+    assert_eq!(
+        winc_config::State::parse(&app.state.to_json()).log_commit_info_height,
+        app.state.log_commit_info_height
+    );
+
+    // 收起抽屉：清空选区，标题行落到底部为文件列表让出空间，状态持久化。
+    app.toggle_log_commit_info();
+    assert_eq!(app.state.log_commit_info, Some(false));
+    assert!(app.git.log.text_sel.is_none());
+    paint(&mut app);
+    assert_eq!(app.git.log.commit_info_max, 0.0);
+
+    let toggle_y_closed = find_y(&app, LogTarget::ToggleCommitInfo);
+    assert!(
+        toggle_y_closed > toggle_y_open,
+        "drawer header should move down when collapsed ({toggle_y_closed} > {toggle_y_open})"
+    );
+    assert_eq!(
+        winc_config::State::parse(&app.state.to_json()).log_commit_info,
+        Some(false)
+    );
+
     let _ = fs::remove_dir_all(&root);
 }

@@ -3,11 +3,27 @@
 //! 拖动项目见 `tree_drag.rs`，工具栏按钮的收起动画见 `tool_fold.rs`；滚动时固定在顶部的各级目录
 //! 由 [`StickyRow`] 描述。
 
-use winc_editor::{EXPAND_DIRS, Workspace};
+use winc_backend::remote::Session as RemoteSession;
+use winc_editor::Workspace;
+use winc_editor::editorconfig::{self, FileConfig};
 use winc_i18n::t;
 
 use super::*;
 use winc_layout::tree_row_slot;
+
+/// 后台目录读好后要执行的操作。行号会随目录内容变化，按路径找到要操作的行。
+pub(super) enum AfterFetch {
+    Expand { path: PathBuf, recursive: bool },
+    ExpandAll,
+    Reveal(PathBuf),
+}
+
+/// 新建文件或目录后的路径。拖入远端另存时，保留新文件所属的会话和版本。
+type CreatedEntry = (
+    PathBuf,
+    Option<(RemoteSession, winc_backend::fs::Metadata)>,
+    FileConfig,
+);
 
 /// 文件树中正在输入名字的那一行：新建文件或目录，或给已有的项改名。
 pub struct NameInput {
@@ -131,22 +147,6 @@ impl App {
         motion.clock.between(motion.from, target)
     }
 
-    /// 用状态文件里记下的侧栏宽度（启动、新开窗口时）。
-    pub(crate) fn restore_panel_width(&mut self) {
-        if let Some(width) = self.state.panel_width {
-            self.panels.sidebar.width = width.max(winc_theme::MIN_PANEL_WIDTH);
-        }
-    }
-
-    /// 把侧栏宽度记进状态文件：以后打开的窗口、下次启动都用这个宽度。
-    pub(in crate::app) fn remember_panel_width(&mut self) {
-        if self.shell.is_some() || self.shell_skip_classic_restore {
-            return;
-        }
-        let width = self.panels.sidebar.width.round();
-        self.update_state(move |state| state.panel_width = Some(width));
-    }
-
     /// 侧栏是否处于显示状态（动画的目标状态）。
     pub(crate) fn sidebar_open(&self) -> bool {
         self.panels.sidebar.visible
@@ -160,6 +160,9 @@ impl App {
             return;
         }
 
+        if !visible {
+            self.blur_sidebar_page();
+        }
         let from = self.sidebar_shown();
         self.panels.sidebar.visible = visible;
         self.panels.sidebar.motion = self
@@ -176,23 +179,23 @@ impl App {
         let Some(session) = self.current_session() else {
             return;
         };
-        let (hidden, outline_open, outline_height) = (
-            session.sidebar_hidden,
-            session.outline_open,
-            session.outline_height,
-        );
+        let (sections, panel) = (session.sections.clone(), session.panel.clone());
+        let (hidden, outline_open) = (session.sidebar_hidden, session.outline_open);
         if hidden {
             self.panels.sidebar.visible = false;
             self.panels.sidebar.motion = None;
         }
-        self.panels.outline.restore(outline_open, outline_height);
+        self.panels.outline.restore(outline_open);
+        self.panels.sections.restore(&sections);
+        self.restore_panel_session(panel);
     }
 
-    /// 焦点是否在侧栏里（文件树、搜索面板或提交视图）。
+    /// 焦点是否在侧栏里（文件树、搜索面板、提交视图或插件的侧栏页面）。
     pub(in crate::app) fn focus_in_sidebar(&self) -> bool {
         matches!(
             self.focus,
             Focus::Tree
+                | Focus::TreeFilter
                 | Focus::GlobalQuery
                 | Focus::GlobalReplace
                 | Focus::GlobalInclude
@@ -200,7 +203,14 @@ impl App {
                 | Focus::Results
                 | Focus::CommitMessage
                 | Focus::CommitList
-        )
+                | Focus::SidebarPage
+                | Focus::SectionPage(_)
+        ) || (self.focus == Focus::Outline && !self.outline_docked())
+            || (self.focus == Focus::PageField
+                && self.keyboard_page().is_some_and(|doc| {
+                    let home = self.page_home_focus(doc);
+                    matches!(home, Focus::SidebarPage | Focus::SectionPage(_))
+                }))
     }
 
     /// 展开或收起文件树里第 `index` 行的目录，带动画。
@@ -218,14 +228,17 @@ impl App {
         if entry.kind != EntryKind::Dir || entry.expanded == expanding {
             return;
         }
+        self.panels.tree.scans.cancel_expand_all();
         // 还没有读过的目录先在后台读好再展开：它可能很大，或在很慢的磁盘上。
         if let Some(fetch) = ws.fetch_to_expand(index, false).filter(|_| expanding) {
             let path = entry.path.clone();
-            return self.fetch_dirs_then(fetch, move |app, _| {
-                if let Some(row) = app.collapsed_row(&path) {
-                    app.change_dir(row, true, |ws| ws.toggle(row));
-                }
-            });
+            return self.fetch_dirs_then(
+                fetch,
+                AfterFetch::Expand {
+                    path,
+                    recursive: false,
+                },
+            );
         }
         self.change_dir(index, expanding, |ws| ws.toggle(index));
     }
@@ -252,6 +265,7 @@ impl App {
         if entry.kind != EntryKind::Dir {
             return;
         }
+        self.panels.tree.scans.cancel_expand_all();
         if entry.expanded {
             return self.change_dir(index, false, |ws| ws.collapse_recursively(index));
         }
@@ -261,15 +275,40 @@ impl App {
         let Some(fetch) = workspace.and_then(|ws| ws.fetch_to_expand(index, true)) else {
             return;
         };
-        self.fetch_dirs_then(fetch, move |app, expansion| {
-            let Some(row) = app.collapsed_row(&path) else {
-                return;
-            };
-            app.change_dir(row, true, |ws| ws.expand_dirs(row, expansion.dirs));
-            if expansion.limited {
-                app.flash(t!("workspace-tree-expand-limit", count = EXPAND_DIRS));
+        self.fetch_dirs_then(
+            fetch,
+            AfterFetch::Expand {
+                path,
+                recursive: true,
+            },
+        );
+    }
+
+    /// 只执行发起读取时指定的动作，不在结果返回时再次切换展开状态。
+    pub(super) fn finish_dir_fetch(
+        &mut self,
+        action: AfterFetch,
+        expansion: winc_editor::Expansion,
+    ) {
+        match action {
+            AfterFetch::Expand { path, recursive } => {
+                let Some(row) = self.collapsed_row(&path) else {
+                    return;
+                };
+                self.change_dir(row, true, |ws| {
+                    if recursive {
+                        ws.expand_dirs(row, expansion.dirs);
+                    } else {
+                        ws.toggle(row);
+                    }
+                });
             }
-        });
+            AfterFetch::ExpandAll => self.set_all_dirs(Some(expansion.dirs)),
+            AfterFetch::Reveal(path) => self.reveal_now(&path),
+        }
+        if expansion.limited {
+            self.flash(t!("workspace-tree-expand-limit"));
+        }
     }
 
     /// 用 `change` 展开（`expanding` 为真）或收起第 `index` 行的目录，播放子行露出或收起的动画。
@@ -315,6 +354,25 @@ impl App {
         }
         self.git.commit.set_compact(compact);
         self.request_redraw();
+    }
+
+    /// 让文件树按当前视图状态显示或隐藏以 `.` 开头的隐藏文件与目录。
+    pub(in crate::app) fn apply_hidden_files(&mut self) {
+        self.panels.tree.scans.cancel_expansions();
+        let hide = self.state.hide_hidden_files;
+        if let Some(ws) = &mut self.editor.workspace {
+            ws.set_hide_hidden(hide);
+        }
+        self.panels.tree.motion = None;
+        self.clamp_tree_scroll();
+        self.request_redraw();
+    }
+
+    /// 切换文件树是否显示以 `.` 开头的隐藏文件与目录（仅视图层，不修改 `files.exclude`）。
+    pub(in crate::app) fn toggle_hidden_files(&mut self) {
+        let next = !self.state.hide_hidden_files;
+        self.update_state(move |state| state.hide_hidden_files = next);
+        self.apply_hidden_files();
     }
 
     /// 文件树按设置（`tree.showDetails`）读出各文件的大小和修改时间；开始显示时在后台重读已缓存
@@ -414,6 +472,7 @@ impl App {
             (true, SidebarView::Files) => Focus::Tree,
             (true, SidebarView::Search) => Focus::GlobalQuery,
             (true, SidebarView::Commit) => self.commit_view_focus(),
+            (true, SidebarView::Plugin(_)) => Focus::SidebarPage,
             (false, _) => Focus::Editor,
         };
         self.set_focus(focus);
@@ -757,7 +816,7 @@ impl App {
 
     /// 当前标签在文件树中对应的路径：打开时选用的写法（[`Document::opened_path`]）仍在打开的
     /// 目录中且指向该文档时使用该写法，否则使用文档路径；差异标签使用对应的磁盘文件
-    /// （[`DiffView::disk_path`]）。都没有时返回 `None`。
+    /// （[`DiffView::disk_path`]），文件页面使用所示的文件。都没有时返回 `None`。
     ///
     /// [`Document::opened_path`]: winc_editor::Document::opened_path
     /// [`DiffView::disk_path`]: winc_editor::diff_view::DiffView::disk_path
@@ -771,7 +830,12 @@ impl App {
             return Some(path.to_path_buf());
         }
         let disk = || doc.diff.as_deref().and_then(|view| view.disk_path());
-        doc.path.as_deref().or_else(disk).map(Path::to_path_buf)
+        let page = || self.plugin_page_file(doc.id);
+        doc.path
+            .as_deref()
+            .or_else(disk)
+            .or_else(page)
+            .map(Path::to_path_buf)
     }
 
     /// 在文件树里展开并选中当前文件。
@@ -790,17 +854,15 @@ impl App {
     ///
     /// 它的上级目录里有还没有读过的时先在后台读好；期间又定位了别的路径时不再定位它。
     pub(in crate::app) fn reveal_path(&mut self, path: &Path) {
-        let reveal = self.next_reveal();
+        self.reveal_path_then(path, None);
+    }
+
+    /// 同 [`Self::reveal_path`]，选中之后在目录 `new_file` 中新建文件。
+    fn reveal_path_then(&mut self, path: &Path, new_file: Option<PathBuf>) {
+        self.panels.tree.scans.begin_reveal(new_file);
         let workspace = self.editor.workspace.as_ref();
         match workspace.and_then(|ws| ws.fetch_to_reveal(path)) {
-            Some(fetch) => {
-                let path = path.to_path_buf();
-                self.fetch_dirs_then(fetch, move |app, _| {
-                    if app.is_latest_reveal(reveal) {
-                        app.reveal_now(&path);
-                    }
-                });
-            }
+            Some(fetch) => self.fetch_dirs_then(fetch, AfterFetch::Reveal(path.to_path_buf())),
             None => self.reveal_now(path),
         }
     }
@@ -811,10 +873,23 @@ impl App {
             return;
         };
         ws.reveal(path);
-        if ws.awaits_reveal() {
+        let waiting = ws.awaits_reveal();
+        if waiting {
             self.scroll_once_revealed();
         }
         self.scroll_to_selected_row();
+        if !waiting {
+            self.start_revealed_new_file();
+        }
+    }
+
+    /// 定位完成后插入 [`Self::reveal_path_then`] 要求的新建文件的输入行。等待期间焦点已离开
+    /// 文件树时不插入。
+    pub(in crate::app) fn start_revealed_new_file(&mut self) {
+        let dir = self.take_revealed_new_file();
+        if dir.is_some() && self.focus == Focus::Tree {
+            self.open_new_entry(EntryKind::File, TextField::default(), None, None, dir);
+        }
     }
 
     /// 把文件树滚到能看见选中的那一行，横向也是；没有选中时不动。
@@ -882,10 +957,13 @@ impl App {
                     .is_some_and(|ws| ws.folder_of(p).is_some())
             });
         self.show_files();
-        if let Some(path) = active {
-            self.reveal_path(&path);
+        match active {
+            Some(path) => {
+                self.reveal_path_then(&path, path.parent().map(Path::to_path_buf));
+                self.request_redraw();
+            }
+            None => self.start_new_entry(false),
         }
-        self.start_new_entry(false);
     }
 
     /// 在当前目录树所属的工作区根目录中新建文件。
@@ -965,8 +1043,9 @@ impl App {
             None => (None, explicit_dir.unwrap_or_else(|| ws.target_dir())),
         };
         let at = (dir != ws.root).then(|| ws.row_of(&dir)).flatten();
-        // 目标目录来自选中的那一行（它自己或它的上一级），一定在文件树中。
+        // 目标目录被排除或过滤掉时在文件树中没有行，输入行无处插入。
         if at.is_none() && dir != ws.root {
+            self.flash(winc_i18n::t!("workspace-tree-folder-hidden"));
             return;
         }
 
@@ -1012,6 +1091,13 @@ impl App {
     /// 名字在后台提交完成时按它判断：焦点已移到别处则保持不变。
     pub(in crate::app) fn name_input_holds_focus(&self) -> bool {
         matches!(self.focus, Focus::Prompt | Focus::Tree)
+    }
+
+    /// 在后台提交的名字完成时能否移动焦点或恢复输入行：焦点没有移到别处，也没有开始新的输入。
+    pub(in crate::app) fn name_input_resumable(&self) -> bool {
+        self.name_input_holds_focus()
+            && self.panels.name_input.is_none()
+            && self.bars.goto_input.is_none()
     }
 
     /// 其他输入部件要获得焦点时调用（跳转条、查找条、快速打开、搜索面板、设置）。
@@ -1069,8 +1155,26 @@ impl App {
             Some(_) => EntryKind::File,
             None => entry.kind,
         };
+        let remote_save = (entry.save.is_some() && winc_backend::is_remote(&dir))
+            .then(|| RemoteSession::for_path(&dir));
         let create = move || {
-            winc_editor::create_at(&root, &dir, &name, kind, contents.as_deref().unwrap_or(&[]))
+            if let Some(session) = remote_save {
+                let session = session?;
+                let path = winc_editor::new_entry_path(&root, &dir, &name)?;
+                let found = session
+                    .create_empty_file(&path)
+                    .map_err(|e| match e.kind() {
+                        std::io::ErrorKind::AlreadyExists => {
+                            std::io::Error::new(e.kind(), t!("workspace-tree-name-taken"))
+                        }
+                        _ => e,
+                    })?;
+                let config = editorconfig::lookup(&path);
+                return Ok((path, Some((session, found)), config));
+            }
+            let contents = contents.as_deref().unwrap_or(&[]);
+            let path = winc_editor::create_at(&root, &dir, &name, kind, contents)?;
+            Ok((path, None, FileConfig::default()))
         };
         let at = entry.dir.clone();
         self.file_work(&at, create, move |app, created| {
@@ -1083,10 +1187,10 @@ impl App {
         &mut self,
         mut entry: NameInput,
         input: &str,
-        created: std::io::Result<PathBuf>,
+        created: std::io::Result<CreatedEntry>,
     ) {
         match created {
-            Ok(path) => {
+            Ok((path, found, config)) => {
                 if let Some(ws) = &mut self.editor.workspace {
                     ws.created(&path);
                     if let Some(index) = ws.selected {
@@ -1095,7 +1199,7 @@ impl App {
                 }
 
                 // 提交期间焦点已移到别处时保持不变。
-                if self.name_input_holds_focus() {
+                if self.name_input_resumable() {
                     let focus = if entry.kind == EntryKind::Dir {
                         Focus::Tree
                     } else {
@@ -1104,14 +1208,23 @@ impl App {
                     self.set_focus(focus);
                 }
 
+                // 打开文件会移走焦点，使另一个尚未输入完的名字提前提交。
+                let activate = self.panels.name_input.is_none() && self.bars.goto_input.is_none();
                 if let Some(id) = entry.save {
                     // 新建的空文件由文档的内容写入：新建时已确认名字没有被占用。
-                    if self.save_document(id, Some(path.clone()))
+                    let saved = match found {
+                        Some((session, metadata)) => {
+                            self.save_to_remote(id, path.clone(), session, Some(&metadata), config)
+                        }
+                        None => self.save_document(id, Some(path.clone())),
+                    };
+                    if saved
+                        && activate
                         && let Some(index) = self.editor.index_of(id)
                     {
                         self.activate_tab(index);
                     }
-                } else if entry.kind == EntryKind::File {
+                } else if activate && entry.kind == EntryKind::File {
                     self.open_path(&path);
                     if self.shell.is_some() {
                         self.notify_shell_file_opened(crate::shell::ShellFileOpenSource::Tools);
@@ -1129,7 +1242,7 @@ impl App {
                 self.picker_touched(top.into_iter().collect());
             }
             // 焦点已移到别处：放弃这次输入，只提示原因。
-            Err(e) if !self.name_input_holds_focus() => self.flash(e.to_string()),
+            Err(e) if !self.name_input_resumable() => self.flash(e.to_string()),
             Err(e) => {
                 entry.error = Some(e.to_string());
                 self.panels.name_input = Some(entry);
@@ -1153,6 +1266,38 @@ impl App {
         );
     }
 
+    /// 收起和展开共用一个位置。后台正在展开时仍可点击收起，空树保留默认按钮。
+    pub(crate) fn tree_tool(&self, tool: TreeTool) -> TreeTool {
+        if tool == TreeTool::CollapseAll
+            && !self.panels.tree.scans.expanding_all()
+            && self
+                .editor
+                .workspace
+                .as_ref()
+                .is_some_and(Workspace::all_collapsed)
+        {
+            TreeTool::ExpandAll
+        } else {
+            tool
+        }
+    }
+
+    /// 一次更新全部目录，`None` 表示收起。旧动画和链接目录的监视与新行同步。
+    fn set_all_dirs(&mut self, expand: Option<Vec<PathBuf>>) {
+        let Some(ws) = &mut self.editor.workspace else {
+            return;
+        };
+        match expand {
+            Some(dirs) => ws.expand_all(dirs),
+            None => ws.collapse_all(),
+        }
+        self.panels.tree.motion = None;
+        self.panels.tree.scroll = 0.0;
+        self.panels.tree.scroll_x = 0.0;
+        self.watch_extra_folders();
+        self.request_redraw();
+    }
+
     /// 执行文件树工具栏上的工具 `tool`。
     pub(in crate::app) fn run_tree_tool(&mut self, tool: TreeTool) {
         match tool {
@@ -1163,12 +1308,18 @@ impl App {
                 self.picker_invalidate();
             }
             TreeTool::CollapseAll => {
-                if let Some(ws) = &mut self.editor.workspace {
-                    ws.collapse_all();
-                    self.panels.tree.motion = None;
-                    self.panels.tree.scroll = 0.0;
-                    self.panels.tree.scroll_x = 0.0;
-                }
+                self.panels.tree.scans.cancel_fetches();
+                self.set_all_dirs(None);
+            }
+            TreeTool::ExpandAll => {
+                self.panels.tree.scans.cancel_expansions();
+                let Some(ws) = &self.editor.workspace else {
+                    return;
+                };
+                let Some(fetch) = ws.fetch_to_expand_all() else {
+                    return self.set_all_dirs(Some(Vec::new()));
+                };
+                self.fetch_dirs_then(fetch, AfterFetch::ExpandAll);
             }
             TreeTool::Locate => self.locate_active_in_tree(),
         }

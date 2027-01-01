@@ -12,7 +12,7 @@ use std::sync::Arc;
 use cpui_render::{Color, Font, FontKind, Frame, Rect, Stroke};
 use winc_preview::image::{Picture, Pixels};
 use winc_preview::markdown::{Alert, Align, Block, Inline, Item as ListItem, SourceMap, Style};
-use winc_syntax::TokenKind;
+use winc_syntax::{TokenKind, TokenScope};
 
 /// 一张图片的状态。
 pub enum ImageSlot {
@@ -49,10 +49,52 @@ mod slice;
 mod table;
 mod words;
 
+pub use block::closed_around;
 pub use code::runs_in_terminal;
 pub use memo::Memo;
 pub use memo::{key as memo_key, shift};
 pub use slice::TextSlice;
+
+/// 将图标各笔画从设计网格变换到逻辑坐标。
+///
+/// `center` 是网格中心，`unit` 是每格的逻辑像素数，`angle` 是顺时针旋转的弧度。
+pub fn icon_strokes(
+    parts: impl Iterator<Item = cpui_icons::Shape>,
+    center: (f32, f32),
+    unit: f32,
+    angle: f32,
+) -> impl Iterator<Item = Stroke> {
+    let half = cpui_icons::GRID / 2.0;
+    let (sin, cos) = angle.sin_cos();
+    // 转动绕图标的中心；屏幕坐标的 `y` 轴向下，该旋转在屏幕上表现为顺时针。
+    let at = move |(x, y): (f32, f32)| {
+        let (dx, dy) = ((x - half) * unit, (y - half) * unit);
+        (
+            center.0 + dx * cos - dy * sin,
+            center.1 + dx * sin + dy * cos,
+        )
+    };
+    parts.map(move |part| match part {
+        cpui_icons::Shape::Line { from, to } => {
+            let ((x0, y0), (x1, y1)) = (at(from), at(to));
+            Stroke::Line(x0, y0, x1, y1)
+        }
+        cpui_icons::Shape::Circle { center, radius } => {
+            let (x, y) = at(center);
+            Stroke::Circle(x, y, radius * unit)
+        }
+        cpui_icons::Shape::Arc {
+            center,
+            radius,
+            start,
+            end,
+        } => {
+            let (x, y) = at(center);
+            let (start, end) = (start.to_radians() + angle, end.to_radians() + angle);
+            Stroke::Arc(x, y, radius * unit, start, end)
+        }
+    })
+}
 
 /// 一个排好版的顶层块：要画的项，坐标相对块的左上角。
 #[derive(Default)]
@@ -61,8 +103,8 @@ pub struct LaidBlock {
     pub height: f32,
     /// 要画的项，按绘制先后排列。
     pub items: Vec<Item>,
-    /// 标题的锚点（小写、空格换成 `-`、去掉标点）和所在高度，`[跳转](#标题)` 用。
-    pub anchors: Vec<(String, f32)>,
+    /// 标题的锚点（小写、空格换成 `-`、去掉标点）、上边缘和高度，`[跳转](#标题)` 用。
+    pub anchors: Vec<(String, f32, f32)>,
     /// 块里能选中的文字连起来：段落、单元格、代码行之间是换行，折行处不加。
     ///
     /// 选中、复制、查找都按它，位置是字符偏移。
@@ -153,7 +195,7 @@ impl LaidBlock {
     pub fn new(
         height: f32,
         items: Vec<Item>,
-        anchors: Vec<(String, f32)>,
+        anchors: Vec<(String, f32, f32)>,
         text: Box<str>,
         chars: usize,
         memo: Box<[u64]>,
@@ -448,6 +490,8 @@ pub enum Item {
     Link {
         /// 范围。
         rect: Rect,
+        /// 同一链接的各行共用首次绘制时的项序号。
+        occurrence: usize,
         /// 链接的地址。
         url: Arc<str>,
         /// 跨越所有折行的链接文字。预览控件为 `None`。
@@ -678,7 +722,7 @@ pub struct Cx<'a, 'f> {
     /// 正文的字体种类：应用用 `FontSet::add` 注册的正文字体。
     pub prose: FontKind,
     /// 返回语法标记对应的颜色，用于代码的高亮。
-    pub token: &'a dyn Fn(TokenKind) -> Color,
+    pub token: &'a dyn Fn(TokenKind, TokenScope) -> Color,
     /// 编辑区的底色，图的填充色由它与强调色混合得到。
     pub surface: Color,
     /// 强调色。
@@ -861,6 +905,15 @@ impl Raw {
             return RawKind::Html;
         }
         RawKind::Plain
+    }
+
+    /// 叶子块是否包含表格本身：HTML 块，或者有表头下面那一行的表格原文。HTML 表格单元格里的
+    /// 标题、段落和代码块不包含。
+    fn has_table(&self) -> bool {
+        let text = self.block.get(self.leaf.clone()).unwrap_or_default();
+        self.kind == RawKind::Html
+            || (!matches!(self.guess(), RawKind::Fenced(_))
+                && (text.split('\n')).any(winc_preview::markdown::cells::is_delimiter))
     }
 }
 
@@ -1080,10 +1133,6 @@ impl Cx<'_, '_> {
             _ => self.drift(),
         };
         let first_item = out.items.len();
-        if let Block::Paragraph(inline) | Block::Heading(_, inline) = block {
-            out.anchors
-                .extend(inline.ids.iter().map(|id| (id.clone(), y)));
-        }
         let flow = match block {
             Block::Paragraph(inline) => self.flow(inline, x, y, width, para, &mut out.items),
             Block::Heading(level, inline) => self.heading(*level, inline, x, y, width, env, out),
@@ -1144,11 +1193,11 @@ impl Cx<'_, '_> {
                     ..env
                 };
                 let indent = base * 2.0;
-                // 正文里的编号链到这里（见 `winc_preview::markdown` 的脚注引用）。
-                out.anchors.push((format!("fn-{label}"), y));
                 // 列比缩进还窄时宽度不能为负：其中的图表按宽度缩放字号。
                 let width = (width - indent).max(1.0);
                 let flow = self.blocks(blocks, x + indent, y, width, env, out);
+                // 正文里的编号链到这里（见 `winc_preview::markdown` 的脚注引用）。
+                out.anchors.push((format!("fn-{label}"), y, flow.height));
                 let marker = format!("{label}.");
                 self.marker(
                     &marker,
@@ -1169,6 +1218,15 @@ impl Cx<'_, '_> {
                 self.details(id, *open, summary, blocks, x, y, width, env, out)
             }
         };
+        if let Block::Paragraph(inline) | Block::Heading(_, inline) = block {
+            let ids = inline.ids.iter();
+            out.anchors
+                .extend(ids.map(|id| (id.clone(), y, flow.height)));
+        } else if let Block::Table(_, rows, _) = block {
+            let ids = rows.iter().flatten().flat_map(|cell| &cell.ids);
+            out.anchors
+                .extend(ids.map(|id| (id.clone(), y, flow.height)));
+        }
         if drift != Drift::NONE {
             for item in &mut out.items[first_item..] {
                 item.shift_source(drift);
@@ -1358,8 +1416,9 @@ impl Cx<'_, '_> {
 pub struct Out {
     /// 要画的项，按绘制先后排列。
     pub items: Vec<Item>,
-    /// 锚点（标题、脚注和 HTML 写的锚点）和所在高度（逻辑像素，相对块的左上角）。
-    pub anchors: Vec<(String, f32)>,
+    /// 锚点（标题、脚注和 HTML 写的锚点）和所在标题、脚注、段落的上边缘与高度（逻辑像素，相对
+    /// 块的左上角）。
+    pub anchors: Vec<(String, f32, f32)>,
     /// 比正文宽、可以横向滚动的表格。
     pub scrolls: Vec<Scroller>,
     /// 显示原文的块中渲染结果的第一项和上边缘（相对块的左上角）。
@@ -1397,14 +1456,19 @@ fn details_id(block: &Block) -> u64 {
     memo::key(|h| block.hash(h))
 }
 
+/// 返回折叠块、高图的开合标识：由内容哈希 `base`、顶层块的重复序号 `repeat` 和块中的出现次数
+/// 得出，并在 `toggles` 中计数。
+fn toggle_key(base: u64, repeat: u32, toggles: &mut HashMap<u64, u32>) -> u64 {
+    let n = toggles.entry(base).or_default();
+    let id = memo::key(|h| (base, repeat, *n).hash(h));
+    *n += 1;
+    id
+}
+
 impl Cx<'_, '_> {
-    /// 返回折叠块、高图的开合标识：由内容哈希 `base`、顶层块的重复序号和块中的出现次数得出。
+    /// 返回当前顶层块中内容哈希为 `base` 的折叠块、高图的开合标识（见 [`toggle_key`]）。
     pub(crate) fn toggle_id(&mut self, base: u64) -> u64 {
-        let repeat = self.repeat;
-        let n = self.toggles.entry(base).or_default();
-        let id = memo::key(|h| (base, repeat, *n).hash(h));
-        *n += 1;
-        id
+        toggle_key(base, self.repeat, &mut self.toggles)
     }
 }
 

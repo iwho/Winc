@@ -5,11 +5,11 @@
 //! 随该目录的会话状态保存，未打开文件的书签保存在 [`crate::Editor::bookmarks`]。
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use winc_core::Lines;
 
-use crate::document::Document;
+use crate::{Document, DocumentId, Editor};
 
 /// 一个文档的书签和断点：行号各自从小到大排列且不重复，编辑文本时随之移动。
 ///
@@ -40,6 +40,15 @@ impl Bookmarks {
     /// 在第 `line` 行（从 0 起）切换书签：没有则添加，已有则移除，返回切换后该行是否有书签。
     pub fn toggle(&mut self, line: usize) -> bool {
         toggle(&mut self.lines, line)
+    }
+
+    /// 只移除已有的书签，保留同一行的断点。
+    fn remove(&mut self, line: usize) -> bool {
+        let Ok(at) = self.lines.binary_search(&line) else {
+            return false;
+        };
+        self.lines.remove(at);
+        true
     }
 
     /// 返回断点所在的行号，从小到大排列。
@@ -82,7 +91,7 @@ impl Bookmarks {
     ///
     /// 被删除的行上的标记一并删除，编辑点之后的标记整体上移或下移，编辑落在其上的行保留标记。
     /// 行号均取编辑之前的值，从 0 起：`start_line`、`end_line` 是被替换范围的起止行，`delta`
-    /// 是文档总行数的变化，`whole_lines` 表示删除范围从行首到下一行行首（例如 ⇧⌘K 删除行）。
+    /// 是文档总行数的变化，`whole_lines` 表示从行首删除到另一行行首或在行首插入整行。
     pub(crate) fn edit(
         &mut self,
         start_line: usize,
@@ -93,24 +102,16 @@ impl Bookmarks {
         if self.is_empty() {
             return;
         }
-        // `first..=last` 是被删除的行。通常从 `start_line` 的下一行起；整行删除时从 `start_line`
-        // 起，因为 `start_line` 整行消失。
-        let first = if whole_lines {
-            start_line
+        // `first..end` 是被删除的行。插入整行时范围为空，原行的标记随原行下移。
+        let (first, end) = if whole_lines {
+            (start_line, end_line)
         } else {
-            start_line + 1
-        };
-        // 整行删除时 `end_line` 是范围之后的那一行（范围止于行首），该行本身仍然存在，其上的
-        // 标记必须保留，因此 `last` 取 `end_line - 1`。
-        let last = if whole_lines {
-            end_line.saturating_sub(1)
-        } else {
-            end_line
+            (start_line + 1, end_line + 1)
         };
         for lines in [&mut self.lines, &mut self.breakpoints] {
-            lines.retain(|&line| line < first || line > last);
+            lines.retain(|&line| line < first || line >= end);
             for line in lines.iter_mut() {
-                if *line > last {
+                if *line >= end {
                     *line = line.saturating_add_signed(delta);
                 }
             }
@@ -139,6 +140,20 @@ impl Bookmarks {
     pub fn clamp(&mut self, line_count: usize) {
         self.lines.retain(|&l| l < line_count);
         self.breakpoints.retain(|&l| l < line_count);
+    }
+
+    /// 整体替换的快照交换时按原行号映射书签和断点。映射保持顺序，整行删除时移除标记。
+    pub(crate) fn remap(&mut self, line: impl Fn(usize) -> Option<usize>) {
+        for lines in [&mut self.lines, &mut self.breakpoints] {
+            lines.retain_mut(|item| {
+                let Some(mapped) = line(*item) else {
+                    return false;
+                };
+                *item = mapped;
+                true
+            });
+            lines.dedup();
+        }
     }
 }
 
@@ -171,6 +186,13 @@ impl Document {
     /// 切换第 `line` 行（从 0 起）的断点：没有则添加，已有则移除。
     pub fn toggle_breakpoint(&mut self, line: usize) {
         self.bookmarks.toggle_breakpoint(line);
+    }
+
+    /// 书签由文档自身管理的文件路径。占位标签和尚未读取的标签沿用会话里的书签。
+    pub fn bookmark_path(&self) -> Option<&Path> {
+        self.path
+            .as_deref()
+            .filter(|_| self.unsupported.is_none() && !self.is_pending())
     }
 
     /// 移除文档的所有书签。
@@ -210,3 +232,49 @@ impl Document {
 
 /// 各文件的书签和断点，键为文件的规范路径。
 pub type BookmarkMap = BTreeMap<PathBuf, Bookmarks>;
+
+impl Editor {
+    /// 移除工作区列表中 `path` 的指定行书签，返回是否已移除。空路径只指向列出时的
+    /// 未命名文档 `first`。与 [`Self::all_bookmarks`] 一样，优先使用已读入的文档。
+    pub fn remove_listed_bookmark(&mut self, first: DocumentId, path: &Path, line: usize) -> bool {
+        if path.as_os_str().is_empty() {
+            return self
+                .document_mut(first)
+                .filter(|doc| doc.path.is_none())
+                .is_some_and(|doc| doc.bookmarks.remove(line));
+        }
+        let doc = self
+            .documents
+            .iter_mut()
+            .rfind(|doc| doc.bookmark_path() == Some(path));
+        let open = doc.is_some();
+        if let Some(doc) = doc
+            && !doc.bookmarks.remove(line)
+        {
+            return false;
+        }
+        // 恢复期间已有标记的文档可能在会话表中仍有旧值。同步移除同一行，
+        // 避免最后一个书签移除后关闭文档时旧值重新出现。
+        let Some(marks) = self.bookmarks.get_mut(path) else {
+            return open;
+        };
+        let cached = marks.remove(line);
+        if marks.is_empty() {
+            self.bookmarks.remove(path);
+        }
+        open || cached
+    }
+
+    /// 清空工作区列表里的书签，保留断点。未命名文档中只有 `first` 参与列出。
+    pub fn clear_listed_bookmarks(&mut self, first: DocumentId) {
+        for doc in &mut self.documents {
+            if doc.bookmark_path().is_some() || (doc.path.is_none() && doc.id == first) {
+                doc.clear_bookmarks();
+            }
+        }
+        self.bookmarks.retain(|_, marks| {
+            marks.clear();
+            !marks.is_empty()
+        });
+    }
+}

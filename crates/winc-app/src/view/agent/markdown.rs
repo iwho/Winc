@@ -308,7 +308,7 @@ pub(super) fn draw(
                     .frame
                     .rect_corners_compat(at(rect), *color, *radii, clip)
             }
-            Mark::Check { rect, checked, .. } => crate::view::preview::markdown::draw_check(
+            Mark::Check { rect, checked, .. } => crate::view::preview::typeset_items::draw_check(
                 actions.frame,
                 &actions.app.palette,
                 at(rect),

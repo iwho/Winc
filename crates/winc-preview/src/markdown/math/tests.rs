@@ -82,3 +82,49 @@ fn blockquote_math_array_position_text_escapes_and_scripted_mathbb() {
     assert_eq!(**base, Node::Sym("ℝ".into(), Class::Ord, Font::Roman));
     assert_eq!(**sup, Node::Sym("n".into(), Class::Ord, Font::Italic));
 }
+
+#[test]
+fn repeated_superscripts_and_primes_flatten_rows_on_small_stack() {
+    for tex in [
+        format!("a{}", "^1".repeat(5_000)),
+        format!("a{}", " '".repeat(5_000)),
+    ] {
+        assert_eq!(parse_on_small_stack(tex), None);
+    }
+}
+
+#[test]
+fn array_parses_column_rules_and_hlines_without_touching_ket_bars() {
+    let tex = r"M=\frac1{\sqrt{20}}\begin{array}{c|cc} & |0\rangle_B & |1\rangle_B\\ \hline |0\rangle_A&3&1\\ |1\rangle_A&1&3 \end{array}.";
+    let parsed = parse_label(&format!("$${tex}$$")).expect("equation should parse cleanly");
+    let Node::Row(items) = parsed else {
+        panic!("expected top-level row");
+    };
+    let Some(Node::Grid(grid)) = items.iter().find(|n| matches!(n, Node::Grid(_))) else {
+        panic!("expected array grid");
+    };
+    assert_eq!(grid.align, vec!['c', 'c', 'c']);
+    assert_eq!(grid.col_rules, vec![0, 1, 0, 0]);
+    assert_eq!(grid.row_rules, vec![0, 1, 0, 0]);
+    assert_eq!(grid.rows.len(), 3);
+    // 左标签和表头里的 ket 竖线 `|` 仍为普通符号。
+    let Node::Row(header_ket) = &grid.rows[0][1] else {
+        panic!("expected header ket cell");
+    };
+    assert!(matches!(header_ket.first(), Some(Node::Sym(s, ..)) if s == "|"));
+    let Node::Row(row_ket) = &grid.rows[1][0] else {
+        panic!("expected row ket cell");
+    };
+    assert!(matches!(row_ket.first(), Some(Node::Sym(s, ..)) if s == "|"));
+
+    // 外框线、双竖线及首尾/双 `\hline`。
+    let Node::Grid(bordered) =
+        parse(r"\begin{array}{|c||r|} \hline a & b \\ \hline\hline c & d \\ \hline \end{array}")
+    else {
+        panic!("expected bordered array");
+    };
+    assert_eq!(bordered.align, vec!['c', 'r']);
+    assert_eq!(bordered.col_rules, vec![1, 2, 1]);
+    assert_eq!(bordered.row_rules, vec![1, 2, 1]);
+    assert_eq!(bordered.rows.len(), 2);
+}

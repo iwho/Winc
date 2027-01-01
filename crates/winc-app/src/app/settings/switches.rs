@@ -13,6 +13,7 @@ impl App {
             Setting::FormatOnSave => (self.config.format_on_save)
                 .unwrap_or_else(|| !self.plugin_format_on_save_languages().is_empty()),
             Setting::FixOnSave => self.config.fix_on_save == Some(true),
+            Setting::OrganizeImportsOnSave => self.config.organize_imports_on_save == Some(true),
             Setting::LspAutoStart => self.config.lsp_auto_start == Some(true),
             Setting::LspInlayHints => self.lsp_inlays_enabled(),
             Setting::LspProblems => self.config.lsp_problems == Some(true),
@@ -28,10 +29,13 @@ impl App {
             Setting::DragAndDrop => self.config.drag_and_drop != Some(false),
             Setting::AutoPair(pair) => self.config.auto_pairs.enabled(pair),
             Setting::StickyScroll => self.config.sticky_scroll != Some(false),
+            Setting::ScrollBeyondLastLine => self.config.scroll_beyond_last_line == Some(true),
             Setting::VimMode => self.config.vim_enabled == Some(true),
+            Setting::VimHelix => self.config.vim_helix == Some(true),
             Setting::VimFindBar => self.config.vim_find_bar == Some(true),
+            Setting::VimIgnoreCase => self.config.vim_ignore_case == Some(true),
+            Setting::VimSmartCase => self.config.vim_smart_case == Some(true),
             Setting::VimRelativeNumber => self.config.vim_relative_number == Some(true),
-            Setting::VimYankHighlight => self.config.vim_yank_highlight != Some(0),
             Setting::InsertSpaces => self.config.insert_spaces != Some(false),
             Setting::WordWrap => self.config.word_wrap == Some(true),
             Setting::AlignColumns => self.config.align_columns != Some(false),
@@ -51,13 +55,18 @@ impl App {
             Setting::ItalicComments => self.italic_comments(),
             Setting::WheelZoom => self.config.wheel_zoom != Some(false),
             Setting::HttpResponseBeside => self.config.http_split_response == Some(true),
+            Setting::OpenPlacesBeside => self.places_open_beside_on_click(),
             Setting::Outline => self.config.outline != Some(false),
+            Setting::OpenEditors => self.open_editors_enabled(),
             Setting::LineNumbers => self.line_numbers_shown(),
             Setting::DiffInline => self.config.diff_inline == Some(true),
+            Setting::DiffAlign => self.config.diff_align_unchanged == Some(true),
             Setting::DiffCollapse => self.config.diff_collapse_unchanged != Some(false),
             Setting::DiffIndentHeuristic => self.config.diff_indent_heuristic != Some(false),
             Setting::StatusBar => self.config.status_bar != Some(false),
             Setting::FullTabNames => self.config.full_tab_names != Some(false),
+            Setting::TabBarNavigation => self.config.tab_bar_navigation != Some(false),
+            Setting::TabActionCloseVisibility => self.tab_close_button_visible(),
             Setting::CloseTabOnDoubleClick => self.close_tab_on_double_click(),
             Setting::RenameOnTabClick => self.config.rename_on_tab_click != Some(false),
             Setting::NewFileOnDoubleClick => self.config.new_file_on_double_click == Some(true),
@@ -67,14 +76,17 @@ impl App {
             Setting::SmoothScrolling => self.smooth_scrolling(),
             Setting::CompactFolders => self.config.compact_folders != Some(false),
             Setting::TreeDetails => self.tree_details(),
+            Setting::TreeGitStatus => self.config.tree_show_git_status != Some(false),
             Setting::TreeStickyScroll => self.config.tree_sticky_scroll != Some(false),
             Setting::TreeIndentGuides => self.config.tree_show_indent_guides != Some(false),
             Setting::ExpandLongNames => !self.long_names_in_tooltip(),
             Setting::AutoReveal => self.auto_reveal(),
             Setting::ConfirmDragAndDrop => self.config.confirm_drag_and_drop != Some(false),
+            Setting::ConfirmDelete => self.config.confirm_delete != Some(false),
             Setting::PreviewOnClick => self.preview_on_click(),
             Setting::RemoteImages => self.config.markdown_remote_images != Some(false),
             Setting::MarkdownFitTables => self.config.markdown_fit_tables == Some(true),
+            Setting::MarkdownAutoSpacing => self.config.markdown_auto_spacing == Some(true),
             Setting::MarkdownLineNumbers => self.config.markdown_line_numbers != Some(false),
             Setting::MarkdownStrictBreaks => self.config.markdown_strict_breaks == Some(true),
             Setting::MarkdownFrontVertical => self.config.markdown_front_vertical == Some(true),
@@ -99,6 +111,7 @@ impl App {
             Setting::SocksToHttp => self.config.network_socks_to_http != Some(false),
             Setting::SshProxyEnabled => self.config.network_ssh_proxy.enabled == Some(true),
             Setting::SshProxyAutoStart => self.config.network_ssh_proxy.auto_start != Some(false),
+            Setting::Telemetry => self.config.telemetry_enabled != Some(false),
             Setting::GitConfirmPush => self.config.git_confirm_push != Some(false),
             Setting::GitRememberCredentials => self.config.git_remember_credentials != Some(false),
             Setting::GitTrustAllRepositories => {
@@ -120,11 +133,14 @@ impl App {
             Setting::AgentExpandProcess => self.config.agent_expand_process.unwrap_or(true),
             Setting::AgentShowPet => self.agent_pet_enabled(),
             Setting::RemoteModule => self.remote_enabled(),
-            Setting::LspModule => self.lsp_enabled(),
             Setting::PluginsModule => self.plugins_enabled(),
-            Setting::DebugModule => self.debug_enabled(),
             Setting::PluginCheckUpdates => self.config.plugins_check_updates != Some(false),
-            Setting::Plugin(index) | Setting::PluginHeader(index) => self.plugin_on(index),
+            Setting::Plugin(index) | Setting::PluginHeader(index) => {
+                self.plugin_on(index) || self.plugin_tools_only(index)
+            }
+            Setting::PluginOwnSettings(plugin) => self.plugin_settings_own(plugin),
+            Setting::PluginFilePage(_, row) => (self.settings.listed.plugin_file_page(row))
+                .is_some_and(|line| self.state.file_page_on(&line.plugin, &line.page)),
             Setting::PluginValue(..) => {
                 self.plugin_value(setting)
                     .and_then(winc_config::Json::as_bool)
@@ -135,6 +151,7 @@ impl App {
             Setting::ExplorerMenu => self.settings.integration.menu,
             Setting::FileAssociations => self.settings.integration.types,
             Setting::TerminalCursorBlinking => self.terminal_cursor_blinks(),
+            Setting::TerminalBoldIsBright => self.config.terminal_bold_is_bright == Some(true),
             Setting::TerminalCopyOnSelect => self.config.terminal_copy_on_select == Some(true),
             Setting::TerminalConfirmClose => self.config.terminal_confirm_close != Some(false),
             Setting::TerminalRestoreSession => self.config.terminal_restore_session != Some(false),
@@ -160,11 +177,29 @@ impl App {
         self.settings_set_switch(setting, !self.switch_on(setting));
     }
 
-    pub(super) fn settings_set_switch(&mut self, setting: Setting, on: bool) {
+    /// 切换设置中的「大纲」开关。
+    pub(in crate::app) fn toggle_outline_setting(&mut self) {
+        self.settings_set_switch(Setting::Outline, !self.switch_on(Setting::Outline));
+    }
+
+    pub(in crate::app) fn settings_set_switch(&mut self, setting: Setting, on: bool) {
+        if !on && matches!(setting, Setting::PluginsModule) {
+            self.after_page_messages(None, None, |app| {
+                app.apply_switch(Setting::PluginsModule, false)
+            });
+            return;
+        }
+        self.with_settings_fold(setting, |app| app.apply_switch(setting, on));
+    }
+
+    fn apply_switch(&mut self, setting: Setting, on: bool) {
         if self.switch_on(setting) == on {
             return;
         }
         self.vim_forget_option(setting);
+        let open_editors_was_shown =
+            setting == Setting::OpenEditors && !on && self.open_editors_tab_shown();
+        let outline_was_shown = setting == Setting::Outline && !on && self.outline_tab_shown();
         match setting {
             Setting::TrimTrailingWhitespace => {
                 self.config.files_trim_trailing_whitespace = Some(on)
@@ -172,6 +207,7 @@ impl App {
             Setting::InsertFinalNewline => self.config.files_insert_final_newline = Some(on),
             Setting::FormatOnSave => self.config.format_on_save = Some(on),
             Setting::FixOnSave => self.config.fix_on_save = Some(on),
+            Setting::OrganizeImportsOnSave => self.config.organize_imports_on_save = Some(on),
             Setting::LspAutoStart => {
                 self.config.lsp_auto_start = Some(on);
                 if on {
@@ -198,14 +234,28 @@ impl App {
             Setting::DragAndDrop => self.config.drag_and_drop = Some(on),
             Setting::AutoPair(pair) => self.config.auto_pairs.set(pair, Some(on)),
             Setting::StickyScroll => self.config.sticky_scroll = Some(on),
+            Setting::ScrollBeyondLastLine => {
+                self.config.scroll_beyond_last_line = Some(on);
+                self.clamp_text_scroll();
+            }
             Setting::VimMode => {
                 self.config.vim_enabled = Some(on);
                 self.vim_apply_config();
             }
+            Setting::VimHelix => {
+                self.config.vim_helix = Some(on);
+                self.vim_apply_config();
+            }
             Setting::VimFindBar => self.config.vim_find_bar = Some(on),
+            Setting::VimIgnoreCase => {
+                self.config.vim_ignore_case = Some(on);
+                self.vim_apply_config();
+            }
+            Setting::VimSmartCase => {
+                self.config.vim_smart_case = Some(on);
+                self.vim_apply_config();
+            }
             Setting::VimRelativeNumber => self.config.vim_relative_number = Some(on),
-            // 关闭记为 0 毫秒，打开恢复默认的时长。
-            Setting::VimYankHighlight => self.config.vim_yank_highlight = (!on).then_some(0),
             Setting::InsertSpaces => self.config.insert_spaces = Some(on),
             Setting::WordWrap => self.config.word_wrap = Some(on),
             Setting::AlignColumns => {
@@ -237,13 +287,25 @@ impl App {
             Setting::ItalicComments => self.config.editor_italic_comments = Some(on),
             Setting::WheelZoom => self.config.wheel_zoom = Some(on),
             Setting::HttpResponseBeside => self.config.http_split_response = Some(on),
+            Setting::OpenPlacesBeside => self.config.open_places_beside = Some(on),
             Setting::Outline => self.config.outline = Some(on),
+            Setting::OpenEditors => {
+                self.config.open_editors = Some(on);
+                self.panels.open_editors.visible = on;
+                self.panels.open_editors.motion = None;
+                if on {
+                    self.panels.open_editors.collapsed = false;
+                }
+            }
             Setting::LineNumbers => self.config.line_numbers = Some(on),
             Setting::DiffInline => self.config.diff_inline = Some(on),
+            Setting::DiffAlign => self.config.diff_align_unchanged = Some(on),
             Setting::DiffCollapse => self.config.diff_collapse_unchanged = Some(on),
             Setting::DiffIndentHeuristic => self.config.diff_indent_heuristic = Some(on),
             Setting::StatusBar => self.config.status_bar = Some(on),
             Setting::FullTabNames => self.config.full_tab_names = Some(on),
+            Setting::TabBarNavigation => self.config.tab_bar_navigation = Some(on),
+            Setting::TabActionCloseVisibility => self.config.tab_action_close_visibility = Some(on),
             Setting::CloseTabOnDoubleClick => self.config.close_tab_on_double_click = Some(on),
             Setting::RenameOnTabClick => self.config.rename_on_tab_click = Some(on),
             Setting::NewFileOnDoubleClick => self.config.new_file_on_double_click = Some(on),
@@ -253,10 +315,12 @@ impl App {
             Setting::SmoothScrolling => self.config.smooth_scrolling = Some(on),
             Setting::CompactFolders => self.config.compact_folders = Some(on),
             Setting::TreeDetails => self.config.tree_show_details = Some(on),
+            Setting::TreeGitStatus => self.config.tree_show_git_status = Some(on),
             Setting::TreeStickyScroll => self.config.tree_sticky_scroll = Some(on),
             Setting::TreeIndentGuides => self.config.tree_show_indent_guides = Some(on),
             Setting::AutoReveal => self.config.tree_auto_reveal = Some(on),
             Setting::ConfirmDragAndDrop => self.config.confirm_drag_and_drop = Some(on),
+            Setting::ConfirmDelete => self.config.confirm_delete = Some(on),
             Setting::PreviewOnClick => {
                 self.config.preview_on_click = Some(on);
                 if !on {
@@ -265,6 +329,7 @@ impl App {
             }
             Setting::RemoteImages => self.config.markdown_remote_images = Some(on),
             Setting::MarkdownFitTables => self.config.markdown_fit_tables = Some(on),
+            Setting::MarkdownAutoSpacing => self.config.markdown_auto_spacing = Some(on),
             Setting::MarkdownLineNumbers => self.config.markdown_line_numbers = Some(on),
             Setting::MarkdownStrictBreaks => self.config.markdown_strict_breaks = Some(on),
             Setting::MarkdownFrontVertical => self.config.markdown_front_vertical = Some(on),
@@ -317,6 +382,10 @@ impl App {
                 self.config.network_ssh_proxy.auto_start = Some(on);
                 winc_editor::proxy::configure(&self.config);
             }
+            Setting::Telemetry => {
+                self.config.telemetry_enabled = Some(on);
+                crate::telemetry::set_enabled(on);
+            }
             Setting::GitConfirmPush => self.config.git_confirm_push = Some(on),
             Setting::GitRememberCredentials => {
                 self.config.git_remember_credentials = Some(on);
@@ -334,30 +403,26 @@ impl App {
             Setting::GitLineCounts => self.config.git_line_counts = Some(on),
             Setting::GitAutoFetch => self.config.git_auto_fetch = Some(on),
             Setting::GitLogAllBranches => self.config.git_log_all_branches = Some(on),
-            Setting::GitGenerateCommitMessage => self.config.git_generate_commit_message = Some(on),
-            Setting::TerminalModule => {
-                self.config.terminal_enabled = Some(on);
-                // 调试在终端中运行程序，终端关闭时一并关闭。
-                if !on && self.config.debug_enabled.is_some() {
-                    self.config.debug_enabled = Some(false);
-                }
+            Setting::GitGenerateCommitMessage => {
+                self.config.git_generate_commit_message = Some(on);
+                self.sync_ai_commit_visibility();
             }
             Setting::AgentExpandProcess => self.config.agent_expand_process = Some(on),
             Setting::AgentShowPet => self.config.agent_show_pet = Some(on),
+            Setting::TerminalModule => self.config.terminal_enabled = Some(on),
             Setting::RemoteModule => self.config.remote_enabled = Some(on),
-            Setting::LspModule => self.config.lsp_enabled = Some(on),
-            Setting::PluginsModule => self.config.plugins_enabled = Some(on),
-            Setting::DebugModule => {
-                self.config.debug_enabled = Some(on);
-                if on && !self.terminal_enabled() {
-                    self.config.terminal_enabled = Some(true);
-                    self.reload_run_configs();
+            Setting::PluginsModule => {
+                if !on && self.keep_editing_pages_anywhere(None) {
+                    return;
                 }
+                self.config.plugins_enabled = Some(on);
             }
             Setting::PluginCheckUpdates => self.config.plugins_check_updates = Some(on),
             Setting::Plugin(index) | Setting::PluginHeader(index) => {
                 return self.set_plugin(index, on);
             }
+            Setting::PluginOwnSettings(plugin) => return self.set_plugin_settings_own(plugin, on),
+            Setting::PluginFilePage(_, row) => return self.set_file_page_on(row, on),
             Setting::PluginValue(..) => {
                 return self.set_plugin_value(setting, winc_config::Json::Bool(on));
             }
@@ -377,6 +442,10 @@ impl App {
                 self.settings.integration = crate::shell_integration::read();
             }
             Setting::TerminalCursorBlinking => self.config.terminal_cursor_blinking = Some(on),
+            Setting::TerminalBoldIsBright => {
+                self.config.terminal_bold_is_bright = Some(on);
+                self.terminal_theme_changed();
+            }
             Setting::TerminalCopyOnSelect => self.config.terminal_copy_on_select = Some(on),
             Setting::TerminalConfirmClose => self.config.terminal_confirm_close = Some(on),
             Setting::TerminalRestoreSession => self.config.terminal_restore_session = Some(on),
@@ -416,21 +485,48 @@ impl App {
         }
         if matches!(
             setting,
-            Setting::Minimap | Setting::LineNumbers | Setting::StatusBar | Setting::Outline
+            Setting::Minimap
+                | Setting::MarkdownAutoSpacing
+                | Setting::LineNumbers
+                | Setting::StatusBar
+                | Setting::Outline
+                | Setting::OpenEditors
         ) {
             self.relayout();
         }
-        // 关掉大纲时焦点在大纲上的，交给文件树（大纲在辅助栏中时交给编辑区）。
-        if setting == Setting::Outline && !on && self.focus == Focus::Outline {
-            let docked = self.config.outline_position.unwrap_or_default();
-            let focus = if docked == winc_config::OutlinePosition::Sidebar {
-                Focus::Tree
-            } else {
-                Focus::Editor
-            };
-            self.set_focus(focus);
+        if setting == Setting::OpenEditors {
+            if on && self.open_editors_docked() {
+                self.show_open_editors_tab();
+            } else if !on {
+                self.panels.open_editors.in_panel = false;
+                if open_editors_was_shown {
+                    let dock = self.aux_tab_dock(crate::app::AuxTab::OpenEditors);
+                    self.after_aux_tab_closed(dock);
+                }
+            }
         }
-        if setting == Setting::DiffInline {
+        // 关掉大纲时清理辅助栏标签并把焦点移出大纲。
+        if setting == Setting::Outline {
+            if on && self.outline_docked() {
+                self.show_outline_tab();
+            } else if !on {
+                self.panels.outline.in_panel = false;
+                if outline_was_shown {
+                    let dock = self.aux_tab_dock(crate::app::AuxTab::Outline);
+                    self.after_aux_tab_closed(dock);
+                }
+                if self.focus == Focus::Outline {
+                    let docked = self.config.outline_position.unwrap_or_default();
+                    let focus = if docked == winc_config::OutlinePosition::Sidebar {
+                        Focus::Tree
+                    } else {
+                        Focus::Editor
+                    };
+                    self.set_focus(focus);
+                }
+            }
+        }
+        if matches!(setting, Setting::DiffInline | Setting::DiffAlign) {
             self.apply_diff_layout();
         }
         if setting == Setting::DiffCollapse {
@@ -482,12 +578,9 @@ impl App {
         }
         if matches!(
             setting,
-            Setting::PluginsModule | Setting::PluginCheckUpdates
+            Setting::PluginsModule | Setting::PluginCheckUpdates | Setting::TerminalModule
         ) {
             self.plugins_config_changed();
-        }
-        if setting == Setting::LspModule {
-            self.lsp_module_changed();
         }
         if setting == Setting::SystemTitleBar {
             self.sync_title_bar();
@@ -499,8 +592,6 @@ impl App {
                 self.stop_terminal();
             }
             self.reload_run_configs();
-        }
-        if matches!(setting, Setting::TerminalModule | Setting::DebugModule) {
             self.debug_module_changed();
         }
         if matches!(

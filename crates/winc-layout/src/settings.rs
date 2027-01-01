@@ -9,8 +9,10 @@ use winc_i18n::t;
 
 mod about;
 mod choices;
+mod config_links;
 mod controls;
 mod descriptions;
+mod fold;
 mod header;
 mod keys;
 mod listed;
@@ -21,17 +23,18 @@ mod parts;
 mod plugins;
 mod required;
 pub use plugins::{
-    CommunityAction, CommunityPluginRow, CommunityView, DETAIL_PAD_X, DETAIL_PAD_Y,
-    PLUGIN_SETTING_INDENT, PROVIDES_GAP, PluginInputsListed, PluginKeyLine, PluginKeysListed,
-    PluginPageRow, PluginRunsListed, PluginShownLine, PluginValueRow, ProvidesLine, ProvidesValue,
-    plugin_check_rect, plugin_detail_lines, plugin_header_menu_rect, plugin_row_menu_rect,
-    plugin_search_rect, provides_layout, shown_lines,
+    CommunityAction, CommunityPluginRow, CommunityView, DETAIL_PAD_X, DETAIL_PAD_Y, PROVIDES_GAP,
+    PluginFilePageLine, PluginInputsListed, PluginKeyLine, PluginKeysListed, PluginPageRow,
+    PluginRunsListed, PluginShownLine, PluginValueRow, ProvidesLine, ProvidesValue,
+    plugin_category_label, plugin_check_rect, plugin_detail_lines, plugin_header_menu_rect,
+    plugin_row_menu_rect, plugin_search_rect, provides_layout, shown_lines,
 };
 pub use plugins::{InstalledDetailTab, MarketDetailTab, PluginSplit, PluginTab};
 
 pub use about::*;
 pub use choices::*;
 pub use controls::*;
+pub use fold::*;
 pub use keys::*;
 pub use listed::*;
 pub use pages::*;
@@ -56,8 +59,6 @@ pub enum Setting {
     LightTheme,
     /// 深色外观时用的主题。
     DarkTheme,
-    /// 应用图标的款式（`appIcon`）。
-    AppIcon,
     /// 界面语言。
     #[default]
     Language,
@@ -71,12 +72,16 @@ pub enum Setting {
     EditorFontWeight,
     /// 编辑区和终端的连字（`editor.fontLigatures`）。
     EditorLigatures,
+    /// 编辑器字体特性（`editor.fontFeatures`）。
+    EditorFontFeatures,
     /// 代码注释使用斜体（`editor.italicComments`）。
     ItalicComments,
     /// 按住 Ctrl（macOS 为 ⌘）滚动滚轮时缩放（`editor.wheelZoom`）。
     WheelZoom,
     /// 在请求文件旁边的窗格里显示 HTTP 响应（`editor.httpResponseBeside`）。
     HttpResponseBeside,
+    /// 单击位置浮窗中的一项时在旁边的窗格打开（`editor.openPlacesBeside`）。
+    OpenPlacesBeside,
     /// Tab 宽度。
     TabWidth,
     /// 按 Tab 键时使用空格替代制表符（`editor.insertSpaces`）。
@@ -113,6 +118,8 @@ pub enum Setting {
     AutoPair(AutoPair),
     /// 粘滞滚动：滚动时在编辑区顶部钉住当前所在的函数、类和标题。
     StickyScroll,
+    /// 可以把最后一行滚到编辑区顶部（`editor.scrollBeyondLastLine`）。
+    ScrollBeyondLastLine,
     /// 编辑区光标的形状（`editor.cursorStyle`）。
     CursorStyle,
     /// 光标是否闪烁（`editor.cursorBlinking`）。
@@ -121,14 +128,26 @@ pub enum Setting {
     SmoothCaret,
     /// Vim 模式。
     VimMode,
+    /// Vim 模式改用 Helix 键位。
+    VimHelix,
     /// Vim 模式下无名寄存器与系统剪贴板的同步方式。
     VimClipboard,
     /// Vim 模式下 `/`、`?` 使用查找条。
     VimFindBar,
     /// Vim 模式下的相对行号。
     VimRelativeNumber,
-    /// Vim 模式下复制之后高亮被复制的范围。
+    /// Vim 模式下复制后高亮的时长（毫秒），0 表示关闭。
     VimYankHighlight,
+    /// 查找时忽略大小写（`vim.ignoreCase`）。
+    VimIgnoreCase,
+    /// 智能区分大小写（`vim.smartCase`）。
+    VimSmartCase,
+    /// 光标上下留白行数（`vim.scrollOff`）。
+    VimScrollOff,
+    /// 按键映射超时（`vim.timeoutLen`）。
+    VimTimeoutLen,
+    /// 映射前缀键（`vim.leader`）。
+    VimLeader,
     /// 「快捷键冲突」一组中的一行：`Ctrl` 与这个字符的组合交给 Vim 还是编辑器
     /// （`vim.handleKeys`）。
     VimKey(char),
@@ -156,16 +175,24 @@ pub enum Setting {
     WholeLines,
     /// 编辑区右侧的缩略图。
     Minimap,
+    /// 编辑区竖直滚动条的宽度（`editor.scrollbarWidth`）。
+    ScrollbarWidth,
     /// 在行号栏标出未保存的修改（`editor.markUnsavedChanges`）。
     UnsavedChanges,
     /// 大纲：当前文件的符号列表。
     Outline,
     /// 大纲的位置：侧栏文件视图的底部，或编辑区右侧（`editor.outlinePosition`）。
     OutlinePosition,
+    /// 已打开的编辑器：当前打开的所有标签页列表（`editor.openEditors`）。
+    OpenEditors,
+    /// 「已打开」的位置：侧栏文件视图底部，或辅助栏标签（`editor.openEditorsPosition`）。
+    OpenEditorsPosition,
     /// 显示行号。
     LineNumbers,
     /// 差异单栏显示。
     DiffInline,
+    /// 并排的差异中未更改的行左右始终在同一排（`editor.diffAlignUnchanged`）。
+    DiffAlign,
     /// 差异中折叠较长的未更改内容。
     DiffCollapse,
     /// 差异按缩进启发式切分纯新增/纯删除（`editor.diffIndentHeuristic`）。
@@ -174,6 +201,8 @@ pub enum Setting {
     RenderWhitespace,
     /// 按嵌套层级为括号对着色的彩虹括号（`editor.bracketPairColorization`）。
     BracketColorization,
+    /// 编辑区缩进参考线（`editor.indentGuides`）。
+    IndentGuides,
     /// 竖向括号对引导线（`editor.bracketPairGuides`）。
     BracketGuides,
     /// 横向括号对引导线（`editor.bracketPairGuidesHorizontal`）。
@@ -184,6 +213,10 @@ pub enum Setting {
     StatusBar,
     /// 编辑器的标签按文件名加宽，不截短文件名。
     FullTabNames,
+    /// 在标签栏最左侧显示后退和前进按钮（`editor.tabBarNavigation`）。
+    TabBarNavigation,
+    /// 在编辑器标签页上显示关闭按钮（`editor.tabActionCloseVisibility`）。
+    TabActionCloseVisibility,
     /// 双击编辑器的标签时关闭该标签（`editor.closeTabOnDoubleClick`）。
     CloseTabOnDoubleClick,
     /// 单击当前标签时重命名其文件（`editor.renameOnTabClick`）。
@@ -198,8 +231,10 @@ pub enum Setting {
     OpenFilesInNewWindow,
     /// 播放界面的过渡动画。
     Animations,
-    /// 鼠标滚轮平滑滚动（`editor.smoothScrolling`）。
+    /// 鼠标滚轮和 Windows 触控板平滑滚动（`editor.smoothScrolling`）。
     SmoothScrolling,
+    /// 鼠标滚轮每格滚动距离的倍数（`editor.mouseWheelScrollSensitivity`）。
+    MouseWheelSpeed,
     /// 窗口的背景图片（`ui.backgroundImage`）。
     BackgroundImage,
     /// 背景图片的显示方式（`ui.backgroundFit`）。
@@ -216,6 +251,8 @@ pub enum Setting {
     CopyRelativePathSeparator,
     /// 鼠标停在文件树的文件上时显示大小和修改时间（`tree.showDetails`）。
     TreeDetails,
+    /// 文件树在仓库根目录旁显示 Git 状态（`tree.showGitStatus`）。
+    TreeGitStatus,
     /// 滚动文件树时将上级目录固定在顶部（`tree.stickyScroll`）。
     TreeStickyScroll,
     /// 显示文件树的缩进参考线（`tree.showIndentGuides`）。
@@ -224,18 +261,28 @@ pub enum Setting {
     ExpandLongNames,
     /// 文件树、快速打开和全局搜索排除的条目（`files.exclude`）。
     FilesExclude,
+    /// 新建文件的默认编码与非 UTF-8 文件的首选解码编码（`files.encoding`）。
+    FilesEncoding,
+    /// 打开非 UTF-8 文件时按顺序尝试无损解码的候选编码列表（`files.fallbackEncodings`）。
+    FilesFallbackEncodings,
     /// 切换、打开文件时在文件树中定位该文件。
     AutoReveal,
     /// 在文件树中拖动移动文件或目录前确认（`tree.confirmDragAndDrop`）。
     ConfirmDragAndDrop,
+    /// 在文件树中移到废纸篓前确认（`tree.confirmDelete`）。
+    ConfirmDelete,
     /// 预览标签：在文件树中单击文件时在预览标签中打开。
     PreviewOnClick,
     /// Markdown 预览联网加载网址的图片。
     RemoteImages,
+    /// 打开或新建 Markdown 时的默认视图（`markdown.defaultView`）。
+    MarkdownDefaultView,
     /// Markdown 预览正文的最大宽度（`markdown.textWidth`）。
     TextWidth,
     /// Markdown 预览中比正文宽的表格限制在正文宽度以内（`markdown.fitTablesToTextWidth`）。
     MarkdownFitTables,
+    /// Markdown 源码中的中西文自动间距（`markdown.autoSpacing`）。
+    MarkdownAutoSpacing,
     /// 分栏模式下预览所在的一侧。
     SplitPreviewPosition,
     /// Markdown 预览正文的字体（`markdown.font`）。
@@ -296,6 +343,8 @@ pub enum Setting {
     SshProxyAutoStart,
     /// SSH 动态代理隧道连接/断开/重试按钮与状态显示。
     SshProxyToggle,
+    /// 是否发送轻量匿名统计（`telemetry.enabled`）。
+    Telemetry,
     /// 「关于」页的版本号，只读。
     Version,
     /// 「关于」页的更新状态和「检查更新」按钮。
@@ -332,6 +381,8 @@ pub enum Setting {
     FormatOnSave,
     /// 保存时修复问题。
     FixOnSave,
+    /// 保存时整理导入。
+    OrganizeImportsOnSave,
     /// 保存时跳过的语言。
     SkipOnSave,
     /// 某种语言（语言 id）的格式化命令。
@@ -346,8 +397,6 @@ pub enum Setting {
     LspInitializeTimeout,
     /// 某种语言（语言 id）的第几个语言服务器（从 0 起，0 为主服务器）的命令。
     LspCommand(&'static str, usize),
-    /// 语言服务器一组下面的「添加语言…」。
-    AddLspLanguage,
     /// 某种语言（语言 id）的修复命令。
     FixCommand(&'static str),
     /// 格式化工具一组下面的「添加语言…」。
@@ -410,8 +459,20 @@ pub enum Setting {
     TerminalApplicationPriority,
     /// 终端中用作 Meta 键的 ⌥（只在 macOS 上列出）。
     TerminalOptionAsMeta,
+    /// 终端字体特性（`terminal.fontFeatures`）。
+    TerminalFontFeatures,
+    /// 回滚缓冲行数（`terminal.scrollback`）。
+    TerminalScrollback,
+    /// 最低对比度（`terminal.minimumContrast`）。
+    TerminalMinimumContrast,
+    /// 粗体使用亮色（`terminal.boldIsBright`）。
+    TerminalBoldIsBright,
+    /// 外部终端（`terminal.external`）。
+    ExternalTerminal,
     /// Git 模块的开关。
     GitModule,
+    /// Git 工作树目录（`git.worktreeRoot`）。
+    GitWorktreeRoot,
     /// 发布、推送或同步分支前确认（`git.confirmPush`）。
     GitConfirmPush,
     /// 允许记住 HTTP(S) 密码（`git.rememberCredentials`）。
@@ -420,10 +481,12 @@ pub enum Setting {
     GitTrustAllRepositories,
     /// 已信任的单个 Git 仓库（`Listed::git_trusted_repos` 下标），右侧带「撤销」按钮。
     GitTrustedRepo(usize),
-    /// 清除全部已信任的 Git 仓库。
+    /// 撤销对所有 Git 仓库的信任。
     GitClearTrustedRepos,
     /// 光标所在行末尾的追溯提示（`git.inlineBlame`）。
     GitInlineBlame,
+    /// 行尾 Git Blame 悬浮卡片显示延迟（毫秒）。
+    GitInlineBlameHoverDelay,
     /// 提交视图中的提交历史（`git.commitHistory`）。
     GitCommitHistory,
     /// 提交视图中的增删行数（`git.lineCounts`）。
@@ -459,7 +522,7 @@ pub enum Setting {
     GitGenerateCommitMessage,
     /// 模型服务的地址（`ai.baseUrl`）；未设置时使用协议的官方地址。
     AiBaseUrl,
-    /// 模型服务的密钥（`ai.apiKey`）。
+    /// 模型服务的密钥，保存在系统凭据存储中；没有保存时使用配置文件中的 `ai.apiKey`。
     AiApiKey,
     /// 模型服务的接口协议（`ai.protocol`）。
     AiProtocol,
@@ -501,18 +564,26 @@ pub enum Setting {
     AgentClientOrder,
     /// 远程模块的开关。
     RemoteModule,
-    /// 语言服务器模块的开关（`lsp.enabled`）。
-    LspModule,
     /// 插件模块的开关。
     PluginsModule,
-    /// 调试模块的开关。
-    DebugModule,
-    /// 一个内置调试适配器在本机的命令（`debug.adapters` 中的一项）。
+    /// 语言服务器（`lsp.enabled`）。
+    LspEnabled,
+    /// 调试（`debug.enabled`）。
+    DebugEnabled,
+    /// 按语言选用调试适配器（`debug.languages` 中的一项）。
+    DebugLanguage(&'static str),
+    /// 为没有默认适配器的语言选择调试器。
+    AddDebugLanguage,
+    /// 添加本机的调试适配器及启动命令。
+    AddDebugAdapter,
+    /// 一个调试适配器在本机的命令（`debug.adapters` 中的一项）。
     DebugAdapter(&'static str),
     /// 选择安装来源。
     InstallPlugin,
     /// 插件列表的筛选框，供键盘导航定位。
     PluginSearch,
+    /// 插件列表顶部的分类筛选按钮。
+    PluginCategory,
     /// 插件列表顶部的可用更新数与「全部更新」按钮。
     PluginUpdateAll,
     /// 定期检查从 Git 安装的插件有无更新（`plugins.checkUpdates`）。
@@ -531,6 +602,8 @@ pub enum Setting {
     PluginResetAll(usize),
     /// 插件全局设置的生效范围。
     PluginGlobalScope,
+    /// 当前项目是否使用单独的插件设置。
+    PluginOwnSettings(usize),
     /// 插件记住值所属的项目。
     PluginProject,
     /// 插件设置页中的一条问题说明。
@@ -547,8 +620,10 @@ pub enum Setting {
     PluginLog(usize),
     /// 插件设置页「按钮与命令」一组中的一行：插件与行的序号。
     PluginShown(usize, usize),
-    /// 插件设置所在的插件、设置序号与类型。
-    PluginValue(usize, usize, winc_config::plugin::SettingType),
+    /// 插件设置页「打开文件」一组的一行：插件序号，行号。开关控制是否用这个页面打开匹配的文件。
+    PluginFilePage(usize, usize),
+    /// 插件设置所在的插件、设置序号、类型与这一行所在的页：插件页或语言服务器页。
+    PluginValue(usize, usize, winc_config::plugin::SettingType, SettingsPage),
     /// 插件记住的运行时输入为空时的提示行。
     PluginRememberedEmpty(usize),
     /// 插件记住的一条运行时输入（插件序号与列表序号）。
@@ -603,8 +678,14 @@ pub enum Setting {
     FileAssociations,
     /// 登记 Winc 并打开 Windows 的「默认应用」设置页（Windows）。
     DefaultApps,
-    /// 把配置文件导出为一个文件。
+    /// 打开全局配置文件（`config.json`）。
     OpenConfig,
+    /// 打开或新建当前项目的配置文件（`.winc/config.json`）。
+    OpenProjectConfig,
+    /// 搜索结果中指向全局配置文件的条目，参数为完整配置键。
+    ConfigKey(&'static str),
+    /// 搜索结果中指向项目配置文件的条目，参数为完整配置键。
+    ProjectConfigKey(&'static str),
     /// 导出设置。
     ExportSettings,
     /// 用导出的文件替换当前的配置。
@@ -620,15 +701,13 @@ pub enum Setting {
 }
 
 impl Setting {
-    /// 名称或说明中是否含有 `query`；`query` 须已去掉首尾空白并转为小写，比较时不区分大小写。
+    /// 名称、配置键或说明中是否含有 `query`；`query` 须已去掉首尾空白并转为小写，比较时不区分大小写。
     pub fn matches(self, query: &str) -> bool {
         let has = |text: &str| text.to_lowercase().contains(query);
-        // 语言服务器的一行同样按内置服务器的名称查找。
-        let server = match self {
-            Setting::LspCommand(id, _) => winc_lsp::servers_for(id).any(|server| has(server.name)),
-            _ => false,
-        };
-        server || has(self.label()) || self.description().is_some_and(|text| has(&text))
+        has(self.label())
+            || self.key().is_some_and(has)
+            || self.search_alias().is_some_and(has)
+            || self.description().is_some_and(|text| has(&text))
     }
 
     /// 返回搜索 `query` 时列出的设置项，顺序与搜索结果中从上到下的顺序相同（见
@@ -637,6 +716,14 @@ impl Setting {
         (search_sections(query, listed, modules).into_iter())
             .flat_map(|section| section.items)
             .collect()
+    }
+
+    /// 判断能否恢复默认值时检查全部分类，包括关闭的模块和收起后仍可搜索的子项。
+    pub fn for_reset(listed: &Listed) -> impl Iterator<Item = Setting> {
+        SettingsPage::ALL
+            .into_iter()
+            .flat_map(|page| page.all_sections(listed))
+            .flat_map(|section| section.items)
     }
 
     /// 返回列出的各页（见 [`SettingsPage::listed`]）的全部设置项，顺序为从第一页到最后一页、
@@ -667,19 +754,12 @@ pub struct SettingsView<'a> {
     pub query: &'a str,
     /// 随状态列出的行（格式化页的语言、Vim 的冲突键）。
     pub listed: &'a Listed,
-    /// 分类栏中「终端」一项的显示比例（0 到 1，开关终端模块时渐变，见
-    /// [`SettingsPage::listed`]）。
-    pub terminal: f32,
-    /// 分类栏中「Git」一项的显示比例，同 [`Self::terminal`]。
-    pub git: f32,
-    /// 分类栏中「远程」一项的显示比例，同 [`Self::terminal`]。
-    pub remote: f32,
-    /// 分类栏中「语言服务器」一项的显示比例，同 [`Self::terminal`]。
-    pub lsp: f32,
-    /// 同上，分类栏中的「调试」一项。
-    pub debug: f32,
-    /// 是否显示插件页。
-    pub plugins: bool,
+    /// 正在展开或收起的子项，搜索时不折叠。
+    pub fold: Option<SettingsFold<'a>>,
+    /// 各模块的实际启用状态，搜索结果与键盘导航同步切换。
+    pub modules: Modules,
+    /// 分类栏中各模块的显示比例（0 到 1）。正在收起的项仍占高度，但已不参与搜索。
+    pub nav_shares: Modules<f32>,
     /// 正在输入的设置项：输入格式化命令时换成更宽的输入框。
     pub editing: Option<Setting>,
     /// 分类列表的滚动量（像素）。
@@ -738,6 +818,8 @@ pub struct SettingsLayout {
     pub nav_scroll: f32,
     /// 分类列表的最大滚动量。
     pub nav_max_scroll: f32,
+    /// 各模块的实际启用状态。正在淡出的页仍绘制，但不再响应点击。
+    pub modules: Modules,
     /// 分类栏中的每一项及其位置。
     pub pages: Vec<(SettingsPage, Rect)>,
     /// 正在显示的页。
@@ -753,6 +835,10 @@ pub struct SettingsLayout {
     pub close: Rect,
     /// 标题下方可以滚动的区域。
     pub body: Rect,
+    /// 正文当前帧的滚动量，展开子项时与行高一起过渡。
+    pub scroll: f32,
+    /// 正在收放的区域与显示比例。区域之外的行正常绘制。
+    pub reveal: Option<(Rect, f32)>,
     /// 每组的底色区域。
     pub groups: Vec<Rect>,
     /// 组上方的标题：标题所在行的位置和标题文字。
@@ -799,12 +885,8 @@ impl SettingsLayout {
             page,
             query,
             listed,
-            terminal,
-            git,
-            remote,
-            lsp,
-            debug,
-            plugins,
+            modules,
+            nav_shares,
             editing,
             nav_scroll,
             scroll,
@@ -824,22 +906,14 @@ impl SettingsLayout {
         let nav = Rect::new(card.x, card.y, SETTINGS_NAV_W.min(card.w), card.h);
         let right = Rect::new(nav.right(), card.y, (card.w - nav.w).max(0.0), card.h);
         let (header, close, search_x) = header::parts(card, right, close_on_left, view);
-        // 「语言服务器」「Git」「终端」「调试」「远程」五项的高度按显示比例收放，下方各项随之滑动。
+        // 各模块对应分类的高度按显示比例收放，下方各项随之滑动。
         let nav::NavParts {
             search,
             list: nav_body,
             scroll: nav_scroll,
             max_scroll: nav_max_scroll,
             pages,
-        } = nav::NavParts::compute(nav, search_x, nav_top, nav_scroll, |page| match page {
-            SettingsPage::Terminal => terminal,
-            SettingsPage::Git => git,
-            SettingsPage::Remote => remote,
-            SettingsPage::LanguageServices => lsp,
-            SettingsPage::Debug => debug,
-            SettingsPage::Plugins => f32::from(u8::from(plugins)),
-            _ => 1.0,
-        });
+        } = nav::NavParts::compute(nav, search_x, nav_top, nav_scroll, nav_shares);
         let plugin_back = listed
             .plugin_page
             .filter(|_| page == SettingsPage::Plugins && !searching)
@@ -858,7 +932,9 @@ impl SettingsLayout {
             avail_w
         };
         let x = body.x + ((body.w - group_w) / 2.0).round();
-        let mut y = body.y - super::drawn_scroll(scroll);
+        // 布局与内容高度使用同一像素偏移，避免小数滚动量改变滚动上限。
+        let drawn = super::drawn_scroll(scroll);
+        let mut y = body.y - drawn;
         let mut groups = Vec::new();
         let mut headings = Vec::new();
         let mut separators = Vec::new();
@@ -890,6 +966,7 @@ impl SettingsLayout {
                     nav_body,
                     nav_scroll,
                     nav_max_scroll,
+                    modules,
                     pages,
                     page,
                     searching,
@@ -897,6 +974,8 @@ impl SettingsLayout {
                     plugin_back,
                     close,
                     body,
+                    scroll,
+                    reveal: None,
                     groups,
                     headings,
                     separators,
@@ -907,21 +986,13 @@ impl SettingsLayout {
                 };
             }
             plugin_split = Some(res.split);
-            y = body.y + plugins::PLUGIN_TAB_BAR_H + 14.0 - super::drawn_scroll(scroll);
+            y = body.y + plugins::PLUGIN_TAB_BAR_H + 14.0 - drawn;
         }
 
         let sections = if searching {
-            let modules = Modules {
-                git: git > 0.0,
-                terminal: terminal > 0.0,
-                remote: remote > 0.0,
-                lsp: lsp > 0.0,
-                debug: debug > 0.0,
-                plugins,
-            };
             search_sections(query, listed, modules)
         } else {
-            page.sections(listed)
+            page.sections_with_fold(listed, view.fold)
         };
         let mut placed = false;
         for section in sections {
@@ -961,8 +1032,15 @@ impl SettingsLayout {
                     let inner = group_w - SETTINGS_INSET * 2.0;
                     separators.push(Rect::new(x + SETTINGS_INSET, y, inner.max(0.0), 1.0));
                 }
+                // 子项缩进一级。量说明、绘制和命中测试都用缩进后的行，右侧控件仍与主项对齐。
+                let indent = if setting.inline_parent().is_some() {
+                    SETTINGS_INSET.min(group_w)
+                } else {
+                    0.0
+                };
+                let row = Rect::new(x + indent, y, group_w - indent, 0.0);
                 let editing = editing == Some(setting);
-                let place = (Rect::new(x, y, group_w, 0.0), editing, described);
+                let place = (row, editing, described);
                 let h = listed
                     .plugin_row_height(setting, place, searching, measure)
                     .unwrap_or_else(|| {
@@ -970,7 +1048,7 @@ impl SettingsLayout {
                             measure(text, SettingsText::Description)
                         })
                     });
-                let row = Rect::new(x, y, group_w, h);
+                let row = Rect { h, ..row };
                 let control = control_rect(setting, row, editing);
                 rows.push(SettingRow {
                     setting,
@@ -1006,13 +1084,14 @@ impl SettingsLayout {
             line
         });
 
-        SettingsLayout {
+        let mut layout = SettingsLayout {
             card,
             nav,
             search,
             nav_body,
             nav_scroll,
             nav_max_scroll,
+            modules,
             pages,
             page,
             searching,
@@ -1020,14 +1099,20 @@ impl SettingsLayout {
             plugin_back,
             close,
             body,
+            scroll,
+            reveal: None,
             groups,
             headings,
             separators,
             rows,
             plugin_split,
             footer,
-            content_h: y + scroll - body.y + SETTINGS_BOTTOM,
+            content_h: y + drawn - body.y + SETTINGS_BOTTOM,
+        };
+        if !searching && let Some(fold) = view.fold {
+            layout.fold_rows(fold);
         }
+        layout
     }
 
     /// 返回 `setting` 所在的行；没有时返回 `None`。

@@ -13,15 +13,18 @@ use positions::*;
 use std::ops::Range;
 
 use memchr::memmem::Finder;
-use winc_core::edit::{Change, EditKind, Transaction, selected_lines, shift_selection};
+use winc_core::edit::{
+    self, BracketMemo, Change, EditKind, Transaction, selected_lines, shift_selection,
+};
 use winc_core::selection::merge;
 use winc_core::{Lines, Selection, movement};
 use winc_i18n::t;
 
 use crate::Document;
 use crate::document::content::Content;
-use crate::editing::command::Command;
-use crate::editing::folding::Tracked;
+use crate::document::measure;
+use crate::editing::command::{Command, STATE_SCAN};
+use crate::editing::folding::settle;
 use crate::editing::search::MAX_MATCHES;
 
 /// 主选区以外的其余选区（多光标）。
@@ -404,7 +407,8 @@ impl Document {
 
     /// `⌥` 单击：在位置 `pos`（`char` 偏移）处添加一个光标，成为主选区；`pos` 落在已有的某个
     /// 选区上（含两端）且不止一个选区时，改为移除该选区。
-    pub fn toggle_cursor(&mut self, pos: usize) {
+    /// 返回光标数量是否增加，供拖选判断能否继续扩展新增的选区。
+    pub fn toggle_cursor(&mut self, pos: usize) -> bool {
         let pos = pos.min(self.text.end_pos());
         self.record_cursors();
         let (mut all, primary) = self.selections();
@@ -420,9 +424,19 @@ impl Document {
                 let primary = primary.min(all.len() - 1);
                 self.set_selections(all, primary);
             }
-            return;
+            return false;
         }
+        let before = all.len();
         all.push(Selection::point(pos));
+        self.set_selections(all, before);
+        self.extra_selections().len() == before
+    }
+
+    /// `⌥` 双击、三击：添加选区 `selection` 并设为主选区，与它重叠的选区（包括第一次单击添加的
+    /// 光标）并入其中。
+    pub fn add_selection(&mut self, selection: Selection) {
+        let (mut all, _) = self.selections();
+        all.push(selection);
         let last = all.len() - 1;
         self.set_selections(all, last);
     }
@@ -487,6 +501,9 @@ impl Document {
         if self.selection.is_empty() {
             return Ok(self.select_word_at_cursors());
         }
+        if self.is_large() {
+            return Err(t!("editor-large-no-multi-cursor"));
+        }
         let needle = self
             .text
             .substring(self.selection.from(), self.selection.to());
@@ -533,6 +550,9 @@ impl Document {
     ///
     /// 大文件（文本不在内存中）不支持，返回说明原因的文字。
     pub fn select_all_occurrences(&mut self) -> Result<usize, &'static str> {
+        if self.is_large() {
+            return Err(t!("editor-large-no-multi-cursor"));
+        }
         let (needle, whole_word, around) = if self.selection.is_empty() {
             let Some((a, b)) = self.word_around(self.selection.head) else {
                 return Ok(0);
@@ -642,8 +662,21 @@ impl Document {
         tab_width: usize,
         auto_pairs: winc_config::AutoPairs,
     ) {
+        self.execute_each_with(command, page_lines, tab_width, auto_pairs, true);
+    }
+
+    /// 同 [`Self::execute_each`]；`record_extra` 为假时不在撤销事务中记录其余选区（联动编辑
+    /// 撤销后不残留多光标）。
+    pub(super) fn execute_each_with(
+        &mut self,
+        command: Command,
+        page_lines: usize,
+        tab_width: usize,
+        auto_pairs: winc_config::AutoPairs,
+        record_extra: bool,
+    ) {
         if command.is_edit() {
-            self.edit_each(command, tab_width, auto_pairs);
+            self.edit_each(command, tab_width, auto_pairs, record_extra);
             return;
         }
 
@@ -653,15 +686,66 @@ impl Document {
         let goals = self.goals(primary);
         let mut moved = Vec::with_capacity(all.len());
         let mut moved_goals = Vec::with_capacity(all.len());
-        for (selection, goal) in all.into_iter().zip(goals) {
+        // 沿移动方向逐个处理：按段落移动时，下一个光标可能停在上一个光标停下的位置。
+        let upward = matches!(command, Command::ParagraphUp { .. });
+        let mut each: Vec<_> = all.into_iter().zip(goals).collect();
+        if upward {
+            each.reverse();
+        }
+        let mut crossed = None;
+        for (selection, goal) in each {
             self.selection = selection;
             self.goal_cell = goal;
-            self.execute_one(command.clone(), page_lines, tab_width, auto_pairs);
+            if !self.follow_paragraph(&command, &crossed) {
+                self.execute_one(command.clone(), page_lines, tab_width, auto_pairs);
+                crossed = self.crossed_lines(&command, selection.head);
+            }
             moved.push(self.selection);
             moved_goals.push(self.goal_cell);
         }
+        if upward {
+            moved.reverse();
+            moved_goals.reverse();
+        }
         self.grown.clear();
         self.set_selections_with_goals(moved, moved_goals, primary);
+    }
+
+    /// 按段落移动的命令 `command` 把光标从 `before` 移到当前位置后，返回越过的各行（含出发行，不含
+    /// 停下的行）和停下的位置，其他命令返回 `None`。
+    ///
+    /// 移动方向上文档的最后一行不显示时也返回 `None`：停下的位置与出发位置有关。
+    fn crossed_lines(&self, command: &Command, before: usize) -> Option<(Range<usize>, usize)> {
+        let head = self.selection.head;
+        let (from, to) = (self.text.line_of(before), self.text.line_of(head));
+        let (lines, edge) = match command {
+            Command::ParagraphDown { .. } => (from..to, self.text.line_count().saturating_sub(1)),
+            Command::ParagraphUp { .. } => (to + 1..from + 1, 0),
+            _ => return None,
+        };
+        (!self.folds.is_hidden(edge)).then_some((lines, head))
+    }
+
+    /// 当前光标在 `crossed`（见 [`Self::crossed_lines`]）的行中时，把它移到同一个停下的位置并返回
+    /// `true`：从这些行出发遇到的是同一个段落边界。
+    fn follow_paragraph(
+        &mut self,
+        command: &Command,
+        crossed: &Option<(Range<usize>, usize)>,
+    ) -> bool {
+        let (Command::ParagraphUp { extend } | Command::ParagraphDown { extend }) = *command else {
+            return false;
+        };
+        let line = self.text.line_of(self.selection.head);
+        let Some((_, head)) = crossed.as_ref().filter(|(lines, _)| lines.contains(&line)) else {
+            return false;
+        };
+        if self.folds.is_hidden(line) {
+            return false;
+        }
+        self.selection = self.selection.moved_to(*head, extend);
+        self.goal_cell = None;
+        true
     }
 
     /// 在每个选区（或每组行）上执行编辑命令 `command`，全部修改合成一个撤销单元。
@@ -670,6 +754,7 @@ impl Document {
         command: Command,
         tab_width: usize,
         auto_pairs: winc_config::AutoPairs,
+        record_extra: bool,
     ) {
         self.keep_provisional_for_command();
         let (all, primary) = self.selections();
@@ -680,19 +765,33 @@ impl Document {
             command => command,
         };
         let units = self.units(&all, primary, scope, &command);
-        let pieces = self.pieces(&command, all.len());
+        let pieces = if record_extra {
+            self.pieces(&command, all.len())
+        } else {
+            None
+        };
 
         let before = all[primary];
         let extra_before: Vec<Selection> = others(&all, primary);
         // 从后往前处理，前面的选区通常不受后面修改的影响；向上移动行时反过来，否则前一组
         // 移上去时会换到已经处理过的那一组上。
         let upward = matches!(command, Command::MoveLines { down: false });
-        // 各选区的当前位置：每应用一处修改，其余选区都随之移动。
-        let mut current = Positions::new(all, upward);
         let mut changes = Vec::new();
         let mut typing = true;
         let mut first = usize::MAX;
+        // 改动之前的文本，与文档共用节点。
+        let old = self.text.rope().cloned();
+        let brackets = BracketMemo::default();
+        let mut scan = STATE_SCAN;
+        if all.len() > 1 && command.uses_comment_scope() {
+            let lines: Vec<usize> = (all.iter())
+                .map(|sel| self.text.line_of(sel.from()))
+                .collect();
+            scan = (self.highlighter).prepare_comment_scopes(&self.text, &lines, scan);
+        }
 
+        // 各选区的当前位置：每应用一处修改，其余选区都随之移动。
+        let mut current = Positions::new(all, upward);
         let order: Vec<&Unit> = if upward {
             units.iter().collect()
         } else {
@@ -701,11 +800,12 @@ impl Document {
         for unit in order {
             let members = unit.members.clone();
             let selections = &current.selections;
-            self.selection = if members.len() == 1 {
-                selections[members.start]
-            } else {
-                self.line_span(selections[members.clone()].iter().copied())
-            };
+            // 合并行时同一行的几个光标等同于一个光标。
+            let joined = matches!(command, Command::JoinLines)
+                && selections[members.clone()].iter().all(Selection::is_empty);
+            let group = (members.len() > 1 && !joined)
+                .then(|| self.line_span(&selections[members.clone()]));
+            self.selection = group.map_or(selections[members.start], |(span, _)| span);
             let piece;
             let command = match &pieces {
                 Some(pieces) => {
@@ -718,27 +818,37 @@ impl Document {
                 }
                 None => &command,
             };
-            let Some(transaction) = self.transaction(command, tab_width, auto_pairs) else {
+            // 独立光标可以落在文件末尾的空行上，合并后的选区却无法表示选中了这行。
+            let transaction = match (command, group) {
+                (Command::MoveLines { down }, Some((span, lines))) => {
+                    edit::move_line_block(&self.text, span, lines, *down)
+                }
+                (Command::CopyLines { down }, Some((span, lines))) => Some(edit::copy_line_block(
+                    &self.text,
+                    span,
+                    lines,
+                    *down,
+                    self.line_ending.as_str(),
+                )),
+                _ => self.transaction(command, tab_width, auto_pairs, Some((&brackets, scan))),
+            };
+            let Some(transaction) = transaction else {
                 continue;
             };
-            transaction.apply(&mut Tracked {
-                text: &mut self.text,
-                folds: &mut self.folds,
-                bookmarks: &mut self.bookmarks,
-                whole: &mut self.whole,
-                marks: &mut self.marks,
-                parked: &mut self.parked,
-                lsp: &mut self.lsp,
-                inlays: &mut self.inlays,
-                run: &mut self.run,
-                snippet: &mut self.snippet_edits,
-            });
+            transaction.apply(&mut self.tracked(transaction.kind, true).0);
             typing &= transaction.kind == EditKind::Typing;
             first = first.min(transaction.first_offset());
 
             current.apply(members, command, &transaction);
             changes.extend(transaction.changes);
         }
+        settle(
+            &self.text,
+            &mut self.folds,
+            &self.whole,
+            &mut self.parked,
+            &mut self.inlays,
+        );
 
         // 只移动了光标而没有改动文本的修改（例如跳过已有的右括号）不记入撤销栈。
         changes.retain(|c| c.removed != c.inserted);
@@ -758,16 +868,19 @@ impl Document {
             changes,
             before,
             merged[primary],
-            if typing {
-                EditKind::Typing
-            } else {
-                EditKind::Other
+            match command {
+                Command::CopyLines { down } => EditKind::CopyLines { down },
+                _ if typing => EditKind::Typing,
+                _ => EditKind::Other,
             },
         );
-        transaction.extra_before = extra_before;
-        transaction.extra_after = others(&merged, primary);
+        if record_extra {
+            transaction.extra_before = extra_before;
+            transaction.extra_after = others(&merged, primary);
+        }
+        let measured = old.and_then(|old| measure(&old, &transaction.changes, false));
         self.history.push(transaction);
-        self.after_change(first);
+        self.changed(first, measured);
         self.set_selections(merged, primary);
     }
 
@@ -782,6 +895,63 @@ impl Document {
         let index = all.partition_point(|s| s.from() < primary.from());
         all.insert(index, primary);
         self.set_selections(all, index);
+    }
+
+    /// 返回在全部选区上执行 [`Command::Duplicate`] 的事务：选中的文字重复在选区之后，光标所在的
+    /// 行重复在下方（相同或相邻的行并成一块），选区落在副本上。副本都取自修改之前的文本。
+    pub(crate) fn duplicate(&self) -> Transaction {
+        let (all, primary) = self.selections();
+        // 每份副本的插入位置、文字和落在其上的选区的下标。
+        let mut copies: Vec<(usize, String, Vec<usize>)> = Vec::new();
+        // 光标所在的行并成的各块：起止行号（含两端）和其中光标的下标。
+        let mut blocks: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+        for (i, selection) in all.iter().enumerate() {
+            if !selection.is_empty() {
+                let (from, to) = (selection.from(), selection.to());
+                copies.push((to, self.text.substring(from, to), vec![i]));
+                continue;
+            }
+            let line = self.text.line_of(selection.head);
+            match blocks.last_mut() {
+                Some((_, last, members)) if line <= *last + 1 => {
+                    *last = line;
+                    members.push(i);
+                }
+                _ => blocks.push((line, line, vec![i])),
+            }
+        }
+        for (first, last, members) in blocks {
+            let end = self.text.line_end(last);
+            let block = self.text.substring(self.text.line_start(first), end);
+            copies.push((
+                end,
+                format!("{}{block}", self.line_ending.as_str()),
+                members,
+            ));
+        }
+        // 稳定排序：选区末尾正好在行尾时，选区的副本在前，整行的副本在后。
+        copies.sort_by_key(|&(at, ..)| at);
+
+        let mut after = all.clone();
+        let mut changes = Vec::with_capacity(copies.len());
+        let mut shift = 0;
+        for (at, inserted, members) in copies {
+            let start = at + shift;
+            shift += inserted.chars().count();
+            for i in members {
+                after[i] = Selection::new(all[i].from() + shift, all[i].to() + shift);
+            }
+            changes.push(Change {
+                start,
+                removed: String::new(),
+                inserted,
+            });
+        }
+        let (after, main) = merge(after, primary);
+        let mut transaction = Transaction::new(changes, all[primary], after[main], EditKind::Other);
+        transaction.extra_before = others(&all, primary);
+        transaction.extra_after = others(&after, main);
+        transaction
     }
 
     /// 返回把编辑命令 `command` 分给各选区执行的单位，按位置排序。
@@ -839,15 +1009,21 @@ impl Document {
         (pieces.len() == count && count > 1).then_some(pieces)
     }
 
-    /// 返回覆盖 `selections` 所在各行的选区：从第一行行首到最后一行行尾。
-    ///
-    /// 不能直接从最前一处选到最后一处：最后一个光标在行首时，按行操作会把那一行当作没选中。
-    fn line_span(&self, selections: impl Iterator<Item = Selection>) -> Selection {
-        let (first, last) = selections.fold((usize::MAX, 0), |(a, b), s| {
-            let (first, last) = selected_lines(&self.text, s);
-            (a.min(first), b.max(last))
-        });
-        Selection::new(self.text.line_start(first), self.text.line_end(last))
+    /// 组内选区已按位置排序且互不重叠。整行选区的终点保留到下一行行首，
+    /// 使换行长度变化后仍能从事务取得新边界。空行也要选到下一行才算选中。
+    fn line_span(&self, selections: &[Selection]) -> (Selection, (usize, usize)) {
+        let first = self.text.line_of(selections[0].from());
+        let tail = selections[selections.len() - 1];
+        let (_, last) = selected_lines(&self.text, tail);
+        let end = if self.text.line_len(last) == 0 {
+            self.text.line_span(last).end
+        } else {
+            self.text.line_end(last).max(tail.to())
+        };
+        (
+            Selection::new(self.text.line_start(first), end),
+            (first, last),
+        )
     }
 
     /// 返回各选区连续上下移动时保持的显示列，与 [`Self::selections`] 返回的全部选区一一
@@ -887,7 +1063,8 @@ impl Document {
     /// 不在词上时返回 `None`。
     fn word_around(&self, pos: usize) -> Option<(usize, usize)> {
         let (a, b) = movement::word_at(&self.text, pos);
-        let word = a < b && self.text.substring(a, b).chars().all(is_word_char);
+        let part = |c| is_word_char(c) || movement::is_attached(c);
+        let word = a < b && self.text.substring(a, b).chars().all(part);
         word.then_some((a, b))
     }
 
@@ -930,9 +1107,11 @@ impl Document {
         each_byte_match(rope, needle.as_bytes(), rope.char_to_byte(from), |at| {
             let start = rope.byte_to_char(at);
             if whole_word {
-                let before = start.checked_sub(1).and_then(|c| rope.get_char(c));
+                let before = (rope.chars_at(start).reversed()).find(|&c| !movement::is_attached(c));
                 let after = rope.get_char(start + len);
-                if before.is_some_and(is_word_char) || after.is_some_and(is_word_char) {
+                if before.is_some_and(is_word_char)
+                    || after.is_some_and(|c| is_word_char(c) || movement::is_attached(c))
+                {
                     return true;
                 }
             }

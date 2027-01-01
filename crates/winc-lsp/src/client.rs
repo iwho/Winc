@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 use ropey::Rope;
 
+pub use files::{RemoteChange, RemoteFiles, RemoteReport, RemoteWatch};
+
 use crate::transport::{Launch, Setup};
 use crate::{
     Capabilities, Change, Completion, CompletionItem, CompletionTrigger, Diagnostics, Hover,
@@ -30,10 +32,6 @@ const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
 ///
 /// 服务器可在此期间结束工作并退出。时限到达后终止进程，避免关闭应用时长时间保留失去响应的服务器。
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 3_000 });
-/// 每台服务器保留的标准错误上限（64 KiB）。
-///
-/// 保留最近的输出供排查启动和运行问题。持续输出时移除最早的字节，使日志内存不随运行时间增长。
-const LOG_BYTES: usize = 64 << 10;
 
 /// 客户端为协议请求分配的标识。
 pub type RequestId = i32;
@@ -74,6 +72,13 @@ pub enum Request {
     Resolve(Box<CompletionItem>),
     /// 其他交互查询。
     Interactive(crate::InteractiveRequest),
+    /// 任意方法的请求，参数原样写入。
+    Raw {
+        /// 协议方法名。
+        method: String,
+        /// 请求参数的 JSON 原文。
+        params: String,
+    },
 }
 
 /// 文档请求的结果。
@@ -93,6 +98,8 @@ pub enum Response {
     Resolved(Box<CompletionItem>),
     /// 其他交互查询的结果。
     Interactive(crate::InteractiveResponse),
+    /// 任意方法请求的 `result` 的 JSON 原文。
+    Raw(Box<str>),
 }
 
 /// 请求未成功完成的原因。
@@ -311,6 +318,7 @@ impl Client {
             deadline,
             kind: request.kind(),
             sent: false,
+            cancel_requested: false,
         };
         let mut state = lock(&self.shared.state);
         if state.stopping || state.finished {
@@ -336,17 +344,34 @@ impl Client {
 
     /// 取消请求并丢弃之后到达的响应。已取出的响应由调用方按标识判断是否仍可使用。
     pub fn cancel(&self, id: RequestId) {
+        self.cancel_request(id, false);
+    }
+
+    /// 尝试取消命令，已发送时仍等待服务器确认结束或请求超时。只有请求尚未发送并已撤回时
+    /// 返回 false；已经进入事件队列的响应也仍需处理。
+    #[must_use]
+    pub fn cancel_with_response(&self, id: RequestId) -> bool {
+        self.cancel_request(id, true)
+    }
+
+    fn cancel_request(&self, id: RequestId, wait: bool) -> bool {
         let mut state = lock(&self.shared.state);
-        if let Some(pending) = state.pending.remove(&id) {
-            let empty = state.pending.is_empty();
-            drop(state);
-            if empty {
+        let Some(pending) = state.pending.get_mut(&id) else {
+            return wait;
+        };
+        let keep = wait && pending.sent;
+        let cancel = pending.request_cancel();
+        if !keep {
+            state.pending.remove(&id);
+            if state.pending.is_empty() {
                 self.shared.notify.notify_one();
             }
-            if pending.sent {
-                let _ = self.send.send(Input::Cancel(id));
-            }
         }
+        drop(state);
+        if cancel {
+            let _ = self.send.send(Input::Cancel(id));
+        }
+        keep
     }
 
     /// 向服务器报告工作区修改的处理结果。
@@ -419,6 +444,8 @@ enum ResponseKind {
     Resolved,
     /// 其他交互查询的响应。
     Interactive(crate::protocol::InteractiveKind),
+    /// 保留结果原文的响应。
+    Raw,
 }
 
 impl Request {
@@ -432,6 +459,7 @@ impl Request {
             Self::Completion { .. } => ResponseKind::Completion,
             Self::Resolve(_) => ResponseKind::Resolved,
             Self::Interactive(request) => ResponseKind::Interactive(request.kind()),
+            Self::Raw { .. } => ResponseKind::Raw,
         }
     }
 }
@@ -448,9 +476,16 @@ struct Pending {
     kind: ResponseKind,
     /// 写入线程是否已取出请求准备发送。
     sent: bool,
+    /// 已向服务器请求取消，但仍在等待命令结束。
+    cancel_requested: bool,
 }
 
 impl Pending {
+    /// 只为已送达写入线程的请求发送一次取消通知。
+    fn request_cancel(&mut self) -> bool {
+        self.sent && !std::mem::replace(&mut self.cancel_requested, true)
+    }
+
     /// 将请求的文档和版本信息与结果一并交给应用。
     fn response(self, id: RequestId, result: Result<Response, RequestError>) -> Event {
         Event::Response {
@@ -573,8 +608,8 @@ impl Shared {
             .pending
             .extract_if(|_, p| p.deadline <= now)
             .collect();
-        for (id, pending) in expired {
-            if pending.sent {
+        for (id, mut pending) in expired {
+            if pending.request_cancel() {
                 let _ = send.send(Input::Cancel(id));
             }
             self.push(pending.response(id, Err(RequestError::Timeout)));
@@ -663,7 +698,7 @@ fn show_reply(id: &crate::ServerRequestId, success: bool) -> String {
 }
 
 /// 取得互斥锁。锁中毒时仍取出受保护的状态，以便继续清理。
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

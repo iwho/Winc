@@ -6,12 +6,13 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::TokenKind;
-use crate::definition::KINDS;
+use crate::scope::{of_category, to_flags};
 
 #[derive(Default)]
 struct Context {
     source: usize,
-    spans: VecDeque<(Range<usize>, TokenKind)>,
+    /// 自定义规则给出的范围及其类别编号。
+    spans: VecDeque<(Range<usize>, u8)>,
     quoted: Option<bool>,
     registry: Option<Arc<limn::Registry>>,
     depth: usize,
@@ -66,7 +67,7 @@ pub(super) fn descend(scan: impl FnOnce() -> bool) -> Option<bool> {
 pub(super) fn emit(
     source: &str,
     span: Range<usize>,
-    kind: TokenKind,
+    category: u8,
     emitter: &mut limn::Emitter<'_>,
 ) {
     CONTEXT.with_borrow_mut(|context| {
@@ -75,21 +76,17 @@ pub(super) fn emit(
             if let Some(offset) = base.checked_sub(context.source) {
                 context
                     .spans
-                    .push_back((offset + span.start..offset + span.end, kind));
+                    .push_back((offset + span.start..offset + span.end, category));
             }
         }
     });
-    let color = KINDS
-        .iter()
-        .position(|entry| entry.1 == Some(kind))
-        .unwrap_or(0);
-    emitter.emit(span.start, span.end, super::scanner::limn_kind(color as u8));
+    emitter.emit(span.start, span.end, super::scanner::limn_kind(category));
 }
 
 pub(super) fn read(
     span: Range<usize>,
     tint: Option<TokenKind>,
-    mut emit: impl FnMut(Range<usize>, Option<TokenKind>) -> bool,
+    mut emit: impl FnMut(Range<usize>, Option<TokenKind>, u8) -> bool,
 ) -> bool {
     let mut start = span.start;
     loop {
@@ -107,14 +104,15 @@ pub(super) fn read(
                 .filter(|(range, _)| range.start < span.end)
                 .cloned()
         });
-        let Some((range, kind)) = custom else {
-            return start == span.end || emit(start..span.end, tint);
+        let Some((range, category)) = custom else {
+            return start == span.end || emit(start..span.end, tint, 0);
         };
-        if start < range.start && !emit(start..range.start, tint) {
+        if start < range.start && !emit(start..range.start, tint, 0) {
             return false;
         }
         let end = range.end.min(span.end);
-        if !emit(start.max(range.start)..end, Some(kind)) {
+        let (kind, scope) = of_category(category);
+        if !emit(start.max(range.start)..end, kind, to_flags(scope)) {
             return false;
         }
         start = end;

@@ -66,7 +66,7 @@ pub(super) fn live_raw(app: &App, parsed: &Markdown, live: Option<&LiveLeaf>) ->
 
 /// 块中是否有开合状态（`<details>` 折叠块、mermaid 图）：这样的块按内容相同的块中的序号区分
 /// 开合状态（见 `Cx::repeat`）。
-pub(super) fn has_toggles(block: &Block) -> bool {
+pub(crate) fn has_toggles(block: &Block) -> bool {
     match block {
         Block::Details { .. } => true,
         Block::Code { lang, .. } => lang == "mermaid",
@@ -107,7 +107,7 @@ pub(super) fn with_cx<R>(
         let confined = || crate::app::plugins::confined_path(root.as_deref()?, url);
         found.or_else(confined)
     };
-    let token = |kind| p.token(kind);
+    let token = |kind, scope| p.token(kind, scope);
     let markdown = &mut app.preview.markdown;
     let mut cx = Cx {
         frame,
@@ -190,6 +190,7 @@ pub(super) fn lay_block(
         out = Out::default();
         cx.text.clear();
         cx.chars = 0;
+        cx.toggles.clear();
         flow = cx.raw_with_preview(block, 0.0, 0.0, width, env, &mut out);
     }
     cx.raw = None;

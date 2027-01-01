@@ -28,11 +28,22 @@ fn a_project_file_opens_its_folders_and_records_changes() {
     let docs = canonical(sample_folder("project-docs"));
     let extra = canonical(sample_folder("project-extra"));
     let file = main.join("team.winc-project");
-    let text = "{\n    // 团队项目\n    \"folders\": [\n        { \"path\": \".\" },\n        { \"path\": \"../project-docs\", \"name\": \"文档\" }\n    ],\n    \"settings\": {}\n}\n";
+    // 重复的主目录在窗口中只显示一次，载入项目时不能改写文件。
+    let text = r#"{
+    // 团队项目
+    "folders": [
+        { "path": "." },
+        { "path": "." },
+        { "path": "../project-docs", "name": "文档" }
+    ],
+    "settings": {}
+}
+"#;
     std::fs::write(&file, text).unwrap();
 
-    let mut app = blank_app(false);
+    let mut app = app_with(&main, false);
     app.open_from_outside(&file);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
     assert_eq!(app.editor.root(), Some(main.as_path()));
     assert_eq!(app.extra_folders(), std::slice::from_ref(&docs));
     let workspace = app.editor.workspace.as_ref().unwrap();
@@ -147,6 +158,30 @@ fn foreign_project_files_open_read_only() {
     let saved = winc_config::read_project(&main.join("team.winc-project")).unwrap();
     assert_eq!(saved.len(), 3);
     for dir in [&main, &docs, &extra] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// 项目文件列出的目录不可用时，打开项目和增减其他目录都不把它从文件中删除。
+#[test]
+fn unavailable_folders_stay_in_the_project_file() {
+    let main = canonical(sample_folder("project-kept-main"));
+    let extra = canonical(sample_folder("project-kept-extra"));
+    let file = main.join("team.winc-project");
+    let gone = "{ \"path\": \"../project-kept-gone\", \"name\": \"web\" }";
+    let text = format!("{{\n    \"folders\": [{{ \"path\": \".\" }}, {gone}]\n}}\n");
+    std::fs::write(&file, &text).unwrap();
+
+    let mut app = blank_app(false);
+    app.open_path(&main);
+    app.open_from_outside(&file);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+
+    app.add_folder(&extra);
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(saved.contains(gone), "{saved}");
+    assert!(saved.contains("project-kept-extra"), "{saved}");
+    for dir in [&main, &extra] {
         let _ = std::fs::remove_dir_all(dir);
     }
 }

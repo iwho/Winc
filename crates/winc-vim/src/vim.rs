@@ -8,6 +8,7 @@ mod block;
 mod edit;
 mod ex;
 mod global;
+mod helix;
 mod insert;
 mod macros;
 mod map;
@@ -22,12 +23,13 @@ mod substitute;
 mod surround;
 mod view;
 
+pub use helix::{Filter, helix_app_commands, helix_defines};
 pub use map::{Mapped, Mapping};
 pub(crate) use options::option_names;
 pub use options::{Options, option_list};
 pub use search::Prompt;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use winc_core::{Change, Lines, Selection, movement};
 
@@ -109,17 +111,18 @@ pub struct Shared {
     last_find: Option<Find>,
     /// 上一次修改。
     repeat: Option<Repeat>,
+    /// Helix 键位的上一次插入：进入的命令与输入。
+    helix_insert: Option<(helix::How, Vec<Input>)>,
     /// 上一次查找。
     search: Option<search::Searched>,
     /// 查找历史，从旧到新排列。
     history: Vec<String>,
     /// 多个光标逐个执行命令期间，各光标写入寄存器的内容暂存于此，结束时合成一份。
     capture: Option<Vec<(Content, Source)>>,
+    /// 最近一次执行的命令按整行作用时的首末行，多个光标逐个执行时据此使同一行只执行一次。
+    by_line: Option<(usize, usize)>,
     /// 多个光标逐个粘贴期间，当前光标读到的寄存器内容。
     piece: Option<Content>,
-    /// 最近一次由多个光标写入寄存器的各段文本；寄存器的内容仍是这些文本时，同样个数的光标
-    /// 粘贴时逐个对应。
-    pieces: Option<Vec<String>>,
     /// `:set` 可以修改的选项。
     pub options: Options,
     /// 命令行的历史，从旧到新排列。
@@ -130,6 +133,9 @@ pub struct Shared {
     substitute: Option<substitute::Substitution>,
     /// 上一次回放的寄存器名。
     last_macro: Option<char>,
+    /// 含有不经过映射的按键的宏，以寄存器名为键：存入时寄存器中的文本，以及各按键是否经过用户的
+    /// 映射。寄存器的文本不再相同时不使用。
+    unmapped: BTreeMap<char, (String, Vec<(Key, bool)>)>,
     /// 用户的映射。
     mappings: Vec<Mapping>,
     /// 最近一次按键中是否有命令失败；回放按键时据此中止。
@@ -151,8 +157,8 @@ pub struct Vim {
     insert: Option<insert::Session>,
     /// 进行中的插入是否持有一个未结束的撤销分组。
     insert_group: bool,
-    /// 上一次可视模式的选区，供 `gv` 恢复。
-    last_visual: Option<Visual>,
+    /// 上一次可视模式的选区，以及起点与光标当时的行与列，供 `gv` 恢复。
+    last_visual: Option<(Visual, [(usize, usize); 2])>,
     /// 最近一次交给宿主的选区；宿主的选区与之不同时说明选区被其他操作改动过。
     shown: Option<Selection>,
     /// 是否正在重放上一次修改；重放期间不更新记录。
@@ -183,6 +189,8 @@ pub struct Vim {
     recording: Option<macros::Recording>,
     /// 等待回放的按键，以及各按键是否经过用户的映射。
     typeahead: VecDeque<(Key, bool)>,
+    /// 立即回放的嵌套层数。
+    play_depth: usize,
     /// 回放的预算；最外层的一次按键结束时清除。
     budget: Option<macros::Budget>,
     /// 回放的上限：按键数与时间。
@@ -191,14 +199,22 @@ pub struct Vim {
     aborted: bool,
     /// 最近一次按键中是否有命令失败。
     failed: bool,
+    /// 本次按键中是否已有保存或切换文档的命令交给宿主，见 [`Vim::hand_over`]。
+    handed_over: bool,
     /// 进行中的逐处确认。
     confirm: Option<substitute::Confirm>,
     /// 是否正在逐行执行 `:g` 的命令。
     in_global: bool,
+    /// 是否正在代插件回放按键：禁用宏回放与 Ex 命令行。
+    sandboxed: bool,
+    /// 沙盒模式期间搁置的宏记录，退出时恢复。
+    held: Option<macros::Recording>,
     /// 命令行中正在执行的是否为以 `|` 分隔的最后一条命令。
     ex_last: bool,
-    /// 等待映射的后续按键期间保存的按键，以及各按键是否已显示在文本里。
-    mapped: Vec<(Key, bool)>,
+    /// 等待映射的后续按键期间保存的按键。
+    mapped: Vec<Key>,
+    /// Helix 键位的状态。
+    helix: helix::Helix,
 }
 
 impl Default for Vim {
@@ -226,14 +242,19 @@ impl Default for Vim {
             line_literal: false,
             recording: None,
             typeahead: VecDeque::new(),
+            play_depth: 0,
             budget: None,
             limits: (macros::MAX_STEPS, macros::MAX_TIME),
             aborted: false,
             failed: false,
+            handed_over: false,
             confirm: None,
             in_global: false,
+            sandboxed: false,
+            held: None,
             ex_last: true,
             mapped: Vec::new(),
+            helix: helix::Helix::default(),
         }
     }
 }
@@ -261,6 +282,11 @@ impl Vim {
         self.parser.is_operator_pending()
     }
 
+    /// 下一个按键是否为写入文本或在行内查找的字符，而不是命令。
+    pub fn awaits_text(&self) -> bool {
+        self.parser.awaits_text() || self.helix.awaits_text()
+    }
+
     /// 是否正在插入模式中执行一条普通模式的命令：命令结束后回到插入模式，期间光标可以停在
     /// 行尾之后。
     pub fn is_suspended(&self) -> bool {
@@ -274,6 +300,9 @@ impl Vim {
 
     /// 返回未完成命令已输入的按键，用于显示。
     pub fn pending(&self) -> &[Key] {
+        if self.helix.on && self.mode != Mode::Insert {
+            return self.helix.pending();
+        }
         self.parser.pending()
     }
 
@@ -281,6 +310,10 @@ impl Vim {
     pub fn caret(&self, host: &impl Host) -> usize {
         match self.visual {
             Some(visual) => visual.cursor.min(host.text().end_pos()),
+            None if self.helix.on && self.mode != Mode::Insert => {
+                let text = host.text();
+                helix::cursor(text, host.selection().clamped(text.end_pos()))
+            }
             None => host.selection().head,
         }
     }
@@ -291,8 +324,26 @@ impl Vim {
     /// 用户的映射；命令引发的回放在返回之前执行完毕。
     pub fn key(&mut self, shared: &mut Shared, host: &mut impl Host, key: Key) -> bool {
         self.begin_key(shared);
-        self.record(key);
+        self.record(key, true);
         let handled = self.key_mapped(shared, host, key);
+        self.finish_key(shared, host);
+        handled
+    }
+
+    /// 依次处理按键 `keys`，不经过用户的映射。插入模式下没有定义的按键作为文字输入，查找的模式
+    /// 直接取自其后的按键。某个按键失败时其余的按键不再处理。
+    pub fn feed(&mut self, shared: &mut Shared, host: &mut impl Host, keys: &[Key]) {
+        self.begin_key(shared);
+        self.play_now(shared, host, keys, false);
+        self.finish_key(shared, host);
+    }
+
+    /// 处理由宿主的命令换成的按键 `key`：同 [`Vim::key`]，但不经过用户的映射。
+    pub fn key_unmapped(&mut self, shared: &mut Shared, host: &mut impl Host, key: Key) -> bool {
+        self.begin_key(shared);
+        self.map_timeout(shared, host);
+        self.record(key, false);
+        let handled = self.key_raw(shared, host, key);
         self.finish_key(shared, host);
         handled
     }
@@ -314,6 +365,7 @@ impl Vim {
             host.end_group();
         }
         self.budget = None;
+        self.handed_over = false;
     }
 
     /// 提示出错的 `message`，并记下命令已失败。
@@ -337,6 +389,9 @@ impl Vim {
         }
         if self.mode == Mode::Insert {
             return self.insert_key(shared, host, key);
+        }
+        if self.helix.on {
+            return self.helix_key(shared, host, key);
         }
         let handled = match self.parser.feed(self.mode, key) {
             Outcome::Pending => return true,
@@ -364,10 +419,13 @@ impl Vim {
         handled
     }
 
-    /// 插入模式中执行的一条命令已经结束时回到插入模式并返回真；命令仍在等待输入或逐处确认时
-    /// 不结束。
+    /// 插入模式中执行的一条命令已经结束时回到插入模式并返回真。命令仍在等待输入、逐处确认或
+    /// 处于可视模式时不结束。
     fn resume_if_done(&mut self, host: &mut impl Host) -> bool {
-        let done = self.oneshot.is_some() && self.prompt().is_none() && self.confirm.is_none();
+        let done = self.oneshot.is_some()
+            && self.prompt().is_none()
+            && self.confirm.is_none()
+            && self.visual.is_none();
         if done {
             self.resume_insert(host);
         }
@@ -377,11 +435,29 @@ impl Vim {
     /// 丢弃未完成的命令；焦点离开编辑区时调用。
     pub fn cancel_pending(&mut self) {
         self.parser.reset();
+        self.helix.cancel();
         self.mapped.clear();
+    }
+
+    /// 打开或关闭沙盒模式：插件经 `winc/sendKeys` 送入按键时启用，禁用宏回放与 Ex 命令行。
+    ///
+    /// 用户正在进行的宏记录在此期间搁置：送入的按键不进入记录，也不能结束它。期间开始的记录
+    /// 在退出时丢弃。
+    pub fn set_sandboxed(&mut self, on: bool) {
+        if on == self.sandboxed {
+            return;
+        }
+        self.sandboxed = on;
+        if on {
+            self.held = self.recording.take();
+        } else {
+            self.recording = self.held.take();
+        }
     }
 
     /// 回到普通模式并结束未完成的撤销分组；切换文档之前对原文档调用。
     pub fn reset(&mut self, host: &mut impl Host) {
+        self.commit_insert_prefix(host);
         self.parser.reset();
         if self.insert_group {
             host.end_group();
@@ -401,6 +477,7 @@ impl Vim {
         self.context = None;
         self.change_index = None;
         self.last_visual = None;
+        self.helix.detach();
         self.mode = Mode::Normal;
         // 可视模式的选区收回为光标，否则下一次同步会重新进入可视模式。
         match self.visual.take() {
@@ -429,6 +506,7 @@ impl Vim {
         self.replayed = None;
         self.owned = false;
         self.visual = None;
+        self.helix.detach();
         self.mode = Mode::Normal;
         self.shown = None;
     }
@@ -442,6 +520,9 @@ impl Vim {
         let selection = host.selection();
         if self.mode == Mode::Insert || self.shown == Some(selection) {
             return;
+        }
+        if self.helix.on {
+            return self.helix_sync(host);
         }
         // 选区被其他操作改动：逐处确认到此结束。
         if self.confirm.take().is_some() {
@@ -562,7 +643,7 @@ impl Vim {
             && host.mark(name).is_none()
         {
             let line = movement.motion == Motion::MarkLine;
-            if !host.app(AppCommand::GlobalMark { name, line }) {
+            if !self.hand_over(host, AppCommand::GlobalMark { name, line }) {
                 self.error(host, Message::NoMark(name));
             }
             return;
@@ -760,8 +841,12 @@ impl Vim {
         applied
     }
 
-    /// 文档只读时提示并返回真。
+    /// 文档只读，或已有保存、切换文档的命令交给宿主时，提示并返回真。
     fn blocked(&mut self, host: &mut impl Host) -> bool {
+        if self.handed_over {
+            self.error(host, Message::Unsupported);
+            return true;
+        }
         let blocked = host.read_only();
         if blocked {
             self.error(host, Message::ReadOnly);
@@ -772,8 +857,9 @@ impl Vim {
     /// 离开可视模式，记下选区供 `gv` 与 `<`、`>` 标记使用；光标的位置由调用方设置。
     fn end_visual(&mut self, host: &mut impl Host) {
         if let Some(visual) = self.visual.take() {
-            self.last_visual = Some(visual);
             let text = host.text();
+            let ends = [visual.anchor, visual.cursor].map(|pos| text.pos_to_line_col(pos));
+            self.last_visual = Some((visual, ends));
             let (mut low, mut high) = (
                 visual.anchor.min(visual.cursor),
                 visual.anchor.max(visual.cursor),
@@ -782,6 +868,8 @@ impl Vim {
                 low = text.line_start(text::line_of(text, low));
                 high = text.line_end(text::line_of(text, high));
             }
+            // 不越过最后一个字符，在行尾插入的新行不会带走标记。
+            high = high.min(text::last_char(text, text::line_of(text, high)));
             host.set_mark('<', low);
             host.set_mark('>', high);
         }
@@ -803,10 +891,9 @@ impl Vim {
         match name {
             Some('_') => None,
             Some('+' | '*') => read_clipboard(shared, &mut || host.clipboard()),
-            Some('%') => host.file_name().map(|text| Content {
-                kind: Kind::Charwise,
-                text,
-            }),
+            Some('%') => host
+                .file_name()
+                .map(|text| Content::new(Kind::Charwise, text)),
             None | Some('"') if shared.clipboard == Clipboard::Always => {
                 read_clipboard(shared, &mut || host.clipboard())
                     .or_else(|| shared.registers.get(None).cloned())
@@ -895,6 +982,9 @@ impl Vim {
                 self.join_lines(shared, host, command, action == Action::JoinLines);
             }
             Action::Undo | Action::Redo => {
+                if self.handed_over {
+                    return self.error(host, Message::Unsupported);
+                }
                 let times = command.count.unwrap_or(1);
                 // 重做之后光标回到修改之前所在的行与列，而不是修改之后的位置；该行已不存在时
                 // 放在最后一行的行首。
@@ -970,6 +1060,7 @@ impl Vim {
             | Action::InsertIndent
             | Action::InsertOutdent
             | Action::InsertRegister
+            | Action::InsertBreakUndo
             | Action::InsertNormal
             | Action::InsertBelow
             | Action::InsertAbove => {}
@@ -984,6 +1075,8 @@ impl Vim {
                 self.repeat_substitute(shared, host, action == Action::RepeatSubstituteAll);
             }
             Action::Definition
+            | Action::Rename
+            | Action::Keyword
             | Action::SearchFiles
             | Action::OpenFile
             | Action::TabNext
@@ -997,7 +1090,7 @@ impl Vim {
                     None => self.failed = true,
                 }
             }
-            Action::Later | Action::ExMode | Action::Keyword | Action::UndoLine => {
+            Action::Later | Action::ExMode | Action::UndoLine => {
                 self.error(host, Message::Unsupported);
             }
         }
@@ -1009,6 +1102,8 @@ impl Vim {
         let step = isize::try_from(number.unwrap_or(1)).unwrap_or(isize::MAX);
         let command = match action {
             Action::Definition => AppCommand::Definition,
+            Action::Rename => AppCommand::Rename,
+            Action::Keyword => AppCommand::Hover,
             Action::SearchFiles => AppCommand::SearchFiles,
             Action::OpenFile => AppCommand::OpenFile,
             Action::Focus(focusing) => AppCommand::Focus(focusing),
@@ -1031,7 +1126,7 @@ impl Vim {
             self.end_visual(host);
             self.settle(host, visual.cursor);
         }
-        if !host.app(command) {
+        if !self.hand_over(host, command) {
             self.error(host, Message::Unsupported);
         }
     }
@@ -1095,19 +1190,34 @@ impl Vim {
 
     /// `gv`：恢复上一次的可视选区；已在可视模式时与当前的选区交换。
     fn reselect(&mut self, host: &mut impl Host) {
-        let Some(mut last) = self.last_visual else {
+        let Some((mut last, [anchor_at, cursor_at])) = self.last_visual else {
+            self.failed = true;
             return;
         };
         let text = host.text();
-        let clamp = |pos: usize| {
-            let line = text::line_of(text, pos.min(text.end_pos()));
-            pos.clamp(text.line_start(line), text.line_end(line))
+        let line = |pos: usize| text::line_of(text, pos.min(text.end_pos()));
+        let mut lines = ['<', '>'].map(|mark| host.mark(mark).map(line));
+        // 跨行的选区被删除或合并之后，标记不再指示选区的两端：两个标记落在同一行上，或后一个
+        // 已删除而前一个移到了它之后。
+        let lost = match lines {
+            [Some(low), Some(high)] => low == high && anchor_at.0 != cursor_at.0,
+            [Some(low), None] => low > line(last.anchor.max(last.cursor)),
+            _ => false,
         };
-        last.anchor = clamp(last.anchor);
-        last.cursor = clamp(last.cursor);
-        if let Some(current) = self.visual {
-            self.last_visual = Some(current);
+        if lost {
+            lines = [None; 2];
+        } else if last.anchor > last.cursor {
+            lines.reverse();
         }
+        // 所在的行取自随编辑移动的标记，列保持不变。没有可用的标记时沿用原来的位置。
+        let end = |at: Option<usize>, old: usize, col: usize| {
+            let row = at.unwrap_or_else(|| line(old));
+            let (from, to) = (text.line_start(row), text.line_end(row));
+            at.map_or(old, |_| from + col).clamp(from, to)
+        };
+        last.anchor = end(lines[0], last.anchor, anchor_at.1);
+        last.cursor = end(lines[1], last.cursor, cursor_at.1);
+        self.end_visual(host);
         self.visual = Some(last);
         self.mode = Mode::Visual;
         self.goto(host, last.cursor, WantUpdate::Recompute);
@@ -1185,6 +1295,14 @@ impl Vim {
         });
         self.mode = Mode::Visual;
     }
+}
+
+/// 返回宿主的全部选区与主选区的下标。
+fn selections(host: &impl Host) -> (Vec<Selection>, usize) {
+    let all = host.selections();
+    let primary = host.selection();
+    let index = all.iter().position(|s| *s == primary).unwrap_or(0);
+    (all, index)
 }
 
 /// 普通与可视模式下没有定义的按键是否由 Vim 层吞掉：可见字符不交给宿主，其余按键交给宿主。

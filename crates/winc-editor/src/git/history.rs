@@ -11,6 +11,9 @@ const GRAPH_LIMIT: usize = 50_000;
 /// 远端仓库的 [`GRAPH_LIMIT`]：遍历结果经连接传回，上限时每次筛选约 0.9 MB。
 const REMOTE_GRAPH_LIMIT: usize = 10_000;
 
+/// 作者筛选候选最多扫描的提交数（个），避免百万提交仓库执行 `git shortlog` 全量扫描卡死。
+const AUTHOR_SCAN_LIMIT: &str = "--max-count=10000";
+
 impl Git {
     /// 日志作者候选，按提交数排序。同名作者用邮箱区分。
     ///
@@ -20,7 +23,7 @@ impl Git {
     pub fn log_authors(&self, root: &Path, cancel: &Cancel) -> Result<Vec<String>, String> {
         let mut command = self.command(root);
         command
-            .args(["shortlog", "-sne"])
+            .args(["shortlog", "-sne", AUTHOR_SCAN_LIMIT])
             .args(ALL_REVISIONS)
             .arg("--");
         let out = self.run(&mut command, LOG_TIMEOUT, cancel)?;
@@ -349,7 +352,7 @@ impl Git {
     /// Git 查询失败时返回原因。
     pub fn in_log(&self, root: &Path, oid: &str, cancel: &Cancel) -> Result<bool, String> {
         let mut command = self.command(root);
-        // 只需要知道是否至少有一个引用包含该提交：`--count=1` 命中首个分支即停止，避免遍历上千标签。
+        // 只需要知道是否至少有一个引用包含该提交：`--count=1` 命中首个引用即停止。
         command.args([
             "for-each-ref",
             "--count=1",
@@ -362,6 +365,72 @@ impl Git {
         }
         // 分离的 `HEAD` 不是引用，单独判断。
         Ok(self.is_ancestor(root, oid, "HEAD", cancel))
+    }
+
+    /// 为本地仓库建立 `commit-graph` 索引（`git commit-graph write --reachable --split`），
+    /// 生成拓扑代次编号以加速大型仓库的 `--date-order` 提交图遍历。
+    ///
+    /// 使用 `--split` 生成增量分层链，避免后续更新整库重写；不启用 `--changed-paths` 以防
+    /// 百万提交仓库首次全量计算树差异耗时数分钟。较旧的 Git（2.23 之前）不支持 `--split`
+    /// 时自动回退为 `--reachable`。
+    ///
+    /// # Errors
+    ///
+    /// 仓库未获信任、命令失败、超时或被取消时返回原因。
+    pub fn write_commit_graph(&self, root: &Path, cancel: &Cancel) -> Result<(), String> {
+        let args = ["commit-graph", "write", "--reachable", "--split"];
+        if let Err(refused) = self.require_trust(root) {
+            output::record(root, &args, None, refused.as_bytes());
+            return Err(refused);
+        }
+        let run = |args: &[&str]| {
+            self.run_controlled(
+                root,
+                args,
+                Vec::new(),
+                OPERATION_TIMEOUT,
+                |_| {},
+                Control {
+                    cancel: cancel.clone(),
+                    watch: None,
+                },
+            )
+            .map(|_| ())
+        };
+        match run(&args) {
+            Ok(()) => Ok(()),
+            Err(err) if !cancel.is_cancelled() && err.contains("split") => {
+                run(&["commit-graph", "write", "--reachable"])
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// 返回 `branches` 可达但尚未合入当前 `HEAD` 的提交号集合。
+    ///
+    /// 日志将集合外的提交显示为已合并。多取一条检查是否超出上限，超出、出错或取消时
+    /// 返回 `None`，避免用不完整的集合误标提交。
+    pub fn unmerged_commits(
+        &self,
+        root: &Path,
+        branches: &[String],
+        cancel: &Cancel,
+    ) -> Option<HashSet<String>> {
+        // 限制每次查询传回的提交数，按 40 位提交号和换行符计算，约 80 KiB。
+        const LIMIT: usize = 2_000;
+        let mut command = self.command(root);
+        command
+            .arg("rev-list")
+            .arg(format!("--max-count={}", LIMIT + 1))
+            .arg("--end-of-options")
+            .args(branches)
+            .args(["^HEAD", "--"]);
+        let output = self.run(&mut command, SHOW_TIMEOUT, cancel).ok()?;
+        let oids = String::from_utf8_lossy(&output);
+        oids.lines()
+            .nth(LIMIT)
+            .is_none()
+            .then(|| oids.lines().map(str::to_owned).collect())
     }
 
     /// 返回文件 `path` 在当前历史中最近一次提交之前的那个提交号（`git log -n 2` 的第二条）。
@@ -638,6 +707,8 @@ impl Git {
             "-z",
             "--raw",
             "--numstat",
+            // 不进入子模块：其配置不在信任检查的范围内。
+            "--ignore-submodules=dirty",
             "--end-of-options",
             rev,
             "--",
@@ -812,7 +883,7 @@ fn add_filters(command: &mut Command, query: &LogQuery) {
     }
 }
 
-/// 所有分支和标签，含游离的 HEAD；允许仓库还没有提交。
+/// 所有本地分支、远程分支、标签与游离的 HEAD；允许仓库还没有提交。
 const ALL_REVISIONS: [&str; 5] = [
     "--ignore-missing",
     "--branches",
@@ -820,6 +891,22 @@ const ALL_REVISIONS: [&str; 5] = [
     "--tags",
     "HEAD",
 ];
+
+/// 仓库 `root` 是否已有 `commit-graph` 索引（兼容单体 `commit-graph` 与分层
+/// `commit-graphs/commit-graph-chain`，以及附属工作树）。
+///
+/// 应在后台线程调用。远端仓库或无法定位 `.git` 目录时返回 `true`，不触发本地建索引提示。
+pub fn has_commit_graph(root: &Path) -> bool {
+    if winc_backend::is_remote(root) {
+        return true;
+    }
+    let Some(common_dir) = git_common_dir(root) else {
+        return true;
+    };
+    let info = common_dir.join("objects").join("info");
+    winc_backend::fs::is_file(info.join("commit-graph"))
+        || winc_backend::fs::is_file(info.join("commit-graphs").join("commit-graph-chain"))
+}
 
 /// 追加日志从哪些提交往回查找；其后只能是 `--` 和路径。
 ///

@@ -328,7 +328,7 @@ impl ChatTypeset<'_, '_> {
         let text_color = self.style.text;
         let mut colors = vec![text_color; chars.len()];
         for token in tokens {
-            let color = self.app.palette.token(token.kind);
+            let color = self.app.palette.token(token.kind, Default::default());
             for c in &mut colors[token.start.min(chars.len())..token.end.min(chars.len())] {
                 *c = color;
             }
@@ -773,7 +773,7 @@ impl ChatTypeset<'_, '_> {
             frame: self.frame,
             base: self.base,
             prose: winc_theme::PROSE_FONT,
-            token: &|kind| p.token(kind),
+            token: &|kind, scope| p.token(kind, scope),
             surface: p.editor_bg,
             accent: p.accent,
             colors: Colors::new(p.text, p.text_muted, p.accent, p.dark)
@@ -1222,6 +1222,7 @@ impl ChatTypeset<'_, '_> {
                     url: url.as_str().into(),
                     text: None,
                     title: None,
+                    occurrence: 0,
                 });
             }
             i = j;

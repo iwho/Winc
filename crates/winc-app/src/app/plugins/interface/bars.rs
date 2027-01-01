@@ -8,7 +8,7 @@ use super::overflow::{MORE_BUTTON, place_toolbar};
 use super::selection::SelectionKey;
 use super::*;
 use crate::app::bar_buttons::PLACED;
-use winc_theme::{BUTTON, BUTTON_SMALL, TAB_GAP};
+use winc_theme::{BUTTON, BUTTON_SMALL, TAB_GAP, TAB_HEIGHT};
 
 type ButtonId = (ButtonLocation, usize);
 
@@ -19,6 +19,7 @@ struct ButtonContext {
     language: &'static str,
     path: Option<PathBuf>,
     root: Option<PathBuf>,
+    git_root: Option<PathBuf>,
     pending: bool,
     selection: Option<(u64, winc_core::Selection)>,
     platform: Option<Platform>,
@@ -44,6 +45,8 @@ pub(in crate::app) struct WindowInterface {
     pub(super) large_selection: Option<LargeSelection>,
     pub(super) selection_requested: Option<SelectionKey>,
     pub(super) root_requested: Option<(PathBuf, Instant)>,
+    /// 根目录检查期间或间隔内又有变化，之后再检查一次。
+    pub(super) root_pending: bool,
     /// 最近一次检查根目录时使用的路径模式。
     pub(super) root_patterns: BTreeSet<String>,
     /// 最近一次检查根目录时是否读取了仓库远程地址中的主机。
@@ -88,6 +91,7 @@ impl App {
         self.close_plugin_overflow_menu();
         self.hits.plugin_status.clear();
         self.hits.plugin_sidebar.clear();
+        self.hits.plugin_git_commit.clear();
         if let Some(plugins) = &mut self.plugins {
             let ui = &mut plugins.interface;
             ui.invalidate_buttons();
@@ -161,6 +165,7 @@ impl App {
                 && old.language == language
                 && old.path.as_ref() == path
                 && old.root.as_deref() == self.editor.root()
+                && old.git_root.as_deref() == self.git.root.as_deref()
                 && old.pending == pending
                 && old.selection == selected
                 && old.platform == platform
@@ -172,11 +177,17 @@ impl App {
         let colors_changed = ui.appearance != Some(appearance);
         if !unchanged || colors_changed {
             let input = self.interface_input(at, platform);
+            let git_target = self.git_commit_target();
+            let git_input = git_target.as_ref().map(|git| {
+                let target = PluginTarget::Git(git);
+                self.interface_input(target, self.plugin_command_context_at(target).platform())
+            });
             let context = ButtonContext {
                 doc: active.map(|doc| doc.id),
                 language,
                 path: path.cloned(),
                 root: self.editor.root().map(Path::to_path_buf),
+                git_root: self.git.root.clone(),
                 pending,
                 selection: selected,
                 platform,
@@ -188,6 +199,10 @@ impl App {
             // 按插件 id 和清单中的顺序取前几个条件成立的按钮，取够后不再判断其余按钮的条件。
             // 工具栏取全部条件成立的按钮，放不下的收进「更多」菜单。
             let make = |bar: usize| {
+                let is_git_commit = bar == ButtonLocation::GitCommit as usize;
+                if is_git_commit && git_target.is_none() {
+                    return Vec::new();
+                }
                 let limit = match bar == ButtonLocation::Toolbar as usize {
                     true => usize::MAX,
                     false => super::BAR_BUTTONS,
@@ -197,25 +212,36 @@ impl App {
                     .enumerate()
                     .filter_map(|(index, button)| {
                         let entry = &button.entry;
-                        // 侧栏的按钮在没有打开文档时也显示。
+                        // 侧栏与 Git 提交卡片的按钮在没有打开文档时也显示。
                         let sidebar = bar == ButtonLocation::Sidebar as usize;
-                        if context.doc.is_none() && !sidebar
-                            || self.plugin_entry_hidden(entry, &input, at).is_some()
+                        let (entry_input, entry_at) = match (&git_target, &git_input) {
+                            (Some(git), Some(gi)) if is_git_commit => (gi, PluginTarget::Git(git)),
+                            _ => (&input, at),
+                        };
+                        if context.doc.is_none() && !sidebar && !is_git_commit
+                            || self
+                                .plugin_entry_hidden(entry, entry_input, entry_at)
+                                .is_some()
                         {
                             return None;
                         }
                         let title = entry.title.clone()?;
                         let svg = button.svg.is_some();
                         let width = if svg || entry.builtin.is_some() {
-                            BUTTON
+                            if bar == ButtonLocation::Toolbar as usize || is_git_commit {
+                                BUTTON_SMALL
+                            } else {
+                                BUTTON
+                            }
                         } else {
                             let size = if bar == ButtonLocation::TabBar as usize {
                                 self.fonts.ui
                             } else {
                                 self.fonts.ui_small
                             };
+                            let min_w = if is_git_commit { BUTTON_SMALL } else { BUTTON };
                             (self.fonts().measure(Font::ui(size), &title) + TAB_GAP * 2.0)
-                                .clamp(BUTTON, BUTTON * 5.0)
+                                .clamp(min_w, BUTTON * 5.0)
                         };
                         let pixels = ui.masks[bar]
                             .get(index)
@@ -281,7 +307,7 @@ impl App {
         };
         if let Some(proxy) = self.link.proxy.clone() {
             winc_editor::background::spawn_blocking(move || {
-                let _ = proxy.send_event(UserEvent::PluginIcons(render()));
+                let _ = proxy.send_event(UserEvent::PluginIcons(Box::new(render())));
             });
         } else {
             self.receive_plugin_icons(render());
@@ -305,6 +331,17 @@ impl App {
         self.panels.sidebar.visible && self.panels.sidebar.view == winc_layout::SidebarView::Files
     }
 
+    /// 返回当前窗口活动 Git 仓库对应的插件目标，Git 关闭或没有打开仓库时为 `None`。
+    pub(super) fn git_commit_target(&self) -> Option<GitMenuTarget> {
+        self.git_enabled()
+            .then(|| self.git.root.clone())
+            .flatten()
+            .map(|repository| GitMenuTarget {
+                repository,
+                object: GitObject::Repository,
+            })
+    }
+
     pub(crate) fn visible_plugin_buttons(&self, bar: ButtonLocation) -> &[VisibleButton] {
         self.plugins
             .as_ref()
@@ -316,6 +353,8 @@ impl App {
             ButtonLocation::StatusBar => &self.hits.plugin_status,
             ButtonLocation::Sidebar if self.file_tree_shown() => &self.hits.plugin_sidebar,
             ButtonLocation::Sidebar => &[],
+            ButtonLocation::GitCommit if self.commit_shown() => &self.hits.plugin_git_commit,
+            ButtonLocation::GitCommit => &[],
             _ if self.showing_background_pane() => &[],
             ButtonLocation::TabBar => self
                 .plugins
@@ -328,19 +367,29 @@ impl App {
         }
     }
 
+    /// 计算标签栏需要为标签和预览按钮留出的最小宽度，确保最右端插件区不会挤掉预览切换。
+    fn tab_reserve(&self, min_tabs: f32) -> f32 {
+        let preview = if self.can_show_preview() {
+            (winc_layout::PREVIEW_GROUP_W + self.provider_width()) * 2.0
+        } else {
+            0.0
+        };
+        min_tabs.max(preview)
+    }
+
     pub(in crate::app) fn place_plugin_buttons(&mut self) {
         if self.showing_background_pane() {
             return;
         }
+        let reserve = self.tab_reserve(BUTTON * 3.0);
         let Some(plugins) = &mut self.plugins else {
             return;
         };
         let ui = &mut plugins.interface;
         let area = &mut self.layout.tabs;
-        let reserve = BUTTON * 3.0;
         ui.tab_rects.clear();
         for button in &ui.buttons[ButtonLocation::TabBar as usize] {
-            if area.w < button.width + reserve {
+            if area.w < button.width + TAB_GAP + reserve {
                 break;
             }
             let y = area.y + (area.h - BUTTON) / 2.0;
@@ -348,22 +397,71 @@ impl App {
             area.w -= button.width + TAB_GAP;
             ui.tab_rects.push((rect, button.index));
         }
-        // 工具栏右端已由内置按钮占用。
-        let builtins = (self.layout.bar_buttons.iter().zip(&PLACED))
-            .filter(|(rect, button)| button.bar == ButtonLocation::Toolbar && rect.w > 0.0)
-            .map(|(rect, _)| rect.w + TAB_GAP)
-            .sum::<f32>();
-        let mut bar = self.layout.plugin_toolbar;
-        bar.w = (bar.w - builtins).max(0.0);
-        let buttons: Vec<(usize, f32)> = (ui.buttons[ButtonLocation::Toolbar as usize].iter())
-            .map(|button| (button.index, button.width))
-            .collect();
-        let placement = place_toolbar(bar.inset(TAB_GAP, 0.0), BUTTON_SMALL.min(bar.h), &buttons);
-        ui.toolbar_rects = placement.rects;
-        let folded_changed = ui.toolbar_folded != placement.folded;
-        ui.toolbar_folded = placement.folded;
-        if folded_changed {
-            self.close_plugin_overflow_menu();
+    }
+
+    /// 在标签栏最右端把工具栏内置按钮和插件工具栏按钮排进一个与侧栏视图切换同高的轻胶囊，
+    /// 位于预览切换和标签栏按钮的右侧；放不下的插件按钮自动收进「更多」菜单。
+    pub(in crate::app) fn place_toolbar_capsule(&mut self) {
+        const PAD: f32 = 2.0;
+        self.layout.plugin_toolbar = Rect::default();
+        for (i, button) in PLACED.iter().enumerate() {
+            if button.bar == ButtonLocation::Toolbar {
+                self.layout.bar_buttons[i] = Rect::default();
+            }
+        }
+        if self.showing_background_pane() {
+            return;
+        }
+        let btn_h = (TAB_HEIGHT - PAD * 2.0).max(0.0);
+        let capsule_y = self.layout.tabs.y + (self.layout.tabs.h - TAB_HEIGHT) / 2.0;
+        let btn_y = capsule_y + PAD;
+        let capsule_right = self.layout.tabs.right();
+        let reserve = self.tab_reserve(BUTTON * 4.0);
+        let inner_left = self.layout.tabs.x + reserve + TAB_GAP * 2.0 + PAD;
+        let mut right = capsule_right - PAD;
+        let mut leftmost = f32::INFINITY;
+
+        for (i, button) in PLACED.iter().enumerate() {
+            if button.bar != ButtonLocation::Toolbar {
+                continue;
+            }
+            let (share, _) = button.reveal(self);
+            if share <= 0.0 || right - BUTTON_SMALL < inner_left {
+                continue;
+            }
+            let rect = Rect::new(right - BUTTON_SMALL, btn_y, BUTTON_SMALL, btn_h);
+            self.layout.bar_buttons[i] = rect;
+            leftmost = leftmost.min(rect.x);
+            right = rect.x - TAB_GAP;
+        }
+
+        if let Some(plugins) = &mut self.plugins {
+            let ui = &mut plugins.interface;
+            let buttons: Vec<(usize, f32)> = (ui.buttons[ButtonLocation::Toolbar as usize].iter())
+                .map(|button| (button.index, button.width))
+                .collect();
+            let avail = (right - inner_left).max(0.0);
+            let placement = place_toolbar(
+                Rect::new(right - avail, capsule_y, avail, TAB_HEIGHT),
+                btn_h,
+                &buttons,
+            );
+            for &(rect, _) in &placement.rects {
+                leftmost = leftmost.min(rect.x);
+            }
+            ui.toolbar_rects = placement.rects;
+            let folded_changed = ui.toolbar_folded != placement.folded;
+            ui.toolbar_folded = placement.folded;
+            if folded_changed {
+                self.close_plugin_overflow_menu();
+            }
+        }
+
+        if leftmost.is_finite() {
+            let x = leftmost - PAD;
+            let w = (capsule_right - x).max(0.0);
+            self.layout.plugin_toolbar = Rect::new(x, capsule_y, w, TAB_HEIGHT);
+            self.layout.tabs.w = (x - TAB_GAP * 2.0 - self.layout.tabs.x).max(0.0);
         }
     }
 
@@ -374,6 +472,7 @@ impl App {
         hit(ButtonLocation::TabBar)
             .or_else(|| hit(ButtonLocation::Toolbar))
             .or_else(|| hit(ButtonLocation::Sidebar))
+            .or_else(|| hit(ButtonLocation::GitCommit))
             .or_else(|| {
                 (self.status_bar_shown() && !self.vim_prompt_open())
                     .then(|| hit(ButtonLocation::StatusBar))
@@ -412,6 +511,7 @@ impl App {
             ButtonLocation::Toolbar,
             ButtonLocation::StatusBar,
             ButtonLocation::Sidebar,
+            ButtonLocation::GitCommit,
         ]
         .into_iter()
         .any(|bar| {
@@ -428,7 +528,18 @@ impl App {
         {
             return;
         }
-        let at = PluginTarget::Active;
+        let git = if bar == ButtonLocation::GitCommit {
+            let Some(git) = self.git_commit_target() else {
+                return;
+            };
+            Some(git)
+        } else {
+            None
+        };
+        let at = match &git {
+            Some(git) => PluginTarget::Git(git),
+            None => PluginTarget::Active,
+        };
         if let Some(button) = self
             .contributions()
             .and_then(|all| all.interface.buttons[bar as usize].get(index))
@@ -438,7 +549,8 @@ impl App {
                 .matches(&self.interface_input(at, self.plugin_command_context_at(at).platform()))
         {
             let force = self.alt_held();
-            self.run_interface_target(button.entry.target.clone(), at, force);
+            let target = button.entry.target.clone();
+            self.run_interface_target(target, at, code::CodeSource::Button, force);
         }
     }
 

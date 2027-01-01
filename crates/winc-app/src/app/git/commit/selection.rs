@@ -79,15 +79,16 @@ impl App {
             _ => return None,
         };
         let side = self.git.commit.staging().then_some(staged);
-        let (root, path, conflicted, selected) = self.other_status(repo, |root, status| {
-            let entry = status.entries.get(index)?;
-            Some((
-                root.to_owned(),
-                entry.path.clone(),
-                entry.conflicted(),
-                self.other_file_selected(root, entry, side),
-            ))
-        })??;
+        let (root, path, conflicted, selected) =
+            self.other_hit_status(repo, true, |root, status| {
+                let entry = status.entries.get(index)?;
+                Some((
+                    root.to_owned(),
+                    entry.path.clone(),
+                    entry.conflicted(),
+                    self.other_file_selected(root, entry, side),
+                ))
+            })??;
         self.set_focus(Focus::CommitList);
         self.scope_commit_selection(Some(&root));
         let group = side.map(|s| {
@@ -143,19 +144,23 @@ impl App {
             commit.selected = Some(path.clone());
             commit.cursor = group.map(|g| (path.clone(), g));
             if !context {
-                self.preview_commit_selection(path.clone());
+                self.preview_commit_selection(path.clone(), false);
             }
         }
         self.request_redraw();
         Some(path)
     }
 
-    pub(super) fn preview_commit_selection(&mut self, path: PathBuf) {
-        let Some(root) = &self.git.commit.selection_root else {
-            return self.select_commit_file(path);
+    /// 在预览标签里打开选中的 `path` 的差异。`compare` 的含义同 [`App::select_commit_file_in`]。
+    pub(super) fn preview_commit_selection(&mut self, path: PathBuf, compare: bool) {
+        let Some(root) = self.git.commit.selection_root.clone() else {
+            return self.select_commit_file_in(path, None, compare);
         };
+        if !compare && self.preview_untracked(&path) {
+            return;
+        }
         let Some((kind, conflict)) = self
-            .status_in(root, |status| {
+            .status_in(&root, |status| {
                 let entry = status.entries.iter().find(|e| e.path == path)?;
                 let kind = if !self.git.commit.staging() || entry.conflicted() {
                     DiffKind::Whole
@@ -173,6 +178,7 @@ impl App {
         if conflict {
             self.remember_conflict_preview(path.clone());
         }
+        self.make_room_for_editor();
         self.git.preview_seq += 1;
         self.fetch_diff(&path, Target::Preview(self.git.preview_seq), kind);
     }

@@ -58,6 +58,14 @@ fn include_and_exclude_globs() {
         ),
         ("./src", "", vec!["src/a.rs", "src/a.ts", "src/deep/b.rs"]),
         ("src/deep, docs", "", vec!["docs/d.md", "src/deep/b.rs"]),
+        // 花括号内的逗号属于模式，不分隔两个模式。
+        (
+            "src/*.{rs,ts}, docs",
+            "",
+            vec!["docs/d.md", "src/a.rs", "src/a.ts"],
+        ),
+        // `[!!]` 中第二个 `!` 是字面量，后面的 `docs` 是独立的排除规则。
+        ("", "[!!]*.ts, docs", vec!["src/a.rs", "src/deep/b.rs"]),
         ("", "*.ts, docs", vec!["src/a.rs", "src/deep/b.rs"]),
         ("src", "deep", vec!["src/a.rs", "src/a.ts", "web/src/c.ts"]),
     ];
@@ -97,11 +105,128 @@ fn unsaved_documents_are_searched_in_memory_and_results_are_capped() {
     assert_eq!(found.results[0].matches[0].line, 1);
     assert!(search(&dir, &query("old")).results.len() == 1);
 
-    // 结果达到上限即停止，并标记结果不全。
+    // 结果超出上限时停止，并标记结果不全。
     let found = search(&dir, &query("hit"));
     assert_eq!(found.total(), MAX_RESULTS);
     assert!(found.is_truncated());
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_full_result_list_is_complete_until_another_match_is_found() {
+    let dir = scratch("search-limit");
+    let path = dir.join("many.txt");
+    let q = query("hit");
+    write(&dir, "many.txt", &b"hit\n".repeat(MAX_RESULTS));
+    let mut found = search(&dir, &q);
+    assert_eq!(found.total(), MAX_RESULTS);
+    assert!(!found.is_truncated());
+
+    // 重搜单个文件与异步重搜一批文件共用展示上限，原有匹配也要计入。
+    let fewer = Rope::from_str(&"hit\n".repeat(MAX_RESULTS - 1));
+    found.refresh_file(&path, Some(&fewer));
+    let extra = dir.join("extra.txt");
+    found.refresh_file(&extra, Some(&Rope::from_str("hit")));
+    assert_eq!(found.total(), MAX_RESULTS);
+    assert!(!found.is_truncated());
+    assert!(found.refresh_files([(extra.clone(), Some(Rope::from_str("hit hit")))]));
+    found.wait();
+    assert_eq!(found.total(), MAX_RESULTS);
+    assert!(found.is_truncated());
+    assert_eq!(found.results[0].matches.len(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_full_untitled_result_list_still_checks_the_remote_files() {
+    let dir = scratch("search-remote-limit");
+    let target = crate::test_util::loopback("search-remote-limit");
+    let root = winc_backend::virtual_path(&target, &winc_backend::host_path::wire(&dir));
+    let untitled = Untitled {
+        id: DocumentId(1),
+        name: "new".into(),
+        text: Rope::from_str(&"hit\n".repeat(MAX_RESULTS)),
+    };
+    for (content, extra) in [("none", false), ("hit", true)] {
+        write(&dir, "last.txt", content.as_bytes());
+        let mut found = ProjectSearch::default();
+        let before = winc_backend::remote::requests(&target);
+        found.start_in_open(
+            Some(&root),
+            &query("hit"),
+            vec![(root.join("last.txt"), None)],
+            vec![untitled.clone()],
+            || {},
+        );
+        found.wait();
+        assert_eq!(winc_backend::remote::requests(&target) - before, 1);
+        assert!(!found.remote_failed());
+        assert_eq!(found.total(), MAX_RESULTS);
+        assert_eq!(found.is_truncated(), extra);
+        assert_eq!(found.results.len(), 1);
+    }
+    winc_backend::remote::disconnect(&target);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn skipped_text_files_make_local_and_remote_results_incomplete() {
+    let dir = scratch("search-skipped");
+    let target = crate::test_util::loopback("search-skipped");
+    let remote = winc_backend::virtual_path(&target, &winc_backend::host_path::wire(&dir));
+    let large = dir.join("large.txt");
+    let q = query("first\nsecond");
+    write(&dir, "small.txt", b"first\nsecond");
+    for root in [&dir, &remote] {
+        // 二进制文件不在文本搜索范围内，大小本身不应阻止其他文件的全部替换。
+        fs::File::create(&large)
+            .unwrap()
+            .set_len(LARGE_FILE + 1)
+            .unwrap();
+        let mut found = search(root, &q);
+        assert_eq!(found.total(), 1);
+        assert!(!found.is_incomplete());
+
+        // 同样大小的文本文件需要跨行搜索，尽管只命中小文件，结果也不能视为完整。
+        write(&dir, "large.txt", &vec![b'a'; winc_search::BINARY_SNIFF]);
+        fs::File::options()
+            .write(true)
+            .open(&large)
+            .unwrap()
+            .set_len(LARGE_FILE + 1)
+            .unwrap();
+        found.refresh_file(&root.join("large.txt"), None);
+        found.wait();
+        assert!(found.skipped_files());
+        assert!(found.is_incomplete());
+        assert!(!found.is_truncated());
+        assert_eq!(found.total(), 1);
+        let none = search(root, &query("absent\ntext"));
+        assert_eq!(none.total(), 0);
+        assert!(none.skipped_files());
+        assert!(!none.remote_failed());
+
+        // 已编辑的索引大文件不再使用磁盘旧内容；不在搜索范围内则不影响其他文件。
+        write(&dir, "large.txt", b"first");
+        found.unsaved_large.insert(root.join("large.txt"));
+        found.start(root, &query("first"), Vec::new(), || {});
+        found.wait();
+        assert_eq!(files(&found), ["small.txt"]);
+        assert!(found.skipped_files());
+
+        // 收窄搜索范围后重新搜索，清除上次的遗漏标志。
+        let filtered = Query {
+            include: "small.txt".into(),
+            ..q.clone()
+        };
+        found.start(root, &filtered, Vec::new(), || {});
+        found.wait();
+        assert_eq!(found.total(), 1);
+        assert!(!found.is_incomplete());
+    }
+    winc_backend::remote::disconnect(&target);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -117,7 +242,10 @@ fn replace_in_files_keeps_encoding_and_line_endings() {
     };
     let a = &search(&dir, &q).results[0];
     assert!(a.path.ends_with("a.txt"));
-    assert_eq!(replace_in_file(&a.path, &q, "baz$1", &a.matches), Ok(3));
+    assert_eq!(
+        SearchSessions::default().replace_in_file(&a.path, &q, "baz$1", &a.matches),
+        Ok(3)
+    );
     assert_eq!(
         fs::read(dir.join("a.txt")).unwrap(),
         b"\xEF\xBB\xBFbaz1 baz2\r\nbar baz3\r\n"
@@ -127,7 +255,7 @@ fn replace_in_files_keeps_encoding_and_line_endings() {
     let plain = query("foo");
     let first = [at(0, 0..3)];
     assert_eq!(
-        replace_in_file(&dir.join("gbk.txt"), &plain, "x", &first),
+        SearchSessions::default().replace_in_file(&dir.join("gbk.txt"), &plain, "x", &first),
         Ok(1)
     );
     assert_eq!(fs::read(dir.join("gbk.txt")).unwrap(), b"x \xC4\xE3\n");
@@ -137,7 +265,11 @@ fn replace_in_files_keeps_encoding_and_line_endings() {
     damaged.splice(0..0, b"foo ".iter().copied());
     damaged.push(0xFF);
     write(&dir, "bad.txt", &damaged);
-    assert!(replace_in_file(&dir.join("bad.txt"), &plain, "x", &first).is_err());
+    assert!(
+        SearchSessions::default()
+            .replace_in_file(&dir.join("bad.txt"), &plain, "x", &first)
+            .is_err()
+    );
     assert_eq!(fs::read(dir.join("bad.txt")).unwrap(), damaged);
 
     // 已打开的文档：作为一次可撤销的修改，不写盘。
@@ -149,6 +281,43 @@ fn replace_in_files_keeps_encoding_and_line_endings() {
     assert_eq!(doc.text().substring(0, doc.text().end_pos()), "foo foo\n");
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn kept_prefix_captures_match_preview_and_saved_file() {
+    let dir = scratch("replace-kept-prefix");
+    let path = dir.join("input.txt");
+    let prefix = "a".repeat(25);
+    let long = "b".repeat(180);
+    let original = format!("…{prefix}12 {prefix}34…\r\n名\t56\r\n{long}78");
+    fs::write(&path, &original).unwrap();
+    let mut query = query(r"(?:a{25}|名\t|b{180})\K(\d+)|(\d+)");
+    query.regex = true;
+    let results = search(&dir, &query);
+    let hits = &results.results[0].matches;
+    let preview = results.replace_preview("[$1]").unwrap();
+    // 正文里的省略号和制表符不影响捕获。最后一行缺少前缀时，不把错误分支的 [] 当成结果。
+    let expected = [Some("[12]"), Some("[34]"), Some("[56]"), None];
+    assert_eq!(hits.len(), expected.len());
+    for (hit, expected) in hits.iter().zip(expected) {
+        assert_eq!(
+            preview
+                .apply(&hit.preview, hit.highlight.clone())
+                .as_deref(),
+            expected
+        );
+    }
+    assert_eq!(
+        results
+            .sessions()
+            .replace_in_file(&path, &query, "[$1]", hits),
+        Ok(4)
+    );
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        format!("…{prefix}[12] {prefix}[34]…\r\n名\t[56]\r\n{long}[78]")
+    );
+    fs::remove_dir_all(dir).unwrap();
 }
 
 /// 构造一处匹配（测试用）：只有位置，没有预览。
@@ -182,7 +351,10 @@ fn large_files_are_searched_and_replaced_too() {
         (last, 2..8)
     );
 
-    let count = replace_in_file(&file.path, &query, "pin", &file.matches).unwrap();
+    let count = found
+        .sessions()
+        .replace_in_file(&file.path, &query, "pin", &file.matches)
+        .unwrap();
     assert_eq!(count, 2);
     let after = fs::read(&file.path).unwrap();
     assert!(after.starts_with(b"pin\r\n") && after.ends_with(b"x pin"));
@@ -229,28 +401,101 @@ fn regexes_with_newlines_match_across_lines_in_every_file() {
 
     // 替换：只替换找到的匹配，换行符保持文件原有的写法。
     let file = &found.results[1];
-    let count = replace_in_file(&file.path, &query, "fn z() {", &file.matches).unwrap();
+    let count = found
+        .sessions()
+        .replace_in_file(&file.path, &query, "fn z() {", &file.matches)
+        .unwrap();
     assert_eq!(count, 1);
     assert_eq!(fs::read(&file.path).unwrap(), b"x\r\nfn z() {\r\n}");
 
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// 文件和指向它的符号链接都在结果中时，每处匹配只替换一次，已打开的文件不写盘。写入之后，另一个
+/// 路径的旧结果不再替换。
 #[cfg(unix)]
 #[test]
-fn searches_links_to_files_but_does_not_enter_links_to_directories() {
+fn replaces_a_file_and_its_link_once() {
+    let dir = scratch("replace-link");
+    write(&dir, "a.md", b"foo and foo\n");
+    std::os::unix::fs::symlink("a.md", dir.join("b.md")).unwrap();
+    let query = query("foo");
+    let files = || {
+        let found = search(&dir, &query).results.into_iter();
+        found.map(|file| (file.path, file.matches)).collect()
+    };
+
+    let old = files();
+    let opened = replace_targets(files(), &[dir.join("a.md")], &[]);
+    assert!(opened.0.is_empty());
+    for target in replace_targets(files(), &[], &[]).0 {
+        let path = &target.paths[0];
+        assert_eq!(
+            SearchSessions::default().replace_in_file(path, &query, "foobar", &target.matches),
+            Ok(2)
+        );
+    }
+    let text = fs::read_to_string(dir.join("a.md")).unwrap();
+    assert_eq!(text, "foobar and foobar\n");
+    let replaced = ReplacedFiles::new(vec![dir.join("a.md")]);
+    replaced.finish(&[&dir.join("a.md")]);
+    let (targets, stale) = replace_targets(old, &[], &[Arc::new(replaced)]);
+    assert_eq!((targets.len(), stale), (1, 2));
+    assert_eq!(targets[0].paths, [dir.join("a.md")]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn searches_symlinked_files_and_directories_and_skips_cycles() {
     use std::os::unix::fs::symlink;
 
     let dir = scratch("links");
+    let ext_a = scratch("links-ext-a");
+    let ext_b = scratch("links-ext-b");
     write(&dir, "lib/a.rs", b"needle\n");
+    write(&ext_a, "src/one.rs", b"needle\n");
+    write(&ext_b, "src/two.rs", b"needle\n");
     symlink(dir.join("lib/a.rs"), dir.join("link.rs")).unwrap();
-    symlink(dir.join("lib"), dir.join("lib-link")).unwrap();
+    symlink(&ext_a, dir.join("project-a")).unwrap();
+    symlink(&ext_b, dir.join("project-b")).unwrap();
+    // 成环符号链接（指向根目录、父级祖先目录与跨软链回指）和悬空链接都不应死循环或越界上跳。
+    symlink(&dir, dir.join("loop")).unwrap();
+    symlink(&dir, dir.join("lib/up")).unwrap();
+    symlink(&dir, ext_a.join("back")).unwrap();
     symlink(dir.join("missing.rs"), dir.join("broken.rs")).unwrap();
 
     let found = search(&dir, &query("needle"));
-    assert_eq!(files(&found), ["lib/a.rs", "link.rs"]);
+    assert_eq!(
+        files(&found),
+        [
+            "lib/a.rs",
+            "link.rs",
+            "project-a/src/one.rs",
+            "project-b/src/two.rs",
+        ]
+    );
+
+    // 以子目录 `lib` 为起点搜索时，指向父目录 `dir` 的上跳链接 `up` 同样按成环跳过。
+    let in_lib = search(&dir.join("lib"), &query("needle"));
+    assert_eq!(files(&in_lib), ["a.rs"]);
+
+    // 已打开文档的路径规范化为真实路径时，经软链目录遍历仍能搜到未保存的内存内容。
+    let mut dirty_search = ProjectSearch::default();
+    let real_one = crate::canonical_path(&ext_a.join("src/one.rs"));
+    dirty_search.start(
+        &dir,
+        &query("unsaved_in_symlink"),
+        vec![(real_one, Rope::from_str("unsaved_in_symlink\n"))],
+        || {},
+    );
+    dirty_search.wait();
+    assert_eq!(files(&dirty_search), ["project-a/src/one.rs"]);
 
     let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&ext_a);
+    let _ = fs::remove_dir_all(&ext_b);
 }
 
 /// 回归：正则回溯超过上限的行按没有匹配处理，结果不完整且没有提示。
@@ -332,6 +577,21 @@ fn folders_on_a_remote_host_are_searched_on_the_host() {
             .all(|file| file.path.starts_with(&root))
     );
 
+    // 本机和远端指向相同内容，限定远端目录后，本机路径不能经重搜混回结果。
+    let mut scoped = ProjectSearch::default();
+    scoped.set_extra_folders(vec![root.clone()]);
+    scoped.mask_root = Some(root.clone());
+    let q = Query {
+        include: ProjectSearch::folder_mask(&root.join("src")),
+        ..query("needle")
+    };
+    scoped.start(&local, &q, Vec::new(), || {});
+    scoped.wait();
+    scoped.refresh_file(&local.join("src/main.rs"), None);
+    assert!(!scoped.refresh_files([(root.join("dist/out.js"), None)]));
+    assert_eq!(files(&scoped), ["src/main.rs"]);
+    assert_eq!(scoped.results[0].path, root.join("src/main.rs"));
+
     // 区分大小写、包含与排除、没有共同文字的正则、不区分大小写的非 ASCII 文字。
     let exact = Query {
         case_sensitive: true,
@@ -394,6 +654,22 @@ fn folders_on_a_remote_host_are_searched_on_the_host() {
         };
         assert!(names(&included).is_empty());
     }
+    // 同名重连后的文件即使内容也完全相同，旧的替换任务也不能在新主机上读写。
+    let main = there
+        .results
+        .iter()
+        .find(|f| f.relative == "src/main.rs")
+        .unwrap();
+    let job = ReplaceTarget::new(main.path.clone(), main.matches.clone());
+    remote::disconnect(&target);
+    let target = crate::test_util::loopback("search-remote");
+    assert!(there.is_incomplete());
+    let before = remote::requests(&target);
+    let result = there
+        .sessions()
+        .replace_in_files(&[job], &query("needle"), "changed");
+    assert!(result[0].is_err());
+    assert_eq!(remote::requests(&target), before);
     remote::disconnect(&target);
     let _ = std::fs::remove_dir_all(&local);
 }
@@ -413,7 +689,9 @@ fn properties_escapes_are_searched_as_characters() {
     assert_eq!(file.matches[0].line, 0);
     assert_eq!(file.matches[0].preview, "hi=你好");
     assert_eq!(
-        replace_in_file(&file.path, &query("你好"), "您好", &file.matches),
+        found
+            .sessions()
+            .replace_in_file(&file.path, &query("你好"), "您好", &file.matches),
         Ok(1)
     );
     assert_eq!(

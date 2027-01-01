@@ -4,13 +4,15 @@ use super::*;
 use winc_config::{Session, TerminalEditor};
 use winc_editor::DocumentId;
 
-/// 现场里的一个 shell：工作目录、名字、从菜单选的 shell 和保存最近输出的文件名（空的是没有）。
+/// 现场里的一个 shell：工作目录、名字、从菜单选的 shell，以及保存最近输出和保持运行的地址的文件名
+/// （空的是没有）。
 #[derive(Clone)]
 struct SavedShell {
     cwd: PathBuf,
     name: String,
     shell: Option<String>,
     output: String,
+    kept: String,
 }
 
 impl App {
@@ -37,6 +39,7 @@ impl App {
                     name: tab.name.clone(),
                     shell: tab.shell.clone(),
                     output: tab.output.clone().unwrap_or_default(),
+                    kept: tab.kept().unwrap_or_default().to_owned(),
                 });
             }
         }
@@ -48,6 +51,7 @@ impl App {
                     name: t.want_names.get(i).cloned().unwrap_or_default(),
                     shell: t.want_shells.get(i).cloned().flatten(),
                     output: t.want_outputs.get(i).cloned().unwrap_or_default(),
+                    kept: t.want_kept.get(i).cloned().unwrap_or_default(),
                 });
             }
         }
@@ -108,11 +112,9 @@ impl App {
                 .filter(|_| saving)
                 .map(|s| s.output.clone())
                 .collect(),
+            kept: all.iter().map(|s| s.kept.clone()).collect(),
             open: t.primary.open,
             other_open: t.other.open && groups.iter().any(|g| g.other_dock),
-            height: t.height,
-            width: t.width,
-            list_width: t.list_width,
             maximized: t.primary.maximized,
             other_maximized: t.other.maximized && groups.iter().any(|g| g.other_dock),
             right: groups
@@ -128,19 +130,21 @@ impl App {
         })
     }
 
+    pub(in crate::app) fn can_restore_terminal(&self) -> bool {
+        self.terminal_enabled()
+            && self.config.terminal_restore_session != Some(false)
+            && self.terminal.tab_count() == 0
+            && self.terminal.want.is_empty()
+    }
+
     /// 打开目录时按现场重开上次的终端标签，各在原来的目录里，先写回上次的输出（程序不恢复）。
     ///
     /// 已有 shell 时不动；面板保存时等打开面板再建，编辑器中的 shell 立即恢复。
     pub(in crate::app) fn restore_terminal(&mut self, session: &TerminalSession) {
-        let root = self.editor.root().map(PathBuf::from);
-        let enabled = self.config.terminal_enabled.unwrap_or(false);
-        if !enabled
-            || self.config.terminal_restore_session == Some(false)
-            || self.terminal.tab_count() > 0
-            || !self.terminal.want.is_empty()
-        {
+        if !self.can_restore_terminal() {
             return;
         }
+        let root = self.editor.root().map(PathBuf::from);
         let mut markers: Vec<_> = self.terminal.groups.iter().map(|g| g.editor).collect();
         let missing = session.groups.iter().enumerate().any(|(at, group)| {
             group.editor.is_some()
@@ -200,13 +204,17 @@ impl App {
         // 不换算会在本机启动 shell。
         let dirs: Vec<PathBuf> = (session.tabs.iter())
             .map(|dir| match &root {
-                Some(root) => helper::terminal_path(root, dir.clone()),
-                None => dir.clone(),
+                // Windows 上带盘符的目录属于本机的终端。
+                Some(root) if !cfg!(windows) || !dir.is_absolute() => {
+                    helper::terminal_path(root, dir.clone())
+                }
+                _ => dir.clone(),
             })
             .collect();
         t.want = dirs.iter().map(|p| os_bytes(p.as_os_str())).collect();
         t.want_names.clone_from(&session.names);
         t.want_outputs.clone_from(&session.outputs);
+        t.want_kept.clone_from(&session.kept);
         // 远端目录的 shell 是那台主机上的路径，无法在本机检查；建标签时按那台主机上检测到的
         // shell 确认。
         let saved = session.shells.iter().zip(&dirs);
@@ -242,14 +250,6 @@ impl App {
             let panel = t.panel_groups().next().unwrap_or(0);
             t.panel_at = panel;
         }
-        if session.height > 0.0 {
-            t.height = session.height;
-        }
-        if session.width > 0.0 {
-            t.width = session.width;
-        }
-        // 竖向列表的宽度按目录记：没有拖过的目录回到默认宽度。
-        t.list_width = session.list_width;
         let other = session
             .groups
             .iter()

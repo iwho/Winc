@@ -82,6 +82,11 @@ format-save-step-failed = didn’t { $task ->
         [fix] fix
        *[other] format
     }: { $error }
+format-organize-note = organized imports ({ $count ->
+        [one] { $count } line
+       *[other] { $count } lines
+    }) with { $tool }
+format-organize-failed = didn’t organize imports: { $error }
 format-saved-with-notes = Saved { $name }; { $notes }
 format-note-separator = { "; " }
 format-clean = Already formatted; no changes needed
@@ -140,6 +145,9 @@ format-tool-turned-off = { $task ->
        *[other] Formatting
     } is disabled for { $language } in Settings
 format-command-empty = The command is empty
+format-command-winc-dir-remote = { "{winc-dir}" } is only available for tools that run on this computer
+format-command-winc-dir-failed = Couldn’t find the folder that contains Winc
+format-remote-cwd-unavailable = Couldn’t determine the remote working directory. The tool wasn’t run
 format-command-unclosed-single-quote = Unclosed single quote in the command
 format-command-unclosed-double-quote = Unclosed double quote in the command
 format-no-formatter-installed = No { $language } formatter installed ({ $names })
@@ -148,6 +156,9 @@ format-range-reads-file = “{ $tool }” works on the whole file and can’t fo
 format-preset-tool-not-found = The project uses { $preset } ({ $reason }), but “{ $tool }” wasn’t found
 format-no-permission = “{ $tool }” isn’t executable
 format-spawn-failed = “{ $tool }” failed to start ({ $error })
+format-input-failed = Couldn’t send all the input to “{ $tool }”. Its output was ignored ({ $error })
+format-plugin-not-ready = “{ $name }” stopped before it could format the document
+format-plugin-no-access = “{ $name }” isn’t allowed to read this file, so it can’t format it
 format-timeout = “{ $tool }” didn’t finish within { $count ->
         [one] { $count } second
        *[other] { $count } seconds
@@ -159,7 +170,7 @@ format-transcript-note = (Working directory: the file’s folder; { $status })
 format-tool-error = “{ $tool }” failed (exit code { $code })
 format-tool-exited = “{ $tool }” quit unexpectedly
 format-no-output = “{ $tool }” returned no output
-format-tool-edited-file = “{ $tool }” modified the file on disk; use { "{temp-file}" } instead of { "{file}" } in the command
+format-output-unrelated = “{ $tool }” returned output unrelated to the text, so nothing was applied
 format-temp-file-local-only = The command for “{ $tool }” uses { "{temp-file}" }, which works only for local files
 format-temp-file-failed = Couldn’t use a temporary file: { $error }
 format-output-not-utf8 = Output from “{ $tool }” isn’t UTF-8 text
@@ -169,6 +180,7 @@ format-eslint-fatal = { $message } ({ $line }:{ $column })
 format-error-position = { " " }({ $line }:{ $column })
 format-file-too-large = The file is too large
 format-json-syntax-error = Invalid JSON at line { $line }, column { $column }
+format-temp-space = Not enough free space on the volume for temporary formatting files. Free up some space and try again.
 format-json-depth-limit = JSON nesting is too deep
 format-json-builtin = built-in JSON
 

@@ -6,8 +6,9 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::TokenKind;
-use crate::definition::{KINDS, Program, Rule, SKIP, WORD, action, mode_flags, role, rule_flags};
+use crate::definition::{Program, Rule, SKIP, WORD, action, mode_flags, role, rule_flags};
 use crate::limn_cache::clip_to_chars;
+use crate::scope::of_category;
 
 use super::{colors, matcher};
 
@@ -107,7 +108,7 @@ impl Compiled {
         let kind = self.program.modes[usize::from(frame.mode)].kind;
         let quoted = frame.embed.as_ref().map_or(
             matches!(
-                KINDS[usize::from(kind)].1,
+                of_category(kind).0,
                 Some(TokenKind::String | TokenKind::Comment)
             ),
             |embed| embed.quoted,
@@ -306,7 +307,7 @@ impl Compiled {
             } else if kind != SKIP {
                 value =
                     word || matches!(
-                        KINDS[usize::from(kind)].1,
+                        of_category(kind).0,
                         Some(
                             TokenKind::Builtin
                                 | TokenKind::Type
@@ -452,7 +453,7 @@ impl Compiled {
         let significant = |token: &Raw| token.kind != SKIP && !text(token).trim_ascii().is_empty();
         let mut previous = None;
         let mut next = 0;
-        let mut output: Option<(std::ops::Range<usize>, TokenKind)> = None;
+        let mut output: Option<(std::ops::Range<usize>, u8)> = None;
         for (index, token) in raw.iter().enumerate() {
             if next <= index {
                 next = (index + 1..raw.len())
@@ -476,19 +477,17 @@ impl Compiled {
                 previous = Some(text(token));
             }
             let kind = role.map_or(token.kind, |rule| rule.to);
-            let Some(kind) = KINDS[usize::from(kind)]
-                .1
-                .filter(|&kind| kind != TokenKind::Text)
-            else {
+            let (color, scope) = of_category(kind);
+            if color.is_none_or(|color| color == TokenKind::Text && !scope.is_punctuation()) {
                 continue;
-            };
+            }
             let Some(span) = clip_to_chars(source, token.start, token.end) else {
                 continue;
             };
             if let Some((last, last_kind)) = &mut output
                 && *last_kind == kind
                 && last.end == span.start
-                && matches!(kind, TokenKind::String | TokenKind::Comment)
+                && matches!(color, Some(TokenKind::String | TokenKind::Comment))
             {
                 last.end = span.end;
                 continue;
@@ -643,11 +642,11 @@ fn delimiter(rule: &Rule, matched: &str) -> Option<Arc<str>> {
 
 pub(super) fn limn_kind(kind: u8) -> limn::TokenKind {
     use limn::TokenKind as L;
-    match KINDS[usize::from(kind)].1 {
+    match of_category(kind).0 {
         Some(TokenKind::Keyword | TokenKind::Decorator | TokenKind::Tag | TokenKind::Strong) => {
             L::Keyword
         }
-        Some(TokenKind::Builtin | TokenKind::Constant) => L::Constant,
+        Some(TokenKind::Builtin | TokenKind::Constant | TokenKind::Variant) => L::Constant,
         Some(TokenKind::Type | TokenKind::Namespace | TokenKind::Emphasis) => L::Type,
         Some(TokenKind::String) => L::String,
         Some(TokenKind::Escape) => L::Escape,

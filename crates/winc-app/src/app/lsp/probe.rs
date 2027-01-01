@@ -27,6 +27,7 @@ impl App {
         if self.lsp_off(language) {
             self.lsp.probes.remove(&id);
             self.lsp.pending.remove(&id);
+            self.lsp.navigation.take_if(|nav| nav.origin.document == id);
             return;
         }
         let Some(path) = doc.path.as_ref() else {
@@ -37,9 +38,6 @@ impl App {
         let platform = plugin
             .then(|| crate::app::plugins::program_platform(Some(path)))
             .flatten();
-        if configured.is_none() && winc_lsp::auto_servers(language).next().is_none() {
-            return;
-        }
         let folder = self.editor.root();
         if !start
             && self.lsp.probes.get(&id).is_some_and(|p| {
@@ -49,6 +47,7 @@ impl App {
                     && p.configured.as_ref() == configured
                     && p.plugin == plugin
                     && p.platform == platform
+                    && p.python.as_deref() == self.code_box_python(id)
             })
         {
             return;
@@ -62,19 +61,29 @@ impl App {
         {
             return;
         }
-        if let Some(project) = self.project_for_lsp(path)
+        let path = path.clone();
+        if self.awaits_official_lsp(id, &path, language, request) {
+            return;
+        }
+        let known = self.lsp_servers();
+        let configured = self.lsp_commands_at(language, Some(&path));
+        if configured.is_none() && known.automatic(language).next().is_none() {
+            return;
+        }
+        let folder = self.editor.root();
+        if let Some(project) = self.project_for_lsp(&path)
             && self.needs_project(project)
         {
-            self.wait_for_project(project.to_path_buf(), id, path.clone(), language, request);
+            self.wait_for_project(project.to_path_buf(), id, path, language, request);
             return;
         }
         let configured = configured.cloned();
-        let bins = plugin.then(|| self.plugin_lsp_bins_at(language, Some(path)));
+        let bins = plugin.then(|| self.plugin_lsp_bins_at(language, Some(&path)));
         let bins = bins.flatten();
-        let needs = plugin.then(|| self.plugin_lsp_needs_at(language, Some(path)));
+        let needs = plugin.then(|| self.plugin_lsp_needs_at(language, Some(&path)));
         let (needs, formatter) = (needs.flatten(), self.format.formatter.clone());
-        let path = path.clone();
         let folder = folder.map(PathBuf::from);
+        let python = self.code_box_python(id).map(str::to_owned);
         let ticket = std::sync::Arc::new(());
         self.lsp.pending.insert(
             id,
@@ -83,6 +92,7 @@ impl App {
                 path: path.clone(),
                 language,
                 request,
+                waiting: false,
             },
         );
         let shell = self.format.formatter.shell().clone();
@@ -94,16 +104,22 @@ impl App {
             // 主目录按文件所在的主机取：远端的文件不受本机主目录的限制。
             let home = match winc_backend::is_remote(&path) {
                 true => winc_editor::remote_env::home_dir(&path),
-                false => winc_editor::wsl::home_dir(&path),
+                false => std::env::home_dir(),
             };
             let homes = home_spellings(home);
-            let root = winc_lsp::root_for(&path, language, folder.as_deref(), &homes, ROOT_FS);
+            let markers = catalog::root_markers(&known, language);
+            let (root, fallback_root) =
+                match winc_lsp::root_info(&path, &markers, folder.as_deref(), &homes, ROOT_FS) {
+                    Some((root, fallback)) => (Some(root), fallback),
+                    None => (None, false),
+                };
             let missing = needs.as_deref().and_then(|needs| {
                 let dir = root.as_deref().or(path.parent())?;
                 server_missing(&formatter, dir, needs, bins.as_deref())
             });
-            let selected = selection
-                .map(|name| configured::select_command(language, &name, configured.as_deref()));
+            let selected = selection.map(|name| {
+                configured::select_command(&known, language, &name, configured.as_deref())
+            });
             // 名称未知时降级到用户的默认命令，不阻断 LSP；降级的警告由 lsp_probed 在状态栏显示。
             let selection_warning = selected.as_ref().and_then(|s| {
                 if let configured::ProjectSelection::Unknown(msg) = s {
@@ -123,19 +139,23 @@ impl App {
                     None => vec![None],
                 },
             };
-            // environment 哨兵：在项目目录中查找内置服务器，标记 project = true。
+            // environment 哨兵：在项目目录中查找服务器，标记 project = true。
             let environment_found = matches!(
                 selected.as_ref(),
                 Some(configured::ProjectSelection::Environment)
             )
             .then(|| {
                 root.as_deref()
-                    .and_then(|root| shell.lsp_environment_program(language, root))
+                    .and_then(|root| shell.lsp_environment_program(&known, language, root))
             })
             .flatten();
-            let mut servers: Vec<Found> = (commands.into_iter())
+            let mut found_servers: Vec<(
+                Found,
+                Option<std::sync::Arc<winc_config::plugin::Server>>,
+            )> = (commands.into_iter())
                 .map(|entry| {
                     let command = entry.map(|e| e.line.as_str());
+                    let from_catalog = entry.is_some() && configured.is_none();
                     let root = match &missing {
                         Some(need) => Err(missing_text(need)),
                         None => root.clone().ok_or_else(|| t!("lsp-unavailable").to_owned()),
@@ -149,7 +169,8 @@ impl App {
                         }
                         _ => false,
                     };
-                    let mut vue = false;
+                    let mut paired = false;
+                    let mut found_preset = None;
                     let mut install = None;
                     let server = root.and_then(|root| {
                         // environment 哨兵：直接使用项目目录内找到的程序和参数，跳过 PATH 查找。
@@ -168,18 +189,29 @@ impl App {
                                     bins.as_deref(),
                                 ),
                                 _ => shell
-                                    .lsp_program(language, &root, command, &failed)
+                                    .lsp_program(&known, language, &root, command, &failed)
                                     .map(|(program, args)| (program, args, false)),
                             }
                         };
                         let (program, args, from_project) = resolved
                             .inspect_err(|error| {
-                                if !plugin && error.kind() == std::io::ErrorKind::NotFound {
-                                    install = Install::find(&formatter, &root, language, command);
+                                if error.kind() == std::io::ErrorKind::NotFound {
+                                    install =
+                                        Install::find(&formatter, &known, &root, language, command);
                                 }
                             })
                             .map_err(|error| error.to_string())?;
                         project |= from_project;
+                        let preset = companion::preset(&known, language, command, &program);
+                        let (overrides, plugin_env) = match entry {
+                            Some(e) => {
+                                (e.env.clone(), (plugin || from_catalog) && !e.env.is_empty())
+                            }
+                            None => match preset.filter(|server| !server.env.is_empty()) {
+                                Some(server) => (server.env.clone(), true),
+                                None => (Vec::new(), false),
+                            },
+                        };
                         let key = ServerKey {
                             root,
                             program,
@@ -187,47 +219,66 @@ impl App {
                             options: None,
                             user_options: None,
                             env: Vec::new(),
-                            overrides: entry.map(|e| e.env.clone()).unwrap_or_default(),
-                            plugin_env: plugin && entry.is_some_and(|e| !e.env.is_empty()),
+                            overrides,
+                            plugin_env,
+                            python: None,
                             project: None,
                         }
                         .configured(&settings, project_options.as_ref());
-                        let preset = vue::preset(language, command, &key.program);
-                        vue = preset.is_some_and(vue::is_vue);
+                        paired = preset.is_some_and(|server| server.companion.is_some());
+                        found_preset = preset.cloned();
                         Ok(match preset {
-                            Some(server) if server.name == "typescript-language-server" => {
-                                vue::with_plugin(&shell, key)
-                            }
-                            _ => key,
+                            Some(server) => companion::with_companion(&shell, &known, server, key),
+                            None => key,
                         })
                     });
-                    Found {
-                        server,
-                        vue,
-                        reuse: None,
-                        project,
-                        install,
-                    }
+                    (
+                        Found {
+                            server,
+                            paired,
+                            reuse: None,
+                            project,
+                            install,
+                        },
+                        found_preset,
+                    )
                 })
                 .collect();
-            // Vue 服务器的脚本功能由带插件的 TypeScript 服务器提供，与之同时运行。
-            if let Some(key) = servers
-                .iter()
-                .find(|f| f.vue)
-                .and_then(|f| f.server.as_ref().ok())
-                && !servers
-                    .iter()
-                    .any(|f| f.server.as_ref().is_ok_and(vue::hosts_plugin))
-            {
-                let server = vue::companion(&shell, &key.root, &key.program)
-                    .map(|key| key.configured(&settings, project_options.as_ref()));
-                servers.push(Found {
-                    server,
-                    vue: false,
-                    reuse: None,
-                    project: false,
-                    install: None,
+            if plugin {
+                keep_first_found(&mut found_servers);
+            }
+            // 与服务器配合的另一个服务器和它同时运行。
+            let paired = found_servers.iter().find_map(|(found, preset)| {
+                let key = found.server.as_ref().ok().filter(|_| found.paired)?;
+                let server = preset.as_deref()?;
+                Some((key, server, server.companion.as_deref()?))
+            });
+            let companion_found = paired
+                .filter(|_| {
+                    !found_servers
+                        .iter()
+                        .any(|(f, _)| f.server.as_ref().is_ok_and(companion::hosts_plugin))
+                })
+                .map(|(key, server, declared)| {
+                    let server = companion::companion(
+                        &shell,
+                        &known,
+                        &key.root,
+                        (server, declared, &key.program),
+                        &settings,
+                        project_options.as_ref(),
+                    );
+                    Found {
+                        server,
+                        paired: false,
+                        reuse: None,
+                        project: false,
+                        install: None,
+                    }
                 });
+            let mut servers: Vec<Found> = found_servers.into_iter().map(|(f, _)| f).collect();
+            if let Some(found) = companion_found {
+                servers.push(found);
             }
             Probe {
                 id,
@@ -237,9 +288,11 @@ impl App {
                 configured,
                 plugin,
                 platform,
+                python,
                 epoch,
                 start,
                 navigated: false,
+                fallback_root,
                 servers,
                 missing,
                 selection_warning,
@@ -269,6 +322,7 @@ impl App {
             && probe.plugin == self.plugin_lsp_at(probe.language, Some(&probe.path))
             && (!probe.plugin
                 || probe.platform == crate::app::plugins::program_platform(Some(&probe.path)))
+            && probe.python.as_deref() == self.code_box_python(probe.id)
             && probe.launches_with(&self.config.lsp_servers)
             && probe
                 .own_keys()
@@ -283,17 +337,20 @@ impl App {
             .is_some_and(|pending| std::sync::Arc::ptr_eq(&pending.ticket, &ticket))
         {
             self.lsp.pending.remove(&probe.id);
-            self.lsp_probed(probe);
+            if self.lsp_probed(probe) {
+                self.resume_navigation(&ticket);
+            }
         }
     }
 
-    /// 接收后台查找结果。文档、语言和配置均未改变时才使用。
-    pub(in crate::app) fn lsp_probed(&mut self, probe: Probe) {
+    /// 返回是否采用了后台查找结果。文档、语言或配置改变时丢弃结果。
+    pub(super) fn lsp_probed(&mut self, mut probe: Probe) -> bool {
         let id = probe.id;
         let fell_back = self.lsp.fell_back.remove(&id);
         if !self.current_lsp_probe(&probe) {
-            return;
+            return false;
         }
+        self.use_code_box_python(&mut probe);
         let epoch = probe.epoch;
         let (start, missing) = (probe.start, probe.missing.clone());
         let selection_warning = probe.selection_warning.clone();
@@ -358,9 +415,19 @@ impl App {
                 }
             }
             (None, Startup::Manual) => self.lsp_start_found(id),
+            (_, Startup::Origin(keys)) => {
+                for key in keys {
+                    if self.auto_starts_lsp(&key) {
+                        self.start_lsp(key, None);
+                    } else {
+                        self.offer_lsp(key);
+                    }
+                }
+            }
         }
         self.sync_lsp_documents();
         self.request_redraw();
+        true
     }
 
     /// 本项目的服务器未运行时，改用根目录包含文件的同命令服务器。
@@ -431,7 +498,14 @@ impl App {
         self.editor
             .active()
             .filter(|doc| eligible(doc))
-            .or_else(|| self.editor.documents.iter().find(|doc| eligible(doc)))
+            .or_else(|| self.editor.every().find(|doc| eligible(doc)))
             .map(|doc| doc.id)
     }
+}
+
+/// 插件为一种语言提供多个服务器时只保留第一个找到程序的，都没有找到时保留第一个。
+fn keep_first_found<T>(servers: &mut Vec<(Found, T)>) {
+    let first = servers.iter().position(|(found, _)| found.server.is_ok());
+    let kept = servers.drain(..).nth(first.unwrap_or(0));
+    servers.extend(kept);
 }

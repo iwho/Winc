@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// 语言服务器或调试功能的启用方式。未设置时按可用的服务自动决定。
+pub fn tool_mode_label(mode: Option<bool>) -> &'static str {
+    match mode {
+        None => t!("settings-tool-auto"),
+        Some(true) => t!("settings-tool-on"),
+        Some(false) => t!("settings-tool-off"),
+    }
+}
+
 /// 返回「背景显示方式」中选项 `choice` 的名字。
 pub fn background_fit_label(choice: winc_config::BackgroundFit) -> &'static str {
     use winc_config::BackgroundFit::{Fill, Fit, Stretch, Tile};
@@ -10,6 +19,17 @@ pub fn background_fit_label(choice: winc_config::BackgroundFit) -> &'static str 
         Fit => t!("settings-background-fit-fit"),
         Stretch => t!("settings-background-fit-stretch"),
         Tile => t!("settings-background-fit-tile"),
+    }
+}
+
+/// Markdown 默认视图。未指定时沿用上次手动选择的视图。
+pub fn markdown_view_label(view: Option<winc_config::MarkdownView>) -> &'static str {
+    use winc_config::MarkdownView;
+    match view {
+        None => t!("settings-markdown-view-last"),
+        Some(MarkdownView::Code) => t!("settings-markdown-view-code"),
+        Some(MarkdownView::Split) => t!("preview-mode-split"),
+        Some(MarkdownView::Preview) => t!("preview-mode-preview"),
     }
 }
 
@@ -34,24 +54,6 @@ pub fn split_preview_position_label(position: winc_config::SplitPosition) -> &'s
     }
 }
 
-/// 返回「应用图标」设置中款式 `icon` 的名字。
-pub fn app_icon_label(icon: winc_config::AppIcon) -> &'static str {
-    use winc_config::AppIcon::{
-        Blue, BlueTeal, GraphiteBlue, GraphiteOrange, WhiteBlue, WhiteBlueDot, WhiteOrange,
-        WhiteTeal,
-    };
-    match icon {
-        Blue => t!("settings-app-icon-blue"),
-        GraphiteOrange => t!("settings-app-icon-graphite-orange"),
-        WhiteOrange => t!("settings-app-icon-white-orange"),
-        WhiteBlueDot => t!("settings-app-icon-white-blue-dot"),
-        BlueTeal => t!("settings-app-icon-blue-teal"),
-        GraphiteBlue => t!("settings-app-icon-graphite-blue"),
-        WhiteBlue => t!("settings-app-icon-white-blue"),
-        WhiteTeal => t!("settings-app-icon-white-teal"),
-    }
-}
-
 /// 返回「大纲位置」设置中选项 `position` 的名字。
 pub fn outline_position_label(position: winc_config::OutlinePosition) -> &'static str {
     use winc_config::OutlinePosition::{Bottom, Right, Sidebar};
@@ -62,7 +64,7 @@ pub fn outline_position_label(position: winc_config::OutlinePosition) -> &'stati
     }
 }
 
-/// 返回把大纲移到 `position` 的菜单项的名字。
+/// 返回把大纲或「已打开的编辑器」移到 `position` 的菜单项的名字。
 pub fn outline_move_label(position: winc_config::OutlinePosition) -> &'static str {
     use winc_config::OutlinePosition::{Bottom, Right, Sidebar};
     match position {
@@ -154,11 +156,12 @@ pub fn drop_folder_label(choice: winc_config::FolderDrop) -> &'static str {
 
 /// 返回文件树「排序方式」设置中选项 `choice` 的名字。
 pub fn tree_sort_order_label(choice: winc_config::TreeSortOrder) -> &'static str {
-    use winc_config::TreeSortOrder::{Modified, Name};
+    use winc_config::TreeSortOrder::{Modified, Name, Type};
 
     match choice {
         Name => t!("settings-tree-sort-order-name"),
         Modified => t!("settings-tree-sort-order-modified"),
+        Type => t!("settings-tree-sort-order-type"),
     }
 }
 

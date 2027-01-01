@@ -29,7 +29,7 @@ pub(super) mod title_bar;
 pub(super) mod wallpaper;
 pub(super) mod window;
 #[cfg(all(unix, not(target_os = "macos")))]
-pub(in crate::app) mod window_icon;
+mod window_icon;
 
 /// 下一帧画好以后执行的操作，见 [`App::paint_then`]。
 pub(in crate::app) type AfterPaint = Box<dyn FnOnce(&mut App)>;
@@ -55,9 +55,13 @@ pub(crate) struct FrameState {
     /// 帧日志（`WINC_FRAME_LOG`）。
     frame_log: crate::frame_log::FrameLog,
     /// 已呈现的帧数，供测量钩子使用。
-    presented: usize,
+    pub(in crate::app) presented: usize,
     /// 是否需要重新绘制。
     pub(in crate::app) dirty: bool,
+    /// 上一帧画出的插件页面中是否有未结束的过渡，绘制每一帧之前清除。
+    pub(in crate::app) page_moving: bool,
+    /// 上一帧绘制的页面或对话框中是否有加载图标或加载条，绘制每一帧之前清除。
+    pub(in crate::app) page_spinning: bool,
     /// 增量重绘状态（局部脏区与滚动位块搬移）。
     pub(crate) incremental: damage::IncrementalRedraw,
     /// 等下一帧画好以后要做的事，见 [`App::paint_then`]。新的请求覆盖没来得及执行的旧请求。
@@ -66,6 +70,8 @@ pub(crate) struct FrameState {
 
 /// 各字体的行高、基线等尺寸和字符格的宽度（逻辑像素），随字体设置和缩放比例更新。
 pub(crate) struct TextMetrics {
+    /// 截断说明与「显示整行」各自占用的宽度，含左侧间距（逻辑像素）。
+    truncation: (f32, f32),
     /// 界面字体的行高、基线等尺寸（逻辑像素）。
     pub ui: Metrics,
     /// 等宽字体的行高、基线等尺寸（逻辑像素）。
@@ -124,6 +130,23 @@ impl TextMetrics {
         }
     }
 
+    /// 绘制期间字体系统由当前帧独占。提前测量，保持滚动限位与绘制使用相同的宽度。
+    fn measure_truncation(fonts: &FontSystem, sizes: &ViewFonts) -> (f32, f32) {
+        let font = Font::ui(sizes.ui_small);
+        let note = winc_i18n::t!("editor-line-truncated", count = MAX_LINE_CHARS);
+        (
+            4.0 + fonts.measure(font, &note),
+            8.0 + fonts.measure(font, winc_i18n::t!("editor-line-show-whole")),
+        )
+    }
+
+    /// 按列对齐的表格只显示截断说明，不提供「显示整行」。
+    pub(in crate::app) fn truncation_units(&self, aligned: bool) -> usize {
+        let (note, action) = self.truncation;
+        let width = if aligned { note } else { note + action };
+        (width / self.cell).ceil() as usize * text::SUB
+    }
+
     /// 返回字体 `fonts` 按字号 `sizes` 在缩放比例 `scale` 下的度量；等宽与终端字符格宽对齐到
     /// 整数物理像素（[`Metrics::on_pixel_grid`]）。
     pub(in crate::app) fn of(fonts: &FontSystem, sizes: &ViewFonts, scale: f32) -> Self {
@@ -133,6 +156,7 @@ impl TextMetrics {
             .metrics(Font::new(TERMINAL_FONT, sizes.terminal))
             .on_pixel_grid(scale);
         Self {
+            truncation: Self::measure_truncation(fonts, sizes),
             ui: fonts.metrics(Font::ui(sizes.ui)),
             mono,
             cell: mono.cell,
@@ -177,7 +201,7 @@ pub(crate) struct Opening {
     #[cfg(all(unix, not(target_os = "macos")))]
     activation: Option<winit::window::ActivationToken>,
     /// 向合成器申请的激活令牌的编号，和令牌发来后要切到前台的窗口（见
-    /// [`App::focus_window_with`]）。
+    /// [`App::request_focus`]）。
     #[cfg(all(unix, not(target_os = "macos")))]
     pub(crate) handoff: Option<(
         winit::event_loop::AsyncRequestSerial,
@@ -189,7 +213,7 @@ pub(crate) struct Opening {
 pub(crate) struct AppLink {
     /// 后台线程和系统回调通过该代理把事件送回事件循环（附带本窗口的编号，见 [`crate::winc`]）；
     /// 测试中没有事件循环，为 `None`。
-    pub(in crate::app) proxy: Option<crate::winc::WindowProxy>,
+    pub(crate) proxy: Option<crate::winc::WindowProxy>,
     /// 窗口的红绿灯（见 [`crate::macos::TrafficLights`]），窗口创建后才有，随窗口一同释放。
     #[cfg(target_os = "macos")]
     traffic_lights: Option<crate::macos::TrafficLights>,

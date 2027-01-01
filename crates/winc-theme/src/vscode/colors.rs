@@ -2,7 +2,7 @@
 
 use super::{Color, Tokens};
 
-/// 编辑区背景的键。其余颜色带透明度时叠在这一背景上。
+/// 编辑区背景的键。基本颜色带透明度时叠在这一背景上。
 pub(super) const BACKGROUND: &str = "editor.background";
 
 /// Winc 主题中的一种颜色，对应主题文件 `colors` 中的一个键。
@@ -52,8 +52,8 @@ impl Slot {
 
 /// 每种 Winc 颜色依次查找的工作台颜色键，取第一个有值的键。
 ///
-/// Winc 的侧栏和面板与编辑区同色，标签栏、状态栏和活动栏属于窗口边框，光标和当前行由主题
-/// 颜色推算。这些区域的键因此作为边框、强调色等颜色的后备。
+/// Winc 的侧栏和面板与编辑区同色，标签栏、状态栏和活动栏属于窗口边框。
+/// 这些区域和光标的键也作为边框、强调色等颜色的后备。
 pub(super) const WORKBENCH: &[(Slot, &[&str])] = &[
     (
         Slot::Frame,
@@ -181,6 +181,9 @@ pub(super) const WORKBENCH: &[(Slot, &[&str])] = &[
     (Slot::Syntax(0), &["editor.foreground"]),
 ];
 
+/// 枚举成员的独立作用域。
+const ENUM_MEMBER: &str = "variable.other.enummember";
+
 /// 每个语法色依次尝试的代表作用域，即语法文件通常为这类记号给出的作用域。
 ///
 /// 第一个有规则匹配的代表作用域决定颜色。匹配的规则中选择器最具体（段数最多）的一条生效，
@@ -231,14 +234,7 @@ pub(super) const SCOPES: [(usize, &[&str]); super::SYNTAX_COUNT - 1] = [
         &["variable.other.readwrite", "variable.other", "variable"],
     ),
     (11, &["variable.parameter", "meta.parameter"]),
-    (
-        12,
-        &[
-            "variable.other.constant",
-            "variable.other.enummember",
-            "constant.other",
-        ],
-    ),
+    (12, &["variable.other.constant", "constant.other"]),
     (
         13,
         &[
@@ -262,16 +258,19 @@ pub(super) const SCOPES: [(usize, &[&str]); super::SYNTAX_COUNT - 1] = [
     (17, &["entity.other.attribute-name"]),
     (18, &["constant.character.escape"]),
     (19, &["entity.name.function.preprocessor"]),
+    (20, &[ENUM_MEMBER]),
 ];
 
 /// 选择器 `selector` 匹配作用域 `scope` 时返回选择器的段数，否则返回 `None`。
 ///
-/// 选择器与作用域相同，或是作用域在某个点号之前的部分时匹配。含空格的选择器（后代选择器和
+/// 选择器与作用域相同，或是作用域在某个点号之前的部分时匹配。枚举成员只接受精确匹配，
+/// 未单独指定时沿用常量色，避免被宽泛的 `variable` 规则覆盖。含空格的选择器（后代选择器和
 /// 排除选择器）依赖记号所在的上下文，不匹配任何代表作用域。
 pub(super) fn specificity(selector: &str, scope: &str) -> Option<usize> {
     if selector.is_empty() || selector.contains(char::is_whitespace) {
         return None;
     }
     let rest = scope.strip_prefix(selector)?;
-    (rest.is_empty() || rest.starts_with('.')).then(|| selector.split('.').count())
+    (rest.is_empty() || (scope != ENUM_MEMBER && rest.starts_with('.')))
+        .then(|| selector.split('.').count())
 }

@@ -171,7 +171,7 @@ impl App {
             || self
                 .input
                 .pending_chord
-                .is_some_and(|chord| chord.holds(self.focus))
+                .is_some_and(|chord| chord.holds(self))
         {
             return false;
         }

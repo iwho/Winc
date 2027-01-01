@@ -7,7 +7,7 @@ cd "$root"
 source release/linux/target.sh
 source release/linux/baseline.env
 version="$(node release/common/version.mjs)"
-deb_version="${version//-/~}"
+deb_version="$(printf '%s' "$version" | tr '-' '~')"
 release="$root/target/$target/release"
 bundle="$release/bundle"
 tools="$root/target/release-tools"
@@ -46,7 +46,7 @@ Architecture: $deb_arch
 Maintainer: DEEIX-AI <41963680+Noxiven@users.noreply.github.com>
 Homepage: https://winc.si
 Depends: libc6 (>= $GLIBC_FLOOR), libgcc-s1, fontconfig, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libxrandr2, libwayland-client0
-Recommends: fonts-dejavu-core, poppler-utils
+Recommends: fonts-dejavu-core, poppler-utils, wl-clipboard
 Description: A lighter, faster desktop code editor
  A native Rust editor with its own rendering engine, Git integration and terminal.
 EOF

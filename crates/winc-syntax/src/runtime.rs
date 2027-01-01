@@ -213,7 +213,7 @@ impl LanguageRegistry {
         self.0.pending.load(Ordering::Acquire) != 0
     }
 
-    /// 返回语言 `id` 的语法，尚未编译时就地编译。用于只着色一次、不会等后台编译完再重画的
+    /// 返回语言 `id` 的语法，尚未编译完时就地编译。用于只着色一次、不会等后台编译完再重画的
     /// 代码块，只对内嵌规则这样的小定义使用。
     pub(crate) fn select_now(&self, id: &str) -> Option<Source> {
         let entry = (self.0.data.lock())
@@ -221,11 +221,14 @@ impl LanguageRegistry {
             .entries
             .get(id)
             .cloned()?;
-        if entry.status() == LanguageStatus::Registered {
+        if matches!(
+            entry.status(),
+            LanguageStatus::Registered | LanguageStatus::Compiling
+        ) {
             // 编译时不持有任务的锁：编译要读注册表，而查询状态在持有注册表时取任务的锁。
             let compiled = self.0.compile(&entry);
             let mut job = entry.job.lock().unwrap_or_else(PoisonError::into_inner);
-            if matches!(*job, Job::Idle) {
+            if matches!(*job, Job::Idle | Job::Pending) {
                 *job = compiled;
                 drop(job);
                 self.0.changed();
@@ -372,7 +375,8 @@ impl Inner {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 inner.pending.fetch_sub(1, Ordering::AcqRel);
-                if matches!(*job, Job::Removed) {
+                // select_now 可能已经发布了结果。后台任务仍须结清计数，但不能再次使缓存失效。
+                if !matches!(*job, Job::Pending) {
                     return;
                 }
                 *job = compiled;
@@ -450,7 +454,7 @@ impl Source {
                     let continued = colors::read(
                         start..end,
                         crate::limn_tokens::color(token.kind),
-                        |span, kind| {
+                        |span, kind, scope| {
                             let flags = if matches!(
                                 kind,
                                 Some(TokenKind::String | TokenKind::Escape | TokenKind::Comment)
@@ -459,7 +463,7 @@ impl Source {
                             } else {
                                 0
                             };
-                            emit(span, kind, flags)
+                            emit(span, kind, flags | scope)
                         },
                     );
                     stopped.set(!continued);

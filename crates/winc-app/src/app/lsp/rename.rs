@@ -10,6 +10,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use winc_core::{Lines, Selection};
+use winc_editor::MAX_CURSORS;
 use winc_lsp::{InteractiveRequest, PositionEncoding, RenameTarget, Request};
 
 use super::features::{Feature, Lane};
@@ -34,6 +35,8 @@ pub(crate) struct Renaming {
     before: (Vec<Selection>, usize),
     /// 已确认并发出请求，正在等待服务器应答：期间仍显示临时文本，拒绝编辑，可以移动光标。
     committed: bool,
+    /// 发出请求时服务器已收到的其他文档的版本。
+    synced: Vec<(DocumentId, u64)>,
     /// 重命名自身最近一次修改后的文本版本；与文档不一致说明文本被其他途径修改。
     revision: u64,
     /// 各处出现在当前文本中的位置。
@@ -91,7 +94,7 @@ impl Renaming {
 impl App {
     /// 请求服务器验证光标处的名称，或直接使用光标处的名称。只读文档不重命名。
     pub(in crate::app) fn show_lsp_rename(&mut self) {
-        if self.lsp_renaming() {
+        if self.lsp_renaming() || self.code_box_rename() {
             return;
         }
         if let Some(reason) = self.editor.active().and_then(Document::readonly_reason) {
@@ -190,13 +193,13 @@ impl App {
         server: ServerKey,
         span: Range<usize>,
         encoding: PositionEncoding,
-        ranges: Vec<winc_lsp::Range>,
+        ranges: Vec<winc_lsp::DocumentHighlight>,
     ) {
         let Some(rope) = self.editor.active().and_then(|doc| doc.text().rope()) else {
             return;
         };
         let ranges = (ranges.into_iter())
-            .filter_map(|range| encoding.char_range(rope, range))
+            .filter_map(|item| encoding.char_range(rope, item.range))
             .collect();
         self.begin_lsp_rename(server, span, ranges);
     }
@@ -231,8 +234,13 @@ impl App {
                 ranges.push(range);
             }
         }
-        let primary = ranges.partition_point(|r| r.start < span.start);
+        let mut primary = ranges.partition_point(|r| r.start < span.start);
         ranges.insert(primary, span);
+        // 名称长度按编辑的处数推算，只保留多光标实际编辑的范围，其中包含主选区。
+        let skip = primary.saturating_sub(MAX_CURSORS - 1);
+        ranges.drain(..skip);
+        ranges.truncate(MAX_CURSORS);
+        primary -= skip;
         let text = doc.text();
         let mut lines: Vec<usize> = ranges.iter().map(|r| text.line_of(r.start)).collect();
         lines.dedup();
@@ -245,6 +253,7 @@ impl App {
             total: text.end_pos(),
             before: doc.selections(),
             committed: false,
+            synced: Vec::new(),
             revision: doc.revision,
             marks: RenameMarks {
                 ranges,
@@ -392,6 +401,8 @@ impl App {
         }
         if let Some(state) = &mut self.lsp.rename {
             state.committed = true;
+            state.synced = synced(&self.lsp.sessions, &state.server);
+            state.synced.retain(|(id, _)| *id != state.doc);
             if let Some(doc) = self.editor.document_mut(state.doc) {
                 doc.set_selections(vec![doc.selection], 0);
             }
@@ -418,9 +429,14 @@ impl App {
             (self.editor.document(state.doc))
                 .is_some_and(|d| d.in_provisional() && d.revision == state.revision)
         });
+        let state = self.lsp.rename.as_mut();
+        let mut synced = state.map_or_else(Vec::new, |s| std::mem::take(&mut s.synced));
         self.revert_lsp_rename(false);
+        synced.extend(self.editor.document(doc).map(|d| (doc, d.revision)));
         match edit.filter(|_| intact) {
-            Some(edit) => self.apply_lsp_workspace(wake, edit, workspace::AfterEdit::Rename),
+            Some(edit) => {
+                self.apply_lsp_workspace(wake, edit, workspace::AfterEdit::Rename(synced));
+            }
             None => self.hint_at_name(t!("lsp-edit-failed")),
         }
     }
@@ -518,6 +534,17 @@ impl App {
             doc.set_selections(expected, primary);
         }
     }
+}
+
+/// 服务器 `key` 已收到的各文档的版本。
+pub(super) fn synced(
+    sessions: &HashMap<ServerKey, Session>,
+    key: &ServerKey,
+) -> Vec<(DocumentId, u64)> {
+    (sessions.get(key).into_iter())
+        .flat_map(|session| &session.documents)
+        .map(|(&id, sent)| (id, sent.revision))
+        .collect()
 }
 
 /// 范围 `span` 是否跨行：名称中不含换行，跨行的范围不就地编辑。

@@ -5,23 +5,26 @@ use std::path::PathBuf;
 
 use super::aux_layout::{aux_json, read_aux};
 use super::chosen::{chosen_json, read_chosen};
+use super::file_pages::{page_tabs_json, read_page_tabs};
 use super::places::read_views;
 use super::repositories::read_repositories;
+use super::sections::{SessionSection, read_sections, sections_json};
 use super::terminal::read_terminal_groups;
 use super::{
-    Json, Session, Tab, TerminalSession, panes_json, read_panes, repositories_json,
-    terminal_groups_json, window_frame, window_json,
+    Json, SearchSession, Session, Tab, TerminalSession, WindowFrame, panes_json, read_panes,
+    repositories_json, terminal_groups_json,
 };
 
 /// 返回现场 `session` 在状态文件中的写法。
 pub(super) fn session_json(session: &Session) -> Json {
     let path = |p: &PathBuf| Json::String(p.to_string_lossy().into_owned());
     let tab = |tab: &Tab| match tab {
-        Tab::File(file) => path(file),
+        Tab::File(file) => crate::files::tab_path_json(file),
         Tab::Untitled(name) => Json::object(vec![("untitled", Json::String(name.clone()))]),
     };
     let mut items = vec![("files", Json::Array(session.tabs.iter().map(tab).collect()))];
-    if !session.folder.as_os_str().is_empty() {
+    let standalone = session.folder.as_os_str().is_empty();
+    if !standalone {
         items.insert(0, ("folder", path(&session.folder)));
     }
     if let Some(active) = session.active {
@@ -57,13 +60,10 @@ pub(super) fn session_json(session: &Session) -> Json {
         items.push(("outline", Json::Object(files.collect())));
     }
     if let Some(t) = &session.terminal {
-        let number = |n: f32| Json::Number(f64::from(n));
         let mut fields = vec![
             ("tabs", Json::Array(t.tabs.iter().map(path).collect())),
             ("active", Json::Number(t.active as f64)),
             ("open", Json::Bool(t.open)),
-            ("height", number(t.height)),
-            ("width", number(t.width)),
         ];
         // 没有最大化时不写。
         if t.maximized {
@@ -74,10 +74,6 @@ pub(super) fn session_json(session: &Session) -> Json {
         }
         if t.other_maximized {
             fields.push(("otherMaximized", Json::Bool(true)));
-        }
-        // 竖向列表没有拖过时不写。
-        if t.list_width > 0.0 {
-            fields.push(("listWidth", number(t.list_width)));
         }
         if let Some(right) = t.right {
             fields.push(("right", Json::Bool(right)));
@@ -97,6 +93,11 @@ pub(super) fn session_json(session: &Session) -> Json {
             let outputs = t.outputs.iter().map(|o| Json::String(o.clone()));
             fields.push(("outputs", Json::Array(outputs.collect())));
         }
+        // 没有保持运行的终端时不写。
+        if t.kept.iter().any(|k| !k.is_empty()) {
+            let kept = t.kept.iter().map(|k| Json::String(k.clone()));
+            fields.push(("kept", Json::Array(kept.collect())));
+        }
         if let Some(groups) = terminal_groups_json(&t.groups) {
             fields.push(("groups", groups));
         }
@@ -115,6 +116,10 @@ pub(super) fn session_json(session: &Session) -> Json {
         let folders = session.folders.iter().map(&path);
         items.push(("folders", Json::Array(folders.collect())));
     }
+    if !session.chosen_folders.is_empty() {
+        let folders = session.chosen_folders.iter().map(&path);
+        items.push(("chosenFolders", Json::Array(folders.collect())));
+    }
     if session.readonly_all {
         items.push(("readOnlyAll", Json::Bool(true)));
     }
@@ -126,29 +131,45 @@ pub(super) fn session_json(session: &Session) -> Json {
         let files = session.pinned.iter().map(&path);
         items.push(("pinned", Json::Array(files.collect())));
     }
+    if !session.recent_files.is_empty() {
+        let files = session.recent_files.iter().map(&path);
+        items.push(("recentFiles", Json::Array(files.collect())));
+    }
     items.extend(chosen_json(&session.languages).map(|json| ("languages", json)));
     items.extend(chosen_json(&session.encodings).map(|json| ("encodings", json)));
+    items.extend(page_tabs_json(&session.page_tabs).map(|json| ("pageTabs", json)));
+    if !session.lsp_origins.is_empty() {
+        let map: BTreeMap<String, Json> = session
+            .lsp_origins
+            .iter()
+            .map(|(file, root)| (file.to_string_lossy().into_owned(), path(root)))
+            .collect();
+        items.push(("lspOrigins", Json::Object(map)));
+    }
     if let Some(name) = &session.name {
         items.push(("name", Json::String(name.clone())));
     }
     if let Some(project) = &session.project {
         items.push(("project", path(project)));
     }
-    // 展开是默认状态，不写。
-    if session.sidebar_hidden {
-        items.push(("sidebarHidden", Json::Bool(true)));
+    // 有目录时侧栏默认展开，没有目录时默认收起，只写与默认状态不同的开关。
+    if session.sidebar_hidden != standalone {
+        items.push(("sidebarHidden", Json::Bool(session.sidebar_hidden)));
     }
     if session.outline_open {
         items.push(("outlineOpen", Json::Bool(true)));
     }
-    if session.outline_height > 0.0 {
-        items.push((
-            "outlineHeight",
-            Json::Number(f64::from(session.outline_height)),
-        ));
+    if !session.sections.is_empty() {
+        items.push(("sections", sections_json(&session.sections)));
+    }
+    if let Some(panel) = &session.panel {
+        items.push(("pluginPanel", Json::object(panel.fields())));
+    }
+    if session.open_editors {
+        items.push(("openEditors", Json::Bool(true)));
     }
     if let Some(frame) = &session.window {
-        items.push(("window", window_json(frame)));
+        items.push(("window", frame.json()));
     }
     if let Some(panes) = &session.panes {
         items.push(("panes", panes_json(panes)));
@@ -159,7 +180,69 @@ pub(super) fn session_json(session: &Session) -> Json {
     if let Some(aux) = &session.aux {
         items.push(("aux", aux_json(aux)));
     }
+    if let Some(search) = session.search.as_ref().filter(|s| !s.is_empty()) {
+        items.push(("search", search_json(search)));
+    }
     Json::object(items)
+}
+
+/// 返回侧栏全局搜索筛选条件在状态文件中的写法，仅写入非空或为真的字段。
+fn search_json(search: &SearchSession) -> Json {
+    let mut fields = Vec::new();
+    if !search.include.is_empty() {
+        fields.push(("include", Json::String(search.include.clone())));
+        if let Some(root) = &search.mask_root {
+            fields.push((
+                "maskRoot",
+                Json::String(root.to_string_lossy().into_owned()),
+            ));
+        }
+        if search.mask_off {
+            fields.push(("maskOff", Json::Bool(true)));
+        }
+    }
+    if !search.exclude.is_empty() {
+        fields.push(("exclude", Json::String(search.exclude.clone())));
+    }
+    if search.include_ignored {
+        fields.push(("ignored", Json::Bool(true)));
+    }
+    if search.open_only {
+        fields.push(("openOnly", Json::Bool(true)));
+    }
+    if search.details_open {
+        fields.push(("detailsOpen", Json::Bool(true)));
+    }
+    Json::object(fields)
+}
+
+/// 读取侧栏全局搜索的筛选条件；全为默认值时返回 `None`。
+fn read_search(value: Option<&Json>) -> Option<SearchSession> {
+    let s = value?.as_object()?;
+    let include = s
+        .get("include")
+        .and_then(Json::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let exclude = s
+        .get("exclude")
+        .and_then(Json::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let mask_root = (!include.is_empty())
+        .then(|| s.get("maskRoot").and_then(Json::as_str).map(PathBuf::from))
+        .flatten();
+    let mask_off = !include.is_empty() && s.get("maskOff").and_then(Json::as_bool) == Some(true);
+    let search = SearchSession {
+        include,
+        exclude,
+        mask_root,
+        mask_off,
+        include_ignored: s.get("ignored").and_then(Json::as_bool) == Some(true),
+        open_only: s.get("openOnly").and_then(Json::as_bool) == Some(true),
+        details_open: s.get("detailsOpen").and_then(Json::as_bool) == Some(true),
+    };
+    (!search.is_empty()).then_some(search)
 }
 
 /// 读出状态文件中的一个现场；`folder` 是它所属的目录，没有打开目录的窗口的现场为空路径。
@@ -256,24 +339,21 @@ pub(super) fn read_session(
             names.map(str::to_owned).collect()
         });
         // 只认由字母、数字和 `-` 组成的文件名：状态文件被改过时也不会指到目录外的文件。
-        let outputs = t.get("outputs").and_then(Json::as_array).map(|outputs| {
+        let files = |key| {
             let plain = |o: &&str| o.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-            let outputs = outputs
-                .iter()
-                .map(|o| o.as_str().filter(plain).unwrap_or_default());
-            outputs.map(str::to_owned).collect()
-        });
+            let names = t.get(key).and_then(Json::as_array).unwrap_or_default();
+            let names = (names.iter()).map(|o| o.as_str().filter(plain).unwrap_or_default());
+            names.map(str::to_owned).collect::<Vec<_>>()
+        };
         let groups = read_terminal_groups(t, tabs.len());
         (!tabs.is_empty()).then(|| TerminalSession {
             active: number("active").map_or(0, |n| (n as usize).min(tabs.len() - 1)),
             tabs,
             names: names.unwrap_or_default(),
             shells: shells.unwrap_or_default(),
-            outputs: outputs.unwrap_or_default(),
+            outputs: files("outputs"),
+            kept: files("kept"),
             open: t.get("open").and_then(Json::as_bool).unwrap_or(false),
-            height: number("height").unwrap_or(0.0) as f32,
-            width: number("width").unwrap_or(0.0) as f32,
-            list_width: number("listWidth").unwrap_or(0.0) as f32,
             maximized: t.get("maximized").and_then(Json::as_bool).unwrap_or(false),
             other_open: t.get("otherOpen").and_then(Json::as_bool).unwrap_or(false),
             other_maximized: t
@@ -286,6 +366,14 @@ pub(super) fn read_session(
     });
     let folders = (s
         .get("folders")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten())
+    .filter_map(Json::as_str)
+    .map(PathBuf::from)
+    .collect();
+    let chosen_folders = (s
+        .get("chosenFolders")
         .and_then(Json::as_array)
         .into_iter()
         .flatten())
@@ -308,9 +396,23 @@ pub(super) fn read_session(
     .filter_map(Json::as_str)
     .map(PathBuf::from)
     .collect();
+    let mut recent_files = Vec::new();
+    for path in (s
+        .get("recentFiles")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten())
+    .filter_map(Json::as_str)
+    .filter(|p| !p.is_empty())
+    .map(PathBuf::from)
+    {
+        if !recent_files.contains(&path) && recent_files.len() < super::MAX_RECENT_FILES {
+            recent_files.push(path);
+        }
+    }
+    let standalone = folder.as_os_str().is_empty();
     Some(Session {
         folder,
-        tabs,
         active,
         bookmarks: marked_lines(s, "bookmarks"),
         breakpoints: marked_lines(s, "breakpoints"),
@@ -321,6 +423,7 @@ pub(super) fn read_session(
         run_folder: s.get("runFolder").and_then(Json::as_str).map(PathBuf::from),
         python: s.get("python").and_then(Json::as_str).map(PathBuf::from),
         folders,
+        chosen_folders,
         readonly,
         pinned,
         languages: read_chosen(s, "languages"),
@@ -328,23 +431,31 @@ pub(super) fn read_session(
         readonly_all: s.get("readOnlyAll").and_then(Json::as_bool) == Some(true),
         name: s.get("name").and_then(Json::as_str).map(str::to_owned),
         project: s.get("project").and_then(Json::as_str).map(PathBuf::from),
-        sidebar_hidden: (s.get("sidebarHidden").and_then(Json::as_bool)).unwrap_or(false),
+        sidebar_hidden: (s.get("sidebarHidden").and_then(Json::as_bool)).unwrap_or(standalone),
         outline_open: (s.get("outlineOpen").and_then(Json::as_bool)).unwrap_or(false),
-        outline_height: (s.get("outlineHeight").and_then(Json::as_number))
-            .filter(|n| n.is_finite() && *n > 0.0)
-            .map_or(0.0, |n| n as f32),
-        window: (s.get("window").and_then(Json::as_object)).and_then(window_frame),
+        sections: read_sections(s.get("sections")),
+        panel: s.get("pluginPanel").and_then(SessionSection::read),
+        open_editors: (s.get("openEditors").and_then(Json::as_bool)).unwrap_or(false),
+        window: s.get("window").and_then(WindowFrame::read),
         panes: s.get("panes").and_then(read_panes),
         repositories: read_repositories(s),
         aux: read_aux(s),
+        search: read_search(s.get("search")),
+        page_tabs: read_page_tabs(s, tabs.len()),
+        tabs,
+        lsp_origins: read_chosen(s, "lspOrigins")
+            .into_iter()
+            .map(|(file, root)| (file, PathBuf::from(root)))
+            .collect(),
+        recent_files,
     })
 }
 
-/// 读出现场中的一个标签：已保存的文件写成路径字符串，未保存过的新文件写成
+/// 读出现场中的一个标签，已保存的文件记录路径，未保存过的新文件写成
 /// `{"untitled": 备份文件名}`。
 fn read_tab(value: &Json) -> Option<Tab> {
-    if let Some(path) = value.as_str() {
-        return (!path.is_empty()).then(|| Tab::File(PathBuf::from(path)));
+    if let Some(path) = crate::files::read_tab_path(value) {
+        return Some(Tab::File(path));
     }
     let name = value.as_object()?.get("untitled")?.as_str()?;
     (!name.is_empty()).then(|| Tab::Untitled(name.to_owned()))

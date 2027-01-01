@@ -8,8 +8,9 @@ use std::collections::{BTreeSet, HashMap};
 use winc_config::plugin::{KeybindingTarget, Platform, When};
 use winc_syntax::Language;
 
-use super::interface::{Conditions, MatchInput, PluginTarget, add_patterns};
-use super::key_rows::{Assigned, KeyRows, Resolved, UserKeys};
+use super::code::{CodeSource, CodeTarget};
+use super::interface::{Conditions, PluginTarget, add_patterns};
+use super::key_rows::{self, Assigned, KeyRows, Resolved, UserKeys};
 use super::snippets::SnippetBody;
 use super::*;
 use winc_keymap::{Action, Context, KeyCode, Mods, Stroke};
@@ -20,8 +21,17 @@ pub(in crate::app) enum PluginKey {
     Command(usize),
     Steps(usize),
     Dialog(usize),
+    /// 代码插件的页面或动作，序号是 `Contributions` 中 `code_keys` 的下标。
+    Code(usize),
+    /// 用户为页面或动作指定的键，序号是 `user_code` 的下标。
+    UserCode(usize),
+    /// 快速打开面板的来源，序号是 `Contributions` 中 `pickers` 的下标。
+    Picker(usize),
     Chord,
 }
+
+/// 用户指定的键在 [`Binding::plugin`] 中的值。
+const USER: usize = usize::MAX;
 
 /// 按第一段按键查到的一个绑定。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -123,6 +133,8 @@ pub(super) struct Shortcuts {
     step_languages: Vec<Option<BTreeSet<&'static str>>>,
     /// 写了 `when` 的条目预先整理好的条件，按键时只比较，不读取文件。
     conditions: Vec<Conditions>,
+    /// 用户为页面或动作指定了键的目标。
+    user_code: Vec<CodeTarget>,
     /// 设置中列出的插件快捷键行。
     pub(super) rows: KeyRows,
 }
@@ -202,7 +214,11 @@ impl Shortcuts {
                                     };
                                     Some(EditorStep::Inline(body.clone()))
                                 }
-                                KeybindingTarget::Dialog(_) | KeybindingTarget::Steps(_) => None,
+                                KeybindingTarget::Dialog(_)
+                                | KeybindingTarget::Steps(_)
+                                | KeybindingTarget::Page(_)
+                                | KeybindingTarget::Main(_)
+                                | KeybindingTarget::Picker(_) => None,
                             };
                             let Some(value) = value else {
                                 if local {
@@ -221,6 +237,13 @@ impl Shortcuts {
                     KeybindingTarget::Dialog(id) => {
                         let target = active.dialog_ids.get(id).copied().map(PluginKey::Dialog);
                         (target, id.as_str())
+                    }
+                    KeybindingTarget::Page(id) | KeybindingTarget::Main(id) => {
+                        let target = active.code_key(index, row).map(PluginKey::Code);
+                        (target, id.as_str())
+                    }
+                    KeybindingTarget::Picker(id) => {
+                        (active.picker_index(id).map(PluginKey::Picker), id.as_str())
                     }
                 };
                 let (Some(keys), Some(target)) = (winc_keymap::parse_spec(spec), target) else {
@@ -353,6 +376,14 @@ impl Shortcuts {
             let target = match *resolved {
                 Resolved::Command(index) => PluginKey::Command(index),
                 Resolved::Dialog(index) => PluginKey::Dialog(index),
+                Resolved::Picker(index) => PluginKey::Picker(index),
+                Resolved::Code => {
+                    let Some(code) = key_rows::code_target(id) else {
+                        continue;
+                    };
+                    self.user_code.push(code);
+                    PluginKey::UserCode(self.user_code.len() - 1)
+                }
                 Resolved::Snippet => {
                     if !active.snippets.names.contains_key(*id) {
                         continue;
@@ -364,7 +395,7 @@ impl Shortcuts {
                 let entry = Binding {
                     second: keys.1,
                     target,
-                    plugin: usize::MAX,
+                    plugin: USER,
                     when: None,
                 };
                 let bindings = self.keys.entry(keys.0).or_default();
@@ -419,17 +450,73 @@ impl App {
         pending: Option<Stroke>,
     ) -> Option<PluginKey> {
         let first = pending.unwrap_or(stroke);
-        let shortcuts = &self.contributions()?.shortcuts;
-        let keys = shortcuts.keys.get(&first)?;
+        let active = self.contributions()?;
+        let keys = active.shortcuts.keys.get(&first)?;
         let context = self.key_context();
+        let mut resolve = self.plugin_key_resolver(active, context);
+        self.plugin_bindings(first, keys, context)
+            .iter()
+            .find_map(|binding| match (pending, binding.second) {
+                (None, None) => resolve(binding),
+                (None, Some(_)) => resolve(binding).map(|_| PluginKey::Chord),
+                (Some(_), Some(next)) if next == stroke => resolve(binding),
+                _ => None,
+            })
+    }
+
+    /// 菜单只让出当前窗口能处理的按键。等待组合键时只查已按下的第一段。
+    #[cfg(target_os = "macos")]
+    pub(in crate::app) fn plugin_menu_strokes(
+        &self,
+        context: Context,
+        pending: Option<Stroke>,
+    ) -> Vec<Stroke> {
+        // 窗口内菜单只处理本级菜单项的按键，不派发插件快捷键。
+        if self.popup().is_some() {
+            return Vec::new();
+        }
+        let Some(active) = self.contributions() else {
+            return Vec::new();
+        };
+        let mut resolve = self.plugin_key_resolver(active, context);
+        let keys = &active.shortcuts.keys;
+        if let Some(first) = pending {
+            let Some(bindings) = keys.get(&first) else {
+                return Vec::new();
+            };
+            return self
+                .plugin_bindings(first, bindings, context)
+                .iter()
+                .filter_map(|binding| {
+                    let second = binding.second?;
+                    resolve(binding).map(|_| second)
+                })
+                .collect();
+        }
+        keys.iter()
+            .filter_map(|(&first, bindings)| {
+                self.plugin_bindings(first, bindings, context)
+                    .iter()
+                    .find_map(&mut resolve)
+                    .map(|_| first)
+            })
+            .collect()
+    }
+
+    /// 终端中的按键优先级和当前编辑语言同时约束菜单与按键派发。
+    fn plugin_bindings<'a>(
+        &self,
+        first: Stroke,
+        keys: &'a Bindings,
+        context: Context,
+    ) -> &'a [Binding] {
         if context == Context::Terminal
             && !first.mods.has(Mods::META)
             && (cfg!(target_os = "macos")
                 || !first.mods.has(Mods::CTRL | Mods::SHIFT)
-                || self.config.terminal_application_priority == Some(true)
-                || !self.terminal_at_prompt())
+                || !self.terminal_allows_chord(first))
         {
-            return None;
+            return &[];
         }
         let language = if keys.languages.is_empty() || self.focus != Focus::Editor {
             None
@@ -438,74 +525,59 @@ impl App {
                 .active()
                 .map(|doc| doc.highlighter.language().id)
         };
-        let mut input = None;
-        for &Binding {
-            second,
-            target,
-            when,
-            ..
-        } in keys.for_language(language)
-        {
-            if let Some(when) = when {
-                let input = input.get_or_insert_with(|| self.plugin_key_input());
-                if !shortcuts.conditions[when].matches(input) {
-                    continue;
-                }
-            }
-            let target = if let PluginKey::Command(index) = target {
-                let context = self.plugin_command_context();
-                let active = self.contributions()?;
-                let id = &active.commands[index].id;
-                let Some(&index) = active.command_ids[id]
-                    .iter()
-                    .find(|&&index| context.available(&active.commands[index]))
-                else {
-                    continue;
-                };
-                PluginKey::Command(index)
-            } else {
-                target
-            };
-            if let PluginKey::Action(action) = target
-                && (!action.unbound_scope().covers(context) || !self.action_available(action))
-            {
-                continue;
-            }
-            if let PluginKey::Steps(index) = target
-                && (self.focus != Focus::Editor
-                    || !self.can_insert_plugin_snippet()
-                    || !self.snippet_language_allows(shortcuts.step_languages[index].as_ref()))
-            {
-                continue;
-            }
-            if let PluginKey::Dialog(index) = target {
-                let platform = self.plugin_command_context().platform();
-                let available = self
-                    .contributions()
-                    .and_then(|active| active.dialogs.get(index))
-                    .is_some_and(|dialog| matches_platform(dialog.platforms, platform));
-                if !available {
-                    continue;
-                }
-            }
-            match (pending, second) {
-                (None, None) => return Some(target),
-                (None, Some(_)) => return Some(PluginKey::Chord),
-                (Some(_), Some(next)) if next == stroke => return Some(target),
-                _ => {}
-            }
-        }
-        None
+        keys.for_language(language)
     }
 
-    /// 判断快捷键 `when` 时当前文档与项目的情况。焦点不在编辑区时没有目标文件。
-    fn plugin_key_input(&self) -> MatchInput<'_> {
-        let platform = self.plugin_command_context().platform();
-        let input = self.interface_input(PluginTarget::Active, platform);
-        if self.focus == Focus::Editor {
-            input
-        } else {
-            input.without_file()
+    /// 同一次按键或菜单同步中，按需取得一次命令上下文和 `when` 的匹配条件。
+    fn plugin_key_resolver(
+        &self,
+        active: &Contributions,
+        context: Context,
+    ) -> impl FnMut(&Binding) -> Option<PluginKey> {
+        let shortcuts = &active.shortcuts;
+        let mut input = None;
+        let command = std::cell::LazyCell::new(move || self.plugin_command_context());
+        move |binding| {
+            if let Some(when) = binding.when {
+                let input = input.get_or_insert_with(|| {
+                    let input = self.interface_input(PluginTarget::Active, command.platform());
+                    if self.focus == Focus::Editor {
+                        input
+                    } else {
+                        input.without_file()
+                    }
+                });
+                if !shortcuts.conditions[when].matches(input) {
+                    return None;
+                }
+            }
+            let available = match binding.target {
+                PluginKey::Command(index) => {
+                    let id = &active.commands[index].id;
+                    let &index = active.command_ids[id]
+                        .iter()
+                        .find(|&&index| command.available(&active.commands[index]))?;
+                    return Some(PluginKey::Command(index));
+                }
+                PluginKey::Action(action) => {
+                    action.unbound_scope().covers(context) && self.action_available(action)
+                }
+                PluginKey::Steps(index) => {
+                    self.focus == Focus::Editor
+                        && self.can_insert_plugin_snippet()
+                        && self.snippet_language_allows(shortcuts.step_languages[index].as_ref())
+                }
+                PluginKey::Dialog(index) => {
+                    matches_platform(active.dialogs.get(index)?.platforms, command.platform())
+                }
+                PluginKey::Picker(index) => {
+                    matches_platform(active.pickers.get(index)?.platforms(), command.platform())
+                }
+                PluginKey::Code(index) => self.code_key_available(index),
+                PluginKey::UserCode(index) => self.code_available(shortcuts.user_code.get(index)?),
+                PluginKey::Chord => false,
+            };
+            available.then_some(binding.target)
         }
     }
 
@@ -531,6 +603,20 @@ impl App {
             PluginKey::Command(index) => Some(self.run_plugin_command(index)),
             PluginKey::Steps(index) => Some(self.run_plugin_steps(index)),
             PluginKey::Dialog(index) => Some(self.open_plugin_dialog(index, PluginTarget::Active)),
+            PluginKey::Picker(index) => Some(self.open_picker_source(index)),
+            PluginKey::Code(index) => {
+                let target = self.contributions()?.code_keys.get(index)?.2.clone();
+                Some(self.run_code_target(&target, CodeSource::Key, PluginTarget::Active))
+            }
+            PluginKey::UserCode(index) => {
+                let target = self
+                    .contributions()?
+                    .shortcuts
+                    .user_code
+                    .get(index)?
+                    .clone();
+                Some(self.run_code_target(&target, CodeSource::Key, PluginTarget::Active))
+            }
             PluginKey::Chord => None,
         }
     }

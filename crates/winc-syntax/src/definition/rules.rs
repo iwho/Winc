@@ -37,6 +37,7 @@ pub const KINDS: &[(&str, Option<TokenKind>)] = &[
     ("warning", Some(TokenKind::Warning)),
     ("separator", Some(TokenKind::Separator)),
     ("interpolation", Some(TokenKind::Interpolation)),
+    ("variant", Some(TokenKind::Variant)),
 ];
 /// 普通文本。
 pub const TEXT: u8 = 0;
@@ -108,14 +109,10 @@ pub mod role {
 }
 
 fn kind(name: &str, at: &str) -> Result<u8, String> {
-    KINDS
-        .iter()
-        .position(|k| k.0 == name)
-        .map(|i| i as u8)
-        .ok_or_else(|| {
-            let all: Vec<&str> = KINDS.iter().map(|k| k.0).collect();
-            format!("{at}: unknown kind `{name}` (one of {})", all.join(", "))
-        })
+    crate::scope::category(name).ok_or_else(|| {
+        let all: Vec<&str> = KINDS.iter().map(|k| k.0).collect();
+        format!("{at}: unknown kind `{name}` (one of {})", all.join(", "))
+    })
 }
 
 /// 去掉字符串开头的引号标记。

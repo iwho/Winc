@@ -26,7 +26,7 @@ impl Cx<'_, '_> {
             .max()
             .unwrap_or(0)
             .max(aligns.len());
-        if cols == 0 {
+        if cols == 0 || rows.is_empty() {
             return Flow {
                 height: 0.0,
                 first_baseline: None,
@@ -363,7 +363,7 @@ mod tests {
                 frame,
                 base: 16.0,
                 prose: FontKind::Ui,
-                token: &|_| Color::hex(0x0000ff),
+                token: &|_, _| Color::hex(0x0000ff),
                 surface: Color::hex(0xffffff),
                 accent,
                 colors: Colors::new(text, Color::hex(0x808080), accent, false)

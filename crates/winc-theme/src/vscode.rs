@@ -7,12 +7,15 @@ pub use sources::{Source, installed};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use winc_config::Json;
 use winc_i18n::t;
+use winc_syntax::Language;
 
 use super::list::BuiltIn;
-use super::{Color, Palette, SYNTAX_COUNT, Tokens, custom, luminance, mix};
+use super::semantic::{Rule, SemanticColors};
+use super::{Color, Palette, SYNTAX_COUNT, TokenStyle, Tokens, custom, luminance, opaque};
 
 /// 导入自 VS Code 配色文件的结果。
 #[derive(Debug)]
@@ -30,7 +33,7 @@ pub struct Import {
 impl Import {
     /// 生成可独立保存的 Winc 主题文件内容。
     pub fn file(&self, name: &str) -> String {
-        custom::theme_file(name, self.base, &self.tokens)
+        custom::theme_file(name, self.base, &self.tokens, &self.palette)
     }
 }
 
@@ -88,6 +91,7 @@ struct Layers {
     root: Option<PathBuf>,
     colors: BTreeMap<String, Json>,
     rules: Vec<Json>,
+    semantic: BTreeMap<String, Json>,
     kind: Option<String>,
     name: Option<String>,
     skipped: usize,
@@ -162,10 +166,19 @@ impl Layers {
                     .extend_from_slice(tokens.as_array().ok_or_else(|| invalid("tokenColors"))?);
             }
         }
-        self.skipped += data
-            .get("semanticTokenColors")
-            .and_then(Json::as_object)
-            .map_or(0, BTreeMap::len);
+        if let Some(rules) = data.get("semanticTokenColors").and_then(Json::as_object) {
+            // 合并继承的规则前先统一语言标识，避免导出后同一选择器出现多次。
+            for (selector, value) in rules {
+                let key = if let Some((name, id)) = selector.split_once(':')
+                    && let Some(language) = Language::from_vscode(id.trim())
+                {
+                    format!("{}:{}", name.trim(), language.id)
+                } else {
+                    selector.clone()
+                };
+                self.semantic.insert(key, value.clone());
+            }
+        }
         if let Some(kind) = data.get("type").and_then(Json::as_str) {
             self.kind = Some(kind.to_owned());
         }
@@ -195,41 +208,71 @@ fn rgba(value: &str) -> Option<Color> {
     Some(color)
 }
 
-// 用户主题保存为六位十六进制数，预览也使用取整后的同一颜色。
-fn over(color: Color, background: Color) -> Color {
-    if color.a == 1.0 {
-        return color;
+/// 更新作用域槽位的最佳匹配：同样具体的匹配由后出现的规则替换。
+fn pick_best<T: Copy>(
+    slot: &mut Option<(usize, usize, usize, T)>,
+    rank: usize,
+    depth: usize,
+    index: usize,
+    value: Option<T>,
+) {
+    if let Some(value) = value
+        && slot.is_none_or(|(r, d, ..)| rank < r || (rank == r && depth >= d))
+    {
+        *slot = Some((rank, depth, index, value));
     }
-    let c = mix(color, background, color.a);
-    let byte = |v: f32| (v * 255.0).round() as u8;
-    Color::hex(u32::from_be_bytes([0, byte(c.r), byte(c.g), byte(c.b)]))
 }
 
-/// 按作用域规则得出的语法色，下标同 [`Tokens::resolved_syntax`]。
+/// 规则 `index` 是否为任一槽位的生效规则。
+fn won<T>(slots: &[Option<(usize, usize, usize, T)>; SYNTAX_COUNT], index: usize) -> bool {
+    slots
+        .iter()
+        .flatten()
+        .any(|&(_, _, winner, _)| winner == index)
+}
+
+/// 按作用域规则得出的语法色与字体样式，下标同 [`Tokens::resolved_syntax`]。
 ///
-/// 没有作用域的规则给出普通文字的颜色。没有前景色、不是任何语法色的生效规则或带字体样式的
-/// 规则计入跳过的数量。
-fn syntax(layers: &mut Layers) -> [Option<Color>; SYNTAX_COUNT] {
+/// 没有作用域的规则给出普通文字的颜色或字体样式。既没有有效前景色也没有有效字体样式、
+/// 不是任何语法槽位的生效规则或带不支持的字体样式修饰词的规则计入跳过的数量。
+fn syntax(layers: &mut Layers) -> ([Option<Color>; SYNTAX_COUNT], [TokenStyle; SYNTAX_COUNT]) {
     let mut colors = [None; SYNTAX_COUNT];
-    // 每个语法色当前生效的规则：代表作用域的序号、选择器段数、规则序号和颜色。
-    let mut best: [Option<(usize, usize, usize, Color)>; SYNTAX_COUNT] = [None; SYNTAX_COUNT];
+    let mut styles = [TokenStyle::PLAIN; SYNTAX_COUNT];
+    // 每个语法槽位当前生效的颜色和样式规则：代表作用域的序号、选择器段数、规则序号和值。
+    let mut best_color: [Option<(usize, usize, usize, Color)>; SYNTAX_COUNT] = [None; SYNTAX_COUNT];
+    let mut best_style: [Option<(usize, usize, usize, TokenStyle)>; SYNTAX_COUNT] =
+        [None; SYNTAX_COUNT];
     let mut scoped = Vec::new();
     for (index, rule) in layers.rules.iter().enumerate() {
         let settings = rule.get("settings");
-        let Some(fg) = settings
+        let fg = settings
             .and_then(|s| s.get("foreground"))
             .and_then(Json::as_str)
-            .and_then(rgba)
-        else {
+            .and_then(rgba);
+        let (font_style, unsupported) = match settings.and_then(|s| s.get("fontStyle")) {
+            Some(value) => match value.as_str() {
+                Some(raw) => TokenStyle::from_font_style(raw),
+                None => (None, true),
+            },
+            None => (None, false),
+        };
+        if fg.is_none() && font_style.is_none() {
             layers.skipped += 1;
             continue;
-        };
+        }
         let Some(scope) = rule.get("scope") else {
-            colors[0] = Some(fg);
+            if let Some(color) = fg {
+                colors[0] = Some(color);
+            }
+            if let Some(style) = font_style {
+                styles[0] = style;
+            }
+            if unsupported {
+                layers.skipped += 1;
+            }
             continue;
         };
-        let styled = settings.and_then(|s| s.get("fontStyle")).is_some();
-        scoped.push((index, styled));
+        scoped.push((index, unsupported));
         let scopes = scope.as_array().unwrap_or(std::slice::from_ref(scope));
         for selector in scopes
             .iter()
@@ -242,27 +285,26 @@ fn syntax(layers: &mut Layers) -> [Option<Color>; SYNTAX_COUNT] {
                     let Some(depth) = colors::specificity(selector, name) else {
                         continue;
                     };
-                    // 规则按出现顺序处理，同样具体的匹配由后出现的规则替换。
-                    if best[key].is_none_or(|(r, d, ..)| rank < r || (rank == r && depth >= d)) {
-                        best[key] = Some((rank, depth, index, fg));
-                    }
+                    pick_best(&mut best_color[key], rank, depth, index, fg);
+                    pick_best(&mut best_style[key], rank, depth, index, font_style);
                 }
             }
         }
     }
-    for (index, styled) in scoped {
-        let used = best
-            .iter()
-            .flatten()
-            .any(|&(_, _, winner, _)| winner == index);
-        if !used || styled {
+    for (index, unsupported) in scoped {
+        if !(won(&best_color, index) || won(&best_style, index)) || unsupported {
             layers.skipped += 1;
         }
     }
-    for (color, found) in colors.iter_mut().zip(best).skip(1) {
+    for (color, found) in colors.iter_mut().zip(best_color).skip(1) {
         *color = found.map(|(.., fg)| fg);
     }
-    colors
+    for (style, found) in styles.iter_mut().zip(best_style).skip(1) {
+        if let Some((.., value)) = found {
+            *style = value;
+        }
+    }
+    (colors, styles)
 }
 
 /// 加载继承的颜色和语法规则。扩展声明的名称、外观优先于文件本身。
@@ -300,7 +342,7 @@ fn convert_in(
     fallback_dark: bool,
 ) -> Result<Import, String> {
     layers.load(path, &mut Vec::new(), &mut { BYTE_LIMIT })?;
-    let syntax = syntax(&mut layers);
+    let (syntax, styles) = syntax(&mut layers);
     let lookup = |key: &str| -> Result<Option<Color>, String> {
         let Some(value) = layers.colors.get(key) else {
             return Ok(None);
@@ -308,13 +350,15 @@ fn convert_in(
         if matches!(value, Json::Null) {
             return Ok(None);
         }
-        value.as_str().and_then(rgba).map(Some).ok_or_else(|| {
+        let color = value.as_str().and_then(rgba).ok_or_else(|| {
             format!(
                 "{}: {key}: {}",
                 path.display(),
                 t!("theme-import-invalid-color")
             )
-        })
+        })?;
+        // 光标色还用作强调色的后备，不能把全透明光标合成为与底色相同的强调色。
+        Ok((key != "editorCursor.foreground" || color.a > 0.0).then_some(color))
     };
     let background = lookup(colors::BACKGROUND)?;
     let dark = source
@@ -329,19 +373,33 @@ fn convert_in(
     let base = BuiltIn::closest(dark, background);
     let mut tokens = base.tokens;
     if let Some(c) = background {
-        tokens.card = over(c, tokens.card);
+        tokens.card = opaque(c, tokens.card);
     }
     let card = tokens.card;
     for (i, color) in syntax.into_iter().enumerate() {
         if let Some(c) = color {
-            tokens.set_syntax(i, over(c, card));
+            tokens.set_syntax(i, opaque(c, card));
         }
     }
     for &(slot, keys) in colors::WORKBENCH {
         if let Some(c) = keys.iter().find_map(|key| lookup(key).transpose()) {
-            *slot.color(&mut tokens) = over(c?, card);
+            *slot.color(&mut tokens) = opaque(c?, card);
         }
     }
+    tokens.overrides.import(lookup)?;
+    tokens.overrides.syntax_styles = styles;
+    let mut rules = Vec::with_capacity(layers.semantic.len());
+    for (selector, value) in &layers.semantic {
+        match Rule::new(selector, value).filter(|rule| !rule.is_empty()) {
+            Some(mut rule) => {
+                rule.paint.color = rule.paint.color.map(|color| opaque(color, card));
+                rules.push(rule);
+            }
+            None => layers.skipped += 1,
+        }
+    }
+    let mut palette = base.build(tokens);
+    palette.semantic = SemanticColors::new(rules).map(Arc::new);
     let name = source
         .map(|s| s.name.as_str())
         .or(layers.name.as_deref())
@@ -351,9 +409,101 @@ fn convert_in(
         .to_owned();
     Ok(Import {
         name,
-        palette: base.build(tokens),
+        palette,
         tokens,
         skipped: layers.skipped,
         base: base.id,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vscode_import_maps_font_style_including_style_only_and_reset_rules() {
+        let dir = std::env::temp_dir().join(format!("winc-vscode-style-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("theme.jsonc");
+        let text = r##"{
+            "name": "Styled",
+            "type": "dark",
+            "colors": {
+                "editor.background": "#1f2430",
+                "editor.foreground": "#d4d4d4"
+            },
+            "semanticTokenColors": {
+                "method": { "bold": true, "foreground": "#FF0000" },
+                "method:typescriptreact": { "italic": true },
+                "method.declaration": { "bold": false },
+                "function:typescriptreact": "#00FF00",
+                "method:rust": { "fontStyle": "underline" }
+            },
+            "tokenColors": [
+                { "scope": "keyword", "settings": { "foreground": "#c678dd", "fontStyle": "italic" } },
+                { "scope": "keyword.control", "settings": { "fontStyle": "underline" } },
+                { "scope": "entity.name.type", "settings": { "fontStyle": "bold" } },
+                { "scope": "comment", "settings": { "foreground": "#7f848e", "fontStyle": "italic" } },
+                { "scope": "comment.line.double-slash", "settings": { "fontStyle": "" } },
+                { "scope": "string", "settings": { "foreground": "#98c379", "fontStyle": "italic underline" } }
+            ]
+        }"##;
+        std::fs::write(&path, text).unwrap();
+
+        let imported = convert(&path, None, true).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(imported.skipped, 3);
+        assert_eq!(
+            imported.palette.kind_style(winc_syntax::TokenKind::Keyword),
+            TokenStyle {
+                italic: true,
+                bold: false
+            }
+        );
+        assert_eq!(
+            imported.palette.kind_style(winc_syntax::TokenKind::Type),
+            TokenStyle {
+                italic: false,
+                bold: true
+            }
+        );
+        assert_eq!(
+            imported.palette.kind_style(winc_syntax::TokenKind::Comment),
+            TokenStyle::PLAIN
+        );
+        assert_eq!(
+            imported.palette.kind_style(winc_syntax::TokenKind::String),
+            TokenStyle {
+                italic: true,
+                bold: false
+            }
+        );
+
+        let file = imported.file("Styled");
+        let (reloaded, problems) = custom::parse_theme("styled", &file).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(reloaded.palette, imported.palette);
+        let (kind, scope) = winc_syntax::semantic_kind("method").unwrap();
+        let tsx = scope.in_language(winc_syntax::LanguageKey::of("tsx"));
+        assert_eq!(
+            reloaded.palette.token_style(kind, tsx),
+            TokenStyle {
+                bold: true,
+                italic: true
+            }
+        );
+        assert!(!reloaded.palette.token_style(kind, scope).italic);
+        assert_eq!(reloaded.palette.token(kind, tsx), Color::hex(0x00ff00));
+        let (_, declaration) = winc_syntax::semantic_kind("method.declaration").unwrap();
+        let declaration = declaration.in_language(tsx.language());
+        assert_eq!(
+            reloaded.palette.token_style(kind, declaration),
+            TokenStyle {
+                bold: false,
+                italic: true
+            }
+        );
+    }
 }

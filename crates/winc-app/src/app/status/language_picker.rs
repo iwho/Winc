@@ -103,38 +103,58 @@ impl App {
         if self.editor.active().is_none_or(|d| d.title.is_some()) {
             return;
         }
+        self.open_language_picker(crate::app::workspace::picker::LanguagePick::Document, true);
+    }
+
+    /// 命令「使用指定语言格式化所选内容」：在面板中选择语言，按该语言格式化当前选区，不改变
+    /// 文档本身的语言。
+    pub(in crate::app) fn open_format_selection_language_menu(&mut self) {
+        let Some(doc) = self.editor.active() else {
+            return;
+        };
+        if doc.readonly || !doc.holds_file_text() {
+            return;
+        }
+        if doc.selection.is_empty() {
+            self.flash(winc_i18n::t!("cmd-no-selection"));
+            return;
+        }
+        self.open_language_picker(
+            crate::app::workspace::picker::LanguagePick::FormatSelection,
+            false,
+        );
+    }
+
+    fn open_language_picker(
+        &mut self,
+        purpose: crate::app::workspace::picker::LanguagePick,
+        select_current: bool,
+    ) {
         self.finish_name_input();
         let picker = &mut self.overlays.picker;
-        picker.places = None;
+        picker.mode = crate::app::workspace::picker::PickerMode::Languages(purpose);
         picker.log_choices = None;
-        picker.branch_rows = None;
-        picker.location_rows = None;
-        picker.folders = false;
-        picker.recent_files = false;
-        picker.vim_list = None;
-        picker.remote = None;
-        picker.languages = true;
-        picker.wsl_distros = false;
         picker.tab_windows = None;
-        picker.snippets = false;
-        picker.python = None;
-        picker.notices = false;
         picker.open = true;
         picker.doc = self.editor.active().map(|d| d.id);
         picker.input.set_text("");
         self.set_focus(Focus::Picker);
         self.picker_refresh();
-        // 停在当前的语言上（纯文本停在「纯文本」）：回车不改变，上下移动即可换到相邻的语言。
-        let current = self.editor.active().map(|d| d.highlighter.language().id);
-        let plain = current == Some(winc_syntax::detect("").id);
-        let languages = self.editor.languages();
-        let at = (self.overlays.picker.hits.iter()).position(|&hit| {
-            match LanguageRow::of(hit, languages.len()) {
-                Some(LanguageRow::Plain) => plain,
-                Some(LanguageRow::Language(i)) => languages.get(i).map(|l| l.id) == current,
-                _ => false,
-            }
-        });
+        let at = if select_current {
+            // 停在当前的语言上（纯文本停在「纯文本」）：回车不改变，上下移动即可换到相邻的语言。
+            let current = self.editor.active().map(|d| d.highlighter.language().id);
+            let plain = current == Some(winc_syntax::detect("").id);
+            let languages = self.editor.languages();
+            (self.overlays.picker.hits.iter()).position(|&hit| {
+                match LanguageRow::of(hit, languages.len()) {
+                    Some(LanguageRow::Plain) => plain,
+                    Some(LanguageRow::Language(i)) => languages.get(i).map(|l| l.id) == current,
+                    _ => false,
+                }
+            })
+        } else {
+            None
+        };
         self.overlays.picker.selected = at.unwrap_or(0);
         self.relayout();
         self.picker_reveal();
@@ -142,11 +162,13 @@ impl App {
         self.request_redraw();
     }
 
-    /// 按查询筛选语言：没有查询时先列「自动检测」（文档有文件名时）、「纯文本」和最近选择的
-    /// 语言，之后按名字排列其余语言；有查询时按 [`rank`] 排列，同一等级内按名字排列。
+    /// 按查询筛选语言：没有查询时先列「自动检测」（文档有文件名且用于更改文档语言时）、「纯文本」
+    /// 和最近选择的语言，之后按名字排列其余语言；有查询时按 [`rank`] 排列，同一等级内按名字排列。
     pub(in crate::app) fn language_picker_refresh(&mut self) {
         let needle = needle(self.overlays.picker.input.text());
-        let named = self.editor.active().is_some_and(|d| d.path.is_some());
+        let formatting = self.overlays.picker.language_pick()
+            == Some(crate::app::workspace::picker::LanguagePick::FormatSelection);
+        let named = !formatting && self.editor.active().is_some_and(|d| d.path.is_some());
         let mut rows: Vec<LanguageRow> = named.then_some(LanguageRow::Detect).into_iter().collect();
         rows.push(LanguageRow::Plain);
         let all = self.editor.languages();
@@ -185,18 +207,26 @@ impl App {
             .map_or_else(Vec::new, |row| matched(&needle, row.title(languages)))
     }
 
-    /// 使用选中的语言，与状态栏语言菜单中选中同一项相同。
+    /// 使用选中的语言：更改文档语言时与状态栏语言菜单相同，格式化选区时按所选语言格式化。
     pub(in crate::app) fn language_picker_accept(&mut self) {
         let hit = self.overlays.picker.hits.get(self.overlays.picker.selected);
         let Some(row) = hit.and_then(|&hit| LanguageRow::of(hit, self.editor.languages().len()))
         else {
             return;
         };
+        let pick = self.overlays.picker.language_pick();
         let Some(id) = self.editor.active().map(|d| d.id) else {
             return;
         };
         self.close_picker();
         self.set_focus(Focus::Editor);
+        if pick == Some(crate::app::workspace::picker::LanguagePick::FormatSelection) {
+            let Some(language) = row.language(self.editor.languages()) else {
+                return;
+            };
+            self.format_selection_as(language);
+            return;
+        }
         let command = match row {
             LanguageRow::Detect => MenuCommand::DetectLanguage,
             LanguageRow::Plain => MenuCommand::UsePlainText,

@@ -8,11 +8,24 @@ use crate::app::workspace::panes::{PaneRects, TabDrop};
 
 impl App {
     /// 编辑器中的终端标签所在的终端栏。
-    pub(in crate::app) fn editor_terminal_group(&self, document: DocumentId) -> Option<usize> {
+    pub(crate) fn editor_terminal_group(&self, document: DocumentId) -> Option<usize> {
         self.terminal
             .groups
             .iter()
             .position(|group| group.editor == Some(document))
+    }
+
+    /// 编辑器中的终端栏只持有一个标签。
+    pub(crate) fn editor_terminal_tab(&self, document: DocumentId) -> Option<&TermTab> {
+        let at = self.editor_terminal_group(document)?;
+        self.terminal.group_tabs(at).first()
+    }
+
+    /// 还未启动的编辑器终端也保留通用终端图标。
+    pub(crate) fn editor_terminal_icon(&self, document: DocumentId) -> TabIcon {
+        self.editor_terminal_tab(document)
+            .map(|tab| tab.tab_icon(self, self.terminal_right()))
+            .unwrap_or_default()
     }
 
     /// 当前终端位于编辑器标签里。
@@ -97,7 +110,7 @@ impl App {
         }
     }
 
-    /// 编辑区中的终端标签显示终端的名字（[`TermTab::label`]）：自定名称、程序设的标题或前台
+    /// 编辑区中的终端标签沿用面板的名字（[`TermTab::tab_label`]）：自定名称、程序设的标题或前台
     /// 进程变化后调用；返回是否有标签的名字变了。
     pub(in crate::app) fn sync_terminal_editor_titles(&mut self) -> bool {
         let mut changed = false;
@@ -111,9 +124,9 @@ impl App {
             let Some(doc) = self.editor.document_mut(document) else {
                 continue;
             };
-            let name = tab.label();
-            if doc.title.as_deref() != Some(name) {
-                doc.title = Some(name.to_owned());
+            let name = tab.tab_label();
+            if doc.title.as_deref() != Some(name.as_ref()) {
+                doc.title = Some(name.into_owned());
                 changed = true;
             }
         }
@@ -205,6 +218,14 @@ impl App {
         self.focus_pane(pane);
         if let Some(index) = self.editor.index_of(document) {
             self.activate_tab(index);
+        }
+    }
+
+    /// 进入文档 `document` 对应的编辑器终端的标签重命名。
+    pub(in crate::app) fn open_editor_terminal_rename(&mut self, document: DocumentId) {
+        self.focus_editor_terminal_document(document);
+        if self.activate_editor_terminal() {
+            self.open_terminal_rename(self.terminal.active);
         }
     }
 
@@ -305,7 +326,7 @@ impl App {
         });
         let Some(tab) = tab else { return };
         self.make_room_for_editor();
-        let index = self.editor.new_terminal(tab.label());
+        let index = self.editor.new_terminal(&tab.tab_label());
         let document = self.editor.documents[index].id;
         if self.terminal.groups.is_empty() {
             self.terminal.groups.push(TermGroup::empty(1.0));
@@ -436,11 +457,7 @@ impl App {
             self.forget_terminal_tab(id);
         }
         self.tidy_terminal_groups();
-        if self.terminal.tab_count() == 0 && self.terminal.want.is_empty() {
-            self.terminal.client = None;
-            self.terminal.ready = false;
-            self.terminal.crashed = false;
-        }
+        self.terminal.release_idle_client();
     }
 
     /// 关闭指定编辑器终端标签前确认其中正在运行的程序，不影响其他终端。
@@ -448,19 +465,16 @@ impl App {
         &mut self,
         documents: &[DocumentId],
     ) -> bool {
-        if self.window.handle.is_none() || self.config.terminal_confirm_close == Some(false) {
-            return false;
-        }
-        let busy = self.terminal.groups.iter().enumerate().any(|(at, group)| {
-            group.editor.is_some_and(|id| documents.contains(&id))
-                && self
-                    .terminal
-                    .group_tabs(at)
-                    .iter()
-                    .flat_map(TermTab::panes)
-                    .any(|tab| tab.busy().is_some())
-        });
-        busy && self.confirm_terminal_quit(CloseRequest::Tabs(documents.to_vec()))
+        let has_terminal = self
+            .terminal
+            .groups
+            .iter()
+            .any(|group| group.editor.is_some_and(|id| documents.contains(&id)));
+        has_terminal
+            && self.confirm_terminal_quit(CloseRequest::Tabs(
+                self.editor.panes.focused,
+                documents.to_vec(),
+            ))
     }
 
     /// 面板终端拖入编辑器的目标，与文件标签使用相同的边缘拆分和标签插入位置。
@@ -544,7 +558,7 @@ impl App {
     /// 未把终端放回临时展开的空面板时恢复原来的收起状态。
     pub(in crate::app) fn finish_terminal_drag_panel(&mut self) {
         if std::mem::take(&mut self.terminal.drag_opened)
-            && !self.terminal.dock_has_tabs(Dock::Primary)
+            && !self.dock_has_terminal_content(Dock::Primary)
         {
             self.set_terminal_open(false);
             self.terminal.primary.motion = None;
@@ -555,7 +569,7 @@ impl App {
 
 /// 返回编辑区中的终端占用的范围：窗格的内容 `body` 向上延伸一个终端标签栏的高度，终端的内容
 /// 仍从 `body` 的上沿开始。
-fn lifted(body: Rect) -> Rect {
+pub(super) fn lifted(body: Rect) -> Rect {
     let lift = header_height(Rect::new(body.x, body.y - HEADER, body.w, 0.0));
     Rect::new(body.x, body.y - lift, body.w, body.h + lift)
 }

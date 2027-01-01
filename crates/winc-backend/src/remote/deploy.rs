@@ -13,11 +13,11 @@
 //! 上用 Git Bash 等登录时运行原来的脚本，系统名归为 `Windows-<架构>`。
 //!
 //! 服务进程保存在 `<上传目录>/<内容摘要>/winc-server`（Windows 主机上加 `.exe`）：不同版本、不同
-//! 架构的程序摘要不同，互不覆盖。每次连接只保留用上的这一个版本，其余的随即删除。上传中断（例如
-//! 连接被结束）留下的临时文件也在连接时删除。
+//! 架构的程序摘要不同，互不覆盖。每次连接只保留用上的这一个版本，其余的随即删除（macOS 和
+//! Windows 主机上仍在运行的除外）。上传中断（例如连接被结束）留下的临时文件也在连接时删除。
 //!
-//! 登录阶段没有时限（可能在等待用户输入密码）；远端要求上传之后，长时间没有进展就结束连接并
-//! 报告超时（见 [`UPLOAD_STALL`]）。
+//! 登录阶段没有时限（可能在等待用户输入密码）。检查、上传程序或等待启动握手时，长时间没有进展就结束
+//! 连接并报告超时（见 [`INSTALL_STALL`]）。
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
@@ -35,9 +35,13 @@ use crate::Target;
 /// 脚本写成一行：`sh` 读完一整行才开始执行，此后才上传程序，上传的内容不会被 `sh` 当作脚本
 /// 读走。输出的每一行以 `winc:` 开头，与登录脚本的输出区分；先报告主机的系统。上传的内容先写入
 /// 临时文件 `winc-server.<进程号>`，字节数相符后才改名；已有程序的字节数与本机的不符时重新
-/// 上传。启动前清理上传目录中名字是小写十六进制摘要的子目录，其余内容不动：删除其中进程号已不
+/// 上传。上传时只让用户自己访问文件，之后恢复原来的 `umask`，服务进程启动的终端和命令沿用它。
+/// 主目录不可用时上传到 `/tmp` 中名字固定的目录，任何用户都可能先建好它：不属于用户自己或是
+/// 符号链接时不使用，直接失败。
+/// 启动前只清理名字是小写十六进制摘要的真实子目录，不跟随链接。删除其中进程号已不
 /// 存在的临时文件（正在进行的上传不受影响）；其他版本的子目录中只有服务进程时删除它，再删除变空
-/// 的子目录。只删文件和空目录，不递归。
+/// 的子目录。只删文件和空目录，不递归。macOS 上保留正在运行的其他版本，服务进程要用自己的程序
+/// 文件再次启动自身，那里没有 Linux 的 `/proc` 可以代替已删除的文件。
 const SCRIPT: &str = concat!(
     "dir=$1; shift; sys=$(uname -s)-$(uname -m); digest=; x=; ",
     "case $sys in MINGW*|MSYS*|CYGWIN*) sys=Windows-$(uname -m); x=.exe ;; esac; ",
@@ -47,17 +51,21 @@ const SCRIPT: &str = concat!(
     "done; ",
     "if [ -z \"$digest\" ]; then echo \"winc:unsupported $sys\"; exit 0; fi; ",
     "case $dir in ",
-    "\"\") if [ -n \"$HOME\" ] && [ \"$HOME\" != \"/\" ] && [ -w \"$HOME\" ]; then dir=$HOME/.winc-server; else dir=/tmp/.winc-server-$(id -u); fi ;; ",
+    "\"\") if [ -n \"$HOME\" ] && [ \"$HOME\" != \"/\" ] && [ -w \"$HOME\" ]; then dir=$HOME/.winc-server; else dir=/tmp/.winc-server-$(id -u); ",
+    "mkdir -m 700 \"$dir\" 2>/dev/null; ",
+    "if [ -L \"$dir\" ] || [ ! -d \"$dir\" ] || [ ! -O \"$dir\" ] || ! chmod 700 \"$dir\"; then ",
+    "echo \"$dir is not a directory of the current user\" >&2; echo \"winc:failed\"; exit 1; fi; fi ;; ",
     "\"~/\"*) dir=$HOME/${dir#\"~/\"} ;; ",
     "esac; ",
     "bin=$dir/$digest/winc-server$x; ",
     "if [ ! -x \"$bin\" ] || [ $(wc -c < \"$bin\") -ne \"$size\" ]; then ",
-    "echo \"winc:need $sys\"; umask 077; ",
+    "echo \"winc:need $sys\"; mask=$(umask); umask 077; ",
     "mkdir -p \"$dir/$digest\" && tmp=$bin.$$ && head -c \"$size\" > \"$tmp\" && ",
     "[ $(wc -c < \"$tmp\") -eq \"$size\" ] && chmod 700 \"$tmp\" && mv -f \"$tmp\" \"$bin\" || ",
     "{ rm -f \"$tmp\"; echo \"winc:failed\"; exit 1; }; ",
-    "fi; ",
+    "umask \"$mask\"; fi; ",
     "for old in \"$dir\"/*; do name=${old##*/}; ",
+    "[ ! -L \"$old\" ] && [ -d \"$old\" ] || continue; ",
     "rest=$(printf %s \"$name\" | tr -d 0-9a-f); ",
     "[ -n \"$name\" ] && [ -z \"$rest\" ] || continue; ",
     "for tmp in \"$old/winc-server$x\".*; do pid=${tmp##*.}; ",
@@ -65,6 +73,7 @@ const SCRIPT: &str = concat!(
     "kill -0 \"$pid\" || rm -f \"$tmp\"; ",
     "done; ",
     "[ \"$name\" = \"$digest\" ] && continue; ",
+    "case $sys in Darwin-*) ps -Axwwo comm= | grep -qxF \"$old/winc-server\" && continue ;; esac; ",
     "[ \"$(ls -A \"$old\")\" = winc-server$x ] && rm -f \"$old/winc-server$x\"; ",
     "rmdir \"$old\"; ",
     "done 2>/dev/null; ",
@@ -94,13 +103,11 @@ const MESSAGE_MAX: usize = 4 << 10;
 /// 错误输出通常随子进程结束而关闭；`ssh` 留在后台的共用连接进程可能继续持有它，不能无限等待。
 const MESSAGE_WAIT: Duration = Duration::from_millis(500);
 
-/// 远端要求上传之后，允许连接没有进展的最长时间（60 秒）。
+/// 检查、上传或启动服务进程时允许没有进展的最长时间（60 秒）。
 ///
-/// 进展是 `ssh` 接收了一段程序的内容（见 [`SEND_CHUNK`]）；读到脚本的下一行时上传阶段结束。
-/// 程序只有 2 到 3 MB，正常时内容持续送出，传完后远端保存并报告启动只需几秒；Windows 上安全
-/// 软件检查新程序可能再用去十几秒。超过这个时间判定上传卡住：结束连接并报告超时，不让用户一直
-/// 等待。
-const UPLOAD_STALL: Duration = Duration::from_secs(60);
+/// 上传时每写入一段内容（见 [`SEND_CHUNK`]）重新计时。脚本报告启动后，即使沿用已安装的程序，
+/// 也要在这个时间内完成握手。Windows 上安全软件检查新程序可能需要十几秒。
+const INSTALL_STALL: Duration = Duration::from_secs(60);
 
 /// 上传时每次写入的最大字节数（64 KiB，常见的管道缓冲区大小）：一次写入整个程序会阻塞到全部
 /// 送出，期间看不到进展。
@@ -152,6 +159,8 @@ impl std::fmt::Debug for Program {
 /// 部署所需的全部内容。
 #[derive(Clone, Debug, Default)]
 pub struct Deploy {
+    /// 仅对明确开启压缩的 SSH 目标询问对端是否支持逐帧压缩。
+    pub compression: bool,
     /// 远端的上传目录；空表示 `~/.winc-server`，以 `~/` 开头的相对于远端的主目录。
     pub dir: String,
     /// 各个系统上的服务进程。
@@ -210,6 +219,9 @@ impl Deploy {
                 &words,
             ));
         }
+        if let Some(distro) = target.distro() {
+            return Ok(super::wsl::deploy_command(distro, &words));
+        }
         let (program, values) = words.split_at(3);
         let mut command = ssh(target, options);
         command.args(PROBE).args(program);
@@ -265,7 +277,13 @@ impl Deploy {
                 format!("{system}=@({digest},{})", program.size)
             })
             .collect();
+        let args = if self.compression {
+            "$s.Arguments='--zlib';"
+        } else {
+            ""
+        };
         WINDOWS_SCRIPT
+            .replace("@ARGS@", args)
             .replace("@DIR@", &dir)
             .replace("@PROGRAMS@", &programs.join(";"))
     }
@@ -307,13 +325,13 @@ Move-Item -Force -LiteralPath $tmp -Destination $bin
 }catch{if($f){$f.Dispose()};Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue;Say 'failed';exit 1}
 }
 $live=@(Get-Process).Id
-Get-ChildItem -LiteralPath $d -Directory -ErrorAction SilentlyContinue|Where-Object{$_.Name -cmatch '^[0-9a-f]+$'}|ForEach-Object{
+Get-ChildItem -LiteralPath $d -Attributes 'Directory+!ReparsePoint' -ErrorAction SilentlyContinue|Where-Object{$_.Name -cmatch '^[0-9a-f]+$'}|ForEach-Object{
 Get-ChildItem -LiteralPath $_.FullName -File -Force -ErrorAction SilentlyContinue|Where-Object{$_.Name -cmatch '^winc-server\.exe\.(\d+)$' -and $live -notcontains $Matches[1]}|Remove-Item -Force -ErrorAction SilentlyContinue
 if($_.Name -ne $p[0]){$i=@(Get-ChildItem -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue);if($i.Count -eq 1 -and $i[0].Name -eq 'winc-server.exe'){Remove-Item -Force -LiteralPath $i[0].FullName -ErrorAction SilentlyContinue};try{[IO.Directory]::Delete($_.FullName)}catch{}}
 }
 Say 'ready'
 $s=New-Object Diagnostics.ProcessStartInfo $bin
-$s.UseShellExecute=$false
+@ARGS@$s.UseShellExecute=$false
 $r=[Diagnostics.Process]::Start($s)
 $r.WaitForExit()
 exit $r.ExitCode
@@ -358,7 +376,7 @@ pub enum ConnectError {
     Failed(String),
     /// 没能取出要上传的服务进程（例如下载失败）；内容是给用户看的原因，取出的内容不对时为空。
     Fetch(String),
-    /// 远端要求上传之后，连接 60 秒没有进展：上传卡住，连接已结束。
+    /// 检查、上传程序或等待启动握手时超时，连接已结束。
     TimedOut,
     /// 无法启动子进程，或启动服务进程后交换协议版本失败。
     Io(io::Error),
@@ -474,8 +492,8 @@ impl Connection {
     /// 把引导脚本写进它的标准输入，按需上传服务进程，并与启动后的服务进程交换协议版本。
     ///
     /// `command` 的标准输入输出接到本进程；标准错误只用于在失败时说明原因。登录阶段没有时限
-    /// （可能在等待用户输入），调用方用 `abort` 中止；远端要求上传之后，连接 60 秒没有进展时
-    /// 返回 [`ConnectError::TimedOut`]。
+    /// （可能在等待用户输入），调用方用 `abort` 中止。检查或上传 60 秒没有进展或启动后 60 秒内没有
+    /// 完成握手时返回 [`ConnectError::TimedOut`]。
     ///
     /// # Errors
     ///
@@ -526,6 +544,7 @@ impl Connection {
         // 自成一个进程组：中止时连同它启动的进程一起结束（见 `abandon`）。
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let wsl = command.get_program() == "wsl.exe";
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -549,11 +568,10 @@ impl Connection {
 
         let watch = Watch::new(abort);
         let report = |stage: Stage| {
-            // 取出程序（可能要下载）不算上传卡住：看守从开始上传时才计时。
+            // 收到主机类型即已登录。取出本机程序或下载时暂停计时，启动后由握手自己计时。
             match stage {
-                Stage::Fetching => {}
-                Stage::Uploading => watch.arm(),
-                Stage::Starting => watch.disarm(),
+                Stage::Checking | Stage::Uploading => watch.arm(),
+                Stage::Fetching | Stage::Starting => watch.disarm(),
             }
             report(stage);
         };
@@ -561,10 +579,14 @@ impl Connection {
             inner: &mut output,
             watch: &watch,
         };
+        let mut kept = Kept {
+            inner: &mut input,
+            tail: Vec::new(),
+        };
         let step = match windows {
-            None => bootstrap(&mut input, &mut sending, deploy, &report),
-            Some(shell) => read_line(&mut input).and_then(|line| {
-                let step = follow(line, &mut input, &mut sending, deploy, &report)?;
+            None => bootstrap(&mut kept, &mut sending, deploy, &report),
+            Some(shell) => read_line(&mut kept).and_then(|line| {
+                let step = follow(line, &mut kept, &mut sending, deploy, &report)?;
                 // 脚本报告的是 Windows 的系统名；登录 shell 由调用方给出。
                 Ok(match step {
                     Step::Ready(_, arch) => Step::Ready(Host::Windows(shell), arch),
@@ -572,6 +594,7 @@ impl Connection {
                 })
             }),
         };
+        let printed = kept.tail;
         let Some(child) = abort.take() else {
             return Err(ConnectError::Aborted);
         };
@@ -590,14 +613,19 @@ impl Connection {
                 abandon(&mut child);
                 return Err(ConnectError::Fetch(reason));
             }
-            // 读写失败也是因为子进程结束了：上传卡住时由看守结束，否则原因在它的错误输出中。
+            // 读写失败也是因为子进程结束了：检查或上传卡住时由看守结束，否则原因在它的错误输出中。
             Ok(Step::Ended) | Err(_) => {
                 drop(output);
                 abandon(&mut child);
                 if watch.fired() {
                     return Err(ConnectError::TimedOut);
                 }
-                return Err(ConnectError::Failed(errors.wait()));
+                let mut reason = errors.wait();
+                // `wsl.exe` 把自身的错误写到标准输出，错误输出中只有警告。
+                if wsl {
+                    reason = format!("{}\n{reason}", unmarked(&printed));
+                }
+                return Err(ConnectError::Failed(reason.trim().to_owned()));
             }
         };
         // 引导阶段已读入缓冲区的内容属于服务进程的应答，连同缓冲区一起交出。
@@ -611,11 +639,15 @@ impl Connection {
             }
             state.link = Some(Arc::clone(&connection.link));
         }
-        match connection.hello() {
+        match connection.hello(Some(Instant::now() + INSTALL_STALL), deploy.compression) {
             Ok(()) => Ok(connection),
             Err(_) if abort.is_aborted() => Err(ConnectError::Aborted),
             // 看守恰在报告启动的同时结束了子进程。
             Err(_) if watch.fired() => Err(ConnectError::TimedOut),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                connection.link.kill();
+                Err(ConnectError::TimedOut)
+            }
             // 服务进程没能启动（例如目录不允许执行）：原因在错误输出中，握手的错误只是结果。
             Err(error) => Err(match errors.wait() {
                 reason if reason.is_empty() => ConnectError::Io(error),
@@ -628,6 +660,8 @@ impl Connection {
 /// 连接在登录之后经过的阶段；此前是建立网络连接和登录，由 `ssh` 进行。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
+    /// 已收到远端引导脚本报告的主机类型，正在检查是否已有可用的服务进程。
+    Checking,
     /// 远端没有这一版本的服务进程，正在取出要上传的程序（本机没有时下载）。
     Fetching,
     /// 远端没有这一版本的服务进程，正在上传。
@@ -660,9 +694,14 @@ fn bootstrap(
     report: &dyn Fn(Stage),
 ) -> io::Result<Step> {
     // 远端没有读取（例如登录失败）时写入失败，原因由错误输出说明。
+    let end: &[u8] = if deploy.compression {
+        b" --zlib\n"
+    } else {
+        b"\n"
+    };
     let _ = output
         .write_all(SCRIPT.as_bytes())
-        .and_then(|()| output.write_all(b"\n"))
+        .and_then(|()| output.write_all(end))
         .and_then(|()| output.flush());
     let mut line = read_line(input)?;
     if let Some(probe) = line.as_deref().and_then(|line| line.strip_prefix("os=")) {
@@ -700,6 +739,7 @@ fn follow(
                 _ => Host::Unix,
             };
             arch = machine.and_then(arch_name);
+            report(Stage::Checking);
         } else if let Some(system) = text.strip_prefix("need ") {
             // 脚本只会要求它在参数中找到的系统。
             let Some(program) = deploy.programs.iter().find(|p| p.system == system) else {
@@ -757,6 +797,81 @@ fn read_line(input: &mut impl BufRead) -> io::Result<Option<String>> {
     }
 }
 
+/// 引导阶段读取的标准输出，留下读过的末尾 [`MESSAGE_MAX`] 字节，用于说明失败的原因。
+struct Kept<'a, R> {
+    inner: &'a mut R,
+    tail: Vec<u8>,
+}
+
+impl<R: BufRead> Read for Kept<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.fill_buf()?.read(buf)?;
+        self.consume(read);
+        Ok(read)
+    }
+}
+
+impl<R: BufRead> BufRead for Kept<'_, R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, amount: usize) {
+        // 缓冲区中还有内容时 `fill_buf` 只返回它，不再读取。
+        if amount > 0
+            && let Ok(buffer) = self.inner.fill_buf()
+        {
+            self.tail.extend_from_slice(&buffer[..amount]);
+            // 按偶数个字节截去，UTF-16 的内容不会错位。
+            let excess = self.tail.len().saturating_sub(MESSAGE_MAX);
+            self.tail.drain(..excess.next_multiple_of(2));
+        }
+        self.inner.consume(amount);
+    }
+}
+
+/// 返回 `output` 中不属于引导脚本的各行。不支持 `WSL_UTF8` 的 `wsl.exe` 以 UTF-16 输出，含有
+/// NUL 时按 UTF-16LE 解码。
+fn unmarked(output: &[u8]) -> String {
+    let keep_lines = |text: &str, out: &mut String| {
+        for line in text.split_inclusive('\n') {
+            if !line.as_bytes().starts_with(MARKER) {
+                out.push_str(line);
+            }
+        }
+    };
+    let Some(nul) = output.iter().position(|&byte| byte == 0) else {
+        let mut out = String::new();
+        keep_lines(&String::from_utf8_lossy(output), &mut out);
+        return out;
+    };
+    // `wsl.exe` 的 UTF-16LE 输出位于末尾且双字节对齐：任何 UTF-16LE 字符（含 `'\n'` 与「上」等低字节为
+    // `0x0A` 的字符）的低字节之后都剩奇数个字节，因此前段 UTF-8 各行的切分点必定使剩余字节数为偶数。
+    let split = (1..=nul)
+        .rev()
+        .find(|&at| {
+            output[at - 1] == b'\n'
+                && (output.len() - at).is_multiple_of(2)
+                && std::str::from_utf8(&output[..at]).is_ok()
+        })
+        .unwrap_or(0);
+    let mut out = String::new();
+    if let Ok(prefix) = std::str::from_utf8(&output[..split]) {
+        keep_lines(prefix, &mut out);
+    }
+    let rest = &output[split..];
+    // `Kept` 只从头部截断；整段已被截成奇数个字节的 UTF-16LE 时，去掉头部残余的半个码元。
+    let aligned = &rest[rest.len() % 2..];
+    let units: Vec<u16> = aligned
+        .as_chunks()
+        .0
+        .iter()
+        .map(|&unit| u16::from_le_bytes(unit))
+        .collect();
+    keep_lines(&String::from_utf16_lossy(&units), &mut out);
+    out
+}
+
 /// 结束并回收没有成为连接的子进程，连同它启动的进程。
 ///
 /// 子进程自成一个进程组（见 [`Connection::deploy`]）：只结束它本身时，它启动的进程（例如代理
@@ -780,7 +895,7 @@ pub(super) fn kill_group(child: &Child) {
     }
 }
 
-/// 上传阶段的看守：[`Watch::arm`] 之后，[`UPLOAD_STALL`] 之内既没有 [`Watch::beat`] 也没有
+/// 检查和上传阶段的看守：[`Watch::arm`] 之后，[`INSTALL_STALL`] 之内既没有 [`Watch::beat`] 也没有
 /// [`Watch::disarm`] 时结束引导阶段的子进程，读写随之失败，[`Watch::fired`] 此后为真。看守的
 /// 线程在停止看守或看守被丢弃时退出。
 struct Watch {
@@ -809,7 +924,7 @@ impl Watch {
         let (abort, fired) = (self.abort.clone(), Arc::clone(&self.fired));
         thread::spawn(move || {
             loop {
-                match beaten.recv_timeout(UPLOAD_STALL) {
+                match beaten.recv_timeout(INSTALL_STALL) {
                     Ok(()) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -903,6 +1018,7 @@ mod tests {
 
     fn deploy(dir: &str, digest: &str) -> Deploy {
         Deploy {
+            compression: false,
             dir: dir.to_owned(),
             programs: vec![Program::with_content(
                 "Linux-x86_64".to_owned(),
@@ -1075,16 +1191,19 @@ mod tests {
             bootstrap(&mut &*script, &mut Vec::new(), &deploy, &report).unwrap();
             seen.into_inner()
         };
-        assert_eq!(stages(b"winc:ready\n"), [Stage::Starting]);
         assert_eq!(
-            stages(b"winc:need Linux-x86_64\nwinc:ready\n"),
-            [Stage::Fetching, Stage::Uploading, Stage::Starting]
+            stages(b"winc:host Windows-x86_64\nwinc:ready\n"),
+            [Stage::Checking, Stage::Starting]
         );
         assert_eq!(
-            stages(b"winc:need Linux-x86_64\nwinc:failed\n"),
-            [Stage::Fetching, Stage::Uploading]
+            stages(b"winc:host Linux-x86_64\nwinc:need Linux-x86_64\nwinc:ready\n"),
+            [
+                Stage::Checking,
+                Stage::Fetching,
+                Stage::Uploading,
+                Stage::Starting
+            ]
         );
-        assert!(stages(b"winc:unsupported SunOS-sun4v\n").is_empty());
     }
 
     /// 取不出要上传的程序（下载失败）时不上传，报告原因。
@@ -1095,5 +1214,26 @@ mod tests {
         let script: &[u8] = b"winc:need Linux-x86_64\n";
         let step = bootstrap(&mut &*script, &mut Vec::new(), &deploy, &|_| {}).unwrap();
         assert!(matches!(step, Step::FetchFailed(reason) if reason == "offline"));
+    }
+
+    #[test]
+    fn unmarked_decodes_mixed_utf8_and_utf16le_without_misalignment() {
+        let encode = |text: &str| {
+            text.encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<u8>>()
+        };
+        let utf16 = encode("中上\nerror\r\n");
+        let mut mixed = Vec::new();
+        mixed.extend_from_slice(b"hi\n");
+        mixed.extend_from_slice(b"winc:host Linux-x86_64\n");
+        mixed.extend_from_slice(&utf16);
+        assert_eq!(unmarked(&mixed), "hi\n中上\nerror\r\n");
+
+        let pure = encode("中上\r\n");
+        assert_eq!(unmarked(&pure), "中上\r\n");
+
+        let truncated = encode("一中上\r\nworld");
+        assert_eq!(unmarked(&truncated[1..]), "中上\r\nworld");
     }
 }

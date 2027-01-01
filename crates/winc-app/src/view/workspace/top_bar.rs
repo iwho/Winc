@@ -3,6 +3,48 @@
 use super::sidebar::git_color;
 use super::*;
 use crate::app::TabHit;
+use crate::app::plugins::page_input::is_page;
+use crate::app::plugins::sidebar_pages::PageTabIcon;
+
+impl App {
+    /// 终端图标与文件图标占同一列，`icon` 为图标左缘和垂直中线。
+    pub(in crate::view) fn draw_editor_terminal_icon(
+        &self,
+        frame: &mut Frame<'_>,
+        document: winc_editor::DocumentId,
+        icon: (f32, f32),
+        clip: Rect,
+    ) {
+        terminal::draw_tab_icon(
+            self,
+            frame,
+            self.editor_terminal_icon(document),
+            (icon.0 + icons::FILE_WIDTH / 2.0, icon.1),
+            self.editor.active().is_some_and(|doc| doc.id == document),
+            clip,
+        );
+    }
+
+    /// 以 `center` 为中心绘制插件页面的标签图标。
+    pub(crate) fn draw_page_tab_icon(
+        &self,
+        frame: &mut Frame<'_>,
+        doc: &winc_editor::Document,
+        center: (f32, f32),
+        color: Color,
+        clip: Rect,
+    ) {
+        match self.page_tab_icon(doc) {
+            PageTabIcon::Symbol(symbol) => {
+                self.draw_page_tab_symbol(frame, &symbol, center, color, clip);
+            }
+            PageTabIcon::File(name) => {
+                let pos = (center.0 - icons::FILE_WIDTH / 2.0, center.1);
+                draw_file_icon(frame, self, pos, name, clip);
+            }
+        }
+    }
+}
 
 /// 绘制顶栏：底色与编辑区相同，与下方的代码区之间不绘制分隔线。
 ///
@@ -14,7 +56,7 @@ pub(in crate::view) fn draw_top_bar(app: &mut App, frame: &mut Frame<'_>) {
 /// 绘制顶栏两端的窗口按钮（最小化、最大化或还原、关闭），由应用绘制标题栏时才有。
 ///
 /// 按钮在哪一端、按什么顺序由桌面的设置决定（见 `crate::gnome`），默认都在右端。和顶栏上其他
-/// 按钮一样，悬停时铺浅色；关闭按钮悬停时铺错误色、图标换成白色，提示点击会关掉窗口。终端面板在
+/// 按钮一样，悬停时铺浅色；关闭按钮悬停时统一使用红底白色图标，不随主题的错误色变化。终端面板在
 /// 右边时按钮落在它的标签栏上。
 pub(in crate::view) fn draw_window_controls(app: &App, frame: &mut Frame<'_>) {
     use crate::app::WindowControl;
@@ -27,7 +69,7 @@ pub(in crate::view) fn draw_window_controls(app: &App, frame: &mut Frame<'_>) {
         let hovered = app.pointer.hover == Hover::WindowControl(control);
         let close = control == WindowControl::Close;
         let color = if close && hovered {
-            frame.rect_clipped(button, RADIUS_ROW, p.error, window);
+            frame.rect_clipped(button, RADIUS_ROW, Color::hex(0xE81123), window);
             p.text_on_accent
         } else {
             draw_button(frame, p, button, window, hovered, false);
@@ -62,8 +104,11 @@ struct TabLabel {
 /// 标签文本右侧到标签右沿的宽度（逻辑像素）：文本后的间隔 6、关闭按钮 16、右内边距 6。
 pub(in crate::view) const TAB_TAIL: f32 = 6.0 + 16.0 + 6.0;
 
-/// 标签中除文本以外的部分的宽度（逻辑像素）：左内边距 10、文件图标、间隔 7，以及 [`TAB_TAIL`]。
-const TAB_CHROME: f32 = 10.0 + icons::FILE_WIDTH + 7.0 + TAB_TAIL;
+/// 带图标的标签文字到左沿的距离（逻辑像素）：左内边距、图标和间隔。
+pub(in crate::view) const TAB_ICON_INSET: f32 = 10.0 + icons::FILE_WIDTH + 7.0;
+
+/// 标签中除文本以外的部分的宽度（逻辑像素）。
+const TAB_CHROME: f32 = TAB_ICON_INSET + TAB_TAIL;
 
 /// 文件名与上级目录名之间的间距（逻辑像素）。
 const TAB_FOLDER_GAP: f32 = 6.0;
@@ -148,7 +193,7 @@ fn tab_labels(app: &App, frame: &mut Frame<'_>) -> Vec<TabLabel> {
         .map(|(index, doc)| {
             let name: &str = &names[index];
             let folder = (counts[name] > 1)
-                .then(|| tab_folder(docs, index))
+                .then(|| app.tab_hint(index))
                 .flatten()
                 .map(|folder| {
                     let width = frame.measure(Font::ui(app.fonts.ui_small), &folder);
@@ -210,6 +255,18 @@ fn tab_labels(app: &App, frame: &mut Frame<'_>) -> Vec<TabLabel> {
 /// 标签放不下时，新建按钮和最右端「⌄」之间的间距（逻辑像素）。
 const TAB_LIST_GAP: f32 = 2.0;
 
+/// 标签栏左端「后退」「前进」按钮之间的间距，以及前进按钮到第一个标签的距离（逻辑像素）。
+const TAB_NAV_GAP: f32 = 2.0;
+const TAB_NAV_TAIL: f32 = 6.0;
+/// 「后退」「前进」按钮组在标签栏左端占用的宽度（逻辑像素）。
+const TAB_NAV_WIDTH: f32 = 2.0 * BUTTON + TAB_NAV_GAP + TAB_NAV_TAIL;
+
+/// 标签栏是否显示左端的「后退」「前进」按钮：未在设置中关闭且宽度足够不挤压标签与新建按钮。
+fn shows_tab_nav(app: &App) -> bool {
+    app.config.tab_bar_navigation != Some(false)
+        && app.layout.tabs.w >= TAB_NAV_WIDTH + TAB_WIDTH_MIN + BUTTON
+}
+
 /// 一个标签最宽多少（逻辑像素）。
 ///
 /// 显示完整文件名时是标签栏在标签放不下时露出标签的宽度（右端让出新建按钮和「⌄」）：一个标签
@@ -219,7 +276,12 @@ fn tab_width_limit(app: &App) -> f32 {
     if app.config.full_tab_names == Some(false) {
         return TAB_WIDTH_MAX;
     }
-    let view = app.layout.tabs.w - TAB_INSET - 2.0 * BUTTON - TAB_LIST_GAP - 6.0;
+    let nav = if shows_tab_nav(app) {
+        TAB_NAV_WIDTH
+    } else {
+        0.0
+    };
+    let view = app.layout.tabs.w - nav - TAB_INSET - 2.0 * BUTTON - TAB_LIST_GAP - 6.0;
     view.floor().max(TAB_WIDTH_MAX)
 }
 
@@ -229,16 +291,32 @@ fn tab_width_limit(app: &App) -> f32 {
 /// 放不下时可以横向滚动，被裁掉的一端渐隐，新建按钮和列出全部标签的「⌄」固定在右端。
 /// 同时更新 `app.tabs` 中的几何信息和各标签的命中区域。
 fn draw_tabs(app: &mut App, frame: &mut Frame<'_>) {
-    let area = app.layout.tabs;
-    // 终端面板铺满编辑区一栏时标签栏没有宽度：不留下新建按钮和「⌄」的位置，否则它们落在面板的
-    // 标签栏上，接走面板的点击。
-    if area.w <= 0.0 {
+    let full = app.layout.tabs;
+    // 终端面板铺满编辑区一栏时标签栏没有宽度：不留下导航、新建按钮和「⌄」的位置，否则它们
+    // 落在面板的标签栏上，接走面板的点击。
+    if full.w <= 0.0 {
         let tabs = &mut app.tabs;
-        (tabs.view, tabs.new_tab, tabs.list) = (Rect::default(), Rect::default(), None);
+        (tabs.nav, tabs.view, tabs.new_tab, tabs.list) =
+            (None, Rect::default(), Rect::default(), None);
         return;
     }
-    let top = area.y + (area.h - TAB_HEIGHT) / 2.0;
-    let button_y = area.y + (area.h - BUTTON) / 2.0;
+    let top = full.y + (full.h - TAB_HEIGHT) / 2.0;
+    let button_y = full.y + (full.h - BUTTON) / 2.0;
+    let nav = shows_tab_nav(app).then(|| {
+        let back = Rect::new(full.x, button_y, BUTTON, BUTTON);
+        let forward = Rect::new(back.right() + TAB_NAV_GAP, button_y, BUTTON, BUTTON);
+        [back, forward]
+    });
+    let area = if nav.is_some() {
+        Rect::new(
+            full.x + TAB_NAV_WIDTH,
+            full.y,
+            full.w - TAB_NAV_WIDTH,
+            full.h,
+        )
+    } else {
+        full
+    };
 
     app.note_opened_tabs();
     let p = &*app.palette;
@@ -298,6 +376,7 @@ fn draw_tabs(app: &mut App, frame: &mut Frame<'_>) {
     };
 
     let tabs = &mut app.tabs;
+    tabs.nav = nav;
     tabs.view = view;
     tabs.new_tab = new_tab;
     tabs.list = list;
@@ -368,16 +447,22 @@ fn draw_tabs(app: &mut App, frame: &mut Frame<'_>) {
                 let c = (icon.0 + icons::FILE_WIDTH / 2.0, icon.1);
                 icons::git(frame, c, 1.0, p.accent, clip);
                 icon.0 + icons::FILE_WIDTH + 7.0
-            } else if ghost.terminal {
-                icons::terminal(
+            } else if let Some(terminal) = &ghost.terminal {
+                terminal::draw_tab_icon(
+                    app,
                     frame,
+                    terminal.clone(),
                     (icon.0 + icons::FILE_WIDTH / 2.0, icon.1),
-                    p.text_muted,
+                    ghost.active,
                     clip,
                 );
                 icon.0 + icons::FILE_WIDTH + 7.0
+            } else if let Some(symbol) = &ghost.page {
+                let c = (icon.0 + icons::FILE_WIDTH / 2.0, icon.1);
+                app.draw_page_tab_symbol(frame, symbol, c, p.text_muted, clip);
+                icon.0 + icons::FILE_WIDTH + 7.0
             } else {
-                draw_file_icon(frame, p, icon, &ghost.icon, clip) + 7.0
+                draw_file_icon(frame, app, icon, &ghost.icon, clip) + 7.0
             };
             let color = if ghost.active { p.text } else { p.text_muted };
             ui_text(frame, app, text_x, tab, &ghost.name, color, clip);
@@ -479,6 +564,22 @@ fn draw_tabs(app: &mut App, frame: &mut Frame<'_>) {
         frame.with_opacity(rest, |frame| fade(app, frame, right, p.editor_bg, false));
     }
 
+    if let Some([back, forward]) = nav {
+        for (is_forward, button) in [(false, back), (true, forward)] {
+            let enabled = app.can_navigate_history(is_forward);
+            let hovered = enabled && app.pointer.hover == Hover::TabNav(is_forward);
+            draw_button(frame, p, button, full, hovered, false);
+            let color = if !enabled {
+                p.text_muted.alpha(0.35)
+            } else if hovered {
+                p.text
+            } else {
+                p.text_muted
+            };
+            icons::nav_arrow(frame, center(button), is_forward, color, full);
+        }
+    }
+
     draw_button(
         frame,
         p,
@@ -508,6 +609,7 @@ fn draw_tabs(app: &mut App, frame: &mut Frame<'_>) {
         );
     }
     app.hits.tabs = hits;
+    crate::view::bar_buttons::draw_toolbar(app, frame);
     draw_preview_button(app, frame);
     crate::view::bar_buttons::draw_placed_buttons(
         app,
@@ -555,10 +657,10 @@ fn draw_terminal_return(app: &App, frame: &mut Frame<'_>) {
 /// 最后一帧的模式，且不响应点击。
 fn draw_preview_button(app: &mut App, frame: &mut Frame<'_>) {
     use winc_editor::PreviewMode::*;
-    let group = app.layout.preview;
-    let present = app.editor.active().is_some_and(|d| d.can_preview());
+    let mut group = app.layout.preview;
+    let present = app.can_show_preview();
     if present {
-        app.motion.module_fx.preview_mode = app.editor.active().map(|d| d.preview_mode());
+        app.motion.module_fx.preview_mode = app.display_mode();
         app.motion.module_fx.preview_markdown = app
             .editor
             .active()
@@ -577,6 +679,13 @@ fn draw_preview_button(app: &mut App, frame: &mut Frame<'_>) {
             app.motion.module_fx.preview.opacity(present),
         )
     };
+    let width = app.provider_width().min(group.w);
+    group.w -= width;
+    if width > 0. {
+        let button = Rect::new(group.right(), group.y, width, group.h);
+        icons::up_down(frame, center(button), p.text_muted, button);
+    }
+    let segments = winc_layout::preview_segments(group);
     // 分栏按钮的图标随分栏的方向画成左右或上下两半。
     let rows = app.split_position().vertical();
     let hover = app.pointer.hover;
@@ -652,29 +761,30 @@ fn draw_tab(
         icons::git(frame, c, 1.0, p.accent, view);
         icon.0 + icons::FILE_WIDTH + 7.0
     } else if doc.terminal {
-        icons::terminal(
-            frame,
-            (icon.0 + icons::FILE_WIDTH / 2.0, icon.1),
-            p.text_muted,
-            view,
-        );
+        app.draw_editor_terminal_icon(frame, doc.id, icon, view);
+        icon.0 + icons::FILE_WIDTH + 7.0
+    } else if is_page(doc) {
+        let c = (icon.0 + icons::FILE_WIDTH / 2.0, icon.1);
+        app.draw_page_tab_icon(frame, doc, c, p.text_muted, view);
         icon.0 + icons::FILE_WIDTH + 7.0
     } else {
-        draw_file_icon(frame, p, icon, &tab_icon_name(doc), view) + 7.0
+        draw_file_icon(frame, app, icon, &tab_icon_name(doc), view) + 7.0
     };
     let plain = if (active && !behind) || marked {
         p.text
     } else {
         p.text_muted
     };
+    let show_close = app.tab_close_button_visible();
     let close = tab_close(tab);
-    if let Some((_, field)) = rename.as_mut().filter(|(id, _)| *id == doc.id) {
+    let renaming = if let Some((_, field)) = rename.as_mut().filter(|(id, _)| *id == doc.id) {
         let field_rect = Rect::new(cx, tab.y + 2.0, (close.x - 4.0 - cx).max(0.0), tab.h - 4.0);
         *rename_rect = Some(field_rect.intersect(view));
         let focused = app.focus == crate::app::Focus::TabRename;
         *rename_caret = frame.within(view, |frame| {
             draw_bar_field(app, frame, field_rect, field, "", focused)
         });
+        true
     } else {
         let start_x = cx;
         let color = file_name_color(app, doc, plain);
@@ -700,8 +810,14 @@ fn draw_tab(
                 view,
             );
         }
-    }
-    if doc.is_dirty() && !hovered {
+        false
+    };
+    if !renaming
+        && !app.panes.drawing_background
+        && let Some(digit) = app.tab_number_hint(index)
+    {
+        draw_tab_number(app, frame, tab, close, digit, active, view);
+    } else if doc.is_dirty() && (!hovered || (!show_close && !doc.is_pinned())) {
         let dot = Rect::new(close.x + 5.0, close.y + 5.0, 6.0, 6.0);
         frame.rect_clipped(dot, 3.0, p.modified_dot, view);
     } else if doc.is_pinned() {
@@ -712,7 +828,7 @@ fn draw_tab(
         }
         let color = if on { p.text_muted } else { p.text_dim };
         icons::pin(frame, center(close), color, view);
-    } else if hovered || active {
+    } else if show_close && (hovered || active) {
         draw_tab_close(
             frame,
             p,
@@ -737,7 +853,7 @@ pub(in crate::view) fn file_name_color(
     doc: &winc_editor::Document,
     plain: Color,
 ) -> Color {
-    let change = doc.path.as_deref().and_then(|path| app.git.change_of(path));
+    let change = doc.path.as_deref().and_then(|path| app.file_change(path));
     change.map_or(plain, |change| git_color(&app.palette, change))
 }
 
@@ -764,6 +880,37 @@ pub(in crate::view) fn draw_tab_fill(
 pub(in crate::view) fn tab_close(tab: Rect) -> Rect {
     let y = tab.y + (tab.h - 16.0) / 2.0;
     Rect::new(tab.right() - 6.0 - 16.0, y, 16.0, 16.0)
+}
+
+/// 绘制标签的快捷键数字角标，复用关闭按钮槽位并与标签图标、文字的视觉中心对齐。
+fn draw_tab_number(
+    app: &App,
+    frame: &mut Frame<'_>,
+    tab: Rect,
+    close: Rect,
+    digit: char,
+    active: bool,
+    clip: Rect,
+) {
+    const SIZE: f32 = 14.0;
+    let p = &*app.palette;
+    let badge = Rect::new(
+        close.x + (close.w - SIZE) / 2.0,
+        (icon_center_y(app, tab, app.fonts.ui) - SIZE / 2.0).round(),
+        SIZE,
+        SIZE,
+    );
+    let fill = p.text.alpha(if p.dark { 0.12 } else { 0.08 });
+    frame.rect_clipped(badge, 3.5, fill, clip);
+    let mut buf = [0u8; 4];
+    let text = digit.encode_utf8(&mut buf);
+    let size = app.fonts.ui_small;
+    let cap = app.metrics.ui.cap_height * (size / app.fonts.ui);
+    let baseline = (badge.y + (badge.h + cap) / 2.0).round();
+    let w = frame.measure(Font::ui(size), text);
+    let x = ((badge.x + (badge.w - w) / 2.0) * 2.0).round() / 2.0;
+    let color = if active { p.text } else { p.text_muted };
+    frame.text(Font::ui(size), (x, baseline), text, color, clip);
 }
 
 /// 绘制关闭按钮；`on` 为真（鼠标在按钮上）时垫一个圆底。

@@ -25,9 +25,10 @@ fn remote_paths_survive_a_round_trip() {
         assert_eq!(located.target, target());
         assert_eq!(located.path, path, "{}", String::from_utf8_lossy(path));
     }
-    // 带端口和 IPv6 地址的连接目标。
+    // 带端口、中文别名和 IPv6 地址的连接目标。
     for text in [
         "alice@devbox:22022",
+        "alice@72服务器:22022",
         "root@[2001:db8::1]:22022",
         "[fe80::1%eth0]",
     ] {

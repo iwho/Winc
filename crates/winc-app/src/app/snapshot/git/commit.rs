@@ -12,6 +12,11 @@ mod staging;
 mod stash;
 mod sync;
 
+/// 最近一次提交的完整信息。
+fn last_message(repo: &Path) -> String {
+    git_output(repo, &["log", "-1", "--format=%B"])
+}
+
 #[test]
 fn focus_changes_opens_the_list_and_keeps_preview_navigation_there() {
     use winc_keymap::{Custom, KeyCode, Mods, Preset, Stroke, install};
@@ -42,8 +47,11 @@ fn focus_changes_opens_the_list_and_keeps_preview_navigation_there() {
 
     app.commit_list_key(&Key::Named(NamedKey::ArrowDown));
     assert_eq!(app.focus, Focus::CommitList);
-    let diff = app.editor.active().unwrap().diff.as_deref().unwrap();
-    assert_eq!(diff.repo_path.as_deref(), Some(second.as_path()));
+    // 未跟踪的文件在预览标签中打开文件本身。
+    let doc = app.editor.active().unwrap();
+    assert!(doc.diff.is_none());
+    assert_eq!(doc.path.as_deref(), Some(second.as_path()));
+    assert_eq!(app.preview_index(), app.editor.active);
 
     app.commit_list_key(&Key::Named(NamedKey::Tab));
     assert_eq!(app.focus, Focus::CommitMessage);

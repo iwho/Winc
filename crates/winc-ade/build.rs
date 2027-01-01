@@ -22,8 +22,16 @@ fn main() {
         return;
     }
     let ico = std::fs::read(ICO).expect("读取应用图标");
-    let res = build_icon::icon_resources(&ico, ICON_GROUP).expect("解析应用图标");
+    let version = winc_version_str();
+    let res = build_icon::app_resources(&ico, ICON_GROUP, &version).expect("解析应用图标");
     let out = Path::new(&var("OUT_DIR").expect("Cargo 总是设置 OUT_DIR")).join("krabo.res");
     std::fs::write(&out, res).expect("写入资源文件");
     println!("cargo:rustc-link-arg-bin=krabo={}", out.display());
+}
+
+fn winc_version_str() -> String {
+    println!("cargo:rerun-if-changed=../../VERSION");
+    std::fs::read_to_string("../../VERSION")
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_else(|_| "0.0.0".to_owned())
 }

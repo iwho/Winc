@@ -4,6 +4,30 @@
 use super::*;
 use winc_config::Tab;
 
+/// 新窗口尚无工作区或连接时，克隆位置决定目标发行版；更换位置也要更新目标。
+#[cfg(windows)]
+#[test]
+fn clone_destination_follows_the_selected_wsl_share() {
+    let mut app = blank_app(false);
+    app.open_clone_dialog();
+    app.edit_field(|field| field.insert("https://example.org/50%25.git"));
+    for (share, distro) in [
+        (r"\\wsl$\First\home\user", "First"),
+        (r"\\wsl.localhost\Second\home\user", "Second"),
+    ] {
+        app.on_picked(Pick::WorktreeFolder, Some(share.into()));
+        let plan = app.form_plan(app.overlays.form_dialog.as_ref().unwrap());
+        assert!(plan.enabled, "{:?}", plan.problem);
+        let at = winc_backend::locate(&plan.dir.unwrap()).unwrap();
+        assert_eq!(at.target.distro(), Some(distro));
+        assert_eq!(at.path, b"/home/user/50%25");
+    }
+    let local = sample_folder("clone-local-parent");
+    app.on_picked(Pick::WorktreeFolder, Some(local.clone()));
+    let plan = app.form_plan(app.overlays.form_dialog.as_ref().unwrap());
+    assert_eq!(plan.dir, Some(local.join("50%25")));
+}
+
 #[test]
 fn restoring_a_session_whose_active_tab_is_outside_the_front_pane() {
     let dir = sample_folder("session-panes-missing");
@@ -373,6 +397,8 @@ fn a_second_winc_on_the_same_folder_leaves_the_first_ones_backups_alone() {
     let mut second = App::for_test(editor, Config::default());
     second.backup.root = Some(root.clone());
     second.adopt_restored(restored);
+    second.load_at_launch(Vec::new(), None);
+    second.poll_loads();
     assert!(
         second
             .notices
@@ -560,6 +586,61 @@ fn a_file_opened_while_tabs_are_restored_stays_current() {
 }
 
 #[test]
+fn startup_prunes_missing_recents_but_keeps_the_session_and_remote_paths() {
+    let dir = sample_folder("prune-recents");
+    let gone = dir.join("gone");
+    let file = dir.join("a.txt");
+    let target = winc_backend::Target::new("host").unwrap();
+    let remote = winc_backend::virtual_path(&target, b"/project");
+    let mut app = blank_app(false);
+    app.state.recent = vec![gone.clone(), remote.clone(), dir.clone()];
+    app.state.recent_files = vec![gone.join("a.txt"), file.clone()];
+    app.state.set_session(Session {
+        folder: gone.clone(),
+        tabs: vec![Tab::File(gone.join("a.txt"))],
+        ..Session::default()
+    });
+    app.state.set_recent_alias(&gone, "Project");
+    app.open_recent_folders();
+    app.check_recent_paths();
+
+    assert_eq!(app.state.recent, [remote, dir]);
+    assert_eq!(app.state.recent_files, [file]);
+    assert_eq!(app.overlays.picker.hits, [0, 1, 2]);
+    assert_eq!(app.state.session_for(&gone).unwrap().tabs.len(), 1);
+    assert_eq!(app.state.recent_alias(&gone), Some("Project"));
+}
+
+#[test]
+fn workspace_recent_files_survive_closing_tabs_and_restarting() {
+    let dir = search_folder("persist-recent-files");
+    let first = dir.join("src/main.rs");
+    let second = dir.join("Cargo.toml");
+    let mut app = app_with(&dir, false);
+    app.open_path(&first);
+    app.open_path(&second);
+    let first_index = app
+        .editor
+        .documents
+        .iter()
+        .position(|doc| doc.path.as_deref() == Some(first.as_path()))
+        .unwrap();
+    app.close_tab(first_index);
+    app.remember_session();
+
+    let saved = app.state.session_for(&dir).unwrap().clone();
+    assert_eq!(saved.recent_files, vec![second.clone(), first.clone()]);
+
+    let mut restarted = app_with(&dir, false);
+    let stored = saved.clone();
+    restarted.update_state(move |state| state.set_session(stored));
+    restarted.restore_launch_group();
+    assert_eq!(restarted.history.files, vec![second, first]);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn switching_folders_recovers_file_edits_and_untitled_drafts() {
     let a = search_folder("switch-hot-exit-a");
     let b = sample_folder("switch-hot-exit-b");
@@ -642,4 +723,67 @@ fn keeping_untitled_documents_on_closing_a_folder_moves_their_backups_out_with_t
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn workspace_search_filters_persist_per_workspace_and_reset_on_close() {
+    let a = search_folder("search-filters-a");
+    let b = sample_folder("search-filters-b");
+    let c = sample_folder("search-filters-c");
+    let mut app = app_with(&a, false);
+    app.panels.global.include.set_text("*.c, *.h");
+    app.panels.global.exclude.set_text("build");
+    app.panels.global.include_ignored = true;
+    app.panels.global.details_open = true;
+    app.remember_session();
+
+    app.open_folder_now(&b);
+    assert_eq!(app.panels.global.include.text(), "");
+    assert_eq!(app.panels.global.exclude.text(), "");
+    assert!(!app.panels.global.include_ignored);
+    assert!(!app.panels.global.details_open);
+
+    app.panels.global.include.set_text("*.py");
+    app.panels.global.exclude.set_text(".venv");
+    app.panels.global.mask_off = true;
+    app.panels.global.details_open = false;
+    app.remember_session();
+
+    let state = app.state.clone();
+    let mut restarted = app_with(&a, false);
+    restarted.state = state;
+    restarted.restore_launch_group();
+    assert_eq!(restarted.panels.global.include.text(), "*.c, *.h");
+    assert_eq!(restarted.panels.global.exclude.text(), "build");
+    assert!(restarted.panels.global.include_ignored);
+    assert!(!restarted.panels.global.mask_off);
+    assert!(restarted.panels.global.details_open);
+
+    restarted.open_folder_now(&b);
+    assert_eq!(restarted.panels.global.include.text(), "*.py");
+    assert_eq!(restarted.panels.global.exclude.text(), ".venv");
+    assert!(!restarted.panels.global.include_ignored);
+    assert!(restarted.panels.global.mask_off);
+    assert!(!restarted.panels.global.details_open);
+
+    restarted.open_folder_now(&c);
+    assert_eq!(restarted.panels.global.include.text(), "");
+    assert_eq!(restarted.panels.global.exclude.text(), "");
+    assert!(!restarted.panels.global.mask_off);
+    assert!(!restarted.panels.global.include_ignored);
+    assert!(!restarted.panels.global.details_open);
+
+    restarted.open_folder_now(&a);
+    assert_eq!(restarted.panels.global.include.text(), "*.c, *.h");
+    restarted.close_folder_now();
+    assert_eq!(restarted.panels.global.include.text(), "");
+    assert_eq!(restarted.panels.global.exclude.text(), "");
+    assert!(!restarted.panels.global.include_ignored);
+    assert!(!restarted.panels.global.details_open);
+
+    drop(app);
+    drop(restarted);
+    for path in [a, b, c] {
+        let _ = std::fs::remove_dir_all(path);
+    }
 }

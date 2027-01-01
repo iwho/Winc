@@ -22,9 +22,16 @@ fn app_with_configs(name: &str) -> (App, std::path::PathBuf) {
     (app, dir)
 }
 
-/// 运行当前配置并建好标签。
+/// 运行当前配置，待确认时保留提示框。
 fn run_current(app: &mut App) {
     app.run_current_config();
+    app.relayout();
+}
+
+fn confirm_run(app: &mut App) {
+    use winit::keyboard::{Key, NamedKey};
+
+    assert!(app.alert_key(&Key::Named(NamedKey::Enter), false));
     app.relayout();
 }
 
@@ -40,6 +47,7 @@ fn running_opens_a_tab_and_replaces_it_after_exit() {
     let log = app.attach_recording_helper(&dir);
     app.focus = Focus::Editor;
     run_current(&mut app);
+    confirm_run(&mut app);
     assert_eq!(app.focus, Focus::Editor);
     assert!(app.terminal.primary.open);
     assert_eq!(app.terminal.tabs.len(), 1, "不多开默认的 shell 标签");
@@ -63,7 +71,11 @@ fn running_opens_a_tab_and_replaces_it_after_exit() {
     let root = app.editor.root().unwrap();
     assert_eq!(cwd, root.to_str().unwrap().as_bytes());
 
-    app.terminal_message(FromHelper::Exited { tab: id, code: 3 });
+    app.terminal_message(FromHelper::Exited {
+        tab: id,
+        code: 3,
+        signal: None,
+    });
     assert!(!app.run_config_running());
     assert_eq!(app.terminal.tabs[0].ended, Some(TabEnd::Exited(3)));
 
@@ -82,6 +94,82 @@ fn running_opens_a_tab_and_replaces_it_after_exit() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// 文件内容只能通过进程环境传递。确认时文件被替换，本次仍使用已展示的快照，重跑再确认。
+#[test]
+fn env_file_is_bound_to_the_approved_run() {
+    use winit::keyboard::{Key, NamedKey};
+
+    let (mut app, dir) = app_with_configs("run-env-file");
+    let log = app.attach_recording_helper(&dir);
+    let config = r#"{"configurations": [
+        {"name":"api","command":"go run .","cwd":"src","envFile":"../.env","env":{"PORT":"8080"}}
+    ]}"#;
+    std::fs::write(dir.join(".winc/run.json"), config).unwrap();
+    let file = dir.join(".env");
+    std::fs::write(&file, "export TOKEN='$(secret)#42' # comment\nPORT=80\n").unwrap();
+    run_current(&mut app);
+    let detail = &app.overlays.alert.as_ref().unwrap().detail;
+    assert!(detail.contains("TOKEN") && !detail.contains("secret"));
+    std::fs::write(&file, "TOKEN=replaced\n").unwrap();
+    confirm_run(&mut app);
+    let sent = app.sent_to_helper(&log);
+    let Some(ToHelper::Spawn { args, env, .. }) =
+        sent.iter().find(|m| matches!(m, ToHelper::Spawn { .. }))
+    else {
+        panic!("未启动已确认的配置");
+    };
+    assert!(env.contains(&(b"TOKEN".to_vec(), b"$(secret)#42".to_vec())));
+    assert!(env.contains(&(b"PORT".to_vec(), b"8080".to_vec())));
+    assert!(
+        args.iter()
+            .all(|arg| !String::from_utf8_lossy(arg).contains("secret"))
+    );
+    assert!(
+        app.state
+            .approved_commands()
+            .iter()
+            .all(|(_, value)| !value.contains("secret"))
+    );
+    app.restart_terminal_tab();
+    assert!(app.overlays.alert.is_some());
+    assert!(app.alert_key(&Key::Named(NamedKey::Escape), false));
+
+    // 旧标签的目标被删除，不能重跑列表里的另一条命令。
+    std::fs::write(
+        dir.join(".winc/run.json"),
+        r#"{"configurations":[{"name":"web","command":"npm run dev"}]}"#,
+    )
+    .unwrap();
+    app.restart_terminal_tab();
+    assert!(app.overlays.alert.is_none());
+    assert_eq!(spawned(&app.sent_to_helper(&log)), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// 依赖命令有副作用，必须在它执行前发现后续阶段的环境文件错误，包括经符号链接越界。
+#[test]
+fn invalid_env_file_prevents_starting_dependencies() {
+    let (mut app, dir) = app_with_configs("run-env-invalid");
+    app.attach_idle_helper();
+    let config = r#"{"configurations": [
+        {"name":"api","command":"serve","dependsOn":"prepare","envFile":".env"},
+        {"name":"prepare","command":"prepare"}
+    ]}"#;
+    std::fs::write(dir.join(".winc/run.json"), config).unwrap();
+    let file = dir.join(".env");
+    std::fs::write(&file, "TOKEN=\"unterminated\n").unwrap();
+    run_current(&mut app);
+    assert!(app.overlays.alert.is_none() && app.terminal.tabs.is_empty());
+    let other = sample_folder("run-env-outside");
+    std::fs::write(other.join(".env"), "TOKEN=outside\n").unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(other.join(".env"), &file).unwrap();
+    run_current(&mut app);
+    assert!(app.overlays.alert.is_none() && app.terminal.tabs.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(other).unwrap();
+}
+
 /// 同意运行后记下配置的内容，只对内容相同的配置有效。
 #[test]
 fn approval_covers_only_the_same_content() {
@@ -92,7 +180,7 @@ fn approval_covers_only_the_same_content() {
     let entry = app.run.current().unwrap().clone();
     let config = entry.config.clone();
     assert!(!app.state.command_approved(&key, &config.approval()));
-    app.approved_run(entry);
+    app.approved_run(entry.clone(), vec![vec![entry]]);
     assert!(app.state.command_approved(&key, &config.approval()));
     assert_eq!(app.terminal.tabs.len(), 1);
     let changed = winc_config::RunConfig {
@@ -152,13 +240,16 @@ fn switching_terminal_tabs_syncs_selected_run_config() {
 
     // 分别启动 api 和 web，让 web 退出而 api 保持运行。
     run_current(&mut app);
+    confirm_run(&mut app);
     app.select_run_config(1);
     run_current(&mut app);
+    confirm_run(&mut app);
     assert_eq!(app.terminal.tabs.len(), 2);
     let web_id = app.terminal.tabs[1].id;
     app.terminal_message(FromHelper::Exited {
         tab: web_id,
         code: 0,
+        signal: None,
     });
     assert_eq!(current(&app), "web");
     assert!(!app.run_config_running());
@@ -250,10 +341,10 @@ fn vertical_terminal_run_buttons_do_not_overlap_aux_tabs() {
         |h| {
             matches!(
                 h,
-                HeaderHit::Split
-                    | HeaderHit::Editor
+                HeaderHit::New
+                    | HeaderHit::Split
                     | HeaderHit::Maximize
-                    | HeaderHit::Position
+                    | HeaderHit::More
                     | HeaderHit::Hide
             )
         },
@@ -263,6 +354,90 @@ fn vertical_terminal_run_buttons_do_not_overlap_aux_tabs() {
     assert!(
         run_left >= aux_right && run_right <= tools_left,
         "run controls ({run_left}..{run_right}) overlap aux ({aux_right}) or tools ({tools_left})"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// 右侧窄栏竖向模式下自动折叠列表为顶栏单行下拉胶囊；拉宽后自动恢复竖向列表。
+#[test]
+fn narrow_right_vertical_collapses_list_to_picker() {
+    use crate::app::terminal::HeaderHit;
+
+    let (mut app, dir) = app_with_configs("narrow-right-vertical-picker");
+    app.config.terminal_right = Some(true);
+    app.config.terminal_vertical_tabs = Some(true);
+    app.terminal.width = 360.0;
+    let _term = show_terminal(&mut app, "$ ");
+    app.relayout();
+    paint(&mut app);
+
+    assert!(
+        app.terminal_tab_list().is_none(),
+        "narrow right dock should collapse vertical list"
+    );
+    let picker = app
+        .hits
+        .terminal
+        .iter()
+        .find(|(_, h)| *h == HeaderHit::TerminalPicker)
+        .map(|(r, _)| *r)
+        .expect("narrow right dock should render TerminalPicker");
+    let more = app
+        .hits
+        .terminal
+        .iter()
+        .find(|(_, h)| *h == HeaderHit::More)
+        .map(|(r, _)| *r)
+        .expect("header should render More button");
+    assert!(
+        picker.right() <= more.x,
+        "picker ({picker:?}) overlaps More ({more:?})"
+    );
+    assert!(
+        !app.hits
+            .terminal
+            .iter()
+            .any(|(_, h)| *h == HeaderHit::Maximize),
+        "narrow right dock (<380px) should fold Maximize into More"
+    );
+
+    app.terminal.width = 520.0;
+    app.relayout();
+    paint(&mut app);
+    assert!(
+        app.terminal_tab_list().is_some(),
+        "wide right dock should expand vertical list"
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// 竖向模式下切到按需辅助页时，顶栏保持一级「终端」标签且不蹦出横向终端标签。
+#[test]
+fn vertical_aux_tab_keeps_terminal_tab_without_horizontal_tabs() {
+    use crate::app::terminal::HeaderHit;
+
+    let (mut app, dir) = app_with_configs("vertical-aux-no-horizontal-tabs");
+    app.config.terminal_vertical_tabs = Some(true);
+    app.config.debug_enabled = Some(true);
+    let _term = show_terminal(&mut app, "$ ");
+    app.show_debug_tab();
+    app.relayout();
+    paint(&mut app);
+
+    assert!(
+        app.hits
+            .terminal
+            .iter()
+            .any(|(_, h)| *h == HeaderHit::TerminalTab),
+        "vertical aux view should keep a top-level TerminalTab"
+    );
+    assert!(
+        !app.hits
+            .terminal
+            .iter()
+            .any(|(_, h)| matches!(h, HeaderHit::Tab(_))),
+        "vertical aux view must not pop horizontal terminal tabs into the header"
     );
     std::fs::remove_dir_all(dir).unwrap();
 }

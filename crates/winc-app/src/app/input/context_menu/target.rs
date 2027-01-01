@@ -5,8 +5,33 @@ use super::*;
 /// 菜单所作用的目标：右键点击的位置，或弹出菜单的按钮。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuTarget {
+    /// 菜单打开时的文档、预览提供者和选中项。
+    PreviewProviders(
+        DocumentId,
+        std::sync::Arc<[(Option<crate::app::plugins::file_pages::FilePage>, String)]>,
+        Option<usize>,
+    ),
+    /// 页面文字所在的标签、可选的输入框内容版本和页面附加的菜单项（标识和文字）。
+    PageCopy(DocumentId, Option<u64>, std::sync::Arc<[(String, String)]>),
+    /// 插件页面上右键点中的图片。
+    PageImage(DocumentId, crate::app::plugins::pages::MediaSource),
+    /// 插件页面下拉菜单的标签、标识、打开时的选项、可选分组名、可选备注和选中项。
+    PageSelect(
+        DocumentId,
+        String,
+        std::sync::Arc<[String]>,
+        Option<std::sync::Arc<[Option<String>]>>,
+        Option<std::sync::Arc<[Option<String>]>>,
+        Option<u16>,
+    ),
+    /// 点击插件的标注后弹出的菜单。
+    PluginNotes(std::sync::Arc<crate::app::plugins::code::NoteMenu>),
+    /// 插件页面中节点的右键菜单。
+    PageNode(std::sync::Arc<crate::app::plugins::page_input::NodeMenu>),
     /// 插件列表顶部的「添加插件」菜单。
     InstallPlugin,
+    /// 插件列表顶部的分类筛选菜单。
+    PluginCategory,
     /// 已安装的插件目录。
     Plugin(PathBuf),
     /// 社区插件列表中的一项。
@@ -23,18 +48,31 @@ pub enum MenuTarget {
     SearchDock(usize),
     /// 文件树下方大纲的标题行。
     OutlineHeader,
+    /// 「已打开的编辑器」的标题行。
+    OpenEditorsHeader,
+    /// 文件树下方插件收缩栏的标题行。
+    SectionHeader,
     /// 文件树中的一项，`None` 表示空白处，即根目录。
     Tree(Option<PathBuf>),
     /// 标签栏中的一个标签。
     Tab(DocumentId),
     /// Agent 顶部的一个工作区标签，值为它对应的工作树目录。
     WorkspaceTab(PathBuf),
+    /// 比较命令的当前标签和可选的左栏标签。
+    CompareTabs(DocumentId, Vec<DocumentId>),
     /// 编辑区中当前标签的文字。
     Editor(DocumentId),
     /// 当前标签显示的图片（图片、SVG 的预览，含分栏预览右侧的 SVG）。
     Picture,
-    /// Markdown 预览（分栏右边，或只看预览时整个编辑区），可带有点中的链接。
-    Markdown(Option<MarkdownMenuLink>),
+    /// 右键打开 Markdown 菜单时的文档和选区。
+    Markdown {
+        link: Option<MarkdownMenuLink>,
+        stamp: DocStamp,
+        /// 可编辑预览的文档选区，含空选区。
+        live: Option<winc_core::Selection>,
+        /// 复制引用所用的源码选区，只读预览中由点击位置或预览选区映射得到。
+        reference: Option<winc_core::Selection>,
+    },
     /// Markdown 预览中块把手上的单元：一个顶层块，或顶层列表中的一项。带着弹出菜单时的文档
     /// 标识与版本号：菜单打开期间文档变了（外部重新读入、后台改动）时，块序号可能已经指向别的
     /// 块，菜单里的命令不再执行。
@@ -43,12 +81,18 @@ pub enum MenuTarget {
     Diff(DocumentId, bool),
     /// 差异标签中两侧的行号栏、逐行追溯一栏。
     DiffGutter(DocumentId),
+    /// 逐行追溯一栏中已提交的一行。
+    Blame(Box<crate::app::git::blame::BlamedLine>),
     /// 侧栏顶部的项目名。
     Project,
     /// 最近目录或文件的一行。
     Recent(PathBuf, bool),
     /// 设置的格式化页中格式化工具（修复工具）一组下面的「添加语言…」。
     AddLanguage(Task),
+    /// 调试页的「添加语言…」。
+    AddDebugLanguage,
+    /// 为指定语言选择调试器。
+    DebugLanguage(&'static str),
     /// 设置的格式化页中的「排除的语言」。
     SkipOnSave,
     /// 设置的外观页中的「语言」。
@@ -69,7 +113,9 @@ pub enum MenuTarget {
     StartupView,
     /// 设置的 Git 页中的「拉取方式」。
     PullMode,
-    /// 设置的 AI 页中的「接口协议」。
+    /// 高级设置中语言服务器或调试功能的启用方式。
+    ToolMode(Setting),
+    /// 设置的 Git 页中的「接口协议」。
     AiProtocol,
     /// 设置页的「日志位置」。
     LogPlacement,
@@ -93,16 +139,22 @@ pub enum MenuTarget {
     Zoom,
     /// 设置的外观页中的「背景图片」。
     BackgroundImage,
-    /// 设置的 AI 页中的「提交信息提示词」。
+    /// 设置的 Git 页中的「提交信息提示词」。
     CommitPrompt,
     /// 设置的外观页中的「背景显示方式」。
     BackgroundFit,
+    /// 设置中「Markdown 默认视图」的选项菜单。
+    MarkdownDefaultView,
     /// 设置中「Markdown 预览正文宽度」的选项菜单。
     TextWidth,
     /// 选择分栏时预览所在的一侧。
     SplitPreviewPosition,
     /// 设置中「大纲位置」的选项菜单。
     OutlinePosition,
+    /// 设置中「已打开的编辑器位置」的选项菜单。
+    OpenEditorsPosition,
+    /// 设置中「默认编码」的选项菜单。
+    FilesEncoding,
     /// 设置中「新建文件的默认语言」的选项菜单：纯文本和全部语言。
     DefaultLanguage,
     /// 设置的终端页中的「默认 Shell」。
@@ -131,8 +183,6 @@ pub enum MenuTarget {
     Tool(Task, &'static str),
     /// 设置的语言服务器页中一种语言（语言 id）的第几个服务器（从 0 起，0 为主服务器）。
     LspServer(&'static str, usize),
-    /// 设置的语言服务器页中「服务器」一组下面的「添加语言…」。
-    AddLspLanguage,
     /// 状态栏中一个文档的缩进。
     Indent(DocumentId),
     /// 状态栏中一个文档的行尾。
@@ -167,16 +217,20 @@ pub enum MenuTarget {
     LastCommit,
     /// 文件树工具栏的「⋯」：收起的各个工具。
     TreeTools,
+    /// 搜索面板收起的工具。
+    SearchTools,
     /// 插件工具栏的「⋯」：放不下而收起的插件按钮。
     PluginOverflow,
     /// 标签栏最右端「⌄」弹出的标签列表。
     TabList,
+    /// 表格预览底栏左侧列表按钮弹出的全部工作表/数据表列表。
+    TableSheets,
     /// 编辑区有终端时标签栏的「+」弹出的菜单：新建文件、新建终端。
     NewTab,
     /// 右键点击标签栏「+」按钮：新建文件、打开文件/目录、最近打开的文件等。
     NewTabContext,
-    /// 搜索历史下拉列表：`true` 为全局搜索面板，`false` 为编辑区查找条。
-    SearchHistory(bool),
+    /// 搜索历史菜单对应的查询框和打开菜单时的条目，最新的在前。
+    SearchHistory(SearchHistorySource, std::sync::Arc<[String]>),
     /// LaTeX 预览右上角的错误数弹出的错误列表。
     LatexProblems,
     /// 状态栏中的语言服务器菜单。
@@ -193,6 +247,10 @@ pub enum MenuTarget {
     DebugVariable(String),
     /// 终端面板标签栏上可选的 shell。
     TerminalShells,
+    /// 辅助栏右上角「⋯」更多菜单：所在的停靠面板和当前显示的辅助标签。
+    TerminalMore(crate::app::terminal::Dock, Option<crate::app::AuxTab>),
+    /// 右侧窄栏竖向模式下顶栏左侧弹出的终端会话列表。
+    TerminalPicker,
     /// 弹出菜单时的仓库和选区，后续刷新不改变命令目标。
     CommitFile(PathBuf, Vec<PathBuf>),
     /// 提交视图改动列表里的一个分组标题行（勾选式下管理自定义变更列表）：仓库根目录与分组。
@@ -224,12 +282,17 @@ pub enum MenuTarget {
     LogCommits(Vec<String>),
     /// 提交视图中提交历史里的一个提交（完整的提交号）。
     HistoryCommit(String),
+    /// 提交说明或追溯卡片中的网址链接 / 文本（右键打开链接、复制链接、复制文字）。
+    CommitText {
+        link: Option<String>,
+        copy: Option<String>,
+    },
     /// 日志详情（或比较）里改动的一个文件：文件列表里的下标和文件的路径。
     LogFile(usize, PathBuf),
-    /// 终端标签栏上的一个标签（编号）。
-    TerminalTab(u16),
-    /// 右键点着的终端编号和命令块编号，菜单打开后不随当前焦点改变。
-    Terminal(u16, Option<u32>),
+    /// 终端标签栏上的一个标签（编号），第二项为真时是竖向列表中拆分出的一个终端。
+    TerminalTab(u16, bool),
+    /// 右键点着的终端编号、命令块编号和链接目标，菜单打开后不随当前焦点或滚动改变。
+    Terminal(u16, Option<u32>, Option<crate::app::terminal::link::Target>),
     /// 全局搜索结果里的一行：文件的路径和该文件中第几处匹配（`None` 是文件行），和
     /// `GlobalSearch::selected` 的记法相同。
     SearchResult(PathBuf, Option<usize>),
@@ -238,6 +301,33 @@ pub enum MenuTarget {
 }
 
 impl MenuTarget {
+    /// 记录弹出菜单时的编辑目标；只读预览的选区独立于文档。
+    pub(in crate::app) fn markdown(app: &App, link: Option<MarkdownMenuLink>) -> Option<Self> {
+        let stamp = DocStamp::of(app)?;
+        let reference = app
+            .preview
+            .markdown
+            .menu_source
+            .and_then(|at| app.markdown_reference_selection(Some(at)));
+        Some(Self::Markdown {
+            link,
+            stamp,
+            live: Self::live_selection(app),
+            reference,
+        })
+    }
+
+    fn live_selection(app: &App) -> Option<winc_core::Selection> {
+        app.markdown_live()
+            .then_some(app.editor.active()?.selection)
+    }
+
+    /// 菜单打开后移动光标也会改变剪切、粘贴和插件命令的目标。
+    pub(super) fn markdown_target_changed(&self, app: &App) -> bool {
+        matches!(self, Self::Markdown { stamp, live, .. }
+            if !stamp.is_current(app) || *live != Self::live_selection(app))
+    }
+
     /// 菜单命令是否依赖当前仓库或仓库列表；仓库切换或移除后必须关闭以免跨仓库误操作。
     pub(in crate::app) fn is_git_repository_scoped(&self) -> bool {
         matches!(

@@ -45,8 +45,8 @@ impl App {
         if let Some(entry) = entry {
             self.apply_completion_snippet(cursor, &entry);
         } else {
-            self.lsp.completion.seen = Some((cursor.doc, cursor.revision, cursor.head));
-            self.open_snippet_completion(cursor);
+            self.lsp.completion.seen = Some(cursor.position());
+            self.open_snippet_completion(cursor, cursor);
         }
         true
     }
@@ -78,6 +78,6 @@ impl App {
 
     pub(super) fn apply_completion_snippet(&mut self, cursor: Cursor, snippet: &SnippetEntry) {
         self.insert_parsed_snippet(snippet.body(), Some(cursor.start..cursor.head), Vec::new());
-        self.lsp.completion.seen = self.editor.active().map(completion_position);
+        self.lsp.completion.seen = self.typed_document().map(completion_position);
     }
 }

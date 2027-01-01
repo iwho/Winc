@@ -330,6 +330,10 @@ impl App {
     /// 读取，返回 [`BaseState::Pending`]。
     fn line_change_base(&mut self, index: usize) -> BaseState {
         let doc = &self.editor.documents[index];
+        // 插件给出行标记的文档不再比较。
+        if self.has_plugin_line_marks(doc.id) {
+            return BaseState::None;
+        }
         let Some(path) = doc
             .path
             .clone()
@@ -337,7 +341,7 @@ impl App {
         else {
             return BaseState::None;
         };
-        if let Some((root, resolved)) = self.repo_of(&path) {
+        if let Some((root, resolved)) = self.repo_of_document(&path) {
             match self.git.changes.bases.get(&path) {
                 None => {
                     if self.git.changes.pending.insert(path.clone()) {
@@ -659,14 +663,14 @@ impl App {
         let doc = self.editor.active().filter(|d| d.shows_text())?;
         let hunks = self.git.changes.hunks(doc.id);
         let track = self.layout.editor;
-        let left = track.right() - GIT_LANE.0;
+        let left = track.right() - GIT_LANE.0 - self.layout.scrollbar_extra;
         if hunks.is_empty()
             || !(left - 2.0..left + GIT_LANE.1).contains(&x)
             || !track.contains(x, y)
         {
             return None;
         }
-        let ruler = Ruler::new(track, doc.row_count());
+        let ruler = Ruler::new(track, doc.row_count(), self.layout.scrollbar_extra);
         let distance = |r: &Rect| (y - y.clamp(r.y, r.bottom())).abs();
         hunks
             .iter()
@@ -682,7 +686,11 @@ impl App {
     pub(crate) fn ruler_tip(&self, hunk: usize) -> Option<(Rect, String)> {
         let doc = self.editor.active()?;
         let h = self.git.changes.hunks(doc.id).get(hunk)?;
-        let ruler = Ruler::new(self.layout.editor, doc.row_count());
+        let ruler = Ruler::new(
+            self.layout.editor,
+            doc.row_count(),
+            self.layout.scrollbar_extra,
+        );
         let mark = ruler.rect(GIT_LANE, ruler_rows(doc, h));
         // 提示跟随鼠标高度：数十行的改动在标尺上较长，锚定在下沿时会远离鼠标。
         let y = self.pointer.mouse.1.clamp(mark.y, mark.bottom());
@@ -838,6 +846,7 @@ impl App {
             return;
         };
         let inserted = lines_of(&base, h.old.clone());
+        let inserted = in_document_ending(doc, winc_core::LineEnding::detect_str(&base), inserted);
         if let Err(reason) = replace_lines(&mut self.editor.documents[index], h.new, inserted) {
             self.flash(reason);
             return;
@@ -985,6 +994,23 @@ pub(crate) fn replace_lines(
         EditKind::Other,
     ));
     Ok(())
+}
+
+/// 返回回滚时写入 `doc` 的文本，`inserted` 是基准文本中的若干行，`base_ending` 是基准的主要
+/// 换行风格。
+///
+/// 两边的主要换行风格不同时改用文档的风格，否则原样返回，混用换行的文件也能恢复到与基准逐字节
+/// 相同。文档只有一行时没有自己的风格，同样原样返回。
+pub(in crate::app) fn in_document_ending(
+    doc: &winc_editor::Document,
+    base_ending: winc_core::LineEnding,
+    inserted: String,
+) -> String {
+    let ending = doc.line_ending;
+    if doc.text().line_count() <= 1 || base_ending == ending {
+        return inserted;
+    }
+    crate::app::diff::with_line_ending(&inserted, ending.as_str()).into_owned()
 }
 
 /// 返回文本中第 `lines` 行范围（从 0 起，左闭右开）的内容，保留各行的换行符。

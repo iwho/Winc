@@ -53,30 +53,9 @@ fn cloning_refuses_the_ext_protocol() {
     let _ = remove_repo(&dir);
 }
 
-/// 插件克隆参数必须只允许 `https` 协议，测试中放开 `file` 时应执行浅克隆、不含标签且只取默认分支。
+/// 插件仓库地址只允许 HTTPS，测试中放开文件协议后浅克隆默认分支且不拉取标签。
 #[test]
-fn plugin_clone_allows_only_https_and_shallow_clones_when_file_is_enabled() {
-    let args = plugin_clone_args("https://example.com/plugin.git", "repo");
-    assert!(args.windows(2).any(|w| w == ["-c", "protocol.allow=never"]));
-    assert!(
-        args.windows(2)
-            .any(|w| w == ["-c", "protocol.https.allow=always"])
-    );
-    assert!(
-        args.windows(2)
-            .any(|w| w == ["-c", "submodule.recurse=false"])
-    );
-    assert!(!args.iter().any(|arg| arg.contains("protocol.file.allow")));
-    for flag in [
-        "--progress",
-        "--depth=1",
-        "--single-branch",
-        "--no-tags",
-        "--no-recurse-submodules",
-    ] {
-        assert!(args.contains(&flag), "missing {flag}");
-    }
-
+fn plugin_clone_requires_https_and_shallow_clones_when_file_is_enabled() {
     let Some(git) = git_with_shell(Shell::with_vars(std::env::vars_os().collect())) else {
         return;
     };
@@ -129,6 +108,53 @@ fn plugin_clone_allows_only_https_and_shallow_clones_when_file_is_enabled() {
     );
     assert!(!root.join("cancelled").exists());
     let _ = remove_repo(&dir);
+}
+
+/// Git 将 HTTPS 改写为 SSH 时只走无交互传输。用本机仓库应答，不连接外部主机。
+#[cfg(unix)]
+#[test]
+fn plugin_https_rewrites_use_ssh_without_prompts() {
+    let root = crate::test_util::scratch("plugin-ssh");
+    let local = "https://local.invalid/plugin.git";
+    let rewrite = format!("url.file://{}.insteadOf", root.display());
+    let mut vars: Vec<_> = std::env::vars_os().collect();
+    let ssh = r#"sh -c 'test "$SSH_ASKPASS" = false && test "$SSH_ASKPASS_REQUIRE" = force &&
+        test "$GCM_INTERACTIVE" = never && exec git upload-pack "$TEST_REPO"'"#;
+    for (key, value) in [
+        ("GIT_CONFIG_COUNT", "3"),
+        ("GIT_CONFIG_KEY_0", "url.git@winc.invalid:.insteadOf"),
+        ("GIT_CONFIG_VALUE_0", "https://winc.invalid/"),
+        ("GIT_CONFIG_KEY_1", rewrite.as_str()),
+        ("GIT_CONFIG_VALUE_1", local),
+        ("GIT_CONFIG_KEY_2", "protocol.file.allow"),
+        ("GIT_CONFIG_VALUE_2", "always"),
+        ("GIT_SSH_COMMAND", ssh),
+        ("GIT_SSH_VARIANT", "ssh"),
+    ] {
+        vars.push((key.into(), value.into()));
+    }
+    vars.push(("TEST_REPO".into(), root.clone().into_os_string()));
+    let Some(git) = git_with_shell(Shell::with_vars(vars)) else {
+        return;
+    };
+    first_commit(&root);
+    let cancel = Cancel::default();
+    let url = "https://winc.invalid/plugin.git";
+    let expected = git.head_commit(&root, &cancel).unwrap();
+    assert_eq!(
+        git.clone_plugin(&root, url, "copy", &cancel, |_| {})
+            .unwrap(),
+        expected
+    );
+    assert_eq!(
+        git.plugin_remote_head(&root, url, &cancel).unwrap(),
+        expected
+    );
+    let direct = "ssh://git@winc.invalid/plugin.git";
+    assert!(git.plugin_remote_head(&root, direct, &cancel).is_err());
+    // 系统已单独允许文件协议时，HTTPS 重写仍不能把插件来源切换到本地路径。
+    assert!(git.plugin_remote_head(&root, local, &cancel).is_err());
+    let _ = remove_repo(&root);
 }
 
 /// 回归：远程名来自仓库配置，以 `-` 开头时不能被当成 `git push` 的选项，否则能运行任意命令。

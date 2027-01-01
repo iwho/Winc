@@ -7,6 +7,7 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 
+use ropey::Rope;
 use winc_core::Lines;
 use winc_core::edit::Change;
 
@@ -27,21 +28,16 @@ impl Document {
         self.edits.span_since(revision, self.revision)
     }
 
+    /// 返回从版本 `revision` 至今的改动合并成的一处字符改动；规则同 [`Document::byte_span_since`]。
+    pub fn char_span_since(&self, revision: u64) -> Option<ByteEdit> {
+        self.edits.chars_span_since(revision, self.revision)
+    }
+
     /// 在改动文本之前量取 `changes` 影响的范围；`reverted` 表示即将撤回这些改动。
     ///
     /// 没有改动、文本不是 `rope` 或范围超出文本时返回 `None`。
     pub(crate) fn measure_change(&self, changes: &[Change], reverted: bool) -> Option<Measured> {
-        let mut span = chars_span(changes)?;
-        if reverted {
-            std::mem::swap(&mut span.old, &mut span.new);
-        }
-        let rope = (self.text.rope()).filter(|rope| span.old.end <= rope.len_chars())?;
-        Some(Measured {
-            bytes: rope.len_bytes(),
-            lines: rope.char_to_line(span.old.start)..rope.char_to_line(span.old.end) + 1,
-            single: changes.len() == 1,
-            span,
-        })
+        measure(self.text.rope()?, changes, reverted)
     }
 
     /// 处理一次改动之后的工作：`first` 是第一处改动的位置（字符偏移），`measured` 为改动前量取
@@ -61,7 +57,8 @@ impl Document {
         let new_end = self.text.line_of(span.new.end) + 1;
         self.highlighter
             .invalidate_edit(&self.text, line.min(lines.start), lines.end, new_end);
-        self.finish_change(first, line);
+        let inserted = (single && span.old.is_empty()).then_some(span.new.clone());
+        self.finish_change(first, line, inserted);
         if let Some(rope) = self.text.rope() {
             let start = rope.char_to_byte(span.old.start.min(rope.len_chars()));
             let new_end = rope.char_to_byte(span.new.end.min(rope.len_chars()));
@@ -72,6 +69,7 @@ impl Document {
                     new: start..new_end,
                 };
                 self.edits.set_bytes(self.revision, edit, single);
+                self.edits.set_chars(self.revision, span);
             }
         }
     }
@@ -95,6 +93,21 @@ impl Document {
     pub fn unchanged_chars_since(&self, revision: u64) -> usize {
         self.edits.unchanged_since(revision, self.revision).1
     }
+}
+
+/// 在改动之前的文本 `rope` 上量取按应用顺序排列的 `changes` 影响的范围，`reverted` 表示即将
+/// 撤回这些改动。没有改动或范围超出文本时返回 `None`。
+pub(crate) fn measure(rope: &Rope, changes: &[Change], reverted: bool) -> Option<Measured> {
+    let mut span = chars_span(changes)?;
+    if reverted {
+        std::mem::swap(&mut span.old, &mut span.new);
+    }
+    (span.old.end <= rope.len_chars()).then(|| Measured {
+        bytes: rope.len_bytes(),
+        lines: rope.char_to_line(span.old.start)..rope.char_to_line(span.old.end) + 1,
+        single: changes.len() == 1,
+        span,
+    })
 }
 
 /// 改动日志保留的最近改动条数（条，64）。
@@ -176,6 +189,8 @@ struct Entry {
     bytes: Option<ByteEdit>,
     /// 覆盖全部各处改动的字节范围；只有一处时与 `bytes` 相同，文本不是 `rope` 时为 `None`。
     span: Option<ByteEdit>,
+    /// 覆盖全部各处改动的字符范围；文本不是 `rope` 时为 `None`。
+    chars: Option<ByteEdit>,
 }
 
 /// 最近 [`EDIT_LOG`] 次改动，按版本号从早到晚排列。
@@ -191,6 +206,7 @@ impl EditLog {
             offset,
             bytes: None,
             span: None,
+            chars: None,
         });
         if self.0.len() > EDIT_LOG {
             self.0.pop_front();
@@ -231,21 +247,41 @@ impl EditLog {
         })
     }
 
+    /// 按 `field` 合并从版本 `revision` 至今（当前版本 `current`）的改动范围。
+    fn merged_since(
+        &self,
+        revision: u64,
+        current: u64,
+        field: impl Fn(&Entry) -> Option<&ByteEdit>,
+    ) -> Option<ByteEdit> {
+        let mut edits = self.since(revision, current)?;
+        let first = field(edits.next()?)?.clone();
+        edits.try_fold(first, |merged, e| merged.then(field(e)?))
+    }
+
     /// 返回从版本 `revision` 至今（当前版本 `current`）的改动合并成的一处字节改动。
     ///
     /// 版本未变、其间有不在日志中的版本，或某次改动有多处时返回 `None`。
     pub(crate) fn bytes_since(&self, revision: u64, current: u64) -> Option<ByteEdit> {
-        let mut edits = self.since(revision, current)?;
-        let first = edits.next()?.bytes.clone()?;
-        edits.try_fold(first, |merged, e| merged.then(e.bytes.as_ref()?))
+        self.merged_since(revision, current, |e| e.bytes.as_ref())
+    }
+
+    /// 为最近一次改动（版本 `revision`）记下覆盖各处改动的字符范围 `span`；最近一次不是该版本时不记录。
+    pub(crate) fn set_chars(&mut self, revision: u64, span: ByteEdit) {
+        if let Some(last) = self.0.back_mut().filter(|last| last.revision == revision) {
+            last.chars = Some(span);
+        }
+    }
+
+    /// 返回从版本 `revision` 至今（当前版本 `current`）的改动合并成的一处字符改动。
+    pub(crate) fn chars_span_since(&self, revision: u64, current: u64) -> Option<ByteEdit> {
+        self.merged_since(revision, current, |e| e.chars.as_ref())
     }
 
     /// 返回从版本 `revision` 至今（当前版本 `current`）的改动合并成的一处字节改动，一次改动有
     /// 多处时取覆盖各处的范围。版本未变或其间有不在日志中的版本时返回 `None`。
     pub(crate) fn span_since(&self, revision: u64, current: u64) -> Option<ByteEdit> {
-        let mut edits = self.since(revision, current)?;
-        let first = edits.next()?.span.clone()?;
-        edits.try_fold(first, |merged, e| merged.then(e.span.as_ref()?))
+        self.merged_since(revision, current, |e| e.span.as_ref())
     }
 
     /// 返回从版本 `revision` 至今（当前版本 `current`）的每一次字节改动，从早到晚排列，不合并；

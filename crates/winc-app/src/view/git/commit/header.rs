@@ -17,6 +17,9 @@ pub(super) fn draw_header(
     let header = parts.header;
     let p = &*app.palette;
     for (rect, target) in parts.tools {
+        if rect.w == 0.0 {
+            continue;
+        }
         let open = target == CommitTarget::More
             && app.overlays.menu_button == Some(crate::app::MenuButton::CommitMore);
         let hovered = app.pointer.hover == Hover::Commit(target);
@@ -33,7 +36,9 @@ pub(super) fn draw_header(
                 icons::refresh_turned(frame, c, icons::spin_turn(), color, header);
             }
             CommitTarget::Refresh => icons::refresh(frame, c, color, header),
-            CommitTarget::CollapseAll => icons::collapse_all(frame, c, color, header),
+            CommitTarget::CollapseAll => {
+                icons::fold_all(frame, c, app.commit_all_collapsed(), color, header);
+            }
             _ => icons::more(frame, c, color, header),
         }
         hits.push((rect, target));
@@ -362,7 +367,7 @@ pub(super) fn draw_banner(
     };
     let p = &*app.palette;
     let clip = app.layout.sidebar.intersect(rect);
-    let unresolved = status.unresolved.len();
+    let unresolved = status.unresolved.len() + status.unmarked_conflicts().count();
     let conflicted = status
         .entries
         .iter()

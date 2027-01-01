@@ -44,10 +44,20 @@ pub(super) fn draw_history(
     };
     let p = &*app.palette;
     let clip = app.layout.sidebar.intersect(area);
+    let active_divider = app.commit_drawer_divider_active(crate::app::CommitDrawer::History);
     frame.rect_clipped(
-        Rect::new(area.x, area.y, area.w, 1.0),
+        Rect::new(
+            area.x,
+            area.y,
+            area.w,
+            if active_divider { 2.0 } else { 1.0 },
+        ),
         0.0,
-        p.separator,
+        if active_divider {
+            p.accent
+        } else {
+            p.separator
+        },
         clip,
     );
     let band = |y: f32| Rect::new(area.x + 8.0, y, area.w - 16.0, COMMIT_ROW);
@@ -113,7 +123,7 @@ pub(super) fn draw_history(
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
     for (n, line) in app.history_lines().into_iter().enumerate() {
-        let row = band(rows.y + n as f32 * COMMIT_ROW - app.git.commit.history.scroll);
+        let row = band(rows.y + n as f32 * COMMIT_ROW - app.git.commit.history.drawer.scroll);
         if row.bottom() <= rows_clip.y || row.y >= rows_clip.bottom() {
             continue;
         }
@@ -160,7 +170,7 @@ fn draw_history_fades(app: &App, frame: &mut Frame<'_>, rows: Rect) {
     if height <= 0.0 {
         return;
     }
-    let scroll = app.git.commit.history.scroll;
+    let scroll = app.git.commit.history.drawer.scroll;
     let below = app.history_max_scroll() - scroll;
     let color = app.palette.sidebar_bg;
     frame.within(rows, |frame| {
@@ -272,18 +282,19 @@ const CARD_MESSAGE_LINES: usize = 12;
 ///
 /// 卡片放在侧栏旁（右侧放不下时在左侧），首行与该行对齐，不超出窗口；宽度随内容、不超过
 /// [`CARD_W`]。说明的首段用正文色，其余段落用次要色。说明和统计尚未读取完时先写说明的首行。
-pub(in crate::view) fn draw_history_card(app: &App, frame: &mut Frame<'_>, i: usize, opacity: f32) {
-    let Some((commit, _)) = app.git.commit.history.commit(i) else {
-        return;
-    };
+pub(in crate::view) fn draw_history_card(
+    app: &App,
+    frame: &mut Frame<'_>,
+    i: usize,
+    opacity: f32,
+) -> Option<crate::app::hits::HistoryCardHit> {
+    let (commit, _) = app.git.commit.history.commit(i)?;
     let target = CommitTarget::History(HistoryTarget::Commit(i));
-    let Some(&(row, _)) = app.hits.commit.iter().find(|(_, t)| *t == target) else {
-        return;
-    };
+    let &(row, _) = app.hits.commit.iter().find(|(_, t)| *t == target)?;
     let p = &*app.palette;
     let size = app.fonts.ui_small;
     let window = app.layout.window;
-    let room = CARD_W.min(window.w - 8.0) - 2.0 * CARD_PAD;
+    let room = (CARD_W.min(window.w - 8.0) - 2.0 * CARD_PAD).max(0.0);
     let state = app.history_card(i);
     let card = match state {
         Some(crate::app::CardState::Ready(card)) => Some(card),
@@ -302,32 +313,47 @@ pub(in crate::view) fn draw_history_card(app: &App, frame: &mut Frame<'_>, i: us
             absolute = commit.local.as_str()
         ),
     };
-    let byline = t!("git-history-card-byline", time = time);
+    let byline = t!("git-history-card-byline", time = time.as_str());
     let message = card.map_or(commit.subject.as_str(), |c| c.message.trim_end());
     let lines = card_lines(frame, size, message, room);
     let stats = card_stats(app, state);
     let short = crate::app::git::log::short(&commit.oid);
     // 提交号是标识符，用等宽字体，与日志和对话框里的提交号一致。
     let short_w = frame.measure(Font::mono(size), short);
+    let header_gap = 2.0 * CARD_GAP;
     let mut measure = |text: &str| frame.measure(Font::ui(size), text);
-    let header = measure(&commit.author) + measure(&byline) + 2.0 * CARD_GAP + short_w;
+    let author_w = measure(&commit.author);
+    let single_header = author_w + measure(&byline) + header_gap + short_w;
+    let wrap_header = single_header > room;
+    let (header_w, header_h) = if wrap_header {
+        (
+            (author_w + header_gap + short_w).max(measure(&time)),
+            2.0 * CARD_LINE,
+        )
+    } else {
+        (single_header, CARD_LINE)
+    };
     let stats_w = stats.iter().map(|(text, _)| measure(text)).sum::<f32>()
         + STATS_GAP * stats.len().saturating_sub(1) as f32;
-    let mut content = header.max(stats_w);
-    for line in &lines {
-        content = content.max(measure(line));
+    let mut content = header_w.max(stats_w);
+    for (paragraph, slice, truncated) in &lines {
+        let width_of = if *truncated {
+            measure(&format!("{}…", &paragraph[slice.clone()]))
+        } else {
+            measure(&paragraph[slice.clone()])
+        };
+        content = content.max(width_of);
     }
     let width = content.min(room) + 2.0 * CARD_PAD;
-    // 段落之间的空行只占半行。
-    let line_h = |text: &str| {
-        if text.is_empty() {
+    let line_h = |(paragraph, _, _): &(&str, std::ops::Range<usize>, bool)| {
+        if paragraph.is_empty() {
             CARD_LINE / 2.0
         } else {
             CARD_LINE
         }
     };
-    let message_h: f32 = lines.iter().map(|line| line_h(line)).sum();
-    let height = 2.0 * CARD_PAD + 2.0 * CARD_LINE + message_h + 3.0 * CARD_GAP + 1.0;
+    let message_h: f32 = lines.iter().map(line_h).sum();
+    let height = 2.0 * CARD_PAD + header_h + CARD_LINE + message_h + 3.0 * CARD_GAP + 1.0;
     let sidebar = app.layout.sidebar;
     let x = match sidebar.right() + CARD_OFFSET + width <= window.right() - 4.0 {
         true => sidebar.right() + CARD_OFFSET,
@@ -339,30 +365,13 @@ pub(in crate::view) fn draw_history_card(app: &App, frame: &mut Frame<'_>, i: us
     let y = row.y + row.h / 2.0 - CARD_PAD - CARD_LINE / 2.0 + slide;
     let bottom = (window.bottom() - height - 4.0).max(4.0);
     let rect = Rect::new(x.max(4.0), y.clamp(4.0, bottom), width, height);
+    let mut links = Vec::new();
     frame.with_opacity(opacity, |frame| {
         crate::view::draw_card(frame, p, rect, RADIUS_POPUP, p.popup_bg);
         let left = rect.x + CARD_PAD;
         let inner = width - 2.0 * CARD_PAD;
         let mut y = rect.y + CARD_PAD;
         let line = |y: f32, h: f32| Rect::new(rect.x, y, rect.w, h);
-        let x = ui_text_small(
-            frame,
-            app,
-            left,
-            line(y, CARD_LINE),
-            &commit.author,
-            p.text,
-            rect,
-        );
-        ui_text_small(
-            frame,
-            app,
-            x,
-            line(y, CARD_LINE),
-            &byline,
-            p.text_muted,
-            rect,
-        );
         let at = rect.right() - CARD_PAD - short_w;
         mono_label(
             frame,
@@ -373,17 +382,92 @@ pub(in crate::view) fn draw_history_card(app: &App, frame: &mut Frame<'_>, i: us
             p.text_muted,
             rect,
         );
+        if wrap_header {
+            let author_room = (inner - header_gap - short_w).max(0.0);
+            let author = crate::view::ellipsize(frame, &commit.author, size, author_room);
+            ui_text_small(frame, app, left, line(y, CARD_LINE), &author, p.text, rect);
+            y += CARD_LINE;
+            let time = crate::view::ellipsize(frame, &time, size, inner);
+            ui_text_small(
+                frame,
+                app,
+                left,
+                line(y, CARD_LINE),
+                &time,
+                p.text_muted,
+                rect,
+            );
+        } else {
+            let x = ui_text_small(
+                frame,
+                app,
+                left,
+                line(y, CARD_LINE),
+                &commit.author,
+                p.text,
+                rect,
+            );
+            ui_text_small(
+                frame,
+                app,
+                x,
+                line(y, CARD_LINE),
+                &byline,
+                p.text_muted,
+                rect,
+            );
+        }
         y += CARD_LINE + CARD_GAP;
         // 首段（说明的标题）用正文色，空行之后的段落用次要色。
         let mut color = p.text;
-        for text in &lines {
-            if text.is_empty() {
+        let mut cached_urls: Option<(usize, Vec<std::ops::Range<usize>>)> = None;
+        for item in &lines {
+            let (paragraph, slice, truncated) = item;
+            if paragraph.is_empty() {
                 color = p.text_muted;
             }
-            let h = line_h(text);
-            ui_text_small(frame, app, left, line(y, h), text, color, rect);
+            let h = line_h(item);
+            if *truncated {
+                let text = format!("{}…", &paragraph[slice.clone()]);
+                ui_text_small(frame, app, left, line(y, h), &text, color, rect);
+            } else {
+                let key = paragraph.as_ptr() as usize;
+                let urls = match &cached_urls {
+                    Some((prev, urls)) if *prev == key => urls.as_slice(),
+                    _ => {
+                        cached_urls = Some((key, crate::system::find_http_urls(paragraph)));
+                        cached_urls.as_ref().unwrap().1.as_slice()
+                    }
+                };
+                if urls.is_empty() {
+                    ui_text_small(
+                        frame,
+                        app,
+                        left,
+                        line(y, h),
+                        &paragraph[slice.clone()],
+                        color,
+                        rect,
+                    );
+                } else {
+                    draw_text_with_links(
+                        frame,
+                        app,
+                        size,
+                        left,
+                        line(y, h),
+                        rect,
+                        paragraph,
+                        slice.clone(),
+                        urls,
+                        color,
+                        &mut links,
+                    );
+                }
+            }
             y += h;
         }
+        crate::view::underline_hovered_link(frame, app, size, rect, &links);
         y += CARD_GAP;
         frame.rect_clipped(Rect::new(left, y, inner, 1.0), 0.0, p.separator, rect);
         y += 1.0 + CARD_GAP;
@@ -392,32 +476,47 @@ pub(in crate::view) fn draw_history_card(app: &App, frame: &mut Frame<'_>, i: us
             x = ui_text_small(frame, app, x, line(y, CARD_LINE), text, *color, rect) + STATS_GAP;
         }
     });
+    let (bx0, bx1) = (rect.x.min(row.right()), rect.right().max(row.x));
+    let (by0, by1) = (row.y.min(rect.y), row.bottom().max(rect.bottom()));
+    let bridge = Rect::new(bx0, by0, (bx1 - bx0).max(0.0), (by1 - by0).max(0.0));
+    Some(crate::app::hits::HistoryCardHit {
+        index: i,
+        card: rect,
+        bridge,
+        links,
+        message: message.to_owned(),
+    })
 }
 
 /// 详情卡片中改动统计各项之间的距离（逻辑像素）。
 const STATS_GAP: f32 = 8.0;
 
-/// 把说明 `message` 按宽度 `room`（逻辑像素）折行；超过 [`CARD_MESSAGE_LINES`] 行时截断，
-/// 最后一行末尾加省略号。空行保留，分开段落。
+/// 把说明 `message` 按宽度 `room`（逻辑像素）折行，保留段落引用与字节范围以支持 URL 链接；
+/// 超过 [`CARD_MESSAGE_LINES`] 行时截断并在末行加省略号。空行保留，分开段落。
 fn card_lines<'a>(
     frame: &mut Frame<'_>,
     size: f32,
     message: &'a str,
     room: f32,
-) -> Vec<Cow<'a, str>> {
-    let mut lines: Vec<Cow<'a, str>> = Vec::new();
+) -> Vec<(&'a str, std::ops::Range<usize>, bool)> {
+    let mut lines: Vec<(&'a str, std::ops::Range<usize>, bool)> = Vec::new();
     for paragraph in message.lines() {
         let measure = |text: &str| frame.measure(Font::ui(size), text);
         let wrapped = winc_layout::wrap_text(paragraph, room, measure);
-        match wrapped.is_empty() {
-            true => lines.push(Cow::Borrowed("")),
-            false => lines.extend(wrapped.into_iter().map(Cow::Borrowed)),
+        if wrapped.is_empty() {
+            lines.push(("", 0..0, false));
+        } else {
+            for piece in wrapped {
+                let start = piece.as_ptr() as usize - paragraph.as_ptr() as usize;
+                lines.push((paragraph, start..start + piece.len(), false));
+            }
         }
     }
     if lines.len() > CARD_MESSAGE_LINES {
         lines.truncate(CARD_MESSAGE_LINES);
-        let last = lines.pop().unwrap_or_default();
-        lines.push(Cow::Owned(format!("{last}…")));
+        if let Some(last) = lines.last_mut() {
+            last.2 = true;
+        }
     }
     lines
 }

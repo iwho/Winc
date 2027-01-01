@@ -1,8 +1,8 @@
 //! 位置浮窗：在名字上转到定义（多处定义）、在定义上转到定义（用法）、列出书签时，挂在光标所在
 //! 名字旁边的卡片。
 //!
-//! 卡片分标题行（名字、发起查找的文件、数量、「在底部显示」）、列表（文件图标、文件名、行号和
-//! 该行代码，名字铺查找结果的琥珀色底）和底栏（选中项的完整路径和行号）。
+//! 卡片分标题行（名字、发起查找的文件、数量）、列表（文件图标、文件名、行号和
+//! 该行代码，名字铺查找结果的琥珀色底）、选中处周围的代码和底栏（选中项的完整路径和行号）。
 //!
 //! 出现时从名字那一侧滑出并淡入，关掉时原地淡出（`Picker::places_in`、`Picker::places_out`）；
 //! 选择、筛选、滚动和键盘操作与快速打开面板共用（`picker_*`），这里只负责绘制。
@@ -10,11 +10,18 @@
 use std::fmt::Write as _;
 
 use winc_i18n::t;
-use winc_syntax::{Token, TokenKind};
+use winc_syntax::Token;
 
 use super::*;
 use crate::app::editor::definition::{Place, Places, PlacesKind};
-use crate::app::{Focus, PICKER_ICON_X, PICKER_ROW, PICKER_TEXT_X, PickerPart, PlacesGhost};
+use crate::app::hits::SearchPreview;
+use crate::app::workspace::picker::places_parts;
+use crate::app::workspace::search_dialog::preview::Preview;
+use crate::app::{Focus, PICKER_ICON_X, PICKER_TEXT_X, PickerPart, PlacesGhost};
+use crate::view::overlays::{draw_picker_remove, picker_input_area};
+use crate::view::workspace::outline::symbol_look;
+use crate::view::workspace::search_dialog::draw_context;
+use crate::view::workspace::sidebar::row::{TreeRow, tree_label_x, tree_row_pill};
 use winc_layout::PickerParts;
 
 /// 文件名与行号之后、代码之前的间距（逻辑像素）。
@@ -25,6 +32,13 @@ const LABEL_SHARE: f32 = 0.38;
 const CODE_ALPHA: f32 = 0.72;
 /// 出现时浮窗滑动的距离（逻辑像素）：从名字那一侧滑出，只滑过很短的距离，表明浮窗来自哪里。
 const SLIDE: f32 = 4.0;
+
+/// 仅书签浮窗有输入框和移除按钮。辅助栏共用列表绘制，不显示这些按钮。
+#[derive(Default)]
+struct BookmarkControls {
+    input: TextField,
+    buttons: Vec<(Rect, PickerPart)>,
+}
 
 /// 绘制浮窗所需的内容：打开时取自快速打开面板的状态，淡出时取自关掉那一刻保存下来的状态。
 pub(in crate::view) struct PlacesView<'a> {
@@ -40,6 +54,8 @@ pub(in crate::view) struct PlacesView<'a> {
     filter: &'a str,
     /// 是否绘制筛选文字的光标（浮窗有焦点、光标处于亮的一拍）。
     caret: bool,
+    /// 选中处的代码预览和预览区的高度（逻辑像素）。
+    preview: Option<&'a (Preview, f32)>,
 }
 
 impl<'a> PlacesView<'a> {
@@ -59,22 +75,27 @@ impl<'a> PlacesView<'a> {
             scroll,
             filter: "",
             caret: false,
+            preview: None,
         }
     }
 
     /// 打开中的浮窗。
     fn live(app: &'a App) -> Option<PlacesView<'a>> {
         Some(PlacesView {
-            places: app.overlays.picker.places.as_ref()?,
+            places: app.overlays.picker.places()?,
             hits: &app.overlays.picker.hits,
             selected: app.overlays.picker.selected,
             hovered: match app.pointer.hover {
                 Hover::PickerRow(i) => Some(i),
+                Hover::PickerPart(PickerPart::RemoveBookmarks(Some(item))) => {
+                    app.overlays.picker.hits.binary_search(&item).ok()
+                }
                 _ => None,
             },
             scroll: app.overlays.picker.scroll,
             filter: app.overlays.picker.input.text(),
             caret: app.focus == Focus::Picker && app.blink.visible,
+            preview: Some(&app.overlays.picker.preview),
         })
     }
 
@@ -88,15 +109,22 @@ impl<'a> PlacesView<'a> {
             scroll: ghost.scroll,
             filter: &ghost.filter,
             caret: false,
+            preview: Some(&ghost.preview),
         }
     }
 }
 
-/// 绘制打开中的浮窗，返回筛选文字的光标矩形（供输入法候选框定位）。
+/// 绘制打开中的浮窗并记录可点击、可滚动的部分，返回筛选文字的光标矩形（供输入法候选框定位）。
 ///
 /// 刚打开的一百多毫秒里从名字那一侧滑出并淡入：不透明度按二次缓出（很快就看得清），位置按
 /// 三次缓出（最后一段慢慢停稳）。
-pub(in crate::view) fn draw_live(app: &App, frame: &mut Frame<'_>, rect: Rect) -> Option<Rect> {
+pub(in crate::view) fn draw_live(app: &mut App, frame: &mut Frame<'_>, rect: Rect) -> Option<Rect> {
+    app.load_places_preview();
+    let mut controls =
+        (app.overlays.picker.places()?.kind == PlacesKind::Bookmarks).then(|| BookmarkControls {
+            input: std::mem::take(&mut app.overlays.picker.input),
+            buttons: std::mem::take(&mut app.hits.picker_parts),
+        });
     let view = PlacesView::live(app)?;
     let t = app
         .overlays
@@ -105,7 +133,15 @@ pub(in crate::view) fn draw_live(app: &App, frame: &mut Frame<'_>, rect: Rect) -
         .map_or(1.0, |clock| clock.linear());
     let opacity = 1.0 - (1.0 - t).powi(2);
     let rect = slid(rect, app.places_above(), (1.0 - t).powi(3));
-    frame.with_opacity(opacity, |frame| draw_places(app, frame, rect, &view))
+    let (caret, preview) = frame.with_opacity(opacity, |frame| {
+        draw_places(app, frame, rect, &view, controls.as_mut())
+    });
+    if let Some(controls) = controls {
+        app.overlays.picker.input = controls.input;
+        app.hits.picker_parts = controls.buttons;
+    }
+    app.hits.places_preview = preview;
+    caret
 }
 
 /// 绘制关掉之后正在淡出的浮窗：原地淡出，不透明度按二次缓入（先慢后快，开头不会立即变淡）。
@@ -113,7 +149,12 @@ pub(in crate::view) fn draw_ghost(app: &App, frame: &mut Frame<'_>, ghost: &Plac
     let t = ghost.clock.linear();
     let view = PlacesView::ghost(ghost);
     frame.with_opacity(1.0 - t * t, |frame| {
-        draw_places(app, frame, ghost.rect, &view)
+        let mut controls = (ghost.places.kind == PlacesKind::Bookmarks).then(|| {
+            let mut controls = BookmarkControls::default();
+            controls.input.set_text(&ghost.filter);
+            controls
+        });
+        draw_places(app, frame, ghost.rect, &view, controls.as_mut());
     });
 }
 
@@ -124,35 +165,67 @@ fn slid(rect: Rect, above: bool, away: f32) -> Rect {
     Rect::new(rect.x, rect.y + toward_name * SLIDE * away, rect.w, rect.h)
 }
 
-/// 绘制位置浮窗的内容（标题行、分隔线、结果列表和底栏），返回筛选文字的光标矩形。
-fn draw_places(app: &App, frame: &mut Frame<'_>, rect: Rect, view: &PlacesView) -> Option<Rect> {
+/// 绘制位置浮窗的内容（标题行、分隔线、结果列表、代码预览和底栏），返回筛选文字的光标矩形和
+/// 预览中代码的几何。
+fn draw_places(
+    app: &App,
+    frame: &mut Frame<'_>,
+    rect: Rect,
+    view: &PlacesView,
+    mut controls: Option<&mut BookmarkControls>,
+) -> (Option<Rect>, Option<SearchPreview>) {
     let p = &*app.palette;
-    let parts = PickerParts::places(rect);
+    let parts = places_parts(
+        rect,
+        view.hits,
+        view.preview.map_or(0.0, |preview| preview.1),
+    );
     draw_card(frame, p, rect, RADIUS_BAR, p.popup_bg);
 
-    let caret = draw_header(app, frame, &parts, view);
+    let caret = if let Some(controls) = controls.as_deref_mut() {
+        draw_bookmark_header(app, frame, parts.bar, view, controls)
+    } else {
+        draw_header(app, frame, &parts, view)
+    };
     if rect.h <= BAR_HEIGHT {
-        return caret;
+        return (caret, None);
     }
     let line = |y: f32| Rect::new(rect.x + 1.0, y, rect.w - 2.0, 1.0);
     frame.rect_clipped(line(parts.bar.bottom()), 0.0, p.separator, rect);
 
-    let list = parts.list;
     if view.hits.is_empty() {
-        let row = Rect::new(list.x, list.y, list.w, list.h.min(PICKER_ROW));
+        let list = parts.list;
         let x = list.x + PICKER_TEXT_X;
-        let message = t!("editor-places-no-match");
-        ui_text(frame, app, x, row, message, p.text_dim, list);
-    } else {
-        draw_rows(app, frame, &parts, view);
+        let message = if view.places.kind == PlacesKind::Bookmarks {
+            t!("editor-bookmark-no-match")
+        } else {
+            t!("editor-places-no-match")
+        };
+        ui_text(frame, app, x, list, message, p.text_dim, list);
+        return (caret, None);
+    }
+    draw_rows(app, frame, &parts, view, controls.map(|c| &mut c.buttons));
+
+    let selected = view
+        .hits
+        .get(view.selected)
+        .and_then(|&i| view.places.items.get(i));
+    let mut shown = None;
+    if let Some((preview, height)) = view.preview
+        && *height > 0.0
+    {
+        let area = parts.preview();
+        frame.rect_clipped(line(area.y), 0.0, p.separator, rect);
+        if let (Some(place), Some(lines)) = (selected, preview.lines()) {
+            let len = place.marks.first().map(|mark| mark.len());
+            shown = Some(frame.within(area, |frame| {
+                draw_context(app, frame, area, lines, (place, len), preview.x)
+            }));
+        }
     }
 
     if parts.footer.h > 0.0 {
         frame.rect_clipped(line(parts.footer.y), 0.0, p.separator, rect);
-        let selected = view
-            .hits
-            .get(view.selected)
-            .and_then(|&i| view.places.items.get(i));
         if let Some(place) = selected {
             let path = format!("{}:{}", place.relative, place.line + 1);
             let room = parts.footer.w - 2.0 * PICKER_ICON_X;
@@ -162,11 +235,56 @@ fn draw_places(app: &App, frame: &mut Frame<'_>, rect: Rect, view: &PlacesView) 
         }
     }
 
-    caret
+    (caret, shown)
 }
 
-/// 绘制标题行：左侧是名字和查找的种类、发起查找的文件，右侧是数量和「在底部显示」；有筛选文字
-/// 时数量左边是筛选胶囊。
+/// 书签列表沿用快速打开的输入栏，右端的清除按钮始终针对完整列表。
+fn draw_bookmark_header(
+    app: &App,
+    frame: &mut Frame<'_>,
+    bar: Rect,
+    view: &PlacesView,
+    controls: &mut BookmarkControls,
+) -> Option<Rect> {
+    let p = &*app.palette;
+    let size = BUTTON_SMALL;
+    let clear = Rect::new(
+        bar.right() - size - 8.0,
+        center(bar).1 - size / 2.0,
+        size,
+        size,
+    );
+    let part = PickerPart::RemoveBookmarks(None);
+    let over = app.pointer.hover == Hover::PickerPart(part);
+    draw_button(frame, p, clear, bar, over, false);
+    icons::trash(
+        frame,
+        center(clear),
+        if over { p.error } else { p.text_muted },
+        bar,
+    );
+    controls.buttons.push((clear.intersect(bar), part));
+
+    let count = PlacesKind::Bookmarks.count(view.places.items.len());
+    let hint = if controls.input.text().trim().is_empty() {
+        count
+    } else {
+        format!("{} / {count}", view.hits.len())
+    };
+    let search = Rect::new(bar.x, bar.y, (clear.x - bar.x).max(0.0), bar.h);
+    let area = picker_input_area(app, frame, search, &hint);
+    draw_bar_field(
+        app,
+        frame,
+        area,
+        &mut controls.input,
+        t!("editor-bookmark-filter"),
+        app.focus == Focus::Picker && app.overlays.picker.open,
+    )
+}
+
+/// 绘制标题行：左侧是名字和查找的种类、发起查找的文件，右侧是数量。有筛选文字时数量左边是
+/// 筛选胶囊。
 ///
 /// 返回筛选文字的光标矩形。
 fn draw_header(
@@ -189,24 +307,8 @@ fn draw_header(
             .sum();
         format!("{shown} / {}", places_count(places))
     };
-    let dock = crate::app::workspace::picker::places_dock_button(bar);
-    let hovered = app.pointer.hover == Hover::PickerPart(PickerPart::DockPlaces);
-    draw_button(frame, p, dock, bar, hovered, false);
-    let kind = app
-        .overlays
-        .picker
-        .places
-        .as_ref()
-        .map(|places| places.kind);
-    icons::panel(
-        frame,
-        center(dock),
-        app.result_tab_right(kind),
-        p.text_muted,
-        dock,
-    );
     let count_w = frame.measure(Font::ui(app.fonts.ui_small), &count);
-    let count_x = dock.x - 8.0 - count_w;
+    let count_x = bar.right() - PICKER_ICON_X - count_w;
     ui_text_small(frame, app, count_x, bar, &count, p.text_dim, bar);
 
     // 筛选：有输入时是一枚胶囊（放大镜 + 文字 + 光标）。没有输入时什么也不绘制，直接打字即可。
@@ -269,7 +371,7 @@ pub(in crate::view) fn draw_title(
         PlacesKind::TypeDefinitions => (name, t!("editor-places-type-definitions-suffix")),
         PlacesKind::Bookmarks => (t!("editor-places-bookmarks"), ""),
         PlacesKind::JumpHistory => (t!("editor-places-jump-history"), ""),
-        PlacesKind::Search => (name, ""),
+        PlacesKind::Search | PlacesKind::Calls => (name, ""),
     };
     let title = ellipsize(frame, title, app.fonts.ui, (clip.right() - x) * 0.5);
     x = ui_text(frame, app, x, bar, &title, p.text, clip);
@@ -281,95 +383,153 @@ pub(in crate::view) fn draw_title(
     }
 }
 
-/// 绘制列表中可见的几行：文件图标、文件名与行号、那一行的代码。
+/// 调用树沿用文件树的缩进和箭头、大纲的符号图标。文件名与行号标明预览的调用点。
+fn draw_call_row(
+    app: &App,
+    frame: &mut Frame<'_>,
+    row: Rect,
+    clip: Rect,
+    index: usize,
+    location: &str,
+    fill: Option<Color>,
+) {
+    let Some(call) = app.call_row(index) else {
+        return;
+    };
+    let p = &*app.palette;
+    if let Some(color) = fill {
+        let (pill, radii) = tree_row_pill(row, false);
+        frame.rect_clipped(pill, radii, color, clip);
+    }
+    let depth = call.visible_depth(row.w);
+    let tree = TreeRow {
+        rect: row,
+        clip,
+        depth,
+        shift: 0.0,
+    };
+    tree.draw_lead(
+        app,
+        frame,
+        call.expanded.map(|open| f32::from(u8::from(open))),
+        None,
+    );
+    let (x, cy) = tree.icon_at(app);
+    let (glyph, color) = symbol_look(p, call.kind);
+    icons::symbol(frame, (x + 1.5, cy - 7.5), glyph, color, clip);
+
+    let x = tree_label_x(row, depth, 0.0);
+    let right = row.right() - 12.0;
+    let width = (right - x).max(0.0);
+    let small = app.fonts.ui_small;
+    // 优先保留加载、重试等状态。窄栏里文件名可以省略，符号名始终在前。
+    const DETAIL_MIN: f32 = 24.0;
+    let reserve = if !call.note.is_empty() {
+        (frame.measure(Font::ui(small), call.note) + 8.0).min(width * 0.65)
+    } else if width * LABEL_SHARE >= DETAIL_MIN + 8.0 {
+        (frame.measure(Font::ui(small), location) + 8.0).min(width * LABEL_SHARE)
+    } else {
+        0.0
+    };
+    let symbol = ellipsize(frame, call.name, app.fonts.ui, width - reserve);
+    let mut end = ui_text(frame, app, x, row, &symbol, p.text, clip);
+    if !call.note.is_empty() {
+        let note = ellipsize(frame, call.note, small, right - end - 8.0);
+        end = ui_text_small(frame, app, end + 8.0, row, &note, p.text_muted, clip);
+    }
+    let room = right - end - 8.0;
+    if room >= DETAIL_MIN {
+        let label = ellipsize(frame, location, small, room);
+        ui_text_small(frame, app, end + 8.0, row, &label, p.text_muted, clip);
+    }
+}
+
+/// 绘制列表中可见的几行：文件图标、文件名与行号、那一行的代码。调用层级使用符号树。
 pub(in crate::view) fn draw_rows(
     app: &App,
     frame: &mut Frame<'_>,
     parts: &PickerParts,
     view: &PlacesView,
+    mut buttons: Option<&mut Vec<(Rect, PickerPart)>>,
 ) {
     let (p, list, scroll) = (&*app.palette, parts.list, drawn_scroll(view.scroll));
-    let rows: Vec<(usize, &Place)> = parts
-        .visible(scroll, view.hits.len())
-        .filter_map(|i| Some((i, view.places.items.get(*view.hits.get(i)?)?)))
-        .collect();
-
-    // 各行显示文件名和行号。各行的代码从同一列开始，这一列按全部条目中最宽的「文件名 + 行号」
-    // 定（如果只看可见行，滚动时这一列会左右跳），最多占整行的 `LABEL_SHARE`。条目和字号不变时
-    // 只量一次（`Places::widest_label`）。
-    // 行号写进同一个缓冲区，不必每条分配一个字符串。
-    let mut number = String::new();
-    let line_of = |number: &mut String, place: &Place| {
-        number.clear();
-        let _ = write!(number, "{}", place.line + 1);
+    // 书签按文件排列，文件名和行号放在左侧，代码从同一列开始。定义和用法仍以代码为主。
+    let bookmarks = buttons.is_some();
+    let mut suffix = String::new();
+    let label_w = (list.w * LABEL_SHARE).max(0.0);
+    let (label_w, icon_w) = if bookmarks {
+        (
+            label_w.min(app.fonts.ui * 12.0),
+            PICKER_TEXT_X - PICKER_ICON_X,
+        )
+    } else {
+        (label_w, icons::FILE_WIDTH + 6.0)
     };
-    let sizes = (app.fonts.ui, app.fonts.ui_small);
-    let widest = view.places.widest_label(sizes, |items| {
-        items.iter().fold(0.0, |widest: f32, place| {
-            let name = file_name(place);
-            let name_w = frame.measure(Font::ui(app.fonts.ui), name);
-            let gap = if name.is_empty() { 0.0 } else { 6.0 };
-            line_of(&mut number, place);
-            let line_w = frame.measure(Font::ui(app.fonts.ui_small), &number);
-            widest.max(name_w + gap + line_w)
-        })
-    });
-    let code_x = list.x + PICKER_TEXT_X + widest.min(list.w * LABEL_SHARE) + CODE_GAP;
-
-    for (i, place) in rows {
+    for i in parts.visible(scroll, view.hits.len()) {
+        let index = view.hits[i];
+        let Some(place) = view.places.items.get(index) else {
+            continue;
+        };
         let row = parts.row(i, scroll);
         let clip = row.intersect(list);
         let selected = i == view.selected;
-        if selected {
-            frame.rect_clipped(row.inset(6.0, 1.0), RADIUS_ROW, p.selected, clip);
-        } else if view.hovered == Some(i) {
-            frame.rect_clipped(row.inset(6.0, 1.0), RADIUS_ROW, p.hover, clip);
-        }
-
-        let cy = icon_center_y(app, row, app.fonts.ui);
-        let icon = (row.x + PICKER_ICON_X, cy);
-        draw_file_icon(frame, p, icon, file_name(place), clip);
-
-        // 文件名平时用次要色，选中的那一行用正文色。
+        let hovered = view.hovered == Some(i);
         let name = file_name(place);
-        line_of(&mut number, place);
-        let line = number.as_str();
-        let label_clip =
-            Rect::new(row.x, row.y, code_x - CODE_GAP / 2.0 - row.x, row.h).intersect(clip);
-        let room = label_clip.right() - (row.x + PICKER_TEXT_X);
-        let line_w = frame.measure(Font::ui(app.fonts.ui_small), line);
-        let name = ellipsize(frame, name, app.fonts.ui, (room - line_w - 6.0).max(0.0));
-        let color = if selected { p.text } else { p.text_muted };
-        let mut x = ui_text(
-            frame,
-            app,
-            row.x + PICKER_TEXT_X,
-            row,
-            &name,
-            color,
-            label_clip,
-        );
-        if !name.is_empty() {
-            x += 6.0;
+        suffix.clear();
+        if view.places.kind == PlacesKind::Calls {
+            let _ = write!(suffix, "{name}:{}", place.line + 1);
+            let fill = row_color(p, selected, app.focus == Focus::SearchDock, hovered);
+            draw_call_row(app, frame, row, clip, index, &suffix, fill);
+            continue;
         }
-        ui_text_small(frame, app, x, row, line, p.text_dim, label_clip);
+        if selected || hovered {
+            let color = if selected { p.selected } else { p.hover };
+            frame.rect_clipped(row.inset(6.0, 1.0), RADIUS_ROW, color, clip);
+        }
 
-        // 按整行排版，再裁到可见的部分。
-        let code = Rect::new(code_x, row.y, row.right() - 12.0 - code_x, row.h);
-        frame.within(clip, |frame| draw_code(app, frame, place, code));
+        if bookmarks && !name.is_empty() {
+            suffix.push(':');
+        }
+        let _ = write!(suffix, "{}", place.line + 1);
+        let line_w = frame.measure(Font::ui(app.fonts.ui_small), &suffix);
+        let gap = if bookmarks || name.is_empty() {
+            0.0
+        } else {
+            6.0
+        };
+        let fixed = icon_w + gap + line_w;
+        let shown = ellipsize(frame, name, app.fonts.ui, (label_w - fixed).max(0.0));
+        let (label_x, code_x, code_end) = if let Some(hits) = buttons.as_deref_mut() {
+            let part = PickerPart::RemoveBookmarks(Some(index));
+            let end = draw_picker_remove(app, frame, row, clip, part, selected || hovered, hits);
+            let x = row.x + PICKER_ICON_X;
+            (x, x + label_w + CODE_GAP, end)
+        } else {
+            let width = fixed + frame.measure(Font::ui(app.fonts.ui), &shown);
+            let x = (row.right() - 12.0 - width).max(row.x + 12.0);
+            (x, row.x + 12.0, x - CODE_GAP)
+        };
+        let label = Rect::new(label_x, row.y, label_w, row.h).intersect(clip);
+        let cy = icon_center_y(app, row, app.fonts.ui);
+        draw_file_icon(frame, app, (label_x, cy), name, label);
+        let color = if selected || bookmarks {
+            p.text
+        } else {
+            p.text_muted
+        };
+        let end = ui_text(frame, app, label_x + icon_w, row, &shown, color, label);
+        let line_color = if bookmarks { p.text_muted } else { p.text_dim };
+        ui_text_small(frame, app, end + gap, row, &suffix, line_color, label);
+
+        let code = Rect::new(code_x, row.y, (code_end - code_x).max(0.0), row.h);
+        frame.within(clip, |frame| {
+            draw_code_with(app, frame, place, code, CODE_ALPHA)
+        });
     }
 }
 
-/// 在 `area` 中用编辑区的等宽字体绘制 `place` 那一行的代码：语法颜色调淡（[`CODE_ALPHA`]），
-/// 名字用正文色，铺上与查找结果相同的琥珀色圆角底。
-///
-/// 一行放不下时从左边截掉一些（前面加「…」），保证名字露在可见范围内。
-fn draw_code(app: &App, frame: &mut Frame<'_>, place: &Place, area: Rect) {
-    draw_code_with(app, frame, place, area, CODE_ALPHA);
-}
-
-/// 与 [`draw_code`] 相同，语法颜色的不透明度为 `alpha`；语言和行首的高亮状态见
-/// [`App::place_highlight`]。
+/// 在 `area` 中用等宽字体绘制 `place` 那一行的代码，语法颜色的不透明度为 `alpha`。
+/// 语言和行首的高亮状态见 [`App::place_highlight`]。
 pub(in crate::view) fn draw_code_with(
     app: &App,
     frame: &mut Frame<'_>,
@@ -475,23 +635,17 @@ pub(in crate::view) fn draw_code_from(
         if c.is_whitespace() || col < joined {
             continue;
         }
-        while tokens.get(token).is_some_and(|t| t.end <= col) {
-            token += 1;
-        }
-        let kind = tokens
-            .get(token)
-            .filter(|t| t.start <= col)
-            .map_or(TokenKind::Text, |t| t.kind);
+        let class @ (kind, scope) = Token::class_at(tokens, &mut token, col);
         let named = place.marks.iter().any(|m| m.contains(&col));
         let color = if named {
             p.text
         } else {
-            let c = p.token(kind);
+            let c = p.token(kind, scope);
             c.alpha(c.a * alpha)
         };
         let slot = x_of(at + width) - x_of(at);
         let at = (x_of(at), baseline);
-        let font = (token_font(kind, size, italic_comments), cell, slot);
+        let font = (token_font(p, class, size, italic_comments), cell, slot);
         joined = col + draw_grid_char(frame, font, at, (&chars, col), color, area);
     }
 }

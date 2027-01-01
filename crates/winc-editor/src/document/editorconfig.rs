@@ -176,6 +176,49 @@ pub fn lookup(path: &Path) -> FileConfig {
         }
     }
 
+    merge(path, &files)
+}
+
+/// 同 [`lookup`]。`path` 在远端而当前线程不能等待应答时不查找，返回 `None`。
+pub(super) fn lookup_ready(path: &Path) -> Option<FileConfig> {
+    let ready = !winc_backend::is_remote(path) || winc_backend::remote::may_block();
+    ready.then(|| lookup(path))
+}
+
+/// 范围内的配置与正文共用连接和时限，限制目录层数与配置总量。
+pub(super) fn scoped(path: &Path, access: &winc_backend::fs::FileAccess<'_>) -> FileConfig {
+    let mut files = Vec::new();
+    let mut remaining = 256 << 10;
+    for dir in path.ancestors().skip(1).take(32) {
+        if remaining == 0
+            || (access.cancelled)()
+            || std::time::Instant::now() >= access.deadline
+            || access.root.is_some_and(|root| !dir.starts_with(root))
+        {
+            break;
+        }
+        let bounded = winc_backend::fs::FileAccess {
+            limit: remaining,
+            ..*access
+        };
+        let Ok(bytes) = bounded.transfer(&dir.join(".editorconfig"), None) else {
+            continue;
+        };
+        remaining -= bytes.len();
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let parsed = parse(text);
+        let root = parsed.root;
+        files.push((dir, parsed));
+        if root {
+            break;
+        }
+    }
+    merge(path, &files)
+}
+
+fn merge(path: &Path, files: &[(&Path, Parsed)]) -> FileConfig {
     let mut config = FileConfig::default();
     for (dir, file) in files.iter().rev() {
         let Some(relative) = relative_path(path, dir) else {
@@ -224,6 +267,7 @@ impl Section {
 }
 
 fn parse(text: &str) -> Parsed {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut root = false;
     let mut sections: Vec<Section> = Vec::new();
     for line in text.lines() {
@@ -255,7 +299,7 @@ fn parse(text: &str) -> Parsed {
 ///
 /// - `*` 匹配不含 `/` 的任意字符串，`**` 可以跨目录，`?` 匹配单个非 `/` 字符；
 /// - `[abc]`、`[!abc]` 是字符集合及其取反；
-/// - `{a,b}` 是备选项，`{1.3}` 是整数范围。
+/// - `{a,b}` 是备选项，`{1..3}` 是整数范围。
 ///
 /// 不含 `/` 的模式匹配任意一层目录下的文件（如 `*.py`），含 `/` 的模式从 `.editorconfig` 所在
 /// 目录起匹配。
@@ -285,10 +329,13 @@ impl Glob {
         let Some(caps) = self.regex.captures(path) else {
             return false;
         };
+        // 未选中的备选项没有捕获值，只检查实际参与匹配的整数范围。
         self.ranges.iter().enumerate().all(|(i, &(low, high))| {
-            caps.get(i + 1)
-                .and_then(|m| m.as_str().parse::<i64>().ok())
-                .is_some_and(|n| (low..=high).contains(&n))
+            caps.get(i + 1).is_none_or(|m| {
+                m.as_str()
+                    .parse::<i64>()
+                    .is_ok_and(|n| (low..=high).contains(&n))
+            })
         })
     }
 }
@@ -307,7 +354,7 @@ fn has_separator(glob: &str) -> bool {
     false
 }
 
-/// 把通配模式转换为正则表达式的主体，`{m.n}` 的范围按顺序追加到 `ranges`。
+/// 把通配模式转换为正则表达式的主体，`{m..n}` 的范围按顺序追加到 `ranges`。
 fn translate(glob: &str, ranges: &mut Vec<(i64, i64)>) -> String {
     let chars: Vec<char> = glob.chars().collect();
     let mut out = String::new();

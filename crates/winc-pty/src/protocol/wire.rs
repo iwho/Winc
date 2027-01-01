@@ -65,6 +65,12 @@ impl<'a> Writer<'a> {
         self.raw(v);
     }
 
+    /// 写入可选的字节段：先写是否存在，再写带长度前缀的字节（不存在时为空）。
+    pub(super) fn opt_bytes(&mut self, v: Option<&[u8]>) {
+        self.bool(v.is_some());
+        self.bytes(v.unwrap_or_default());
+    }
+
     /// 写入尺寸：列数、行数、宽、高各一个小端 `u16`。
     pub(super) fn size(&mut self, size: Size) {
         self.u16(size.cols);
@@ -192,6 +198,24 @@ impl<'a> Writer<'a> {
             Event::Graphics(gfx) => {
                 self.u8(9);
                 self.graphics(gfx);
+            }
+            Event::OpenUrl(url) => {
+                self.u8(10);
+                self.bytes(url.as_bytes());
+            }
+            Event::OpenStdin(path) => {
+                self.u8(11);
+                self.bytes(path);
+            }
+            Event::OpenWait { fifo, files } => {
+                self.u8(12);
+                self.bytes(fifo);
+                self.u32(files.len() as u32);
+                for (path, line, col) in files {
+                    self.bytes(path);
+                    self.u64(*line);
+                    self.u64(*col);
+                }
             }
         }
     }
@@ -464,6 +488,17 @@ impl<'a> Reader<'a> {
         self.take(len)
     }
 
+    /// 读一段可选的字节。
+    ///
+    /// # Errors
+    ///
+    /// 数据被截断或标志字节非法时返回 [`DecodeError`]。
+    pub(super) fn opt_bytes(&mut self) -> Result<Option<Vec<u8>>, DecodeError> {
+        let has = self.bool()?;
+        let bytes = self.bytes()?.to_vec();
+        Ok(has.then_some(bytes))
+    }
+
     /// 读一段 UTF-8 文字。
     ///
     /// # Errors
@@ -634,6 +669,23 @@ impl<'a> Reader<'a> {
                 }
             }),
             9 => Event::Graphics(self.graphics()?),
+            10 => Event::OpenUrl(self.string()?),
+            11 => Event::OpenStdin(self.bytes()?.to_vec()),
+            12 => {
+                let fifo = self.bytes()?.to_vec();
+                let count = self.u32()? as usize;
+                if count == 0 || count > 64 {
+                    return Err(DecodeError("等待打开的文件数量无效"));
+                }
+                let mut files = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let path = self.bytes()?.to_vec();
+                    let line = self.u64()?;
+                    let col = self.u64()?;
+                    files.push((path, line, col));
+                }
+                Event::OpenWait { fifo, files }
+            }
             _ => return Err(DecodeError("未知的事件")),
         })
     }

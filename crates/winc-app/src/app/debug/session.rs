@@ -86,6 +86,8 @@ pub(super) struct Session {
     adapter: Adapter,
     /// 启动请求的参数。
     arguments: String,
+    /// 不含终端参数的启动参数，适配器不支持在终端中启动程序时以它重新启动。
+    pub plain: Option<String>,
     capabilities: Capabilities,
     /// 适配器是否应答过初始化：没有时多半没有安装。
     ready: bool,
@@ -99,8 +101,10 @@ pub(super) struct Session {
     placed: HashMap<i64, (PathBuf, usize)>,
     /// 告知过断点的文件，和其中没有被接受的行。
     rejected: HashMap<PathBuf, Vec<usize>>,
-    /// 适配器请求过在终端中启动程序。
-    pub terminal: bool,
+    /// 调试程序使用的终端标签名，启动后不随界面语言改变。
+    pub terminal: Option<String>,
+    /// 程序读写的终端由 Winc 打开，会话结束时关闭。
+    pub held: bool,
     pub threads: Vec<Thread>,
     /// 选中的线程。
     thread: Option<i64>,
@@ -155,6 +159,7 @@ impl Session {
             entry,
             adapter,
             arguments,
+            plain: None,
             capabilities: Capabilities::default(),
             ready: false,
             state: State::Starting,
@@ -163,7 +168,8 @@ impl Session {
             synced: HashMap::new(),
             placed: HashMap::new(),
             rejected: HashMap::new(),
-            terminal: false,
+            terminal: None,
+            held: false,
             threads: Vec::new(),
             thread: None,
             frames: Vec::new(),
@@ -178,7 +184,7 @@ impl Session {
         };
         let arguments = format!(
             r#"{{"clientID":"winc","clientName":"Winc","adapterID":{},"pathFormat":"path","linesStartAt1":true,"columnsStartAt1":true,"supportsRunInTerminalRequest":true,"supportsStartDebuggingRequest":true,"supportsVariableType":true}}"#,
-            quoted(&session.adapter.name)
+            quoted(&session.adapter.declared.name)
         );
         session.ask(Request::Initialize, &arguments, Purpose::Initialize);
         session
@@ -224,7 +230,8 @@ impl Session {
     }
 
     fn ask_variables(&mut self, node: u64, reference: i64) {
-        let arguments = format!(r#"{{"variablesReference":{reference}}}"#);
+        let arguments =
+            format!(r#"{{"variablesReference":{reference},"start":0,"count":{MAX_ITEMS}}}"#);
         self.ask(Request::Variables, &arguments, Purpose::Variables(node));
     }
 
@@ -456,9 +463,14 @@ impl Debugger {
 
     /// 返回会话的状态，没有会话时返回 `None`。
     pub fn state(&self) -> Option<&State> {
+        self.state_at(self.focus)
+    }
+
+    /// 返回第 `at` 个会话的状态，主会话正在结束时各会话都算正在结束。
+    fn state_at(&self, at: usize) -> Option<&State> {
         match &self.sessions.first()?.state {
             State::Ending => Some(&State::Ending),
-            _ => self.focused().map(|session| &session.state),
+            _ => self.sessions.get(at).map(|session| &session.state),
         }
     }
 
@@ -510,7 +522,7 @@ impl App {
 
     /// 处理第 `at` 个会话的事件。
     fn debug_event(&mut self, at: usize, event: Event) {
-        let ending = self.debug.state() == Some(&State::Ending);
+        let ending = self.debug.state_at(at) == Some(&State::Ending);
         let Some(session) = self.debug.sessions.get_mut(at) else {
             return;
         };
@@ -562,9 +574,11 @@ impl App {
                 }
                 session.client.answer(run.ask, None);
                 let root = &mut self.debug.sessions[0];
-                root.terminal = true;
                 let folder = root.entry.folder.clone();
-                let name = debuggee_tab(&root.entry);
+                let name = root
+                    .terminal
+                    .get_or_insert_with(|| debuggee_tab(&root.entry))
+                    .clone();
                 let cwd = run_cwd(&folder, &run.cwd);
                 self.run_debuggee(&folder, name, &run.args, cwd, run.env);
             }
@@ -640,6 +654,17 @@ impl App {
                     self.debug.note(&error, true);
                     self.close_child_session(at);
                 } else if session.state != State::Ending {
+                    if let Some(plain) = session.plain.take().filter(|_| session.ready) {
+                        let (entry, adapter) = (session.entry.clone(), session.adapter.clone());
+                        if let Ok(client) = self.connect_debugger(&adapter, &entry) {
+                            self.stop_debuggee();
+                            self.debug.console.clear();
+                            let session = Session::new(client, entry, adapter, plain);
+                            self.debug.sessions = vec![session];
+                            self.debug.focus = 0;
+                            return;
+                        }
+                    }
                     self.report_debug_failure(&error);
                     self.end_debugging();
                 }
@@ -655,6 +680,14 @@ impl App {
             (Purpose::Breakpoints, _) => session.breakpoints_set(id, None),
             (Purpose::Threads, Ok(Reply::Threads(threads))) => {
                 session.threads = threads;
+                // 线程列表截断时仍按停下事件中的编号列出该线程及其调用栈。
+                if let Some(id) = session.thread
+                    && session.threads.len() == MAX_ITEMS
+                    && !session.threads.iter().any(|thread| thread.id == id)
+                {
+                    let name = id.to_string();
+                    session.threads.insert(0, Thread { id, name });
+                }
                 if session.thread.is_none()
                     && let Some(thread) = session.threads.first()
                 {
@@ -674,7 +707,7 @@ impl App {
                     }
                 }
             }
-            (Purpose::Stack(_), Err(_)) => {
+            (Purpose::Stack(thread), Err(_)) if session.thread == Some(thread) => {
                 session.stack_stale = false;
                 session.stale = false;
                 session.frames.clear();
@@ -707,7 +740,7 @@ impl App {
 
     /// 第 `at` 个会话的程序停在线程 `thread` 中：读取调用栈。正在显示的会话没有停下时改为显示它。
     fn debuggee_stopped(&mut self, at: usize, thread: Option<i64>, text: Option<String>) {
-        if self.debug.state() == Some(&State::Ending) {
+        if self.debug.state_at(at) == Some(&State::Ending) {
             return;
         }
         if !self.debug_stopped() {
@@ -833,6 +866,10 @@ impl App {
             return;
         }
         for doc in &self.editor.documents {
+            // 这些标签的断点还在 `Editor::bookmarks` 中，文档里没有。
+            if doc.is_pending() || doc.unsupported.is_some() {
+                continue;
+            }
             let Some(path) = &doc.path else {
                 continue;
             };
@@ -849,9 +886,13 @@ impl App {
         }
     }
 
-    /// 当前窗口是否正处于模态交互或关闭确认中，此时异步命中断点不应抢走编辑区焦点。
+    /// 当前窗口是否正处于模态交互、输入名字或关闭确认中，此时异步命中断点不应抢走焦点。
     fn debug_focus_blocked(&self) -> bool {
         self.search_dialog.open
+            || self.overlays.picker.open
+            || self.panels.name_input.is_some()
+            || self.tabs.rename.is_some()
+            || self.terminal.rename.is_some()
             || self.overlays.has_dialog()
             || self.modal_open()
             || self.settings.open
@@ -1020,7 +1061,12 @@ impl App {
         let Some(session) = self.debug.sessions.first_mut() else {
             return;
         };
-        if session.state == State::Ending || !session.ready {
+        // debugpy 以 `listen` 附加时，在程序连接之前不处理断开请求。
+        let config = &session.entry.config;
+        let listening = session.state == State::Starting
+            && config.attach
+            && config.arguments.contains_key("listen");
+        if session.state == State::Ending || !session.ready || listening {
             self.stop_debuggee();
             self.finish_debugging();
             return;
@@ -1047,6 +1093,9 @@ impl App {
 
     /// 丢弃全部会话，输出留在面板中。
     pub(super) fn drop_debug_session(&mut self) {
+        if self.debug.sessions.first().is_some_and(|s| s.held) {
+            self.stop_debuggee();
+        }
         self.debug.sessions.clear();
         self.debug.focus = 0;
         self.debug.visit += 1;
@@ -1055,10 +1104,10 @@ impl App {
 
     /// 停止适配器请求在终端中启动、仍在运行的程序，用于没有请适配器结束程序时。
     pub(super) fn stop_debuggee(&mut self) {
-        if let Some(session) = self.debug.sessions.first()
-            && session.terminal
+        if let Some(session) = self.debug.sessions.first_mut()
+            && let Some(name) = session.terminal.take()
         {
-            let (folder, name) = (session.entry.folder.clone(), debuggee_tab(&session.entry));
+            let folder = session.entry.folder.clone();
             self.stop_run_tab(&folder, &name);
         }
     }

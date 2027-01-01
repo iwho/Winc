@@ -5,6 +5,15 @@ use winc_editor::DEFAULT_EXCLUDE;
 use super::*;
 
 impl App {
+    /// 设置停在不再列出的页时改到「模块」页；放弃尚未提交的输入，避免半截文字写入配置。
+    pub(in crate::app) fn leave_unlisted_settings_page(&mut self) {
+        let page = self.settings.selected.page();
+        if self.settings.open && !self.settings_modules().for_page(page, true) {
+            self.settings_cancel_field();
+            self.settings_show_page(SettingsPage::Modules);
+        }
+    }
+
     /// 提交长行参考线的列号并写回配置；清空表示不显示。
     ///
     /// 无法识别时留在输入框中并说明原因，配置不变。
@@ -26,10 +35,17 @@ impl App {
 
     /// 提交排除的条目并写回配置，随即重新列出文件树、文件表和搜索结果；清空表示全部列出。
     ///
-    /// 未设置时与默认名单相同的内容不写入配置，默认名单以后更新时随之更新。
+    /// 未设置时与默认名单相同的内容不写入配置，默认名单以后更新时随之更新。内容与显示的文字
+    /// 相同时不改动配置，条目自身含有的逗号因此不会被当作分隔符。
     pub(super) fn settings_commit_exclude(&mut self, value: Option<String>) {
         self.settings_close_field();
-        let patterns = parse_exclude(value.as_deref().unwrap_or(""));
+        let text = value.as_deref().unwrap_or("");
+        let shown = exclude_text(&self.config.files_exclude);
+        if text == shown.as_deref().unwrap_or("").trim() {
+            self.request_redraw();
+            return;
+        }
+        let patterns = parse_exclude(text);
         let default = self.config.files_exclude.is_none() && patterns == DEFAULT_EXCLUDE;
         let patterns = (!default).then_some(patterns);
         if self.config.files_exclude != patterns {
@@ -58,15 +74,88 @@ impl App {
             self.config.agent_client_order = order;
             self.save_config();
         }
+    }
+
+    /// 提交「候选回退编码」（`files.fallbackEncodings`）并写回配置；空值清除配置。
+    pub(super) fn settings_commit_fallback_encodings(&mut self, value: Option<String>) {
+        let text = value.as_deref().unwrap_or("");
+        let mut out = Vec::new();
+        for part in text.split([',', '，', '、']) {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match winc_config::canonical_fallback_encoding(trimmed) {
+                Some(canonical) => {
+                    let s = canonical.to_owned();
+                    if !out.contains(&s) {
+                        out.push(s);
+                    }
+                }
+                None => {
+                    self.settings.error = Some((
+                        Setting::FilesFallbackEncodings,
+                        t!("settings-files-fallback-encodings-invalid", value = trimmed),
+                    ));
+                    self.request_redraw();
+                    return;
+                }
+            }
+        }
+        self.settings_close_field();
+        let next = (!out.is_empty()).then_some(out);
+        if self.config.files_fallback_encodings != next {
+            self.config.files_fallback_encodings = next;
+            self.save_config();
+            self.apply_encoding_settings();
+        }
         self.request_redraw();
     }
 
-    /// 离开提交成功的输入框，回到设置列表。
-    fn settings_close_field(&mut self) {
-        self.settings.editing = None;
-        self.settings.editing_original = None;
-        self.settings.error = None;
-        self.set_focus(Focus::Settings);
+    /// 设置「默认编码」（`files.encoding`），写回配置并同步编辑器和解码器。
+    pub(in crate::app) fn set_files_encoding(&mut self, encoding: winc_editor::Encoding) {
+        let next = (encoding != winc_editor::Encoding::Utf8)
+            .then(|| encoding.key().map(str::to_owned))
+            .flatten();
+        if self.config.files_encoding != next {
+            self.config.files_encoding = next;
+            self.save_config();
+            self.apply_encoding_settings();
+        }
+        self.request_redraw();
+    }
+
+    /// 把用户配置与当前项目配置中的 `files.encoding`、`files.fallbackEncodings` 应用到
+    /// 新建文件默认编码及 `winc-search` 解码器（打开文件、大文件和全局搜索共用）。
+    pub(in crate::app) fn apply_encoding_settings(&mut self) {
+        let project = self.project_format();
+        let default_key = project
+            .as_ref()
+            .and_then(|c| c.files_encoding.as_deref())
+            .or(self.config.files_encoding.as_deref());
+        let default_enc = default_key
+            .and_then(winc_editor::Encoding::from_key)
+            .unwrap_or(winc_editor::Encoding::Utf8);
+        self.editor.set_default_encoding(default_enc);
+
+        let mut codecs = Vec::new();
+        if let winc_editor::Encoding::Legacy(codec) = default_enc {
+            codecs.push(codec);
+        }
+        let fallbacks = project
+            .as_ref()
+            .and_then(|c| c.files_fallback_encodings.as_deref())
+            .or(self.config.files_fallback_encodings.as_deref())
+            .unwrap_or(&[]);
+        for name in fallbacks {
+            if let Some(winc_editor::Encoding::Legacy(codec)) =
+                winc_editor::Encoding::from_key(name)
+                && !codecs.contains(&codec)
+            {
+                codecs.push(codec);
+            }
+        }
+        winc_editor::encoding::set_fallback_encodings(codecs);
     }
 }
 
@@ -127,14 +216,59 @@ pub(crate) fn exclude_text(patterns: &Option<Vec<String>>) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// 返回设置中显示的候选回退编码列表，例如「gb18030, Big5」；未配置时返回 `None`。
+pub(crate) fn fallback_encodings_text(encodings: &Option<Vec<String>>) -> Option<String> {
+    let list = encodings.as_deref()?;
+    (!list.is_empty()).then(|| list.join(", "))
+}
+
 /// 解析设置中输入的排除的条目：各项以逗号或顿号分隔（写法中可以有空格），去掉空项和重复项，
-/// 保持原有顺序（`!` 开头的写法要排在它重新收录的条目之后）。
+/// 保持原有顺序（`!` 开头的写法要排在它重新收录的条目之后）。成对的花括号中和反斜杠之后的逗号
+/// 与顿号属于条目本身，例如 `*.{js,map}`。
 fn parse_exclude(text: &str) -> Vec<String> {
     let mut patterns: Vec<String> = Vec::new();
-    for part in text.split([',', '，', '、']).map(str::trim) {
+    let mut add = |part: &str| {
+        let part = part.trim();
         if !part.is_empty() && !patterns.iter().any(|p| p == part) {
             patterns.push(part.to_owned());
         }
+    };
+    let (mut start, mut depth, mut escaped) = (0, 0, false);
+    for (i, c) in text.char_indices() {
+        if std::mem::take(&mut escaped) {
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            '{' if depth > 0 || brace_closes(&text[i + 1..]) => depth += 1,
+            '}' if depth > 0 => depth -= 1,
+            ',' | '，' | '、' if depth == 0 => {
+                add(&text[start..i]);
+                start = i + c.len_utf8();
+            }
+            _ => {}
+        }
     }
+    add(&text[start..]);
     patterns
+}
+
+/// 左花括号之后的文字 `rest` 中是否有与它成对的右花括号。
+fn brace_closes(rest: &str) -> bool {
+    let (mut depth, mut escaped) = (1, false);
+    for c in rest.chars() {
+        if std::mem::take(&mut escaped) {
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return true;
+        }
+    }
+    false
 }

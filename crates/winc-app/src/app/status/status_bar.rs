@@ -35,6 +35,8 @@ pub enum StatusItem {
     Branch,
     /// Agent sidebar toggle.
     Agent,
+    /// 插件面板页面的开关，值为页面在面板页面中的序号（每个面板页面一个，在终端开关左边）。
+    PluginPanel(u16),
     /// 调试会话活跃或构建中时的状态入口：点击重新呼出调试面板。
     Debug,
     /// 后台检查找到了新版本：点击打开更新窗口。
@@ -43,6 +45,10 @@ pub enum StatusItem {
     ReadOnly,
     /// 代理状态图标：显示 SSH 动态隧道 / 自定义代理 / HTTP 桥接状态，点击弹出快捷菜单。
     Proxy,
+    /// 状态栏左侧的远程主机标识：完整显示 SSH/WSL/Docker 主机，点击打开远程菜单。
+    Remote,
+    /// 代码插件显示的文字项，值为窗口内唯一的序号：点击告知插件。
+    Plugin(u64),
 }
 
 /// 返回状态栏上显示的缩进文案，例如「空格: 4」「制表符长度: 4」。
@@ -64,9 +70,16 @@ impl App {
         if item == StatusItem::Agent {
             return self.toggle_agent();
         }
+        if let StatusItem::PluginPanel(at) = item {
+            return self.toggle_plugin_panel_button(at);
+        }
         if item == StatusItem::Debug {
             return self.show_debug_tab();
         }
+        if let StatusItem::Plugin(serial) = item {
+            return self.code_status_clicked(serial);
+        }
+        // 面板开着时再次点击会在 `mouse_pressed` / `settle_outside_press` 中直接收起，不再打开。
         if item == StatusItem::Branch {
             return self.open_branch_picker(crate::app::GitAnchor::Status);
         }
@@ -76,6 +89,12 @@ impl App {
         }
         if item == StatusItem::Position {
             return self.open_goto();
+        }
+        if item == StatusItem::Remote {
+            if let Some(&(rect, _)) = self.hits.status.iter().find(|&&(_, i)| i == item) {
+                self.open_remote_menu_at(MenuButton::Status(item), rect);
+            }
+            return;
         }
         if item == StatusItem::Update {
             #[cfg(target_os = "macos")]
@@ -117,9 +136,12 @@ impl App {
                 | StatusItem::Worktree
                 | StatusItem::Branch
                 | StatusItem::Agent
+                | StatusItem::PluginPanel(_)
                 | StatusItem::Debug
                 | StatusItem::Update
-                | StatusItem::Proxy,
+                | StatusItem::Proxy
+                | StatusItem::Remote
+                | StatusItem::Plugin(_),
                 _,
             ) => return,
         };
@@ -218,7 +240,7 @@ impl App {
             self.reopen_with_encoding(id, encoding);
             return;
         }
-        if self.window.handle.is_some() {
+        if self.window.has_ui() {
             let message = t!("workspace-reopen-confirm");
             let detail = t!("workspace-reopen-confirm-detail");
             let button = t!("workspace-reopen-discard");
@@ -426,7 +448,7 @@ impl App {
         self.editor.redetect_active_language();
     }
 
-    /// 扩展名设置改变时按本窗口的规则重新识别，保留手动选择的语言。
+    /// 文件类型关联改变时按本窗口的规则重新识别，保留手动选择的语言。
     pub(in crate::app) fn extension_languages_changed(&mut self) {
         install_extension_languages(&self.config);
         if !self.editor.refresh_languages() {
@@ -448,10 +470,8 @@ impl App {
     }
 }
 
-/// 把配置 `config` 中扩展名所用的语言交给语法高亮，此后按文件名识别语言时都按它识别。
+/// 将用户的文件类型关联用于语言识别。
 pub(crate) fn install_extension_languages(config: &winc_config::Config) {
     let pairs = config.extension_languages.iter();
-    winc_syntax::set_extension_languages(
-        pairs.map(|(extension, id)| (extension.as_str(), id.as_str())),
-    );
+    winc_syntax::set_extension_languages(pairs.map(|(key, id)| (key.as_str(), id.as_str())));
 }

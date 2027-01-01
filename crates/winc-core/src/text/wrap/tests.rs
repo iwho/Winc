@@ -22,6 +22,11 @@ fn code_breaks_after_punctuation_and_positions_map_back() {
     let chars: Vec<char> = text.chars().collect();
     let b = breaks(&chars, 8, 4);
     assert_eq!(b.starts, vec![7, 12]);
+    // 后台行索引与可见段的断点和缩进必须一致，否则滚动后按显示行定位会错位。
+    let mut starts = Vec::new();
+    let indent = each_break(text, 8, 4, |start| starts.push(start));
+    assert_eq!(starts, b.starts);
+    assert_eq!(indent, b.indent);
     assert_eq!((b.row_of(6), b.row_of(7), b.row_of(15)), (0, 1, 2));
     let slice = RopeSlice::from(text);
     // 第二段从缩进处（2 个显示列）开始。
