@@ -114,6 +114,7 @@ impl App {
                 if !peer.any_active() && peer.backend == Backend::Codex && peer.follow_up.is_none()
                 {
                     peer.provider = None;
+                    peer.provider_skip_permissions = None;
                 }
             }
             self.ime.field_preedit.clear();

@@ -47,6 +47,10 @@ impl Panel {
                     // 后台静默预热失败不打扰当前会话，等待用户点击时再重试。
                     return;
                 }
+                let dispatch_error_code = match &error {
+                    Failure::ExecutableNotFound => "executable_not_found",
+                    _ => "failed",
+                };
                 self.error = Some(failure(self.backend, error));
                 if self.follow_up_opening == Some(id) {
                     self.follow_up_opening = None;
@@ -56,6 +60,13 @@ impl Panel {
                 self.catalog_failed(id);
                 if self.opening.is_some_and(|opening| opening.request == id) {
                     self.opening = None;
+                    if self.dispatch_opening {
+                        self.reject_head_dispatch(dispatch_error_code);
+                        if self.connection == Connection::Ready {
+                            self.start_next_dispatch();
+                        }
+                        return;
+                    }
                 }
                 if self
                     .follow_up

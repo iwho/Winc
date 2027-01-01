@@ -145,6 +145,7 @@ impl WorktreeAgentContext {
                 *idle = None;
             } else if now.saturating_duration_since(*idle.get_or_insert(now)) >= grace {
                 panel.provider = None;
+                panel.provider_skip_permissions = None;
                 *idle = None;
             }
         }
@@ -185,13 +186,114 @@ impl WorktreeAgentContext {
     }
 }
 
-fn parse_dispatch_permissions(raw: &str) -> (Option<PermissionMode>, Option<bool>) {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "ask" => (Some(PermissionMode::Ask), Some(false)),
-        "auto" => (Some(PermissionMode::AutoReview), Some(false)),
-        "full" => (Some(PermissionMode::FullAccess), Some(false)),
-        "skip" => (Some(PermissionMode::FullAccess), Some(true)),
-        _ => (None, None),
+fn resolve_dispatch_permissions(
+    backend: Backend,
+    raw: Option<&str>,
+) -> Result<(PermissionMode, bool), String> {
+    match raw {
+        None => Ok((PermissionMode::FullAccess, backend == Backend::Antigravity)),
+        Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "ask" => Ok((PermissionMode::Ask, false)),
+            "auto" => Ok((PermissionMode::AutoReview, false)),
+            "full" => Ok((PermissionMode::FullAccess, false)),
+            "skip" => Ok((PermissionMode::FullAccess, true)),
+            other => Err(format!(
+                "invalid dispatch permissions '{other}': expected ask, auto, full, or skip"
+            )),
+        },
+    }
+}
+
+#[cfg(test)]
+type TestDispatchConnector =
+    Box<dyn FnMut(Backend, &Path, bool) -> std::io::Result<Box<dyn AgentProvider>>>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DISPATCH_CONNECTOR: std::cell::RefCell<Option<TestDispatchConnector>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn try_test_dispatch_connect(
+    backend: Backend,
+    worktree: &Path,
+    skip_permissions: bool,
+) -> Option<std::io::Result<Box<dyn AgentProvider>>> {
+    TEST_DISPATCH_CONNECTOR.with(|cell| {
+        cell.borrow_mut()
+            .as_mut()
+            .map(|hook| hook(backend, worktree, skip_permissions))
+    })
+}
+
+#[cfg(not(test))]
+fn try_test_dispatch_connect(
+    _backend: Backend,
+    _worktree: &Path,
+    _skip_permissions: bool,
+) -> Option<std::io::Result<Box<dyn AgentProvider>>> {
+    None
+}
+
+fn pick_antigravity_dispatch_slot<'a>(
+    root_panel: &'a mut Panel,
+    worktree: &Path,
+    target_skip: bool,
+) -> &'a mut Panel {
+    enum SlotChoice {
+        Extra(usize),
+        Root,
+        Parked,
+        NewExtra,
+    }
+    let choice = if let Some(idx) = root_panel
+        .dispatch_antigravity_panels
+        .iter()
+        .position(|p| !p.has_manual_activity() && p.antigravity_dispatch_compatible(target_skip))
+    {
+        SlotChoice::Extra(idx)
+    } else if root_panel.backend == Backend::Antigravity
+        && !root_panel.has_manual_activity()
+        && root_panel.antigravity_dispatch_compatible(target_skip)
+    {
+        SlotChoice::Root
+    } else if root_panel
+        .parked_backends
+        .get(&Backend::Antigravity)
+        .is_some_and(|p| {
+            !p.has_manual_activity() && p.antigravity_dispatch_compatible(target_skip)
+        })
+    {
+        SlotChoice::Parked
+    } else {
+        SlotChoice::NewExtra
+    };
+    match choice {
+        SlotChoice::Extra(idx) => root_panel.dispatch_antigravity_panels[idx].as_mut(),
+        SlotChoice::Root => root_panel,
+        SlotChoice::Parked => root_panel
+            .parked_backends
+            .get_mut(&Backend::Antigravity)
+            .expect("checked antigravity parked backend")
+            .as_mut(),
+        SlotChoice::NewExtra => {
+            let mut p = Panel::new();
+            p.backend = Backend::Antigravity;
+            p.root = Some(worktree.to_path_buf());
+            p.workspace_root = Some(worktree.to_path_buf());
+            p.selected_worktree = Some(worktree.to_path_buf());
+            p.standalone = false;
+            p.shown = true;
+            p.auto_create_session = false;
+            p.antigravity_skip_permissions = target_skip;
+            root_panel.dispatch_antigravity_panels.push(Box::new(p));
+            root_panel
+                .dispatch_antigravity_panels
+                .last_mut()
+                .expect("just pushed")
+                .as_mut()
+        }
     }
 }
 
@@ -212,6 +314,7 @@ impl App {
                     || panel
                         .parked_backends
                         .values()
+                        .chain(panel.dispatch_antigravity_panels.iter())
                         .any(|parked| parked.has_active_task())
             })
     }
@@ -446,6 +549,7 @@ impl App {
         let contains = |panel: &Panel| {
             std::iter::once(panel)
                 .chain(panel.parked_backends.values().map(Box::as_ref))
+                .chain(panel.dispatch_antigravity_panels.iter().map(Box::as_ref))
                 .any(|p| {
                     p.backend == notice.backend && p.conversations.contains_key(&notice.session)
                 })
@@ -506,10 +610,13 @@ impl App {
             self.swap_agent_panes();
             self.relayout();
         }
-        if self
-            .agent
-            .as_ref()
-            .is_some_and(|panel| panel.backend != notification.backend)
+        let swapped_dispatch = notification.backend == Backend::Antigravity
+            && self.swap_dispatch_antigravity_panel_for_session(&notification.session);
+        if !swapped_dispatch
+            && self
+                .agent
+                .as_ref()
+                .is_some_and(|panel| panel.backend != notification.backend)
         {
             self.choose_agent_backend(notification.backend);
         }
@@ -540,7 +647,11 @@ impl App {
             let previous = context.state();
             for panel in context.primary.iter_mut().chain(&mut context.secondary) {
                 let mut parked_backends = std::mem::take(&mut panel.parked_backends);
-                for p in std::iter::once(panel.as_mut()).chain(parked_backends.values_mut().map(Box::as_mut)) {
+                let mut dispatch_panels = std::mem::take(&mut panel.dispatch_antigravity_panels);
+                for p in std::iter::once(panel.as_mut())
+                    .chain(parked_backends.values_mut().map(Box::as_mut))
+                    .chain(dispatch_panels.iter_mut().map(Box::as_mut))
+                {
                     let Some(provider) = p.provider.as_mut() else {
                         continue;
                     };
@@ -567,6 +678,7 @@ impl App {
                     p.limit_transcripts();
                 }
                 panel.parked_backends = parked_backends;
+                panel.dispatch_antigravity_panels = dispatch_panels;
             }
             context.release_expired_idle_provider_with_grace(
                 Instant::now(),
@@ -753,6 +865,7 @@ impl App {
                 continues = Some(t!("agent-continues", name = panel.backend.name()));
             } else if panel.backend == Backend::Codex && panel.follow_up.is_none() {
                 panel.provider = None;
+                panel.provider_skip_permissions = None;
             }
         } else {
             let panel = self.agent.get_or_insert_with(|| Box::new(Panel::new()));
@@ -826,7 +939,9 @@ impl App {
         panel.apply_saved_preferences(&self.state);
         // 若已有会话或停放后端，切换后端必须走 choose_agent_backend 正确换入/换出停放面板，
         // 避免直接覆盖 panel.backend 导致会话列表错配或误触发新建会话。
-        let has_sessions = !panel.conversations.is_empty() || !panel.parked_backends.is_empty();
+        let has_sessions = !panel.conversations.is_empty()
+            || !panel.parked_backends.is_empty()
+            || !panel.dispatch_antigravity_panels.is_empty();
         let mut backend_changed_in_place = false;
         let mut switched_via_park = false;
         if let Some(backend) = requested_backend
@@ -872,6 +987,7 @@ impl App {
             && panel
                 .parked_backends
                 .values()
+                .chain(panel.dispatch_antigravity_panels.iter())
                 .all(|parked| parked.conversations.is_empty())
             && !panel.pending_new_session
             && !panel.opening.is_some_and(|o| o.is_new)
@@ -956,7 +1072,10 @@ impl App {
 
         let panel = self.agent.get_or_insert_with(|| Box::new(Panel::new()));
         // 若该作用域已有实时会话，不覆盖。
-        if !panel.conversations.is_empty() || !panel.parked_backends.is_empty() {
+        if !panel.conversations.is_empty()
+            || !panel.parked_backends.is_empty()
+            || !panel.dispatch_antigravity_panels.is_empty()
+        {
             self.mount_shell_agent_scoped(worktree, bot_id, Some(active_backend.key()), None);
             return;
         }
@@ -1114,11 +1233,70 @@ impl App {
                 wake,
             ) {
                 parked.provider = Some(provider);
+                parked.provider_skip_permissions =
+                    (parked.backend == Backend::Antigravity).then_some(skip_permissions);
                 parked.connection = Connection::Connecting;
                 parked.connecting_since = Some(Instant::now());
                 parked.error = None;
             }
         }
+    }
+
+    fn swap_dispatch_antigravity_panel_for_session(&mut self, session_id: &str) -> bool {
+        let has_session = self.agent.as_ref().is_some_and(|panel| {
+            panel
+                .dispatch_antigravity_panels
+                .iter()
+                .any(|p| p.conversations.contains_key(session_id))
+        });
+        if !has_session {
+            return false;
+        }
+        self.persist_agent_preferences();
+        let Some(panel) = self.agent.as_mut() else {
+            return false;
+        };
+        let Some(idx) = panel
+            .dispatch_antigravity_panels
+            .iter()
+            .position(|p| p.conversations.contains_key(session_id))
+        else {
+            return false;
+        };
+        let mut parked = std::mem::take(&mut panel.parked_backends);
+        let mut dispatch_panels = std::mem::take(&mut panel.dispatch_antigravity_panels);
+        let mut next = dispatch_panels.remove(idx);
+        next.plan_only = panel.plan_only;
+        next.rects = panel.rects;
+        next.shown = panel.shown;
+        next.width = panel.width;
+        next.maximized = panel.maximized;
+        next.owner_bot_id = panel.owner_bot_id.clone();
+        next.bot_mentions = panel.bot_mentions.clone();
+        next.workspace_root = panel.workspace_root.clone();
+        next.git_repo = panel.git_repo.clone();
+        next.selected_worktree = panel.selected_worktree.clone();
+        next.worktrees = panel.worktrees.clone();
+        next.worktree_creating = panel.worktree_creating;
+        next.worktree_open = false;
+        next.client_picker_open = false;
+        next.auto_create_session = panel.auto_create_session;
+        next.show_tab(Tab::Chat);
+        panel.show_tab(Tab::Chat);
+        let mut old = std::mem::replace(panel, next);
+        old.clear_render_caches();
+        old.limit_transcripts();
+        if old.backend == Backend::Antigravity {
+            dispatch_panels.push(old);
+        } else {
+            if let Some(parked_ag) = parked.remove(&Backend::Antigravity) {
+                dispatch_panels.push(parked_ag);
+            }
+            parked.insert(old.backend, old);
+        }
+        panel.parked_backends = parked;
+        panel.dispatch_antigravity_panels = dispatch_panels;
+        true
     }
 
     /// 供反转控制外壳在指定工作树与归属作用域下切换到指定后端与会话。
@@ -1129,7 +1307,23 @@ impl App {
         backend_key: &str,
         session_id: String,
     ) {
-        self.mount_shell_agent_scoped(worktree, bot_id, Some(backend_key), None);
+        let target_backend = backend_from_key(backend_key);
+        let mut swapped_dispatch = false;
+        if target_backend == Backend::Antigravity && !session_id.starts_with("__pending__:") {
+            let same_scope = self.agent.as_ref().is_some_and(|p| {
+                p.workspace_root.as_ref() == Some(&worktree) && p.owner_bot_id == bot_id
+            });
+            if !same_scope {
+                self.mount_shell_agent_scoped(worktree.clone(), bot_id.clone(), None, None);
+            }
+            swapped_dispatch = self.swap_dispatch_antigravity_panel_for_session(&session_id);
+        }
+        if !swapped_dispatch {
+            self.mount_shell_agent_scoped(worktree, bot_id, Some(backend_key), None);
+        } else {
+            self.focus = Focus::Agent;
+            self.reset_blink();
+        }
         if let Some(panel) = &mut self.agent {
             panel.pending_retry = None;
             panel.client_picker_open = false;
@@ -1221,6 +1415,7 @@ impl App {
         if !is_current
             && target_root_panel.conversations.is_empty()
             && target_root_panel.parked_backends.is_empty()
+            && target_root_panel.dispatch_antigravity_panels.is_empty()
         {
             for tab in restore {
                 if tab.session_id.is_empty()
@@ -1267,8 +1462,27 @@ impl App {
             }
         }
 
-        // 选择不干扰当前前台展示的目标后端槽位。
-        let slot: &mut Panel = if target_root_panel.backend == backend {
+        let (dispatch_permissions, dispatch_skip_permissions) =
+            match resolve_dispatch_permissions(backend, permissions.as_deref()) {
+                Ok(resolved) => resolved,
+                Err(_) => {
+                    target_root_panel.record_failed_dispatch(
+                        backend,
+                        dispatch_id,
+                        title,
+                        "rejected",
+                        Some(next_global_session_order()),
+                    );
+                    self.request_redraw();
+                    return;
+                }
+            };
+        let target_skip = backend == Backend::Antigravity && dispatch_skip_permissions;
+
+        // 选择不干扰当前前台展示、手动会话及另一权限模式队列的目标槽位。
+        let slot: &mut Panel = if backend == Backend::Antigravity {
+            pick_antigravity_dispatch_slot(target_root_panel, &worktree, target_skip)
+        } else if target_root_panel.backend == backend {
             target_root_panel
         } else {
             target_root_panel
@@ -1287,56 +1501,98 @@ impl App {
                 })
                 .as_mut()
         };
-        let (dispatch_permissions, dispatch_skip_permissions) = permissions
-            .as_deref()
-            .map(parse_dispatch_permissions)
-            .unwrap_or((None, None));
-        slot.pending_session_order = Some(next_global_session_order());
-        slot.dispatch_queue.push_back(PendingDispatch {
-            dispatch_id,
-            title,
-            brief,
-            model,
-            effort,
-            permissions: dispatch_permissions,
-            skip_permissions: dispatch_skip_permissions,
-        });
-
-        let needs_connect = slot.provider.is_none() && !winc_backend::is_remote(&worktree);
-        if needs_connect && let Some(proxy) = self.link.proxy.clone() {
+        let dispatch_order = next_global_session_order();
+        let needs_connect = slot.provider.is_none();
+        if needs_connect {
             slot.root = Some(worktree.clone());
             slot.workspace_root = Some(worktree.clone());
             slot.selected_worktree = Some(worktree.clone());
             slot.standalone = false;
             slot.permissions = self.state.agent_permissions;
             slot.apply_saved_preferences(&self.state);
+            slot.antigravity_skip_permissions = target_skip;
             let executable = self.config.agent_executable.as_deref().map(PathBuf::from);
             let shell = self.format.formatter.shell().clone();
             let resolve_path = move || {
                 shell.resolve();
                 shell.path_now()
             };
-            let wake_proxy = proxy.clone();
-            let wake = move || {
-                let _ = wake_proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
+            let skip_permissions = slot.backend == Backend::Antigravity && target_skip;
+            let connect_result = if winc_backend::is_remote(&worktree) {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "remote dispatch connection unavailable",
+                ))
+            } else if let Some(test_result) =
+                try_test_dispatch_connect(slot.backend, &worktree, skip_permissions)
+            {
+                test_result
+            } else if let Some(proxy) = self.link.proxy.clone() {
+                let wake_proxy = proxy.clone();
+                let wake = move || {
+                    let _ = wake_proxy.send_event(UserEvent::Agent(AgentEvent::Batch));
+                };
+                slot.backend.connect_pooled(
+                    worktree,
+                    executable,
+                    resolve_path,
+                    skip_permissions,
+                    wake,
+                )
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    "missing event loop proxy for dispatch connection",
+                ))
             };
-            let skip_permissions = slot.backend == Backend::Antigravity
-                && dispatch_skip_permissions.unwrap_or(slot.antigravity_skip_permissions);
-            if let Ok(provider) = slot.backend.connect_pooled(
-                worktree,
-                executable,
-                resolve_path,
-                skip_permissions,
-                wake,
-            ) {
-                slot.provider = Some(provider);
-                slot.connection = Connection::Connecting;
-                slot.connecting_since = Some(Instant::now());
-                slot.error = None;
+            match connect_result {
+                Ok(provider) => {
+                    slot.provider = Some(provider);
+                    slot.provider_skip_permissions =
+                        (slot.backend == Backend::Antigravity).then_some(skip_permissions);
+                    slot.connection = Connection::Connecting;
+                    slot.connecting_since = Some(Instant::now());
+                    slot.error = None;
+                }
+                Err(err) => {
+                    slot.provider = None;
+                    slot.provider_skip_permissions = None;
+                    slot.connection = Connection::Unavailable;
+                    slot.connecting_since = None;
+                    slot.error = Some(failure(slot.backend, Failure::Start));
+                    let code = if err.kind() == std::io::ErrorKind::NotFound {
+                        "executable_not_found"
+                    } else {
+                        "failed"
+                    };
+                    slot.record_failed_dispatch(
+                        slot.backend,
+                        dispatch_id,
+                        title,
+                        code,
+                        Some(dispatch_order),
+                    );
+                    self.request_redraw();
+                    return;
+                }
             }
-        } else if slot.connection == Connection::Ready && slot.opening.is_none() {
-            slot.dispatch_opening = true;
-            slot.new_conversation(false);
+        } else if slot.backend == Backend::Antigravity
+            && slot.provider_skip_permissions == Some(target_skip)
+        {
+            slot.antigravity_skip_permissions = target_skip;
+        }
+        slot.pending_session_order = Some(dispatch_order);
+        slot.dispatch_queue.push_back(PendingDispatch {
+            dispatch_id,
+            title,
+            brief,
+            model,
+            effort,
+            permissions: Some(dispatch_permissions),
+            skip_permissions: Some(dispatch_skip_permissions),
+        });
+        if !needs_connect && slot.connection == Connection::Ready && slot.opening.is_none() {
+            slot.start_next_dispatch();
         }
         self.request_redraw();
     }
@@ -1359,7 +1615,12 @@ impl App {
                 .as_mut()
                 .and_then(|panel| panel.remove_session_tab(backend, session_id));
             if let Some((next_backend, next_id)) = neighbor {
-                self.choose_agent_backend(next_backend);
+                let swapped = next_backend == Backend::Antigravity
+                    && !next_id.starts_with("__pending__:")
+                    && self.swap_dispatch_antigravity_panel_for_session(&next_id);
+                if !swapped {
+                    self.choose_agent_backend(next_backend);
+                }
                 if let Some(panel) = &mut self.agent {
                     panel.choose(next_id);
                 }
@@ -1470,12 +1731,18 @@ impl App {
             for parked in panel.parked_backends.values() {
                 push_panel(parked);
             }
+            for extra in &panel.dispatch_antigravity_panels {
+                push_panel(extra);
+            }
         }
         for ctx in self.worktree_agents.values().chain(self.bot_agents.values()) {
             if let Some(panel) = ctx.primary.as_deref() {
                 push_panel(panel);
                 for parked in panel.parked_backends.values() {
                     push_panel(parked);
+                }
+                for extra in &panel.dispatch_antigravity_panels {
+                    push_panel(extra);
                 }
             }
         }
@@ -1543,6 +1810,7 @@ impl App {
         panel.permissions_open = false;
         panel.worktree_open = false;
         panel.provider = None;
+        panel.provider_skip_permissions = None;
         panel.auto_resume_request = None;
         panel.follow_up_opening = None;
         panel.follow_up_failed = false;
@@ -1645,6 +1913,8 @@ impl App {
             match connection {
                 Ok(provider) => {
                     panel.provider = Some(provider);
+                    panel.provider_skip_permissions =
+                        (panel.backend == Backend::Antigravity).then_some(skip_permissions);
                     panel.connection = Connection::Connecting;
                     panel.connecting_since = Some(Instant::now());
                     panel.error = None;
@@ -1654,7 +1924,10 @@ impl App {
                     }
                     panel.catalog = Catalog::default();
                 }
-                Err(_) => panel.error = Some(failure(panel.backend, Failure::Start)),
+                Err(_) => {
+                    panel.provider_skip_permissions = None;
+                    panel.error = Some(failure(panel.backend, Failure::Start));
+                }
             }
         }
         if refresh_repo.is_some() {
@@ -1757,10 +2030,12 @@ impl App {
         };
         match connection {
             Ok(provider) => {
+                panel.provider_skip_permissions = Some(skip_permissions);
                 panel.finish_permission_pool_switch(provider);
             }
             Err(_) => {
                 panel.provider = None;
+                panel.provider_skip_permissions = None;
                 panel.connection = Connection::Unavailable;
                 panel.connecting_since = None;
                 panel.error = Some(failure(panel.backend, Failure::Start));
@@ -2036,8 +2311,15 @@ impl App {
         panel.limit_transcripts();
         // 同步排空停放后端事件：既支持 ADE 多客户端并行流式输出，也支持后台静默拉取跨客户端历史会话。
         let mut parked_redraw = false;
-        if in_shell || !panel.parked_backends.is_empty() {
-            for parked in panel.parked_backends.values_mut() {
+        if in_shell
+            || !panel.parked_backends.is_empty()
+            || !panel.dispatch_antigravity_panels.is_empty()
+        {
+            for parked in panel
+                .parked_backends
+                .values_mut()
+                .chain(panel.dispatch_antigravity_panels.iter_mut())
+            {
                 let Some(provider) = parked.provider.as_mut() else {
                     continue;
                 };
@@ -2055,6 +2337,7 @@ impl App {
             && panel.backend == Backend::Codex
         {
             panel.provider = None;
+            panel.provider_skip_permissions = None;
         }
         self.persist_agent_preferences();
         for session in ended {
@@ -3265,7 +3548,11 @@ impl App {
                 for (key, prefs) in std::mem::take(&mut panel.dirty_session_preferences) {
                     session_updates.push((key, prefs));
                 }
-                for parked in panel.parked_backends.values_mut() {
+                for parked in panel
+                    .parked_backends
+                    .values_mut()
+                    .chain(panel.dispatch_antigravity_panels.iter_mut())
+                {
                     if std::mem::take(&mut parked.preferences_dirty) {
                         updates.push((
                             parked.backend.key().to_owned(),
@@ -3312,6 +3599,7 @@ impl App {
         }
 
         let mut parked = std::mem::take(&mut panel.parked_backends);
+        let dispatch_panels = std::mem::take(&mut panel.dispatch_antigravity_panels);
         let mut next = parked.remove(&backend).unwrap_or_else(|| {
             let mut next = Box::new(Panel::new());
             next.backend = backend;
@@ -3341,6 +3629,7 @@ impl App {
         old.limit_transcripts();
         parked.insert(old.backend, old);
         panel.parked_backends = parked;
+        panel.dispatch_antigravity_panels = dispatch_panels;
         let expected_root = panel
             .selected_worktree
             .as_ref()
@@ -3511,11 +3800,14 @@ impl App {
             match connection {
                 Ok(provider) => {
                     parked.provider = Some(provider);
+                    parked.provider_skip_permissions =
+                        (backend == Backend::Antigravity).then_some(skip_permissions);
                     parked.connection = Connection::Connecting;
                     parked.connecting_since = Some(Instant::now());
                 }
                 Err(_) => {
                     parked.provider = None;
+                    parked.provider_skip_permissions = None;
                     parked.connection = Connection::Unavailable;
                     parked.history_probe_failed = true;
                 }

@@ -2962,3 +2962,782 @@ fn background_session_tab_spinner_schedules_redraw() {
     assert!(wake.is_some_and(|wake| wake <= now + Duration::from_millis(33)));
     assert_eq!(panel.tick_scrollbars(now, false), (None, false));
 }
+
+struct TestDispatchConnectorGuard;
+
+impl TestDispatchConnectorGuard {
+    fn install(
+        hook: impl FnMut(Backend, &Path, bool) -> std::io::Result<Box<dyn AgentProvider>> + 'static,
+    ) -> Self {
+        TEST_DISPATCH_CONNECTOR.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(hook));
+        });
+        Self
+    }
+}
+
+impl Drop for TestDispatchConnectorGuard {
+    fn drop(&mut self) {
+        TEST_DISPATCH_CONNECTOR.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+}
+
+#[test]
+fn antigravity_dispatch_isolates_skip_and_non_skip_connections_without_disturbing_manual_session() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct TestShell;
+    impl crate::shell::ShellHost for TestShell {}
+
+    type RecordedCommands = Rc<RefCell<Vec<(u64, winc_agent::Command)>>>;
+
+    let connects: Rc<RefCell<Vec<(Backend, bool, RecordedCommands)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let connects_hook = Rc::clone(&connects);
+    let _guard = TestDispatchConnectorGuard::install(move |backend, _worktree, skip| {
+        let (provider, commands, _) = RecordingProvider::new();
+        connects_hook.borrow_mut().push((backend, skip, commands));
+        Ok(Box::new(provider))
+    });
+
+    let (mut app, _) = test_panel(0);
+    app.shell = Some(Box::new(TestShell));
+    app.config.agent_enabled = Some(true);
+    let worktree = PathBuf::from("/ag-dispatch-wt");
+    let (manual_provider, manual_commands, _) = RecordingProvider::new();
+    {
+        let panel = app.agent.as_mut().unwrap();
+        panel.backend = Backend::Antigravity;
+        panel.workspace_root = Some(worktree.clone());
+        panel.root = Some(worktree.clone());
+        panel.connection = Connection::Ready;
+        panel.provider = Some(Box::new(manual_provider));
+        panel.provider_skip_permissions = Some(true);
+        panel.antigravity_skip_permissions = true;
+        panel.conversations.clear();
+
+        let mut manual = Conversation::new(Session {
+            id: "ag-manual".into(),
+            cwd: worktree.clone(),
+            title: "Manual".into(),
+            model: None,
+            effort: None,
+            updated_at: None,
+        });
+        manual.loaded = true;
+        manual.skip_permissions = true;
+        manual.running = Some(TurnKey {
+            session: "ag-manual".into(),
+            turn: "t-manual".into(),
+        });
+        manual.draft.set_text("manual draft");
+        manual.queue.push_back(QueuedMessage {
+            text: "manual queued".into(),
+            attachments: Vec::new(),
+            images: Vec::new(),
+        });
+        panel.conversations.insert("ag-manual".into(), manual);
+        panel.selected = Some("ag-manual".into());
+    }
+
+    // 显式 ask / auto 必须走独立非 skip 连接，不能复用当前 skip 连接。
+    app.dispatch_shell_session(
+        worktree.clone(),
+        "antigravity",
+        "d-ask".into(),
+        "Ask Task".into(),
+        "ask brief".into(),
+        Vec::new(),
+        None,
+        None,
+        Some("ask".into()),
+    );
+    app.dispatch_shell_session(
+        worktree.clone(),
+        "antigravity",
+        "d-auto".into(),
+        "Auto Task".into(),
+        "auto brief".into(),
+        Vec::new(),
+        None,
+        None,
+        Some("auto".into()),
+    );
+    // 默认派工（None）与显式 skip 必须走独立 skip 连接，不能复用非 skip 连接，也不干扰手动会话。
+    app.dispatch_shell_session(
+        worktree.clone(),
+        "antigravity",
+        "d-default".into(),
+        "Default Task".into(),
+        "default brief".into(),
+        Vec::new(),
+        None,
+        None,
+        None,
+    );
+    app.dispatch_shell_session(
+        worktree.clone(),
+        "antigravity",
+        "d-skip".into(),
+        "Skip Task".into(),
+        "skip brief".into(),
+        Vec::new(),
+        None,
+        None,
+        Some("skip".into()),
+    );
+
+    // 仅新建了两条隔离连接：一条 non-skip（复用给 ask + auto），一条 skip（复用给 default + skip）。
+    assert_eq!(connects.borrow().len(), 2);
+    assert_eq!(connects.borrow()[0].0, Backend::Antigravity);
+    assert!(!connects.borrow()[0].1);
+    assert_eq!(connects.borrow()[1].0, Backend::Antigravity);
+    assert!(connects.borrow()[1].1);
+
+    // 手动会话面板与队列完全不受干扰。
+    assert!(manual_commands.borrow().is_empty());
+    let main_panel = app.agent.as_mut().unwrap();
+    assert_eq!(main_panel.selected.as_deref(), Some("ag-manual"));
+    assert_eq!(main_panel.provider_skip_permissions, Some(true));
+    assert!(main_panel.antigravity_skip_permissions);
+    assert!(main_panel.dispatch_queue.is_empty());
+    let manual = main_panel.conversations.get("ag-manual").unwrap();
+    assert!(manual.running.is_some());
+    assert_eq!(manual.draft.text(), "manual draft");
+    assert_eq!(manual.queue.len(), 1);
+    assert_eq!(main_panel.dispatch_antigravity_panels.len(), 2);
+
+    // 在非 skip 隔离槽位上依次完成 d-ask / d-auto。
+    let non_skip_panel = main_panel
+        .dispatch_antigravity_panels
+        .iter_mut()
+        .find(|p| p.provider_skip_permissions == Some(false))
+        .expect("non-skip panel");
+    non_skip_panel.event(Event::Ready {
+        login_required: false,
+    });
+    let req_ask = non_skip_panel.opening.expect("ask opening").request;
+    non_skip_panel.event(Event::SessionOpened(
+        req_ask,
+        Session {
+            id: "ag-d-ask".into(),
+            cwd: worktree.clone(),
+            title: String::new(),
+            model: None,
+            effort: None,
+            updated_at: None,
+        },
+        Vec::new(),
+        None,
+    ));
+    let req_auto = non_skip_panel.opening.expect("auto opening").request;
+    non_skip_panel.event(Event::SessionOpened(
+        req_auto,
+        Session {
+            id: "ag-d-auto".into(),
+            cwd: worktree.clone(),
+            title: String::new(),
+            model: None,
+            effort: None,
+            updated_at: None,
+        },
+        Vec::new(),
+        None,
+    ));
+    assert_eq!(
+        non_skip_panel.conversations["ag-d-ask"].permissions,
+        PermissionMode::Ask
+    );
+    assert!(!non_skip_panel.conversations["ag-d-ask"].skip_permissions);
+    assert_eq!(
+        non_skip_panel.conversations["ag-d-auto"].permissions,
+        PermissionMode::AutoReview
+    );
+    assert!(!non_skip_panel.conversations["ag-d-auto"].skip_permissions);
+    assert!(non_skip_panel.dispatch_queue.is_empty());
+
+    // 在 skip 隔离槽位上依次完成 d-default / d-skip。
+    let skip_panel = main_panel
+        .dispatch_antigravity_panels
+        .iter_mut()
+        .find(|p| p.provider_skip_permissions == Some(true))
+        .expect("skip panel");
+    skip_panel.event(Event::Ready {
+        login_required: false,
+    });
+    let req_default = skip_panel.opening.expect("default opening").request;
+    skip_panel.event(Event::SessionOpened(
+        req_default,
+        Session {
+            id: "ag-d-default".into(),
+            cwd: worktree.clone(),
+            title: String::new(),
+            model: None,
+            effort: None,
+            updated_at: None,
+        },
+        Vec::new(),
+        None,
+    ));
+    let req_skip = skip_panel.opening.expect("skip opening").request;
+    skip_panel.event(Event::SessionOpened(
+        req_skip,
+        Session {
+            id: "ag-d-skip".into(),
+            cwd: worktree.clone(),
+            title: String::new(),
+            model: None,
+            effort: None,
+            updated_at: None,
+        },
+        Vec::new(),
+        None,
+    ));
+    assert_eq!(
+        skip_panel.conversations["ag-d-default"].permissions,
+        PermissionMode::FullAccess
+    );
+    assert!(skip_panel.conversations["ag-d-default"].skip_permissions);
+    assert_eq!(
+        skip_panel.conversations["ag-d-skip"].permissions,
+        PermissionMode::FullAccess
+    );
+    assert!(skip_panel.conversations["ag-d-skip"].skip_permissions);
+    assert!(skip_panel.dispatch_queue.is_empty());
+
+    // 验证 brief 分别发送到对应连接。
+    let non_skip_texts: Vec<String> = connects.borrow()[0]
+        .2
+        .borrow()
+        .iter()
+        .filter_map(|(_, cmd)| match cmd {
+            Command::Send { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(non_skip_texts, vec!["ask brief", "auto brief"]);
+
+    let skip_texts: Vec<String> = connects.borrow()[1]
+        .2
+        .borrow()
+        .iter()
+        .filter_map(|(_, cmd)| match cmd {
+            Command::Send { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(skip_texts, vec!["default brief", "skip brief"]);
+
+    // 左侧导航摘要包含全部派工会话与手动会话。
+    let tabs = app.collect_shell_agent_sessions();
+    assert!(tabs.iter().any(|t| t.id == "ag-manual"));
+    for did in ["d-ask", "d-auto", "d-default", "d-skip"] {
+        assert!(tabs.iter().any(|t| t.dispatch_id.as_deref() == Some(did)));
+    }
+}
+
+#[test]
+fn antigravity_dispatch_checks_actual_provider_mode_not_stale_ui_flag() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct TestShell;
+    impl crate::shell::ShellHost for TestShell {}
+
+    let connects: Rc<RefCell<Vec<(Backend, bool)>>> = Rc::new(RefCell::new(Vec::new()));
+    let connects_hook = Rc::clone(&connects);
+    let _guard = TestDispatchConnectorGuard::install(move |backend, _worktree, skip| {
+        connects_hook.borrow_mut().push((backend, skip));
+        Ok(Box::new(RecordingProvider::new().0))
+    });
+
+    let (mut app, _) = test_panel(0);
+    app.shell = Some(Box::new(TestShell));
+    app.config.agent_enabled = Some(true);
+    let worktree = PathBuf::from("/ag-stale-flag");
+    {
+        let panel = app.agent.as_mut().unwrap();
+        panel.backend = Backend::Antigravity;
+        panel.workspace_root = Some(worktree.clone());
+        panel.root = Some(worktree.clone());
+        panel.connection = Connection::Ready;
+        panel.provider = Some(Box::new(RecordingProvider::new().0));
+        // UI 标记为 true，但实际连接模式为 false（非 skip）。
+        panel.antigravity_skip_permissions = true;
+        panel.provider_skip_permissions = Some(false);
+        panel.conversations.clear();
+        panel.selected = None;
+    }
+
+    // 默认派工需要 skip=true，不能误信 UI 标记复用实际非 skip 连接。
+    app.dispatch_shell_session(
+        worktree.clone(),
+        "antigravity",
+        "d-default".into(),
+        "Default".into(),
+        "run".into(),
+        Vec::new(),
+        None,
+        None,
+        None,
+    );
+    assert_eq!(*connects.borrow(), vec![(Backend::Antigravity, true)]);
+    assert!(app.agent.as_ref().unwrap().dispatch_queue.is_empty());
+
+    // 实际连接模式未知（None）时，即使 UI 标记为 true 也必须隔离重连，不能复用。
+    {
+        let panel = app.agent.as_mut().unwrap();
+        panel.provider_skip_permissions = None;
+        panel.antigravity_skip_permissions = true;
+        panel.dispatch_antigravity_panels.clear();
+    }
+    connects.borrow_mut().clear();
+
+    app.dispatch_shell_session(
+        worktree.clone(),
+        "antigravity",
+        "d-unknown-ask".into(),
+        "Ask".into(),
+        "ask".into(),
+        Vec::new(),
+        None,
+        None,
+        Some("ask".into()),
+    );
+    app.dispatch_shell_session(
+        worktree,
+        "antigravity",
+        "d-unknown-skip".into(),
+        "Skip".into(),
+        "skip".into(),
+        Vec::new(),
+        None,
+        None,
+        Some("skip".into()),
+    );
+    assert_eq!(
+        *connects.borrow(),
+        vec![(Backend::Antigravity, false), (Backend::Antigravity, true)]
+    );
+    assert!(app.agent.as_ref().unwrap().dispatch_queue.is_empty());
+}
+
+#[test]
+fn antigravity_dispatch_fail_closed_on_connect_error_and_invalid_permissions() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct TestShell;
+    impl crate::shell::ShellHost for TestShell {}
+
+    let fail_kind: Rc<RefCell<Option<std::io::ErrorKind>>> = Rc::new(RefCell::new(None));
+    let fail_kind_hook = Rc::clone(&fail_kind);
+    let connect_calls: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+    let connect_calls_hook = Rc::clone(&connect_calls);
+    let _guard = TestDispatchConnectorGuard::install(move |_backend, _worktree, skip| {
+        connect_calls_hook.borrow_mut().push(skip);
+        if let Some(kind) = *fail_kind_hook.borrow() {
+            return Err(std::io::Error::new(kind, "connect failed"));
+        }
+        Ok(Box::new(RecordingProvider::new().0))
+    });
+
+    let (mut app, _) = test_panel(0);
+    app.shell = Some(Box::new(TestShell));
+    app.config.agent_enabled = Some(true);
+    let worktree = PathBuf::from("/ag-fail-closed");
+    let (manual_provider, manual_commands, _) = RecordingProvider::new();
+    {
+        let panel = app.agent.as_mut().unwrap();
+        panel.backend = Backend::Antigravity;
+        panel.workspace_root = Some(worktree.clone());
+        panel.root = Some(worktree.clone());
+        panel.connection = Connection::Ready;
+        panel.provider = Some(Box::new(manual_provider));
+        panel.provider_skip_permissions = Some(true);
+        panel.antigravity_skip_permissions = true;
+        panel.conversations.clear();
+        let mut manual = Conversation::new(Session {
+            id: "ag-manual".into(),
+            cwd: worktree.clone(),
+            title: "Manual".into(),
+            model: None,
+            effort: None,
+            updated_at: None,
+        });
+        manual.skip_permissions = true;
+        manual.draft.set_text("keep");
+        panel.conversations.insert("ag-manual".into(), manual);
+        panel.selected = Some("ag-manual".into());
+    }
+
+    // 非法权限字符串直接安全拒绝，不发起连接、不入队。
+    app.dispatch_shell_session(
+        worktree.clone(),
+        "antigravity",
+        "d-bad".into(),
+        "Bad".into(),
+        "bad".into(),
+        Vec::new(),
+        None,
+        None,
+        Some("bogus".into()),
+    );
+    assert!(connect_calls.borrow().is_empty());
+
+    // 连接失败（NotFound）时安全拒绝，不得降级到已有 skip 连接，也不得卡在队列里。
+    *fail_kind.borrow_mut() = Some(std::io::ErrorKind::NotFound);
+    app.dispatch_shell_session(
+        worktree.clone(),
+        "antigravity",
+        "d-not-found".into(),
+        "NotFound".into(),
+        "ask".into(),
+        Vec::new(),
+        None,
+        None,
+        Some("ask".into()),
+    );
+
+    // 一般启动失败也安全拒绝。
+    *fail_kind.borrow_mut() = Some(std::io::ErrorKind::Other);
+    app.dispatch_shell_session(
+        worktree.clone(),
+        "antigravity",
+        "d-other-err".into(),
+        "OtherErr".into(),
+        "auto".into(),
+        Vec::new(),
+        None,
+        None,
+        Some("auto".into()),
+    );
+
+    assert_eq!(*connect_calls.borrow(), vec![false, false]);
+    assert!(manual_commands.borrow().is_empty());
+    let tabs = app.collect_shell_agent_sessions();
+    let bad = tabs
+        .iter()
+        .find(|t| t.dispatch_id.as_deref() == Some("d-bad"))
+        .expect("bad dispatch failed tab");
+    assert!(bad.failed && !bad.running);
+    assert_eq!(bad.error_code.as_deref(), Some("rejected"));
+
+    let nf = tabs
+        .iter()
+        .find(|t| t.dispatch_id.as_deref() == Some("d-not-found"))
+        .expect("not found dispatch failed tab");
+    assert!(nf.failed && !nf.running);
+    assert_eq!(nf.error_code.as_deref(), Some("executable_not_found"));
+
+    let oe = tabs
+        .iter()
+        .find(|t| t.dispatch_id.as_deref() == Some("d-other-err"))
+        .expect("other err dispatch failed tab");
+    assert!(oe.failed && !oe.running);
+    assert_eq!(oe.error_code.as_deref(), Some("failed"));
+
+    // 失败占位可被外壳关闭清理，且不干扰后续成功派工。
+    app.close_shell_session(
+        worktree.clone(),
+        None,
+        "antigravity",
+        "__pending__:antigravity:dispatch:d-bad",
+    );
+    assert!(
+        !app.collect_shell_agent_sessions()
+            .iter()
+            .any(|t| t.dispatch_id.as_deref() == Some("d-bad"))
+    );
+
+    *fail_kind.borrow_mut() = None;
+    app.dispatch_shell_session(
+        worktree,
+        "antigravity",
+        "d-ok".into(),
+        "Ok".into(),
+        "ask ok".into(),
+        Vec::new(),
+        None,
+        None,
+        Some("ask".into()),
+    );
+    let ok_panel = app
+        .agent
+        .as_ref()
+        .unwrap()
+        .dispatch_antigravity_panels
+        .iter()
+        .find(|p| p.provider_skip_permissions == Some(false))
+        .expect("connected non-skip panel");
+    assert_eq!(ok_panel.dispatch_queue.len(), 1);
+    assert_eq!(ok_panel.dispatch_queue[0].dispatch_id, "d-ok");
+    assert_eq!(
+        app.agent.as_ref().unwrap().conversations["ag-manual"]
+            .draft
+            .text(),
+        "keep"
+    );
+}
+
+#[test]
+fn antigravity_dispatch_queue_rejects_mismatched_mode_on_ready_and_session_opened() {
+    let (mut app, _) = test_panel(0);
+    let (provider, commands, _) = RecordingProvider::new();
+    let panel = app.agent.as_mut().unwrap();
+    panel.backend = Backend::Antigravity;
+    panel.conversations.clear();
+    panel.selected = None;
+    panel.provider = Some(Box::new(provider));
+    panel.provider_skip_permissions = Some(true);
+    panel.antigravity_skip_permissions = true;
+    panel.connection = Connection::Connecting;
+    panel.dispatch_queue.push_back(PendingDispatch {
+        dispatch_id: "d-mismatch".into(),
+        title: "Mismatch".into(),
+        brief: "must not send".into(),
+        model: None,
+        effort: None,
+        permissions: Some(PermissionMode::Ask),
+        skip_permissions: Some(false),
+    });
+    panel.dispatch_queue.push_back(PendingDispatch {
+        dispatch_id: "d-match".into(),
+        title: "Match".into(),
+        brief: "ok to send".into(),
+        model: None,
+        effort: None,
+        permissions: Some(PermissionMode::FullAccess),
+        skip_permissions: Some(true),
+    });
+
+    panel.event(Event::Ready {
+        login_required: false,
+    });
+    assert!(
+        panel
+            .failed_dispatches
+            .iter()
+            .any(|d| d.dispatch_id == "d-mismatch" && d.error_code == "rejected")
+    );
+    assert_eq!(
+        commands
+            .borrow()
+            .iter()
+            .filter(|(_, cmd)| matches!(cmd, Command::NewSession))
+            .count(),
+        1
+    );
+
+    // 模拟 SessionOpened 返回前连接模式被外部改变，必须安全拒绝且绝不发送 brief。
+    let req_id = panel.opening.expect("match opening").request;
+    panel.provider_skip_permissions = Some(false);
+    panel.event(Event::SessionOpened(
+        req_id,
+        Session {
+            id: "ag-wrong-mode".into(),
+            cwd: PathBuf::from("/workspace"),
+            title: String::new(),
+            model: None,
+            effort: None,
+            updated_at: None,
+        },
+        Vec::new(),
+        None,
+    ));
+    assert!(!panel.conversations.contains_key("ag-wrong-mode"));
+    assert!(
+        panel
+            .failed_dispatches
+            .iter()
+            .any(|d| d.dispatch_id == "d-match" && d.error_code == "rejected")
+    );
+    assert!(
+        !commands
+            .borrow()
+            .iter()
+            .any(|(_, cmd)| matches!(cmd, Command::Send { .. }))
+    );
+}
+
+#[test]
+fn antigravity_dispatch_panel_switch_preserves_manual_and_dispatch_providers() {
+    struct TestShell;
+    impl crate::shell::ShellHost for TestShell {}
+
+    let (mut app, _) = test_panel(0);
+    app.shell = Some(Box::new(TestShell));
+    app.config.agent_enabled = Some(true);
+    let worktree = PathBuf::from("/ag-switch-wt");
+    {
+        let panel = app.agent.as_mut().unwrap();
+        panel.backend = Backend::Antigravity;
+        panel.workspace_root = Some(worktree.clone());
+        panel.root = Some(worktree.clone());
+        panel.connection = Connection::Ready;
+        panel.provider = Some(Box::new(RecordingProvider::new().0));
+        panel.provider_skip_permissions = Some(false);
+        panel.antigravity_skip_permissions = false;
+        panel.conversations.clear();
+        let mut manual = Conversation::new(Session {
+            id: "ag-manual".into(),
+            cwd: worktree.clone(),
+            title: "Manual".into(),
+            model: None,
+            effort: None,
+            updated_at: None,
+        });
+        manual.skip_permissions = false;
+        manual.draft.set_text("manual draft");
+        panel.conversations.insert("ag-manual".into(), manual);
+        panel.selected = Some("ag-manual".into());
+
+        let mut dispatch_panel = Box::new(Panel::new());
+        dispatch_panel.backend = Backend::Antigravity;
+        dispatch_panel.root = Some(worktree.clone());
+        dispatch_panel.workspace_root = Some(worktree.clone());
+        dispatch_panel.connection = Connection::Ready;
+        dispatch_panel.provider = Some(Box::new(RecordingProvider::new().0));
+        dispatch_panel.provider_skip_permissions = Some(true);
+        dispatch_panel.antigravity_skip_permissions = true;
+        let mut d_conv = Conversation::new(Session {
+            id: "ag-d1".into(),
+            cwd: worktree.clone(),
+            title: "Dispatch".into(),
+            model: None,
+            effort: None,
+            updated_at: None,
+        });
+        d_conv.dispatch_id = Some("d-1".into());
+        d_conv.skip_permissions = true;
+        d_conv.running = Some(TurnKey {
+            session: "ag-d1".into(),
+            turn: "t-1".into(),
+        });
+        dispatch_panel.conversations.insert("ag-d1".into(), d_conv);
+        panel.dispatch_antigravity_panels.push(dispatch_panel);
+    }
+
+    assert!(app.agent_busy_on_quit());
+
+    app.open_shell_session(worktree.clone(), None, "antigravity", "ag-d1".into());
+    {
+        let panel = app.agent.as_ref().unwrap();
+        assert_eq!(panel.selected.as_deref(), Some("ag-d1"));
+        assert_eq!(panel.provider_skip_permissions, Some(true));
+        assert!(panel.dispatch_antigravity_panels.iter().any(|p| {
+            p.provider_skip_permissions == Some(false) && p.conversations.contains_key("ag-manual")
+        }));
+    }
+
+    app.open_shell_session(worktree, None, "antigravity", "ag-manual".into());
+    let panel = app.agent.as_ref().unwrap();
+    assert_eq!(panel.selected.as_deref(), Some("ag-manual"));
+    assert_eq!(panel.provider_skip_permissions, Some(false));
+    assert_eq!(
+        panel.conversations["ag-manual"].draft.text(),
+        "manual draft"
+    );
+    assert!(panel.dispatch_antigravity_panels.iter().any(|p| {
+        p.provider_skip_permissions == Some(true) && p.conversations.contains_key("ag-d1")
+    }));
+}
+
+#[test]
+fn antigravity_dispatch_request_failed_marks_dispatch_failed_and_advances_queue() {
+    let (mut app, _) = test_panel(0);
+    let (provider, commands, _) = RecordingProvider::new();
+    let panel = app.agent.as_mut().unwrap();
+    panel.backend = Backend::Antigravity;
+    panel.conversations.clear();
+    panel.selected = None;
+    panel.provider = Some(Box::new(provider));
+    panel.provider_skip_permissions = Some(true);
+    panel.antigravity_skip_permissions = true;
+    panel.connection = Connection::Ready;
+    panel.dispatch_queue.push_back(PendingDispatch {
+        dispatch_id: "d-1".into(),
+        title: "First".into(),
+        brief: "first".into(),
+        model: None,
+        effort: None,
+        permissions: Some(PermissionMode::FullAccess),
+        skip_permissions: Some(true),
+    });
+    panel.dispatch_queue.push_back(PendingDispatch {
+        dispatch_id: "d-2".into(),
+        title: "Second".into(),
+        brief: "second".into(),
+        model: None,
+        effort: None,
+        permissions: Some(PermissionMode::FullAccess),
+        skip_permissions: Some(true),
+    });
+
+    panel.start_next_dispatch();
+    let first_req = panel.opening.expect("first opening").request;
+    panel.event(Event::RequestFailed(first_req, Failure::ExecutableNotFound));
+
+    assert!(panel.failed_dispatches.iter().any(|d| {
+        d.dispatch_id == "d-1" && d.error_code == "executable_not_found"
+    }));
+    assert_eq!(panel.dispatch_queue.len(), 1);
+    assert_eq!(panel.dispatch_queue[0].dispatch_id, "d-2");
+    assert!(panel.opening.is_some());
+    assert_eq!(
+        commands
+            .borrow()
+            .iter()
+            .filter(|(_, cmd)| matches!(cmd, Command::NewSession))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn codex_dispatch_never_sets_skip_permissions_flag_on_connect() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct TestShell;
+    impl crate::shell::ShellHost for TestShell {}
+
+    let seen: Rc<RefCell<Vec<(Backend, bool)>>> = Rc::new(RefCell::new(Vec::new()));
+    let seen_hook = Rc::clone(&seen);
+    let _guard = TestDispatchConnectorGuard::install(move |backend, _worktree, skip| {
+        seen_hook.borrow_mut().push((backend, skip));
+        Ok(Box::new(RecordingProvider::new().0))
+    });
+
+    let (mut app, _) = test_panel(0);
+    app.shell = Some(Box::new(TestShell));
+    app.config.agent_enabled = Some(true);
+    let worktree = PathBuf::from("/codex-no-skip");
+    {
+        let panel = app.agent.as_mut().unwrap();
+        panel.backend = Backend::Codex;
+        panel.workspace_root = Some(worktree.clone());
+        panel.root = Some(worktree.clone());
+        panel.provider = None;
+        panel.provider_skip_permissions = None;
+        panel.connection = Connection::Unavailable;
+        panel.conversations.clear();
+        panel.selected = None;
+    }
+
+    app.dispatch_shell_session(
+        worktree,
+        "codex",
+        "d-codex".into(),
+        "Codex".into(),
+        "run".into(),
+        Vec::new(),
+        None,
+        None,
+        Some("skip".into()),
+    );
+    assert_eq!(*seen.borrow(), vec![(Backend::Codex, false)]);
+}

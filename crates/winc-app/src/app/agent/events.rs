@@ -35,8 +35,7 @@ impl Panel {
                             self.pending_new_session = false;
                             self.new_conversation(send_queued);
                         } else if !self.dispatch_queue.is_empty() && self.opening.is_none() {
-                            self.dispatch_opening = true;
-                            self.new_conversation(false);
+                            self.start_next_dispatch();
                         } else if let Some(selected) = self.selected.clone() {
                             self.choose(selected);
                             self.auto_resume_request = self
@@ -77,6 +76,7 @@ impl Panel {
                 self.rate_limits_refresh = None;
                 self.auto_resume_request = None;
                 self.provider = None;
+                self.provider_skip_permissions = None;
                 self.connection = Connection::Unavailable;
                 self.connecting_since = None;
                 self.history_probe_failed = true;
@@ -86,6 +86,7 @@ impl Panel {
                 self.follow_up_opening = None;
                 self.error = Some(failure(self.backend, error));
                 self.opening = None;
+                self.dispatch_opening = false;
                 self.preload_requests.clear();
                 self.approvals.clear();
                 self.elicitations.clear();

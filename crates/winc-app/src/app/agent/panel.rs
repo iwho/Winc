@@ -747,6 +747,9 @@ pub(crate) struct Panel {
     pub(crate) tab: Tab,
     pub(crate) permissions: PermissionMode,
     pub(crate) antigravity_skip_permissions: bool,
+    /// 当前 `provider` 实际建立连接时使用的 `skip_permissions` 标志（仅 Antigravity 有效；
+    /// `None` 表示未连接或实际连接模式未知）。
+    pub(crate) provider_skip_permissions: Option<bool>,
     pub(crate) permissions_open: bool,
     /// ADE 模式下顶部 `+` 弹出的客户端选择器是否打开。
     pub(crate) client_picker_open: bool,
@@ -777,6 +780,8 @@ pub(crate) struct Panel {
     pub(crate) dispatch_queue: std::collections::VecDeque<PendingDispatch>,
     /// 当前在途（或连接就绪后将发起）的新建请求是否属于队首派工。
     pub(crate) dispatch_opening: bool,
+    /// 在连接前或权限校验阶段被安全拒绝/启动失败的派工占位（向外壳上报终态失败）。
+    pub(crate) failed_dispatches: Vec<FailedDispatch>,
     pub(crate) catalog: Catalog,
     pub(crate) default_model: Option<String>,
     pub(crate) default_effort: Option<String>,
@@ -786,6 +791,8 @@ pub(crate) struct Panel {
     pub(crate) dirty_session_preferences: BTreeMap<String, winc_config::AgentSessionPreferences>,
     pub(crate) backend: Backend,
     pub(crate) parked_backends: HashMap<Backend, Box<Panel>>,
+    /// Antigravity 按实际连接模式（`skip_permissions`）隔离的后台派工/会话面板。
+    pub(crate) dispatch_antigravity_panels: Vec<Box<Panel>>,
     /// 后台历史会话探测连接是否已失败（用于避免每次点开历史反复重试未安装的 CLI）。
     pub(crate) history_probe_failed: bool,
     pub(crate) provider: Option<Box<dyn AgentProvider>>,
@@ -873,6 +880,7 @@ impl Panel {
             tab: Tab::Chat,
             permissions: PermissionMode::Ask,
             antigravity_skip_permissions: false,
+            provider_skip_permissions: None,
             permissions_open: false,
             client_picker_open: false,
             usage_popover_open: false,
@@ -888,6 +896,7 @@ impl Panel {
             send_when_opened: false,
             dispatch_queue: std::collections::VecDeque::new(),
             dispatch_opening: false,
+            failed_dispatches: Vec::new(),
             catalog: Catalog::default(),
             default_model: None,
             default_effort: None,
@@ -897,6 +906,7 @@ impl Panel {
             dirty_session_preferences: BTreeMap::new(),
             backend: Backend::default(),
             parked_backends: HashMap::new(),
+            dispatch_antigravity_panels: Vec::new(),
             viewed_tab_completions: BTreeMap::new(),
             history_probe_failed: false,
             provider: None,
@@ -950,6 +960,16 @@ pub(crate) struct PendingDispatch {
     pub(crate) effort: Option<String>,
     pub(crate) permissions: Option<PermissionMode>,
     pub(crate) skip_permissions: Option<bool>,
+}
+
+/// 在连接前或权限校验阶段被安全拒绝/启动失败的派工占位。
+#[derive(Debug, Clone)]
+pub(crate) struct FailedDispatch {
+    pub(crate) backend: Backend,
+    pub(crate) dispatch_id: String,
+    pub(crate) title: String,
+    pub(crate) error_code: &'static str,
+    pub(crate) order: u64,
 }
 
 pub(crate) struct SessionTabItem {
@@ -1014,10 +1034,29 @@ impl Panel {
             return false;
         };
         // Keep read state with its backend panel when backends are parked/swapped.
-        let owner = if backend != self.backend && self.parked_backends.contains_key(&backend) {
-            self.parked_backends.get_mut(&backend).unwrap()
+        enum OwnerSlot {
+            Active,
+            Extra(usize),
+            Parked,
+        }
+        let slot = if backend == self.backend && self.conversations.contains_key(id) {
+            OwnerSlot::Active
+        } else if backend == Backend::Antigravity
+            && let Some(idx) = self
+                .dispatch_antigravity_panels
+                .iter()
+                .position(|p| p.conversations.contains_key(id))
+        {
+            OwnerSlot::Extra(idx)
+        } else if backend != self.backend && self.parked_backends.contains_key(&backend) {
+            OwnerSlot::Parked
         } else {
-            self
+            OwnerSlot::Active
+        };
+        let owner = match slot {
+            OwnerSlot::Active => self,
+            OwnerSlot::Extra(idx) => self.dispatch_antigravity_panels[idx].as_mut(),
+            OwnerSlot::Parked => self.parked_backends.get_mut(&backend).unwrap(),
         };
         let key = (backend.key(), id.to_owned());
         if active {
@@ -1081,6 +1120,9 @@ impl Panel {
         for parked in self.parked_backends.values() {
             collect(parked, false, &mut items);
         }
+        for extra in &self.dispatch_antigravity_panels {
+            collect(extra, false, &mut items);
+        }
         // 乐观占位标签：使用全局单调顺序号参与统一排序，始终排在最右侧且连接完成后不跳位。
         let max_order = items.iter().map(|i| i.order).max().unwrap_or(0);
         let push_pending =
@@ -1142,9 +1184,43 @@ impl Panel {
                     order: base_order,
                 });
             };
+        let push_failed = |panel: &Panel, out: &mut Vec<SessionTabItem>| {
+            for failed in &panel.failed_dispatches {
+                let title = if failed.title.trim().is_empty() {
+                    failed.backend.name().to_owned()
+                } else {
+                    failed.title.clone()
+                };
+                out.push(SessionTabItem {
+                    backend: failed.backend,
+                    bot_id: None,
+                    dispatch_id: Some(failed.dispatch_id.clone()),
+                    id: format!(
+                        "__pending__:{}:dispatch:{}",
+                        failed.backend.key(),
+                        failed.dispatch_id
+                    ),
+                    title,
+                    active: false,
+                    running: false,
+                    waiting: false,
+                    failed: true,
+                    error_code: Some(failed.error_code.to_owned()),
+                    retry_at: None,
+                    completed_at: None,
+                    order: failed.order,
+                });
+            }
+        };
         push_pending(self, true, &mut items);
+        push_failed(self, &mut items);
         for parked in self.parked_backends.values() {
             push_pending(parked, false, &mut items);
+            push_failed(parked, &mut items);
+        }
+        for extra in &self.dispatch_antigravity_panels {
+            push_pending(extra, false, &mut items);
+            push_failed(extra, &mut items);
         }
         items.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
         items
@@ -1158,30 +1234,59 @@ impl Panel {
     ) -> Option<(Backend, String)> {
         let is_active_backend = self.backend == backend;
         if id.starts_with("__pending__:") {
+            let dispatch_prefix = format!("__pending__:{}:dispatch:", backend.key());
+            if let Some(dispatch_id) = id.strip_prefix(&dispatch_prefix) {
+                let remove_dispatch = |target: &mut Panel| -> bool {
+                    let prev_failed = target.failed_dispatches.len();
+                    target
+                        .failed_dispatches
+                        .retain(|d| !(d.backend == backend && d.dispatch_id == dispatch_id));
+                    if target.failed_dispatches.len() != prev_failed {
+                        return true;
+                    }
+                    if target.backend != backend {
+                        return false;
+                    }
+                    let prev_len = target.dispatch_queue.len();
+                    let was_head = target
+                        .dispatch_queue
+                        .front()
+                        .is_some_and(|d| d.dispatch_id == dispatch_id);
+                    target
+                        .dispatch_queue
+                        .retain(|d| d.dispatch_id != dispatch_id);
+                    if was_head && target.dispatch_opening {
+                        target.dispatch_opening = false;
+                        if target.opening.is_some_and(|opening| opening.is_new) {
+                            target.opening = None;
+                        }
+                        target.pending_new_session = false;
+                        target.pending_session_order = None;
+                    }
+                    target.dispatch_queue.len() != prev_len
+                };
+                if remove_dispatch(self) {
+                    return None;
+                }
+                if let Some(parked) = self.parked_backends.get_mut(&backend)
+                    && remove_dispatch(parked)
+                {
+                    return None;
+                }
+                if backend == Backend::Antigravity {
+                    for extra in &mut self.dispatch_antigravity_panels {
+                        if remove_dispatch(extra) {
+                            return None;
+                        }
+                    }
+                }
+                return None;
+            }
             let target = if is_active_backend {
                 &mut *self
             } else {
                 self.parked_backends.get_mut(&backend)?
             };
-            let dispatch_prefix = format!("__pending__:{}:dispatch:", backend.key());
-            if let Some(dispatch_id) = id.strip_prefix(&dispatch_prefix) {
-                let was_head = target
-                    .dispatch_queue
-                    .front()
-                    .is_some_and(|d| d.dispatch_id == dispatch_id);
-                target
-                    .dispatch_queue
-                    .retain(|d| d.dispatch_id != dispatch_id);
-                if was_head && target.dispatch_opening {
-                    target.dispatch_opening = false;
-                    if target.opening.is_some_and(|opening| opening.is_new) {
-                        target.opening = None;
-                    }
-                    target.pending_new_session = false;
-                    target.pending_session_order = None;
-                }
-                return None;
-            }
             target.pending_new_session = false;
             target.pending_session_order = None;
             target.pending_bot_id = None;
@@ -1193,12 +1298,33 @@ impl Panel {
             return None;
         }
         let was_selected = {
-            let target = if is_active_backend {
-                &mut *self
+            enum RemoveSlot {
+                Active,
+                Extra(usize),
+                Parked,
+            }
+            let slot = if is_active_backend && self.conversations.contains_key(id) {
+                RemoveSlot::Active
+            } else if backend == Backend::Antigravity
+                && let Some(idx) = self
+                    .dispatch_antigravity_panels
+                    .iter()
+                    .position(|p| p.conversations.contains_key(id))
+            {
+                RemoveSlot::Extra(idx)
+            } else if is_active_backend {
+                RemoveSlot::Active
             } else {
-                self.parked_backends.get_mut(&backend)?
+                RemoveSlot::Parked
             };
-            let selected = is_active_backend && target.selected.as_deref() == Some(id);
+            let target = match slot {
+                RemoveSlot::Active => &mut *self,
+                RemoveSlot::Extra(idx) => self.dispatch_antigravity_panels[idx].as_mut(),
+                RemoveSlot::Parked => self.parked_backends.get_mut(&backend)?,
+            };
+            let selected = is_active_backend
+                && matches!(slot, RemoveSlot::Active)
+                && target.selected.as_deref() == Some(id);
             target.conversations.remove(id);
             target
                 .approvals
@@ -2457,12 +2583,111 @@ impl Panel {
         }
     }
 
+    /// 判断该面板是否承载着手动会话或正在发起手动新建请求（避免被派工会话打扰）。
+    pub(crate) fn has_manual_activity(&self) -> bool {
+        self.pending_new_session
+            || self
+                .opening
+                .is_some_and(|opening| opening.is_new && !self.dispatch_opening)
+            || self.conversations.values().any(|c| c.dispatch_id.is_none())
+    }
+
+    /// 判断该面板的实际连接模式是否与派工目标 `skip_permissions` 兼容。
+    ///
+    /// - 已有 `provider` 时，必须精确匹配 `provider_skip_permissions == Some(target_skip)`；
+    ///   模式未知（`None`）或不匹配一律视为不兼容。
+    /// - 尚无 `provider` 时，若队列或失败占位已绑定另一模式，也视为不兼容。
+    pub(crate) fn antigravity_dispatch_compatible(&self, target_skip: bool) -> bool {
+        if self.provider.is_some() {
+            return self.provider_skip_permissions == Some(target_skip);
+        }
+        if !self.dispatch_queue.is_empty() {
+            return self.antigravity_skip_permissions == target_skip
+                && self
+                    .dispatch_queue
+                    .iter()
+                    .all(|d| d.skip_permissions == Some(target_skip));
+        }
+        if !self.failed_dispatches.is_empty() && self.antigravity_skip_permissions != target_skip {
+            return false;
+        }
+        true
+    }
+
+    /// 校验队首待派工请求是否与当前连接的实际 `skip_permissions` 模式一致。
+    pub(crate) fn can_open_head_dispatch(&self) -> bool {
+        let Some(head) = self.dispatch_queue.front() else {
+            return false;
+        };
+        if self.backend != Backend::Antigravity {
+            return true;
+        }
+        let Some(target_skip) = head.skip_permissions else {
+            return false;
+        };
+        self.provider.is_some() && self.provider_skip_permissions == Some(target_skip)
+    }
+
+    /// 记录一条在连接前或权限校验阶段失败/被拒的派工占位（不会写入 `dispatch_queue` 或 `conversations`）。
+    pub(crate) fn record_failed_dispatch(
+        &mut self,
+        backend: Backend,
+        dispatch_id: String,
+        title: String,
+        error_code: &'static str,
+        order: Option<u64>,
+    ) {
+        let assigned_order = order.unwrap_or_else(next_global_session_order);
+        self.next_session_order = self.next_session_order.max(assigned_order);
+        self.failed_dispatches.push(FailedDispatch {
+            backend,
+            dispatch_id,
+            title,
+            error_code,
+            order: assigned_order,
+        });
+    }
+
+    /// 弹出并安全拒绝队首派工请求，避免其在错误连接模式下继续创建会话或永久卡在队列中。
+    pub(crate) fn reject_head_dispatch(&mut self, error_code: &'static str) {
+        if let Some(dispatch) = self.dispatch_queue.pop_front() {
+            self.dispatch_opening = false;
+            let pending_order = self.pending_session_order.take();
+            self.record_failed_dispatch(
+                self.backend,
+                dispatch.dispatch_id,
+                dispatch.title,
+                error_code,
+                pending_order,
+            );
+        }
+    }
+
+    /// 在当前连接就绪且无在途 `opening` 时，严格按实际连接模式启动队首派工；
+    /// 权限不匹配或提交失败时安全拒绝并继续检查后续队列项。
+    pub(crate) fn start_next_dispatch(&mut self) {
+        while !self.dispatch_queue.is_empty() {
+            if !self.can_open_head_dispatch() {
+                self.reject_head_dispatch("rejected");
+                continue;
+            }
+            self.dispatch_opening = true;
+            self.new_conversation(false);
+            if self.opening.is_none() {
+                self.reject_head_dispatch("failed");
+                continue;
+            }
+            break;
+        }
+    }
+
     /// 切换 Antigravity `skip_permissions` 独立进程池前的清理，不动其他会话状态与 `catalog`。
     pub(crate) fn prepare_permission_pool_switch(&mut self) {
         self.permissions_open = false;
         self.worktree_open = false;
         self.auto_resume_request = None;
         self.opening = None;
+        self.dispatch_opening = false;
         self.preload_requests.clear();
         self.follow_up_opening = None;
         self.follow_up_failed = false;
@@ -2529,10 +2754,12 @@ impl Panel {
         self.rate_limits_refresh = None;
         self.auto_resume_request = None;
         self.provider = None;
+        self.provider_skip_permissions = None;
         self.connection = Connection::Unavailable;
         self.connecting_since = None;
         self.follow_up_opening = None;
         self.opening = None;
+        self.dispatch_opening = false;
         self.approvals.clear();
         self.elicitations.clear();
         self.error = None;
