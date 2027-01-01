@@ -1,0 +1,19 @@
+crates/winc-ade-app/src/draw/bot_overview.rs
+  s_ae9c489a08e8fa::t_bfd2a543cebb06 442-573,598,600-608,610-638,640-657,659-674,679-688,690-721,723-747,749-756,759,761,763-875,877-902,905-979,981-984,986,988-999,1008-1029
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "bb68ca8e7ce860a03983b82913c53e6e2cc17f72",
+  "prompts": {},
+  "sessions": {
+    "s_ae9c489a08e8fa": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2d074-b4ae-7b20-b932-aa405c0eb39f",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
