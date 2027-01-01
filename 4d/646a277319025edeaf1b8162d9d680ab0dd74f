@@ -1,0 +1,34 @@
+crates/winc-app/src/app/git/commit.rs
+  h_3731d806487ea6 51
+crates/winc-app/src/app/input/context_menu/paths.rs
+  h_3731d806487ea6 376,378
+crates/winc-app/src/app/input/context_menu/present.rs
+  h_3731d806487ea6 909
+crates/winc-app/src/app/input/context_menu/present/click.rs
+  h_3731d806487ea6 38,49-59
+crates/winc-app/src/app/input/mouse/target.rs
+  h_3731d806487ea6 840
+crates/winc-app/src/app/settings.rs
+  h_3731d806487ea6 34
+crates/winc-app/src/view/drag.rs
+  h_3731d806487ea6 9-14
+crates/winc-app/src/view/status.rs
+  h_3731d806487ea6 670-672,676-678,716-733,753-785
+crates/winc-app/src/view/tooltip.rs
+  h_3731d806487ea6 116,194
+crates/winc-app/src/view/workspace/sidebar.rs
+  h_3731d806487ea6 172-222
+crates/winc-app/src/winc/events.rs
+  h_3731d806487ea6 22-24
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "4d646a277319025edeaf1b8162d9d680ab0dd74f",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
