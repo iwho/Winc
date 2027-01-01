@@ -359,6 +359,16 @@ pub fn usage() -> String {
     t!("cmd-cli-usage").to_owned()
 }
 
+/// 返回命令行版本输出：仅在可执行文件名识别为 `krabo` 时输出 `krabo` 品牌，
+/// 保留经典 `winc` 与兼容入口 `winc-ade` 原有的 `winc` 输出。
+pub(crate) fn version_line(exe_stem: Option<&str>) -> String {
+    let name = match winc_layout::AboutBrand::detect(false, exe_stem) {
+        winc_layout::AboutBrand::Krabo => "krabo",
+        winc_layout::AboutBrand::Winc => "winc",
+    };
+    format!("{name} {}", winc_version::VERSION)
+}
+
 /// 路径 `path` 是否以分隔符结尾（`新目录/`）：这样写的是目录，不存在时不新建同名的文件。
 pub(crate) fn names_folder(path: &std::path::Path) -> bool {
     let text = path.as_os_str().to_string_lossy();

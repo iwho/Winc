@@ -2,7 +2,7 @@ name: Krabo Release
 
 # Fork release builds intentionally omit WINC_UPDATE_CHANNELS, WINC_UPDATE_PUBLIC_KEY,
 # and Sparkle/WincUpdateFeeds bundling so official DEEIX-AI/Winc auto-updates never
-# overwrite the Winc ADE build.
+# overwrite the Krabo build.
 on:
   push:
     tags:
@@ -50,23 +50,42 @@ jobs:
 
       - name: Fetch console host
         shell: pwsh
-        run: ./release/windows/conpty.ps1 -Destination target/release
+        run: ./release/windows/conpty.ps1 -Destination target/release -Target x86_64-pc-windows-msvc
 
       - name: Package portable zip
         shell: pwsh
         env:
           INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
           SHORT_SHA: ${{ github.sha }}
         run: |
           $ErrorActionPreference = 'Stop'
           $label = if ($env:INPUT_TAG) { $env:INPUT_TAG } elseif ($env:REF_NAME -like 'ade-v*') { $env:REF_NAME } else { $env:SHORT_SHA.Substring(0, 8) }
           $label = $label -replace '^ade-', ''
+          if ($env:REF_TYPE -eq 'tag' -and $env:REF_NAME -like 'ade-v*') {
+            $version = (Get-Content -Raw VERSION).Trim()
+            if ($label -ne "v$version") {
+              throw "Tag $env:REF_NAME does not match VERSION $version"
+            }
+          }
           $stage = Join-Path $env:RUNNER_TEMP "stage-windows-x64"
           $archive = Join-Path $env:RUNNER_TEMP "Krabo-$label-windows-x64-portable.zip"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
           New-Item -ItemType Directory -Force -Path $stage, (Join-Path $stage "data") | Out-Null
           Copy-Item release/windows/portable-data-readme.txt -Destination (Join-Path $stage "data/README.txt")
-          Copy-Item target/release/krabo.exe, target/release/winc-pty.exe, target/release/conpty.dll, target/release/OpenConsole.exe, LICENSE, NOTICE -Destination $stage
+          $files = @(
+            "target/release/krabo.exe",
+            "target/release/winc-pty.exe",
+            "target/release/conpty.dll",
+            "target/release/OpenConsole.exe",
+            "LICENSE",
+            "NOTICE"
+          )
+          foreach ($file in $files) {
+            if (-not (Test-Path $file)) { throw "Missing required file: $file" }
+          }
+          Copy-Item $files -Destination $stage
           Compress-Archive -Path "$stage/*" -DestinationPath $archive -Force
           "ARCHIVE=$archive" | Out-File -FilePath $env:GITHUB_ENV -Append
 
@@ -74,6 +93,7 @@ jobs:
         with:
           name: ade-release-windows-x64
           path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
 
   macos-arm64:
     name: macOS arm64
@@ -86,7 +106,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust arm64 target
-        run: rustup target add "$MACOS_TARGET"
+        run: rustup toolchain install --target "$MACOS_TARGET"
 
       - uses: Swatinem/rust-cache@v2
 
@@ -99,6 +119,7 @@ jobs:
         env:
           INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
           SHORT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
@@ -110,21 +131,31 @@ jobs:
               label="${SHORT_SHA:0:8}"
             fi
           fi
-          stage="${RUNNER_TEMP}/stage-macos-arm64"
           label="${label#ade-}"
+          if [[ "$REF_TYPE" == "tag" && "$REF_NAME" == ade-v* ]]; then
+            version="$(tr -d '\r\n' < VERSION | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            if [[ "$label" != "v${version}" ]]; then
+              echo "Tag $REF_NAME does not match VERSION $version" >&2
+              exit 1
+            fi
+          fi
+          stage="${RUNNER_TEMP}/stage-macos-arm64"
           archive="${RUNNER_TEMP}/Krabo-${label}-macos-arm64.tar.gz"
+          rm -rf "$stage"
           mkdir -p "$stage"
           binary_dir="target/$MACOS_TARGET/release"
-          lipo "$binary_dir/krabo" -verify_arch arm64
-          lipo "$binary_dir/winc-pty" -verify_arch arm64
+          for bin in krabo winc-pty; do
+            lipo "$binary_dir/$bin" -verify_arch arm64
+          done
           cp "$binary_dir/krabo" "$binary_dir/winc-pty" LICENSE NOTICE "$stage/"
-          tar -C "$stage" -czf "$archive" .
+          COPYFILE_DISABLE=1 tar -C "$stage" -czf "$archive" .
           echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
 
       - uses: actions/upload-artifact@v7
         with:
           name: ade-release-macos-arm64
           path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
 
   linux-x64:
     name: Linux x64
@@ -147,6 +178,7 @@ jobs:
         env:
           INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
           SHORT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
@@ -158,9 +190,17 @@ jobs:
               label="${SHORT_SHA:0:8}"
             fi
           fi
-          stage="${RUNNER_TEMP}/stage-linux-x64"
           label="${label#ade-}"
+          if [[ "$REF_TYPE" == "tag" && "$REF_NAME" == ade-v* ]]; then
+            version="$(tr -d '\r\n' < VERSION | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            if [[ "$label" != "v${version}" ]]; then
+              echo "Tag $REF_NAME does not match VERSION $version" >&2
+              exit 1
+            fi
+          fi
+          stage="${RUNNER_TEMP}/stage-linux-x64"
           archive="${RUNNER_TEMP}/Krabo-${label}-linux-x64.tar.gz"
+          rm -rf "$stage"
           mkdir -p "$stage"
           cp target/release/krabo target/release/winc-pty LICENSE NOTICE "$stage/"
           tar -C "$stage" -czf "$archive" .
@@ -170,11 +210,12 @@ jobs:
         with:
           name: ade-release-linux-x64
           path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
 
   publish:
-    name: Publish release
+    name: Create draft release
     needs: [windows-x64, macos-arm64, linux-x64]
-    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'ade-v')
+    if: github.repository == 'iwho/krabo' && github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'ade-v')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -185,7 +226,7 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate checksums and publish release
+      - name: Generate checksums and create draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -193,15 +234,32 @@ jobs:
         run: |
           set -euo pipefail
           cd release-assets
-          sha256sum Krabo-* | sort -k2 > SHA256SUMS
+          VERSION_LABEL="${TAG#ade-}"
+          expected_archives=(
+            "Krabo-${VERSION_LABEL}-windows-x64-portable.zip"
+            "Krabo-${VERSION_LABEL}-linux-x64.tar.gz"
+            "Krabo-${VERSION_LABEL}-macos-arm64.tar.gz"
+          )
+          for archive in "${expected_archives[@]}"; do
+            if [[ ! -f "$archive" ]]; then
+              echo "Missing expected release archive: $archive" >&2
+              exit 1
+            fi
+          done
+          sha256sum "${expected_archives[@]}" | sort -k2 > SHA256SUMS
+          sha256sum -c SHA256SUMS
           notes=$(cat <<'EOF'
-          Krabo — Multi-Bot Agent Development Environment built on [DEEIX-AI/Winc](https://github.com/DEEIX-AI/Winc) (`GPL-3.0-or-later`).
+          Krabo (formerly Winc ADE) — Multi-Bot Agent Development Environment built on [DEEIX-AI/Winc](https://github.com/DEEIX-AI/Winc) (`GPL-3.0-or-later`).
 
-          Highlights in this release:
-          - **Persistent Bots & Right Panel**: Dedicated `BotPanel` bound strictly to the active Bot instance, featuring `Items / Needs-you` handoffs, `Chats / Dispatches` (with cancel/retry/jump), `Files / Memory` editable directly in the native editor, and Bot `Schedules`.
-          - **Dispatch & Multi-Backend Runtime**: Isolated git worktree dispatch, quota precheck & structured fallback handling, unified Inbox notifications, and `krabo` CLI tooling.
-          - **Status & Sync**: Bot status indicators, unread completion tracking, and configurable shared Bot roots / sync.
+          Status: Draft release prepared for architect acceptance before publishing.
 
+          Included files:
+          - Primary executable & CLI: `krabo` (`krabo.exe` on Windows)
+          - Terminal helper: `winc-pty` (`winc-pty.exe` on Windows; plus `conpty.dll`, `OpenConsole.exe`, and `data/README.txt` in the Windows portable zip)
+          - License and attribution files: `LICENSE`, `NOTICE`
+
+          Notes:
+          - Krabo-only packaging: `winc-ade` and `winc-aded` are no longer bundled in release archives.
           - Official `winc.si` in-app auto-updates (`WINC_UPDATE_CHANNELS` / `WINC_UPDATE_PUBLIC_KEY` / Sparkle) are intentionally disabled so upstream releases never overwrite Krabo builds.
           - Verify downloads with `SHA256SUMS`.
           EOF
@@ -210,5 +268,4 @@ jobs:
             echo "Release $TAG already exists; refusing to overwrite." >&2
             exit 1
           fi
-          VERSION_LABEL="${TAG#ade-}"
-          gh release create "$TAG" --repo "$GH_REPO" --title "Krabo $VERSION_LABEL" --notes "$notes" Krabo-* SHA256SUMS
+          gh release create "$TAG" --repo "$GH_REPO" --draft --title "Krabo $VERSION_LABEL" --notes "$notes" "${expected_archives[@]}" SHA256SUMS

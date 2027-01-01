@@ -332,3 +332,32 @@ fn wsl_launcher_resolves_symlink_parents_without_realpath() {
     assert_eq!(run(&root, "note.rs:12"), "note.rs:12");
     fs::remove_dir_all(root).unwrap();
 }
+
+/// `--version` 输出品牌仅在可执行文件名识别为 `krabo`（忽略大小写）时使用 `krabo`，
+/// 经典 `winc`、旧入口 `winc-ade` 与缺失文件名均保持 `winc`。
+#[test]
+fn version_line_uses_krabo_only_for_krabo_executable() {
+    let version = winc_version::VERSION;
+    assert_eq!(version_line(None), format!("winc {version}"));
+    assert_eq!(version_line(Some("winc")), format!("winc {version}"));
+    assert_eq!(version_line(Some("winc-ade")), format!("winc {version}"));
+    assert_eq!(version_line(Some("krabo")), format!("krabo {version}"));
+    assert_eq!(version_line(Some("Krabo")), format!("krabo {version}"));
+    assert_eq!(version_line(Some("KRABO")), format!("krabo {version}"));
+}
+
+/// 版本与帮助选项保持现有解析行为：支持 `-v`/`--version` 与 `-h`/`--help`，`-V` 未支持。
+#[test]
+fn version_and_help_flags_preserve_parse_behavior() {
+    for flag in ["-v", "--version"] {
+        assert!(args(&[flag]).unwrap().version, "{flag}");
+    }
+    for flag in ["-h", "--help"] {
+        assert!(args(&[flag]).unwrap().help, "{flag}");
+    }
+    let err = args(&["-V"]).unwrap_err();
+    assert!(err.contains("-V"), "{err}");
+    let literal = args(&["--", "--version"]).unwrap();
+    assert!(!literal.version);
+    assert_eq!(literal.targets, [at("--version", None, None)]);
+}
