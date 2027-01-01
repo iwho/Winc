@@ -74,6 +74,28 @@ impl Panel {
                 } else {
                     None
                 };
+                if let Some(dispatch) = dispatched.as_ref().filter(|d| {
+                    self.backend == Backend::Antigravity
+                        && (d.skip_permissions.is_none()
+                            || self.provider_skip_permissions != d.skip_permissions)
+                }) {
+                    if !is_existing {
+                        self.conversations.remove(&key);
+                    }
+                    self.record_failed_dispatch(
+                        self.backend,
+                        dispatch.dispatch_id.clone(),
+                        dispatch.title.clone(),
+                        "rejected",
+                        self.pending_session_order
+                            .take()
+                            .or((order > 0).then_some(order)),
+                    );
+                    if self.connection == Connection::Ready && self.opening.is_none() {
+                        self.start_next_dispatch();
+                    }
+                    return;
+                }
                 if is_new {
                     if let Some(dispatch) = &dispatched {
                         conversation.dispatch_id = Some(dispatch.dispatch_id.clone());
@@ -329,8 +351,7 @@ impl Panel {
                         && self.connection == Connection::Ready
                         && self.opening.is_none()
                     {
-                        self.dispatch_opening = true;
-                        self.new_conversation(false);
+                        self.start_next_dispatch();
                     }
                 } else if send && !defer_send {
                     self.send();
