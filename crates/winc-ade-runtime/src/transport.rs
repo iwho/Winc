@@ -8032,7 +8032,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn write_env_probe_script(path: &PathBuf, out_file: &PathBuf) {
+    fn write_env_probe_script(path: &std::path::Path, out_file: &std::path::Path) {
         use std::os::unix::fs::PermissionsExt;
 
         let script = format!(
