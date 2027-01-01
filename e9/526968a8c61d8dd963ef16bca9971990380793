@@ -1,0 +1,35 @@
+crates/winc-app/src/app/agent/panel.rs
+  s_ae9c489a08e8fa::t_5f48816a059db2 57-241,343-344,431,781-784
+crates/winc-app/src/app/agent.rs
+  s_ae9c489a08e8fa::t_5f48816a059db2 2542-2584,3283-3284
+crates/winc-app/src/view/agent/composer.rs
+  s_ae9c489a08e8fa::t_5f48816a059db2 302-325,567,575
+crates/winc-app/src/view/agent/overlays.rs
+  s_ae9c489a08e8fa::t_5f48816a059db2 518-540,542,544-638
+  s_ae9c489a08e8fa::t_20bba04b312184 541,543
+crates/winc-app/src/app/agent/composer.rs
+  s_ae9c489a08e8fa::t_5f48816a059db2 127
+crates/winc-app/src/app/agent/tests/mod.rs
+  s_ae9c489a08e8fa::t_5f48816a059db2 73
+crates/winc-app/src/app/agent/tests/ade_confirm.rs
+  s_ae9c489a08e8fa::t_5f48816a059db2 1-7,10-15,17-36,38,40-117,119-478,480,485-504,506-507,509-513,518-528,531,533-537,540-541,545-550,552-556,563,565-566,574-575,579-583
+  s_ae9c489a08e8fa::t_20bba04b312184 8-9,505,508
+  s_ae9c489a08e8fa::t_6f765237806fd6 16,118,479,481-484,514-517,557-562
+  s_ae9c489a08e8fa::t_38ed80adf1fad5 37,39,529-530,532,538-539,542-544,551,564,567-573,576-578
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "e9526968a8c61d8dd963ef16bca9971990380793",
+  "prompts": {},
+  "sessions": {
+    "s_ae9c489a08e8fa": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2d074-b4ae-7b20-b932-aa405c0eb39f",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
