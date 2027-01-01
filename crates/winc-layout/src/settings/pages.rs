@@ -524,10 +524,6 @@ impl SettingsPage {
                             S::AiProtocol,
                             S::AiModel,
                             S::AiReasoningEffort,
-                            S::AiTitleLanguage,
-                            S::AiTitleMode,
-                            S::AiTitleModel,
-                            S::AiTitleSyncToProvider,
                             S::AiTimeout,
                             S::AiVerifyCertificate,
                         ],
@@ -536,6 +532,15 @@ impl SettingsPage {
                     group(
                         t!("settings-group-ai-headers"),
                         headers.chain([S::AddAiHeader]).collect(),
+                    ),
+                    group(
+                        t!("settings-group-ai-title"),
+                        vec![
+                            S::AiTitleLanguage,
+                            S::AiTitleMode,
+                            S::AiTitleModel,
+                            S::AiTitleSyncToProvider,
+                        ],
                     ),
                 ]
             }

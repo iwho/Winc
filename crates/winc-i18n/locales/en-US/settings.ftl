@@ -58,6 +58,7 @@ settings-group-host-env = Environment Variables
 settings-group-features = Features
 settings-group-api = API
 settings-group-ai-headers = Request Headers
+settings-group-ai-title = Thread Title
 settings-group-on-save = On Save
 settings-page-general = General
 settings-group-language = Language

@@ -58,6 +58,7 @@ settings-group-host-env = 环境变量
 settings-group-features = 功能
 settings-group-api = 接口
 settings-group-ai-headers = 请求头
+settings-group-ai-title = 会话标题
 settings-group-on-save = 保存时
 settings-page-general = 通用
 settings-group-language = 语言
