@@ -439,6 +439,138 @@ mod tests {
 pub(super) fn pending(i: &BotItemRecord) -> bool {
     i.status == BotItemStatus::Open && matches!(i.kind, BotItemKind::Plan | BotItemKind::Merge)
 }
+
+fn bot_display_name<'a>(state: &'a DrawState<'_>, id: &'a str) -> &'a str {
+    state
+        .bots
+        .iter()
+        .find(|b| b.id == id)
+        .map_or(id, |b| b.name.as_str())
+}
+
+fn short_sha(sha: &str) -> &str {
+    sha.get(..12).unwrap_or(sha)
+}
+
+fn risk_badge(risk: &str, p: &Palette) -> (&'static str, Color) {
+    match risk {
+        "low" => ("低风险", p.accent),
+        "medium" => ("中风险", p.warning),
+        "high" => ("高风险", p.error),
+        _ => ("风险未知", p.warning),
+    }
+}
+
+fn draw_badge(
+    frame: &mut Frame<'_>,
+    fonts: ShellFonts,
+    x: f32,
+    y: f32,
+    h: f32,
+    label: &str,
+    fg: Color,
+    bg: Color,
+    edge: Color,
+    clip: Rect,
+) -> f32 {
+    let font = Font::ui(fonts.ui_small);
+    let w = frame.measure(font, label) + 14.0;
+    let rect = Rect::new(x, y, w, h);
+    draw_surface(frame, rect, bg, edge, h * 0.5, clip);
+    frame.text(
+        font,
+        (rect.x + 7.0, fonts.ui_baseline(rect, fonts.ui_small)),
+        label,
+        fg,
+        rect.intersect(clip),
+    );
+    w
+}
+
+struct ButtonSpec {
+    label: String,
+    primary: bool,
+    target: HitTarget,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_button_row(
+    frame: &mut Frame<'_>,
+    p: &Palette,
+    fonts: ShellFonts,
+    state: &DrawState<'_>,
+    clip: Rect,
+    x: f32,
+    max_w: f32,
+    y: f32,
+    buttons: Vec<ButtonSpec>,
+    out: &mut DrawOutput,
+) -> f32 {
+    if buttons.is_empty() {
+        return y;
+    }
+    let font = Font::ui(fonts.ui_small);
+    let btn_h = 26.0;
+    let gap = 8.0;
+    let mut cx = x;
+    let mut cy = y;
+    for btn in buttons {
+        let bw = (frame.measure(font, &btn.label) + 22.0).clamp(64.0, max_w.max(64.0));
+        if cx > x && cx + bw > x + max_w {
+            cx = x;
+            cy += btn_h + 6.0;
+        }
+        let rect = Rect::new(cx, cy, bw, btn_h);
+        draw_pill_button(
+            frame,
+            p,
+            fonts,
+            rect,
+            &btn.label,
+            btn.primary,
+            state.hover,
+            clip,
+        );
+        push_hit(out, rect, clip, btn.target);
+        cx += bw + gap;
+    }
+    cy + btn_h
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_wrapped_text(
+    frame: &mut Frame<'_>,
+    fonts: ShellFonts,
+    x: f32,
+    w: f32,
+    y: &mut f32,
+    text: &str,
+    color: Color,
+    bold: bool,
+    line_h: f32,
+    clip: Rect,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let font = if bold {
+        Font::ui(fonts.ui_small).bold()
+    } else {
+        Font::ui(fonts.ui_small)
+    };
+    for line in wrap_lines(frame, text, fonts.ui_small, w.max(1.0)) {
+        let band = Rect::new(x, *y, w.max(0.0), line_h);
+        frame.text(
+            font,
+            (band.x, fonts.ui_baseline(band, fonts.ui_small)),
+            &line,
+            color,
+            band.intersect(clip),
+        );
+        *y += line_h;
+    }
+}
+
 pub(super) fn dashboard(
     frame: &mut Frame<'_>,
     p: &Palette,
@@ -448,7 +580,6 @@ pub(super) fn dashboard(
 ) {
     let body = state.layout.main.inset(18., 14.);
     let mut y = body.y - state.main_scroll;
-    let mut row = |s: String, t| overview_row(frame, p, fonts, state, body, &mut y, &s, t, out);
     let group = |i: &BotItemRecord| {
         if i.status != BotItemStatus::Open {
             4
@@ -464,100 +595,408 @@ pub(super) fn dashboard(
     let names = ["待合入", "方案确认", "开发中", "审查中", "最近完成"];
     let mut counts = [0; 5];
     for i in state.delivery_items {
-        counts[group(i)] += 1
+        counts[group(i)] += 1;
     }
-    row(
-        format!(
-            "交付总览   ·   需要主人处理 {}     开发中 {}     审查中 {}     完成 {}",
-            counts[0] + counts[1],
-            counts[2],
-            counts[3],
-            counts[4]
-        ),
-        None,
+
+    // Header summary
+    let title_band = Rect::new(body.x, y, body.w, 24.0);
+    frame.text(
+        Font::ui(fonts.ui).bold(),
+        (title_band.x, fonts.ui_baseline(title_band, fonts.ui)),
+        "交付总览",
+        p.text,
+        body,
     );
-    if state.delivering {
-        row("正在执行交付…".into(), None)
+    y += 28.0;
+
+    let mut bx = body.x;
+    let badge_h = 22.0;
+    for (label, color) in [
+        (format!("待处理 {}", counts[0] + counts[1]), p.warning),
+        (format!("开发中 {}", counts[2]), p.text_muted),
+        (format!("审查中 {}", counts[3]), p.accent),
+        (format!("已完成 {}", counts[4]), p.text_muted),
+    ] {
+        let bw = frame.measure(Font::ui(fonts.ui_small), &label) + 14.0;
+        if bx > body.x && bx + bw > body.right() {
+            bx = body.x;
+            y += badge_h + 6.0;
+        }
+        draw_badge(
+            frame,
+            fonts,
+            bx,
+            y,
+            badge_h,
+            &label,
+            color,
+            p.group_bg,
+            color.alpha(0.35),
+            body,
+        );
+        bx += bw + 8.0;
     }
+    if state.delivering {
+        let label = "正在执行交付…";
+        let bw = frame.measure(Font::ui(fonts.ui_small), label) + 14.0;
+        if bx > body.x && bx + bw > body.right() {
+            bx = body.x;
+            y += badge_h + 6.0;
+        }
+        draw_badge(
+            frame,
+            fonts,
+            bx,
+            y,
+            badge_h,
+            label,
+            p.text_on_accent,
+            p.accent_fill,
+            p.accent_fill,
+            body,
+        );
+    }
+    y += badge_h + 14.0;
+
+    // Empty hint when no items exist
+    if state.delivery_items.is_empty() {
+        let empty = Rect::new(body.x, y, body.w, 40.0);
+        draw_surface(frame, empty, p.group_bg, p.border.alpha(0.3), RADIUS_ROW, body);
+        frame.text(
+            Font::ui(fonts.ui_small),
+            (empty.x + 12.0, fonts.ui_baseline(empty, fonts.ui_small)),
+            "暂无交付提案或任务",
+            p.text_dim,
+            body,
+        );
+        y = empty.bottom() + 14.0;
+    }
+
     for (g, name) in names.iter().enumerate() {
         if counts[g] == 0 {
             continue;
         }
-        row(format!("{name}   {}", counts[g]), None);
+        let sec = Rect::new(body.x, y, body.w, 22.0);
+        frame.text(
+            Font::ui(fonts.ui_small).bold(),
+            (sec.x + 2.0, fonts.ui_baseline(sec, fonts.ui_small)),
+            &format!("{name}  ·  {}", counts[g]),
+            p.text_muted,
+            body,
+        );
+        y += 26.0;
+
         for i in state.delivery_items.iter().filter(|i| group(i) == g) {
-            row(
-                format!(
-                    "{} → {}   ·   {}   ·   查看详情",
-                    i.from_bot, i.to_bot, i.title
-                ),
-                Some(HitTarget::ShowBotItem(i.id.clone())),
-            );
-            if let Some(t) = winc_ade_runtime::delivery::Ticket::read(i) {
-                row(
-                    format!(
-                        "{}   {} → {}   ·   {}   ·   {}\n验收单声明编译、测试与审查通过 · {}   {}",
-                        t.repo.display(),
-                        t.source,
-                        t.target,
-                        t.proof.risk,
-                        t.proof.sha,
-                        t.review,
-                        t.proof.evidence
-                    ),
-                    None,
+            let pad = 12.0;
+            let inner_w = (body.w - pad * 2.0).max(1.0);
+            let from_name = bot_display_name(state, &i.from_bot);
+            let to_name = bot_display_name(state, &i.to_bot);
+            let title_text = format!("{from_name} → {to_name}  ·  {}", i.title);
+            let ticket = winc_ade_runtime::delivery::Ticket::read(i);
+            let progress = ticket
+                .as_ref()
+                .map(|_| state.ledger.entries.get(&i.id).cloned().unwrap_or_default());
+
+            // Pre-measure card height so the card surface frames all lines & buttons cleanly.
+            let mut h = pad;
+            let badge_w = ticket
+                .as_ref()
+                .map(|t| {
+                    let (label, _) = risk_badge(&t.proof.risk, p);
+                    frame.measure(Font::ui(fonts.ui_small), label) + 22.0
+                })
+                .unwrap_or(0.0);
+            let title_lines = wrap_lines(frame, &title_text, fonts.ui_small, (inner_w - badge_w).max(40.0));
+            h += (title_lines.len().max(1) as f32 * 19.0).max(22.0) + 4.0;
+
+            let mut meta_lines = Vec::new();
+            let mut evidence_lines = Vec::new();
+            let mut hint_lines = Vec::new();
+            if let Some(t) = ticket.as_ref() {
+                let meta = format!(
+                    "{} → {}  ·  {}  ·  审查单 {}",
+                    t.source,
+                    t.target,
+                    short_sha(&t.proof.sha),
+                    t.review
                 );
-                let progress = state.ledger.entries.get(&i.id).cloned().unwrap_or_default();
-                row(
-                    format!(
-                        "已合入 {}   复测 {}   已推送 {}   {}",
-                        progress.merged, progress.tested, progress.pushed, progress.error
-                    ),
-                    None,
-                );
-                if i.worktree.is_some() {
-                    row(
-                        "查看变更工作树 →".into(),
-                        Some(HitTarget::DeliveryDiff(i.id.clone())),
-                    )
+                meta_lines = wrap_lines(frame, &meta, fonts.ui_small, inner_w);
+                h += meta_lines.len() as f32 * 17.0;
+                let repo = t.repo.display().to_string();
+                let repo_lines = wrap_lines(frame, &repo, fonts.ui_small, inner_w);
+                h += repo_lines.len() as f32 * 17.0;
+                if !t.proof.evidence.trim().is_empty() {
+                    evidence_lines = wrap_lines(frame, &t.proof.evidence, fonts.ui_small, inner_w);
+                    h += 4.0 + evidence_lines.len() as f32 * 17.0;
+                }
+                // Status chips row
+                h += 8.0 + 20.0;
+                if let Some(pr) = progress.as_ref()
+                    && !pr.error.trim().is_empty()
+                {
+                    let err_lines = wrap_lines(frame, &pr.error, fonts.ui_small, inner_w);
+                    h += 6.0 + err_lines.len() as f32 * 17.0;
                 }
                 if !state.delivering && !state.ledger.accepted.contains_key(&i.id) {
-                    let label = if i.from_bot == i.to_bot {
-                        "架构师自审通过"
+                    let hint = if i.from_bot == i.to_bot {
+                        "提示：点击主按钮会确认自审并运行 Cargo check/test 验证（低风险按设置自动合入/推送）。"
                     } else {
-                        "架构师验收并确认已核实独立审查"
+                        "提示：点击主按钮会确认已核实独立审查并运行 Cargo check/test 验证（低风险按设置自动合入/推送）。"
                     };
-                    row(
-                        format!(
-                            "待人工决策 · {label} · 允许运行 Cargo 验证（低风险按设置自动合入/推送）"
-                        ),
-                        Some(HitTarget::AcceptDelivery(i.id.clone(), i.version)),
-                    );
-                } else if (!progress.pushed || !progress.error.is_empty()) && !state.delivering {
-                    for push in [false, true] {
-                        row(
-                            if progress.merged && !push {
-                                "重试复测"
-                            } else if push {
-                                "确认合入、复测并推送 origin"
-                            } else {
-                                "确认合入（允许运行 Cargo 验证）"
-                            }
-                            .into(),
-                            Some(HitTarget::Deliver(i.id.clone(), i.version, Some(push))),
-                        )
-                    }
+                    hint_lines = wrap_lines(frame, hint, fonts.ui_small, inner_w);
+                    h += 6.0 + hint_lines.len() as f32 * 17.0;
+                }
+            } else if g == 1 && !i.note.trim().is_empty() {
+                evidence_lines = wrap_lines(frame, &i.note, fonts.ui_small, inner_w);
+                h += 2.0 + evidence_lines.len() as f32 * 17.0;
+            }
+
+            let mut buttons = Vec::new();
+            if ticket.is_some() {
+                let pr = progress.as_ref().unwrap();
+                if !state.delivering && !state.ledger.accepted.contains_key(&i.id) {
+                    let label = if i.from_bot == i.to_bot {
+                        "自审通过并验证"
+                    } else {
+                        "验收并允许验证"
+                    };
+                    buttons.push(ButtonSpec {
+                        label: label.into(),
+                        primary: true,
+                        target: HitTarget::AcceptDelivery(i.id.clone(), i.version),
+                    });
+                } else if (!pr.pushed || !pr.error.is_empty()) && !state.delivering {
+                    buttons.push(ButtonSpec {
+                        label: if pr.merged {
+                            "重试复测"
+                        } else {
+                            "合入并验证"
+                        }
+                        .into(),
+                        primary: false,
+                        target: HitTarget::Deliver(i.id.clone(), i.version, Some(false)),
+                    });
+                    buttons.push(ButtonSpec {
+                        label: if pr.merged {
+                            "推送 origin"
+                        } else {
+                            "合入、复测并推送"
+                        }
+                        .into(),
+                        primary: true,
+                        target: HitTarget::Deliver(i.id.clone(), i.version, Some(true)),
+                    });
+                }
+                if i.worktree.is_some() {
+                    buttons.push(ButtonSpec {
+                        label: "查看变更".into(),
+                        primary: false,
+                        target: HitTarget::DeliveryDiff(i.id.clone()),
+                    });
                 }
             } else if g == 1 {
-                row(i.note.clone(), None);
-                row(
-                    "确认实施".into(),
-                    Some(HitTarget::ApprovePlan(i.id.clone(), i.version)),
-                )
+                buttons.push(ButtonSpec {
+                    label: "确认实施".into(),
+                    primary: true,
+                    target: HitTarget::ApprovePlan(i.id.clone(), i.version),
+                });
             }
+            buttons.push(ButtonSpec {
+                label: "查看详情".into(),
+                primary: false,
+                target: HitTarget::ShowBotItem(i.id.clone()),
+            });
+
+            // Simulate button wrapping height
+            let btn_h = 26.0;
+            let gap = 8.0;
+            let mut bx = 0.0_f32;
+            let mut btn_rows = 1_usize;
+            for b in &buttons {
+                let bw = (frame.measure(Font::ui(fonts.ui_small), &b.label) + 22.0)
+                    .clamp(64.0, inner_w.max(64.0));
+                if bx > 0.0 && bx + bw > inner_w {
+                    bx = 0.0;
+                    btn_rows += 1;
+                }
+                bx += bw + gap;
+            }
+            h += 10.0 + btn_rows as f32 * btn_h + (btn_rows - 1) as f32 * 6.0 + pad;
+
+            let card = Rect::new(body.x, y, body.w, h);
+            let edge = if g <= 1 {
+                p.warning.alpha(0.45)
+            } else {
+                p.border.alpha(0.35)
+            };
+            draw_surface(frame, card, p.group_bg, edge, RADIUS_TAB, body);
+
+            let mut cy = card.y + pad;
+            let cx = card.x + pad;
+
+            // Risk badge on top-right for merge tickets
+            if let Some(t) = ticket.as_ref() {
+                let (label, color) = risk_badge(&t.proof.risk, p);
+                let rw = frame.measure(Font::ui(fonts.ui_small), label) + 14.0;
+                draw_badge(
+                    frame,
+                    fonts,
+                    card.right() - pad - rw,
+                    cy,
+                    20.0,
+                    label,
+                    color,
+                    color.alpha(0.12),
+                    color.alpha(0.45),
+                    body,
+                );
+            }
+            for line in &title_lines {
+                let band = Rect::new(cx, cy, (inner_w - badge_w).max(40.0), 19.0);
+                frame.text(
+                    Font::ui(fonts.ui_small).bold(),
+                    (band.x, fonts.ui_baseline(band, fonts.ui_small)),
+                    line,
+                    p.text,
+                    band.intersect(body),
+                );
+                cy += 19.0;
+            }
+            cy += 4.0;
+
+            if let Some(t) = ticket.as_ref() {
+                for line in &meta_lines {
+                    let band = Rect::new(cx, cy, inner_w, 17.0);
+                    frame.text(
+                        Font::ui(fonts.ui_small),
+                        (band.x, fonts.ui_baseline(band, fonts.ui_small)),
+                        line,
+                        p.text_muted,
+                        band.intersect(body),
+                    );
+                    cy += 17.0;
+                }
+                draw_wrapped_text(
+                    frame,
+                    fonts,
+                    cx,
+                    inner_w,
+                    &mut cy,
+                    &t.repo.display().to_string(),
+                    p.text_dim,
+                    false,
+                    17.0,
+                    body,
+                );
+                if !evidence_lines.is_empty() {
+                    cy += 4.0;
+                    for line in &evidence_lines {
+                        let band = Rect::new(cx, cy, inner_w, 17.0);
+                        frame.text(
+                            Font::ui(fonts.ui_small),
+                            (band.x, fonts.ui_baseline(band, fonts.ui_small)),
+                            line,
+                            p.text_muted,
+                            band.intersect(body),
+                        );
+                        cy += 17.0;
+                    }
+                }
+                cy += 8.0;
+                let pr = progress.as_ref().unwrap();
+                let mut sx = cx;
+                for (ok, yes, no) in [
+                    (pr.merged, "✓ 已合入", "未合入"),
+                    (pr.tested, "✓ 已复测", "未复测"),
+                    (pr.pushed, "✓ 已推送", "未推送"),
+                ] {
+                    let label = if ok { yes } else { no };
+                    let color = if ok { p.accent } else { p.text_dim };
+                    let w = draw_badge(
+                        frame,
+                        fonts,
+                        sx,
+                        cy,
+                        20.0,
+                        label,
+                        color,
+                        if ok {
+                            p.accent.alpha(0.12)
+                        } else {
+                            p.editor_bg
+                        },
+                        if ok {
+                            p.accent.alpha(0.4)
+                        } else {
+                            p.border.alpha(0.28)
+                        },
+                        body,
+                    );
+                    sx += w + 6.0;
+                }
+                cy += 20.0;
+                if !pr.error.trim().is_empty() {
+                    cy += 6.0;
+                    draw_wrapped_text(
+                        frame,
+                        fonts,
+                        cx,
+                        inner_w,
+                        &mut cy,
+                        &pr.error,
+                        p.error,
+                        false,
+                        17.0,
+                        body,
+                    );
+                }
+                if !hint_lines.is_empty() {
+                    cy += 6.0;
+                    for line in &hint_lines {
+                        let band = Rect::new(cx, cy, inner_w, 17.0);
+                        frame.text(
+                            Font::ui(fonts.ui_small),
+                            (band.x, fonts.ui_baseline(band, fonts.ui_small)),
+                            line,
+                            p.text_dim,
+                            band.intersect(body),
+                        );
+                        cy += 17.0;
+                    }
+                }
+            } else if g == 1 && !evidence_lines.is_empty() {
+                cy += 2.0;
+                for line in &evidence_lines {
+                    let band = Rect::new(cx, cy, inner_w, 17.0);
+                    frame.text(
+                        Font::ui(fonts.ui_small),
+                        (band.x, fonts.ui_baseline(band, fonts.ui_small)),
+                        line,
+                        p.text_muted,
+                        band.intersect(body),
+                    );
+                    cy += 17.0;
+                }
+            }
+
+            cy += 10.0;
+            let _ = draw_button_row(frame, p, fonts, state, body, cx, inner_w, cy, buttons, out);
+            y = card.bottom() + 10.0;
         }
+        y += 6.0;
     }
-    row("全局交付设置".into(), None);
-    for (n, label) in [
+
+    // Global delivery settings as toggle buttons
+    let sec = Rect::new(body.x, y, body.w, 22.0);
+    frame.text(
+        Font::ui(fonts.ui_small).bold(),
+        (sec.x + 2.0, fonts.ui_baseline(sec, fonts.ui_small)),
+        "全局交付设置",
+        p.text_muted,
+        body,
+    );
+    y += 26.0;
+    let setting_buttons = [
         "低风险自动合入",
         "自动推送",
         "合入复测",
@@ -566,18 +1005,26 @@ pub(super) fn dashboard(
     ]
     .iter()
     .enumerate()
-    {
-        row(
-            format!(
-                "{}   {label}",
-                if state.ledger.settings.0[n] {
-                    "✓"
-                } else {
-                    "○"
-                }
-            ),
-            Some(HitTarget::DeliverySetting(n)),
-        )
-    }
-    out.main_max_scroll = (y + state.main_scroll - body.bottom()).max(0.);
+    .map(|(n, label)| {
+        let on = state.ledger.settings.0[n];
+        ButtonSpec {
+            label: format!("{} {label}", if on { "✓" } else { "○" }),
+            primary: on,
+            target: HitTarget::DeliverySetting(n),
+        }
+    })
+    .collect();
+    let end_y = draw_button_row(
+        frame,
+        p,
+        fonts,
+        state,
+        body,
+        body.x,
+        body.w,
+        y,
+        setting_buttons,
+        out,
+    );
+    out.main_max_scroll = (end_y + state.main_scroll - body.bottom()).max(0.);
 }
