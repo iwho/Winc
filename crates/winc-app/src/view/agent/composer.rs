@@ -299,6 +299,30 @@ pub(super) fn draw_composer(
     };
     let dock_max_h = ((composer.y - top).max(0.0) - queue_h) * 0.48;
     let task_dock_h = super::plan::draw_task_dock(app, frame, panel, body, dock_bottom, dock_max_h);
+    let show_ade_confirm = project_matches
+        && app.ime.field_preedit.is_empty()
+        && !panel.permissions_open
+        && !panel.client_picker_open
+        && !panel.usage_popover_open
+        && !panel.worktree_open
+        && !panel.workspace_prompt_open()
+        && !panel.history_field_focused()
+        && !panel.elicitation_field_focused()
+        && panel.active_ade_confirm().is_some();
+    let ade_confirm_h = if show_ade_confirm {
+        let confirm_max_h =
+            ((composer.y - top).max(0.0) - queue_h - task_dock_h - STATUS_TOP_GAP).max(0.0);
+        super::overlays::draw_ade_confirm(
+            app,
+            frame,
+            panel,
+            body,
+            dock_bottom - task_dock_h,
+            confirm_max_h,
+        )
+    } else {
+        0.0
+    };
 
     let field = Rect::new(
         composer.x + composer_pad,
@@ -540,7 +564,7 @@ pub(super) fn draw_composer(
     if focused {
         app.ime.cursor = cursor;
     }
-    if task_dock_h == 0.0 || queue_count > 0 {
+    if (task_dock_h == 0.0 && ade_confirm_h == 0.0) || queue_count > 0 {
         frame.rect_clipped_compat(
             Rect::new(body.x, status_top - STATUS_PAD_Y - 1.0, body.w, 1.0),
             p.border.alpha(0.55),
@@ -548,7 +572,7 @@ pub(super) fn draw_composer(
             body,
         );
     }
-    let chat_end = queue.y - task_dock_h - STATUS_TOP_GAP;
+    let chat_end = queue.y - task_dock_h - ade_confirm_h - STATUS_TOP_GAP;
     let area = Rect::new(body.x, top, body.w, (chat_end - top).max(0.0));
     if app.shell.is_none() && (panel.token_summary().is_some() || panel.account_tier.is_some()) {
         frame.rect_clipped_compat(

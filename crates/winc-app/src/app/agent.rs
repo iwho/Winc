@@ -2654,6 +2654,49 @@ impl App {
         }
     }
 
+    fn agent_confirm_reply(&mut self, reply: &str) {
+        if !self.ime.field_preedit.is_empty() || !self.agent_project_matches() {
+            return;
+        }
+        let Some(key) = self.agent.as_ref().and_then(|panel| {
+            if panel.permissions_open
+                || panel.client_picker_open
+                || panel.usage_popover_open
+                || panel.worktree_open
+                || panel.workspace_prompt_open()
+                || panel.history_field_focused()
+                || panel.elicitation_field_focused()
+                || panel.can_stop()
+                || panel.editing_queue()
+                || !panel.field.text().is_empty()
+                || !panel.attachments.is_empty()
+                || !panel.images.is_empty()
+            {
+                return None;
+            }
+            panel.active_ade_confirm()
+        }) else {
+            return;
+        };
+        if let Some(panel) = &mut self.agent {
+            panel.field.set_text(reply);
+            panel.completion = composer::Completion::default();
+        }
+        self.agent_send();
+        if let Some(panel) = &mut self.agent {
+            let sent = panel.conversations.get(&key.session).is_some_and(|session| {
+                session.send_request.is_some() || session.auto_compaction.is_some()
+            });
+            if sent {
+                panel.dismiss_ade_confirm(&key);
+            }
+            if (sent || !panel.workspace_prompt_open()) && panel.field.text() == reply {
+                panel.field.set_text("");
+            }
+        }
+        self.request_redraw();
+    }
+
     fn try_dispatch_agent_slash(&mut self) -> bool {
         let Some(panel) = self.agent.as_ref() else {
             return false;
@@ -3352,6 +3395,8 @@ impl App {
                         session.task_dock_open = !session.task_dock_open;
                     }
                 }
+                Hit::AdeConfirmCancel => self.agent_confirm_reply(ADE_CONFIRM_CANCEL_TEXT),
+                Hit::AdeConfirmAccept => self.agent_confirm_reply(ADE_CONFIRM_ACCEPT_TEXT),
                 Hit::ToggleProcess(index) => {
                     panel.selection = None;
                     if let Some(chat) = panel.transcript()

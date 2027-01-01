@@ -54,6 +54,191 @@ pub(super) struct AutoCompaction {
     queue_index: Option<usize>,
 }
 
+/// ADE Bot 实施确认轻量浮窗的精确匹配问句与按钮发送文案。
+pub(crate) const ADE_CONFIRM_QUESTION: &str = "确认按以上方案实施吗？";
+pub(crate) const ADE_CONFIRM_ACCEPT_TEXT: &str = "确认实施";
+pub(crate) const ADE_CONFIRM_CANCEL_TEXT: &str = "取消实施";
+
+/// 唯一标识一条触发 ADE 实施确认浮窗的助手消息。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct AdeConfirmKey {
+    pub(crate) session: String,
+    pub(crate) turn: String,
+    pub(crate) item: String,
+}
+
+fn fence_marker(line: &str) -> Option<(u8, usize, &str)> {
+    let bytes = line.as_bytes();
+    let indent = bytes.iter().take_while(|&&b| b == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let rest = &line[indent..];
+    let ch = *rest.as_bytes().first()?;
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let len = rest.bytes().take_while(|&b| b == ch).count();
+    if len < 3 {
+        return None;
+    }
+    Some((ch, len, &rest[len..]))
+}
+
+fn is_list_item_prefix(trimmed: &str) -> bool {
+    if let Some(rest) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("+ "))
+    {
+        return !rest.is_empty();
+    }
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0
+        && trimmed[digits..]
+            .strip_prefix(". ")
+            .or_else(|| trimmed[digits..].strip_prefix(") "))
+            .is_some()
+}
+
+/// 判定消息正文末尾是否为独立问句 [`ADE_CONFIRM_QUESTION`]（排除代码块、引用块、
+/// 缩进代码、列表续行、行内代码与句子内嵌引用）。
+pub(crate) fn ends_with_ade_confirm_question(text: &str) -> bool {
+    let mut fence: Option<(u8, usize)> = None;
+    let mut in_blockquote = false;
+    let mut prev_list_item = false;
+    let mut last_matches = false;
+
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            if fence.is_none() {
+                in_blockquote = false;
+                prev_list_item = false;
+            }
+            continue;
+        }
+        if let Some((ch, open_len)) = fence {
+            if let Some((close_ch, close_len, rest)) = fence_marker(raw)
+                && close_ch == ch
+                && close_len >= open_len
+                && rest.trim().is_empty()
+            {
+                fence = None;
+            }
+            last_matches = false;
+            continue;
+        }
+        if let Some((ch, open_len, info)) = fence_marker(raw)
+            && (ch == b'~' || !info.contains('`'))
+        {
+            fence = Some((ch, open_len));
+            in_blockquote = false;
+            prev_list_item = false;
+            last_matches = false;
+            continue;
+        }
+
+        let leading_spaces = raw.bytes().take_while(|&b| b == b' ').count();
+        let tab_indented = raw.starts_with('\t');
+        if !tab_indented && leading_spaces <= 3 && trimmed.starts_with('>') {
+            in_blockquote = true;
+            prev_list_item = false;
+            last_matches = false;
+            continue;
+        }
+        if in_blockquote {
+            last_matches = false;
+            continue;
+        }
+        if tab_indented || leading_spaces >= 4 {
+            last_matches = false;
+            continue;
+        }
+        if prev_list_item && leading_spaces > 0 {
+            last_matches = false;
+            continue;
+        }
+
+        let is_list = is_list_item_prefix(trimmed);
+        last_matches = !is_list && trimmed == ADE_CONFIRM_QUESTION;
+        prev_list_item = is_list;
+    }
+
+    last_matches
+}
+
+impl Panel {
+    fn ade_confirm_candidate(&self) -> Option<AdeConfirmKey> {
+        let bot_id = self.owner_bot_id.as_deref()?;
+        if self.tab != Tab::Chat
+            || self.connection != Connection::Ready
+            || !self.catalog_ready()
+            || self.opening.is_some()
+            || self.workspace_prompt_open()
+            || self.approval().is_some()
+            || self.elicitation().is_some()
+            || self.editing_queue()
+            || self.in_follow_up()
+            || (self.plan_only && !self.plan_mode())
+        {
+            return None;
+        }
+        let session = self.current()?;
+        if session.bot_id.as_deref() != Some(bot_id)
+            || !session.loaded
+            || session.running.is_some()
+            || session.send_request.is_some()
+            || session.stop_request.is_some()
+            || session.compact_request.is_some()
+            || session.auto_compaction.is_some()
+            || session.pending_restore.send_after_restore
+            || session.status != Some(TurnStatus::Completed)
+            || session.transcript.has_stream_pending()
+        {
+            return None;
+        }
+        let card = session.transcript.cards.back()?;
+        if card.item.kind != ItemKind::Message
+            || !card.done
+            || !card.turn_finished
+            || session.finished.as_ref() != Some(&card.turn)
+            || !ends_with_ade_confirm_question(&card.item.text)
+        {
+            return None;
+        }
+        let key = AdeConfirmKey {
+            session: session.session.id.clone(),
+            turn: card.turn.turn.clone(),
+            item: card.item.id.clone(),
+        };
+        (!session.dismissed_ade_confirms.contains(&key)).then_some(key)
+    }
+
+    /// 返回当前应展示的 ADE Bot 实施确认浮窗键（输入草稿非空时绝不展示）。
+    pub(crate) fn active_ade_confirm(&self) -> Option<AdeConfirmKey> {
+        if !self.field.text().is_empty()
+            || !self.attachments.is_empty()
+            || !self.images.is_empty()
+        {
+            return None;
+        }
+        self.ade_confirm_candidate()
+    }
+
+    pub(crate) fn dismiss_ade_confirm(&mut self, key: &AdeConfirmKey) {
+        if let Some(session) = self.conversations.get_mut(&key.session) {
+            session.dismissed_ade_confirms.insert(key.clone());
+        }
+    }
+
+    pub(crate) fn dismiss_current_ade_confirm(&mut self) {
+        if let Some(key) = self.ade_confirm_candidate() {
+            self.dismiss_ade_confirm(&key);
+        }
+    }
+}
+
 /// 强制断开后等待重连与会话恢复完成后再处理的重试上下文。
 pub(crate) struct PendingRetry {
     /// 需要重试或回填到输入框的用户消息。
@@ -155,6 +340,8 @@ pub(crate) struct Conversation {
     pub(crate) dispatch_id: Option<String>,
     /// 输入框上方常驻任务进度卡片是否展开。
     pub(crate) task_dock_open: bool,
+    /// 当前会话中已处理或因手动输入而收起的 ADE 实施确认浮窗。
+    pub(crate) dismissed_ade_confirms: std::collections::HashSet<AdeConfirmKey>,
 }
 
 impl Conversation {
@@ -241,6 +428,7 @@ impl Conversation {
             system_prompt: None,
             system_prompt_sent: false,
             task_dock_open: true,
+            dismissed_ade_confirms: std::collections::HashSet::new(),
         }
     }
 
@@ -590,6 +778,10 @@ pub(crate) enum Hit {
     ToggleProcess(usize),
     /// 展开或收起输入框上方的任务进度卡片。
     ToggleTaskDock,
+    /// 点击 ADE Bot 实施确认浮窗中的「取消」。
+    AdeConfirmCancel,
+    /// 点击 ADE Bot 实施确认浮窗中的「确认实施」。
+    AdeConfirmAccept,
     DragTableScrollbar([usize; 3], f32),
     Decide(u64, ApprovalDecision),
     Detach(usize),
