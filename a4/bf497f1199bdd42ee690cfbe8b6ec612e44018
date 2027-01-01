@@ -1,0 +1,16 @@
+.github/workflows/pull-request-checks.yml
+  h_3731d806487ea6 5-8,87-89,92,106-108,111
+docs/architecture/krabo-workflow.md
+  h_3731d806487ea6 48-50
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "a4bf497f1199bdd42ee690cfbe8b6ec612e44018",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
