@@ -2187,8 +2187,11 @@ impl Engine {
         else {
             return false;
         };
-        resolve_dispatch_permissions(backend, dispatch.permissions.as_deref())
-            .is_ok_and(|perms| perms.skip_permissions)
+        // 旧记录未持久化 permissions（None）时保持普通连接，不在恢复时自动提权。
+        let Some(raw) = dispatch.permissions.as_deref() else {
+            return false;
+        };
+        resolve_dispatch_permissions(backend, Some(raw)).is_ok_and(|perms| perms.skip_permissions)
     }
 
     fn connect_provider(
@@ -6691,6 +6694,175 @@ mod tests {
         assert_eq!(retry_rec.permissions.as_deref(), Some("skip"));
 
         rt2.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_dispatch_without_permissions_resume_does_not_escalate() {
+        let dir = temp_dispatch_dir("perm-legacy-resume");
+        let repo_agy = dir.join("repo-agy");
+        let wt_legacy_resume = dir.join("wt-legacy-resume");
+        let wt_legacy_full = dir.join("wt-legacy-full");
+        let wt_skip_resume = dir.join("wt-skip-resume");
+        for path in [
+            &repo_agy,
+            &wt_legacy_resume,
+            &wt_legacy_full,
+            &wt_skip_resume,
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let state_path = dir.join("ade-state.json");
+        seed_project_defaults(
+            &state_path,
+            &[(&repo_agy, "repo-agy", Backend::Antigravity)],
+        );
+
+        let now = now_secs();
+        let mut persisted = crate::store::load_state(&state_path).expect("load state");
+        for (did, sid, pid, branch, wt, perms) in [
+            (
+                "dispatch-legacy-resume",
+                "session-legacy-resume",
+                "p-legacy-resume",
+                "feat/legacy-resume",
+                &wt_legacy_resume,
+                None,
+            ),
+            (
+                "dispatch-legacy-full",
+                "session-legacy-full",
+                "p-legacy-full",
+                "feat/legacy-full",
+                &wt_legacy_full,
+                None,
+            ),
+            (
+                "dispatch-skip-resume",
+                "session-skip-resume",
+                "p-skip-resume",
+                "feat/skip-resume",
+                &wt_skip_resume,
+                Some("skip".to_owned()),
+            ),
+        ] {
+            persisted.dispatches.push(DispatchRecord {
+                id: did.to_owned(),
+                repo: repo_agy.clone(),
+                branch: branch.to_owned(),
+                base_ref: None,
+                worktree: wt.clone(),
+                backend: Backend::Antigravity,
+                brief: branch.to_owned(),
+                from_bot: Some("bot-1".to_owned()),
+                model: None,
+                effort: None,
+                permissions: perms,
+                fallback_backends: Vec::new(),
+                session_id: sid.to_owned(),
+                status: DispatchStatus::Failed,
+                summary: None,
+                error_code: None,
+                retry_at: None,
+                requested_backend: None,
+                fallback_reason: None,
+                created_at: now,
+                updated_at: now,
+            });
+            persisted.sessions.push(SessionRecord {
+                id: sid.to_owned(),
+                backend: Backend::Antigravity,
+                provider_session_id: Some(pid.to_owned()),
+                project_root: repo_agy.clone(),
+                worktree_path: wt.clone(),
+                title: branch.to_owned(),
+                status: SessionStatus::Idle,
+                active_turn: None,
+                last_turn_status: None,
+                last_error: None,
+                pending_approvals: Vec::new(),
+                pending_elicitations: Vec::new(),
+                updated_at: now,
+            });
+        }
+        crate::store::save_state(&state_path, &persisted).expect("save state");
+        let saved_json = std::fs::read_to_string(&state_path).expect("read state json");
+        assert!(saved_json.contains("\"permissions\": \"skip\""));
+        assert!(!saved_json.contains("\"permissions\": null"));
+
+        let factory = PermissionRecordingFactory::new();
+        let mut rt = InProcessTransport::start(
+            RuntimeConfig {
+                state_path: Some(state_path),
+                host_managed_dispatch: false,
+            },
+            Arc::new(factory.clone()),
+            || {},
+        );
+
+        // Plain ResumeSession on legacy None record must NOT escalate to skip_permissions.
+        rt.send(RuntimeCommand::ResumeSession {
+            session_id: "session-legacy-resume".to_owned(),
+        })
+        .unwrap();
+        // Idle FullAccess SendPrompt on legacy None record must NOT escalate to skip_permissions.
+        rt.send(RuntimeCommand::SendPrompt {
+            session_id: "session-legacy-full".to_owned(),
+            text: "legacy-full-followup".to_owned(),
+            model: None,
+            effort: None,
+            permissions: PermissionMode::FullAccess,
+            plan_mode: false,
+        })
+        .unwrap();
+        // Persisted explicit "skip" dispatch resumes with skip_permissions = true.
+        rt.send(RuntimeCommand::ResumeSession {
+            session_id: "session-skip-resume".to_owned(),
+        })
+        .unwrap();
+        // Auto-retry (new DispatchTask with omitted permissions) still uses Antigravity default ("skip").
+        rt.send(RuntimeCommand::DispatchTask(dispatch_request(
+            &repo_agy,
+            "feat/legacy-resume",
+            Backend::Antigravity,
+            &wt_legacy_resume,
+            "legacy-resume-retry",
+            None,
+        )))
+        .unwrap();
+
+        wait_until(|| {
+            factory.connects.lock().unwrap().len() == 4
+                && factory.sends.lock().unwrap().len() == 2
+                && rt
+                    .snapshot()
+                    .dispatches
+                    .iter()
+                    .any(|d| d.id != "dispatch-legacy-resume" && d.branch == "feat/legacy-resume")
+        });
+
+        let connects = factory.connects.lock().unwrap().clone();
+        let connects_for = |wt: &PathBuf| -> Vec<bool> {
+            connects
+                .iter()
+                .filter(|(b, p, _)| *b == Backend::Antigravity && p == wt)
+                .map(|(_, _, skip)| *skip)
+                .collect()
+        };
+        assert_eq!(connects_for(&wt_legacy_resume), vec![false, true]);
+        assert_eq!(connects_for(&wt_legacy_full), vec![false]);
+        assert_eq!(connects_for(&wt_skip_resume), vec![true]);
+
+        let retry_rec = rt
+            .snapshot()
+            .dispatches
+            .iter()
+            .find(|d| d.id != "dispatch-legacy-resume" && d.branch == "feat/legacy-resume")
+            .unwrap()
+            .clone();
+        assert_eq!(retry_rec.permissions.as_deref(), Some("skip"));
+
+        rt.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
