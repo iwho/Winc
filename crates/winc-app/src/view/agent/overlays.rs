@@ -515,3 +515,124 @@ pub(super) fn draw_worktrees(
         panel.hits.push((row, Hit::CreateWorktree));
     }
 }
+
+/// 在输入框（及任务进度卡片）上方绘制非模态、不遮挡聊天区的 ADE Bot 实施确认浮窗。
+/// 返回占用的垂直高度（含底部间距）。
+pub(super) fn draw_ade_confirm(
+    app: &App,
+    frame: &mut Frame<'_>,
+    panel: &mut Panel,
+    body: Rect,
+    bottom_y: f32,
+    max_h: f32,
+) -> f32 {
+    const PAD_X: f32 = 12.0;
+    const PAD_Y: f32 = 6.0;
+    const GAP_BOTTOM: f32 = 6.0;
+    const INLINE_GAP: f32 = 12.0;
+    const STACK_GAP: f32 = 6.0;
+    const LINE_H: f32 = 18.0;
+
+    let inner_w = (body.w - PAD_X * 2.0).max(0.0);
+    if inner_w <= 0.0 || max_h < BUTTON_SMALL + PAD_Y * 2.0 + GAP_BOTTOM {
+        return 0.0;
+    }
+
+    let prompt = crate::app::agent::ADE_CONFIRM_QUESTION;
+    let cancel_label = "取消";
+    let accept_label = crate::app::agent::ADE_CONFIRM_ACCEPT_TEXT;
+    let prompt_w = frame.measure_compat(AgentFont::Ui, app.fonts.ui_small, prompt);
+    let cancel_w = button_width(app, frame, cancel_label);
+    let accept_w = button_width(app, frame, accept_label);
+    let buttons_w = cancel_w + BUTTON_GAP + accept_w;
+
+    let inline = inner_w >= prompt_w + INLINE_GAP + buttons_w;
+    let (card_h, lines) = if inline {
+        (BUTTON_SMALL + PAD_Y * 2.0, Vec::new())
+    } else {
+        let lines = wrap_text(prompt, inner_w.max(4.0), |text| {
+            frame.measure_compat(AgentFont::Ui, app.fonts.ui_small, text)
+        });
+        let visible_lines = lines.len().clamp(1, 2);
+        let h = PAD_Y + visible_lines as f32 * LINE_H + STACK_GAP + BUTTON_SMALL + PAD_Y;
+        (h, lines.into_iter().take(visible_lines).collect())
+    };
+    if max_h < card_h + GAP_BOTTOM {
+        return 0.0;
+    }
+
+    let card = Rect::new(body.x, bottom_y - GAP_BOTTOM - card_h, body.w, card_h);
+    let p = &*app.palette;
+    surface(
+        frame,
+        card,
+        p.popup_bg,
+        p.accent.alpha(0.45),
+        RADIUS_TAB,
+        body,
+    );
+
+    let btn_y = card.bottom() - PAD_Y - BUTTON_SMALL;
+    let (draw_accept_w, draw_cancel_w) = if buttons_w <= inner_w {
+        (accept_w, cancel_w)
+    } else {
+        let avail = (inner_w - BUTTON_GAP).max(0.0);
+        let scale = if buttons_w > 0.0 {
+            avail / buttons_w
+        } else {
+            0.0
+        };
+        let cw = (cancel_w * scale).floor();
+        let aw = (avail - cw).max(0.0);
+        (aw, cw)
+    };
+    let accept_rect = Rect::new(
+        card.right() - PAD_X - draw_accept_w,
+        btn_y,
+        draw_accept_w,
+        BUTTON_SMALL,
+    );
+    let cancel_rect = Rect::new(
+        accept_rect.x - BUTTON_GAP - draw_cancel_w,
+        btn_y,
+        draw_cancel_w,
+        BUTTON_SMALL,
+    );
+
+    if inline {
+        let text_room = (cancel_rect.x - INLINE_GAP - (card.x + PAD_X)).max(0.0);
+        let label = ellipsize(frame, prompt, app.fonts.ui_small, text_room);
+        let text_rect = Rect::new(card.x + PAD_X, btn_y, text_room, BUTTON_SMALL);
+        ui_text_small(frame, app, text_rect.x, text_rect, &label, p.text, text_rect);
+    } else {
+        let mut line_y = card.y + PAD_Y;
+        for line in &lines {
+            let row = Rect::new(card.x + PAD_X, line_y, inner_w, LINE_H);
+            let label = ellipsize(frame, line, app.fonts.ui_small, inner_w);
+            ui_text_small(frame, app, row.x, row, &label, p.text, row);
+            line_y += LINE_H;
+        }
+    }
+
+    let mut actions = Actions {
+        app,
+        frame,
+        hits: &mut panel.hits,
+    };
+    actions.button(
+        cancel_rect,
+        cancel_label,
+        Hit::AdeConfirmCancel,
+        false,
+        true,
+    );
+    actions.button(
+        accept_rect,
+        accept_label,
+        Hit::AdeConfirmAccept,
+        true,
+        true,
+    );
+
+    card_h + GAP_BOTTOM
+}

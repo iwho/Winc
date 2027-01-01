@@ -124,6 +124,7 @@ impl App {
             return;
         }
         panel.selection = None;
+        panel.dismiss_current_ade_confirm();
         panel.completion = Completion::default();
         if let Some(prefix) = slash_start(panel.field.text()) {
             let ready = panel.connection == Connection::Ready;
