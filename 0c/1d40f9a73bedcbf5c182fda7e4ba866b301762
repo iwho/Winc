@@ -1,0 +1,26 @@
+crates/winc-app/src/app/agent.rs
+  h_3731d806487ea6 148,189-296,317,552,613-619,650-654,681,868,942-944,990,1075-1078,1236-1237,1245-1301,1310-1326,1418,1465-1485,1504-1506,1513,1520-1546,1548-1577,1579-1595,1618-1623,1734-1736,1744-1746,1813,1916-1917,1927-1930,2033,2038,2314-2322,2340,3551-3555,3602,3632,3803-3804,3810
+crates/winc-app/src/app/agent/events.rs
+  h_3731d806487ea6 38,79,89
+crates/winc-app/src/app/agent/events/connection.rs
+  h_3731d806487ea6 50-53,63-69
+crates/winc-app/src/app/agent/events/session.rs
+  h_3731d806487ea6 77-98,354
+crates/winc-app/src/app/agent/panel.rs
+  h_3731d806487ea6 750-752,783-784,794-795,883,899,909,965-974,1037-1052,1054-1059,1123-1125,1187-1214,1216,1219-1223,1239-1280,1285-1289,1301-1316,1318-1323,1325-1327,2586-2682,2689,2756,2761
+crates/winc-app/src/app/agent/panes.rs
+  h_3731d806487ea6 117
+crates/winc-app/src/app/agent/tests/provider.rs
+  h_3731d806487ea6 2965-3741
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "0c1d40f9a73bedcbf5c182fda7e4ba866b301762",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
