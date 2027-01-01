@@ -1,0 +1,19 @@
+crates/winc-ade-app/src/lib.rs
+  s_39abf093bf9bbc::t_44d92d40535b93 1935,2090-2096,2124,2131,2135-2138,2931,5819-5820,5876-5880,5882,7964-8010,8861,8873-8885,8900,8925,9042,9072
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "6ccbde3c8cab3fbeef2caa7a0f1d9452c81b7bfa",
+  "prompts": {},
+  "sessions": {
+    "s_39abf093bf9bbc": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2cef3-c305-7690-9ee7-b1f4fe810c94",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
