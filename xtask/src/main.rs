@@ -6,6 +6,12 @@
 //! cargo xtask app [--target 目标] [--no-build]
 //!                              构建 release，组成临时签名的 macOS 应用 winc.app；目标是
 //!                              aarch64-apple-darwin 或 x86_64-apple-darwin，默认本机的架构
+//! cargo xtask krabo-app [--target 目标] [--no-build]
+//!                              复用 release 构建，组成独立签名的试用包 bundle-krabo/Krabo.app
+//! cargo xtask krabo-dmg [--app 路径] [--output 路径]
+//!                              把试用包 Krabo.app 打成独立 dmg（不覆盖正式 winc.app）
+//! cargo xtask krabo-icon 输出路径
+//!                              从 Krabo 矢量源生成全尺寸 macOS .icns
 //! cargo xtask sparkle          取得固定版本的 Sparkle，输出 Sparkle 的工具目录（发布更新用）
 //! cargo xtask linux-appcast 目录 地址 AppImage…
 //!                              生成签名的 Linux 版 appcast（发布更新用）
@@ -62,6 +68,21 @@ fn main() -> ExitCode {
                 println!("{}（{version}）", app.display());
                 true
             }),
+        Some("krabo-app") => app_options(&args[1..])
+            .and_then(|(target, prebuilt)| dmg::krabo_app(target, prebuilt))
+            .map(|(app, version)| {
+                println!("{}（{version}）", app.display());
+                true
+            }),
+        Some("krabo-dmg") => dmg_options(&args[1..])
+            .and_then(|(app, output)| dmg::krabo_dmg(app, output))
+            .map(|_| true),
+        Some("krabo-icon") if args.len() == 2 => {
+            dmg::krabo_icon(Path::new(&args[1])).map(|_| {
+                println!("{}", args[1]);
+                true
+            })
+        }
         Some("sparkle") => sparkle::unpacked().map(|dir| {
             println!("{}", dir.join("bin").display());
             true
@@ -96,7 +117,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "用法：cargo xtask samples | bench [次数] | app [--target 目标] [--no-build] | icons 目录 | server [目标…] | sparkle | linux-appcast 目录 地址 AppImage… | windows-appcast 目录 地址 安装包… | dmg [--app 路径] [--output 路径] | test [--all] [--base 提交] [-- 参数] | tidy | vim-fixtures [--check] [--full] [--vim 路径] | syntax [--check] [--bless] [--report] | locate 查询 [--area 区域] | docs --check | boundary --scope agent [--base 提交]"
+                "用法：cargo xtask samples | bench [次数] | app [--target 目标] [--no-build] | krabo-app [--target 目标] [--no-build] | krabo-dmg [--app 路径] [--output 路径] | krabo-icon 输出路径 | icons 目录 | server [目标…] | sparkle | linux-appcast 目录 地址 AppImage… | windows-appcast 目录 地址 安装包… | dmg [--app 路径] [--output 路径] | test [--all] [--base 提交] [-- 参数] | tidy | vim-fixtures [--check] [--full] [--vim 路径] | syntax [--check] [--bless] [--report] | locate 查询 [--area 区域] | docs --check | boundary --scope agent [--base 提交]"
             );
             return ExitCode::from(2);
         }
