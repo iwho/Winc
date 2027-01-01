@@ -1,4 +1,4 @@
-//! Shareable schedule definitions and UTC scheduling, without local execution state.
+//! Machine-local schedule definitions and UTC scheduling, kept separate from execution state and excluded from Bot Git sync.
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -19,7 +19,7 @@ pub enum MissedRunPolicy {
     RunOnce,
 }
 
-/// Shareable definition stored as an element of the `schedules.json` array.
+/// Machine-local definition stored as an element of the `schedules.json` array (not synced across devices).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduleRecord {
     /// Stable identifier within the Bot.
