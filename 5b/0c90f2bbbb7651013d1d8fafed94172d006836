@@ -1,0 +1,33 @@
+crates/winc-ade/Cargo.toml
+  s_6554e5ce02c081::t_da8dfe3a2e05a7 3-4,12-19
+crates/winc-ade/build.rs
+  s_6554e5ce02c081::t_aa79ba709da713 1,28
+crates/winc-ade/src/bin/winc-ade.rs
+  s_6554e5ce02c081::t_1346adf8b05c7d 1-11
+crates/winc-ade/src/entry.rs
+  s_6554e5ce02c081::t_7fd579b1a3020b 1-106
+crates/winc-ade/src/main.rs
+  s_6554e5ce02c081::t_3d360972a5233f 1,3,6,9
+release/macos/package.sh
+  s_6554e5ce02c081::t_85e72f619c1ba2 66,105
+xtask/src/dmg.rs
+  s_6554e5ce02c081::t_883c76e6ccd91a 1,25-26,28-34,43-45,53,61,63-64,67,69,71,73,77,82-83,92,100-122,128-129,138,146-159,169,173-174,241,383-394,402,415-421,497,1597-1661,1718-1741
+xtask/src/main.rs
+  s_6554e5ce02c081::t_f413fa9643832d 7-12,16,24-26,28-29,78-83,108-110,136,209-210,225
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "5b0c90f2bbbb7651013d1d8fafed94172d006836",
+  "prompts": {},
+  "sessions": {
+    "s_6554e5ce02c081": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2cef2-715f-72f2-8e13-825c53c10b4b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
