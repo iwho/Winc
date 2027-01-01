@@ -2103,21 +2103,14 @@ impl WincAdeShell {
                 if did_change {
                     changed.push(repo.clone());
                 }
-                for path in added {
-                    if self.nav_tree_prefs.worktree_expanded(&path) == Some(true)
-                        && !self
-                            .expanded_worktrees
-                            .iter()
-                            .any(|p| draw::same_path(p, &path))
-                    {
-                        self.expanded_worktrees.insert(path);
-                    }
-                }
+                apply_refreshed_worktree_expansion(
+                    &mut self.expanded_worktrees,
+                    &mut self.auto_expanded_running,
+                    &self.nav_tree_prefs,
+                    &removed,
+                    &added,
+                );
                 for path in removed {
-                    self.expanded_worktrees
-                        .retain(|p| !draw::same_path(p, &path));
-                    self.auto_expanded_running
-                        .retain(|p| !draw::same_path(p, &path));
                     if self
                         .wt_client_picker
                         .as_ref()
@@ -5831,7 +5824,9 @@ fn reconcile_refreshed_worktrees(
     current_wts: &[WorktreeRecord],
     sessions: &[SessionRecord],
 ) -> (bool, BTreeSet<PathBuf>, BTreeSet<PathBuf>) {
-    let registered = |path: &PathBuf| path == repo || current_wts.iter().any(|wt| wt.path == *path);
+    let registered = |path: &PathBuf| {
+        draw::same_path(path, repo) || current_wts.iter().any(|wt| draw::same_path(&wt.path, path))
+    };
     let mut removed = BTreeSet::new();
     let mut added = BTreeSet::new();
     if let Some(old) = prev_wts {
@@ -5845,7 +5840,9 @@ fn reconcile_refreshed_worktrees(
     if !visible_worktrees.contains_key(repo) {
         let mut list = vec![repo.clone()];
         for s in sessions {
-            if &s.project_root == repo && !list.iter().any(|p| p == &s.worktree_path) {
+            if draw::same_path(&s.project_root, repo)
+                && !list.iter().any(|p| draw::same_path(p, &s.worktree_path))
+            {
                 list.push(s.worktree_path.clone());
             }
         }
@@ -5866,10 +5863,10 @@ fn reconcile_refreshed_worktrees(
         }
         if let Some(old) = prev_wts {
             for wt in current_wts {
-                let is_new = !old.iter().any(|prev| prev.path == wt.path);
+                let is_new = !old.iter().any(|prev| draw::same_path(&prev.path, &wt.path));
                 if is_new {
                     added.insert(wt.path.clone());
-                    if !entry.iter().any(|p| p == &wt.path) {
+                    if !entry.iter().any(|p| draw::same_path(p, &wt.path)) {
                         entry.push(wt.path.clone());
                         changed = true;
                     }
@@ -5878,6 +5875,26 @@ fn reconcile_refreshed_worktrees(
         }
     }
     (changed, removed, added)
+}
+
+fn apply_refreshed_worktree_expansion(
+    expanded_worktrees: &mut BTreeSet<PathBuf>,
+    auto_expanded_running: &mut BTreeSet<PathBuf>,
+    nav_tree_prefs: &nav_tree_prefs::NavTreePrefs,
+    removed: &BTreeSet<PathBuf>,
+    added: &BTreeSet<PathBuf>,
+) {
+    for path in removed {
+        expanded_worktrees.retain(|p| !draw::same_path(p, path));
+        auto_expanded_running.retain(|p| !draw::same_path(p, path));
+    }
+    for path in added {
+        if nav_tree_prefs.worktree_expanded(path) == Some(true)
+            && !expanded_worktrees.iter().any(|p| draw::same_path(p, path))
+        {
+            expanded_worktrees.insert(path.clone());
+        }
+    }
 }
 
 fn poll_host_dispatches_on(
@@ -7852,6 +7869,124 @@ mod tests {
     }
 
     #[test]
+    fn refreshed_worktrees_treat_equivalent_windows_paths_as_same() {
+        let repo = PathBuf::from(r"C:\work\repo");
+        let wt_old = PathBuf::from(r"C:\work\repo-wt");
+        let wt_rewritten = PathBuf::from("c:/Work/REPO-WT/");
+        let wt_new = PathBuf::from(r"C:\work\repo-new");
+        let mut visible = BTreeMap::from([(repo.clone(), vec![repo.clone(), wt_old.clone()])]);
+        let mut expanded = BTreeSet::from([wt_old.clone()]);
+        let mut auto_expanded = BTreeSet::from([wt_old.clone()]);
+        let mut prefs = nav_tree_prefs::NavTreePrefs::default();
+        prefs.set_worktree_expanded(&wt_old, true);
+        prefs.set_worktree_expanded(&wt_new, true);
+
+        let prev = vec![
+            test_wt(r"C:\work\repo", "main"),
+            test_wt(r"C:\work\repo-wt", "feat/case"),
+        ];
+        // 仅等价路径换写（大小写、斜杠、尾部斜杠）时不得视为移除或新增，也不得丢展开态。
+        let curr_only_rewrite = vec![
+            test_wt("c:/WORK/repo/", "main"),
+            test_wt("c:/Work/REPO-WT/", "feat/case"),
+        ];
+        let (changed, removed, added) = reconcile_refreshed_worktrees(
+            &mut visible,
+            &repo,
+            Some(&prev),
+            &curr_only_rewrite,
+            &[],
+        );
+        assert!(!changed);
+        assert!(removed.is_empty());
+        assert!(added.is_empty());
+        assert_eq!(visible[&repo], vec![repo.clone(), wt_old.clone()]);
+        apply_refreshed_worktree_expansion(
+            &mut expanded,
+            &mut auto_expanded,
+            &prefs,
+            &removed,
+            &added,
+        );
+        assert!(expanded.iter().any(|p| draw::same_path(p, &wt_rewritten)));
+        assert!(
+            auto_expanded
+                .iter()
+                .any(|p| draw::same_path(p, &wt_rewritten))
+        );
+
+        // 同一轮刷新中既有等价路径换写，又有真正新增工作树：不重复追加旧项，正常恢复新项偏好。
+        let curr_with_new = vec![
+            test_wt("c:/WORK/repo/", "main"),
+            test_wt("c:/Work/REPO-WT/", "feat/case"),
+            test_wt(r"C:\work\repo-new", "feat/new"),
+        ];
+        let (changed, removed, added) =
+            reconcile_refreshed_worktrees(&mut visible, &repo, Some(&prev), &curr_with_new, &[]);
+        assert!(changed);
+        assert!(removed.is_empty());
+        assert_eq!(added, BTreeSet::from([wt_new.clone()]));
+        assert_eq!(
+            visible[&repo],
+            vec![repo, wt_old.clone(), wt_new.clone()]
+        );
+        apply_refreshed_worktree_expansion(
+            &mut expanded,
+            &mut auto_expanded,
+            &prefs,
+            &removed,
+            &added,
+        );
+        assert!(expanded.iter().any(|p| draw::same_path(p, &wt_rewritten)));
+        assert!(expanded.iter().any(|p| draw::same_path(p, &wt_new)));
+        assert!(
+            auto_expanded
+                .iter()
+                .any(|p| draw::same_path(p, &wt_rewritten))
+        );
+    }
+
+    #[test]
+    fn apply_refreshed_worktree_expansion_cleans_removed_before_restoring_added() {
+        let wt_saved_open = PathBuf::from(r"C:\work\wt-open");
+        let wt_saved_open_alt = PathBuf::from("c:/Work/WT-OPEN/");
+        let wt_saved_closed = PathBuf::from(r"C:\work\wt-closed");
+        let wt_saved_closed_alt = PathBuf::from("c:/Work/WT-CLOSED/");
+
+        let mut prefs = nav_tree_prefs::NavTreePrefs::default();
+        prefs.set_worktree_expanded(&wt_saved_open, true);
+        prefs.set_worktree_expanded(&wt_saved_closed, false);
+
+        let mut expanded = BTreeSet::from([wt_saved_open.clone(), wt_saved_closed.clone()]);
+        let mut auto_expanded = BTreeSet::from([wt_saved_open.clone()]);
+        let removed = BTreeSet::from([wt_saved_open.clone(), wt_saved_closed]);
+        let added = BTreeSet::from([wt_saved_open_alt.clone(), wt_saved_closed_alt.clone()]);
+
+        apply_refreshed_worktree_expansion(
+            &mut expanded,
+            &mut auto_expanded,
+            &prefs,
+            &removed,
+            &added,
+        );
+        assert!(
+            expanded
+                .iter()
+                .any(|p| draw::same_path(p, &wt_saved_open_alt))
+        );
+        assert!(
+            !expanded
+                .iter()
+                .any(|p| draw::same_path(p, &wt_saved_closed_alt))
+        );
+        assert!(
+            !auto_expanded
+                .iter()
+                .any(|p| draw::same_path(p, &wt_saved_open))
+        );
+    }
+
+    #[test]
     fn snapshot_sync_appends_runtime_added_worktrees_without_unhiding_old() {
         let repo = PathBuf::from("/repo");
         let hidden_locally = PathBuf::from("/repo-hidden");
@@ -8101,6 +8236,32 @@ mod tests {
         }
     }
 
+    fn make_test_project(
+        root: &Path,
+        name: &str,
+        last_opened_at: u32,
+    ) -> winc_ade_runtime::ProjectRecord {
+        let json = winc_config::Json::object([(
+            "projects",
+            winc_config::Json::Array(vec![winc_config::Json::object([
+                (
+                    "root",
+                    winc_config::Json::String(root.to_string_lossy().into_owned()),
+                ),
+                ("name", winc_config::Json::String(name.to_owned())),
+                (
+                    "lastOpenedAt",
+                    winc_config::Json::Number(f64::from(last_opened_at)),
+                ),
+            ])]),
+        )]);
+        winc_ade_runtime::store::decode_state(&json)
+            .expect("decode test project")
+            .projects
+            .pop()
+            .expect("decoded project record")
+    }
+
     #[test]
     fn u1_mixed_tree_toggles_survive_refresh_and_restart() {
         let base = std::env::temp_dir().join(format!(
@@ -8127,18 +8288,8 @@ mod tests {
             snapshot.ui.bots_repo_url = Some("https://example.com/bots.git".into());
             snapshot.ui.bots_auto_sync = false;
             snapshot.projects = vec![
-                winc_ade_runtime::ProjectRecord {
-                    root: repo_a.clone(),
-                    name: "repo-a".into(),
-                    color: None,
-                    last_opened_at: 1,
-                },
-                winc_ade_runtime::ProjectRecord {
-                    root: repo_b.clone(),
-                    name: "repo-b".into(),
-                    color: None,
-                    last_opened_at: 2,
-                },
+                make_test_project(&repo_a, "repo-a", 1),
+                make_test_project(&repo_b, "repo-b", 2),
             ];
             snapshot.worktrees.insert(
                 repo_a.clone(),
@@ -8344,12 +8495,7 @@ mod tests {
         snapshot.ui.bots_root = Some(bots_root.clone());
         snapshot.ui.bots_repo_url = Some("https://example.com/bots.git".into());
         snapshot.ui.bots_auto_sync = false;
-        snapshot.projects = vec![winc_ade_runtime::ProjectRecord {
-            root: repo_old.clone(),
-            name: "repo-old".into(),
-            color: None,
-            last_opened_at: 1,
-        }];
+        snapshot.projects = vec![make_test_project(&repo_old, "repo-old", 1)];
         snapshot.bots = vec![make_test_bot("bot-old", "Old Bot")];
 
         // 1) 无记录文件时，全部沿用默认状态。
@@ -8371,12 +8517,9 @@ mod tests {
         hit_action(&mut shell, HitTarget::ToggleWorktreeSessions(wt_old.clone()));
 
         // 2) 重启并加入新增项目、新增 Bot、新增 worktree：旧项保留偏好，新增项沿用默认。
-        snapshot.projects.push(winc_ade_runtime::ProjectRecord {
-            root: repo_new.clone(),
-            name: "repo-new".into(),
-            color: None,
-            last_opened_at: 2,
-        });
+        snapshot
+            .projects
+            .push(make_test_project(&repo_new, "repo-new", 2));
         snapshot.bots.push(make_test_bot("bot-new", "New Bot"));
         let restarted = WincAdeShell::with_runtime_snapshot_with_prefs(
             AppWake::Noop,
@@ -8644,12 +8787,7 @@ mod tests {
         snapshot.ui.bots_root = Some(bots_root);
         snapshot.ui.bots_repo_url = Some("https://example.com/bots.git".into());
         snapshot.ui.bots_auto_sync = false;
-        snapshot.projects = vec![winc_ade_runtime::ProjectRecord {
-            root: repo.clone(),
-            name: "repo".into(),
-            color: None,
-            last_opened_at: 1,
-        }];
+        snapshot.projects = vec![make_test_project(&repo, "repo", 1)];
         let mut shell = WincAdeShell::with_runtime_snapshot_with_prefs(
             AppWake::Noop,
             runtime,
