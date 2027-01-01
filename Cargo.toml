@@ -23,6 +23,7 @@ winc-search = { path = "crates/winc-search" }
 winc-lsp = { path = "crates/winc-lsp" }
 winc-editor = { path = "crates/winc-editor" }
 winc-preview = { path = "crates/winc-preview" }
+winc-proxy = { path = "crates/winc-proxy" }
 winc-pty = { path = "crates/winc-pty" }
 winc-i18n = { path = "crates/winc-i18n" }
 winc-version = { path = "crates/winc-version" }

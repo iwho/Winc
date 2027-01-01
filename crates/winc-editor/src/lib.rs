@@ -19,7 +19,7 @@ mod navigation;
 pub mod panes;
 mod paths;
 mod plugin_events;
-pub mod proxy;
+pub use winc_proxy as proxy;
 mod tools;
 mod workspace;
 

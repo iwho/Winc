@@ -3949,6 +3949,7 @@ dependencies = [
  "winc-i18n",
  "winc-lsp",
  "winc-preview",
+ "winc-proxy",
  "winc-search",
  "winc-syntax",
  "winc-watch",
@@ -4031,6 +4032,15 @@ dependencies = [
  "windows",
  "zeno",
  "zune-jpeg",
+]
+
+[[package]]
+name = "winc-proxy"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "winc-backend",
+ "winc-config",
 ]
 
 [[package]]

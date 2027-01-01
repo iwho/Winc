@@ -5,12 +5,13 @@
     reason = "只访问本机：读取本机的系统代理设置"
 )]
 
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::git::STATUS_TIMEOUT;
-use crate::tools::shell::process;
+const SYSTEM_PROXY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 系统的代理设置中联网的命令用得上的部分。
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -191,14 +192,46 @@ fn system_proxy() -> Option<SystemProxy> {
     } else {
         return None;
     };
-    let cancel = process::Cancel::default();
-    let output = process::run(&mut command, Vec::new(), STATUS_TIMEOUT, &cancel).ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
+    #[cfg(windows)]
+    // Windows 上图形程序启动命令行工具时默认弹出控制台窗口：`CREATE_NO_WINDOW`。
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    let stdout = run_stdout_with_timeout(&mut command, SYSTEM_PROXY_TIMEOUT)?;
+    let text = String::from_utf8_lossy(&stdout);
     Some(if cfg!(windows) {
         parse_registry(&text)
     } else {
         parse_scutil(&text)
     })
+}
+
+fn run_stdout_with_timeout(command: &mut Command, timeout: Duration) -> Option<Vec<u8>> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    };
+    let output = reader.join().ok()?;
+    status.success().then_some(output)
 }
 
 /// 读到的系统代理保留多久。
