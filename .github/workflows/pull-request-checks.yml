@@ -2,8 +2,10 @@
 #
 # - "Commit messages": the title and the subject of every commit use `type: subject` in printable
 #   ASCII. The rules are in "Commit Messages" in CONTRIBUTING.md.
-# - "Source branch": a pull request into `main` comes from `dev` of this repository.
-# - "Release version": a pull request into `main` carries a version that is not released yet.
+# - "Source branch": a pull request into `main` comes from `dev` of this repository (skipped in
+#   `iwho/krabo`, where `main` is the daily mainline).
+# - "Release version": a pull request into `main` carries a version that is not released yet
+#   (skipped in `iwho/krabo`, where `main` is the daily mainline).
 #
 # pull_request_target runs this workflow from the default branch, and without the approval that
 # pull requests from forks need for CI. So no job here checks out or runs code from a pull request:
@@ -82,11 +84,12 @@ jobs:
           fi
           exit "${status}"
 
-  # `main` holds released code: only `dev` of this repository merges into it. The job also runs
-  # when a pull request is retargeted, because that raises the `edited` event.
+  # `main` holds released code in upstream/other repos: only `dev` of this repository merges into
+  # it. `iwho/krabo` uses `main` as its daily mainline, so this release-only check is skipped there.
+  # The job also runs when a pull request is retargeted, because that raises the `edited` event.
   source:
     name: Source branch
-    if: github.event.pull_request.base.ref == 'main'
+    if: github.event.pull_request.base.ref == 'main' && github.repository != 'iwho/krabo'
     runs-on: ubuntu-24.04
     steps:
       - name: Only dev merges into main
@@ -100,11 +103,12 @@ jobs:
             exit 1
           fi
 
-  # Every merge into `main` is a release, so its version must not be released yet. VERSION is read
-  # from the head commit through the API.
+  # Every merge into `main` is a release in upstream/other repos, so its version must not be
+  # released yet. `iwho/krabo` uses `main` as its daily mainline, so this release-only check is
+  # skipped there. VERSION is read from the head commit through the API.
   version:
     name: Release version
-    if: github.event.pull_request.base.ref == 'main'
+    if: github.event.pull_request.base.ref == 'main' && github.repository != 'iwho/krabo'
     runs-on: ubuntu-24.04
     permissions:
       contents: read

@@ -45,10 +45,12 @@ Bot 派工和上游同步流程。
   - `pull_request` 和 `push` 同时监听 `[main, dev]`。
   - `lint` 与 `test` 任务中的 `Swatinem/rust-cache@v2` 在 `refs/heads/main` 和 `refs/heads/dev` 上保存缓存（`save-if`），PR 仅恢复缓存。
   - 权限保持最小集 `permissions: contents: read`，不新增自动发布、写权限或密钥使用。
+- **PR 校验（`.github/workflows/pull-request-checks.yml`）**：
+  - 通用检查 `commits`（`Commit messages`）对所有仓库与目标分支保持生效，权限保持最小集（工作流级 `permissions: {}`，`version` 任务仅保留 `contents: read`）。
+  - 两个发布专用检查 `source`（`Source branch`：`base.ref == 'main'` 时仅允许本仓 `dev` 合入 `main`）和 `version`（`Release version`：校验 `VERSION` 未被 `v<version>` 标签发布）限定为 `github.event.pull_request.base.ref == 'main' && github.repository != 'iwho/krabo'`：不适用于 `iwho/krabo` 日常 `main` PR（`feature/*`、`fix/*`、`upstream/*`、`release/*` 等分支均正常走日常校验），在 `DEEIX-AI/Winc` 和其他仓库仍保留原发布保护行为。
 - **保留的上游发布与仓库保护**（均未放宽或删除）：
   - `.github/workflows/release-tag.yml`：`push.branches: [main]`，但受 `github.repository == 'DEEIX-AI/Winc' && github.ref == 'refs/heads/main'` 保护，避免在 Fork/Krabo 仓库自动打标签并触发发布。
   - `.github/workflows/release.yml` 与 `.github/workflows/release-arch-repo.yml`：保留 `github.repository == 'DEEIX-AI/Winc'` 守卫。
-  - `.github/workflows/pull-request-checks.yml`：保留 `source`（`base.ref == 'main'` 时仅允许 `dev` 合入 `main`）和 `version`（校验 `VERSION` 未被 `v<version>` 标签发布）两个上游发布保护任务。若未来在本仓库启用对应必需检查，需单独评审是否调整。
   - `.github/workflows/pull-requests.yml`、`.github/workflows/labels.yml`、`.github/workflows/issue-triage.yml`：保留 `github.repository == 'DEEIX-AI/Winc'` 守卫（`pull-requests.yml` 与 `.github/scripts/drafts.js` 仍只处理 `dev` 分支草稿）。
   - `.github/workflows/agent-ci.yml`：仍仅监听 `[winc-agent, agent]`（含 `github.head_ref != 'dev'` 边界检查条件）。
   - `.github/workflows/ade-release.yml` 与 `.github/workflows/agent-release.yml`：仍仅由 `ade-v*` / `agent-v*` 标签或手动 `workflow_dispatch` 触发，不绑定 `main` push 自动发布。
