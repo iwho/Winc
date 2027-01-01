@@ -1,0 +1,19 @@
+crates/winc-app/src/app/lifecycle/events.rs
+  s_ae9c489a08e8fa::t_561d0a20ffacab 1300
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "9d48b0ddbfbe3599a03c9f720536723bd0322cff",
+  "prompts": {},
+  "sessions": {
+    "s_ae9c489a08e8fa": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2d074-b4ae-7b20-b932-aa405c0eb39f",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
