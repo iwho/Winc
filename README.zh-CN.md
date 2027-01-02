@@ -212,6 +212,10 @@ cargo xtask app                # 输出 target/release/bundle-krabo-app/Krabo.ap
 cargo xtask dmg                # 输出 target/release/bundle-krabo-dmg/Krabo-<版本>-<架构>.dmg
 cargo xtask krabo-icon <路径>  # 从 xtask/assets/krabo/icon.svg 生成全尺寸 macOS .icns
 cargo xtask krabo-ico <路径>   # 从 xtask/assets/krabo/icon.svg 生成多尺寸 Windows .ico
+
+# 安装到 /Applications/Krabo.app 并校验签名（与经典 /Applications/winc.app 互不覆盖）
+rm -rf /Applications/Krabo.app && ditto target/release/bundle-krabo-app/Krabo.app /Applications/Krabo.app
+codesign --verify --deep --strict /Applications/Krabo.app
 ```
 
 Windows 便携版在可执行文件（`krabo.exe` / `winc.exe`）同级存在 `data` 目录时，会将设置、状态与备份保存在该目录中；没有该目录时回退到系统用户目录。

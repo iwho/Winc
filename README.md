@@ -212,6 +212,10 @@ cargo xtask app         # outputs target/release/bundle-krabo-app/Krabo.app (dev
 cargo xtask dmg         # outputs target/release/bundle-krabo-dmg/Krabo-<version>-<arch>.dmg
 cargo xtask krabo-icon <path>  # generates full-size macOS .icns from xtask/assets/krabo/icon.svg
 cargo xtask krabo-ico <path>   # generates multi-size Windows .ico from xtask/assets/krabo/icon.svg
+
+# Install to /Applications/Krabo.app and verify signature (separate from /Applications/winc.app)
+rm -rf /Applications/Krabo.app && ditto target/release/bundle-krabo-app/Krabo.app /Applications/Krabo.app
+codesign --verify --deep --strict /Applications/Krabo.app
 ```
 
 Portable mode on Windows stores settings and state in a `data` directory beside the executable (`krabo.exe` / `winc.exe`), falling back to the user profile directory when absent.

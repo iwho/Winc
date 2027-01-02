@@ -27,9 +27,11 @@ of releasing it again. To retry a failed build, rerun the Release workflow on `m
 | `release/windows/` | `package.ps1` (NSIS, MSI, portable zip), `sign.ps1`, `signpath.ps1`, `verify.ps1`, installer templates |
 | `release/common/` | Shared by all platforms: version, build config, update signing, remote servers, asset staging, publication |
 
-On macOS, `cargo xtask app` builds `target/release/bundle/winc.app` with
-`Contents/MacOS/winc-ade` as its entry point. `cargo xtask dmg` builds the same app
-and packages it as a disk image.
+On macOS, `cargo xtask app` builds `target/release/bundle-krabo-app/Krabo.app` (`dev.krabo.app`)
+with `Contents/MacOS/krabo` as its entry point (from Cargo package `winc-ade`) and
+`Contents/MacOS/winc-pty` beside it. `cargo xtask dmg` builds the same app and packages it as
+`target/release/bundle-krabo-dmg/Krabo-<version>-<arch>.dmg`. For local installation, copy the app
+to `/Applications/Krabo.app` (separate from `/Applications/winc.app`) using `ditto`.
 
 ## Version and source
 

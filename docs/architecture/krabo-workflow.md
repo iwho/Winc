@@ -15,6 +15,21 @@ Bot 派工和上游同步流程。
 | `winc-ade` | 历史保留分支，保留既有提交历史，不再作为新的日常主干。 |
 | `dev` | 兼容性分支，保留给上游镜像和既有 CI 规则兼容。 |
 
+## macOS 本地打包与安装位置
+
+- **构建产物（`.app`）**：`target/release/bundle-krabo-app/Krabo.app`（Bundle ID：`dev.krabo.app`，主程序：`Contents/MacOS/krabo`，辅助进程：`Contents/MacOS/winc-pty`，ad-hoc 临时签名）。
+- **安装包（`.dmg`）**：`target/release/bundle-krabo-dmg/Krabo-<版本>-<架构>.dmg`。
+- **本机安装位置**：`/Applications/Krabo.app`（不要覆盖经典 `/Applications/winc.app`）。
+- **常用命令**：
+
+  ```bash
+  cargo xtask app
+  rm -rf /Applications/Krabo.app && ditto target/release/bundle-krabo-app/Krabo.app /Applications/Krabo.app
+  codesign --verify --deep --strict /Applications/Krabo.app
+  ```
+
+- Cargo 内部包名仍为 `winc-ade`（`crates/winc-ade`），对外主程序与应用包已统一为 `krabo` / `Krabo.app`。如需连接 SSH 远端主机，打包前先运行 `cargo xtask server`。
+
 ## Bot 派工与合入
 
 - 通过 `krabo dispatch` 或 `winc-aded dispatch` 派工时，**必须显式传入 `--base main`**，避免未传时默认从主仓当前 `HEAD` 切分支或缺失交付目标分支。
