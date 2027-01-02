@@ -58,6 +58,16 @@ pub enum MenuTarget {
     Tab(DocumentId),
     /// Agent 顶部的一个工作区标签，值为它对应的工作树目录。
     WorkspaceTab(PathBuf),
+    /// Agent 对话内容区右键菜单。
+    AgentMessage {
+        card: usize,
+        has_selection: bool,
+        link: Option<String>,
+        code: Option<std::sync::Arc<str>>,
+        diagram: Option<std::sync::Arc<str>>,
+        command: Option<std::sync::Arc<str>>,
+        show_raw: bool,
+    },
     /// 比较命令的当前标签和可选的左栏标签。
     CompareTabs(DocumentId, Vec<DocumentId>),
     /// 编辑区中当前标签的文字。

@@ -107,6 +107,14 @@ pub(crate) struct Card {
     pub(crate) stream_fade_until: Option<Instant>,
     pub(crate) dirty: bool,
     pub(crate) layout: Option<crate::view::agent::CardLayout>,
+    /// 卡片内已切换展开/收起状态的 Markdown 折叠项（高 Mermaid 图、`<details>` 等）。
+    pub(crate) toggled_markdown: std::collections::HashSet<u64>,
+    /// 卡片内 `winc_typeset` 跨帧排版缓存（公式、表格、Mermaid）。
+    pub(crate) markdown_memo: winc_typeset::Memo,
+    /// 锚点/脚注跳转后的高亮带 `(card_body_y, height, started_at)`。
+    pub(crate) anchor_flash: Option<(f32, f32, Instant)>,
+    /// 是否以原始 Markdown 源码形式显示消息卡片。
+    pub(crate) show_raw: bool,
 }
 
 impl Card {
@@ -138,6 +146,10 @@ impl Card {
             stream_fade_until: None,
             dirty: true,
             layout: None,
+            toggled_markdown: std::collections::HashSet::new(),
+            markdown_memo: winc_typeset::Memo::default(),
+            anchor_flash: None,
+            show_raw: false,
         }
     }
 

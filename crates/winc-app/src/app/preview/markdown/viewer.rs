@@ -43,8 +43,8 @@ pub(crate) enum DiagramTool {
 
 /// 全屏查看中的 mermaid 图。
 pub(crate) struct DiagramView {
-    /// 图所在的文档；切换到其他标签或不再显示预览时关闭全屏查看。
-    pub doc: DocumentId,
+    /// 图所在的文档；Agent 侧栏打开时为 `None`，切换文档不再关闭。
+    pub doc: Option<DocumentId>,
     /// 图的源码。
     pub source: Arc<str>,
     /// 缩放倍数（相对预览正文中图的默认字号）。
@@ -92,7 +92,24 @@ impl App {
             return;
         };
         self.preview.markdown.diagram = Some(DiagramView {
-            doc,
+            doc: Some(doc),
+            source,
+            zoom: None,
+            fit: 1.0,
+            pan: (0.0, 0.0),
+            area: Rect::default(),
+            buttons: Vec::new(),
+            hover: None,
+            grab: None,
+            laid: None,
+        });
+        self.request_redraw();
+    }
+
+    /// 全屏查看 Agent 内容区中的 Mermaid 图（不绑定编辑区文档）。
+    pub(crate) fn open_agent_diagram_view(&mut self, source: Arc<str>) {
+        self.preview.markdown.diagram = Some(DiagramView {
+            doc: None,
             source,
             zoom: None,
             fit: 1.0,

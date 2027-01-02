@@ -1,5 +1,7 @@
 //! Agent transcript and process-card rendering.
 
+use std::collections::HashMap;
+
 use super::*;
 
 /// 卡片正文的绘制范围：与排版宽度一致，扣除左右内边距。
@@ -44,6 +46,9 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
     command_scroll_hits.clear();
     let mut tool_scroll_hits = std::mem::take(&mut panel.tool_scroll_hits);
     tool_scroll_hits.clear();
+    let markdown_images = std::mem::take(&mut panel.markdown_images);
+    let mut pending_markdown_images = std::mem::take(&mut panel.pending_markdown_images);
+    let find_query = panel.find_query.clone();
     let mut hits = std::mem::take(&mut panel.hits);
     let mut text = SelectionPaint {
         hits: std::mem::take(&mut panel.text_hits),
@@ -325,6 +330,9 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
                                 visible: &mut visible,
                                 text: &mut text,
                                 command_scroll_hits: &mut command_scroll_hits,
+                                images: &markdown_images,
+                                pending_images: &mut pending_markdown_images,
+                                find_query: &find_query,
                             };
                             if share < 1.0 {
                                 frame.within(box_clip, |frame| {
@@ -408,6 +416,9 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
                 visible: &mut visible,
                 text: &mut text,
                 command_scroll_hits: &mut command_scroll_hits,
+                images: &markdown_images,
+                pending_images: &mut pending_markdown_images,
+                find_query: &find_query,
             };
             if collapsing {
                 if card_area.h > 0.0 {
@@ -551,6 +562,8 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
     panel.table_hits = text.table_hits;
     panel.command_scroll_hits = command_scroll_hits;
     panel.tool_scroll_hits = tool_scroll_hits;
+    panel.markdown_images = markdown_images;
+    panel.pending_markdown_images = pending_markdown_images;
 }
 
 struct CardDrawCtx<'a> {
@@ -567,6 +580,9 @@ struct CardDrawCtx<'a> {
     visible: &'a mut Vec<u32>,
     text: &'a mut SelectionPaint,
     command_scroll_hits: &'a mut Vec<(Rect, usize)>,
+    images: &'a HashMap<String, winc_typeset::ImageSlot>,
+    pending_images: &'a mut Vec<String>,
+    find_query: &'a str,
 }
 
 fn draw_card_content(
@@ -903,6 +919,20 @@ fn draw_card_content(
         }
         Body::Markdown(blocks) => {
             let left = block.x + CARD_PAD;
+            let body_w = (block.w - 2.0 * CARD_PAD).max(0.0);
+            if let Some((fy, fh, started)) = card.anchor_flash {
+                let elapsed = started.elapsed().as_secs_f32();
+                if elapsed < 1.2 {
+                    let alpha = 0.16 * (1.0 - elapsed / 1.2);
+                    let band = Rect::new(left - 2.0, row_top + fy, body_w + 4.0, fh);
+                    actions.frame.rect_clipped_compat(
+                        band,
+                        app.palette.accent.alpha(alpha),
+                        3.0,
+                        clip,
+                    );
+                }
+            }
             let mut shown = blocks.partition_point(|b| row_top + b.bottom() < clip.y);
             while let Some(b) = blocks.get(shown) {
                 let top = row_top + b.top;
@@ -923,6 +953,9 @@ fn draw_card_content(
                     shown,
                     fade,
                     ctx.copied,
+                    ctx.images,
+                    ctx.pending_images,
+                    ctx.find_query,
                 );
                 shown += 1;
             }

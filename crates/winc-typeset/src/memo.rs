@@ -239,7 +239,7 @@ impl Para {
 
 impl Item {
     /// 挪到 `(dx, dy)`，文字的位置往后挪 `dc` 个字符。
-    pub(crate) fn moved(&self, dx: f32, dy: f32, dc: usize) -> Item {
+    pub fn moved(&self, dx: f32, dy: f32, dc: usize) -> Item {
         let rect = |r: &Rect| Rect::new(r.x + dx, r.y + dy, r.w, r.h);
         match self {
             Item::Text {

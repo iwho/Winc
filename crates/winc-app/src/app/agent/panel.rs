@@ -765,6 +765,16 @@ pub(crate) enum Hit {
     CopyMessage(usize),
     DraftFromFollowUp(usize),
     CopyCode(std::sync::Arc<str>),
+    /// 紧凑标签复制按钮（表格 `"MD"` / `"CSV"`、公式 `"LaTeX"`）。
+    CopyLabeled(&'static str, std::sync::Arc<str>),
+    /// Agent 对话区查找条交互。
+    AgentFindFocus,
+    AgentFindPrev,
+    AgentFindNext,
+    AgentFindClose,
+    /// Agent 图片灯箱打开/关闭。
+    OpenAgentImage(String),
+    CloseAgentImage,
     CopyQuote(std::sync::Arc<str>),
     CopyCommand(usize),
     CopyCommandOutput(usize),
@@ -783,6 +793,16 @@ pub(crate) enum Hit {
     /// 点击 ADE Bot 实施确认浮窗中的「确认实施」。
     AdeConfirmAccept,
     DragTableScrollbar([usize; 3], f32),
+    /// 切换 Agent Markdown 卡片内的折叠项（如高 Mermaid 图的展开/收起、`<details>`）。
+    ToggleMarkdownDetails(usize, u64),
+    /// 跳转到 Agent Markdown 卡片内的标题或脚注锚点（`#slug`、`#fn-1`、`#fnref-1`）。
+    JumpMarkdownAnchor(usize, String),
+    /// 切换 Agent Markdown 代码块自动换行/横向滚动模式。
+    ToggleAgentCodeWrap,
+    /// 在集成终端中运行 Agent Markdown Shell 代码块。
+    RunAgentCode(std::sync::Arc<str>),
+    /// 全屏矢量查看 Agent Markdown Mermaid 图表。
+    ExpandAgentDiagram(std::sync::Arc<str>),
     Decide(u64, ApprovalDecision),
     Detach(usize),
     RemoveImage(usize),
@@ -1018,11 +1038,30 @@ pub(crate) struct Panel {
     pub(crate) copied: Option<CopiedFeedback>,
     /// 外壳同步的 Bot 列表（用于工作区 `@bot` 补全与角色上下文临时注入）。
     pub(crate) bot_mentions: Vec<crate::shell::ShellBotMention>,
+    /// Agent Markdown 异步图片缓存（仅本地工作区文件与 `data:` URL，不自动拉取远程 HTTP）。
+    pub(crate) markdown_images: HashMap<String, winc_typeset::ImageSlot>,
+    pub(crate) markdown_image_tx:
+        std::sync::mpsc::Sender<(String, Result<std::sync::Arc<winc_preview::image::Picture>, String>)>,
+    pub(crate) markdown_image_rx: std::sync::mpsc::Receiver<(
+        String,
+        Result<std::sync::Arc<winc_preview::image::Picture>, String>,
+    )>,
+    /// Agent 对话区内查找查询（为空时不显示高亮）。
+    pub(crate) find_query: String,
+    pub(crate) find_field: TextField,
+    pub(crate) find_open: bool,
+    pub(crate) find_focused: bool,
+    pub(crate) find_current: usize,
+    /// Agent 图片灯箱当前放大的图片 URL（本地路径或 `data:` URL）。
+    pub(crate) lightbox_image: Option<String>,
+    /// 待后台解码的 Agent Markdown 图片 URL 列表（仅本地路径与 `data:` URL）。
+    pub(crate) pending_markdown_images: Vec<String>,
 }
 
 impl Panel {
     pub(crate) fn new() -> Self {
         let (title_results_tx, title_results_rx) = std::sync::mpsc::channel();
+        let (markdown_image_tx, markdown_image_rx) = std::sync::mpsc::channel();
         Self {
             shown: true,
             review_guard_previous_all_locked: None,
@@ -1129,6 +1168,16 @@ impl Panel {
             access_seq: 0,
             next_session_order: 0,
             bot_mentions: Vec::new(),
+            markdown_images: HashMap::new(),
+            markdown_image_tx,
+            markdown_image_rx,
+            find_query: String::new(),
+            find_field: TextField::default(),
+            find_open: false,
+            find_focused: false,
+            find_current: 0,
+            lightbox_image: None,
+            pending_markdown_images: Vec::new(),
         }
     }
 }
@@ -1946,6 +1995,9 @@ impl Panel {
     }
 
     pub(crate) fn active_field_mut(&mut self) -> &mut TextField {
+        if self.find_open && self.find_focused {
+            return &mut self.find_field;
+        }
         if self.history_field_focused() {
             return self
                 .history_active_field_mut()
@@ -1962,6 +2014,46 @@ impl Panel {
             }
         }
         &mut self.field
+    }
+
+    /// 返回当前对话中包含 `find_query`（大小写不敏感）的卡片 ordinal 列表。
+    pub(crate) fn find_matches(&self) -> Vec<usize> {
+        let needle = self.find_query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let Some(conv) = self.current() else {
+            return Vec::new();
+        };
+        let chat = &conv.transcript;
+        chat.cards
+            .iter()
+            .enumerate()
+            .filter(|(_, card)| {
+                !card.process_hidden && card.item.text.to_lowercase().contains(&needle)
+            })
+            .map(|(i, _)| chat.first + i)
+            .collect()
+    }
+
+    pub(crate) fn step_find_match(&mut self, forward: bool) -> bool {
+        let matches = self.find_matches();
+        if matches.is_empty() {
+            self.find_current = 0;
+            return false;
+        }
+        let len = matches.len();
+        self.find_current = if forward {
+            (self.find_current + 1) % len
+        } else {
+            self.find_current.checked_sub(1).unwrap_or(len - 1)
+        };
+        let ordinal = matches[self.find_current];
+        if let Some(chat) = self.transcript() {
+            chat.anchor = Some((ordinal, 0.0));
+            chat.reset_follow_state();
+        }
+        true
     }
 
     pub(crate) fn submit_elicitation(&mut self) {

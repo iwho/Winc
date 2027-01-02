@@ -880,6 +880,9 @@ fn next_inline_unit(s: &str, prev_char: Option<char>, can_hold: bool) -> Unit {
     let bytes = s.as_bytes();
     match bytes[0] {
         b'\\' => {
+            if let Some(unit) = try_latex_delim_math(s, can_hold) {
+                return unit;
+            }
             if let Some(unit) = try_escape(s, can_hold) {
                 return unit;
             }
@@ -1312,6 +1315,66 @@ fn try_inline_style(s: &str, prev_char: Option<char>, can_hold: bool) -> Option<
         i += ch.len_utf8();
     }
     (i == bytes.len() && bytes.len() <= cap && can_hold).then_some(Unit::Hold)
+}
+
+fn try_latex_delim_math(s: &str, can_hold: bool) -> Option<Unit> {
+    let bytes = s.as_bytes();
+    if bytes.len() == 1 {
+        return None;
+    }
+    if bytes.starts_with(b"\\(") || bytes.starts_with(b"\\[") {
+        let is_display = bytes[1] == b'[';
+        let close: &[u8] = if is_display { b"\\]" } else { b"\\)" };
+        let cap = if is_display {
+            MAX_DISPLAY_MATH_BYTES * 2
+        } else {
+            MAX_INLINE_MATH_BYTES * 2
+        };
+        let limit = cap.min(bytes.len());
+        let mut i = 2;
+        while i < limit {
+            if !is_display && matches!(bytes[i], b'\n' | b'\r') {
+                return None;
+            }
+            if bytes[i..].starts_with(close) {
+                let cost = visible_inline_columns(&s[2..i]).clamp(1.0, MAX_ATOMIC_COST);
+                return Some(Unit::Emit { bytes: i + 2, cost });
+            }
+            if bytes[i] == b'\\' {
+                if i + 1 >= bytes.len() {
+                    return (bytes.len() <= cap && can_hold).then_some(Unit::Hold);
+                }
+                i += 1 + s[i + 1..].chars().next()?.len_utf8();
+            } else {
+                i += s[i..].chars().next()?.len_utf8();
+            }
+        }
+        return (i == bytes.len() && bytes.len() <= cap && can_hold).then_some(Unit::Hold);
+    }
+    if bytes.starts_with(b"\\begin{") {
+        let cap = MAX_TABLE_BLOCK_BYTES;
+        let rest = &s[7..];
+        let Some(end_brace) = rest.find('}') else {
+            return (bytes.len() <= 48 && can_hold).then_some(Unit::Hold);
+        };
+        let env = &rest[..end_brace];
+        if env.is_empty()
+            || !env
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'*')
+        {
+            return None;
+        }
+        let close = format!("\\end{{{env}}}");
+        let after = 7 + end_brace + 1;
+        if let Some(rel) = s[after..].find(&close) {
+            let total = after + rel + close.len();
+            let cost = visible_inline_columns(&s[..total]).clamp(1.0, MAX_ATOMIC_COST);
+            return Some(Unit::Emit { bytes: total, cost });
+        }
+        return (bytes.len() <= cap && can_hold).then_some(Unit::Hold);
+    }
+    None
 }
 
 fn try_inline_math(s: &str, can_hold: bool) -> Option<Unit> {

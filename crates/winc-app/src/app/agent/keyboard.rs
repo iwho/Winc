@@ -12,6 +12,19 @@ impl App {
         if *key == Key::Named(NamedKey::Escape)
             && let Some(panel) = &mut self.agent
         {
+            if panel.lightbox_image.take().is_some() {
+                self.request_redraw();
+                return true;
+            }
+            if panel.find_open {
+                panel.find_open = false;
+                panel.find_focused = false;
+                panel.find_query.clear();
+                panel.find_field.set_text("");
+                panel.find_current = 0;
+                self.request_redraw();
+                return true;
+            }
             if panel.cancel_workspace_prompt() {
                 self.request_redraw();
                 return true;
@@ -50,6 +63,17 @@ impl App {
     pub(in crate::app) fn on_key_agent(&mut self, event: &KeyEvent, base: &str, cmd: bool) {
         if event.logical_key == Key::Named(NamedKey::Enter) && self.ime.field_preedit.is_empty() {
             if self
+                .agent
+                .as_ref()
+                .is_some_and(|panel| panel.find_open && panel.find_focused)
+            {
+                let forward = !self.pointer.modifiers.shift_key();
+                if let Some(panel) = &mut self.agent {
+                    panel.find_query = panel.find_field.text().to_owned();
+                    panel.step_find_match(forward);
+                }
+                self.request_redraw();
+            } else if self
                 .agent
                 .as_ref()
                 .is_some_and(|panel| panel.history_field_focused())
@@ -131,6 +155,12 @@ impl App {
             self.edit_field(|field| {
                 field.recall(event.logical_key == Key::Named(NamedKey::ArrowUp))
             });
+        } else if cmd && base == "f" {
+            if let Some(panel) = &mut self.agent {
+                panel.find_open = true;
+                panel.find_focused = true;
+                self.request_redraw();
+            }
         } else if cmd && base == "c" {
             if !self.copy_agent_text() {
                 self.on_key_field(event, base, cmd);

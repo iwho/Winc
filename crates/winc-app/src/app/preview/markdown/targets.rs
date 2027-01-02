@@ -24,7 +24,7 @@ const REMOTE_MAX: &str = "20000000";
 const REMOTE_REDIRECTS: &str = "5";
 
 /// `url` 是否为需要联网的地址。
-pub(super) fn is_remote(url: &str) -> bool {
+pub(crate) fn is_remote(url: &str) -> bool {
     let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
     lower.starts_with("https://") || lower.starts_with("http://")
 }
@@ -59,7 +59,7 @@ pub(crate) fn image_path(doc: Option<&Path>, url: &str, remote: bool) -> Option<
 }
 
 /// 解码 `data:image/...` 内联图片：SVG 走矢量渲染，其余按位图解码。
-pub(super) fn load_data_image(url: &str) -> Result<Picture, String> {
+pub(crate) fn load_data_image(url: &str) -> Result<Picture, String> {
     let (is_svg, bytes) =
         image::decode_data_url(url).ok_or_else(|| "invalid data image url".to_owned())?;
     if is_svg {

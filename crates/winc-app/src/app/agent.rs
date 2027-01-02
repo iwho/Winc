@@ -2483,6 +2483,14 @@ impl App {
     }
 
     fn poll_agent_pane(&mut self, focused: bool) {
+        let pending_images: Vec<String> = self
+            .agent
+            .as_mut()
+            .map(|panel| panel.pending_markdown_images.drain(..).collect())
+            .unwrap_or_default();
+        for url in pending_images {
+            self.request_agent_markdown_image(&url);
+        }
         if self
             .agent
             .as_ref()
@@ -3321,7 +3329,7 @@ impl App {
                         self.note_agent_copied(CopiedTarget::Message(index));
                     }
                 }
-                Hit::CopyCode(text) => {
+                Hit::CopyCode(text) | Hit::CopyLabeled(_, text) => {
                     let target = CopiedTarget::Code(text.clone());
                     if self.set_clipboard_checked(text.to_string(), false) {
                         self.note_agent_copied(target);
@@ -3505,6 +3513,73 @@ impl App {
                         last_x: x,
                         scale,
                     };
+                }
+                Hit::ToggleMarkdownDetails(index, id) => {
+                    if let Some(chat) = panel.transcript()
+                        && let Some(card) = chat.card_mut(index)
+                    {
+                        if !card.toggled_markdown.remove(&id) {
+                            card.toggled_markdown.insert(id);
+                        }
+                        card.dirty = true;
+                        chat.reset_follow_state();
+                        self.request_redraw();
+                    }
+                }
+                Hit::JumpMarkdownAnchor(index, anchor) => {
+                    if let Some(chat) = panel.transcript() {
+                        let target = chat.card_mut(index).and_then(|card| {
+                            let (y, h) = card.layout.as_ref()?.find_markdown_anchor(&anchor)?;
+                            card.anchor_flash = Some((y, h, Instant::now()));
+                            Some((y, h))
+                        });
+                        if let Some((y, _)) = target {
+                            chat.anchor = Some((index, (y - 24.0).max(0.0)));
+                            chat.reset_follow_state();
+                            self.request_redraw();
+                        }
+                    }
+                }
+                Hit::ToggleAgentCodeWrap => {
+                    self.update_state(|state| {
+                        state.markdown_code_nowrap = !state.markdown_code_nowrap;
+                    });
+                    self.request_redraw();
+                }
+                Hit::RunAgentCode(code) => {
+                    self.run_shell_in_terminal(&code);
+                }
+                Hit::ExpandAgentDiagram(source) => {
+                    self.open_agent_diagram_view(source);
+                }
+                Hit::AgentFindFocus => {
+                    panel.find_focused = true;
+                    self.focus = Focus::Agent;
+                    self.click_field(x, y);
+                }
+                Hit::AgentFindPrev => {
+                    panel.step_find_match(false);
+                    self.request_redraw();
+                }
+                Hit::AgentFindNext => {
+                    panel.step_find_match(true);
+                    self.request_redraw();
+                }
+                Hit::AgentFindClose => {
+                    panel.find_open = false;
+                    panel.find_focused = false;
+                    panel.find_query.clear();
+                    panel.find_field.set_text("");
+                    panel.find_current = 0;
+                    self.request_redraw();
+                }
+                Hit::OpenAgentImage(url) => {
+                    panel.lightbox_image = Some(url);
+                    self.request_redraw();
+                }
+                Hit::CloseAgentImage => {
+                    panel.lightbox_image = None;
+                    self.request_redraw();
                 }
                 Hit::Detach(index) => panel.remove_attachment(index),
                 Hit::RemoveImage(index) => panel.remove_image(index),
@@ -3738,9 +3813,10 @@ impl App {
             .find_map(|(rect, hit)| rect.contains(x, y).then_some(hit))
         {
             return Some(match hit {
-                Hit::HistorySearchFocus | Hit::HistoryRenameFocus | Hit::ElicitFocusField(_) => {
-                    CursorIcon::Text
-                }
+                Hit::HistorySearchFocus
+                | Hit::HistoryRenameFocus
+                | Hit::ElicitFocusField(_)
+                | Hit::AgentFindFocus => CursorIcon::Text,
                 Hit::DragTableScrollbar(..) | Hit::SetPermissions(_) => CursorIcon::Default,
                 Hit::TogglePermissions if panel.permissions_open => CursorIcon::Default,
                 _ => CursorIcon::Pointer,
@@ -3777,6 +3853,177 @@ impl App {
             selection.head = hit.position(x);
             self.request_redraw();
         }
+    }
+
+    pub(crate) fn poll_agent_markdown_images(&mut self) {
+        let mut changed = false;
+        let drain = |panel: &mut Panel| -> bool {
+            let mut any = false;
+            while let Ok((key, result)) = panel.markdown_image_rx.try_recv() {
+                any = true;
+                match result {
+                    Ok(picture) => {
+                        panel.markdown_images.insert(
+                            key,
+                            winc_typeset::ImageSlot::Ready {
+                                width: picture.width,
+                                height: picture.height,
+                                density: picture.density,
+                                picture: Some(picture),
+                                pixels: Vec::new(),
+                                drawing: Vec::new(),
+                            },
+                        );
+                    }
+                    Err(_) => {
+                        panel
+                            .markdown_images
+                            .insert(key, winc_typeset::ImageSlot::Failed);
+                    }
+                }
+            }
+            any
+        };
+        if let Some(panel) = &mut self.agent {
+            changed |= drain(panel);
+        }
+        if let Some(peer) = &mut self.agent_split.peer {
+            changed |= drain(peer);
+        }
+        if changed {
+            self.request_redraw();
+        }
+    }
+
+    pub(crate) fn request_agent_markdown_image(&mut self, url: &str) {
+        let Some(panel) = &mut self.agent else {
+            return;
+        };
+        if panel.markdown_images.contains_key(url) {
+            return;
+        }
+        if crate::app::preview::markdown::targets::is_remote(url) {
+            return;
+        }
+        let is_data = winc_preview::image::is_data_url(url);
+        let root = panel
+            .selected_worktree
+            .as_deref()
+            .or(panel.workspace_root.as_deref())
+            .or(panel.root.as_deref());
+        let local_path = if is_data {
+            None
+        } else {
+            let Some(root) = root else {
+                panel
+                    .markdown_images
+                    .insert(url.to_owned(), winc_typeset::ImageSlot::Failed);
+                return;
+            };
+            let decoded = crate::app::preview::markdown::percent_decode(url);
+            let candidate = Path::new(decoded.as_str());
+            let Some(resolved) = editor::resolve_agent_link_path(root, candidate) else {
+                panel
+                    .markdown_images
+                    .insert(url.to_owned(), winc_typeset::ImageSlot::Failed);
+                return;
+            };
+            Some(resolved)
+        };
+        panel
+            .markdown_images
+            .insert(url.to_owned(), winc_typeset::ImageSlot::Loading);
+        let key = url.to_owned();
+        let tx = panel.markdown_image_tx.clone();
+        let proxy = self.link.proxy.clone();
+        let data_url = is_data.then(|| url.to_owned());
+        winc_editor::background::spawn(move || {
+            let result = if let Some(data) = data_url {
+                crate::app::preview::markdown::targets::load_data_image(&data)
+            } else if let Some(path) = local_path {
+                if winc_preview::image::is_svg(&path) {
+                    winc_backend::fs::read_to_string(&path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|text| {
+                            winc_preview::svg::load(
+                                &text,
+                                path.parent(),
+                                Some(crate::app::preview::images::system_glyphs()),
+                            )
+                        })
+                } else {
+                    winc_preview::image::load(&path)
+                }
+            } else {
+                Err("unsupported image source".to_owned())
+            };
+            if tx.send((key, result.map(std::sync::Arc::new))).is_ok()
+                && let Some(proxy) = proxy
+            {
+                let _ = proxy.send_event(UserEvent::ImageReady);
+            }
+        });
+    }
+
+    pub(in crate::app) fn agent_context_target(
+        &mut self,
+        x: f32,
+        y: f32,
+    ) -> Option<crate::app::input::context_menu::MenuTarget> {
+        let panel = self.agent.as_mut()?;
+        if !panel.shown || !panel.viewport.contains(x, y) {
+            return None;
+        }
+        let has_selection = panel.selection.is_some_and(|s| s.anchor != s.head);
+        let hit_card = panel
+            .text_hits
+            .iter()
+            .find(|hit| hit.rect.contains(x, y))
+            .map(|hit| hit.card)
+            .or_else(|| panel.selection.map(|s| s.card));
+        let mut link = None;
+        let mut code = None;
+        let mut diagram = None;
+        let mut command = None;
+        for (rect, hit) in &panel.hits {
+            if !rect.contains(x, y) {
+                continue;
+            }
+            match hit {
+                Hit::OpenUrl(url) => {
+                    link.get_or_insert_with(|| url.clone());
+                }
+                Hit::Open(parsed, _) => {
+                    link.get_or_insert_with(|| parsed.path_str().into_owned());
+                }
+                Hit::CopyCode(text) => {
+                    code.get_or_insert_with(|| text.clone());
+                }
+                Hit::RunAgentCode(text) => {
+                    command.get_or_insert_with(|| text.clone());
+                }
+                Hit::ExpandAgentDiagram(text) => {
+                    diagram.get_or_insert_with(|| text.clone());
+                }
+                _ => continue,
+            };
+        }
+        let card = hit_card?;
+        let show_raw = panel.transcript().and_then(|chat| {
+            let local = card.checked_sub(chat.first)?;
+            let item = chat.cards.get(local)?;
+            matches!(item.item.kind, ItemKind::Message | ItemKind::Commentary)
+                .then_some(item.show_raw)
+        })?;
+        Some(crate::app::input::context_menu::MenuTarget::AgentMessage {
+            card,
+            has_selection,
+            link,
+            code,
+            diagram,
+            command,
+            show_raw,
+        })
     }
 
     pub(super) fn copy_agent_text(&mut self) -> bool {

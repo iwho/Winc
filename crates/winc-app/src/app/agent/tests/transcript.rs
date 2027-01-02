@@ -1220,7 +1220,7 @@ fn smooth_follow_glides_toward_bottom_and_detaches_without_jump_on_scroll_up() {
             Item {
                 id: "extra".into(),
                 kind: ItemKind::Message,
-                text: "More content line\n".repeat(30),
+                text: "More content line\n\n".repeat(30),
                 output: String::new(),
                 status: "completed".into(),
                 files: Vec::new(),
@@ -2349,7 +2349,7 @@ fn agent_markdown_blockquote_exposes_copy_button_without_quote_markers() {
         turn,
         "quote-msg".into(),
         DeltaKind::Message,
-        "说明：\n\n> 第一行引用\n> 第二行引用\n".into(),
+        "说明：\n\n> 第一行引用  \n> 第二行引用\n".into(),
     ));
     paint(&mut app);
     assert!(
@@ -2369,6 +2369,380 @@ fn agent_markdown_blockquote_exposes_copy_button_without_quote_markers() {
         app.agent.as_ref().unwrap().copied_target(Instant::now()),
         Some(CopiedTarget::Quote(_))
     ));
+}
+
+#[test]
+fn agent_markdown_code_block_does_not_emit_implicit_file_link_hits() {
+    let (mut app, turn) = test_panel(0);
+    app.agent.as_mut().unwrap().event(Event::Delta(
+        turn,
+        "code-no-link".into(),
+        DeltaKind::Message,
+        "```rust\nlet x = a/b;\nlet path = foo/bar.rs;\n```\n".into(),
+    ));
+    paint(&mut app);
+    assert!(
+        !app.agent
+            .as_ref()
+            .unwrap()
+            .hits
+            .iter()
+            .any(|(_, hit)| matches!(hit, Hit::Open(..))),
+        "code blocks must not turn slash expressions into implicit file links"
+    );
+}
+
+#[test]
+fn agent_markdown_tall_mermaid_expand_button_toggles_instead_of_opening_file() {
+    let (mut app, turn) = test_panel(0);
+    let mut diagram = String::from("```mermaid\nflowchart TD\n");
+    for i in 0..16 {
+        diagram.push_str(&format!("  N{i}[Step {i}] --> N{}\n", i + 1));
+    }
+    diagram.push_str("```\n");
+    app.agent.as_mut().unwrap().event(Event::Delta(
+        turn.clone(),
+        "tall-mermaid".into(),
+        DeltaKind::Message,
+        diagram,
+    ));
+    paint(&mut app);
+    let panel = app.agent.as_ref().unwrap();
+    assert!(
+        !panel
+            .hits
+            .iter()
+            .any(|(_, hit)| matches!(hit, Hit::Open(..))),
+        "mermaid expand pill must not be parsed as a file link"
+    );
+    assert!(
+        panel
+            .hits
+            .iter()
+            .any(|(_, hit)| matches!(hit, Hit::ToggleMarkdownDetails(..))),
+        "tall mermaid diagram should expose ToggleMarkdownDetails hit"
+    );
+    let collapsed_height = panel.conversations[&turn.session]
+        .transcript
+        .cards
+        .back()
+        .unwrap()
+        .height;
+    click_hit(&mut app, |hit| {
+        matches!(hit, Hit::ToggleMarkdownDetails(..))
+    });
+    paint(&mut app);
+    let expanded_height = app.agent.as_ref().unwrap().conversations[&turn.session]
+        .transcript
+        .cards
+        .back()
+        .unwrap()
+        .height;
+    assert!(
+        expanded_height > collapsed_height,
+        "expanding a tall mermaid diagram should increase card height ({expanded_height} <= {collapsed_height})"
+    );
+}
+
+#[test]
+fn agent_markdown_soft_breaks_join_lines_inside_paragraph() {
+    let (mut app, turn) = test_panel(0);
+    let panel = app.agent.as_mut().unwrap();
+    panel.event(Event::Delta(
+        turn.clone(),
+        "soft-a".into(),
+        DeltaKind::Message,
+        "alpha\nbeta\n".into(),
+    ));
+    panel.event(Event::Delta(
+        turn.clone(),
+        "soft-b".into(),
+        DeltaKind::Message,
+        "alpha beta\n".into(),
+    ));
+    paint(&mut app);
+    let cards = &app.agent.as_ref().unwrap().conversations[&turn.session]
+        .transcript
+        .cards;
+    let joined_a = cards
+        .iter()
+        .find(|c| c.item.id == "soft-a")
+        .unwrap()
+        .height;
+    let joined_b = cards
+        .iter()
+        .find(|c| c.item.id == "soft-b")
+        .unwrap()
+        .height;
+    assert_eq!(
+        joined_a, joined_b,
+        "single soft line break should join just like a space"
+    );
+}
+
+#[test]
+fn agent_markdown_details_and_anchor_jump_work() {
+    let (mut app, turn) = test_panel(0);
+    app.agent.as_mut().unwrap().event(Event::Delta(
+        turn.clone(),
+        "details-fn".into(),
+        DeltaKind::Message,
+        "# Top\n\nText with note[^1].\n\n<details>\n<summary>More details</summary>\n\nHidden body line.\n\n</details>\n\n[^1]: Footnote body.\n".into(),
+    ));
+    paint(&mut app);
+    let collapsed_h = app.agent.as_ref().unwrap().conversations[&turn.session]
+        .transcript
+        .cards
+        .back()
+        .unwrap()
+        .height;
+    assert!(
+        app.agent
+            .as_ref()
+            .unwrap()
+            .hits
+            .iter()
+            .any(|(_, hit)| matches!(hit, Hit::ToggleMarkdownDetails(..))),
+        "details summary should expose a ToggleMarkdownDetails hit"
+    );
+    click_hit(&mut app, |hit| {
+        matches!(hit, Hit::ToggleMarkdownDetails(..))
+    });
+    paint(&mut app);
+    let expanded_h = app.agent.as_ref().unwrap().conversations[&turn.session]
+        .transcript
+        .cards
+        .back()
+        .unwrap()
+        .height;
+    assert!(
+        expanded_h > collapsed_h,
+        "opening <details> should increase card height ({expanded_h} <= {collapsed_h})"
+    );
+    assert!(
+        app.agent
+            .as_ref()
+            .unwrap()
+            .hits
+            .iter()
+            .any(|(_, hit)| matches!(hit, Hit::JumpMarkdownAnchor(_, anchor) if anchor == "#fn-1")),
+        "footnote reference should emit JumpMarkdownAnchor(\"#fn-1\")"
+    );
+    click_hit(&mut app, |hit| {
+        matches!(hit, Hit::JumpMarkdownAnchor(_, anchor) if anchor == "#fn-1")
+    });
+    assert!(
+        app.agent.as_ref().unwrap().conversations[&turn.session]
+            .transcript
+            .cards
+            .back()
+            .unwrap()
+            .anchor_flash
+            .is_some(),
+        "jumping to a footnote anchor should trigger anchor_flash"
+    );
+}
+
+#[test]
+fn agent_markdown_long_code_block_collapses_and_expands() {
+    let (mut app, turn) = test_panel(0);
+    let mut code = String::from("```rust\n");
+    for i in 0..32 {
+        code.push_str(&format!("let line_{i} = {i};\n"));
+    }
+    code.push_str("```\n");
+    app.agent.as_mut().unwrap().event(Event::Delta(
+        turn.clone(),
+        "long-code".into(),
+        DeltaKind::Message,
+        code,
+    ));
+    paint(&mut app);
+    let collapsed_h = app.agent.as_ref().unwrap().conversations[&turn.session]
+        .transcript
+        .cards
+        .back()
+        .unwrap()
+        .height;
+    assert!(
+        app.agent
+            .as_ref()
+            .unwrap()
+            .hits
+            .iter()
+            .any(|(_, hit)| matches!(hit, Hit::ToggleMarkdownDetails(..))),
+        "long code block should expose expand toggle"
+    );
+    click_hit(&mut app, |hit| {
+        matches!(hit, Hit::ToggleMarkdownDetails(..))
+    });
+    paint(&mut app);
+    let expanded_h = app.agent.as_ref().unwrap().conversations[&turn.session]
+        .transcript
+        .cards
+        .back()
+        .unwrap()
+        .height;
+    assert!(
+        expanded_h > collapsed_h,
+        "expanding long code block should increase card height ({expanded_h} <= {collapsed_h})"
+    );
+}
+
+#[test]
+fn agent_markdown_table_and_block_math_expose_copy_chips() {
+    let (mut app, turn) = test_panel(0);
+    app.agent.as_mut().unwrap().event(Event::Delta(
+        turn,
+        "table-math".into(),
+        DeltaKind::Message,
+        "| K | V |\n| --- | --- |\n| a | 1 |\n\n$$\nx^2 + 1\n$$\n".into(),
+    ));
+    paint(&mut app);
+    let panel = app.agent.as_ref().unwrap();
+    assert!(
+        panel
+            .hits
+            .iter()
+            .any(|(_, hit)| matches!(hit, Hit::CopyLabeled("MD", _))),
+        "table should expose MD copy chip"
+    );
+    assert!(
+        panel
+            .hits
+            .iter()
+            .any(|(_, hit)| matches!(hit, Hit::CopyLabeled("CSV", _))),
+        "table should expose CSV copy chip"
+    );
+    assert!(
+        panel
+            .hits
+            .iter()
+            .any(|(_, hit)| matches!(hit, Hit::CopyLabeled("LaTeX", _))),
+        "block math should expose LaTeX copy chip"
+    );
+    click_hit(&mut app, |hit| matches!(hit, Hit::CopyLabeled("CSV", _)));
+    assert_eq!(app.clipboard.copied.as_deref(), Some("K,V\na,1"));
+}
+
+#[test]
+fn agent_markdown_inline_math_keeps_body_style_and_runs_shell_button() {
+    let (mut app, turn) = test_panel(0);
+    app.agent.as_mut().unwrap().event(Event::Delta(
+        turn,
+        "inline-math-shell".into(),
+        DeltaKind::Message,
+        "Formula $x^2 + 1$ inline.\n\n```sh\necho hi\n```\n".into(),
+    ));
+    paint(&mut app);
+    let panel = app.agent.as_ref().unwrap();
+    assert!(
+        panel
+            .hits
+            .iter()
+            .any(|(_, hit)| matches!(hit, Hit::ToggleAgentCodeWrap)),
+        "code block should expose wrap toggle button"
+    );
+    assert!(
+        panel
+            .hits
+            .iter()
+            .any(|(_, hit)| matches!(hit, Hit::RunAgentCode(cmd) if cmd.trim() == "echo hi")),
+        "shell code block should expose run-in-terminal button"
+    );
+}
+
+#[test]
+fn agent_markdown_mini_toc_renders_for_long_multi_heading_reply() {
+    let (mut app, turn) = test_panel(0);
+    let body = format!(
+        "# Section One\n\n{}\n\n## Section Two\n\n{}\n\n### Section Three\n\n{}\n",
+        "Detailed explanation text. ".repeat(6),
+        "More explanation text. ".repeat(6),
+        "Final details text. ".repeat(6),
+    );
+    app.agent.as_mut().unwrap().event(Event::Delta(
+        turn.clone(),
+        "mini-toc".into(),
+        DeltaKind::Message,
+        body,
+    ));
+    paint(&mut app);
+    let collapsed_h = app.agent.as_ref().unwrap().conversations[&turn.session]
+        .transcript
+        .cards
+        .back()
+        .unwrap()
+        .height;
+    assert!(
+        app.agent
+            .as_ref()
+            .unwrap()
+            .hits
+            .iter()
+            .any(|(_, hit)| matches!(hit, Hit::ToggleMarkdownDetails(..))),
+        "long multi-heading reply should render collapsible mini TOC"
+    );
+    click_hit(&mut app, |hit| {
+        matches!(hit, Hit::ToggleMarkdownDetails(..))
+    });
+    paint(&mut app);
+    let expanded_h = app.agent.as_ref().unwrap().conversations[&turn.session]
+        .transcript
+        .cards
+        .back()
+        .unwrap()
+        .height;
+    assert!(
+        expanded_h > collapsed_h,
+        "expanding mini TOC should increase card height ({expanded_h} <= {collapsed_h})"
+    );
+    assert!(
+        app.agent
+            .as_ref()
+            .unwrap()
+            .hits
+            .iter()
+            .any(|(_, hit)| matches!(hit, Hit::JumpMarkdownAnchor(_, a) if a == "#section-two")),
+        "expanded mini TOC should link to heading anchors"
+    );
+}
+
+#[test]
+fn agent_find_bar_matches_and_steps_between_cards() {
+    let (mut app, turn) = test_panel(0);
+    let panel = app.agent.as_mut().unwrap();
+    panel.event(Event::Delta(
+        turn.clone(),
+        "m1".into(),
+        DeltaKind::Message,
+        "first alpha needle\n".into(),
+    ));
+    panel.event(Event::Delta(
+        turn.clone(),
+        "m2".into(),
+        DeltaKind::Message,
+        "unrelated text\n".into(),
+    ));
+    panel.event(Event::Delta(
+        turn,
+        "m3".into(),
+        DeltaKind::Message,
+        "second ALPHA needle\n".into(),
+    ));
+    panel.find_open = true;
+    panel.find_focused = true;
+    panel.find_field.set_text("alpha");
+    paint(&mut app);
+    let matches = app.agent.as_ref().unwrap().find_matches();
+    assert_eq!(matches.len(), 2);
+    click_hit(&mut app, |hit| matches!(hit, Hit::AgentFindNext));
+    assert_eq!(app.agent.as_ref().unwrap().find_current, 1);
+    click_hit(&mut app, |hit| matches!(hit, Hit::AgentFindPrev));
+    assert_eq!(app.agent.as_ref().unwrap().find_current, 0);
+    click_hit(&mut app, |hit| matches!(hit, Hit::AgentFindClose));
+    assert!(!app.agent.as_ref().unwrap().find_open);
+    assert!(app.agent.as_ref().unwrap().find_query.is_empty());
 }
 
 #[test]

@@ -734,6 +734,46 @@ impl App {
                 }
                 vec![MenuEntry::Item(MenuCommand::ToggleBlame, true)]
             }
+            MenuTarget::AgentMessage {
+                has_selection,
+                link,
+                code,
+                diagram,
+                command,
+                show_raw,
+                ..
+            } => {
+                let mut items = Vec::new();
+                if *has_selection {
+                    items.push(MenuEntry::Item(MenuCommand::AgentCopySelection, true));
+                    items.push(MenuEntry::Separator);
+                }
+                if link.is_some() {
+                    items.push(MenuEntry::Item(MenuCommand::AgentOpenLink, true));
+                    items.push(MenuEntry::Item(MenuCommand::AgentCopyLink, true));
+                    items.push(MenuEntry::Separator);
+                }
+                if code.is_some() {
+                    items.push(MenuEntry::Item(MenuCommand::AgentCopyCode, true));
+                }
+                if command.is_some() {
+                    items.push(MenuEntry::Item(MenuCommand::AgentRunCode, true));
+                }
+                if diagram.is_some() {
+                    items.push(MenuEntry::Item(MenuCommand::AgentExpandDiagram, true));
+                }
+                if code.is_some() || command.is_some() || diagram.is_some() {
+                    items.push(MenuEntry::Separator);
+                }
+                items.push(MenuEntry::Item(MenuCommand::AgentCopyMarkdown, true));
+                items.push(MenuEntry::Item(MenuCommand::AgentCopyRichHtml, true));
+                items.push(MenuEntry::Separator);
+                items.push(MenuEntry::Item(
+                    MenuCommand::AgentToggleRaw(*show_raw),
+                    true,
+                ));
+                items
+            }
             MenuTarget::WorkspaceTab(path) => {
                 let mut menu = workspace_tab_menu(self.workspace_tabs().len());
                 if let Some(i) = self.experiment_index(path) {

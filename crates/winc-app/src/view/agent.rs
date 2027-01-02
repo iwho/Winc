@@ -109,6 +109,140 @@ pub(in crate::view) fn entry_tooltip(app: &App) -> Option<(Rect, String)> {
     ))
 }
 
+fn draw_find_bar(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, bar: Rect) {
+    let p = app.palette.clone();
+    surface(frame, bar, p.popup_bg, p.border, RADIUS_ROW, bar);
+    let matches = panel.find_matches();
+    let total = matches.len();
+    if total > 0 && panel.find_current >= total {
+        panel.find_current = 0;
+    }
+    let btn_w = 22.0;
+    let close_r = Rect::new(bar.right() - btn_w - 3.0, bar.y + 3.0, btn_w, bar.h - 6.0);
+    let next_r = Rect::new(close_r.x - btn_w - 2.0, close_r.y, btn_w, close_r.h);
+    let prev_r = Rect::new(next_r.x - btn_w - 2.0, close_r.y, btn_w, close_r.h);
+    let count_label = if panel.find_query.trim().is_empty() {
+        String::new()
+    } else if total == 0 {
+        "0/0".to_owned()
+    } else {
+        format!("{}/{}", panel.find_current + 1, total)
+    };
+    let count_w = if count_label.is_empty() {
+        0.0
+    } else {
+        frame
+            .measure_compat(AgentFont::Ui, app.fonts.ui_small, &count_label)
+            .ceil()
+            + 8.0
+    };
+    let count_r = Rect::new(prev_r.x - count_w, bar.y, count_w, bar.h);
+    let input_r = Rect::new(
+        bar.x + 6.0,
+        bar.y + 3.0,
+        (count_r.x - bar.x - 10.0).max(24.0),
+        bar.h - 6.0,
+    );
+    let (mx, my) = app.mouse();
+    let focused = app.focus == Focus::Agent && panel.find_open && panel.find_focused;
+    panel.find_field.view.area = input_r;
+    if panel.find_field.text().is_empty() {
+        ui_text_small(
+            frame,
+            app,
+            input_r.x + 2.0,
+            input_r,
+            t!("agent-find-placeholder"),
+            p.text_dim,
+            input_r,
+        );
+    } else {
+        ui_text_small(
+            frame,
+            app,
+            input_r.x + 2.0,
+            input_r,
+            panel.find_field.text(),
+            p.text,
+            input_r,
+        );
+    }
+    if focused && app.blink.visible {
+        let before = &panel.find_field.text()[..panel.find_field.caret().min(panel.find_field.text().len())];
+        let cx = input_r.x + 2.0 + frame.measure_compat(AgentFont::Ui, app.fonts.ui_small, before);
+        frame.rect_clipped_compat(
+            Rect::new(cx, input_r.y + 3.0, 1.5, (input_r.h - 6.0).max(8.0)),
+            p.caret,
+            0.0,
+            input_r,
+        );
+    }
+    if !count_label.is_empty() {
+        ui_text_small(
+            frame,
+            app,
+            count_r.x + 4.0,
+            count_r,
+            &count_label,
+            p.text_muted,
+            count_r,
+        );
+    }
+    let draw_icon_btn = |frame: &mut Frame<'_>, r: Rect, icon: fn(&mut Frame<'_>, (f32, f32), Color, Rect)| {
+        let hovered = app.cursor_inside() && r.contains(mx, my);
+        if hovered {
+            frame.rect_clipped_compat(r, p.hover, RADIUS_ROW, bar);
+        }
+        icon(frame, center(r), if hovered { p.text } else { p.text_muted }, bar);
+    };
+    draw_icon_btn(frame, prev_r, |f, c, col, clip| {
+        icons::chevron(f, c, 7.0, icons::Direction::Up, col, clip);
+    });
+    draw_icon_btn(frame, next_r, |f, c, col, clip| {
+        icons::chevron(f, c, 7.0, icons::Direction::Down, col, clip);
+    });
+    draw_icon_btn(frame, close_r, |f, c, col, clip| {
+        icons::close(f, c, 8.0, col, clip);
+    });
+    panel.hits.push((input_r, Hit::AgentFindFocus));
+    panel.hits.push((prev_r, Hit::AgentFindPrev));
+    panel.hits.push((next_r, Hit::AgentFindNext));
+    panel.hits.push((close_r, Hit::AgentFindClose));
+}
+
+fn draw_image_lightbox(
+    app: &App,
+    frame: &mut Frame<'_>,
+    panel: &mut Panel,
+    area: Rect,
+    url: &str,
+) {
+    let p = app.palette.clone();
+    frame.rect_clipped_compat(area, Color { r: 0.0, g: 0.0, b: 0.0, a: 0.72 }, 0.0, area);
+    if let Some(winc_typeset::ImageSlot::Ready {
+        picture: Some(pic), ..
+    }) = panel.markdown_images.get(url)
+    {
+        let pad = 28.0;
+        let max_w = (area.w - pad * 2.0).max(32.0);
+        let max_h = (area.h - pad * 2.0).max(32.0);
+        let scale = (max_w / pic.width.max(1) as f32)
+            .min(max_h / pic.height.max(1) as f32)
+            .min(2.0);
+        let dw = (pic.width as f32 * scale).round().max(1.0) as u32;
+        let dh = (pic.height as f32 * scale).round().max(1.0) as u32;
+        let pixels = pic.render(dw, dh);
+        let x = area.x + (area.w - pixels.width as f32) / 2.0;
+        let y = area.y + (area.h - pixels.height as f32) / 2.0;
+        frame.pixels((x, y), pixels.width, pixels.height, &pixels.rgba, area);
+    }
+    let close_r = Rect::new(area.right() - 34.0, area.y + 10.0, 24.0, 24.0);
+    frame.rect_clipped_compat(close_r, p.popup_bg, RADIUS_ROW, area);
+    icons::close(frame, center(close_r), 10.0, p.text, close_r);
+    panel.hits.insert(0, (close_r, Hit::CloseAgentImage));
+    panel.hits.push((area, Hit::CloseAgentImage));
+}
+
 /// Returns the highlighted drop target rectangle inside the Agent sidebar when dragging files over it.
 pub(in crate::view) fn drop_rect(app: &App, mx: f32, my: f32) -> Option<Rect> {
     if app.file_hover() != Some(&crate::app::DropZone::Agent)
@@ -450,6 +584,14 @@ fn draw_panel(
             Tab::Chat if panel.elicitation().is_some() => draw_elicitation(app, frame, panel, area),
             Tab::Chat => {
                 let mut chat = area;
+                if panel.find_open {
+                    panel.find_query = panel.find_field.text().to_owned();
+                    let bar_h = 28.0_f32.min(chat.h);
+                    let bar = Rect::new(chat.x, chat.y, chat.w, bar_h);
+                    chat.y += bar_h + 2.0;
+                    chat.h = (chat.h - bar_h - 2.0).max(0.0);
+                    draw_find_bar(app, frame, panel, bar);
+                }
                 let thinking = panel.thinking();
                 if thinking {
                     let height = ROW.min(area.h);
@@ -480,6 +622,9 @@ fn draw_panel(
         } else {
             app.agent_pet.hide();
         }
+    }
+    if let Some(url) = panel.lightbox_image.clone() {
+        draw_image_lightbox(app, frame, panel, pane, &url);
     }
     if !in_shell && panel.workspace_prompt_open() {
         draw_workspace_prompt(app, frame, panel, body);
@@ -789,6 +934,8 @@ fn draw_catalog(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, area: Rect)
 pub(crate) struct CardLayout {
     width: f32,
     size: f32,
+    nowrap: bool,
+    show_raw: bool,
     palette: std::sync::Arc<winc_theme::Palette>,
     expanded: bool,
     show_all_output: bool,
@@ -803,6 +950,13 @@ impl CardLayout {
             Body::Command(command) => command.output_max_scroll,
             _ => 0.0,
         }
+    }
+
+    pub(crate) fn find_markdown_anchor(&self, anchor: &str) -> Option<(f32, f32)> {
+        let Body::Markdown(blocks) = &self.body else {
+            return None;
+        };
+        blocks.iter().find_map(|block| block.find_anchor(anchor))
     }
 
     pub(crate) fn scroll_table(&mut self, section: usize, table: usize, pixels: f32) {
@@ -948,10 +1102,14 @@ fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
     } else {
         0
     };
+    let nowrap = app.state.markdown_code_nowrap;
+    let show_raw = card.show_raw;
     let layout = card.layout.as_ref();
     let same_geometry = layout.is_some_and(|layout| {
         layout.width == width
             && layout.size == app.fonts.ui
+            && layout.nowrap == nowrap
+            && layout.show_raw == show_raw
             && layout.user_preview_rows == user_preview_rows
             && std::sync::Arc::ptr_eq(&layout.palette, &app.palette)
     });
@@ -968,7 +1126,7 @@ fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
     let mut user_overflow = false;
     let body = if compact {
         Body::Lines(Vec::new())
-    } else if matches!(card.item.kind, ItemKind::Message | ItemKind::Commentary) {
+    } else if matches!(card.item.kind, ItemKind::Message | ItemKind::Commentary) && !show_raw {
         let previous = card
             .layout
             .take()
@@ -983,6 +1141,10 @@ fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
             &card.item.text,
             content_width,
             previous.unwrap_or_default(),
+            &card.toggled_markdown,
+            &mut card.markdown_memo,
+            app.palette.group_bg,
+            nowrap,
         ))
     } else if card.is_command_card() && card.expanded {
         Body::Command(command::layout(frame, app, card, content_width))
@@ -1001,7 +1163,10 @@ fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
             card.item.kind,
             ItemKind::User | ItemKind::Plan | ItemKind::Error
         );
-        let text = if matches!(card.item.kind, ItemKind::User | ItemKind::Plan) || card.expanded {
+        let text = if matches!(card.item.kind, ItemKind::User | ItemKind::Plan)
+            || show_raw
+            || card.expanded
+        {
             card.item.text.as_str()
         } else {
             winc_agent::prefix(&card.item.text, 512)
@@ -1017,7 +1182,7 @@ fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
             if !card.expanded {
                 lines.truncate(user_preview_rows);
             }
-        } else if !card.expanded {
+        } else if !card.expanded && !show_raw {
             lines.truncate(if card.item.kind == ItemKind::Plan {
                 plan::COLLAPSED_MAX_STEPS
             } else {
@@ -1071,6 +1236,8 @@ fn layout_card(frame: &mut Frame<'_>, app: &App, card: &mut Card, width: f32) {
     card.layout = Some(CardLayout {
         width,
         size: app.fonts.ui,
+        nowrap,
+        show_raw,
         palette: app.palette.clone(),
         expanded: card.expanded,
         show_all_output: card.show_all_output,
@@ -1411,6 +1578,21 @@ pub(super) fn tooltip(app: &App) -> Option<(Rect, String)> {
                 Hit::OpenCommandOutput(_) => t!("agent-open-output"),
                 Hit::RunCommand(_) => t!("agent-run-terminal"),
                 Hit::CopyQuote(_) => t!("agent-copy"),
+                Hit::ToggleAgentCodeWrap => {
+                    if app.state.markdown_code_nowrap {
+                        t!("preview-markdown-code-wrap-on")
+                    } else {
+                        t!("preview-markdown-code-wrap-off")
+                    }
+                }
+                Hit::RunAgentCode(_) => t!("agent-menu-run-code"),
+                Hit::ExpandAgentDiagram(_) => t!("agent-menu-expand-diagram"),
+                Hit::CopyLabeled("MD", _) => t!("agent-copy-table-md"),
+                Hit::CopyLabeled("CSV", _) => t!("agent-copy-table-csv"),
+                Hit::CopyLabeled("LaTeX", _) => t!("agent-copy-latex"),
+                Hit::OpenUrl(url) => return Some((*rect, url.clone())),
+                Hit::Open(link, _) => return Some((*rect, link.path_str().into_owned())),
+                Hit::JumpMarkdownAnchor(_, anchor) => return Some((*rect, anchor.clone())),
                 Hit::ToggleTaskDock => t!("agent-toggle-tasks-tooltip"),
                 Hit::ToggleUsagePopover => t!("agent-usage-tooltip"),
                 Hit::Show(Tab::Models) => {

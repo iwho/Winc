@@ -51,8 +51,12 @@ pub(in crate::view) fn draw_diagram_view(app: &mut App, frame: &mut Frame<'_>) {
     let Some(view) = app.preview.markdown.diagram.as_ref() else {
         return;
     };
-    let shown =
-        app.preview.markdown.area.w > 0.0 && app.editor.active().is_some_and(|d| d.id == view.doc);
+    let shown = match view.doc {
+        Some(doc) => {
+            app.preview.markdown.area.w > 0.0 && app.editor.active().is_some_and(|d| d.id == doc)
+        }
+        None => app.agent.as_ref().is_some_and(|p| p.shown),
+    };
     if !shown {
         app.close_diagram_view();
         return;

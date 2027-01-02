@@ -376,6 +376,7 @@ impl App {
         self.poll_copied_images();
         self.poll_page_images();
         self.poll_markdown();
+        self.poll_agent_markdown_images();
         self.poll_pdf();
         self.poll_tables();
         self.poll_wallpaper();

@@ -1,3 +1,8 @@
+use std::sync::Arc;
+
+use winc_preview::markdown::{Alert, Align, Block, IMAGE_MARK, Inline, Item as ListItem, Style};
+use winc_typeset::{Colors, Cx, Env, Out, Span};
+
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -80,6 +85,14 @@ pub(super) struct ChatTypeset<'a, 'f> {
     pub(super) base: f32,
     pub(super) style: ChatStyle,
     pub(super) memo: &'a mut Memo,
+    pub(super) toggled: &'a HashSet<u64>,
+    pub(super) surface: Color,
+    pub(super) nowrap: bool,
+    pub(super) toggles: HashMap<u64, u32>,
+    pub(super) anchors: Vec<(String, f32, f32)>,
+    pub(super) table_copies: Vec<(Rect, Arc<str>, Arc<str>)>,
+    pub(super) math_copies: Vec<(Rect, Arc<str>)>,
+    pub(super) image_slots: Vec<(Rect, String, String)>,
     pub(super) text: String,
     pub(super) chars: usize,
 }
@@ -89,14 +102,21 @@ impl ChatTypeset<'_, '_> {
         let mut out = Out::default();
         self.text.clear();
         self.chars = 0;
+        self.anchors.clear();
+        self.table_copies.clear();
+        self.math_copies.clear();
+        self.image_slots.clear();
+        let _ = self.memo.take_touched();
         let flow = self.block(block, 0.0, 0.0, width, env, &mut out);
+        out.anchors.extend(self.anchors.drain(..));
+        let memo_keys = self.memo.take_touched();
         let mut laid = LaidBlock::new(
             flow.height,
             out.items,
             out.anchors,
             std::mem::take(&mut self.text).into_boxed_str(),
             self.chars,
-            Box::default(),
+            memo_keys,
         );
         laid.scrolls = out.scrolls;
         laid
@@ -142,14 +162,42 @@ impl ChatTypeset<'_, '_> {
         out: &mut Out,
     ) -> Flow {
         match block {
-            Block::Paragraph(inline) if !has_math(inline) => {
+            Block::Paragraph(inline)
+                if inline.text.trim().chars().count() == 1
+                    && inline.text.trim().starts_with(IMAGE_MARK)
+                    && inline.images.len() == 1
+                    && !crate::app::preview::markdown::targets::is_remote(&inline.images[0].url) =>
+            {
+                let img = &inline.images[0];
+                let h = img
+                    .height
+                    .map_or(140.0, |px| (px as f32).clamp(32.0, 320.0));
+                let w = match img.width {
+                    Some(winc_preview::markdown::Length::Px(px)) => (px as f32).min(width),
+                    Some(winc_preview::markdown::Length::Percent(bp)) => {
+                        width * (bp as f32 / 10_000.0)
+                    }
+                    None => width,
+                }
+                .max(48.0);
+                let alt = if img.alt.is_empty() {
+                    winc_i18n::t!("preview-markdown-image-alt").to_owned()
+                } else {
+                    img.alt.clone()
+                };
+                self.image_slots
+                    .push((Rect::new(x, y, w, h), img.url.clone(), alt));
+                Flow {
+                    height: h,
+                    first_baseline: None,
+                }
+            }
+            Block::Paragraph(inline) => {
                 self.flow(inline, x, y, width, self.body_para(env), &mut out.items)
             }
-            Block::Heading(level, inline) if !has_math(inline) => {
-                self.heading(*level, inline, x, y, width, env, out)
-            }
+            Block::Heading(level, inline) => self.heading(*level, inline, x, y, width, env, out),
             Block::Code { lang, text, .. } if lang != "mermaid" => {
-                self.code(lang, text, x, y, width, &mut out.items)
+                self.code(lang, text, x, y, width, out)
             }
             Block::Quote(alert, blocks) => self.quote(*alert, blocks, x, y, width, env, out),
             Block::List(start, items) => self.list(*start, items, x, y, width, env, out),
@@ -160,7 +208,26 @@ impl ChatTypeset<'_, '_> {
                 summary,
                 blocks,
             } => self.details(*open, summary, blocks, x, y, width, env, out),
-            // 表格、公式、Mermaid 图及包含行内公式的段落继续委托给 winc-typeset。
+            Block::Table(aligns, rows, _) => {
+                let flow = self.delegate(block, x, y, width, env, out);
+                let md = format_table_markdown(aligns, rows);
+                let csv = format_table_csv(rows);
+                self.table_copies.push((
+                    Rect::new(x, y, width, flow.height),
+                    Arc::from(md),
+                    Arc::from(csv),
+                ));
+                flow
+            }
+            Block::Math(tex, _) => {
+                let flow = self.delegate(block, x, y, width, env, out);
+                self.math_copies.push((
+                    Rect::new(x, y, width, flow.height),
+                    Arc::from(tex.as_str()),
+                ));
+                flow
+            }
+            // Mermaid 图等其余块继续委托给 winc-typeset。
             _ => self.delegate(block, x, y, width, env, out),
         }
     }
@@ -210,6 +277,8 @@ impl ChatTypeset<'_, '_> {
             });
             flow.height += gap + 1.0;
         }
+        out.anchors
+            .push((winc_preview::markdown::slug(&inline.text), y, flow.height));
         flow
     }
 
@@ -220,36 +289,127 @@ impl ChatTypeset<'_, '_> {
         x: f32,
         y: f32,
         width: f32,
-        out: &mut Vec<Mark>,
+        out: &mut Out,
     ) -> Flow {
+        let (syntax_lang, file_path) = parse_fence_info(lang);
         let size = (self.base * 0.88).round().max(10.0);
         let line_h = (size * 1.5).round();
         let metrics = self.frame.metrics_compat(AgentFont::Mono, size);
         let room = (width - CODE_PAD_X * 2.0).max(size);
-        let language = winc_syntax::fence(lang);
+        let language = winc_syntax::fence(syntax_lang);
+        let is_diff = syntax_lang.eq_ignore_ascii_case("diff");
+        let is_command = winc_typeset::runs_in_terminal(syntax_lang);
         let tokens = language.map_or_else(Vec::new, |l| winc_syntax::highlight_block(l, text));
-        let bg_at = out.len();
+        let bg_at = out.items.len();
         let mut top = y + CODE_HEADER + CODE_PAD_Y;
         let mut first_baseline = None;
+        let line_room = if self.nowrap { f32::INFINITY } else { room };
+        let mut max_line_w = 0.0_f32;
+        let diff_added = self.app.palette.git_added.alpha(0.14);
+        let diff_deleted = self.app.palette.git_deleted.alpha(0.14);
+        let diff_hunk = self.app.palette.accent.alpha(0.10);
 
-        for (n, line) in text.split('\n').enumerate() {
+        let all_lines: Vec<&str> = text.split('\n').collect();
+        const CODE_COLLAPSE_LINES: usize = 24;
+        let fold_id = (all_lines.len() > CODE_COLLAPSE_LINES).then(|| {
+            let base_id = winc_typeset::memo_key(|h| {
+                std::hash::Hash::hash("code-fold", h);
+                std::hash::Hash::hash(lang, h);
+                std::hash::Hash::hash(text, h);
+            });
+            let seen = self.toggles.entry(base_id).or_default();
+            let id = if *seen == 0 {
+                base_id
+            } else {
+                winc_typeset::memo_key(|h| {
+                    std::hash::Hash::hash(&base_id, h);
+                    std::hash::Hash::hash(seen, h);
+                })
+            };
+            *seen += 1;
+            id
+        });
+        let code_collapsed = fold_id.is_some_and(|id| !self.toggled.contains(&id));
+        let shown_lines = if code_collapsed {
+            &all_lines[..CODE_COLLAPSE_LINES]
+        } else {
+            &all_lines[..]
+        };
+
+        for (n, &line) in shown_lines.iter().enumerate() {
+            let line_bg = if is_diff {
+                if line.starts_with('+') && !line.starts_with("+++") {
+                    Some(diff_added)
+                } else if line.starts_with('-') && !line.starts_with("---") {
+                    Some(diff_deleted)
+                } else if line.starts_with("@@") {
+                    Some(diff_hunk)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let line_start_item = out.items.len();
             let flow = self.code_line(
                 line,
                 tokens.get(n).map_or(&[][..], Vec::as_slice),
                 x + CODE_PAD_X,
                 top,
-                room,
+                line_room,
                 size,
                 line_h,
                 metrics.ascent,
                 metrics.descent,
-                out,
+                &mut out.items,
             );
+            let mut line_w = 0.0_f32;
+            for item in &out.items[line_start_item..] {
+                if let Mark::Text {
+                    x: tx,
+                    span: Some(sp),
+                    ..
+                } = item
+                {
+                    let end_x = (*tx - (x + CODE_PAD_X)) + sp.advances.iter().sum::<f32>();
+                    line_w = line_w.max(end_x);
+                }
+            }
+            max_line_w = max_line_w.max(line_w);
+            if let Some(bg) = line_bg {
+                out.items.insert(
+                    line_start_item,
+                    Mark::Fill {
+                        rect: Rect::new(
+                            x + 1.0,
+                            top,
+                            (if self.nowrap {
+                                line_w + CODE_PAD_X * 2.0
+                            } else {
+                                width - 2.0
+                            })
+                            .max(width - 2.0),
+                            flow.height,
+                        ),
+                        color: bg,
+                        radius: 0.0,
+                    },
+                );
+            }
             first_baseline.get_or_insert(top + flow.first_baseline.unwrap_or(0.0));
             top += flow.height;
         }
 
-        let height = (top + CODE_PAD_Y - y).max(CODE_HEADER + CODE_PAD_Y * 2.0);
+        let scroll_end = out.items.len() as u32;
+        let overflow = self.nowrap && max_line_w > room + 0.5;
+        let scroller_extra = if overflow {
+            winc_typeset::SCROLL_BAR_ROOM
+        } else {
+            0.0
+        };
+        let fold_extra = if fold_id.is_some() { 26.0 } else { 0.0 };
+        let height = (top + CODE_PAD_Y + scroller_extra + fold_extra - y)
+            .max(CODE_HEADER + CODE_PAD_Y * 2.0);
         let rect = Rect::new(x, y, width, height);
 
         // 先画代码块整体背景、顶部语言栏与底部分隔线（位于代码文字之下）。
@@ -271,33 +431,129 @@ impl ChatTypeset<'_, '_> {
                 radius: 0.0,
             },
         ];
-        let lang_label = if lang.is_empty() { "code" } else { lang };
         let ui_small = self.app.fonts.ui_small;
         let ui_metrics = self.frame.metrics_compat(AgentFont::Ui, ui_small);
         let label_baseline =
             y + (CODE_HEADER - ui_metrics.ascent - ui_metrics.descent) / 2.0 + ui_metrics.ascent;
+        let header_label = match file_path {
+            Some(path) => path.to_owned(),
+            None if syntax_lang.is_empty() => "code".to_owned(),
+            None => syntax_lang.to_owned(),
+        };
+        let label_color = if file_path.is_some() {
+            self.style.link
+        } else {
+            self.style.muted
+        };
         chrome.push(Mark::Text {
             x: x + CODE_PAD_X,
             baseline: label_baseline,
-            text: lang_label.into(),
+            text: header_label.clone().into(),
             font: font(AgentFont::Ui, ui_small, Faux::default()),
-            color: self.style.muted,
+            color: label_color,
             span: None,
         });
-        out.splice(bg_at..bg_at, chrome);
+        if let Some(path) = file_path {
+            let label_w = self
+                .frame
+                .measure_compat(AgentFont::Ui, ui_small, &header_label);
+            chrome.push(Mark::Link {
+                rect: Rect::new(x + CODE_PAD_X, y, label_w, CODE_HEADER),
+                url: path.into(),
+                text: None,
+                title: None,
+                occurrence: 0,
+            });
+        }
+        let chrome_len = chrome.len() as u32;
+        out.items.splice(bg_at..bg_at, chrome);
+        if overflow {
+            let items_range = (bg_at as u32 + chrome_len)..(scroll_end + chrome_len);
+            out.scrolls.push(winc_typeset::Scroller {
+                items: items_range,
+                rect: Rect::new(
+                    x + CODE_PAD_X,
+                    y + CODE_HEADER,
+                    room,
+                    height - CODE_HEADER,
+                ),
+                content: max_line_w,
+                bg: Some(self.style.code_bg),
+            });
+        }
 
-        // 外框细描边盖在最上层，保持圆角锐利；最后压入复制按钮命中项。
-        out.push(Mark::path(
+        if let Some(id) = fold_id {
+            let toggle_h = 22.0;
+            let toggle_y = y + height - toggle_h - 3.0;
+            if code_collapsed {
+                let fade_steps = 4;
+                let fade_h = 24.0;
+                for step in 0..fade_steps {
+                    let alpha = (step + 1) as f32 / fade_steps as f32;
+                    let band_h = fade_h / fade_steps as f32;
+                    out.items.push(Mark::Fill {
+                        rect: Rect::new(
+                            x + 1.0,
+                            toggle_y - fade_h + band_h * step as f32,
+                            (width - 2.0).max(0.0),
+                            band_h + 0.5,
+                        ),
+                        color: self.style.code_bg.alpha(alpha),
+                        radius: 0.0,
+                    });
+                }
+            }
+            let label = if code_collapsed {
+                t!("agent-code-expand", count = all_lines.len()).to_string()
+            } else {
+                t!("agent-code-collapse").to_string()
+            };
+            let tw = self
+                .frame
+                .measure_compat(AgentFont::Ui, ui_small, &label);
+            let pill_w = (tw + 18.0).min((width - 16.0).max(24.0));
+            let pill = Rect::new(
+                (x + (width - pill_w) / 2.0).round(),
+                toggle_y,
+                pill_w,
+                toggle_h,
+            );
+            out.items.push(Mark::Fill {
+                rect: pill,
+                color: self.style.code_header_bg,
+                radius: toggle_h / 2.0,
+            });
+            out.items.push(Mark::Text {
+                x: pill.x + (pill.w - tw) / 2.0,
+                baseline: toggle_y
+                    + (toggle_h - ui_metrics.ascent - ui_metrics.descent) / 2.0
+                    + ui_metrics.ascent,
+                text: label.into(),
+                font: font(AgentFont::Ui, ui_small, Faux::default()),
+                color: self.style.muted,
+                span: None,
+            });
+            out.items.push(Mark::Link {
+                rect: pill,
+                url: format!("{}{id:x}", winc_typeset::DETAILS).into(),
+                text: None,
+                title: None,
+                occurrence: out.items.len(),
+            });
+        }
+
+        // 外框细描边盖在最上层，保持圆角锐利；最后压入复制/换行/运行按钮命中项。
+        out.items.push(Mark::path(
             rounded_frame(rect, CODE_RADIUS),
             1.0,
             self.style.code_border,
         ));
-        out.push(Mark::Code {
+        out.items.push(Mark::Code {
             rect,
             text: text.into(),
             chars: 0..0,
             diagram: false,
-            command: false,
+            command: is_command,
             source: None,
         });
 
@@ -321,18 +577,17 @@ impl ChatTypeset<'_, '_> {
         descent: f32,
         out: &mut Vec<Mark>,
     ) -> Flow {
-        let chars: Vec<char> = line
-            .chars()
-            .map(|c| if c == '\t' { ' ' } else { c })
-            .collect();
         let text_color = self.style.text;
-        let mut colors = vec![text_color; chars.len()];
+        let raw_chars: Vec<char> = line.chars().collect();
+        let mut raw_colors = vec![text_color; raw_chars.len()];
         for token in tokens {
             let color = self.app.palette.token(token.kind, Default::default());
-            for c in &mut colors[token.start.min(chars.len())..token.end.min(chars.len())] {
+            for c in &mut raw_colors[token.start.min(raw_chars.len())..token.end.min(raw_chars.len())]
+            {
                 *c = color;
             }
         }
+        let (chars, colors) = expand_code_tabs(&raw_chars, &raw_colors);
         let baseline_at = |top: f32| y + top + (line_h - ascent - descent) / 2.0 + ascent;
         let flush = |out: &mut Vec<Mark>,
                      run: &mut (String, Vec<f32>, usize, f32, Option<Color>),
@@ -454,11 +709,11 @@ impl ChatTypeset<'_, '_> {
         let mut first_baseline = None;
         if let Some(alert) = alert {
             let title = match alert {
-                Alert::Note => "Note",
-                Alert::Tip => "Tip",
-                Alert::Important => "Important",
-                Alert::Warning => "Warning",
-                Alert::Caution => "Caution",
+                Alert::Note => t!("agent-alert-note"),
+                Alert::Tip => t!("agent-alert-tip"),
+                Alert::Important => t!("agent-alert-important"),
+                Alert::Warning => t!("agent-alert-warning"),
+                Alert::Caution => t!("agent-alert-caution"),
             };
             let inline = Inline {
                 text: title.to_owned(),
@@ -639,6 +894,8 @@ impl ChatTypeset<'_, '_> {
             self.style.muted,
             &mut out.items,
         );
+        out.anchors
+            .push((format!("fn-{label}"), y, flow.height));
         flow
     }
 
@@ -654,6 +911,21 @@ impl ChatTypeset<'_, '_> {
         env: BlockEnv,
         out: &mut Out,
     ) -> Flow {
+        let base_id = winc_typeset::memo_key(|h| {
+            std::hash::Hash::hash("details", h);
+            std::hash::Hash::hash(&summary.text, h);
+        });
+        let seen = self.toggles.entry(base_id).or_default();
+        let id = if *seen == 0 {
+            base_id
+        } else {
+            winc_typeset::memo_key(|h| {
+                std::hash::Hash::hash(&base_id, h);
+                std::hash::Hash::hash(seen, h);
+            })
+        };
+        *seen += 1;
+        let open = open != self.toggled.contains(&id);
         let indent = (self.base * 1.25).round();
         let room = (width - indent).max(1.0);
         let para = Para {
@@ -670,6 +942,14 @@ impl ChatTypeset<'_, '_> {
             self.style.muted,
             &mut out.items,
         );
+        // 整行可点；排在 summary 内部链接之后，保证标题里的链接优先命中。
+        out.items.push(Mark::Link {
+            occurrence: out.items.len(),
+            rect: Rect::new(x, y, width, flow.height),
+            url: format!("{}{id:x}", winc_typeset::DETAILS).into(),
+            text: None,
+            title: None,
+        });
         if !open {
             return flow;
         }
@@ -767,14 +1047,13 @@ impl ChatTypeset<'_, '_> {
     ) -> Flow {
         let p = self.app.palette.clone();
         let images = HashMap::new();
-        let toggled = HashSet::new();
         let mut sub_out = Out::default();
         let mut cx = Cx {
             frame: self.frame,
             base: self.base,
             prose: winc_theme::PROSE_FONT,
             token: &|kind, scope| p.token(kind, scope),
-            surface: p.editor_bg,
+            surface: self.surface,
             accent: p.accent,
             colors: Colors::new(p.text, p.text_muted, p.accent, p.dark)
                 .with_table_stripes(p.text.alpha(if p.dark { 0.045 } else { 0.035 })),
@@ -783,7 +1062,7 @@ impl ChatTypeset<'_, '_> {
             image_path: &|_| None,
             wanted: Vec::new(),
             memo: self.memo,
-            toggled: &toggled,
+            toggled: self.toggled,
             text: String::new(),
             chars: 0,
             raw: None,
@@ -863,14 +1142,22 @@ impl ChatTypeset<'_, '_> {
             let (mut ascent, mut descent) = (main.ascent, main.descent);
             let mut line_h = para.size * para.line;
             for atom in slice {
-                if matches!(atom.kind, AtomKind::Char(_)) {
-                    let st = runs[atom.run];
-                    if st.size > para.size {
-                        let m = self.frame.metrics_compat(st.font, st.size);
-                        ascent = ascent.max(m.ascent);
-                        descent = descent.max(m.descent);
-                        line_h = line_h.max(st.size * para.line);
+                match &atom.kind {
+                    AtomKind::Char(_) => {
+                        let st = runs[atom.run];
+                        if st.size > para.size {
+                            let m = self.frame.metrics_compat(st.font, st.size);
+                            ascent = ascent.max(m.ascent);
+                            descent = descent.max(m.descent);
+                            line_h = line_h.max(st.size * para.line);
+                        }
                     }
+                    AtomKind::Math { boxed, .. } => {
+                        ascent = ascent.max(boxed.asc + 1.0);
+                        descent = descent.max(boxed.desc + 1.0);
+                        line_h = line_h.max(boxed.asc + boxed.desc + 4.0);
+                    }
+                    _ => {}
                 }
             }
             let half = ((line_h - ascent - descent) / 2.0).max(0.0);
@@ -903,7 +1190,7 @@ impl ChatTypeset<'_, '_> {
         }
     }
 
-    fn style_of(&self, style: Style, para: Para) -> RunStyle {
+    fn style_of(&self, inline: &Inline, style: Style, para: Para) -> RunStyle {
         let code = style.has(Style::CODE);
         let note = style.has(Style::NOTE);
         let (sup, sub) = (style.has(Style::SUP), style.has(Style::SUB));
@@ -916,6 +1203,15 @@ impl ChatTypeset<'_, '_> {
         } else {
             para.size
         };
+        let rgba = |index: u16| -> Option<Color> {
+            let &[r, g, b, a] = inline.colors.get(index.checked_sub(1)? as usize)?;
+            Some(Color {
+                r: f32::from(r) / 255.0,
+                g: f32::from(g) / 255.0,
+                b: f32::from(b) / 255.0,
+                a: f32::from(a) / 255.0,
+            })
+        };
         RunStyle {
             font: if code {
                 AgentFont::Mono
@@ -927,13 +1223,14 @@ impl ChatTypeset<'_, '_> {
                 italic: style.has(Style::EMPHASIS),
             },
             size,
-            color: if style.has(Style::SYNTAX) {
+            color: rgba(style.color).unwrap_or(if style.has(Style::SYNTAX) {
                 self.style.muted
             } else if style.link != 0 || note {
                 self.style.link
             } else {
                 para.color
-            },
+            }),
+            background: rgba(style.background),
             flags: style.flags,
             link: style.link,
             rise: if note || sup {
@@ -952,7 +1249,7 @@ impl ChatTypeset<'_, '_> {
         let mut images = inline.images.iter();
         for (range, style) in inline.runs() {
             let run = runs.len();
-            let st = self.style_of(style, para);
+            let st = self.style_of(inline, style, para);
             runs.push(st);
             let code = style.has(Style::CODE);
             let pad = (st.size * 0.28).round().max(3.0);
@@ -984,14 +1281,49 @@ impl ChatTypeset<'_, '_> {
             } else {
                 0.0
             };
+            if style.has(Style::MATH) {
+                let tex = &inline.text[range];
+                let boxed = Arc::new(winc_typeset::lay_inline_math(
+                    self.frame,
+                    winc_theme::PROSE_FONT,
+                    tex,
+                    st.size,
+                    st.color,
+                    self.style.dark,
+                ));
+                let prev = atoms.last().and_then(|a| match a.kind {
+                    AtomKind::Char(p) => Some(p),
+                    _ => None,
+                });
+                atoms.push(Atom {
+                    kind: AtomKind::Math {
+                        boxed: boxed.clone(),
+                        tex: Arc::from(tex),
+                    },
+                    width: boxed.w + 2.0,
+                    run,
+                    brk: !prev.is_some_and(no_break_after) && !atoms.is_empty(),
+                    space: false,
+                });
+                continue;
+            }
             for c in inline.text[range].chars() {
                 if c == IMAGE_MARK {
-                    let alt = images
-                        .next()
+                    let image = images.next();
+                    let alt = image
                         .filter(|img| !img.alt.is_empty())
                         .map_or(winc_i18n::t!("preview-markdown-image-alt"), |img| {
                             img.alt.as_str()
                         });
+                    if let Some(img) = image
+                        && crate::app::preview::markdown::targets::is_remote(&img.url)
+                    {
+                        let badge = format!("[{alt} ↗]");
+                        for ch in badge.chars() {
+                            Self::push_char(&mut atoms, ch, run);
+                        }
+                        continue;
+                    }
                     for alt_c in alt.chars() {
                         Self::push_char(&mut atoms, alt_c, run);
                     }
@@ -1060,9 +1392,28 @@ impl ChatTypeset<'_, '_> {
             AtomKind::Char(previous) => Some(previous),
             _ => None,
         });
-        let brk = match prev {
-            Some(p) => can_break(p, c),
-            None => !atoms.is_empty() && !no_break_before(c),
+        let joined_cluster = prev.is_some_and(|p| {
+            p == '\u{200D}'
+                || c == '\u{200D}'
+                || matches!(
+                    c,
+                    '\u{0300}'..='\u{036F}'
+                        | '\u{1AB0}'..='\u{1AFF}'
+                        | '\u{1DC0}'..='\u{1DFF}'
+                        | '\u{20D0}'..='\u{20FF}'
+                        | '\u{FE0E}'..='\u{FE0F}'
+                        | '\u{FE20}'..='\u{FE2F}'
+                        | '\u{1F3FB}'..='\u{1F3FF}'
+                        | '\u{E0020}'..='\u{E007F}'
+                )
+        });
+        let brk = if joined_cluster {
+            false
+        } else {
+            match prev {
+                Some(p) => can_break(p, c),
+                None => !atoms.is_empty() && !no_break_before(c),
+            }
         };
         atoms.push(Atom {
             kind: AtomKind::Char(c),
@@ -1092,6 +1443,19 @@ impl ChatTypeset<'_, '_> {
             let start = *pen;
             let j = i + atoms[i..].iter().take_while(|atom| atom.run == run).count();
             let chunk = &atoms[i..j];
+            if chunk.len() == 1
+                && let AtomKind::Math { boxed, tex } = &chunk[0].kind
+            {
+                let dx = *pen + 1.0;
+                for item in &boxed.items {
+                    out.push(item.moved(dx, baseline - st.rise, 0));
+                }
+                self.text.push_str(tex);
+                self.chars += tex.chars().count();
+                *pen += chunk[0].width;
+                i = j;
+                continue;
+            }
             let leading: f32 = chunk
                 .iter()
                 .take_while(|atom| !matches!(atom.kind, AtomKind::Char(_)))
@@ -1173,6 +1537,25 @@ impl ChatTypeset<'_, '_> {
                     },
                 );
             }
+            if let Some(bg) = st.background
+                && end > start
+            {
+                let m = self.frame.metrics_compat(st.font, st.size);
+                let pad = st.size * 0.08;
+                out.insert(
+                    group,
+                    Mark::Fill {
+                        rect: Rect::new(
+                            start,
+                            baseline - m.ascent - pad,
+                            end - start,
+                            m.ascent + m.descent + pad * 2.0,
+                        ),
+                        color: bg,
+                        radius: 2.0,
+                    },
+                );
+            }
             if st.flags & Style::MARK != 0 && end > start {
                 let m = self.frame.metrics_compat(st.font, st.size);
                 let pad = st.size * 0.1;
@@ -1210,6 +1593,12 @@ impl ChatTypeset<'_, '_> {
             if st.link != 0
                 && let Some(url) = inline.links.get(st.link as usize - 1)
             {
+                if st.flags & Style::NOTE != 0
+                    && let Some(num) = url.strip_prefix("#fn-")
+                {
+                    self.anchors
+                        .push((format!("fnref-{num}"), top, height));
+                }
                 if st.flags & Style::CODE == 0 && end > start {
                     out.push(Mark::Fill {
                         rect: Rect::new(start, baseline + st.size * 0.16, end - start, 1.0),
@@ -1236,6 +1625,7 @@ struct RunStyle {
     pub(super) faux: Faux,
     pub(super) size: f32,
     pub(super) color: Color,
+    pub(super) background: Option<Color>,
     pub(super) flags: u16,
     pub(super) link: u16,
     pub(super) rise: f32,
@@ -1252,11 +1642,120 @@ struct Atom {
 enum AtomKind {
     Char(char),
     Pad { leading: bool, gap: f32 },
+    Math {
+        boxed: Arc<winc_typeset::InlineMath>,
+        tex: Arc<str>,
+    },
     Newline,
 }
 
-fn has_math(inline: &Inline) -> bool {
-    inline.runs.iter().any(|run| run.style.has(Style::MATH))
+/// 将 Markdown 表格序列化为 GFM Markdown 源码（供表格一键复制）。
+pub(super) fn format_table_markdown(aligns: &[Align], rows: &[Vec<Inline>]) -> String {
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0).max(aligns.len());
+    if cols == 0 || rows.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for (r, row) in rows.iter().enumerate() {
+        out.push('|');
+        for c in 0..cols {
+            let cell = row
+                .get(c)
+                .map_or("", |inline| inline.text.trim())
+                .replace('|', "\\|")
+                .replace('\n', " ");
+            out.push(' ');
+            out.push_str(&cell);
+            out.push_str(" |");
+        }
+        out.push('\n');
+        if r == 0 {
+            out.push('|');
+            for c in 0..cols {
+                let sep = match aligns.get(c).copied().unwrap_or(Align::None) {
+                    Align::Left => ":---",
+                    Align::Center => ":---:",
+                    Align::Right => "---:",
+                    Align::None => "---",
+                };
+                out.push(' ');
+                out.push_str(sep);
+                out.push_str(" |");
+            }
+            out.push('\n');
+        }
+    }
+    out.trim_end_matches('\n').to_owned()
+}
+
+/// 将 Markdown 表格序列化为 RFC 4180 CSV（供表格一键复制）。
+pub(super) fn format_table_csv(rows: &[Vec<Inline>]) -> String {
+    let mut out = String::new();
+    for (r, row) in rows.iter().enumerate() {
+        if r > 0 {
+            out.push('\n');
+        }
+        for (c, cell) in row.iter().enumerate() {
+            if c > 0 {
+                out.push(',');
+            }
+            let text = cell.text.trim();
+            if text.contains([',', '"', '\n', '\r']) {
+                out.push('"');
+                out.push_str(&text.replace('"', "\"\""));
+                out.push('"');
+            } else {
+                out.push_str(text);
+            }
+        }
+    }
+    out
+}
+
+/// 解析代码块 fence info 字符串（如 `rust:src/main.rs` 或 `ts title="foo.ts"`）。
+pub(super) fn parse_fence_info(info: &str) -> (&str, Option<&str>) {
+    let trimmed = info.trim();
+    if trimmed.is_empty() {
+        return ("", None);
+    }
+    if let Some((lang, rest)) = trimmed.split_once(':') {
+        let path = rest.split_whitespace().next().unwrap_or("").trim();
+        if !path.is_empty()
+            && !lang.contains(' ')
+            && !path.starts_with("//")
+            && (path.contains('/') || path.contains('\\') || path.contains('.'))
+        {
+            return (lang.trim(), Some(path));
+        }
+    }
+    let mut parts = trimmed.split_whitespace();
+    let lang = parts.next().unwrap_or("");
+    let title = parts.find_map(|part| {
+        part.strip_prefix("title=")
+            .map(|v| v.trim_matches(|c| c == '"' || c == '\''))
+            .filter(|v| !v.is_empty())
+    });
+    (lang, title)
+}
+
+pub(super) fn expand_code_tabs(chars: &[char], colors: &[Color]) -> (Vec<char>, Vec<Color>) {
+    const TAB_WIDTH: usize = 4;
+    let mut out_chars = Vec::with_capacity(chars.len());
+    let mut out_colors = Vec::with_capacity(colors.len());
+    let mut col = 0usize;
+    for (&c, &color) in chars.iter().zip(colors.iter()) {
+        if c == '\t' {
+            let spaces = TAB_WIDTH - (col % TAB_WIDTH);
+            out_chars.extend(std::iter::repeat_n(' ', spaces));
+            out_colors.extend(std::iter::repeat_n(color, spaces));
+            col += spaces;
+        } else {
+            out_chars.push(c);
+            out_colors.push(color);
+            col += 1;
+        }
+    }
+    (out_chars, out_colors)
 }
 
 /// 对话流专用的块外边距（逻辑像素）；嵌套在列表或引用中时收紧。

@@ -49,7 +49,7 @@ mod selection;
 pub(crate) mod slash;
 pub(crate) mod suggest;
 mod table;
-mod targets;
+pub(crate) mod targets;
 pub(crate) mod toolbar;
 mod viewer;
 mod writing;

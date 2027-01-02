@@ -1022,6 +1022,89 @@ impl App {
                     }
                 }
             }
+            MenuTarget::AgentMessage {
+                card,
+                link,
+                code,
+                diagram,
+                command: shell,
+                ..
+            } => match command {
+                MenuCommand::AgentCopySelection => {
+                    self.copy_agent_text();
+                }
+                MenuCommand::AgentCopyMarkdown => {
+                    let text = self.agent.as_mut().and_then(|panel| {
+                        let chat = panel.transcript()?;
+                        let local = card.checked_sub(chat.first)?;
+                        let item = chat.cards.get(local)?;
+                        Some(chat.full_card_text(item))
+                    });
+                    if let Some(text) = text {
+                        self.set_clipboard_checked(text, false);
+                    }
+                }
+                MenuCommand::AgentCopyRichHtml => {
+                    let text = self.agent.as_mut().and_then(|panel| {
+                        let chat = panel.transcript()?;
+                        let local = card.checked_sub(chat.first)?;
+                        let item = chat.cards.get(local)?;
+                        Some(chat.full_card_text(item))
+                    });
+                    if let Some(text) = text {
+                        if let Some(html) =
+                            winc_preview::markdown::to_html::markdown_source_rich_html(&text)
+                        {
+                            self.set_clipboard_rich_html(text, html);
+                        } else {
+                            self.set_clipboard_checked(text, false);
+                        }
+                    }
+                }
+                MenuCommand::AgentCopyLink => {
+                    if let Some(url) = link {
+                        self.set_clipboard_checked(url.clone(), false);
+                    }
+                }
+                MenuCommand::AgentOpenLink => {
+                    if let Some(url) = link {
+                        if crate::system::openable_url(&url) {
+                            self.agent_open_url(url);
+                        } else if let Some(parsed) =
+                            crate::app::agent::Link::parse(&url, true)
+                        {
+                            self.agent_open_link(parsed, false);
+                        }
+                    }
+                }
+                MenuCommand::AgentCopyCode => {
+                    if let Some(text) = code {
+                        self.set_clipboard_checked(text.to_string(), false);
+                    }
+                }
+                MenuCommand::AgentRunCode => {
+                    if let Some(text) = shell {
+                        self.run_shell_in_terminal(&text);
+                    }
+                }
+                MenuCommand::AgentExpandDiagram => {
+                    if let Some(text) = diagram {
+                        self.open_agent_diagram_view(text);
+                    }
+                }
+                MenuCommand::AgentToggleRaw(_) => {
+                    if let Some(panel) = &mut self.agent
+                        && let Some(chat) = panel.transcript()
+                        && let Some(item) = chat.card_mut(card)
+                    {
+                        item.show_raw = !item.show_raw;
+                        item.dirty = true;
+                        chat.reset_follow_state();
+                        self.request_redraw();
+                    }
+                }
+                _ => {}
+            },
             MenuTarget::WorkspaceTab(path) => match command {
                 MenuCommand::ReturnWorkspace(_) => self.plan_experiment(path, None, false),
                 MenuCommand::ReturnToWorkspace(i) => self.plan_experiment(path, Some(i), false),

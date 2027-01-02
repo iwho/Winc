@@ -140,6 +140,10 @@ pub struct Link {
 }
 
 impl Link {
+    pub(crate) fn path_str(&self) -> std::borrow::Cow<'_, str> {
+        self.path.to_string_lossy()
+    }
+
     pub(crate) fn from_path(path: PathBuf) -> Self {
         Self {
             path,
@@ -394,7 +398,7 @@ impl App {
         }
     }
 
-    pub(super) fn agent_open_link(&mut self, link: Link, diff: bool) {
+    pub(in crate::app) fn agent_open_link(&mut self, link: Link, diff: bool) {
         let Some(root) = self.agent.as_ref().and_then(|panel| panel.root.clone()) else {
             return;
         };
@@ -421,7 +425,7 @@ impl App {
         });
     }
 
-    pub(super) fn agent_open_url(&mut self, url: String) {
+    pub(in crate::app) fn agent_open_url(&mut self, url: String) {
         if let Err(error) = crate::system::open_url(&url) {
             self.flash(t!(
                 "preview-markdown-link-open-failed",

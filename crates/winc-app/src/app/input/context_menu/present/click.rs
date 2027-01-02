@@ -52,6 +52,10 @@ impl App {
             self.open_context_menu(MenuTarget::WorkspaceTab(path), (x, y));
             return;
         }
+        if let Some(target) = self.agent_context_target(x, y) {
+            self.open_context_menu(target, (x, y));
+            return;
+        }
 
         if self.blocks_context_menu(x, y) {
             return;

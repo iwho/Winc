@@ -320,6 +320,39 @@ fn setext_headings_and_multiline_inline_constructs_release_atomically() {
 }
 
 #[test]
+fn latex_delim_math_holds_and_releases_atomically() {
+    let ctx = LineContext::default();
+    assert_eq!(plan_chunk("\\(x +", &ctx, 20.0, true), ChunkPlan::Hold);
+    assert_eq!(
+        plan_chunk("\\(x + 1\\) next", &ctx, 20.0, true),
+        ChunkPlan::Release {
+            bytes: "\\(x + 1\\) ".len(),
+            cost: "x + 1 ".len() as f32,
+        }
+    );
+    assert_eq!(plan_chunk("\\[a + b", &ctx, 20.0, true), ChunkPlan::Hold);
+    assert_eq!(
+        plan_chunk("\\[a + b\\]", &ctx, 20.0, true),
+        ChunkPlan::Release {
+            bytes: "\\[a + b\\]".len(),
+            cost: "a + b".len() as f32,
+        }
+    );
+    let env = "\\begin{aligned}x &= 1\\end{aligned}";
+    assert_eq!(
+        plan_chunk("\\begin{aligned}x &= 1", &ctx, 64.0, true),
+        ChunkPlan::Hold
+    );
+    assert_eq!(
+        plan_chunk(env, &ctx, 64.0, true),
+        ChunkPlan::Release {
+            bytes: env.len(),
+            cost: 24.0,
+        }
+    );
+}
+
+#[test]
 fn currency_and_comparisons_do_not_false_trigger_while_math_releases_atomically() {
     let ctx = LineContext::default();
     assert_eq!(

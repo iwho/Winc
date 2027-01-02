@@ -18,6 +18,8 @@ pub(super) struct PlanRow {
     pub(super) advances: std::sync::Arc<[f32]>,
     pub(super) icon: Option<StepStatus>,
     pub(super) tone: Option<StepStatus>,
+    pub(super) has_strong: bool,
+    pub(super) link: Option<String>,
 }
 
 pub(super) struct PlanBody {
@@ -70,19 +72,41 @@ fn push_wrapped_rows(
     first_icon: Option<StepStatus>,
     tone: Option<StepStatus>,
 ) {
-    let wrapped = wrap_text(text, width.max(4.0), |piece| {
+    let parsed = winc_preview::markdown::parse_with(text, winc_preview::markdown::SoftBreaks::Joined);
+    let (plain, has_strong, link) = match parsed.blocks.first() {
+        Some(winc_preview::markdown::Block::Paragraph(inline)) => {
+            let has_strong = inline
+                .runs
+                .iter()
+                .any(|r| r.style.has(winc_preview::markdown::Style::STRONG));
+            let link = inline.links.first().cloned();
+            (inline.text.as_str(), has_strong, link)
+        }
+        _ => (text, false, None),
+    };
+    let wrapped = wrap_text(plain, width.max(4.0), |piece| {
         frame.measure_compat(AgentFont::Ui, app.fonts.ui, piece)
     });
     for (idx, part) in wrapped.into_iter().enumerate() {
         let chars: Vec<_> = part.chars().collect();
         let advances = frame
-            .advances_faux(AgentFont::Ui, Faux::default(), app.fonts.ui, &chars)
+            .advances_faux(
+                AgentFont::Ui,
+                Faux {
+                    bold: has_strong,
+                    italic: false,
+                },
+                app.fonts.ui,
+                &chars,
+            )
             .into();
         rows.push(PlanRow {
             text: part.to_owned(),
             advances,
             icon: if idx == 0 { first_icon } else { None },
             tone,
+            has_strong,
+            link: (idx == 0).then(|| link.clone()).flatten(),
         });
     }
 }
@@ -249,16 +273,28 @@ pub(super) fn draw(
         );
         draw_stream_text(
             actions.frame,
-            font(AgentFont::Ui, app.fonts.ui, Faux::default()),
+            font(
+                AgentFont::Ui,
+                app.fonts.ui,
+                Faux {
+                    bold: row.has_strong,
+                    italic: false,
+                },
+            ),
             text_x,
             baseline,
             &row.text,
             base,
             &row.advances,
-            color,
+            if row.link.is_some() { p.accent } else { color },
             clip,
             fade,
         );
+        if let Some(url) = &row.link
+            && let Some(hit) = super::markdown::link_hit(url, true)
+        {
+            actions.hits.push((rect.intersect(clip), hit));
+        }
         base += chars;
     }
 }

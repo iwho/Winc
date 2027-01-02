@@ -818,6 +818,24 @@ pub enum MenuCommand {
     GitAction(Action),
     /// 提交视图的「⋯」：提交，与提交按钮相同。
     CommitRun,
+    /// Agent 对话区右键：复制选中纯文本。
+    AgentCopySelection,
+    /// Agent 对话区右键：复制 Markdown 原文。
+    AgentCopyMarkdown,
+    /// Agent 对话区右键：复制为富文本 HTML（Word / 飞书 / Notion 保留格式）。
+    AgentCopyRichHtml,
+    /// Agent 对话区右键：复制链接地址。
+    AgentCopyLink,
+    /// Agent 对话区右键：打开链接。
+    AgentOpenLink,
+    /// Agent 对话区右键：复制代码块源码。
+    AgentCopyCode,
+    /// Agent 对话区右键：在终端运行 Shell 代码块。
+    AgentRunCode,
+    /// Agent 对话区右键：全屏查看 Mermaid 图表。
+    AgentExpandDiagram,
+    /// Agent 对话区右键：切换消息渲染态 / Markdown 原文（参数为当前是否显示原文）。
+    AgentToggleRaw(bool),
     /// 提交视图的「⋯」：放弃全部已跟踪文件的更改（先确认）。
     CommitDiscardAll,
     /// 提交视图：新建自定义变更列表。

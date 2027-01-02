@@ -51,6 +51,7 @@ mod words;
 
 pub use block::closed_around;
 pub use code::runs_in_terminal;
+pub use math::{InlineMath, lay_inline_math};
 pub use memo::Memo;
 pub use memo::{key as memo_key, shift};
 pub use slice::TextSlice;

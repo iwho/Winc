@@ -21,6 +21,70 @@ use support::{
 /// 括号用放大的字绘制时的最大放大倍数（无量纲，相对于字的自然高度）；更高的括号画出来。
 const GLYPH_STRETCH: f32 = 2.2;
 
+/// 排好的一块行内公式（供 Agent 对话流等自定义排版器直接内嵌，避免整块回退）。
+#[derive(Default)]
+pub struct InlineMath {
+    /// 宽度（逻辑像素）。
+    pub w: f32,
+    /// 基线上方高度（逻辑像素）。
+    pub asc: f32,
+    /// 基线下方深度（逻辑像素）。
+    pub desc: f32,
+    /// 要画的项，坐标以左端、基线为原点（y 向下）。
+    pub items: Vec<Item>,
+}
+
+/// 排版一段 LaTeX 行内公式（不含首尾 `$`）。
+pub fn lay_inline_math(
+    frame: &mut cpui_render::Frame<'_>,
+    prose: FontKind,
+    tex: &str,
+    size: f32,
+    color: Color,
+    dark: bool,
+) -> InlineMath {
+    let images = std::collections::HashMap::new();
+    let toggled = std::collections::HashSet::new();
+    let mut memo = crate::Memo::default();
+    let token = |_, _| color;
+    let mut cx = Cx {
+        frame,
+        base: size,
+        prose,
+        token: &token,
+        surface: color,
+        accent: color,
+        colors: crate::Colors::new(color, color, color, dark),
+        dark,
+        images: &images,
+        image_path: &|_| None,
+        wanted: Vec::new(),
+        memo: &mut memo,
+        toggled: &toggled,
+        text: String::new(),
+        chars: 0,
+        raw: None,
+        cell: None,
+        preedit: false,
+        line_numbers: false,
+        code_header: 0.0,
+        code_wrap: true,
+        bleed: (0.0, 0.0),
+        tall: f32::INFINITY,
+        repeat: 0,
+        toggles: std::collections::HashMap::new(),
+        heading_number: None,
+    };
+    let node = winc_preview::markdown::math::parse(tex);
+    let boxed = cx.math(&node, size, false, color);
+    InlineMath {
+        w: boxed.w,
+        asc: boxed.asc,
+        desc: boxed.desc,
+        items: boxed.items,
+    }
+}
+
 /// 排好的一块公式：项的坐标以左端、基线为原点（y 向下）。
 #[derive(Default)]
 pub(crate) struct MathBox {
