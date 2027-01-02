@@ -17,12 +17,26 @@ fn agent_module_settings_appear_on_modules_page_and_update_config() {
     assert!(all.contains(&Setting::AgentShowPet));
     assert!(all.contains(&Setting::AgentUserMessagePreviewLines));
     assert!(all.contains(&Setting::AgentStallTimeout));
-    assert_eq!(Setting::AgentShowPet.page(), SettingsPage::Modules);
+    assert_eq!(Setting::AgentShowPet.page(), SettingsPage::Agent);
     assert_eq!(
         Setting::AgentUserMessagePreviewLines.page(),
-        SettingsPage::Modules
+        SettingsPage::Agent
     );
-    assert_eq!(Setting::AgentStallTimeout.page(), SettingsPage::Modules);
+    assert_eq!(Setting::AgentStallTimeout.page(), SettingsPage::Agent);
+    assert_eq!(Setting::AiTitleLanguage.page(), SettingsPage::Agent);
+    assert_eq!(Setting::AiEnabled.page(), SettingsPage::Agent);
+    assert_eq!(Setting::AiModel.page(), SettingsPage::Agent);
+    assert_eq!(Setting::AddCustomAcpClient.page(), SettingsPage::Agent);
+    assert_eq!(Setting::GitGenerateCommitMessage.page(), SettingsPage::Git);
+
+    // Turning on shared AI without a model surfaces the required hint.
+    app.settings_toggle(Setting::AiEnabled);
+    assert_eq!(app.config.ai_enabled, Some(true));
+    assert!(app.config.ai_model_missing());
+    assert!(matches!(app.settings.error, Some((Setting::AiModel, _))));
+    app.settings_toggle(Setting::AiEnabled);
+    assert_eq!(app.config.ai_enabled, Some(false));
+    assert!(app.settings.error.is_none());
 
     assert!(app.agent_pet_enabled());
     app.settings_toggle(Setting::AgentShowPet);

@@ -52,6 +52,7 @@ impl App {
                 Some(self.stepper_text(setting))
             }
             None if setting.is_ai_header() => self.ai_header_value(setting),
+            None if setting.is_custom_acp_client() => self.custom_acp_value(setting),
             None if setting.is_host_setting() => self.host_value(setting),
             None => self.font_value(setting).clone(),
         };
@@ -219,6 +220,9 @@ impl App {
                 self.settings_commit_fallback_encodings(value)
             }
             None if setting.is_ai_header() => self.settings_commit_ai_header(setting, value),
+            None if setting.is_custom_acp_client() => {
+                self.settings_commit_custom_acp_client(setting, value)
+            }
             None if setting.is_host_setting() => self.settings_commit_host(setting, value),
             None if setting.is_plain_text() => {
                 self.settings_close_field();
@@ -240,6 +244,16 @@ impl App {
                             winc_editor::proxy::configure(&self.config);
                         }
                         Setting::VimLeader => self.vim_apply_config(),
+                        Setting::AiModel => {
+                            if self.config.ai_model_missing() {
+                                self.settings.error = Some((
+                                    Setting::AiModel,
+                                    t!("settings-ai-model-required").to_owned(),
+                                ));
+                            } else if matches!(&self.settings.error, Some((Setting::AiModel, _))) {
+                                self.settings.error = None;
+                            }
+                        }
                         _ => {}
                     }
                     self.save_config();

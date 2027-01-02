@@ -22,6 +22,7 @@ impl Setting {
                 | Setting::SshProxyPort
                 | Setting::EditorRulers
                 | Setting::AgentClientOrder
+                | Setting::AgentCustomAcpClient(_)
                 | Setting::WordSeparators
                 | Setting::FilesExclude
                 | Setting::FilesFallbackEncodings
@@ -84,12 +85,11 @@ impl Setting {
         )
     }
 
-    /// 在 Git 页由「生成提交信息」开关展开的设置。
+    /// 在 Agent 页由「启用 AI 模型服务」开关展开的共享设置。
     pub fn is_ai_detail(self) -> bool {
         matches!(
             self,
-            Setting::AiCommitPrompt
-                | Setting::AiBaseUrl
+            Setting::AiBaseUrl
                 | Setting::AiApiKey
                 | Setting::AiProtocol
                 | Setting::AiModel
@@ -98,6 +98,14 @@ impl Setting {
                 | Setting::AiVerifyCertificate
                 | Setting::AiHeader(_)
                 | Setting::AddAiHeader
+        )
+    }
+
+    /// 是否为「自定义 ACP 客户端」一组中的一行：某个客户端，或「添加 ACP 客户端…」。
+    pub fn is_custom_acp_client(self) -> bool {
+        matches!(
+            self,
+            Setting::AgentCustomAcpClient(_) | Setting::AddCustomAcpClient
         )
     }
 
@@ -262,6 +270,7 @@ impl Setting {
             | Setting::MarkdownTypewriter
             | Setting::MarkdownSelectionToolbar
             | Setting::CheckUpdates
+            | Setting::AiEnabled
             | Setting::AiVerifyCertificate
             | Setting::AiTitleSyncToProvider
             | Setting::TrimTrailingWhitespace
@@ -340,6 +349,7 @@ impl Setting {
             | Setting::TerminalStartFolder
             | Setting::EditorRulers
             | Setting::AgentClientOrder
+            | Setting::AgentCustomAcpClient(_)
             | Setting::WordSeparators
             | Setting::FilesExclude
             | Setting::FilesFallbackEncodings
@@ -404,6 +414,7 @@ impl Setting {
             | Setting::AddDebugAdapter
             | Setting::AddDebugLanguage
             | Setting::AddAiHeader
+            | Setting::AddCustomAcpClient
             | Setting::AddRemoteEnv
             | Setting::AddHostEnv
             | Setting::NewTheme(_)
@@ -582,6 +593,7 @@ pub(super) fn control_rect(setting: Setting, row: Rect, editing: bool) -> Rect {
                 && matches!(
                     setting,
                     Setting::AddAiHeader
+                        | Setting::AddCustomAcpClient
                         | Setting::AddRemoteEnv
                         | Setting::AddHostEnv
                         | Setting::AddDebugAdapter

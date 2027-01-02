@@ -11,6 +11,29 @@ pub use codex::cli_present;
 pub use protocol::parse_turn_error;
 pub use winc_config::PermissionMode;
 
+/// Connects a user-configured custom ACP client (`agent.customAcpClients`).
+///
+/// # Errors
+///
+/// Returns an I/O error when the supervisor thread or process cannot be started.
+pub fn connect_custom_acp(
+    spec: winc_config::CustomAcpClient,
+    root: PathBuf,
+    standalone: bool,
+    resolve_env: impl FnOnce() -> ResolvedEnv + Send + 'static,
+    skip_permissions: bool,
+    wake: impl Fn() + Send + 'static,
+) -> std::io::Result<Box<dyn AgentProvider>> {
+    codex::connect_custom_acp(
+        spec,
+        root,
+        standalone,
+        Some(Box::new(resolve_env)),
+        skip_permissions,
+        wake,
+    )
+}
+
 use std::path::PathBuf;
 
 fn bound_home(root: &std::path::Path, (project, home): (PathBuf, PathBuf)) -> Option<PathBuf> {

@@ -33,6 +33,7 @@ impl Setting {
             Setting::AgentStallTimeout => Some(t!("settings-agent-stall-timeout-desc")),
             Setting::AgentContentMaxWidth => Some(t!("settings-agent-content-max-width-desc")),
             Setting::AgentClientOrder => Some(t!("settings-agent-client-order-desc")),
+            Setting::AgentCustomAcpClient(_) => Some(t!("settings-agent-custom-acp-desc")),
             Setting::SystemTitleBar => Some(t!("settings-system-title-bar-desc")),
             Setting::Zoom => Some(t!("settings-ui-zoom-desc")),
             Setting::AutoSave => Some(t!("settings-auto-save-desc")),
@@ -248,6 +249,7 @@ impl Setting {
                 Some(t!("settings-git-generate-commit-message-desc"))
             }
             Setting::AiBaseUrl => Some(t!("settings-ai-base-url-desc")),
+            Setting::AiEnabled => Some(t!("settings-ai-enabled-desc")),
             Setting::AiApiKey => Some(t!("settings-ai-api-key-desc")),
             Setting::AiProtocol => Some(t!("settings-ai-protocol-desc")),
             Setting::AiModel => Some(t!("settings-ai-model-desc")),

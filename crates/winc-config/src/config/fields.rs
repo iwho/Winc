@@ -685,6 +685,107 @@ const AGENT: &[Field] = &[
         },
     },
     string_field!("executable", agent_executable),
+    Field {
+        key: "customAcpClients",
+        hint: Hint::Array,
+        read: |config, value, name, problems| {
+            let Some(items) = value.as_array() else {
+                problems.push(t!("config-not-array", name = name));
+                return;
+            };
+            let mut out = Vec::new();
+            for (index, item) in items.iter().enumerate() {
+                let problems = &mut problems.index(index);
+                let Some(obj) = item.as_object() else {
+                    problems.push(t!("config-not-object", name = name));
+                    continue;
+                };
+                let get_str = |k: &str| {
+                    obj.iter()
+                        .find(|(key, _)| *key == k)
+                        .and_then(|(_, v)| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("")
+                };
+                let raw_name = get_str("name");
+                let raw_cmd = get_str("command");
+                if raw_name.is_empty() || raw_cmd.is_empty() {
+                    problems.push(format!("{name}[{index}]: name and command are required"));
+                    continue;
+                }
+                let raw_id = get_str("id");
+                let id = if !raw_id.is_empty() {
+                    raw_id.to_ascii_lowercase()
+                } else {
+                    CustomAcpClient::slugify_id(raw_name)
+                };
+                if !CustomAcpClient::is_valid_id(&id) {
+                    problems.push(format!("{name}[{index}]: invalid id '{id}'"));
+                    continue;
+                }
+                if out.iter().any(|c: &CustomAcpClient| c.id == id) {
+                    problems.push(format!("{name}[{index}]: duplicate id '{id}'"));
+                    continue;
+                }
+                let args = obj
+                    .iter()
+                    .find(|(key, _)| *key == "args")
+                    .and_then(|(_, v)| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Json::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut env = BTreeMap::new();
+                if let Some((_, v)) = obj.iter().find(|(key, _)| *key == "env")
+                    && let Some(entries) = v.as_object()
+                {
+                    for (k, val) in entries {
+                        if let Some(s) = val.as_str() {
+                            env.insert(k.clone(), s.to_owned());
+                        }
+                    }
+                }
+                out.push(CustomAcpClient {
+                    id,
+                    name: raw_name.to_owned(),
+                    command: raw_cmd.to_owned(),
+                    args,
+                    env,
+                });
+            }
+            config.agent_custom_acp_clients = out;
+        },
+        write: |config| {
+            let clients = &config.agent_custom_acp_clients;
+            if clients.is_empty() {
+                return None;
+            }
+            let items = clients.iter().map(|c| {
+                let mut pairs = vec![
+                    ("id", Json::String(c.id.clone())),
+                    ("name", Json::String(c.name.clone())),
+                    ("command", Json::String(c.command.clone())),
+                ];
+                if !c.args.is_empty() {
+                    pairs.push((
+                        "args",
+                        Json::Array(c.args.iter().cloned().map(Json::String).collect()),
+                    ));
+                }
+                if !c.env.is_empty() {
+                    pairs.push((
+                        "env",
+                        Json::object(c.env.iter().map(|(k, v)| (k.as_str(), Json::String(v.clone())))),
+                    ));
+                }
+                Json::object(pairs)
+            });
+            Some(Json::Array(items.collect()))
+        },
+    },
 ];
 
 

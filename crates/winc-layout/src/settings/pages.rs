@@ -45,6 +45,8 @@ pub enum SettingsPage {
     Debug,
     /// 远程：SSH 远程的选项；模块关闭时不列出。
     Remote,
+    /// Agent：会话体验、标题生成、共享 AI 模型服务与自定义 ACP 客户端。
+    Agent,
     /// 模块：可选模块的开关。
     Modules,
     /// 快捷键：只列出键位，不含设置项，整页由 [`KeysLayout`] 单独布局。
@@ -89,7 +91,7 @@ impl<T> Modules<T> {
 
 impl SettingsPage {
     /// 全部分类，顺序与分类栏从上到下的顺序一致。
-    pub const ALL: [SettingsPage; 16] = [
+    pub const ALL: [SettingsPage; 17] = [
         SettingsPage::General,
         SettingsPage::Appearance,
         SettingsPage::Editor,
@@ -102,6 +104,7 @@ impl SettingsPage {
         SettingsPage::Debug,
         SettingsPage::Remote,
         SettingsPage::Plugins,
+        SettingsPage::Agent,
         SettingsPage::Modules,
         SettingsPage::Keys,
         SettingsPage::Advanced,
@@ -130,6 +133,7 @@ impl SettingsPage {
             SettingsPage::Debug => "debug",
             SettingsPage::Remote => "remote",
             SettingsPage::Plugins => "plugins",
+            SettingsPage::Agent => "agent",
             SettingsPage::Modules => "modules",
             SettingsPage::Keys => "keys",
             SettingsPage::Advanced => "advanced",
@@ -157,6 +161,7 @@ impl SettingsPage {
             SettingsPage::Terminal => t!("settings-page-terminal"),
             SettingsPage::Debug => t!("settings-page-debug"),
             SettingsPage::Remote => t!("settings-page-remote"),
+            SettingsPage::Agent => t!("settings-page-agent"),
             SettingsPage::Modules => t!("settings-page-modules"),
             SettingsPage::Keys => t!("settings-page-keys"),
             SettingsPage::Advanced => t!("settings-page-advanced"),
@@ -182,6 +187,10 @@ impl SettingsPage {
             Self::Git => sections::git(
                 listed,
                 listed.ai_commit_enabled || parent == Some(Setting::GitGenerateCommitMessage),
+            ),
+            Self::Agent => sections::agent(
+                listed,
+                listed.ai_enabled || parent == Some(Setting::AiEnabled),
             ),
             Self::Editor => {
                 sections::editor(fold.map_or(listed.vim_keys.as_slice(), |f| f.vim_keys))
@@ -423,7 +432,8 @@ impl Setting {
             | S::GitTrustAllRepositories
             | S::GitTrustedRepo(_)
             | S::GitClearTrustedRepos => SettingsPage::Git,
-            S::GitGenerateCommitMessage
+            S::GitGenerateCommitMessage | S::AiCommitPrompt => SettingsPage::Git,
+            S::AiEnabled
             | S::AiBaseUrl
             | S::AiApiKey
             | S::AiProtocol
@@ -433,11 +443,10 @@ impl Setting {
             | S::AiTitleMode
             | S::AiTitleModel
             | S::AiTitleSyncToProvider
-            | S::AiCommitPrompt
             | S::AiTimeout
             | S::AiVerifyCertificate
             | S::AiHeader(_)
-            | S::AddAiHeader => SettingsPage::Git,
+            | S::AddAiHeader => SettingsPage::Agent,
             S::ExplorerMenu | S::FileAssociations | S::DefaultApps => SettingsPage::General,
             S::OpenConfig | S::OpenProjectConfig | S::ExportSettings | S::ImportSettings => {
                 SettingsPage::General
@@ -482,13 +491,15 @@ impl Setting {
             S::GitModule
             | S::TerminalModule
             | S::RemoteModule
-            | S::PluginsModule
-            | S::AgentExpandProcess
+            | S::PluginsModule => SettingsPage::Modules,
+            S::AgentExpandProcess
             | S::AgentShowPet
             | S::AgentUserMessagePreviewLines
             | S::AgentStallTimeout
             | S::AgentContentMaxWidth
-            | S::AgentClientOrder => SettingsPage::Modules,
+            | S::AgentClientOrder
+            | S::AgentCustomAcpClient(_)
+            | S::AddCustomAcpClient => SettingsPage::Agent,
             S::DebugLanguage(_) | S::AddDebugLanguage | S::DebugAdapter(_) | S::AddDebugAdapter => {
                 SettingsPage::Debug
             }

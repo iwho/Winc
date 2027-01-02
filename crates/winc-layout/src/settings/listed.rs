@@ -79,10 +79,14 @@ pub struct Listed {
     /// 「快捷键冲突」一组列出的键：与 `Ctrl` 组合、Vim 有命令、编辑区也有快捷键的字符。Vim
     /// 模式关闭时为空，不列出这一组。
     pub vim_keys: Vec<char>,
-    /// 「生成提交信息」开关是否开启：关闭时隐藏提交信息提示词、AI 接口与请求头设置。
+    /// 「生成提交信息」开关是否开启：关闭时隐藏提交信息提示词。
     pub ai_commit_enabled: bool,
+    /// 「启用 AI 模型服务」开关是否开启：关闭时隐藏共享 AI 接口与请求头设置。
+    pub ai_enabled: bool,
     /// 「请求头」一组列出的请求头名称，即 `ai.headers` 中的各项，按名称排列。
     pub ai_headers: Vec<&'static str>,
+    /// 「自定义 ACP 客户端」一组列出的客户端 ID（`agent.customAcpClients`）。
+    pub custom_acp_clients: Vec<&'static str>,
     /// 插件为某些语言开启了保存时格式化时「保存时格式化」一行的说明。
     pub format_on_save_note: Option<String>,
     /// 打开的目录所在的远端主机（连接时输入的写法），在本机时为 `None`。为 `Some` 时远程页列出
@@ -164,7 +168,8 @@ impl Setting {
     pub(super) fn fold_parent(self) -> Option<Self> {
         match self {
             Self::VimKey(_) => Some(Self::VimMode),
-            _ if self.is_ai_detail() => Some(Self::GitGenerateCommitMessage),
+            Self::AiCommitPrompt => Some(Self::GitGenerateCommitMessage),
+            _ if self.is_ai_detail() => Some(Self::AiEnabled),
             _ => self.inline_parent(),
         }
     }
@@ -191,9 +196,10 @@ impl Listed {
     /// 普通浏览时的目标行。Vim 快捷键冲突也可能因切换模式或键位方案而消失。
     pub fn visible_target(&self, setting: Setting) -> Setting {
         match setting {
-            _ if !self.ai_commit_enabled && setting.is_ai_detail() => {
+            Setting::AiCommitPrompt if !self.ai_commit_enabled => {
                 Setting::GitGenerateCommitMessage
             }
+            _ if !self.ai_enabled && setting.is_ai_detail() => Setting::AiEnabled,
             Setting::ConfigKey(_) => Setting::OpenConfig,
             Setting::ProjectConfigKey(_) => Setting::OpenProjectConfig,
             Setting::VimKey(c) if !self.vim_keys.contains(&c) => Setting::VimMode,
@@ -205,6 +211,8 @@ impl Listed {
     pub fn expanded(&self, parent: Setting) -> Option<bool> {
         if parent == Setting::GitGenerateCommitMessage {
             Some(self.ai_commit_enabled)
+        } else if parent == Setting::AiEnabled {
+            Some(self.ai_enabled)
         } else {
             self.details.expanded(parent)
         }

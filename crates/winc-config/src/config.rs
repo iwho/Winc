@@ -442,6 +442,8 @@ pub struct Config {
     pub agent_content_max_width: Option<u64>,
     /// Agent 客户端显示顺序（如 `["codex", "antigravity", "opencode", "claude"]`，支持别名 `"agy"`）。
     pub agent_client_order: Option<Vec<String>>,
+    /// 用户自定义的 ACP Agent 客户端列表（`agent.customAcpClients`）。
+    pub agent_custom_acp_clients: Vec<CustomAcpClient>,
     /// Explicit path to the Codex executable, from user settings only.
     pub agent_executable: Option<String>,
     /// 终端的等宽字体，写法同 [`Config::editor_font`]；未设置时与编辑区相同。
@@ -624,6 +626,9 @@ pub struct Config {
     pub git_worktree_copy: Vec<String>,
     /// 是否在提交视图中用模型生成提交信息，默认为否；模型在 `ai` 一节中设置。
     pub git_generate_commit_message: Option<bool>,
+    /// 是否启用共享的 AI 模型服务（Agent 会话标题与 Git 提交信息生成共用）。
+    /// 未显式设置时，按是否已开启提交信息生成或已配置地址/模型自动推断，以兼容旧配置。
+    pub ai_enabled: Option<bool>,
     /// 调用模型的接口协议，默认 [`AiProtocol::ChatCompletions`]。
     pub ai_protocol: Option<AiProtocol>,
     /// 接口地址，包含版本路径（如 `/v1`）；未设置时使用协议的官方地址。
@@ -1269,6 +1274,35 @@ impl Config {
         self.agent_client_order.as_deref().unwrap_or(&[])
     }
 
+    /// 共享 AI 模型服务是否启用。
+    ///
+    /// 未显式配置 `ai.enabled` 时，若旧配置已开启 Git 提交信息生成或已填写 `ai.baseUrl` / `ai.model`，
+    /// 则视作启用以保持向后兼容。
+    #[must_use]
+    pub fn ai_enabled(&self) -> bool {
+        self.ai_enabled.unwrap_or_else(|| {
+            self.git_generate_commit_message == Some(true)
+                || self
+                    .ai_base_url
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                || self
+                    .ai_model
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+        })
+    }
+
+    /// 共享 AI 模型服务已开启，但尚未填写模型名称。
+    #[must_use]
+    pub fn ai_model_missing(&self) -> bool {
+        self.ai_enabled()
+            && self
+                .ai_model
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+    }
+
     /// 编辑区字号的合法范围（点）。
     ///
     /// 超出范围的值在读入时忽略并报告；上下限取自调参。
@@ -1607,5 +1641,83 @@ impl AppIcon {
     /// 配置中写法为 `key` 的款式。
     pub fn from_key(key: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|icon| icon.key() == key)
+    }
+}
+
+/// 用户自定义的 ACP（Agent Client Protocol）客户端配置（`agent.customAcpClients`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CustomAcpClient {
+    /// 稳定标识（小写 ASCII 字母、数字、`-` 或 `_`）。
+    pub id: String,
+    /// 显示名称。
+    pub name: String,
+    /// 启动命令（可执行文件名或绝对路径）。
+    pub command: String,
+    /// 启动参数列表。
+    pub args: Vec<String>,
+    /// 额外注入的环境变量。
+    pub env: BTreeMap<String, String>,
+}
+
+impl CustomAcpClient {
+    /// 校验 `id` 是否合法：非空，且仅包含小写 ASCII 字母、数字、`-` 或 `_`。
+    #[must_use]
+    pub fn is_valid_id(id: &str) -> bool {
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    }
+
+    /// 从显示名称生成稳定的 kebab-case `id`。
+    #[must_use]
+    pub fn slugify_id(name: &str) -> String {
+        let mut out = String::new();
+        let mut last_dash = true;
+        for ch in name.trim().chars() {
+            let lower = ch.to_ascii_lowercase();
+            if lower.is_ascii_alphanumeric() || lower == '_' {
+                out.push(lower);
+                last_dash = false;
+            } else if !last_dash {
+                out.push('-');
+                last_dash = true;
+            }
+        }
+        out.trim_matches('-').to_owned()
+    }
+
+    /// 从命令行字符串拆出 `(command, args)`。
+    #[must_use]
+    pub fn parse_command_line(line: &str) -> Option<(String, Vec<String>)> {
+        let parts = crate::split_tool_command(line, None).ok()?;
+        let (first, rest) = parts.split_first()?;
+        let cmd = first.trim();
+        if cmd.is_empty() {
+            return None;
+        }
+        Some((cmd.to_owned(), rest.to_vec()))
+    }
+
+    /// 以单行命令形式展示 `command` 与 `args`。
+    #[must_use]
+    pub fn display_command(&self) -> String {
+        let mut out = self.command.clone();
+        for arg in &self.args {
+            out.push(' ');
+            if arg.contains(char::is_whitespace) || arg.contains('"') {
+                out.push('"');
+                for ch in arg.chars() {
+                    if ch == '"' || ch == '\\' {
+                        out.push('\\');
+                    }
+                    out.push(ch);
+                }
+                out.push('"');
+            } else {
+                out.push_str(arg);
+            }
+        }
+        out
     }
 }

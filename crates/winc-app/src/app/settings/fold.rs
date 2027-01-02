@@ -66,7 +66,7 @@ impl App {
         if self.settings.listed.expanded(parent) != Some(opening) {
             return;
         }
-        if parent == Setting::GitGenerateCommitMessage {
+        if parent == Setting::GitGenerateCommitMessage || parent == Setting::AiEnabled {
             self.reveal_setting_rows(parent);
         }
         if let Some(clock) = self.clock(animation::FOLD_ANIMATION) {
@@ -85,7 +85,7 @@ impl App {
     pub(super) fn reveal_setting_rows(&mut self, parent: Setting) {
         let layout = self.settings_layout();
         // AI 设置可跨多组，只需露出提示词和接口设置的开头。
-        let last = if parent == Setting::GitGenerateCommitMessage {
+        let last = if parent == Setting::AiEnabled {
             layout.row(Setting::AiBaseUrl)
         } else {
             layout.last_child(parent)

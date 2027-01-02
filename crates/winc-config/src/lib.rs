@@ -22,7 +22,8 @@ mod version;
 pub use config::{
     AiProtocol, AppIcon, AutoPair, AutoPairs, AutoSave, BackgroundFit, Backup, BracketGuides,
     CodeActionOnSave, CodeActionsOnSave, CommandConflict, Config, ConfigFile, CursorStyle,
-    ENVIRONMENT_SELECT, FolderDrop, ForwardPort, Imported, LogPlacement, LspServer, MarkdownView,
+    CustomAcpClient, ENVIRONMENT_SELECT, FolderDrop, ForwardPort, Imported, LogPlacement,
+    LspServer, MarkdownView,
     NO_TOOL, OptionAsMeta, OutlinePosition, PathSeparator, PullMode, RemoteHost, RenderWhitespace,
     Saved, SearchStyle, SmoothCaret, SplitPosition, SshProxy, StartupView, TerminalRightClick,
     TextWidth, ThemeChoice, TreeSortOrder, VimClipboard, VimMapMode, VimMapping, WorktreeOpen,

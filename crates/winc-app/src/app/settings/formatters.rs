@@ -697,6 +697,7 @@ impl App {
             Setting::ReplaceTheme => return self.save_theme_import(true),
             Setting::CancelTheme => return self.cancel_theme_import(),
             Setting::AddAiHeader
+            | Setting::AddCustomAcpClient
             | Setting::AddRemoteEnv
             | Setting::AddHostEnv
             | Setting::AddDebugAdapter => {

@@ -249,6 +249,7 @@ fn draw_nav_row(
         SettingsPage::Format => icons::format(frame, icon, p.text, layout.nav),
         SettingsPage::LanguageServices => icons::language_server(frame, icon, p.text, layout.nav),
         SettingsPage::Plugins => icons::package(frame, icon, p.text, layout.nav),
+        SettingsPage::Agent => icons::sparkle(frame, icon, p.text, layout.nav),
         SettingsPage::Git => icons::git(frame, icon, 1.0, p.text, layout.nav),
         SettingsPage::Terminal => icons::console(frame, icon, p.text, layout.nav),
         SettingsPage::Debug => icons::bug_scaled(frame, icon, 1.0, p.text, layout.nav),
@@ -1042,6 +1043,15 @@ fn draw_field(app: &mut App, frame: &mut Frame<'_>, row: &SettingRow, clip: Rect
         ),
         Setting::AiHeader(name) => (app.config.ai_headers.get(name).cloned(), ""),
         Setting::AddAiHeader => (None, t!("settings-ai-header-placeholder")),
+        Setting::AgentCustomAcpClient(id) => (
+            app.config
+                .agent_custom_acp_clients
+                .iter()
+                .find(|c| c.id == id)
+                .map(|c| format!("{}: {}", c.name, c.display_command())),
+            "",
+        ),
+        Setting::AddCustomAcpClient => (None, t!("settings-agent-custom-acp-placeholder")),
         Setting::DebugLanguage(_) | Setting::AddDebugAdapter => {
             (None, t!("settings-debug-adapter-placeholder"))
         }

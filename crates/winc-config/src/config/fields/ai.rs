@@ -4,6 +4,7 @@ use super::*;
 
 /// `ai` 一节。
 pub(super) const AI: &[Field] = &[
+    bool_field!("enabled", ai_enabled),
     string_field!("baseUrl", ai_base_url),
     string_field!("apiKey", ai_api_key),
     bool_field!("verifyCertificate", ai_verify_certificate),

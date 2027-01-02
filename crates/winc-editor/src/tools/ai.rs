@@ -46,8 +46,11 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    /// 由配置 `config` 创建；未设置模型时返回 `None`。
+    /// 由配置 `config` 创建；未启用共享 AI 服务或未设置模型时返回 `None`。
     pub fn from_config(config: &Config) -> Option<Endpoint> {
+        if !config.ai_enabled() {
+            return None;
+        }
         let protocol = config.ai_protocol.unwrap_or_default();
         let base_url = (config.ai_base_url.as_deref()).unwrap_or(protocol.default_base_url());
         let base_url = base_url.trim().trim_end_matches('/');

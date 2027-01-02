@@ -108,7 +108,7 @@ impl CodexProvider {
         executable: Option<PathBuf>,
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
-        Transport::connect_in(Backend::Codex, root, false, executable, None, false, wake).map(Self)
+        Transport::connect_in(Backend::Codex, root, false, executable, None, false, None, wake).map(Self)
     }
 
     /// Starts Codex in Winc's dedicated directory for chats without a workspace.
@@ -120,7 +120,7 @@ impl CodexProvider {
         executable: Option<PathBuf>,
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
-        Transport::connect_in(Backend::Codex, root, true, executable, None, false, wake).map(Self)
+        Transport::connect_in(Backend::Codex, root, true, executable, None, false, None, wake).map(Self)
     }
 }
 
@@ -140,11 +140,33 @@ pub(crate) fn connect(
         executable,
         resolve_env,
         skip_permissions,
+        None,
+        wake,
+    )?))
+}
+
+pub(crate) fn connect_custom_acp(
+    spec: winc_config::CustomAcpClient,
+    root: PathBuf,
+    standalone: bool,
+    resolve_env: Option<EnvResolver>,
+    skip_permissions: bool,
+    wake: impl Fn() + Send + 'static,
+) -> io::Result<Box<dyn AgentProvider>> {
+    Ok(Box::new(Transport::connect_in(
+        Backend::OpenCode,
+        root,
+        standalone,
+        None,
+        resolve_env,
+        skip_permissions,
+        Some(spec),
         wake,
     )?))
 }
 
 impl Transport {
+    #[allow(clippy::too_many_arguments)]
     fn connect_in(
         backend: Backend,
         root: PathBuf,
@@ -152,6 +174,7 @@ impl Transport {
         executable: Option<PathBuf>,
         resolve_env: Option<EnvResolver>,
         skip_permissions: bool,
+        custom_acp: Option<winc_config::CustomAcpClient>,
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
         let (inbox_tx, inbox_rx) = mpsc::sync_channel(64);
@@ -191,6 +214,7 @@ impl Transport {
                     executable,
                     resolve_env,
                     skip_permissions,
+                    custom_acp,
                     inbox_rx,
                     wire_inbox,
                     worker_job_count,
@@ -472,6 +496,7 @@ fn supervise(
     executable: Option<PathBuf>,
     resolve_env: Option<EnvResolver>,
     skip_permissions: bool,
+    custom_acp: Option<winc_config::CustomAcpClient>,
     inbox: Receiver<SupervisorMsg>,
     wire_inbox: SyncSender<SupervisorMsg>,
     job_count: Arc<std::sync::atomic::AtomicUsize>,
@@ -484,13 +509,24 @@ fn supervise(
         .as_deref()
         .map(OsStr::to_os_string)
         .or_else(|| std::env::var_os("PATH"));
-    let executable = match backend {
-        Backend::Codex => codex_path(executable, search_path.as_deref())?,
-        Backend::Antigravity => acp_path("agy", search_path.as_deref())?,
-        Backend::Claude => acp_path("claude-agent-acp", search_path.as_deref())?,
-        Backend::OpenCode => acp_path("opencode", search_path.as_deref())?,
+    let is_custom = custom_acp.is_some();
+    let (executable, args, custom_env) = if let Some(spec) = custom_acp {
+        let exe = acp_path(&spec.command, search_path.as_deref())?;
+        (exe, spec.args, Some(spec.env))
+    } else {
+        let exe = match backend {
+            Backend::Codex => codex_path(executable, search_path.as_deref())?,
+            Backend::Antigravity => acp_path("agy", search_path.as_deref())?,
+            Backend::Claude => acp_path("claude-agent-acp", search_path.as_deref())?,
+            Backend::OpenCode => acp_path("opencode", search_path.as_deref())?,
+        };
+        let args = backend_args(backend, skip_permissions)
+            .iter()
+            .copied()
+            .map(str::to_owned)
+            .collect();
+        (exe, args, None)
     };
-    let args = backend_args(backend, skip_permissions);
     let root = if standalone {
         standalone_directory(root)?
     } else {
@@ -507,6 +543,11 @@ fn supervise(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     apply_resolved_env(&mut process, search_path.as_deref(), &resolved)?;
+    if let Some(env) = custom_env {
+        for (k, v) in env {
+            process.env(k, v);
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -576,7 +617,7 @@ fn supervise(
                 .map_err(|_| Failure::Start)?,
         );
 
-        let mut client: Box<dyn WireClient> = if backend == Backend::Codex {
+        let mut client: Box<dyn WireClient> = if !is_custom && backend == Backend::Codex {
             let mut client = Client::new(root, &wire_out);
             client.send_request(
                 0,
@@ -592,7 +633,10 @@ fn supervise(
             Box::new(client)
         } else {
             let client = crate::acp::AcpClient::new(root, &wire_out)
-                .with_skip_permissions(backend == Backend::Antigravity && skip_permissions);
+                .with_skip_permissions(
+                    (!is_custom && backend == Backend::Antigravity && skip_permissions)
+                        || (is_custom && skip_permissions),
+                );
             client.initialize()?;
             Box::new(client)
         };

@@ -41,25 +41,13 @@ impl SettingsPage {
                     tools(&listed.debug_adapters, S::DebugAdapter, S::AddDebugAdapter),
                 ),
             ],
-            SettingsPage::Modules => vec![
-                plain(vec![
-                    S::GitModule,
-                    S::TerminalModule,
-                    S::RemoteModule,
-                    S::PluginsModule,
-                ]),
-                group(
-                    t!("agent-title"),
-                    vec![
-                        S::AgentExpandProcess,
-                        S::AgentUserMessagePreviewLines,
-                        S::AgentStallTimeout,
-                        S::AgentContentMaxWidth,
-                        S::AgentClientOrder,
-                        S::AgentShowPet,
-                    ],
-                ),
-            ],
+            SettingsPage::Agent => agent(listed, true),
+            SettingsPage::Modules => vec![plain(vec![
+                S::GitModule,
+                S::TerminalModule,
+                S::RemoteModule,
+                S::PluginsModule,
+            ])],
             SettingsPage::Format => formatting(listed),
             SettingsPage::LanguageServices => language_services(listed),
             SettingsPage::Keys => Vec::new(),
@@ -466,43 +454,12 @@ pub(super) fn git(listed: &Listed, show_ai: bool) -> Vec<Section> {
             ],
         ),
     ];
-    // 模型只用于生成提交信息，开启后再展开下方相关设置。
+    // 模型配置已移至 Agent 页共享；此处只保留提交信息开关与提示词。
     let mut ai_rows = vec![S::GitGenerateCommitMessage];
     if show_ai {
         ai_rows.push(S::AiCommitPrompt);
     }
     groups.push(group(t!("settings-group-ai-commit"), ai_rows));
-    if show_ai {
-        let headers = listed.ai_headers.iter().map(|&name| S::AiHeader(name));
-        groups.extend([
-            group(
-                t!("settings-group-ai-api"),
-                vec![
-                    S::AiBaseUrl,
-                    S::AiApiKey,
-                    S::AiProtocol,
-                    S::AiModel,
-                    S::AiReasoningEffort,
-                    S::AiTimeout,
-                    S::AiVerifyCertificate,
-                ],
-            ),
-            // 与语言服务器页相同：没有请求头时只有「添加请求头…」。
-            group(
-                t!("settings-group-ai-headers"),
-                headers.chain([S::AddAiHeader]).collect(),
-            ),
-            group(
-                t!("settings-group-ai-title"),
-                vec![
-                    S::AiTitleLanguage,
-                    S::AiTitleMode,
-                    S::AiTitleModel,
-                    S::AiTitleSyncToProvider,
-                ],
-            ),
-        ]);
-    }
     // 仓库列表可能很长，始终放在页尾，批量操作放在列表之前。
     let count = listed.git_trusted_repos.len();
     if count > 0 {
@@ -513,6 +470,60 @@ pub(super) fn git(listed: &Listed, show_ai: bool) -> Vec<Section> {
         rows.extend((0..count).map(S::GitTrustedRepo));
         groups.push(group(t!("settings-group-git-trusted"), rows));
     }
+    groups
+}
+
+pub(super) fn agent(listed: &Listed, show_ai: bool) -> Vec<Section> {
+    let mut groups = vec![
+        group(
+            t!("settings-group-agent-general"),
+            vec![
+                S::AgentExpandProcess,
+                S::AgentUserMessagePreviewLines,
+                S::AgentStallTimeout,
+                S::AgentContentMaxWidth,
+                S::AgentClientOrder,
+                S::AgentShowPet,
+            ],
+        ),
+        group(
+            t!("settings-group-ai-title"),
+            vec![
+                S::AiTitleLanguage,
+                S::AiTitleMode,
+                S::AiTitleModel,
+                S::AiTitleSyncToProvider,
+            ],
+        ),
+    ];
+    let mut ai_rows = vec![S::AiEnabled];
+    if show_ai {
+        ai_rows.extend([
+            S::AiBaseUrl,
+            S::AiApiKey,
+            S::AiProtocol,
+            S::AiModel,
+            S::AiReasoningEffort,
+            S::AiTimeout,
+            S::AiVerifyCertificate,
+        ]);
+    }
+    groups.push(group(t!("settings-group-ai-api"), ai_rows));
+    if show_ai {
+        let headers = listed.ai_headers.iter().map(|&name| S::AiHeader(name));
+        groups.push(group(
+            t!("settings-group-ai-headers"),
+            headers.chain([S::AddAiHeader]).collect(),
+        ));
+    }
+    let acp_clients = listed
+        .custom_acp_clients
+        .iter()
+        .map(|&id| S::AgentCustomAcpClient(id));
+    groups.push(group(
+        t!("settings-group-agent-custom-acp"),
+        acp_clients.chain([S::AddCustomAcpClient]).collect(),
+    ));
     groups
 }
 

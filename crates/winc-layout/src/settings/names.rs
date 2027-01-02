@@ -210,6 +210,7 @@ impl Setting {
             S::GitPullMode => "git.pull",
             S::GitPath => "git.path",
             S::GitGenerateCommitMessage => "git.generateCommitMessage",
+            S::AiEnabled => "ai.enabled",
             S::AiBaseUrl => "ai.baseUrl",
             S::AiApiKey => "ai.apiKey",
             S::AiProtocol => "ai.protocol",
@@ -249,6 +250,8 @@ impl Setting {
             | S::DebugAdapter(_) => return None,
             // 各请求头合在 `ai.headers` 一项中，清空值即移除这一项。
             S::AiHeader(_) | S::AddAiHeader => return None,
+            // 各自定义 ACP 客户端合在 `agent.customAcpClients` 一项中，清空即移除。
+            S::AgentCustomAcpClient(_) | S::AddCustomAcpClient => return None,
             // 各键的归属合在 `vim.handleKeys` 一项中，逐键改写和恢复默认。
             S::VimKey(_) => return None,
             S::AddFixLanguage | S::Version | S::Updates | S::ReleaseNotes => return None,
@@ -474,6 +477,8 @@ impl Setting {
             Setting::VimKey(c) => ctrl_label(c),
             Setting::AiHeader(name) => name,
             Setting::AddAiHeader => t!("settings-ai-add-header"),
+            Setting::AgentCustomAcpClient(id) => id,
+            Setting::AddCustomAcpClient => t!("settings-agent-add-custom-acp"),
             Setting::AddDebugAdapter => t!("settings-debug-add-adapter"),
             Setting::AddLanguage | Setting::AddFixLanguage | Setting::AddDebugLanguage => {
                 t!("settings-add-language")
@@ -580,6 +585,7 @@ impl Setting {
             }
             Setting::CommunityPlugin(_) => t!("settings-plugin-community-title"),
             Setting::AiApiKey => t!("settings-ai-api-key"),
+            Setting::AiEnabled => t!("settings-ai-enabled"),
             Setting::AiProtocol => t!("settings-ai-protocol"),
             Setting::AiModel => t!("settings-ai-model"),
             Setting::AiReasoningEffort => t!("settings-ai-effort"),

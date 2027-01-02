@@ -520,6 +520,8 @@ pub enum Setting {
     GitPath,
     /// 是否在提交视图中用模型生成提交信息（`git.generateCommitMessage`）。
     GitGenerateCommitMessage,
+    /// 是否启用共享 AI 模型服务（`ai.enabled`）；Agent 会话标题与 Git 提交信息共用。
+    AiEnabled,
     /// 模型服务的地址（`ai.baseUrl`）；未设置时使用协议的官方地址。
     AiBaseUrl,
     /// 模型服务的密钥，保存在系统凭据存储中；没有保存时使用配置文件中的 `ai.apiKey`。
@@ -562,6 +564,10 @@ pub enum Setting {
     AgentContentMaxWidth,
     /// Agent 客户端显示顺序（`agent.clientOrder`，逗号分隔列表）。
     AgentClientOrder,
+    /// 「自定义 ACP 客户端」一组中 `id` 对应的项（`agent.customAcpClients`），右侧填写 `名称: 命令 参数…`。
+    AgentCustomAcpClient(&'static str),
+    /// 「自定义 ACP 客户端」一组末尾的「添加 ACP 客户端…」。
+    AddCustomAcpClient,
     /// 远程模块的开关。
     RemoteModule,
     /// 插件模块的开关。
