@@ -7,6 +7,7 @@ mod pool;
 mod protocol;
 
 pub use codex::CodexProvider;
+pub use codex::cli_present;
 pub use protocol::parse_turn_error;
 pub use winc_config::PermissionMode;
 

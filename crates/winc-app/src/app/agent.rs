@@ -594,6 +594,57 @@ impl App {
                 .any(|root| winc_editor::same_folder(root, target))
     }
 
+    pub(crate) fn cli_health(&self, backend: winc_agent::Backend) -> &'static str {
+        let panel = self
+            .agent
+            .iter()
+            .chain(&self.agent_split.peer)
+            .chain(
+                self.worktree_agents
+                    .values()
+                    .chain(self.bot_agents.values())
+                    .flat_map(|ctx| ctx.primary.iter().chain(&ctx.secondary)),
+            )
+            .flat_map(|p| {
+                std::iter::once(p)
+                    .chain(p.parked_backends.values())
+                    .chain(&p.dispatch_antigravity_panels)
+            })
+            .find(|p| {
+                p.backend == backend
+                    && (p.provider.is_some()
+                        || p.waiting_for_proxy
+                        || p.error.is_some()
+                        || p.connection == Connection::Login)
+            });
+        if let Some(p) = panel {
+            if p.waiting_for_proxy {
+                return t!("agent-health-offline");
+            }
+            return match p.connection {
+                Connection::Login => t!("agent-health-auth"),
+                Connection::Connecting => t!("agent-health-connecting"),
+                Connection::Unavailable => t!("agent-health-error"),
+                Connection::Ready if p.error.is_some() => t!("agent-health-error"),
+                Connection::Ready if p.approval().is_some() => t!("agent-awaiting"),
+                Connection::Ready if p.elicitation().is_some() => t!("agent-awaiting-input"),
+                Connection::Ready if p.busy() => p.progress_label(Instant::now()),
+                Connection::Ready
+                    if p.current()
+                        .is_some_and(|c| c.status == Some(TurnStatus::Completed)) =>
+                {
+                    t!("agent-health-complete")
+                }
+                Connection::Ready => t!("agent-health-connected"),
+            };
+        }
+        if winc_agent::cli_present(backend, self.config.agent_executable.as_deref()) {
+            t!("agent-health-found")
+        } else {
+            t!("agent-health-missing")
+        }
+    }
+
     /// A parked conversation can still own a pending approval in the original window.
     pub(crate) fn retains_agent_session(&self, notice: &AgentNotification) -> bool {
         let contains = |panel: &Panel| {

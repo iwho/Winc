@@ -3819,3 +3819,47 @@ fn proxy_status_changed_updates_error_while_unavailable_and_reconnects_when_read
     assert!(!peer.waiting_for_proxy);
     assert!(peer.error.is_none());
 }
+
+#[test]
+fn quiet_turn_labels_do_not_force_stop_or_change_timeout() {
+    let (mut app, turn) = test_panel(0);
+    let panel = app.agent.as_mut().unwrap();
+    panel.event(Event::TurnStarted(None, turn));
+    let start = panel.current().unwrap().last_activity.unwrap();
+    assert_eq!(
+        panel.progress_label(start + Duration::from_secs(15)),
+        t!("agent-health-wait")
+    );
+    assert_eq!(
+        panel.progress_label(start + Duration::from_secs(30)),
+        t!("agent-health-check")
+    );
+    assert_eq!(
+        panel.progress_label(start + Duration::from_secs(60)),
+        t!("agent-health-quiet")
+    );
+    assert!(panel.busy());
+    assert_eq!(
+        panel.stall_state(start + Duration::from_secs(60), None),
+        None
+    );
+}
+
+#[test]
+fn cli_health_reports_login_and_proxy_wait_without_exposing_errors() {
+    let (mut app, _) = test_panel(0);
+    for backend in Backend::ALL {
+        let panel = app.agent.as_mut().unwrap();
+        panel.backend = backend;
+        panel.connection = Connection::Login;
+        panel.waiting_for_proxy = false;
+        panel.error = Some("private diagnostic".into());
+        assert_eq!(app.cli_health(backend), t!("agent-health-auth"));
+        app.agent.as_mut().unwrap().waiting_for_proxy = true;
+        assert_eq!(app.cli_health(backend), t!("agent-health-offline"));
+        let panel = app.agent.as_mut().unwrap();
+        panel.waiting_for_proxy = false;
+        panel.connection = Connection::Unavailable;
+        assert_eq!(app.cli_health(backend), t!("agent-health-error"));
+    }
+}

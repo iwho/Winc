@@ -139,6 +139,16 @@ impl App {
                         entries.push(MenuEntry::Separator);
                     }
                 }
+                if self.agent.is_some() || !self.bot_agents.is_empty() {
+                    for backend in winc_agent::Backend::ALL {
+                        entries.push(MenuEntry::Header(format!(
+                            "{} · {}",
+                            backend.name(),
+                            self.cli_health(backend)
+                        )));
+                    }
+                    entries.push(MenuEntry::Separator);
+                }
                 entries.push(MenuEntry::Item(MenuCommand::ProxyOpenSettings, true));
                 entries
             }

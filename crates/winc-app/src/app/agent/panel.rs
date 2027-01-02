@@ -2227,6 +2227,41 @@ impl Panel {
         self.status_for(None)
     }
 
+    pub(super) fn progress_label(&self, now: Instant) -> &'static str {
+        use winc_editor::proxy::TunnelStatus;
+        let Some(session) = self.current() else {
+            return t!("agent-running");
+        };
+        if session.has_active_tool() {
+            return t!("agent-health-tool");
+        }
+        let idle = session
+            .last_activity
+            .map_or(0, |last| now.saturating_duration_since(last).as_secs());
+        if idle >= 30 {
+            match winc_editor::proxy::agent_tunnel_status() {
+                TunnelStatus::Connecting { .. } | TunnelStatus::Reconnecting { .. } => {
+                    return t!("agent-health-reconnecting");
+                }
+                TunnelStatus::Failed { .. } | TunnelStatus::Stopped => {
+                    return t!("agent-health-offline");
+                }
+                _ => {}
+            }
+        }
+        if idle >= 60 {
+            t!("agent-health-quiet")
+        } else if idle >= 30 {
+            t!("agent-health-check")
+        } else if idle >= 15 {
+            t!("agent-health-wait")
+        } else if session.turn_has_output {
+            t!("agent-health-output")
+        } else {
+            t!("agent-running")
+        }
+    }
+
     pub(crate) fn status_for(&self, stall: Option<StallReason>) -> std::borrow::Cow<'_, str> {
         if let Some(reason) = stall {
             return match reason {
@@ -2251,7 +2286,7 @@ impl Panel {
             Connection::Ready if self.elicitation().is_some() => t!("agent-awaiting-input").into(),
             Connection::Ready if self.opening.is_some() => t!("agent-opening").into(),
             Connection::Ready if self.compacting() => t!("agent-compact-started").into(),
-            Connection::Ready if self.busy() => t!("agent-running").into(),
+            Connection::Ready if self.busy() => self.progress_label(Instant::now()).into(),
             Connection::Ready => match self.current().and_then(|s| s.status) {
                 Some(TurnStatus::Interrupted) => t!("agent-interrupted").into(),
                 Some(TurnStatus::Completed) => t!("agent-completed").into(),

@@ -712,6 +712,19 @@ fn acp_path(name: &str, search_path: Option<&OsStr>) -> Result<PathBuf, Failure>
         .ok_or(Failure::ExecutableNotFound)
 }
 
+/// Check local CLI discovery without starting a process or sending a prompt.
+#[must_use]
+pub fn cli_present(backend: Backend, configured: Option<&str>) -> bool {
+    let path = std::env::var_os("PATH");
+    let found = match backend {
+        Backend::Codex => codex_path(configured.map(PathBuf::from), path.as_deref()),
+        Backend::Claude => acp_path("claude-agent-acp", path.as_deref()),
+        Backend::Antigravity => acp_path("agy", path.as_deref()),
+        Backend::OpenCode => acp_path("opencode", path.as_deref()),
+    };
+    found.is_ok_and(|path| path.is_file())
+}
+
 pub(crate) fn resolve_codex_executable(configured: Option<PathBuf>) -> Option<PathBuf> {
     let search_path = std::env::var_os("PATH");
     codex_path(configured, search_path.as_deref()).ok()
