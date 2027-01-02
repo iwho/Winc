@@ -174,6 +174,9 @@ pub fn parse_agy_usage_json(raw: &str, now: u64) -> Result<AgentQuotaSnapshot, S
             continue;
         };
         for bucket in raw_buckets {
+            if bucket.get("disabled").and_then(Json::as_bool) == Some(true) {
+                continue;
+            }
             let Some(frac) = bucket.get("remaining_fraction").and_then(|v| match v {
                 Json::Number(n) => Some(*n),
                 _ => None,
@@ -230,6 +233,7 @@ pub fn probe_agy_quota(executable: Option<&Path>) -> Result<AgentQuotaSnapshot, 
     let shell = quota_shell();
     let program = resolve_probe_program("agy", executable, shell);
     let mut cmd = build_probe_command(&program, shell);
+    winc_editor::proxy::apply_for_checked(&mut cmd, winc_editor::proxy::Scope::Agent)?;
     cmd.args([
         "-p",
         "/usage",
@@ -382,6 +386,7 @@ pub fn probe_codex_quota(executable: Option<&Path>) -> Result<AgentQuotaSnapshot
     let shell = quota_shell();
     let program = resolve_probe_program("codex", executable, shell);
     let mut cmd = build_probe_command(&program, shell);
+    winc_editor::proxy::apply_for_checked(&mut cmd, winc_editor::proxy::Scope::Agent)?;
     cmd.arg("app-server")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1019,5 +1024,29 @@ mod tests {
         let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
         assert!(dirs.contains(&PathBuf::from("/opt/homebrew/bin")));
         assert!(dirs.contains(&PathBuf::from("/usr/bin")));
+    }
+
+    #[test]
+    fn parses_agy_usage_json_skips_disabled_buckets() {
+        let raw = r#"{
+            "status": "SUCCESS",
+            "command": {
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0, "reset_time": "2027-01-02T16:39:44Z"},
+                                {"id": "3p-5h", "window": "5h", "disabled": true, "remaining_fraction": 1}
+                            ]
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let snap = parse_agy_usage_json(raw, 1_798_880_000).expect("parse should succeed");
+        assert_eq!(snap.buckets.len(), 1);
+        assert_eq!(snap.buckets[0].window_minutes, 10_080);
+        assert_eq!(snap.buckets[0].remaining_pct, 0.0);
     }
 }
