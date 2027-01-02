@@ -199,7 +199,76 @@ pub(super) fn draw_nav_card(
     let query = search_text.trim().to_ascii_lowercase();
     let mut y = list.y - state.nav_scroll;
 
-    // 2. Bots 分区（收起时隐藏列表与操作按钮，同行显示 `>` 胶囊与 Bot 圆形缩略头像，点头像直达主会话）
+    // 2. Bots 分区（收起时隐藏列表与操作按钮，同行显示 `>` 胶囊、总览入口与 Bot 圆形缩略头像）
+    let delivery_pending = state
+        .delivery_items
+        .iter()
+        .filter(|i| bot_overview::pending(i))
+        .count();
+    let delivery_active = state.view == MainView::Delivery;
+    let draw_overview_pill =
+        |frame: &mut Frame<'_>, out: &mut DrawOutput, x: f32, max_right: f32, hdr: Rect| -> f32 {
+            let label = "总览";
+            let label_font = Font::ui(fonts.ui_small);
+            let label_w = frame.measure(label_font, label);
+            let badge_label = inbox_badge_label(delivery_pending);
+            let badge_font = Font::ui(fonts.ui_small).bold();
+            let badge_h = 14.0;
+            let badge_w = badge_label
+                .as_deref()
+                .map_or(0.0, |text| (frame.measure(badge_font, text) + 8.0).max(badge_h));
+            let pill_h = 18.0;
+            let pad_x = 6.0;
+            let inner_gap = if badge_w > 0.0 { 4.0 } else { 0.0 };
+            let pill_w = pad_x * 2.0 + label_w + inner_gap + badge_w;
+            if x + pill_w > max_right {
+                return x;
+            }
+            let rect = Rect::new(x, hdr.y + (hdr.h - pill_h) * 0.5, pill_w, pill_h);
+            let hovered = rect.contains(state.hover.0, state.hover.1);
+            if delivery_active {
+                frame.rect_clipped(rect, pill_h * 0.5, p.selected_inactive, list);
+            } else if hovered {
+                frame.rect_clipped(rect, pill_h * 0.5, p.hover, list);
+            } else if badge_w > 0.0 {
+                frame.rect_clipped(rect, pill_h * 0.5, p.selected_inactive.alpha(0.65), list);
+            }
+            let fg = if delivery_active || hovered || badge_w > 0.0 {
+                p.text
+            } else {
+                p.text_muted
+            };
+            frame.text(
+                label_font,
+                (rect.x + pad_x, fonts.ui_baseline(rect, fonts.ui_small)),
+                label,
+                fg,
+                list,
+            );
+            if let (Some(text), true) = (badge_label.as_deref(), badge_w > 0.0) {
+                let badge = Rect::new(
+                    rect.x + pad_x + label_w + inner_gap,
+                    rect.y + (rect.h - badge_h) * 0.5,
+                    badge_w,
+                    badge_h,
+                );
+                let tw = frame.measure(badge_font, text);
+                frame.rect_clipped(badge, badge_h * 0.5, p.accent_fill, list);
+                frame.text(
+                    badge_font,
+                    (
+                        badge.x + (badge.w - tw) * 0.5,
+                        fonts.ui_baseline(badge, fonts.ui_small),
+                    ),
+                    text,
+                    p.text_on_accent,
+                    list,
+                );
+            }
+            push_hit(out, rect, list, HitTarget::SelectView(MainView::Delivery));
+            rect.right()
+        };
+
     let bots_hdr = Rect::new(list.x + pad, y, inner_w, 26.0);
     if bots_hdr.bottom() + 24.0 >= list.y && bots_hdr.y <= list.bottom() {
         let title_w = frame.measure(Font::ui(fonts.ui_small).bold(), "Bots") + 6.0;
@@ -215,7 +284,7 @@ pub(super) fn draw_nav_card(
             list,
         );
         if state.bots_collapsed {
-            // 整行点击展开 `Bots`；右侧 Bot 缩略头像后注册命中，优先切换至该 Bot 主工作区。
+            // 整行点击展开 `Bots`；右侧总览胶囊与 Bot 缩略头像后注册命中，优先响应对应操作。
             push_hit(out, bots_hdr, list, HitTarget::ToggleBotsSection);
             let pill = Rect::new(bots_hdr.x + title_w + 4.0, bots_hdr.y + 3.0, 20.0, 20.0);
             frame.rect_clipped(
@@ -239,8 +308,10 @@ pub(super) fn draw_nav_card(
 
             let thumb = 22.0;
             let gap = 6.0;
-            let start_x = pill.right() + 10.0;
             let max_x = bots_hdr.right() - 2.0;
+            let overview_right =
+                draw_overview_pill(frame, out, pill.right() + 6.0, max_x, bots_hdr);
+            let start_x = overview_right + 8.0;
             let mut tx = start_x;
             for bot in state.bots {
                 if tx + thumb > max_x {
@@ -335,6 +406,8 @@ pub(super) fn draw_nav_card(
             push_hit(out, search_btn, list, HitTarget::ToggleSearch);
 
             let sync_btn = Rect::new(search_btn.x - 24.0, bots_hdr.y + 3.0, 20.0, 20.0);
+            let overview_right =
+                draw_overview_pill(frame, out, title_rect.right() + 4.0, sync_btn.x - 4.0, bots_hdr);
             draw_tiny_icon(frame, p, sync_btn, state.hover, list, |f, c, col, cl| {
                 icons::sync(f, c, col, cl);
             });
@@ -344,7 +417,7 @@ pub(super) fn draw_nav_card(
                 let hint = "Bot 同步设置";
                 let hint_w = frame.measure(Font::ui(fonts.ui_small), hint) + 10.0;
                 let hint_rect = Rect::new(sync_btn.x - 4.0 - hint_w, sync_btn.y, hint_w, 20.0);
-                if hint_rect.x >= title_rect.right() {
+                if hint_rect.x >= overview_right + 4.0 {
                     draw_surface(frame, hint_rect, p.editor_bg, p.border, 4.0, list);
                     frame.text(
                         Font::ui(fonts.ui_small),
@@ -361,22 +434,6 @@ pub(super) fn draw_nav_card(
         }
     }
     y += 30.0;
-
-    let nav = Rect::new(list.x + pad, y, inner_w, TREE_ROW);
-    let count = state
-        .delivery_items
-        .iter()
-        .filter(|i| bot_overview::pending(i))
-        .count();
-    frame.text(
-        Font::ui(fonts.ui_small).bold(),
-        (nav.x + 6., fonts.ui_baseline(nav, fonts.ui_small)),
-        &format!("总览   ·   {count} 待决"),
-        p.text,
-        list,
-    );
-    push_hit(out, nav, list, HitTarget::SelectView(MainView::Delivery));
-    y += TREE_ROW;
     if !state.bots_collapsed {
         if state.bots.is_empty() {
             let hint = Rect::new(list.x + pad + 2.0, y, inner_w, TREE_ROW);

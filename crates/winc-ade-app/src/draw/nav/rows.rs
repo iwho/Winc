@@ -178,7 +178,7 @@ pub(in crate::draw) struct NavTopGeometry {
     pub(in crate::draw) list: Rect,
 }
 
-pub(in crate::draw) const NAV_INBOX_BADGE_OFFSET_X: f32 = 22.0;
+pub(in crate::draw) const NAV_INBOX_BADGE_OFFSET_X: f32 = 26.0;
 pub(in crate::draw) const NAV_INBOX_BADGE_HEIGHT: f32 = 16.0;
 pub(in crate::draw) const NAV_INBOX_BADGE_PAD_RIGHT: f32 = 4.0;
 pub(in crate::draw) const NAV_BRAND_LOGO_SIZE: f32 = 18.0;
