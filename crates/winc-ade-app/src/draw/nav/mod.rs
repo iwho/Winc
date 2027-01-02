@@ -367,16 +367,39 @@ pub(super) fn draw_nav_card(
                 tx += thumb + gap;
             }
         } else {
+            const BOT_HDR_BTN_SIZE: f32 = 20.0;
+            const BOT_HDR_BTN_GAP: f32 = 4.0;
+            const BOT_HDR_ICON_SIZE: f32 = 13.0;
+            const BOT_SYNC_SETTINGS_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg>"#;
+            const BOT_SEARCH_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="20" x2="16.2" y1="20" y2="16.2"/></svg>"#;
+            const BOT_ADD_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"><line x1="12" x2="12" y1="5" y2="19"/><line x1="5" x2="19" y1="12" y2="12"/></svg>"#;
+
             let title_rect = Rect::new(bots_hdr.x, bots_hdr.y, title_w, bots_hdr.h);
             push_hit(out, title_rect, list, HitTarget::ToggleBotsSection);
 
-            let add_bot = Rect::new(bots_hdr.right() - 22.0, bots_hdr.y + 3.0, 20.0, 20.0);
+            let btn_y = bots_hdr.y + (bots_hdr.h - BOT_HDR_BTN_SIZE) * 0.5;
+            let step = BOT_HDR_BTN_SIZE + BOT_HDR_BTN_GAP;
+
+            let add_bot = Rect::new(
+                bots_hdr.right() - BOT_HDR_BTN_SIZE - 2.0,
+                btn_y,
+                BOT_HDR_BTN_SIZE,
+                BOT_HDR_BTN_SIZE,
+            );
             draw_tiny_icon(frame, p, add_bot, state.hover, list, |f, c, col, cl| {
-                icons::plus(f, c, 9.0, col, cl);
+                draw_mono_svg_icon(
+                    f,
+                    "ade-nav-bot-add",
+                    BOT_ADD_SVG,
+                    c,
+                    BOT_HDR_ICON_SIZE,
+                    col,
+                    cl,
+                );
             });
             push_hit(out, add_bot, list, HitTarget::AddBot);
 
-            let search_btn = Rect::new(add_bot.x - 24.0, bots_hdr.y + 3.0, 20.0, 20.0);
+            let search_btn = Rect::new(add_bot.x - step, btn_y, BOT_HDR_BTN_SIZE, BOT_HDR_BTN_SIZE);
             if show_search {
                 let s_hovered = search_btn.contains(state.hover.0, state.hover.1);
                 frame.rect_clipped(
@@ -389,34 +412,58 @@ pub(super) fn draw_nav_card(
                     },
                     list,
                 );
-                icons::magnifier(
+                draw_mono_svg_icon(
                     frame,
+                    "ade-nav-bot-search",
+                    BOT_SEARCH_SVG,
                     (
                         search_btn.x + search_btn.w * 0.5,
                         search_btn.y + search_btn.h * 0.5,
                     ),
+                    BOT_HDR_ICON_SIZE,
                     p.text,
                     list,
                 );
             } else {
                 draw_tiny_icon(frame, p, search_btn, state.hover, list, |f, c, col, cl| {
-                    icons::magnifier(f, c, col, cl);
+                    draw_mono_svg_icon(
+                        f,
+                        "ade-nav-bot-search",
+                        BOT_SEARCH_SVG,
+                        c,
+                        BOT_HDR_ICON_SIZE,
+                        col,
+                        cl,
+                    );
                 });
             }
             push_hit(out, search_btn, list, HitTarget::ToggleSearch);
 
-            let sync_btn = Rect::new(search_btn.x - 24.0, bots_hdr.y + 3.0, 20.0, 20.0);
+            let sync_btn = Rect::new(
+                search_btn.x - step,
+                btn_y,
+                BOT_HDR_BTN_SIZE,
+                BOT_HDR_BTN_SIZE,
+            );
             let overview_right =
                 draw_overview_pill(frame, out, title_rect.right() + 4.0, sync_btn.x - 4.0, bots_hdr);
             draw_tiny_icon(frame, p, sync_btn, state.hover, list, |f, c, col, cl| {
-                icons::sync(f, c, col, cl);
+                draw_mono_svg_icon(
+                    f,
+                    "ade-nav-bot-sync-settings",
+                    BOT_SYNC_SETTINGS_SVG,
+                    c,
+                    BOT_HDR_ICON_SIZE,
+                    col,
+                    cl,
+                );
             });
             push_hit(out, sync_btn, list, HitTarget::PickBotsRoot);
             // Inline hover hint: the shell has no tooltip layer, so label the icon in the header.
             if sync_btn.contains(state.hover.0, state.hover.1) {
                 let hint = "Bot 同步设置";
                 let hint_w = frame.measure(Font::ui(fonts.ui_small), hint) + 10.0;
-                let hint_rect = Rect::new(sync_btn.x - 4.0 - hint_w, sync_btn.y, hint_w, 20.0);
+                let hint_rect = Rect::new(sync_btn.x - 4.0 - hint_w, sync_btn.y, hint_w, BOT_HDR_BTN_SIZE);
                 if hint_rect.x >= overview_right + 4.0 {
                     draw_surface(frame, hint_rect, p.editor_bg, p.border, 4.0, list);
                     frame.text(
