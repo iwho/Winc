@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://krabo.dev"><img alt="Website" src="https://img.shields.io/badge/Website-krabo.dev-FD5541" /></a>
-  <a href="https://github.com/iwho/krabo/releases/tag/ade-v0.6.1"><img alt="Release" src="https://img.shields.io/badge/Release-ade--v0.6.1-blue" /></a>
+  <a href="https://github.com/iwho/krabo/releases/tag/ade-v0.6.2"><img alt="Release" src="https://img.shields.io/badge/Release-ade--v0.6.2-blue" /></a>
   <a href="https://github.com/DEEIX-AI/Winc"><img alt="Upstream" src="https://img.shields.io/badge/Upstream-DEEIX--AI%2FWinc-black" /></a>
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue" /></a>
   <img alt="Platforms" src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows-555" />
@@ -23,7 +23,7 @@
 
 <p align="center">
   <a href="https://krabo.dev">krabo.dev</a> ·
-  <a href="https://github.com/iwho/krabo/releases/tag/ade-v0.6.1">Releases (ade-v0.6.1)</a> ·
+  <a href="https://github.com/iwho/krabo/releases/tag/ade-v0.6.2">Releases (ade-v0.6.2)</a> ·
   <a href="#upgrade--rollback-guide">Upgrade Guide</a> ·
   <a href="#build-from-source">Build from Source</a> ·
   <a href="https://github.com/DEEIX-AI/Winc">Upstream Winc</a>
@@ -39,7 +39,7 @@
 2. **Connect an agent** — For example, install the Codex CLI, run codex login, check that codex is on your PATH and select Codex in Krabo.
 3. **Create your first Bot** — Open a sample repository, create a reviewer Bot and set its working directory. Ask “Find the test entry points. List file paths and commands without changing files.”
 
-[Download](https://github.com/iwho/krabo/releases/tag/ade-v0.6.1) · [Other agents](#prepare-local-agent-clis)
+[Download](https://github.com/iwho/krabo/releases/tag/ade-v0.6.2) · [Other agents](#prepare-local-agent-clis)
 
 ## Example · Add project search to the editor
 
@@ -52,17 +52,17 @@
 ### Release & Website
 
 - Website (live): **[https://krabo.dev](https://krabo.dev)** — official download entry and release overview.
-- Official release: **[https://github.com/iwho/krabo/releases/tag/ade-v0.6.1](https://github.com/iwho/krabo/releases/tag/ade-v0.6.1)**
+- Official release: **[https://github.com/iwho/krabo/releases/tag/ade-v0.6.2](https://github.com/iwho/krabo/releases/tag/ade-v0.6.2)**
 
-Consistent with `main`, Krabo uses **krabo-only** packaging (built from `winc-ade` and `winc-pty`, without the legacy `winc-ade` wrapper or `winc-aded`). The `.github/workflows/ade-release.yml` workflow builds the three platform archives on `ade-v*` tags, and the official `ade-v0.6.1` release also attaches the Apple Silicon DMG (`Krabo-v0.6.1-macos-arm64.dmg`). `SHA256SUMS` covers all four release files:
+Consistent with `main`, Krabo uses **krabo-only** packaging (built from `winc-ade` and `winc-pty`, without the legacy `winc-ade` wrapper or `winc-aded`). The `.github/workflows/ade-release.yml` workflow builds the three platform archives on `ade-v*` tags, and the official `ade-v0.6.2` release also attaches the Apple Silicon DMG (`Krabo-v0.6.2-macos-arm64.dmg`). `SHA256SUMS` covers all four release files:
 
-- **macOS arm64 disk image (Apple Silicon)**: [`Krabo-v0.6.1-macos-arm64.dmg`](https://github.com/iwho/krabo/releases/download/ade-v0.6.1/Krabo-v0.6.1-macos-arm64.dmg) — ad-hoc signed, not notarized, and does **not** include the SSH remote server (`winc-server`).
-- **Windows x64 portable archive**: [`Krabo-v0.6.1-windows-x64-portable.zip`](https://github.com/iwho/krabo/releases/download/ade-v0.6.1/Krabo-v0.6.1-windows-x64-portable.zip) — contains `krabo.exe`, `winc-pty.exe`, `conpty.dll`, `OpenConsole.exe`, `data/README.txt`, `LICENSE`, and `NOTICE`.
-- **macOS arm64 archive**: [`Krabo-v0.6.1-macos-arm64.tar.gz`](https://github.com/iwho/krabo/releases/download/ade-v0.6.1/Krabo-v0.6.1-macos-arm64.tar.gz) — contains `krabo`, `winc-pty`, `LICENSE`, and `NOTICE`.
-- **Linux x64 archive**: [`Krabo-v0.6.1-linux-x64.tar.gz`](https://github.com/iwho/krabo/releases/download/ade-v0.6.1/Krabo-v0.6.1-linux-x64.tar.gz) — contains `krabo`, `winc-pty`, `LICENSE`, and `NOTICE`.
-- **Checksums (required)**: [`SHA256SUMS`](https://github.com/iwho/krabo/releases/download/ade-v0.6.1/SHA256SUMS) — covers all four release files listed above.
+- **macOS arm64 disk image (Apple Silicon)**: [`Krabo-v0.6.2-macos-arm64.dmg`](https://github.com/iwho/krabo/releases/download/ade-v0.6.2/Krabo-v0.6.2-macos-arm64.dmg) — ad-hoc signed, not notarized, and does **not** include the SSH remote server (`winc-server`).
+- **Windows x64 portable archive**: [`Krabo-v0.6.2-windows-x64-portable.zip`](https://github.com/iwho/krabo/releases/download/ade-v0.6.2/Krabo-v0.6.2-windows-x64-portable.zip) — contains `krabo.exe`, `winc-pty.exe`, `conpty.dll`, `OpenConsole.exe`, `data/README.txt`, `LICENSE`, and `NOTICE`.
+- **macOS arm64 archive**: [`Krabo-v0.6.2-macos-arm64.tar.gz`](https://github.com/iwho/krabo/releases/download/ade-v0.6.2/Krabo-v0.6.2-macos-arm64.tar.gz) — contains `krabo`, `winc-pty`, `LICENSE`, and `NOTICE`.
+- **Linux x64 archive**: [`Krabo-v0.6.2-linux-x64.tar.gz`](https://github.com/iwho/krabo/releases/download/ade-v0.6.2/Krabo-v0.6.2-linux-x64.tar.gz) — contains `krabo`, `winc-pty`, `LICENSE`, and `NOTICE`.
+- **Checksums (required)**: [`SHA256SUMS`](https://github.com/iwho/krabo/releases/download/ade-v0.6.2/SHA256SUMS) — covers all four release files listed above.
 
-**Download & verify**: Download the package for your platform and `SHA256SUMS` from **[krabo.dev](https://krabo.dev)** or **[ade-v0.6.1 Releases](https://github.com/iwho/krabo/releases/tag/ade-v0.6.1)**, then verify its SHA-256 digest before launching:
+**Download & verify**: Download the package for your platform and `SHA256SUMS` from **[krabo.dev](https://krabo.dev)** or **[ade-v0.6.2 Releases](https://github.com/iwho/krabo/releases/tag/ade-v0.6.2)**, then verify its SHA-256 digest before launching:
 
 ```bash
 # When all four release files and SHA256SUMS are in the same directory:
@@ -70,8 +70,8 @@ sha256sum -c SHA256SUMS          # Linux (GNU coreutils)
 shasum -a 256 -c SHA256SUMS      # macOS
 
 # Or verify a single downloaded file against its matching line in SHA256SUMS:
-shasum -a 256 Krabo-v0.6.1-macos-arm64.dmg
-# Windows PowerShell: Get-FileHash Krabo-v0.6.1-windows-x64-portable.zip -Algorithm SHA256
+shasum -a 256 Krabo-v0.6.2-macos-arm64.dmg
+# Windows PowerShell: Get-FileHash Krabo-v0.6.2-windows-x64-portable.zip -Algorithm SHA256
 ```
 
 ### Three-Platform `krabo` Entry & CLI
@@ -88,7 +88,7 @@ shasum -a 256 Krabo-v0.6.1-macos-arm64.dmg
   - `item`
   - `bot`
   - `schedule`
-  - `-v` / `--version` (prints `krabo 0.6.1` when invoked as `krabo`, or `winc 0.6.1` for classic `winc`)
+  - `-v` / `--version` (prints `krabo 0.6.2` when invoked as `krabo`, or `winc 0.6.2` for classic `winc`)
 - By default, `krabo` runs an embedded loopback IPC server inside the GUI process (configurable via `ui.ipcEnabled` in `krabo-state.json` or `WINC_ADE_IPC=0/1`), writing discovery info to `krabo-ipc.json` (CLI discovery falls back to legacy `winc-aded.json` if absent). Setting `WINC_ADE_DAEMON=1` connects to a standalone `winc-aded` daemon instead (available when built separately via `cargo build --release --locked -p winc-ade-runtime`).
 - The classic editor binary `winc` remains available when built separately (`-p winc`).
 - On macOS, `Krabo.app` bundles `krabo.icns` generated from `xtask/assets/krabo/icon.svg`. On Windows MSVC builds, `crates/winc-ade/build.rs` embeds `xtask/assets/krabo/krabo.ico` into `krabo.exe`.
@@ -96,7 +96,7 @@ shasum -a 256 Krabo-v0.6.1-macos-arm64.dmg
 > [!WARNING]
 > **No Auto-Update & Not Notarized**
 > - **No in-app auto-update**: Krabo builds intentionally omit `WINC_UPDATE_CHANNELS`, `WINC_UPDATE_PUBLIC_KEY`, and macOS `Sparkle.framework` / `WincUpdateFeeds`, so official `winc.si` releases never overwrite your build. Upgrades are manual via GitHub Releases.
-> - **Not notarized**: The official `Krabo-v0.6.1-macos-arm64.dmg` and local macOS builds are ad-hoc signed without Apple Developer ID notarization (and the DMG does not include the SSH remote server). Downloaded macOS copies may require manually allowing launch in system security settings on first open. Always check `SHA256SUMS` on the release page.
+> - **Not notarized**: The official `Krabo-v0.6.2-macos-arm64.dmg` and local macOS builds are ad-hoc signed without Apple Developer ID notarization (and the DMG does not include the SSH remote server). Downloaded macOS copies may require manually allowing launch in system security settings on first open. Always check `SHA256SUMS` on the release page.
 
 ## What Krabo Includes
 
@@ -257,11 +257,11 @@ Measured on macOS by upstream Winc; results vary with hardware and system load.
 | Git | Multi-repository support, worktrees, side-by-side diffs with word-level highlights, all uncommitted changes in one tab, staging area or checkbox commits, hunk staging, push, commit graph with branch tree and working-tree comparison, and blame |
 | Project | A file tree, quick open, and project search that follows `.gitignore` and `files.exclude`, in the sidebar or a dialog, with results as a list or a tree |
 | Terminal | An integrated terminal with split panes, tab groups, independent light/dark theme, and automatic project Python environments; save run configurations in `.winc/run.json`, or run the current Python or shell script in the terminal |
-| Remote | SSH remote: edit, search, format, use Git, and open terminals in folders on Linux, macOS and Windows hosts; on Windows, open folders in WSL distributions (`Krabo-v0.6.1-macos-arm64.dmg` does not include the SSH remote server `winc-server`) |
+| Remote | SSH remote: edit, search, format, use Git, and open terminals in folders on Linux, macOS and Windows hosts; on Windows, open folders in WSL distributions (`Krabo-v0.6.2-macos-arm64.dmg` does not include the SSH remote server `winc-server`) |
 | Plugins | Extensible plugin system for custom commands, themes, languages, and language servers |
 | Interface | Built-in light and dark themes, custom themes from JSON files, and a complete interface in English, Simplified Chinese, and Traditional Chinese |
 | Modules | Git, the terminal, SSH remote, LSP, and plugins can each be turned off; the start page sets up appearance, theme, language, and modules on first launch |
-| Updates | Official `winc.si` auto-updates are disabled in Krabo / fork builds; upgrade manually from [Releases](https://github.com/iwho/krabo/releases/tag/ade-v0.6.1) |
+| Updates | Official `winc.si` auto-updates are disabled in Krabo / fork builds; upgrade manually from [Releases](https://github.com/iwho/krabo/releases/tag/ade-v0.6.2) |
 
 On touchscreens, tap to press buttons and place the caret, double-tap to select a word, swipe to scroll, drag scrollbars and dividers, and hold for 500 ms to open the context menu. On Windows, the title bar and window edges also respond to touch, with the same snapping as the mouse.
 

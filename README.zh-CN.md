@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://krabo.dev"><img alt="Website" src="https://img.shields.io/badge/Website-krabo.dev-FD5541" /></a>
-  <a href="https://github.com/iwho/krabo/releases/tag/ade-v0.6.1"><img alt="Release" src="https://img.shields.io/badge/Release-ade--v0.6.1-blue" /></a>
+  <a href="https://github.com/iwho/krabo/releases/tag/ade-v0.6.2"><img alt="Release" src="https://img.shields.io/badge/Release-ade--v0.6.2-blue" /></a>
   <a href="https://github.com/DEEIX-AI/Winc"><img alt="Upstream" src="https://img.shields.io/badge/Upstream-DEEIX--AI%2FWinc-black" /></a>
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue" /></a>
   <img alt="Platforms" src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows-555" />
@@ -23,7 +23,7 @@
 
 <p align="center">
   <a href="https://krabo.dev">krabo.dev</a> ·
-  <a href="https://github.com/iwho/krabo/releases/tag/ade-v0.6.1">下载发布页（ade-v0.6.1）</a> ·
+  <a href="https://github.com/iwho/krabo/releases/tag/ade-v0.6.2">下载发布页（ade-v0.6.2）</a> ·
   <a href="#升级与回退指南">升级与回退</a> ·
   <a href="#从源代码构建">从源码构建</a> ·
   <a href="https://github.com/DEEIX-AI/Winc">上游 Winc</a>
@@ -39,7 +39,7 @@
 2. **连接一个助手** — 例如，安装 Codex CLI，运行 codex login，确认终端能找到 codex，再在 Krabo 中选择 Codex。
 3. **创建第一个 Bot** — 打开一个测试仓库，创建负责审查的 Bot，指定工作目录。试着问它「请找出项目的测试入口，列出文件路径和运行命令，先不要修改文件。」
 
-[下载安装包](https://github.com/iwho/krabo/releases/tag/ade-v0.6.1) · [其他助手配置](#准备本机-agent-cli)
+[下载安装包](https://github.com/iwho/krabo/releases/tag/ade-v0.6.2) · [其他助手配置](#准备本机-agent-cli)
 
 ## 协作示例 · 为编辑器增加全局搜索
 
@@ -52,17 +52,17 @@
 ### 官网与发布页
 
 - 官网（已上线）：**[https://krabo.dev](https://krabo.dev)** — 官方下载入口与版本说明。
-- 正式发布页：**[https://github.com/iwho/krabo/releases/tag/ade-v0.6.1](https://github.com/iwho/krabo/releases/tag/ade-v0.6.1)**
+- 正式发布页：**[https://github.com/iwho/krabo/releases/tag/ade-v0.6.2](https://github.com/iwho/krabo/releases/tag/ade-v0.6.2)**
 
-与 `main` 主干保持一致，Krabo 采用 **krabo-only** 打包（基于 `winc-ade` 与 `winc-pty` 构建，不再随包附带旧版 `winc-ade` 或 `winc-aded`）。`.github/workflows/ade-release.yml` 在 `ade-v*` 标签上构建三平台归档，正式发布的 `ade-v0.6.1` 同时附带 Apple Silicon 安装镜像（`Krabo-v0.6.1-macos-arm64.dmg`），`SHA256SUMS` 最终覆盖全部四个文件：
+与 `main` 主干保持一致，Krabo 采用 **krabo-only** 打包（基于 `winc-ade` 与 `winc-pty` 构建，不再随包附带旧版 `winc-ade` 或 `winc-aded`）。`.github/workflows/ade-release.yml` 在 `ade-v*` 标签上构建三平台归档，正式发布的 `ade-v0.6.2` 同时附带 Apple Silicon 安装镜像（`Krabo-v0.6.2-macos-arm64.dmg`），`SHA256SUMS` 最终覆盖全部四个文件：
 
-- **macOS arm64 安装镜像（Apple Silicon）**：[`Krabo-v0.6.1-macos-arm64.dmg`](https://github.com/iwho/krabo/releases/download/ade-v0.6.1/Krabo-v0.6.1-macos-arm64.dmg) — 临时签名（ad-hoc）、未经 Apple 公证，且**不含 SSH 远端服务（`winc-server`）**。
-- **Windows x64 便携归档**：[`Krabo-v0.6.1-windows-x64-portable.zip`](https://github.com/iwho/krabo/releases/download/ade-v0.6.1/Krabo-v0.6.1-windows-x64-portable.zip) — 内含 `krabo.exe`、`winc-pty.exe`、`conpty.dll`、`OpenConsole.exe`、`data/README.txt`、`LICENSE` 与 `NOTICE`。
-- **macOS arm64 归档**：[`Krabo-v0.6.1-macos-arm64.tar.gz`](https://github.com/iwho/krabo/releases/download/ade-v0.6.1/Krabo-v0.6.1-macos-arm64.tar.gz) — 内含 `krabo`、`winc-pty`、`LICENSE` 与 `NOTICE`。
-- **Linux x64 归档**：[`Krabo-v0.6.1-linux-x64.tar.gz`](https://github.com/iwho/krabo/releases/download/ade-v0.6.1/Krabo-v0.6.1-linux-x64.tar.gz) — 内含 `krabo`、`winc-pty`、`LICENSE` 与 `NOTICE`。
-- **校验清单（必附）**：[`SHA256SUMS`](https://github.com/iwho/krabo/releases/download/ade-v0.6.1/SHA256SUMS) — 覆盖上述全部四个发布文件。
+- **macOS arm64 安装镜像（Apple Silicon）**：[`Krabo-v0.6.2-macos-arm64.dmg`](https://github.com/iwho/krabo/releases/download/ade-v0.6.2/Krabo-v0.6.2-macos-arm64.dmg) — 临时签名（ad-hoc）、未经 Apple 公证，且**不含 SSH 远端服务（`winc-server`）**。
+- **Windows x64 便携归档**：[`Krabo-v0.6.2-windows-x64-portable.zip`](https://github.com/iwho/krabo/releases/download/ade-v0.6.2/Krabo-v0.6.2-windows-x64-portable.zip) — 内含 `krabo.exe`、`winc-pty.exe`、`conpty.dll`、`OpenConsole.exe`、`data/README.txt`、`LICENSE` 与 `NOTICE`。
+- **macOS arm64 归档**：[`Krabo-v0.6.2-macos-arm64.tar.gz`](https://github.com/iwho/krabo/releases/download/ade-v0.6.2/Krabo-v0.6.2-macos-arm64.tar.gz) — 内含 `krabo`、`winc-pty`、`LICENSE` 与 `NOTICE`。
+- **Linux x64 归档**：[`Krabo-v0.6.2-linux-x64.tar.gz`](https://github.com/iwho/krabo/releases/download/ade-v0.6.2/Krabo-v0.6.2-linux-x64.tar.gz) — 内含 `krabo`、`winc-pty`、`LICENSE` 与 `NOTICE`。
+- **校验清单（必附）**：[`SHA256SUMS`](https://github.com/iwho/krabo/releases/download/ade-v0.6.2/SHA256SUMS) — 覆盖上述全部四个发布文件。
 
-**下载与校验**：从 **[krabo.dev](https://krabo.dev)** 或 **[ade-v0.6.1 发布页](https://github.com/iwho/krabo/releases/tag/ade-v0.6.1)** 下载对应平台的安装包与 `SHA256SUMS`，启动前请核对 SHA-256 校验值：
+**下载与校验**：从 **[krabo.dev](https://krabo.dev)** 或 **[ade-v0.6.2 发布页](https://github.com/iwho/krabo/releases/tag/ade-v0.6.2)** 下载对应平台的安装包与 `SHA256SUMS`，启动前请核对 SHA-256 校验值：
 
 ```bash
 # 四个发布文件与 SHA256SUMS 位于同一目录时：
@@ -70,8 +70,8 @@ sha256sum -c SHA256SUMS          # Linux（GNU coreutils）
 shasum -a 256 -c SHA256SUMS      # macOS
 
 # 仅下载单个文件时，计算哈希并与 SHA256SUMS 中对应行比对：
-shasum -a 256 Krabo-v0.6.1-macos-arm64.dmg
-# Windows PowerShell：Get-FileHash Krabo-v0.6.1-windows-x64-portable.zip -Algorithm SHA256
+shasum -a 256 Krabo-v0.6.2-macos-arm64.dmg
+# Windows PowerShell：Get-FileHash Krabo-v0.6.2-windows-x64-portable.zip -Algorithm SHA256
 ```
 
 ### 三平台 `krabo` 入口与 CLI
@@ -88,7 +88,7 @@ shasum -a 256 Krabo-v0.6.1-macos-arm64.dmg
   - `item`
   - `bot`
   - `schedule`
-  - `-v` / `--version`（以 `krabo` 启动时输出 `krabo 0.6.1`，经典 `winc` 仍输出 `winc 0.6.1`）
+  - `-v` / `--version`（以 `krabo` 启动时输出 `krabo 0.6.2`，经典 `winc` 仍输出 `winc 0.6.2`）
 - 默认以单进程模式在 GUI 内自动启动回环 IPC 监听（可通过 `krabo-state.json` 中的 `ui.ipcEnabled` 或环境变量 `WINC_ADE_IPC=0/1` 控制），发现文件默认写入 `krabo-ipc.json`（CLI 发现逻辑在缺少时兼容回退旧版 `winc-aded.json`）。设置 `WINC_ADE_DAEMON=1` 后可改连独立 `winc-aded` 守护进程（需单独执行 `cargo build --release --locked -p winc-ade-runtime` 构建）。
 - 经典编辑器入口 `winc` 在单独构建 `-p winc` 时仍可照常使用。
 - macOS `Krabo.app` 打包自 `xtask/assets/krabo/icon.svg` 生成的 `krabo.icns`；Windows MSVC 构建（`crates/winc-ade/build.rs`）向 `krabo.exe` 嵌入 `xtask/assets/krabo/krabo.ico`。
@@ -96,7 +96,7 @@ shasum -a 256 Krabo-v0.6.1-macos-arm64.dmg
 > [!WARNING]
 > **无自动更新、非公证**
 > - **无应用内自动更新**：Krabo 构建刻意不注入 `WINC_UPDATE_CHANNELS`、`WINC_UPDATE_PUBLIC_KEY`，也不打包 macOS `Sparkle.framework` / `WincUpdateFeeds`，避免官方 `winc.si` 更新覆盖当前版本。升级请从 GitHub Releases 手动下载替换。
-> - **非公证（未通过 Apple 公证）**：正式发布的 `Krabo-v0.6.1-macos-arm64.dmg` 与本机 macOS 构建均使用临时签名（ad-hoc），无 Apple Developer ID 公证，且 DMG 不含 SSH 远端服务。从网络下载的 macOS 副本首次打开可能需要在系统安全设置中手动放行。下载后请先核对发布页提供的 `SHA256SUMS`。
+> - **非公证（未通过 Apple 公证）**：正式发布的 `Krabo-v0.6.2-macos-arm64.dmg` 与本机 macOS 构建均使用临时签名（ad-hoc），无 Apple Developer ID 公证，且 DMG 不含 SSH 远端服务。从网络下载的 macOS 副本首次打开可能需要在系统安全设置中手动放行。下载后请先核对发布页提供的 `SHA256SUMS`。
 
 ## Krabo 核心能力
 
@@ -257,11 +257,11 @@ Windows 便携版在可执行文件（`krabo.exe` / `winc.exe`）同级存在 `d
 | Git | 多仓库与工作树支持、并排差异（词级高亮）、在一个标签页中查看全部未提交的更改、暂存区或勾选提交、按块暂存、推送、含分支树与工作区对比的提交图、逐行追溯 |
 | 项目 | 文件树、快速打开、遵循 `.gitignore` 与 `files.exclude` 的项目搜索，可在侧栏或对话框中使用，结果以列表或树形显示 |
 | 终端 | 内置终端，支持拆分窗格、标签页组、独立浅/深色主题，自动加载项目内的 Python 虚拟环境；在 `.winc/run.json` 中保存运行配置，或在终端中直接运行当前的 Python、shell 脚本 |
-| 远程 | SSH 远程：在 Linux、macOS 和 Windows 主机的目录中编辑、搜索、格式化、使用 Git 和终端；Windows 上可打开 WSL 发行版中的目录（`Krabo-v0.6.1-macos-arm64.dmg` 不含 SSH 远端服务 `winc-server`） |
+| 远程 | SSH 远程：在 Linux、macOS 和 Windows 主机的目录中编辑、搜索、格式化、使用 Git 和终端；Windows 上可打开 WSL 发行版中的目录（`Krabo-v0.6.2-macos-arm64.dmg` 不含 SSH 远端服务 `winc-server`） |
 | 插件 | 可扩展插件系统，支持自定义命令、主题、语言和语言服务器 |
 | 界面 | 多套内置浅色和深色主题，支持用 JSON 文件自定义主题，完整的英文、简体中文和繁体中文界面 |
 | 模块 | Git、终端、SSH 远程、LSP 和插件均可单独关闭；首次启动时在开始页设置外观、主题、语言和模块 |
-| 更新 | Krabo / Fork 版默认禁用 `winc.si` 官方自动更新，请从 [Releases](https://github.com/iwho/krabo/releases/tag/ade-v0.6.1) 手动升级 |
+| 更新 | Krabo / Fork 版默认禁用 `winc.si` 官方自动更新，请从 [Releases](https://github.com/iwho/krabo/releases/tag/ade-v0.6.2) 手动升级 |
 
 触摸屏上可点按按钮和定位光标、双击选词、滑动滚动、拖动滚动条和分隔条，长按 500 毫秒打开右键菜单。Windows 上的标题栏和窗口边缘也支持触摸操作，吸附效果与鼠标一致。
 
