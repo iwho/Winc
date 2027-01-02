@@ -1,0 +1,42 @@
+crates/winc-ade-app/src/draw/nav/projects.rs
+  h_3731d806487ea6 77-78,81,87,95,554-555,564-565
+crates/winc-ade-app/src/lib.rs
+  h_3731d806487ea6 77-79
+crates/winc-ade-app/src/shell/bot_sync.rs
+  h_3731d806487ea6 1-363
+crates/winc-ade-app/src/shell/hit/bot_panel.rs
+  h_3731d806487ea6 1-471
+crates/winc-ade-app/src/shell/hit/mod.rs
+  h_3731d806487ea6 1-172
+crates/winc-ade-app/src/shell/hit/modals.rs
+  h_3731d806487ea6 1-425
+crates/winc-ade-app/src/shell/hit/nav.rs
+  h_3731d806487ea6 1-490
+crates/winc-ade-app/src/shell/hit/session.rs
+  h_3731d806487ea6 1-279
+crates/winc-ade-app/src/shell/host.rs
+  h_3731d806487ea6 1-929
+crates/winc-ade-app/src/shell/input.rs
+  h_3731d806487ea6 1-354
+crates/winc-ade-app/src/shell/mod.rs
+  h_3731d806487ea6 1-636
+crates/winc-ade-app/src/shell/quota.rs
+  h_3731d806487ea6 1-204
+crates/winc-ade-app/src/shell/runtime.rs
+  h_3731d806487ea6 1-638
+crates/winc-ade-app/src/shell/sessions.rs
+  h_3731d806487ea6 1-355
+crates/winc-ade-app/src/worktrees.rs
+  h_3731d806487ea6 5-35
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "47a06d81e8c75e8d81c668e95bcfb79782c8a253",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
