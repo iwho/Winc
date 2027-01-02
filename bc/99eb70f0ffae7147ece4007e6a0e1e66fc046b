@@ -1,0 +1,48 @@
+crates/winc-app/src/app/agent/tests/provider.rs
+  s_7818b0ba985410::t_94271fa64c8151 3876
+  s_7818b0ba985410::t_81cf4e2006c473 3866-3875,3877-3894
+crates/winc-ade-app/src/draw.rs
+  s_7818b0ba985410::t_99839ad212ca0e 4402-4405
+crates/winc-ade-app/src/lib.rs
+  s_7818b0ba985410::t_03fa9dd33d470b 7616
+crates/winc-agent/README.md
+  s_7818b0ba985410::t_c517a6327d601f 26
+crates/winc-app/src/app/agent.rs
+  s_7818b0ba985410::t_aabb74b7eeb600 597-635
+crates/winc-app/src/app/input/context_menu.rs
+  s_7818b0ba985410::t_c05509dbd3632c 557-560
+crates/winc-app/src/app/input/context_menu/command_label.rs
+  s_7818b0ba985410::t_a0942589af1280 177-178
+crates/winc-app/src/app/input/context_menu/present.rs
+  s_7818b0ba985410::t_7ea177a2f954b1 125-145,162,172-180
+crates/winc-app/src/app/input/context_menu/run.rs
+  s_7818b0ba985410::t_5ea2b7f509c7af 628-631
+crates/winc-app/src/app/shell_host.rs
+  s_7818b0ba985410::t_e9921398c6a62c 91,306-311
+crates/winc-app/src/shell.rs
+  s_7818b0ba985410::t_4bca07b09e95ff 327,330-331
+crates/winc-app/src/view/workspace/panel.rs
+  s_7818b0ba985410::t_ff90963855aca7 1046-1048
+crates/winc-i18n/locales/en-US/agent.ftl
+  s_7818b0ba985410::t_1dc63916a09ffa 64-71
+crates/winc-i18n/locales/zh-CN/agent.ftl
+  s_7818b0ba985410::t_1ee2d7abf731f1 58-65
+crates/winc-i18n/locales/zh-Hant/agent.ftl
+  s_7818b0ba985410::t_2dacd2d60e5b64 58-65
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "bc99eb70f0ffae7147ece4007e6a0e1e66fc046b",
+  "prompts": {},
+  "sessions": {
+    "s_7818b0ba985410": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2d224-ae12-7ea3-8660-102be2c6a200",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
