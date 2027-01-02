@@ -88,7 +88,7 @@ impl App {
         let show = matches!(snapshot.source, SourceKind::Ssh | SourceKind::Custom)
             || snapshot.bridge_port.is_some();
         if !show {
-            return None;
+            return Some(ShellProxyStatus::DefaultNetwork);
         }
         Some(match (&snapshot.source, &snapshot.tunnel) {
             (SourceKind::Ssh, TunnelStatus::Ready { .. }) => ShellProxyStatus::Connected,
@@ -303,7 +303,12 @@ impl App {
         if self.shell.is_some() {
             // 审阅区默认只读预览；从右侧功能区或外部文件打开进入编辑器时恢复可读写，均可在底部状态栏手动切换。
             match source {
-                crate::shell::ShellFileOpenSource::Agent => self.editor.set_all_locked(true),
+                crate::shell::ShellFileOpenSource::Agent => {
+                    // Save the pre-review preference before applying the temporary lock.
+                    self.shell_review_previous_all_locked
+                        .get_or_insert_with(|| self.editor.all_locked());
+                    self.editor.set_all_locked(true);
+                }
                 crate::shell::ShellFileOpenSource::Tools
                 | crate::shell::ShellFileOpenSource::External => self.editor.set_all_locked(false),
             }

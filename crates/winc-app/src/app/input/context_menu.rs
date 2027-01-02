@@ -554,6 +554,10 @@ pub enum MenuCommand {
     ProxyDisconnect,
     /// 状态栏代理菜单：打开网络设置。
     ProxyOpenSettings,
+    /// 刷新当前客户端和隧道状态。
+    RefreshCliHealth,
+    /// 在空白输入框中准备测试消息，发送仍由用户确认。
+    PrepareCliTest,
     /// 设置中「界面缩放」菜单的一项，参数为 [`ZOOM_STEPS`](crate::app::settings::ZOOM_STEPS)
     /// 中的序号（从 0 起）。
     Zoom(usize),

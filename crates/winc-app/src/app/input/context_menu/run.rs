@@ -625,6 +625,10 @@ impl App {
                 _ => {}
             },
             MenuTarget::ProxyStatus => match command {
+                MenuCommand::RefreshCliHealth => {
+                    self.open_status_menu(crate::app::StatusItem::Proxy)
+                }
+                MenuCommand::PrepareCliTest => self.prepare_cli_test(),
                 MenuCommand::ProxyConnect | MenuCommand::ProxyRetry => {
                     winc_editor::proxy::connect_ssh();
                     self.request_redraw();

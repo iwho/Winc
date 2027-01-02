@@ -1043,6 +1043,9 @@ pub(in crate::view) fn tooltip(app: &App) -> Option<(Rect, String)> {
         }
         Hover::Status(item @ crate::app::StatusItem::Proxy) => {
             let rect = app.hits.status.iter().find(|(_, i)| *i == item)?.0;
+            if app.shell.is_some() {
+                return Some((rect, t!("agent-health-title").to_owned()));
+            }
             let snapshot = winc_editor::proxy::status();
             let tip = match snapshot.source {
                 winc_editor::proxy::SourceKind::Ssh => app.ssh_proxy_status_ui().0,

@@ -4399,11 +4399,10 @@ fn draw_status_bar(
             ShellProxyStatus::Connected => (p.accent, Some(p.accent)),
             ShellProxyStatus::Connecting => (p.warning, Some(p.warning)),
             ShellProxyStatus::Failed => (p.error, Some(p.error)),
-            ShellProxyStatus::Stopped => (p.text_muted, None),
-            ShellProxyStatus::Active => (
-                if hovered { p.text } else { p.text_muted },
-                Some(p.accent),
-            ),
+            ShellProxyStatus::DefaultNetwork | ShellProxyStatus::Stopped => (p.text_muted, None),
+            ShellProxyStatus::Active => {
+                (if hovered { p.text } else { p.text_muted }, Some(p.accent))
+            }
         };
         let center = (
             proxy_rect.x + proxy_rect.w * 0.5,

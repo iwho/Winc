@@ -3863,3 +3863,32 @@ fn cli_health_reports_login_and_proxy_wait_without_exposing_errors() {
         assert_eq!(app.cli_health(backend), t!("agent-health-error"));
     }
 }
+
+#[test]
+fn health_panel_drafts_only_in_idle_empty_chat() {
+    use crate::app::input::context_menu::{MenuCommand, MenuEntry, MenuTarget};
+    struct TestShell;
+    impl crate::shell::ShellHost for TestShell {}
+    let (mut app, turn) = test_panel(0);
+    app.shell = Some(Box::new(TestShell));
+    let (provider, commands, _) = RecordingProvider::new();
+    let panel = app.agent.as_mut().unwrap();
+    panel.provider = Some(Box::new(provider));
+    panel.shown = true;
+    app.open_context_menu(MenuTarget::ProxyStatus, (32.0, 400.0));
+    let entries = &app.overlays.context_menu.as_ref().unwrap().entries;
+    for backend in Backend::ALL {
+        assert!(entries.iter().any(|e| matches!(e, MenuEntry::Header(row) if row.starts_with(backend.name()))));
+    }
+    assert!(entries.iter().any(|e| matches!(e, MenuEntry::Item(MenuCommand::PrepareCliTest, true))));
+    app.run_menu_command(MenuCommand::PrepareCliTest);
+    assert_eq!(app.agent.as_ref().unwrap().field.text(), t!("agent-health-prompt"));
+    assert!(commands.borrow().is_empty());
+    app.agent.as_mut().unwrap().field.set_text("draft");
+    app.prepare_cli_test();
+    assert_eq!(app.agent.as_ref().unwrap().field.text(), "draft");
+    let panel = app.agent.as_mut().unwrap();
+    panel.field.set_text("");
+    panel.event(Event::TurnStarted(None, turn));
+    assert!(!app.can_prepare_cli_test());
+}

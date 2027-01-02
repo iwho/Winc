@@ -7613,6 +7613,7 @@ mod tests {
             assert!(shell.frame_meta((1440.0, 900.0)).proxy_status_rect.is_none());
 
             for status in [
+                winc_app::shell::ShellProxyStatus::DefaultNetwork,
                 winc_app::shell::ShellProxyStatus::Connected,
                 winc_app::shell::ShellProxyStatus::Connecting,
                 winc_app::shell::ShellProxyStatus::Failed,

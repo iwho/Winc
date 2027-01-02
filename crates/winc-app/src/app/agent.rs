@@ -594,6 +594,45 @@ impl App {
                 .any(|root| winc_editor::same_folder(root, target))
     }
 
+    pub(in crate::app) fn can_prepare_cli_test(&self) -> bool {
+        self.ime.field_preedit.is_empty()
+            && self.agent.as_ref().is_some_and(|p| {
+                p.shown
+                    && p.tab == Tab::Chat
+                    && p.connection == Connection::Ready
+                    && p.current().is_some_and(|s| {
+                        s.loaded
+                            && s.send_request.is_none()
+                            && s.stop_request.is_none()
+                            && s.compact_request.is_none()
+                            && !s.pending_restore.send_after_restore
+                    })
+                    && !p.busy()
+                    && p.opening.is_none()
+                    && !p.pending_new_session
+                    && !p.workspace_prompt_open()
+                    && !p.editing_queue()
+                    && !p.in_follow_up()
+                    && p.approval().is_none()
+                    && p.elicitation().is_none()
+                    && p.field.text().is_empty()
+                    && p.attachments.is_empty()
+                    && p.images.is_empty()
+            })
+    }
+
+    pub(in crate::app) fn prepare_cli_test(&mut self) {
+        if !self.can_prepare_cli_test() {
+            return;
+        }
+        if let Some(p) = self.agent.as_mut() {
+            p.field.set_text(t!("agent-health-prompt"));
+            p.completion = composer::Completion::default();
+            self.focus = Focus::Agent;
+            self.request_redraw();
+        }
+    }
+
     pub(crate) fn cli_health(&self, backend: winc_agent::Backend) -> &'static str {
         let panel = self
             .agent

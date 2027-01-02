@@ -122,7 +122,27 @@ impl App {
             MenuTarget::ProxyStatus => {
                 use winc_editor::proxy::TunnelStatus;
                 let mut entries = Vec::new();
-                match winc_editor::proxy::status().tunnel {
+                let network = winc_editor::proxy::status();
+                let health = self.shell.is_some();
+                if health {
+                    entries.push(MenuEntry::Header(t!("agent-health-title").to_owned()));
+                    let state = match &network.tunnel {
+                        TunnelStatus::Connecting { .. } | TunnelStatus::Reconnecting { .. } => {
+                            t!("agent-health-reconnecting")
+                        }
+                        TunnelStatus::Failed { .. } | TunnelStatus::Stopped => {
+                            t!("agent-health-offline")
+                        }
+                        TunnelStatus::Ready { .. } => t!("agent-health-tunnel"),
+                        TunnelStatus::Disabled => match network.source {
+                            winc_editor::proxy::SourceKind::Custom => t!("agent-health-custom"),
+                            _ => t!("agent-health-default"),
+                        },
+                    };
+                    entries.push(MenuEntry::Header(state.to_owned()));
+                    entries.push(MenuEntry::Separator);
+                }
+                match network.tunnel {
                     TunnelStatus::Disabled => {}
                     TunnelStatus::Stopped => {
                         entries.push(MenuEntry::Item(MenuCommand::ProxyConnect, true));
@@ -139,7 +159,7 @@ impl App {
                         entries.push(MenuEntry::Separator);
                     }
                 }
-                if self.agent.is_some() || !self.bot_agents.is_empty() {
+                if health || self.agent.is_some() || !self.bot_agents.is_empty() {
                     for backend in winc_agent::Backend::ALL {
                         entries.push(MenuEntry::Header(format!(
                             "{} · {}",
@@ -147,6 +167,15 @@ impl App {
                             self.cli_health(backend)
                         )));
                     }
+                    entries.push(MenuEntry::Separator);
+                }
+                if health {
+                    entries.push(MenuEntry::Item(MenuCommand::RefreshCliHealth, true));
+                    let ready = self.can_prepare_cli_test();
+                    if !ready {
+                        entries.push(MenuEntry::Header(t!("agent-health-hint").to_owned()));
+                    }
+                    entries.push(MenuEntry::Item(MenuCommand::PrepareCliTest, ready));
                     entries.push(MenuEntry::Separator);
                 }
                 entries.push(MenuEntry::Item(MenuCommand::ProxyOpenSettings, true));

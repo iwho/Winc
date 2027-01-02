@@ -324,9 +324,11 @@ pub struct FrameMeta {
     pub capturing_pointer: bool,
 }
 
-/// 供独立外壳底部状态栏展示的代理连接状态（仅在启用 SSH 隧道、自定义代理或 HTTP 桥接时提供）。
+/// 供独立外壳底部状态栏展示的代理连接状态和客户端健康检查入口。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellProxyStatus {
+    /// 未配置托管代理，仍提供客户端健康入口。
+    DefaultNetwork,
     /// SSH 动态隧道已就绪。
     Connected,
     /// SSH 动态隧道正在连接或重连。

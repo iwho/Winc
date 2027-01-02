@@ -174,6 +174,8 @@ pub(super) fn command_label(command: MenuCommand) -> &'static str {
         MenuCommand::ProxyConnect => t!("status-proxy-connect"),
         MenuCommand::ProxyRetry => t!("status-proxy-retry"),
         MenuCommand::ProxyDisconnect => t!("status-proxy-disconnect"),
+        MenuCommand::RefreshCliHealth => t!("agent-health-refresh"),
+        MenuCommand::PrepareCliTest => t!("agent-health-test"),
         MenuCommand::ProxyOpenSettings => t!("status-proxy-open-settings"),
         MenuCommand::MarkdownDefaultView(view) => winc_layout::markdown_view_label(view),
         MenuCommand::SplitPreviewPosition(position) => {
