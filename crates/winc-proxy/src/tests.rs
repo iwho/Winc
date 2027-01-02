@@ -81,6 +81,37 @@ fn manager_fails_explicitly_when_ssh_enabled_but_not_ready() {
 }
 
 #[test]
+fn apply_policy_set_strips_stale_proxy_vars_before_writing() {
+    let mut command = Command::new("git");
+    command.env("ALL_PROXY", "http://127.0.0.1:50847");
+    command.env("all_proxy", "http://127.0.0.1:50847");
+    command.env("NO_PROXY", "stale.invalid");
+    let vars = vec![
+        (OsString::from("http_proxy"), OsString::from("http://127.0.0.1:18080")),
+        (OsString::from("HTTP_PROXY"), OsString::from("http://127.0.0.1:18080")),
+    ];
+    apply_policy(&mut command, ProxyPolicy::Set(vars)).unwrap();
+    let get = |name: &str| {
+        command
+            .get_envs()
+            .filter(|(k, _)| *k == OsStr::new(name))
+            .last()
+            .map(|(_, v)| v.map(OsStr::to_os_string))
+    };
+    assert_eq!(get("ALL_PROXY"), Some(None));
+    assert_eq!(get("all_proxy"), Some(None));
+    assert_eq!(get("NO_PROXY"), Some(None));
+    assert_eq!(
+        get("HTTP_PROXY"),
+        Some(Some(OsString::from("http://127.0.0.1:18080")))
+    );
+    assert_eq!(
+        get("http_proxy"),
+        Some(Some(OsString::from("http://127.0.0.1:18080")))
+    );
+}
+
+#[test]
 fn redact_url_strips_credentials() {
     assert_eq!(
         redact_url("socks5h://alice:s3cr3t@127.0.0.1:1080/"),

@@ -219,6 +219,22 @@ impl RuntimeClient {
     }
 }
 
+/// 判断 `git` 参数列表的首个子命令是否会访问远端网络（跳过前置 `-c <k=v>` 与选项参数）。
+pub(crate) fn is_online_git_args(args: &[&str]) -> bool {
+    let mut iter = args.iter().copied();
+    while let Some(arg) = iter.next() {
+        if arg == "-c" {
+            iter.next();
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        return matches!(arg, "fetch" | "pull" | "push" | "clone" | "ls-remote");
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,5 +244,17 @@ mod tests {
         let client = RuntimeClient::new();
         assert!(client.is_initialized());
         assert!(!client.is_connected());
+    }
+
+    #[test]
+    fn detects_online_git_subcommands() {
+        assert!(is_online_git_args(&["clone", "https://example.com/a.git"]));
+        assert!(is_online_git_args(&["-c", "core.hooksPath=/dev/null", "push", "origin", "main"]));
+        assert!(is_online_git_args(&["fetch", "origin"]));
+        assert!(is_online_git_args(&["pull", "--rebase", "origin", "main"]));
+        assert!(is_online_git_args(&["ls-remote", "--heads", "origin"]));
+        assert!(!is_online_git_args(&["status", "--porcelain"]));
+        assert!(!is_online_git_args(&["remote", "get-url", "origin"]));
+        assert!(!is_online_git_args(&["-c", "a=b", "rev-parse", "HEAD"]));
     }
 }

@@ -125,6 +125,9 @@ fn run(path: &Path, exe: &str, args: &[&str]) -> Result<String, String> {
             "submodule.recurse=false",
             "--no-replace-objects",
         ]);
+        if crate::is_online_git_args(args) {
+            winc_editor::proxy::apply_for_checked(&mut command, winc_editor::proxy::Scope::Git)?;
+        }
     }
     let o = command
         .args(args)

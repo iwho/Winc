@@ -146,10 +146,12 @@ fn command(root: &Path) -> Command {
     c
 }
 fn run(root: &Path, args: &[&str]) -> Result<Output, BotSyncError> {
-    command(root)
-        .args(args)
-        .output()
-        .map_err(|e| failure("git", e))
+    let mut c = command(root);
+    if crate::is_online_git_args(args) {
+        winc_editor::proxy::apply_for_checked(&mut c, winc_editor::proxy::Scope::Git)
+            .map_err(|e| failure("proxy", e))?;
+    }
+    c.args(args).output().map_err(|e| failure("git", e))
 }
 fn detail(o: &Output) -> String {
     format!(
@@ -202,6 +204,8 @@ pub fn ensure_bots_repo_bound(root: &Path, repo_url: &str) -> Result<bool, BotSy
         .ok_or_else(|| failure("path", "missing parent"))?;
     fs::create_dir_all(parent).map_err(|e| failure("mkdir", e))?;
     let mut c = command(parent);
+    winc_editor::proxy::apply_for_checked(&mut c, winc_editor::proxy::Scope::Git)
+        .map_err(|e| failure("proxy", e))?;
     let o = c
         .arg("clone")
         .arg("--")

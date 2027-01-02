@@ -619,6 +619,9 @@ fn apply_policy(command: &mut Command, policy: ProxyPolicy) -> Result<(), String
             Ok(())
         }
         ProxyPolicy::Set(vars) => {
+            for name in ALL_PROXY_VARS {
+                command.env_remove(name);
+            }
             for (k, v) in vars {
                 command.env(k, v);
             }
