@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use cpui_render::{Color, Font, Frame, LineCap, LineJoin, Rect, Stroke, StrokeStyle};
+use winc_i18n::t;
 use winc_ade_runtime::{
     ApprovalDecision, Backend, BotItemKind, BotItemRecord, BotItemStatus, BotItemVerdict,
     DiffChange, DispatchRecord, DispatchStatus, InboxItem, InboxKind, InboxState, ProjectRecord,
@@ -168,9 +169,9 @@ pub fn draw_shell(
         let header_h = 30.0_f32.min(rev.h);
         let header = Rect::new(rev.x, rev.y, rev.w, header_h);
         let label = match state.right_mode {
-            RightPaneMode::FullscreenEditor => "编辑器（返回 Agent）",
-            RightPaneMode::ExternalEditor => "临时文件编辑器（纯编辑器模式）",
-            _ => "审阅",
+            RightPaneMode::FullscreenEditor => t!("ade-pane-fullscreen-editor"),
+            RightPaneMode::ExternalEditor => t!("ade-pane-external-editor"),
+            _ => t!("ade-common-review"),
         };
         let label_clip = Rect::new(
             header.x,
@@ -302,10 +303,10 @@ pub(super) fn draw_mode_button(
     let color = if hovered { p.text } else { p.text_muted };
     let hint = if returns_to_agent {
         icons::sparkle(frame, center, color, button);
-        "返回 Agent"
+        t!("ade-pane-back-to-agent")
     } else {
         icons::code(frame, center, color, button);
-        "切换到编辑器"
+        t!("ade-pane-switch-to-editor")
     };
     if hovered {
         let font = Font::ui(fonts.ui_small);

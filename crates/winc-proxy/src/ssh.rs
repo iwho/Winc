@@ -421,7 +421,7 @@ fn spawn_ssh(spec: &SshSpec, port: u16) -> std::io::Result<(Child, Arc<Mutex<Vec
     let tail = Arc::new(Mutex::new(Vec::new()));
     if let Some(stderr) = child.stderr.take() {
         let store = Arc::clone(&tail);
-        let _ = thread::Builder::new()
+        if let Err(err) = thread::Builder::new()
             .name("winc-ssh-proxy-err".into())
             .spawn(move || {
                 for line in BufReader::new(stderr).lines().map_while(Result::ok) {
@@ -435,7 +435,10 @@ fn spawn_ssh(spec: &SshSpec, port: u16) -> std::io::Result<(Child, Arc<Mutex<Vec
                     }
                     guard.push(trimmed.to_owned());
                 }
-            });
+            })
+        {
+            eprintln!("winc-proxy: failed to spawn ssh stderr reader thread: {err}");
+        }
     }
     Ok((child, tail))
 }

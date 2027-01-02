@@ -442,9 +442,9 @@ fn bot_nav_status_respects_priority() {
 #[test]
 fn welcome_brand_copy_matches_krabo_spec() {
     assert_eq!(WELCOME_BRAND_TITLE, "Krabo");
-    assert_eq!(WELCOME_BRAND_TAGLINE, "一个人，一支 AI 研发团队");
+    assert_eq!(welcome_brand_tagline(), "一个人，一支 AI 研发团队");
     assert_eq!(
-        WELCOME_HINT,
+        welcome_hint(),
         "点击左侧工作区自动打开默认会话，或点击顶部 + 选择客户端新建"
     );
 }

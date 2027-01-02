@@ -144,7 +144,7 @@ pub(crate) fn unread_bots<'a>(
 
 pub(crate) fn bot_entry_from_record_with_collapsed(rec: &BotRecord, collapsed: bool) -> BotEntry {
     let preview = if rec.system_prompt.trim().is_empty() {
-        format!("默认客户端：{}", rec.backend.name())
+        t!("ade-nav-default-client", client = rec.backend.name())
     } else {
         rec.system_prompt.trim().to_owned()
     };

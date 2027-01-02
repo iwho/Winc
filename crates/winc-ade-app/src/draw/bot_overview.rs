@@ -18,17 +18,17 @@ fn activities(panel: &BotPanelState<'_>) -> Vec<Activity> {
     {
         rows.push(Activity {
             at: item.updated_at,
-            label: format!("任务 · {}", item.title),
+            label: t!("ade-overview-activity-item", title = item.title.as_str()),
             target: HitTarget::ShowBotItem(item.id.clone()),
         });
     }
     for dispatch in &panel.dispatches {
         rows.push(Activity {
             at: dispatch.updated_at,
-            label: format!(
-                "派工 · {} · {}",
-                dispatch.branch,
-                dispatch_status_label(dispatch.status)
+            label: t!(
+                "ade-overview-activity-dispatch",
+                title = dispatch.branch.as_str(),
+                status = dispatch_status_label(dispatch.status),
             ),
             target: HitTarget::JumpBotItemWorktree(dispatch.worktree.clone()),
         });
@@ -42,10 +42,13 @@ fn activities(panel: &BotPanelState<'_>) -> Vec<Activity> {
             {
                 rows.push(Activity {
                     at,
-                    label: format!(
-                        "计划 · {} · {}",
-                        schedule.title,
-                        run.last_status.as_deref().unwrap_or("已执行")
+                    label: t!(
+                        "ade-overview-activity-schedule",
+                        title = schedule.title.as_str(),
+                        status = run
+                            .last_status
+                            .as_deref()
+                            .unwrap_or(t!("ade-overview-activity-ran")),
                     ),
                     target: HitTarget::ShowBotSchedule(schedule.id.clone()),
                 });
@@ -102,7 +105,7 @@ pub(super) fn draw_bot_panel_overview(
         state,
         body,
         &mut y,
-        &format!("本人待决 {n} · 交付总览与设置 →"),
+        &t!("ade-overview-pending-delivery-cta", count = n),
         Some(HitTarget::SelectView(MainView::Delivery)),
         out,
     );
@@ -118,13 +121,13 @@ pub(super) fn draw_bot_panel_overview(
         .filter(|d| matches!(d.status, DispatchStatus::Running | DispatchStatus::Queued))
         .collect();
     let status = if !waiting.is_empty() {
-        "等待主人处理"
+        t!("ade-overview-status-waiting")
     } else if !running.is_empty() || !dispatches.is_empty() {
-        "正在推进"
+        t!("ade-overview-status-working")
     } else if panel.sessions.iter().any(|s| s.failed) {
-        "存在失败会话"
+        t!("ade-overview-status-failed")
     } else {
-        "当前空闲"
+        t!("ade-overview-status-idle")
     };
     overview_row(
         frame,
@@ -133,12 +136,20 @@ pub(super) fn draw_bot_panel_overview(
         state,
         body,
         &mut y,
-        &format!("当前状态 · {status}"),
+        &t!("ade-overview-status-line", status = status),
         None,
         out,
     );
 
-    y = draw_bot_panel_section_header(frame, p, fonts, body, y, "需要主人处理", waiting.len());
+    y = draw_bot_panel_section_header(
+        frame,
+        p,
+        fonts,
+        body,
+        y,
+        t!("ade-overview-section-waiting"),
+        waiting.len(),
+    );
     if waiting.is_empty() {
         overview_row(
             frame,
@@ -147,7 +158,7 @@ pub(super) fn draw_bot_panel_overview(
             state,
             body,
             &mut y,
-            "暂无关联的人工审批或问询",
+            t!("ade-overview-empty-waiting"),
             None,
             out,
         );
@@ -162,7 +173,7 @@ pub(super) fn draw_bot_panel_overview(
         fonts,
         body,
         y,
-        "Bot 收到的任务",
+        t!("ade-overview-section-items"),
         panel.items.received.len(),
     );
     if panel.items.received.is_empty() {
@@ -173,7 +184,7 @@ pub(super) fn draw_bot_panel_overview(
             state,
             body,
             &mut y,
-            "暂无 Open Items",
+            t!("ade-overview-empty-items"),
             None,
             out,
         );
@@ -198,7 +209,7 @@ pub(super) fn draw_bot_panel_overview(
         fonts,
         body,
         y,
-        "正在推进",
+        t!("ade-overview-section-working"),
         running.len() + dispatches.len(),
     );
     if running.is_empty() && dispatches.is_empty() {
@@ -209,7 +220,7 @@ pub(super) fn draw_bot_panel_overview(
             state,
             body,
             &mut y,
-            "暂无运行中的会话或派工",
+            t!("ade-overview-empty-working"),
             None,
             out,
         );
@@ -222,7 +233,15 @@ pub(super) fn draw_bot_panel_overview(
     }
 
     let next = scheduled_next(panel);
-    y = draw_bot_panel_section_header(frame, p, fonts, body, y, "接下来 · 已安排", next.len());
+    y = draw_bot_panel_section_header(
+        frame,
+        p,
+        fonts,
+        body,
+        y,
+        t!("ade-overview-section-next"),
+        next.len(),
+    );
     if next.is_empty() {
         overview_row(
             frame,
@@ -231,7 +250,7 @@ pub(super) fn draw_bot_panel_overview(
             state,
             body,
             &mut y,
-            "暂无已安排下一步",
+            t!("ade-overview-empty-next"),
             Some(HitTarget::SelectBotPanelTab(BotPanelTab::Schedules)),
             out,
         );
@@ -255,7 +274,15 @@ pub(super) fn draw_bot_panel_overview(
     }
 
     let recent = activities(panel);
-    y = draw_bot_panel_section_header(frame, p, fonts, body, y, "最近动态", recent.len());
+    y = draw_bot_panel_section_header(
+        frame,
+        p,
+        fonts,
+        body,
+        y,
+        t!("ade-overview-section-recent"),
+        recent.len(),
+    );
     if recent.is_empty() {
         overview_row(
             frame,
@@ -264,7 +291,7 @@ pub(super) fn draw_bot_panel_overview(
             state,
             body,
             &mut y,
-            "暂无带时间戳的动态",
+            t!("ade-overview-empty-recent"),
             None,
             out,
         );
@@ -293,7 +320,7 @@ pub(super) fn draw_bot_panel_overview(
         state,
         body,
         &mut y,
-        "查看 Bot 文件",
+        t!("ade-overview-view-bot-files"),
         Some(HitTarget::SelectBotPanelTab(BotPanelTab::Files)),
         out,
     );
@@ -454,10 +481,10 @@ fn short_sha(sha: &str) -> &str {
 
 fn risk_badge(risk: &str, p: &Palette) -> (&'static str, Color) {
     match risk {
-        "low" => ("低风险", p.accent),
-        "medium" => ("中风险", p.warning),
-        "high" => ("高风险", p.error),
-        _ => ("风险未知", p.warning),
+        "low" => (t!("ade-delivery-risk-low"), p.accent),
+        "medium" => (t!("ade-delivery-risk-medium"), p.warning),
+        "high" => (t!("ade-delivery-risk-high"), p.error),
+        _ => (t!("ade-delivery-risk-unknown"), p.warning),
     }
 }
 
@@ -592,7 +619,13 @@ pub(super) fn dashboard(
             }
         }
     };
-    let names = ["待合入", "方案确认", "开发中", "审查中", "最近完成"];
+    let names = [
+        t!("ade-delivery-tab-merge"),
+        t!("ade-delivery-tab-plan"),
+        t!("ade-delivery-tab-dev"),
+        t!("ade-delivery-tab-review"),
+        t!("ade-delivery-tab-done"),
+    ];
     let mut counts = [0; 5];
     for i in state.delivery_items {
         counts[group(i)] += 1;
@@ -603,7 +636,7 @@ pub(super) fn dashboard(
     frame.text(
         Font::ui(fonts.ui).bold(),
         (title_band.x, fonts.ui_baseline(title_band, fonts.ui)),
-        "交付总览",
+        t!("ade-delivery-title"),
         p.text,
         body,
     );
@@ -612,10 +645,16 @@ pub(super) fn dashboard(
     let mut bx = body.x;
     let badge_h = 22.0;
     for (label, color) in [
-        (format!("待处理 {}", counts[0] + counts[1]), p.warning),
-        (format!("开发中 {}", counts[2]), p.text_muted),
-        (format!("审查中 {}", counts[3]), p.accent),
-        (format!("已完成 {}", counts[4]), p.text_muted),
+        (
+            t!("ade-delivery-count-pending", count = counts[0] + counts[1]),
+            p.warning,
+        ),
+        (t!("ade-delivery-count-dev", count = counts[2]), p.text_muted),
+        (t!("ade-delivery-count-review", count = counts[3]), p.accent),
+        (
+            t!("ade-delivery-count-done", count = counts[4]),
+            p.text_muted,
+        ),
     ] {
         let bw = frame.measure(Font::ui(fonts.ui_small), &label) + 14.0;
         if bx > body.x && bx + bw > body.right() {
@@ -637,7 +676,7 @@ pub(super) fn dashboard(
         bx += bw + 8.0;
     }
     if state.delivering {
-        let label = "正在执行交付…";
+        let label = t!("ade-delivery-running");
         let bw = frame.measure(Font::ui(fonts.ui_small), label) + 14.0;
         if bx > body.x && bx + bw > body.right() {
             bx = body.x;
@@ -665,7 +704,7 @@ pub(super) fn dashboard(
         frame.text(
             Font::ui(fonts.ui_small),
             (empty.x + 12.0, fonts.ui_baseline(empty, fonts.ui_small)),
-            "暂无交付提案或任务",
+            t!("ade-delivery-empty"),
             p.text_dim,
             body,
         );
@@ -717,12 +756,12 @@ pub(super) fn dashboard(
             let mut evidence_lines = Vec::new();
             let mut hint_lines = Vec::new();
             if let Some(t) = ticket.as_ref() {
-                let meta = format!(
-                    "{} → {}  ·  {}  ·  审查单 {}",
-                    t.source,
-                    t.target,
-                    short_sha(&t.proof.sha),
-                    t.review
+                let meta = t!(
+                    "ade-delivery-card-meta",
+                    from = t.source.as_str(),
+                    to = t.target.as_str(),
+                    branch = short_sha(&t.proof.sha),
+                    review = t.review.as_str(),
                 );
                 meta_lines = wrap_lines(frame, &meta, fonts.ui_small, inner_w);
                 h += meta_lines.len() as f32 * 17.0;
@@ -742,7 +781,7 @@ pub(super) fn dashboard(
                     h += 6.0 + err_lines.len() as f32 * 17.0 + 10.0;
                 }
                 if let Some(reason) = dismissed_reason {
-                    let note = format!("已归档：{reason}");
+                    let note = t!("ade-delivery-archived-note", reason = reason);
                     hint_lines = wrap_lines(frame, &note, fonts.ui_small, inner_w);
                     h += 6.0 + hint_lines.len() as f32 * 17.0;
                 } else if !state.delivering
@@ -750,9 +789,9 @@ pub(super) fn dashboard(
                     && !state.ledger.accepted.contains_key(&i.id)
                 {
                     let hint = if i.from_bot == i.to_bot {
-                        "提示：点击主按钮会确认自审并运行 Cargo check/test 验证（低风险按设置自动合入/推送）；已废弃或已外部合入请点「关闭/归档」。"
+                        t!("ade-delivery-hint-self-review")
                     } else {
-                        "提示：点击主按钮会确认已核实独立审查并运行 Cargo check/test 验证（低风险按设置自动合入/推送）；已废弃或已外部合入请点「关闭/归档」。"
+                        t!("ade-delivery-hint-independent-review")
                     };
                     hint_lines = wrap_lines(frame, hint, fonts.ui_small, inner_w);
                     h += 6.0 + hint_lines.len() as f32 * 17.0;
@@ -767,7 +806,7 @@ pub(super) fn dashboard(
                 if dismissed_reason.is_some() {
                     if !state.delivering {
                         buttons.push(ButtonSpec {
-                            label: "恢复待决".into(),
+                            label: t!("ade-delivery-action-restore").into(),
                             primary: false,
                             target: HitTarget::RestoreDelivery(i.id.clone()),
                         });
@@ -776,9 +815,9 @@ pub(super) fn dashboard(
                     let pr = progress.as_ref().unwrap();
                     if g == 0 && !state.delivering && !state.ledger.accepted.contains_key(&i.id) {
                         let label = if i.from_bot == i.to_bot {
-                            "自审通过并验证"
+                            t!("ade-delivery-action-self-approve")
                         } else {
-                            "验收并允许验证"
+                            t!("ade-delivery-action-approve")
                         };
                         buttons.push(ButtonSpec {
                             label: label.into(),
@@ -788,9 +827,9 @@ pub(super) fn dashboard(
                     } else if g == 0 && (!pr.pushed || !pr.error.is_empty()) && !state.delivering {
                         buttons.push(ButtonSpec {
                             label: if pr.merged {
-                                "重试复测"
+                                t!("ade-delivery-action-retry-retest")
                             } else {
-                                "合入并验证"
+                                t!("ade-delivery-action-merge-verify")
                             }
                             .into(),
                             primary: false,
@@ -798,9 +837,9 @@ pub(super) fn dashboard(
                         });
                         buttons.push(ButtonSpec {
                             label: if pr.merged {
-                                "推送 origin"
+                                t!("ade-delivery-action-push-origin")
                             } else {
-                                "合入、复测并推送"
+                                t!("ade-delivery-action-merge-retest-push")
                             }
                             .into(),
                             primary: true,
@@ -809,7 +848,7 @@ pub(super) fn dashboard(
                     }
                     if g == 0 && !state.delivering {
                         buttons.push(ButtonSpec {
-                            label: "关闭/归档".into(),
+                            label: t!("ade-delivery-action-archive").into(),
                             primary: false,
                             target: HitTarget::DismissDelivery(i.id.clone(), i.version),
                         });
@@ -817,20 +856,20 @@ pub(super) fn dashboard(
                 }
                 if i.worktree.is_some() && dismissed_reason.is_none() {
                     buttons.push(ButtonSpec {
-                        label: "查看变更".into(),
+                        label: t!("ade-delivery-action-view-diff").into(),
                         primary: false,
                         target: HitTarget::DeliveryDiff(i.id.clone()),
                     });
                 }
             } else if g == 1 {
                 buttons.push(ButtonSpec {
-                    label: "确认实施".into(),
+                    label: t!("ade-delivery-action-confirm-plan").into(),
                     primary: true,
                     target: HitTarget::ApprovePlan(i.id.clone(), i.version),
                 });
             }
             buttons.push(ButtonSpec {
-                label: "查看详情".into(),
+                label: t!("ade-delivery-action-view-details").into(),
                 primary: false,
                 target: HitTarget::ShowBotItem(i.id.clone()),
             });
@@ -940,7 +979,7 @@ pub(super) fn dashboard(
                         sx,
                         cy,
                         20.0,
-                        "已归档",
+                        t!("ade-delivery-archived"),
                         p.text_muted,
                         p.editor_bg,
                         p.border.alpha(0.4),
@@ -948,9 +987,21 @@ pub(super) fn dashboard(
                     );
                 } else {
                     for (ok, yes, no) in [
-                        (pr.merged, "✓ 已合入", "未合入"),
-                        (pr.tested, "✓ 已复测", "未复测"),
-                        (pr.pushed, "✓ 已推送", "未推送"),
+                        (
+                            pr.merged,
+                            t!("ade-delivery-merged-yes"),
+                            t!("ade-delivery-merged-no"),
+                        ),
+                        (
+                            pr.tested,
+                            t!("ade-delivery-tested-yes"),
+                            t!("ade-delivery-tested-no"),
+                        ),
+                        (
+                            pr.pushed,
+                            t!("ade-delivery-pushed-yes"),
+                            t!("ade-delivery-pushed-no"),
+                        ),
                     ] {
                         let label = if ok { yes } else { no };
                         let color = if ok { p.accent } else { p.text_dim };
@@ -1051,17 +1102,17 @@ pub(super) fn dashboard(
     frame.text(
         Font::ui(fonts.ui_small).bold(),
         (sec.x + 2.0, fonts.ui_baseline(sec, fonts.ui_small)),
-        "全局交付设置",
+        t!("ade-delivery-settings-title"),
         p.text_muted,
         body,
     );
     y += 26.0;
     let setting_buttons = [
-        "低风险自动合入",
-        "自动推送",
-        "合入复测",
-        "外部识别",
-        "Bot 角标",
+        t!("ade-delivery-toggle-auto-merge"),
+        t!("ade-delivery-toggle-auto-push"),
+        t!("ade-delivery-toggle-retest"),
+        t!("ade-delivery-toggle-external-detect"),
+        t!("ade-delivery-toggle-bot-badge"),
     ]
     .iter()
     .enumerate()

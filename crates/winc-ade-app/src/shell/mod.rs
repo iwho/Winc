@@ -363,7 +363,7 @@ impl WincAdeShell {
             })
             .err();
         if let Some(error) = timer_error {
-            startup_notices.push(format!("无法启动 Bot 自动同步定时器：{error}"));
+            startup_notices.push(t!("ade-sync-timer-failed", err = error.to_string()));
         }
         let bots_repo_url = snapshot
             .ui
@@ -613,7 +613,7 @@ impl WincAdeShell {
             );
             ctx.actions
                 .notices
-                .push(format!("导航树偏好保存失败：{err}"));
+                .push(t!("ade-tree-prefs-save-failed", err = err.to_string()));
         }
     }
 

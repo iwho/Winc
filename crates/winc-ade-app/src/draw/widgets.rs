@@ -174,17 +174,17 @@ pub(super) fn monogram(name: &str) -> String {
 
 pub(super) fn format_relative_time(ts: u64, now: u64) -> String {
     if ts == 0 || now == 0 {
-        return "刚刚".to_owned();
+        return t!("ade-common-just-now").to_owned();
     }
     let diff = now.saturating_sub(ts);
     if diff < 60 {
-        "刚刚".to_owned()
+        t!("ade-common-just-now").to_owned()
     } else if diff < 3600 {
-        format!("{}分钟", diff / 60)
+        t!("ade-common-minutes-short", count = diff / 60)
     } else if diff < 86_400 {
-        format!("{}小时", diff / 3600)
+        t!("ade-common-hours-short", count = diff / 3600)
     } else {
-        format!("{}天", diff / 86_400)
+        t!("ade-common-days-short", count = diff / 86_400)
     }
 }
 

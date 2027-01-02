@@ -141,7 +141,7 @@ pub(super) fn draw_nav_card(
             frame.text(
                 Font::ui(fonts.ui),
                 (sx, s_baseline),
-                "搜索",
+                t!("ade-common-search"),
                 p.text_dim,
                 text_clip,
             );
@@ -208,7 +208,7 @@ pub(super) fn draw_nav_card(
     let delivery_active = state.view == MainView::Delivery;
     let draw_overview_pill =
         |frame: &mut Frame<'_>, out: &mut DrawOutput, x: f32, max_right: f32, hdr: Rect| -> f32 {
-            let label = "总览";
+            let label = t!("ade-common-overview");
             let label_font = Font::ui(fonts.ui_small);
             let label_w = frame.measure(label_font, label);
             let badge_label = inbox_badge_label(delivery_pending);
@@ -461,7 +461,7 @@ pub(super) fn draw_nav_card(
             push_hit(out, sync_btn, list, HitTarget::PickBotsRoot);
             // Inline hover hint: the shell has no tooltip layer, so label the icon in the header.
             if sync_btn.contains(state.hover.0, state.hover.1) {
-                let hint = "Bot 同步设置";
+                let hint = t!("ade-nav-bot-sync-settings");
                 let hint_w = frame.measure(Font::ui(fonts.ui_small), hint) + 10.0;
                 let hint_rect = Rect::new(sync_btn.x - 4.0 - hint_w, sync_btn.y, hint_w, BOT_HDR_BTN_SIZE);
                 if hint_rect.x >= overview_right + 4.0 {
@@ -488,7 +488,7 @@ pub(super) fn draw_nav_card(
                 frame.text(
                     Font::ui(fonts.ui_small),
                     (hint.x, fonts.ui_baseline(hint, fonts.ui_small)),
-                    "点击 + 新建 Bot（如小秘书）",
+                    t!("ade-nav-bots-empty"),
                     p.text_dim,
                     list,
                 );
@@ -739,12 +739,12 @@ pub(super) fn draw_nav_card(
             });
             push_hit(out, chev_rect, list, HitTarget::ToggleExternalWorkspace);
 
-            let badge_label = "临时";
+            let badge_label = t!("ade-common-temporary");
             let badge_w = frame.measure(Font::ui(fonts.ui_small), badge_label) + 8.0;
             let close_rect = Rect::new(hdr.right() - 21.0, hdr.y + 3.0, 18.0, 20.0);
             let title_x = chev_rect.right() + 2.0;
             let max_title_w = (close_rect.x - badge_w - 10.0 - title_x).max(20.0);
-            let title = ellipsize(frame, "外部文件", fonts.ui_small, max_title_w);
+            let title = ellipsize(frame, t!("ade-nav-external-files"), fonts.ui_small, max_title_w);
             let title_w = frame.measure(Font::ui(fonts.ui_small).bold(), &title);
             frame.text(
                 Font::ui(fonts.ui_small).bold(),

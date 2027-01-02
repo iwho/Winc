@@ -413,21 +413,25 @@ pub(crate) fn poll_host_dispatches_on(
                 None
             };
             let summary = match (error_code.as_deref(), retry_at.as_deref()) {
-                (Some("quota_exceeded"), Some(hint)) => {
-                    format!(
-                        "派工 {dispatch_id}（来自 {from}）执行失败（quota_exceeded，{hint} 恢复）：{}",
-                        track.branch
-                    )
-                }
-                (Some(code), _) => {
-                    format!(
-                        "派工 {dispatch_id}（来自 {from}）执行失败（{code}）：{}",
-                        track.branch
-                    )
-                }
-                (None, _) => format!(
-                    "派工 {dispatch_id}（来自 {from}）执行失败：{}",
-                    track.branch
+                (Some("quota_exceeded"), Some(hint)) => t!(
+                    "ade-dispatch-summary-failed-quota",
+                    id = dispatch_id.as_str(),
+                    from = from,
+                    hint = hint,
+                    branch = track.branch.as_str(),
+                ),
+                (Some(code), _) => t!(
+                    "ade-dispatch-summary-failed-code",
+                    id = dispatch_id.as_str(),
+                    from = from,
+                    code = code,
+                    branch = track.branch.as_str(),
+                ),
+                (None, _) => t!(
+                    "ade-dispatch-summary-failed",
+                    id = dispatch_id.as_str(),
+                    from = from,
+                    branch = track.branch.as_str(),
                 ),
             };
             updates.push((
@@ -443,9 +447,11 @@ pub(crate) fn poll_host_dispatches_on(
             updates.push((
                 dispatch_id.clone(),
                 winc_ade_runtime::DispatchStatus::Completed,
-                format!(
-                    "派工 {dispatch_id}（来自 {from}）已完成，分支 {}",
-                    track.branch
+                t!(
+                    "ade-dispatch-summary-completed",
+                    id = dispatch_id.as_str(),
+                    from = from,
+                    branch = track.branch.as_str(),
                 ),
                 provider_id,
                 None,

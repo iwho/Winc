@@ -1,9 +1,9 @@
 //! Winc ADE 桌面外壳实现。
 //!
-//! 阶段 II 在 `winc-ade-app` 中提供原生可交互工作台：顶部操作栏（后端切换、添加项目、
+//! 在 `winc-ade-app` 中提供原生可交互工作台：顶部操作栏（后端切换、添加项目、
 //! 新建会话、Diff 抽屉开关、独立基础设置）、左侧固定导航（收件箱、项目与 Worktree、
-//! 会话列表）、中间主区（会话对话与内联审批/提问/输入区，或收件箱视图）以及右侧可折叠
-//! 只读 Diff 抽屉。
+//! Bot 与会话列表）、中间主区（会话对话与内联审批/提问/输入区，或收件箱视图）以及右侧可折叠
+//! 面板（Diff 抽屉 / Bot 详情 / 内嵌终端）。
 
 pub mod avatars;
 pub mod draw;
@@ -43,6 +43,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cpui_render::{Frame, Rect};
+use winc_i18n::t;
 use winc_ade_runtime::{
     AgentQuotaSnapshot, Backend, BotHomePaths, BotItemRecord, BotItemStatus, BotRecord,
     BotSyncError, BotSyncOutcome, DispatchRecord, DispatchRequest, DispatchStatus,

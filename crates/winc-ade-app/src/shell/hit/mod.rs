@@ -29,7 +29,7 @@ impl WincAdeShell {
         if ordinary_path.is_some_and(|path| self.is_bot_home(path)) {
             ctx.actions
                 .notices
-                .push("Bot Home 只能通过 Bot 会话打开".to_owned());
+                .push(t!("ade-nav-open-bot-home-only-from-bot").to_owned());
             return;
         }
         match target {

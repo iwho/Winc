@@ -3811,6 +3811,7 @@ dependencies = [
  "winc-ade-runtime",
  "winc-app",
  "winc-config",
+ "winc-i18n",
  "winc-theme",
  "winit",
 ]

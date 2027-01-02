@@ -4,10 +4,10 @@ use winc_ade_runtime::{ScheduleRunRecord, ScheduleRunStatus, load_bot_schedules}
 
 pub(super) fn status_label(status: &str) -> &str {
     match status {
-        "running" => "执行中",
-        "succeeded" => "成功",
-        "failed" => "失败",
-        "skipped_busy" => "忙时跳过",
+        "running" => t!("ade-bot-schedule-status-running"),
+        "succeeded" => t!("ade-bot-schedule-status-succeeded"),
+        "failed" => t!("ade-bot-schedule-status-failed"),
+        "skipped_busy" => t!("ade-bot-schedule-status-skipped-busy"),
         other => other,
     }
 }
@@ -32,12 +32,12 @@ pub(super) fn run_notice(run: &ScheduleRunRecord) -> Option<String> {
         .as_deref()
         .map(short_summary)
         .unwrap_or_default();
-    Some(format!(
-        "[计划] {} · {}{}{}",
-        run.schedule_title,
-        status_label(run.status.as_key()),
-        if summary.is_empty() { "" } else { " · " },
-        summary
+    Some(t!(
+        "ade-bot-schedule-prefix",
+        title = run.schedule_title.as_str(),
+        status = status_label(run.status.as_key()),
+        suffix = if summary.is_empty() { "" } else { " · " },
+        hint = summary.as_str(),
     ))
 }
 

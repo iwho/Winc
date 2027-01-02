@@ -4,10 +4,10 @@ use super::*;
 
 pub(in crate::draw) fn dispatch_status_label(status: DispatchStatus) -> &'static str {
     match status {
-        DispatchStatus::Queued => "排队中",
-        DispatchStatus::Running => "运行中",
-        DispatchStatus::Completed => "已完成",
-        DispatchStatus::Failed => "失败",
+        DispatchStatus::Queued => t!("ade-dispatch-status-queued"),
+        DispatchStatus::Running => t!("ade-dispatch-status-running"),
+        DispatchStatus::Completed => t!("ade-dispatch-status-completed"),
+        DispatchStatus::Failed => t!("ade-dispatch-status-failed"),
     }
 }
 
@@ -28,7 +28,7 @@ pub(in crate::draw) fn draw_bot_panel_chats_tab(
         frame.text(
             Font::ui(fonts.ui_small),
             (empty.x + 10.0, fonts.ui_baseline(empty, fonts.ui_small)),
-            "当前没有关联会话或派工记录",
+            t!("ade-bot-chats-empty"),
             p.text_dim,
             body,
         );
@@ -43,7 +43,7 @@ pub(in crate::draw) fn draw_bot_panel_chats_tab(
             fonts,
             body,
             y,
-            "会话",
+            t!("ade-bot-section-chats"),
             state.bot_panel.sessions.len(),
         );
         for s in &state.bot_panel.sessions {
@@ -60,7 +60,7 @@ pub(in crate::draw) fn draw_bot_panel_chats_tab(
             fonts,
             body,
             y,
-            "派工",
+            t!("ade-bot-section-dispatches"),
             state.bot_panel.dispatches.len(),
         );
         for d in &state.bot_panel.dispatches {
@@ -155,11 +155,11 @@ pub(in crate::draw) fn draw_bot_session_card(
     );
 
     let status_hint = if s.waiting {
-        "待确认"
+        t!("ade-bot-chat-waiting")
     } else if s.running {
-        "运行中"
+        t!("ade-bot-chat-running")
     } else if s.failed {
-        "异常"
+        t!("ade-bot-chat-error")
     } else {
         ""
     };
@@ -385,13 +385,13 @@ pub(in crate::draw) fn draw_bot_dispatch_card(
 
     // 操作按钮行
     if show_cancel {
-        let label = "取消";
+        let label = t!("ade-common-cancel");
         let bw = frame.measure(font_small, label) + 14.0;
         let btn = Rect::new(card.x + pad, cy + 4.0, bw, 20.0);
         draw_bot_panel_pill(frame, p, fonts, btn, body, label, false, false, state.hover);
         push_hit(out, btn, body, HitTarget::CancelDispatch(d.id.clone()));
     } else if show_retry {
-        let label = "重试";
+        let label = t!("ade-common-retry");
         let bw = frame.measure(font_small, label) + 14.0;
         let btn = Rect::new(card.x + pad, cy + 4.0, bw, 20.0);
         draw_bot_panel_pill(frame, p, fonts, btn, body, label, false, true, state.hover);
@@ -417,7 +417,7 @@ pub(in crate::draw) fn draw_bot_panel_files_tab(
     if let Some(preview) = state.bot_panel.file_preview {
         let mut y = body.y;
         let bar = Rect::new(body.x, y, body.w, 24.0);
-        let back_label = "← 返回列表";
+        let back_label = t!("ade-bot-files-back");
         let bw = frame.measure(font_small, back_label) + 12.0;
         let back_btn = Rect::new(bar.x, bar.y + 1.0, bw, 20.0);
         draw_bot_panel_pill(
@@ -439,7 +439,11 @@ pub(in crate::draw) fn draw_bot_panel_files_tab(
             .files
             .iter()
             .any(|e| e.path == preview.path && e.managed);
-        let label = if managed { "系统托管" } else { "编辑" };
+        let label = if managed {
+            t!("ade-bot-files-managed")
+        } else {
+            t!("ade-common-edit")
+        };
         let btn = Rect::new(bar.right() - 68., bar.y, 68., 22.);
         draw_bot_panel_pill(frame, p, fonts, btn, body, label, false, false, state.hover);
         if !managed {
@@ -495,7 +499,7 @@ pub(in crate::draw) fn draw_bot_panel_files_tab(
             frame.text(
                 font_small.bold(),
                 (lr.x, fonts.ui_baseline(lr, fonts.ui_small)),
-                "[已截断 · 仅显示前 64 KiB]",
+                t!("ade-bot-files-truncated"),
                 p.accent,
                 text_clip,
             );
@@ -512,10 +516,10 @@ pub(in crate::draw) fn draw_bot_panel_files_tab(
     if let Some(bot_id) = state.bot_panel.active_bot_id {
         let mut x = body.x;
         for (label, target) in [
-            ("+ 文件", HitTarget::HomeEdit(File, tree.root.clone())),
-            ("+ 目录", HitTarget::HomeEdit(Folder, tree.root.clone())),
-            ("刷新", HitTarget::HomeRefresh),
-            ("打开目录", HitTarget::OpenBotFolder(bot_id.to_owned())),
+            (t!("ade-bot-files-add-file"), HitTarget::HomeEdit(File, tree.root.clone())),
+            (t!("ade-bot-files-add-folder"), HitTarget::HomeEdit(Folder, tree.root.clone())),
+            (t!("ade-common-refresh"), HitTarget::HomeRefresh),
+            (t!("ade-bot-files-open-folder"), HitTarget::OpenBotFolder(bot_id.to_owned())),
         ] {
             let w = frame.measure(font_small, label) + 12.;
             if x + w > body.right() {
@@ -549,7 +553,7 @@ pub(in crate::draw) fn draw_bot_panel_files_tab(
                 fonts,
                 input,
                 field,
-                "输入名称",
+                t!("ade-bot-files-name-placeholder"),
                 state.focus == FocusTarget::HomeName,
                 state.ime_preedit,
                 body,
@@ -558,7 +562,7 @@ pub(in crate::draw) fn draw_bot_panel_files_tab(
             y += 32.;
         }
         for (dx, label, target) in [
-            (0., "取消", HitTarget::HomeCancel),
+            (0., t!("ade-common-cancel"), HitTarget::HomeCancel),
             (78., action.label(), HitTarget::HomeApply),
         ] {
             let btn = Rect::new(body.x + dx, y, 74., 22.);
@@ -573,7 +577,7 @@ pub(in crate::draw) fn draw_bot_panel_files_tab(
         frame.text(
             font_small,
             (empty.x + 10.0, fonts.ui_baseline(empty, fonts.ui_small)),
-            "当前 Bot 目录暂无可预览文件",
+            t!("ade-bot-files-empty"),
             p.text_dim,
             body,
         );
@@ -581,10 +585,10 @@ pub(in crate::draw) fn draw_bot_panel_files_tab(
     }
 
     for (title, group) in [
-        ("核心配置", crate::BotHomeFileGroup::Core),
-        ("记忆", crate::BotHomeFileGroup::Memory),
-        ("技能", crate::BotHomeFileGroup::Skill),
-        ("其他文件", crate::BotHomeFileGroup::Other),
+        (t!("ade-bot-files-group-core"), crate::BotHomeFileGroup::Core),
+        (t!("ade-bot-files-group-memory"), crate::BotHomeFileGroup::Memory),
+        (t!("ade-bot-files-group-skill"), crate::BotHomeFileGroup::Skill),
+        (t!("ade-bot-files-group-other"), crate::BotHomeFileGroup::Other),
     ] {
         let entries: Vec<&crate::BotHomeFileEntry> = state
             .bot_panel
@@ -610,10 +614,10 @@ pub(in crate::draw) fn draw_bot_panel_files_tab(
             let mut right = row.right() - 4.;
             if hovered && !entry.managed {
                 for (action, label) in [
-                    (Delete, "删除"),
-                    (Rename, "改名"),
-                    (Folder, "+目录"),
-                    (File, "+文件"),
+                    (Delete, t!("ade-common-delete")),
+                    (Rename, t!("ade-common-rename-short")),
+                    (Folder, t!("ade-bot-files-add-folder-compact")),
+                    (File, t!("ade-bot-files-add-file-compact")),
                 ] {
                     if !entry.directory && matches!(action, Folder | File) {
                         continue;
@@ -648,7 +652,11 @@ pub(in crate::draw) fn draw_bot_panel_files_tab(
             } else {
                 ""
             };
-            let suffix = if entry.managed { " · 托管" } else { "" };
+            let suffix = if entry.managed {
+                format!(" · {}", t!("ade-bot-files-managed-short"))
+            } else {
+                String::new()
+            };
             let label = ellipsize(
                 frame,
                 &format!("{prefix}{}{suffix}", entry.title),

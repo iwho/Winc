@@ -252,7 +252,7 @@ pub(super) fn draw_bot_panel_card(
 
         let open_count = state.bot_panel.items.received.len();
         let badge_text = if open_count > 0 {
-            format!("{open_count} 待处理")
+            t!("ade-bot-items-pending-count", count = open_count)
         } else {
             String::new()
         };
@@ -297,7 +297,7 @@ pub(super) fn draw_bot_panel_card(
         frame.text(
             font_small,
             (bar.x + 2.0, fonts.ui_baseline(bar, fonts.ui_small)),
-            "未选中 Bot",
+            t!("ade-bot-not-selected"),
             p.text_dim,
             bar,
         );
@@ -325,7 +325,7 @@ pub(super) fn draw_bot_panel_card(
     }
 
     if state.bot_panel.active_bot_id.is_none() {
-        let msg = "请先在左侧选择一个 Bot";
+        let msg = t!("ade-bot-select-hint");
         let mw = frame.measure(font_small, msg);
         let text_rect = Rect::new(body.x, body.y + (body.h - 24.0) * 0.5, body.w, 24.0);
         frame.text(
@@ -367,7 +367,7 @@ pub(super) fn draw_bot_panel_schedules_tab(
     frame.text(
         font,
         (header.x + 6.0, fonts.ui_baseline(header, fonts.ui_small)),
-        &format!("共 {} 条计划", state.bot_panel.schedules.len()),
+        &t!("ade-bot-schedules-count", count = state.bot_panel.schedules.len()),
         p.text_dim,
         body,
     );
@@ -378,7 +378,7 @@ pub(super) fn draw_bot_panel_schedules_tab(
         fonts,
         refresh,
         body,
-        "刷新",
+        t!("ade-common-refresh"),
         false,
         false,
         state.hover,
@@ -393,7 +393,7 @@ pub(super) fn draw_bot_panel_schedules_tab(
         frame.text(
             font,
             (row.x + 6.0, fonts.ui_baseline(row, fonts.ui_small)),
-            "暂无定时计划（可写入 schedules.json）",
+            t!("ade-bot-schedules-empty"),
             p.text_dim,
             body,
         );
@@ -431,7 +431,11 @@ pub(super) fn draw_bot_panel_schedules_tab(
             fonts,
             toggle,
             body,
-            if sched.enabled { "启用" } else { "暂停" },
+            if sched.enabled {
+                t!("ade-bot-schedule-enabled")
+            } else {
+                t!("ade-bot-schedule-paused")
+            },
             sched.enabled,
             false,
             state.hover,
@@ -452,28 +456,29 @@ pub(super) fn draw_bot_panel_schedules_tab(
             .schedule_runs
             .get(&schedule_run_key(bot_id, &sched.id));
         let next = if sched.enabled {
-            format!(
-                "下次 {}",
-                format_schedule_next_hint(run.and_then(|r| r.next_run_at), now)
+            t!(
+                "ade-bot-schedule-next",
+                hint = format_schedule_next_hint(run.and_then(|r| r.next_run_at), now),
             )
         } else {
-            "已暂停".into()
+            t!("ade-bot-schedule-paused-state").to_owned()
         };
         let last = run
             .filter(|r| r.last_status.is_some() || r.last_run_at.is_some())
             .map(|r| {
-                format!(
-                    "上次 {} · {}",
-                    r.last_run_at.map_or_else(|| "—".into(), |t| t.to_string()),
-                    crate::schedules::status_label(r.last_status.as_deref().unwrap_or("—"))
+                t!(
+                    "ade-bot-schedule-last",
+                    status = r.last_run_at.map_or_else(|| "—".into(), |t| t.to_string()),
+                    trigger =
+                        crate::schedules::status_label(r.last_status.as_deref().unwrap_or("—")),
                 )
             })
-            .unwrap_or_else(|| "尚未执行".into());
+            .unwrap_or_else(|| t!("ade-bot-schedule-never-ran").to_owned());
         let mut rows = vec![format_schedule_cadence(&sched.expr), next, last];
         if let Some(run) = history {
             let trigger = match run.trigger {
-                ScheduleTriggerKind::Scheduled => "定时",
-                ScheduleTriggerKind::Manual => "手动",
+                ScheduleTriggerKind::Scheduled => t!("ade-bot-schedule-trigger-scheduled"),
+                ScheduleTriggerKind::Manual => t!("ade-bot-schedule-trigger-manual"),
             };
             rows.push(format!(
                 "{} · {}{}",
@@ -500,7 +505,10 @@ pub(super) fn draw_bot_panel_schedules_tab(
                 row.intersect(body),
             );
         }
-        for (index, label) in ["运行", "删除"].iter().enumerate() {
+        for (index, label) in [t!("ade-common-run"), t!("ade-common-delete")]
+            .iter()
+            .enumerate()
+        {
             let rect = Rect::new(
                 card.x + 8.0 + index as f32 * 54.0,
                 y + 114.0 + extra_height,

@@ -23,7 +23,8 @@ pub(super) fn draw_projects_section(
     // 3. 项目分区（可整体收起；每个项目点击标题行即可收起/展开其工作树卡片）
     let proj_hdr = Rect::new(list.x + pad, y, inner_w, 24.0);
     if proj_hdr.bottom() >= list.y && proj_hdr.y <= list.bottom() {
-        let title_w = frame.measure(Font::ui(fonts.ui_small).bold(), "项目") + 10.0;
+        let projects_label = t!("ade-nav-projects");
+        let title_w = frame.measure(Font::ui(fonts.ui_small).bold(), projects_label) + 10.0;
         let title_rect = Rect::new(proj_hdr.x, proj_hdr.y, title_w, proj_hdr.h);
         frame.text(
             Font::ui(fonts.ui_small).bold(),
@@ -31,7 +32,7 @@ pub(super) fn draw_projects_section(
                 proj_hdr.x + 2.0,
                 fonts.ui_baseline(proj_hdr, fonts.ui_small),
             ),
-            "项目",
+            projects_label,
             if proj_hdr.contains(state.hover.0, state.hover.1) {
                 p.text
             } else {
@@ -56,7 +57,7 @@ pub(super) fn draw_projects_section(
                 frame.text(
                     Font::ui(fonts.ui_small),
                     (hint.x, fonts.ui_baseline(hint, fonts.ui_small)),
-                    "点击右侧 + 添加项目",
+                    t!("ade-nav-projects-empty"),
                     p.text_dim,
                     list,
                 );
@@ -289,7 +290,11 @@ pub(super) fn draw_projects_section(
                                     .count()
                             })
                         };
-                        let hdr_txt = format!("显示工作区 ({vis_count}/{})", wts.len().max(1));
+                        let hdr_txt = t!(
+                            "ade-nav-show-workspaces",
+                            visible = vis_count,
+                            total = wts.len().max(1),
+                        );
                         frame.text(
                             Font::ui(fonts.ui_small).bold(),
                             (menu_rect.x + 10.0, menu_rect.y + 17.0),
@@ -313,7 +318,7 @@ pub(super) fn draw_projects_section(
                             frame.text(
                                 Font::ui(fonts.ui_small),
                                 (menu_rect.x + 10.0, my + 16.0),
-                                "暂无附加工作树",
+                                t!("ade-nav-no-extra-worktrees"),
                                 p.text_dim,
                                 list,
                             );
@@ -390,8 +395,10 @@ pub(super) fn draw_projects_section(
                             list,
                         );
                         let lbl_y = sep_y + 15.0;
-                        let selected_label = proj.backend.map_or("跟随 Bot", Backend::name);
-                        let default_hdr = format!("默认客户端：{selected_label}");
+                        let selected_label = proj
+                            .backend
+                            .map_or(t!("ade-nav-follow-bot"), Backend::name);
+                        let default_hdr = t!("ade-nav-default-client", client = selected_label);
                         let default_hdr = ellipsize(
                             frame,
                             &default_hdr,
@@ -494,7 +501,7 @@ pub(super) fn draw_projects_section(
                             fonts,
                             input_rect,
                             state.wt_branch,
-                            "新分支名",
+                            t!("ade-nav-new-branch-placeholder"),
                             focused,
                             if focused { state.ime_preedit } else { None },
                             list,
@@ -709,7 +716,7 @@ pub(super) fn draw_projects_section(
                         let temp_badge_label = if source_bot.is_some() {
                             "bot"
                         } else {
-                            "临时"
+                            t!("ade-common-temporary")
                         };
                         let temp_badge_w = if is_temp {
                             frame.measure(Font::ui(fonts.ui_small), temp_badge_label) + 8.0
@@ -956,8 +963,12 @@ pub(super) fn draw_projects_section(
                             } else if wt_sessions.is_empty() {
                                 let max_empty_w = (max_icons_right - ix).max(0.0);
                                 if max_empty_w > 12.0 {
-                                    let label =
-                                        ellipsize(frame, "暂无会话", fonts.ui_small, max_empty_w);
+                                    let label = ellipsize(
+                                        frame,
+                                        t!("ade-nav-no-sessions"),
+                                        fonts.ui_small,
+                                        max_empty_w,
+                                    );
                                     frame.text(
                                         Font::ui(fonts.ui_small),
                                         (ix, iy + fonts.ui_small * 0.35),
@@ -1166,9 +1177,13 @@ pub(super) fn draw_projects_section(
                                 "Δ{} ?{} · {}",
                                 c.changed,
                                 c.untracked,
-                                if c.merged { "已合并" } else { "未合并" }
+                                if c.merged {
+                                    t!("ade-nav-wt-merged")
+                                } else {
+                                    t!("ade-nav-wt-unmerged")
+                                }
                             ),
-                            None => "正在检查改动…".to_owned(),
+                            None => t!("ade-nav-wt-checking").to_owned(),
                         };
                         frame.text(
                             Font::ui(fonts.ui_small),
@@ -1187,12 +1202,25 @@ pub(super) fn draw_projects_section(
                             p,
                             fonts,
                             ok,
-                            if force { "强制移除" } else { "移除" },
+                            if force {
+                                t!("ade-common-force-remove")
+                            } else {
+                                t!("ade-common-remove")
+                            },
                             true,
                             state.hover,
                             list,
                         );
-                        draw_pill_button(frame, p, fonts, cancel, "取消", false, state.hover, list);
+                        draw_pill_button(
+                            frame,
+                            p,
+                            fonts,
+                            cancel,
+                            t!("ade-common-cancel"),
+                            false,
+                            state.hover,
+                            list,
+                        );
                         push_hit(
                             out,
                             ok,

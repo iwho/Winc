@@ -207,13 +207,13 @@ impl WincAdeShell {
                 let Some(project_root) = self.selected_project.clone() else {
                     ctx.actions
                         .notices
-                        .push("请先点击项目右侧 + 添加项目".to_owned());
+                        .push(t!("ade-nav-need-project-first").to_owned());
                     return;
                 };
                 let Some(worktree_path) = self.ordinary_worktree(&project_root) else {
                     ctx.actions
                         .notices
-                        .push("请先选择普通项目工作树".to_owned());
+                        .push(t!("ade-nav-need-project-worktree").to_owned());
                     return;
                 };
                 self.set_active_bot_id(None);

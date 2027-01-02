@@ -25,10 +25,10 @@ pub enum HomeAction {
 impl HomeAction {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::File => "新建文件",
-            Self::Folder => "新建目录",
-            Self::Rename => "重命名",
-            Self::Delete => "确认删除",
+            Self::File => t!("ade-home-action-new-file"),
+            Self::Folder => t!("ade-home-action-new-folder"),
+            Self::Rename => t!("ade-home-action-rename"),
+            Self::Delete => t!("ade-home-action-confirm-delete"),
         }
     }
 }
@@ -46,13 +46,13 @@ pub(super) fn check(root: &Path, path: &Path) -> io::Result<fs::FileType> {
     let mut kind = fs::symlink_metadata(root)?.file_type();
     for part in relative.components() {
         if !kind.is_dir() || !matches!(part, std::path::Component::Normal(_)) {
-            return Err(io::Error::other("无效目录"));
+            return Err(io::Error::other(t!("ade-home-err-invalid-dir")));
         }
         current.push(part);
         kind = fs::symlink_metadata(&current)?.file_type();
     }
     if !kind.is_dir() && !kind.is_file() {
-        return Err(io::Error::other("不支持链接或特殊文件"));
+        return Err(io::Error::other(t!("ade-home-err-symlink")));
     }
     Ok(kind)
 }
@@ -151,7 +151,7 @@ impl HomeTree {
         if matches!(action, HomeAction::Rename | HomeAction::Delete)
             && (relative.as_os_str().is_empty() || managed(relative))
         {
-            return Err(io::Error::other("系统托管，无法修改"));
+            return Err(io::Error::other(t!("ade-home-err-managed")));
         }
         if *action == HomeAction::Delete {
             if kind.is_dir() {
@@ -166,7 +166,7 @@ impl HomeTree {
                 || name.chars().any(char::is_control)
                 || matches!(name, "." | "..")
             {
-                return Err(io::Error::other("请输入有效的单个名称"));
+                return Err(io::Error::other(t!("ade-home-err-invalid-name")));
             }
             let dest = if *action == HomeAction::Rename {
                 path.with_file_name(name)
@@ -174,7 +174,7 @@ impl HomeTree {
                 path.join(name)
             };
             if dest.parent() == Some(&self.root) && managed(Path::new(name)) {
-                return Err(io::Error::other("系统保留名称"));
+                return Err(io::Error::other(t!("ade-home-err-reserved")));
             }
             match action {
                 HomeAction::File => {
@@ -184,7 +184,7 @@ impl HomeTree {
                 HomeAction::Rename => match fs::symlink_metadata(&dest) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => fs::rename(path, dest)?,
                     Err(e) => return Err(e),
-                    Ok(_) => return Err(io::Error::other("目标已存在")),
+                    Ok(_) => return Err(io::Error::other(t!("ade-home-err-exists"))),
                 },
                 HomeAction::Delete => unreachable!(),
             }

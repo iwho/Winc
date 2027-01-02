@@ -65,7 +65,7 @@ impl WincAdeShell {
                             *v = *v % 30 + 1
                         }
                         11 | 12 if d.root != self.bots_root || self.bot_sync_in_flight => {
-                            a.note = "请先保存目录并等待同步完成".into()
+                            a.note = t!("ade-maint-save-dir-first").to_owned()
                         }
                         11 => {
                             self.maintenance = p.clone();
@@ -75,7 +75,7 @@ impl WincAdeShell {
                                 .filter(|b| b.memory_enabled && !p.excluded.contains(&b.id))
                                 .map(|b| b.id.clone())
                                 .collect();
-                            a.note = format!("请求梳理 {} 个 Bot，忙时延后", ids.len());
+                            a.note = t!("ade-maint-queued-note", count = ids.len());
                             self.save_ui_prefs();
                             for bot_id in ids {
                                 self.send_cmd(
@@ -140,9 +140,13 @@ impl WincAdeShell {
                             }
                             if approved.is_none() {
                                 a.preview = Some(list);
-                                a.note = format!("预览 {count} 个文件，预计释放 {bytes} 字节")
+                                a.note = t!(
+                                    "ade-maint-clean-preview",
+                                    count = count,
+                                    bytes = bytes,
+                                )
                             } else {
-                                a.note = format!("已清理 {count} 个文件")
+                                a.note = t!("ade-maint-clean-done", count = count)
                             }
                         }
                         _ => {}
@@ -290,7 +294,7 @@ impl WincAdeShell {
                 if self.external_daemon {
                     ctx.actions
                         .notices
-                        .push("当前连接独立守护进程（winc-aded）".to_owned());
+                        .push(t!("ade-ipc-external-daemon").to_owned());
                 } else {
                     self.ipc_enabled = !self.ipc_enabled;
                     if self.ipc_enabled {
@@ -298,15 +302,17 @@ impl WincAdeShell {
                         if self.embedded_ipc.is_some() {
                             ctx.actions
                                 .notices
-                                .push("已开启内嵌派工 IPC 监听".to_owned());
+                                .push(t!("ade-ipc-embedded-started").to_owned());
                         } else {
-                            ctx.actions.notices.push("内嵌派工 IPC 启动失败".to_owned());
+                            ctx.actions
+                                .notices
+                                .push(t!("ade-ipc-embedded-failed").to_owned());
                         }
                     } else {
                         self.embedded_ipc = None;
                         ctx.actions
                             .notices
-                            .push("已关闭内嵌派工 IPC 监听".to_owned());
+                            .push(t!("ade-ipc-embedded-stopped").to_owned());
                     }
                     self.save_ui_prefs();
                 }

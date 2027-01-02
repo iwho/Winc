@@ -245,7 +245,7 @@ impl ShellHost for WincAdeShell {
         if self.is_bot_home(&picked) {
             ctx.actions
                 .notices
-                .push("Bot Home 只能通过 Bot 会话打开".to_owned());
+                .push(t!("ade-nav-open-bot-home-only-from-bot").to_owned());
             return;
         }
         self.set_active_bot_id(None);
@@ -508,7 +508,7 @@ impl ShellHost for WincAdeShell {
                 let description = {
                     let trimmed = rec.system_prompt.trim();
                     if trimmed.is_empty() {
-                        format!("{} 角色", rec.backend.name())
+                        t!("ade-bot-role-suffix", backend = rec.backend.name())
                     } else {
                         trimmed.lines().next().unwrap_or(trimmed).to_owned()
                     }
@@ -776,41 +776,64 @@ impl ShellHost for WincAdeShell {
                         let a = &m.panel;
                         let p = &a.policy;
                         let bot = self.bot_records.get(a.index);
-                        let flag = |on| if on { "开" } else { "关" };
-                        vec![
-                            format!(
-                                "梳理 {}",
-                                ["手动", "每日", "每周"]
-                                    .get(p.mode as usize)
-                                    .unwrap_or(&"关")
-                            ),
-                            format!(
-                                "周{}",
-                                "日一二三四五六".chars().nth(p.day.into()).unwrap_or('日')
-                            ),
-                            format!("{:02} 时", p.hour),
-                            format!("{:02} 分", p.minute),
-                            format!("20 KiB {}", flag(p.capacity)),
-                            format!("切换 {}", bot.map_or("无", |b| b.name.as_str())),
-                            format!(
-                                "参与 {}",
-                                flag(bot.is_some_and(
-                                    |b| b.memory_enabled && !p.excluded.contains(&b.id)
-                                ))
-                            ),
-                            format!("每日清理 {}", flag(p.clean)),
-                            format!("临时 {} 天", p.days[0]),
-                            format!("日志 {} 天", p.days[1]),
-                            format!("派工 {} 天", p.days[2]),
-                            "立即梳理".into(),
-                            if a.preview.is_some() {
-                                "确认清理"
+                        let flag = |on| {
+                            if on {
+                                t!("ade-common-on")
                             } else {
-                                "预览清理"
+                                t!("ade-common-off")
                             }
-                            .into(),
+                        };
+                        let weekdays = [
+                            t!("ade-maint-weekday-0"),
+                            t!("ade-maint-weekday-1"),
+                            t!("ade-maint-weekday-2"),
+                            t!("ade-maint-weekday-3"),
+                            t!("ade-maint-weekday-4"),
+                            t!("ade-maint-weekday-5"),
+                            t!("ade-maint-weekday-6"),
+                        ];
+                        vec![
+                            t!(
+                                "ade-maint-mode-label",
+                                mode = [
+                                    t!("ade-maint-mode-manual"),
+                                    t!("ade-maint-mode-daily"),
+                                    t!("ade-maint-mode-weekly"),
+                                ]
+                                .get(p.mode as usize)
+                                .copied()
+                                .unwrap_or(t!("ade-common-off")),
+                            ),
+                            t!(
+                                "ade-maint-weekday",
+                                day = weekdays.get(p.day as usize).copied().unwrap_or(weekdays[0]),
+                            ),
+                            t!("ade-maint-hour", hour = format!("{:02}", p.hour)),
+                            t!("ade-maint-minute", minute = format!("{:02}", p.minute)),
+                            format!("20 KiB {}", flag(p.capacity)),
+                            t!(
+                                "ade-maint-switch-bot",
+                                name = bot.map_or(t!("ade-common-none"), |b| b.name.as_str()),
+                            ),
+                            t!(
+                                "ade-maint-participate",
+                                flag = flag(bot.is_some_and(
+                                    |b| b.memory_enabled && !p.excluded.contains(&b.id)
+                                )),
+                            ),
+                            t!("ade-maint-daily-clean", flag = flag(p.clean)),
+                            t!("ade-maint-days-tmp", days = p.days[0]),
+                            t!("ade-maint-days-log", days = p.days[1]),
+                            t!("ade-maint-days-dispatch", days = p.days[2]),
+                            t!("ade-maint-run-now").to_owned(),
+                            if a.preview.is_some() {
+                                t!("ade-maint-confirm-clean")
+                            } else {
+                                t!("ade-maint-preview-clean")
+                            }
+                            .to_owned(),
                             a.note.clone(),
-                            "本地时间 · 离线设备可能重复执行 · 立即梳理会保存维护策略".into(),
+                            t!("ade-maint-footer-note").to_owned(),
                             self.cleanup_label(bot),
                             self.maintenance_label(bot),
                         ]

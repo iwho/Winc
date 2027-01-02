@@ -53,7 +53,7 @@ impl WincAdeShell {
             .from_bot
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or("派工");
+            .unwrap_or(t!("ade-dispatch-default-label"));
         let title = format!("[{label_prefix}] {}", rec.branch);
         self.active_host_dispatches.insert(
             rec.id.clone(),
@@ -188,12 +188,15 @@ impl WincAdeShell {
                                     kind: BotItemKind::Task,
                                     branch: i.branch.clone(),
                                     worktree: i.worktree.clone(),
-                                    title: format!("架构师跟进交付失败 {id}"),
+                                    title: t!("ade-delivery-followup-title", id = id.as_str()),
                                     note: progress.error.clone(),
                                 },
                             )) {
-                                self.runtime_notices
-                                    .push(format!("创建跟进任务失败 {id} {e}"));
+                                self.runtime_notices.push(t!(
+                                    "ade-delivery-followup-failed",
+                                    id = id.as_str(),
+                                    err = e.to_string(),
+                                ));
                             }
                         }
                     }
@@ -205,7 +208,8 @@ impl WincAdeShell {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.delivery_rx = None;
-                    self.runtime_notices.push("交付中断".into());
+                    self.runtime_notices
+                        .push(t!("ade-delivery-interrupted").to_owned());
                 }
                 _ => {}
             }
@@ -270,7 +274,11 @@ impl WincAdeShell {
                     if !self.external_daemon && !self.active_host_dispatches.contains_key(&rec.id) {
                         self.pending_dispatches.push_back(rec.clone());
                     }
-                    notices.push(format!("已派工（{from} → {}）", rec.branch));
+                    notices.push(t!(
+                        "ade-dispatch-notice-sent",
+                        from = from,
+                        branch = rec.branch.as_str(),
+                    ));
                     redraw = true;
                 }
                 RuntimeEvent::DispatchUpdated(rec) => {
@@ -490,11 +498,17 @@ impl WincAdeShell {
             && self.snapshot.projects.iter().any(|p| p.root == ticket.repo)
         {
             if self.ledger.dismissed.contains_key(&id) {
-                ctx.actions.notices.push("该提案已归档，请先恢复待决".into());
+                ctx.actions
+                    .notices
+                    .push(t!("ade-delivery-archived-need-restore").to_owned());
                 return;
             }
             let Some(binding) = ticket.binding(i, &self.snapshot) else {
-                self.record_delivery_error(&id, "派工或审查记录不匹配".into(), ctx);
+                self.record_delivery_error(
+                    &id,
+                    t!("ade-delivery-mismatch").to_owned(),
+                    ctx,
+                );
                 return;
             };
             let expected_base = self
@@ -511,7 +525,7 @@ impl WincAdeShell {
             {
                 self.record_delivery_error(
                     &id,
-                    "请核对派工架构师与审查 Bot 身份".into(),
+                    t!("ade-delivery-check-identities").to_owned(),
                     ctx,
                 );
                 return;
@@ -527,7 +541,11 @@ impl WincAdeShell {
                         b.id == i.from_bot && b.workspace_dir.as_ref() == Some(&ticket.repo)
                     });
             if !accept && !passive && self.ledger.accepted.get(&id) != Some(&binding) {
-                self.record_delivery_error(&id, "请先完成桌面验收".into(), ctx);
+                self.record_delivery_error(
+                    &id,
+                    t!("ade-delivery-need-acceptance").to_owned(),
+                    ctx,
+                );
                 return;
             }
             if accept {
@@ -549,11 +567,11 @@ impl WincAdeShell {
                         Ok(())
                     });
                     let msg = match result {
-                        Ok(()) => "验收通过".into(),
+                        Ok(()) => t!("ade-delivery-acceptance-passed").to_owned(),
                         Err(err) => {
                             ledger.entries.entry(id.clone()).or_default().error = err.clone();
                             let _ = ledger.save(&path);
-                            format!("验收失败：{err}")
+                            t!("ade-delivery-acceptance-failed", err = err.as_str())
                         }
                     };
                     let _ = tx.send((ledger, msg));
@@ -561,10 +579,11 @@ impl WincAdeShell {
                     return;
                 }
                 if passive {
-                    ledger.entries.entry(id.clone()).or_default().error = "执行中或上次中断".into();
+                    ledger.entries.entry(id.clone()).or_default().error =
+                        t!("ade-delivery-running-or-interrupted").to_owned();
                     let result = ledger.save(&path).and_then(|()| {
                         if independent && reviewed_base.is_none() {
-                            return Err("独立审查与架构师验收凭据不匹配".into());
+                            return Err(t!("ade-delivery-review-credential-mismatch").to_owned());
                         }
                         ticket.deliver_passive(
                             &wt,
@@ -577,14 +596,14 @@ impl WincAdeShell {
                     });
                     let error = result
                         .err()
-                        .map(|e| format!("待人工决策 · {e}"))
+                        .map(|e| t!("ade-delivery-manual-decision", err = e.as_str()))
                         .unwrap_or_default();
                     ledger.entries.entry(id).or_default().error = error.clone();
                     let msg = ledger.save(&path).err().unwrap_or_else(|| {
                         if error.is_empty() {
-                            "静态验收、合入与复测完成".into()
+                            t!("ade-delivery-all-done").to_owned()
                         } else {
-                            format!("交付失败 {error}")
+                            t!("ade-delivery-failed", err = error.as_str())
                         }
                     });
                     let _ = tx.send((ledger, msg));
@@ -595,25 +614,25 @@ impl WincAdeShell {
                     let mut observed = ledger.entries.get(&id).cloned().unwrap_or_default();
                     if ticket.reconcile(&mut observed).is_ok() && observed.merged {
                         if settings.0[2] && !observed.tested && observed.error.is_empty() {
-                            observed.error = "外部合入待复测，请确认复测".into();
+                            observed.error = t!("ade-delivery-external-retest-needed").to_owned();
                         }
                         ledger.entries.insert(id.clone(), observed);
                         let msg = ledger
                             .save(&path)
                             .err()
-                            .unwrap_or_else(|| "已核对合入状态".into());
+                            .unwrap_or_else(|| t!("ade-delivery-merge-checked").to_owned());
                         let _ = tx.send((ledger, msg));
                         wake.wake();
                         return;
                     }
                 }
                 let Some(push) = push else {
-                    let _ = tx.send((ledger, "需要人工确认".into()));
+                    let _ = tx.send((ledger, t!("ade-delivery-need-confirm").to_owned()));
                     wake.wake();
                     return;
                 };
                 let mut progress = ledger.entries.get(&id).cloned().unwrap_or_default();
-                progress.error = "执行中或上次中断".into();
+                progress.error = t!("ade-delivery-running-or-interrupted").to_owned();
                 let settings = ledger.settings.clone();
                 let mut save = |p: &winc_ade_runtime::delivery::Progress| {
                     ledger.entries.insert(id.clone(), p.clone());
@@ -624,14 +643,16 @@ impl WincAdeShell {
                 progress.error = res.err().unwrap_or_default();
                 let msg = match save(&progress) {
                     Err(e) => e,
-                    Ok(()) if progress.error.is_empty() => "交付完成".into(),
-                    _ => format!("交付失败 {}", progress.error),
+                    Ok(()) if progress.error.is_empty() => t!("ade-delivery-done").to_owned(),
+                    _ => t!("ade-delivery-failed", err = progress.error.as_str()),
                 };
                 let _ = tx.send((ledger, msg));
                 wake.wake();
             });
         } else {
-            ctx.actions.notices.push("交付忙或项目未登记".into())
+            ctx.actions
+                .notices
+                .push(t!("ade-delivery-busy-or-unregistered").to_owned())
         }
         ctx.actions.request_redraw = true;
     }
