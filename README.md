@@ -5,7 +5,8 @@
 <h1 align="center">Krabo</h1>
 
 <p align="center">
-  One person, an AI engineering team. A lightweight native AI development workbench and code editor built on <a href="https://github.com/DEEIX-AI/Winc">DEEIX-AI/Winc</a>.
+  One person, an AI engineering team.<br/>
+  Krabo is an open-source native desktop workbench. Give Bots separate Git worktrees to code in parallel, then inspect diffs, reviews and approval requests in one window.
 </p>
 
 <p align="center">
@@ -15,11 +16,8 @@
 <p align="center">
   <a href="https://krabo.dev"><img alt="Website" src="https://img.shields.io/badge/Website-krabo.dev-FD5541" /></a>
   <a href="https://github.com/iwho/krabo/releases/tag/ade-v0.6.1"><img alt="Release" src="https://img.shields.io/badge/Release-ade--v0.6.1-blue" /></a>
-  <a href="https://github.com/iwho/krabo/tree/main"><img alt="Branch" src="https://img.shields.io/badge/Branch-main-2ea44f" /></a>
   <a href="https://github.com/DEEIX-AI/Winc"><img alt="Upstream" src="https://img.shields.io/badge/Upstream-DEEIX--AI%2FWinc-black" /></a>
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue" /></a>
-  <a href="https://github.com/DEEIX-AI/cpui"><img alt="Built with CPUI" src="https://img.shields.io/badge/Built%20with-CPUI-6e40c9" /></a>
-  <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-b7410e" />
   <img alt="Platforms" src="https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows-555" />
 </p>
 
@@ -31,57 +29,23 @@
   <a href="https://github.com/DEEIX-AI/Winc">Upstream Winc</a>
 </p>
 
-## Credits & Background
+<p align="center">
+  <a href="./assets/workbench.webp"><img src="./assets/workbench.webp" width="100%" alt="Krabo workbench showing an approved search feature dispatched to a separate worktree, with progress on the right." /></a>
+</p>
 
-First and foremost, deep appreciation goes to **[DEEIX-AI/Winc](https://github.com/DEEIX-AI/Winc)** (`GPL-3.0-or-later`, Copyright 2026 Chenyme and DEEIX AI) and **[CPUI](https://github.com/DEEIX-AI/cpui)** (`cpui-render`). Built with Rust and its own CPU renderer, Winc delivers ~0.1s cold start, ~35 MB RAM with a 100 MB file open, and instant responsiveness on every scroll, jump, and diff.
+## Quick start
 
-### Branch Model & Relationship with Upstream
+1. **Choose a build** — Match the download to your OS and CPU. Before upgrading, quit the old version and back up your settings.
+2. **Connect an agent** — For example, install the Codex CLI, run codex login, check that codex is on your PATH and select Codex in Krabo.
+3. **Create your first Bot** — Open a sample repository, create a reviewer Bot and set its working directory. Ask “Find the test entry points. List file paths and commands without changing files.”
 
-Upstream `DEEIX-AI/Winc` focuses on remaining a pure, ultra-lightweight editor without an integrated Agent sidebar. Krabo respects that direction and builds a native multi-Bot AI development workbench on top of Winc's fast core:
+[Download](https://github.com/iwho/krabo/releases/tag/ade-v0.6.1) · [Other agents](#prepare-local-agent-clis)
 
-- **`main`** is Krabo's daily mainline (feature, fix, release, and reviewed upstream sync branches merge into `main`; Bot dispatches pass `--base main`);
-- **`winc-ade`** preserves historical commits and is no longer the daily mainline;
-- **`dev`** stays compatible with upstream mirroring and CI rules;
-- **`upstream/*`** tracks reviewed syncs from `DEEIX-AI/Winc` before merging into `main` (currently synced through upstream `v0.4.408`).
+## Example · Add project search to the editor
 
-See [Krabo Branch, CI & Collaboration Workflow](docs/architecture/krabo-workflow.md) and [Upstream Sync Guard](docs/architecture/upstream-sync.md) for details.
-
-### Vision: One Person, an AI Engineering Team
-
-Software engineering is shifting toward an **AI-first, human-in-the-loop** model:
-
-- **AI writes most of the code**: Day-to-day implementation increasingly happens through dialogue and parallel coding agents;
-- **Humans read, verify, and steer**: Developers still need fast, clear tools to inspect multi-file changes, review diffs, approve risky actions, and guide specialized agents.
-
-Existing tools leave an awkward gap between terminal CLI agents (strong at coding, cumbersome for multi-file review and diff navigation) and heavy Electron/WebView AI IDEs (gigabytes of RAM and slow startup). **Krabo bridges this gap** with a native Rust + `cpui-render` desktop workbench combining persistent Bots, isolated Git worktrees, and Winc's lightweight code reader and diff reviewer.
-
-## What Krabo Includes
-
-Krabo (`krabo`, built from crate `winc-ade`) builds directly on Winc's editor engine (`winc`):
-
-- **Floating-Island Desktop Workbench**: Native Rust + `cpui-render` shell with left navigation (`nav`), central Agent workspace (`main`), right `review` / `tools` / `bot` / `terminal` split panes, and a bottom status bar with proxy status indicator and settings — zero Electron or WebView bloat.
-- **Bot-First Architecture (Bot Home & Pure-Rust Memory)**: Each Bot owns an isolated control directory (`<krabo_state_dir>/bots/<id>/`) containing managed files (`bot.json`, `AGENTS.md`, `CLAUDE.md` pointing to `@AGENTS.md`, and `.agents/skills` / `.claude/skills` links to `skills/`) plus user/Bot-owned assets (`SOUL.md`, `MEMORY.md`, `memory/<topic>.md`). External project directories (`workspace_dir`) remain strictly isolated so managed files never pollute Git repositories. A pure-Rust built-in memory engine handles secret filtering, deduplication, keyword/CJK-bigram recall, and token-budget truncation.
-- **Bot Coordination & Delivery**:
-  - Isolated Git worktree task dispatch (`dispatch`, with `status`, `cancel`, `retry`), task handoffs (`item`), Bot management (`bot`), and scheduled runs (`schedule`);
-  - Delivery overview action cards/buttons, unified Inbox notifications, lightweight implementation confirmation popup in Bot chat, and inline `@bot` mentions in workspace chats;
-  - Context-isolated right sidebar (Bot vs worktree views) and optional right-sidebar native terminal.
-- **Native Multi-Backend Agent Integration**:
-  - Native **Codex** (`codex app-server`);
-  - **ACP v1 (Agent Client Protocol)** for **Claude** (`claude-agent-acp`), **Antigravity** (`agy acp`), and **OpenCode** (`opencode acp`), with pooled backend reuse across worktrees;
-  - Multi-session tabs, instant draft tabs, non-blocking tab prewarm, granular approval cards, per-turn Revert checkpoints, streaming Markdown with syntax highlighting, clickable file links jumping straight to editor lines or native hunk-level / side-by-side word-level **Git Diff**, and **Plan / Review / Compact** workflows.
-- **Krabo Brand Isolation**: Uses the Krabo `01` icon (`xtask/assets/krabo/icon.svg` on macOS, `xtask/assets/krabo/krabo.ico` on Windows) across the welcome shell, About page (with upstream-only Community/Discord/Sponsor links hidden), macOS `Krabo.app` bundle, menus, and `krabo --version` output while preserving upstream Winc attribution.
-
-> Architecture & setup docs:
-> [Krabo Workflow](docs/architecture/krabo-workflow.md) ·
-> [Upstream Sync](docs/architecture/upstream-sync.md) ·
-> [Bot Home & Built-in Memory](docs/architecture/bot-home.md) ·
-> [Bot Coordination](docs/architecture/bot-coordination.md) ·
-> [ADE Runtime](docs/architecture/ade-runtime.md) ·
-> [ADE UI](docs/architecture/ade-ui.md) ·
-> [ADE Right Terminal](docs/architecture/ade-right-terminal.md) ·
-> [Agent Runtime](docs/architecture/agent-runtime.md) ·
-> [Winc Agent Setup](crates/winc-agent/README.md) ·
-> [Comparison vs Zed & Other Tools](crates/winc-agent/COMPARISON.md).
+1. **Plan** — Add project search. The architect defines a result as a file, line number and matching text.
+2. **Build in parallel** — One Bot searches files in worktree A. Another builds the result list and click-to-open navigation in worktree B.
+3. **Review and decide** — A reviewer checks ignore rules. A tester tries empty results and Chinese text. Inspect the diff and test report before deciding whether to merge.
 
 ## Download, Entries & Important Notices
 
@@ -134,6 +98,41 @@ shasum -a 256 Krabo-v0.6.1-macos-arm64.dmg
 > - **No in-app auto-update**: Krabo builds intentionally omit `WINC_UPDATE_CHANNELS`, `WINC_UPDATE_PUBLIC_KEY`, and macOS `Sparkle.framework` / `WincUpdateFeeds`, so official `winc.si` releases never overwrite your build. Upgrades are manual via GitHub Releases.
 > - **Not notarized**: The official `Krabo-v0.6.1-macos-arm64.dmg` and local macOS builds are ad-hoc signed without Apple Developer ID notarization (and the DMG does not include the SSH remote server). Downloaded macOS copies may require manually allowing launch in system security settings on first open. Always check `SHA256SUMS` on the release page.
 
+## What Krabo Includes
+
+Krabo (`krabo`, built from crate `winc-ade`) builds directly on Winc's editor engine (`winc`):
+
+- **Floating-Island Desktop Workbench**: Native Rust + `cpui-render` shell with left navigation (`nav`), central Agent workspace (`main`), right `review` / `tools` / `bot` / `terminal` split panes, and a bottom status bar with proxy status indicator and settings — zero Electron or WebView bloat.
+- **Bot-First Architecture (Bot Home & Pure-Rust Memory)**: Each Bot owns an isolated control directory (`<krabo_state_dir>/bots/<id>/`) containing managed files (`bot.json`, `AGENTS.md`, `CLAUDE.md` pointing to `@AGENTS.md`, and `.agents/skills` / `.claude/skills` links to `skills/`) plus user/Bot-owned assets (`SOUL.md`, `MEMORY.md`, `memory/<topic>.md`). External project directories (`workspace_dir`) remain strictly isolated so managed files never pollute Git repositories. A pure-Rust built-in memory engine handles secret filtering, deduplication, keyword/CJK-bigram recall, and token-budget truncation.
+- **Bot Coordination & Delivery**:
+  - Isolated Git worktree task dispatch (`dispatch`, with `status`, `cancel`, `retry`), task handoffs (`item`), Bot management (`bot`), and scheduled runs (`schedule`);
+  - Delivery overview action cards/buttons, unified Inbox notifications, lightweight implementation confirmation popup in Bot chat, and inline `@bot` mentions in workspace chats;
+  - Context-isolated right sidebar (Bot vs worktree views) and optional right-sidebar native terminal.
+- **Native Multi-Backend Agent Integration**:
+  - Native **Codex** (`codex app-server`);
+  - **ACP v1 (Agent Client Protocol)** for **Claude** (`claude-agent-acp`), **Antigravity** (`agy acp`), and **OpenCode** (`opencode acp`), with pooled backend reuse across worktrees;
+  - Multi-session tabs, instant draft tabs, non-blocking tab prewarm, granular approval cards, per-turn Revert checkpoints, streaming Markdown with syntax highlighting, clickable file links jumping straight to editor lines or native hunk-level / side-by-side word-level **Git Diff**, and **Plan / Review / Compact** workflows.
+- **Krabo Brand Isolation**: Uses the Krabo `01` icon (`xtask/assets/krabo/icon.svg` on macOS, `xtask/assets/krabo/krabo.ico` on Windows) across the welcome shell, About page (with upstream-only Community/Discord/Sponsor links hidden), macOS `Krabo.app` bundle, menus, and `krabo --version` output while preserving upstream Winc attribution.
+
+> Architecture & setup docs:
+> [Krabo Workflow](docs/architecture/krabo-workflow.md) ·
+> [Upstream Sync](docs/architecture/upstream-sync.md) ·
+> [Bot Home & Built-in Memory](docs/architecture/bot-home.md) ·
+> [Bot Coordination](docs/architecture/bot-coordination.md) ·
+> [ADE Runtime](docs/architecture/ade-runtime.md) ·
+> [ADE UI](docs/architecture/ade-ui.md) ·
+> [ADE Right Terminal](docs/architecture/ade-right-terminal.md) ·
+> [Agent Runtime](docs/architecture/agent-runtime.md) ·
+> [Winc Agent Setup](crates/winc-agent/README.md) ·
+> [Comparison vs Zed & Other Tools](crates/winc-agent/COMPARISON.md).
+
+## FAQ
+
+1. **Which agents work here? What about cost?** — Connect Codex, Claude, Antigravity or OpenCode. Your provider determines sign-in requirements, quotas and charges.
+2. **Where does my data go?** — Code lives in your workspace. Each local Bot Home stores instructions and memory. Agents may send context to model providers. Check provider settings and project permissions first.
+3. **How do I control changes?** — Limit the working directory and agent permissions. Check diffs and tests before merging. Worktrees separate edits but do not enforce permissions.
+4. **How do I upgrade?** — Quit the old version and back up data and settings. Check the download checksums and signing notes. Run only one version at a time.
+
 ## Upgrade & Rollback Guide
 
 Standard installs now store Krabo state in a sibling `krabo/` directory (separate from classic Winc's `winc/` state directory), while keeping `config.json` in the existing platform config directory:
@@ -162,6 +161,21 @@ Existing destination files/directories are never overwritten, and legacy `winc/a
 > 3. **Let migration run**: Replace the app bundle or binaries and launch the new `krabo`. Legacy `winc/ade-*` data is copied automatically on first launch — do not delete it before verifying.
 > 4. **Never run two instances concurrently**: Do not run old `winc-ade` and new `krabo` (or multiple versions) simultaneously, to avoid conflicting state writes and IPC discovery files.
 > 5. **Rollbackable**: Keep the previous version's app/binaries and your backup. Because migration never deletes or modifies legacy `winc/ade-*` data, to roll back simply quit `krabo`, restore the previous binaries, and launch the previous version. Note that changes made after upgrading are written to `krabo/` (or the new filenames and `bots/` inside portable `data\`) and are not written back to legacy `ade-*` files; restore from your backup only if you need an earlier snapshot.
+
+## Credits & Background
+
+First and foremost, deep appreciation goes to **[DEEIX-AI/Winc](https://github.com/DEEIX-AI/Winc)** (`GPL-3.0-or-later`, Copyright 2026 Chenyme and DEEIX AI) and **[CPUI](https://github.com/DEEIX-AI/cpui)** (`cpui-render`). Built with Rust and its own CPU renderer, Winc delivers ~0.1s cold start, ~35 MB RAM with a 100 MB file open, and instant responsiveness on every scroll, jump, and diff.
+
+### Branch Model & Relationship with Upstream
+
+Upstream `DEEIX-AI/Winc` focuses on remaining a pure, ultra-lightweight editor without an integrated Agent sidebar. Krabo respects that direction and builds a native multi-Bot AI development workbench on top of Winc's fast core:
+
+- **`main`** is Krabo's daily mainline (feature, fix, release, and reviewed upstream sync branches merge into `main`; Bot dispatches pass `--base main`);
+- **`winc-ade`** preserves historical commits and is no longer the daily mainline;
+- **`dev`** stays compatible with upstream mirroring and CI rules;
+- **`upstream/*`** tracks reviewed syncs from `DEEIX-AI/Winc` before merging into `main` (currently synced through upstream `v0.4.408`).
+
+See [Krabo Branch, CI & Collaboration Workflow](docs/architecture/krabo-workflow.md) and [Upstream Sync Guard](docs/architecture/upstream-sync.md) for details.
 
 ## Build from Source
 
