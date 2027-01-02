@@ -1,0 +1,21 @@
+README.md
+  s_7818b0ba985410::t_98a3e4eb43cc4b 8-9,32-34,36,38-40,42,44,46-48,101-135,165-179
+README.zh-CN.md
+  s_7818b0ba985410::t_0a7e67d9b5ce89 8-9,32-34,36,38-40,42,44,46-48,101-135,165-179
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "df7bfd0f869e9f601dac907d323382910645699c",
+  "prompts": {},
+  "sessions": {
+    "s_7818b0ba985410": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2d224-ae12-7ea3-8660-102be2c6a200",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
