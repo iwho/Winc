@@ -1,0 +1,23 @@
+README.md
+  s_7818b0ba985410::t_d6160d6843858b 18,26,42,55,57,59-63,65,73-74,91,99,260,264
+README.zh-CN.md
+  s_7818b0ba985410::t_8870bc2d52de9d 18,26,42,55,57,59-63,65,73-74,91,99,260,264
+VERSION
+  s_7818b0ba985410::t_2e46cf34270f22 1
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "9ba9e9c25bf0ee98c438fa4f79d5fb95385d34b1",
+  "prompts": {},
+  "sessions": {
+    "s_7818b0ba985410": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2d224-ae12-7ea3-8660-102be2c6a200",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
