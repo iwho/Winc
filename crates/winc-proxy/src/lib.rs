@@ -233,7 +233,6 @@ struct Manager {
     settings: Settings,
     tunnel: Option<SshTunnel>,
     bridge: Option<Bridge>,
-    bridge_upstream: Option<Upstream>,
     listener: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -243,7 +242,6 @@ impl Manager {
             settings: Settings::default(),
             tunnel: None,
             bridge: None,
-            bridge_upstream: None,
             listener: Arc::new(|| {}),
         }
     }
@@ -316,37 +314,35 @@ impl Manager {
         if let Some(mut bridge) = self.bridge.take() {
             bridge.stop();
         }
-        self.bridge_upstream = None;
     }
 
     /// 按当前有效 SOCKS5 上游按需启动/热更新/停止本地 HTTP 桥接。
     fn ensure_bridge(&mut self, upstream: Option<Upstream>) -> Result<Option<u16>, String> {
-        let Some(upstream) = upstream else {
+        // Existing CLI processes retain their HTTP_PROXY across SSH restarts.
+        let route = if !self.settings.socks_to_http {
+            None
+        } else if self.settings.ssh_enabled {
+            self.tunnel
+                .as_ref()
+                .filter(|_| upstream.is_some() || self.bridge.is_some())
+                .map(|t| bridge::Route::Managed(Arc::clone(&t.shared)))
+        } else {
+            upstream.map(bridge::Route::Fixed)
+        };
+        let Some(route) = route else {
             if let Some(mut bridge) = self.bridge.take() {
                 bridge.stop();
             }
-            self.bridge_upstream = None;
             return Ok(None);
         };
-        if !self.settings.socks_to_http {
-            if let Some(mut bridge) = self.bridge.take() {
-                bridge.stop();
-            }
-            self.bridge_upstream = None;
-            return Ok(None);
-        }
         if let Some(bridge) = &self.bridge {
-            if self.bridge_upstream.as_ref() != Some(&upstream) {
-                bridge.update(upstream.clone());
-                self.bridge_upstream = Some(upstream);
-            }
+            bridge.update(route);
             return Ok(Some(bridge.port()));
         }
-        let bridge = Bridge::start(upstream.clone())
+        let bridge = Bridge::start(route)
             .map_err(|err| format!("failed to start SOCKS5-to-HTTP bridge: {err}"))?;
         let port = bridge.port();
         self.bridge = Some(bridge);
-        self.bridge_upstream = Some(upstream);
         Ok(Some(port))
     }
 
@@ -388,9 +384,9 @@ impl Manager {
                 socks_port: port,
                 http_port: self.bridge.as_ref().map(Bridge::port),
             },
-            SshState::Reconnecting {
-                attempt, error, ..
-            } => TunnelStatus::Reconnecting { attempt, error },
+            SshState::Reconnecting { attempt, error, .. } => {
+                TunnelStatus::Reconnecting { attempt, error }
+            }
             SshState::Failed { error } => TunnelStatus::Failed { error },
         }
     }
@@ -542,6 +538,17 @@ pub fn configure(config: &Config) {
 /// 注册代理状态变更回调（在后台线程调用，请仅发轻量唤醒事件）。
 pub fn set_status_listener(listener: impl Fn() + Send + Sync + 'static) {
     with_manager(|m| m.listener = Arc::new(listener));
+}
+
+/// Read the agent tunnel state without starting a bridge or changing proxy policy.
+pub fn agent_tunnel_status() -> TunnelStatus {
+    with_manager(|m| {
+        if m.settings.scope_enabled(Scope::Agent) {
+            m.tunnel_status()
+        } else {
+            TunnelStatus::Disabled
+        }
+    })
 }
 
 /// 返回当前代理与隧道的状态快照（凭据已脱敏）。

@@ -62,7 +62,8 @@ pub(super) enum SshState {
     },
 }
 
-struct Shared {
+pub(super) struct Shared {
+    changed: Condvar,
     state: Mutex<SshState>,
     stopped: AtomicBool,
     wake_mu: Mutex<bool>,
@@ -70,10 +71,30 @@ struct Shared {
 }
 
 impl Shared {
+    // Only the per-connection worker waits. Never block the listener or UI.
+    pub(super) fn ready_port(&self) -> Option<u16> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, Duration::from_secs(2), |s| {
+                !self.stopped.load(Ordering::Acquire)
+                    && matches!(
+                        s,
+                        SshState::Connecting { .. } | SshState::Reconnecting { .. }
+                    )
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        match *state {
+            SshState::Ready { port } if !self.stopped.load(Ordering::Acquire) => Some(port),
+            _ => None,
+        }
+    }
+
     fn set_state(&self, next: SshState, notify: &(dyn Fn() + Send + Sync)) {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if *guard != next {
             *guard = next;
+            self.changed.notify_all();
             drop(guard);
             notify();
         }
@@ -108,13 +129,14 @@ impl Shared {
 
 /// 一个正在托管的 SSH 动态隧道实例。
 pub(super) struct SshTunnel {
-    shared: Arc<Shared>,
+    pub(super) shared: Arc<Shared>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
 impl SshTunnel {
     pub(super) fn start(spec: SshSpec, notify: Arc<dyn Fn() + Send + Sync>) -> Self {
         let shared = Arc::new(Shared {
+            changed: Condvar::new(),
             state: Mutex::new(SshState::Stopped),
             stopped: AtomicBool::new(false),
             wake_mu: Mutex::new(false),
@@ -139,6 +161,7 @@ impl SshTunnel {
 
     pub(super) fn stop(&mut self) {
         self.shared.signal_stop();
+        self.shared.changed.notify_all();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -536,5 +559,25 @@ fn terminate(child: &mut Child) {
     {
         let _ = child.kill();
         let _ = child.wait();
+    }
+}
+
+#[cfg(test)]
+impl SshTunnel {
+    pub(super) fn simulated(port: u16) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                changed: Condvar::new(),
+                state: Mutex::new(SshState::Ready { port }),
+                stopped: AtomicBool::new(false),
+                wake_mu: Mutex::new(false),
+                wake_cv: Condvar::new(),
+            }),
+            worker: None,
+        }
+    }
+
+    pub(super) fn simulate(&self, state: SshState) {
+        self.shared.set_state(state, &|| {});
     }
 }

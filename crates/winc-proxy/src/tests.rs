@@ -326,3 +326,61 @@ fn ssh_tunnel_reports_permanent_auth_failure_without_looping() {
     }
     assert!(notified.load(Ordering::SeqCst) >= 1);
 }
+
+#[test]
+fn managed_bridge_survives_twenty_reconnects_without_ui_polling() {
+    let target = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let counts = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+    let servers = counts.each_ref().map(|count| {
+        spawn_mock_socks5(
+            None,
+            target.local_addr().unwrap(),
+            count.clone(),
+            stop.clone(),
+        )
+    });
+    let mut m = Manager::new();
+    m.settings.ssh_enabled = true;
+    m.settings.socks_to_http = true;
+    m.settings.ssh_host = Some("test".into());
+    m.tunnel = Some(SshTunnel::simulated(servers[0].0));
+    let port = m.status().bridge_port.unwrap();
+    let request = || {
+        let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        c.write_all(b"CONNECT test.invalid:443 HTTP/1.1\r\nHost: test.invalid\r\n\r\n")
+            .unwrap();
+        c
+    };
+    let mut response = [0u8; 12];
+    for i in 1..=20 {
+        m.tunnel.as_ref().unwrap().simulate(SshState::Reconnecting {
+            port: servers[(i - 1) % 2].0,
+            attempt: 1,
+            error: "test".into(),
+        });
+        assert_eq!(m.status().bridge_port, Some(port));
+        assert!(matches!(m.policy(None), ProxyPolicy::Unavailable(_)));
+        if i == 1 {
+            request().read_exact(&mut response).unwrap();
+            assert_eq!(&response, b"HTTP/1.1 503");
+        }
+        let mut c = request();
+        m.tunnel.as_ref().unwrap().simulate(SshState::Ready {
+            port: servers[i % 2].0,
+        });
+        c.read_exact(&mut response).unwrap();
+        assert_eq!(&response, b"HTTP/1.1 200");
+        drop(target.accept().unwrap());
+        assert_eq!(counts[i % 2].load(Ordering::SeqCst), i.div_ceil(2));
+    }
+    m.disconnect_ssh();
+    assert!(m.status().bridge_port.is_none());
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    stop.store(true, Ordering::Relaxed);
+    for (port, handle) in servers {
+        let _ = TcpStream::connect(("127.0.0.1", port));
+        handle.join().unwrap();
+    }
+}

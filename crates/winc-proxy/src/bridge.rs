@@ -59,20 +59,32 @@ impl Upstream {
     }
 }
 
+#[derive(Clone)]
+pub(super) enum Route {
+    Fixed(Upstream),
+    Managed(Arc<super::ssh::Shared>),
+}
+
+impl From<Upstream> for Route {
+    fn from(value: Upstream) -> Self {
+        Self::Fixed(value)
+    }
+}
+
 /// 运行在 `127.0.0.1` 上的 SOCKS5 → HTTP 桥接服务。
 pub(super) struct Bridge {
     port: u16,
-    upstream: Arc<RwLock<Upstream>>,
+    upstream: Arc<RwLock<Route>>,
     stopped: Arc<AtomicBool>,
     accept: Option<thread::JoinHandle<()>>,
 }
 
 impl Bridge {
     /// 绑定本机空闲回环端口并启动接收线程。
-    pub(super) fn start(upstream: Upstream) -> io::Result<Self> {
+    pub(super) fn start(upstream: impl Into<Route>) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
-        let upstream = Arc::new(RwLock::new(upstream));
+        let upstream = Arc::new(RwLock::new(upstream.into()));
         let stopped = Arc::new(AtomicBool::new(false));
         let accept_upstream = Arc::clone(&upstream);
         let accept_stopped = Arc::clone(&stopped);
@@ -118,9 +130,9 @@ impl Bridge {
     }
 
     /// 热更新上游 SOCKS5 目标，保持本地 HTTP 监听端口不变。
-    pub(super) fn update(&self, upstream: Upstream) {
+    pub(super) fn update(&self, upstream: impl Into<Route>) {
         if let Ok(mut guard) = self.upstream.write() {
-            *guard = upstream;
+            *guard = upstream.into();
         }
     }
 
@@ -157,7 +169,7 @@ pub(super) fn socks5_probe(port: u16, timeout: Duration) -> bool {
     stream.read_exact(&mut reply).is_ok() && reply == [0x05, 0x00]
 }
 
-fn handle_client(mut client: TcpStream, upstream: &Upstream) -> io::Result<()> {
+fn handle_client(mut client: TcpStream, route: &Route) -> io::Result<()> {
     let _ = client.set_read_timeout(Some(IO_TIMEOUT));
     let _ = client.set_write_timeout(Some(IO_TIMEOUT));
     let (head_bytes, leftover) = match read_http_head(&mut client) {
@@ -168,6 +180,22 @@ fn handle_client(mut client: TcpStream, upstream: &Upstream) -> io::Result<()> {
             return Ok(());
         }
         Err(_) => return Ok(()),
+    };
+    let local;
+    let upstream = match route {
+        Route::Fixed(upstream) => upstream,
+        Route::Managed(state) => {
+            let Some(port) = state.ready_port() else {
+                write_error(
+                    &mut client,
+                    "503 Service Unavailable",
+                    "SSH proxy unavailable",
+                );
+                return Ok(());
+            };
+            local = Upstream::local_socks(port);
+            &local
+        }
     };
     let Ok(head) = std::str::from_utf8(&head_bytes) else {
         write_error(&mut client, "400 Bad Request", "Non-UTF-8 request header");
