@@ -354,6 +354,7 @@ pub(crate) struct Transcript {
     pub(crate) follow_layout: Option<(f32, f32)>,
     pub(crate) follow_last_tick: Option<Instant>,
     pub(crate) follow_smooth: bool,
+    pub(crate) follow_forward_only: bool,
     pub(crate) follow_animating: bool,
     pub(crate) follow_stepping: bool,
     pub(crate) follow_step_wait_since: Option<Instant>,
@@ -395,6 +396,7 @@ impl Default for Transcript {
             follow_layout: None,
             follow_last_tick: None,
             follow_smooth: false,
+            follow_forward_only: false,
             follow_animating: false,
             follow_stepping: false,
             follow_step_wait_since: None,
@@ -662,6 +664,7 @@ impl Transcript {
         self.follow_pos = None;
         self.follow_last_tick = None;
         self.follow_smooth = false;
+        self.follow_forward_only = false;
         self.follow_animating = false;
         self.follow_stepping = false;
         self.follow_step_wait_since = None;
@@ -685,9 +688,11 @@ impl Transcript {
             self.anchor = None;
             self.follow_pos = Some(pos);
             self.follow_smooth = true;
+            self.follow_forward_only = true;
         } else {
             self.follow_pos = None;
             self.follow_smooth = false;
+            self.follow_forward_only = false;
         }
     }
 
@@ -1217,6 +1222,7 @@ impl Transcript {
             }
             if self.anchor.is_none() && self.follow_pos.is_some() {
                 self.follow_smooth = true;
+                self.follow_forward_only = true;
             }
             self.clear_reading_mode();
         }
@@ -1359,9 +1365,12 @@ impl Transcript {
             offset -= self.cards[row].display_height();
             row += 1;
         }
-        if (bottom == 0 && bottom_offset == 0.0)
-            || pixels > 0.0 && (row > bottom || (row == bottom && offset >= bottom_offset - 1.0))
-        {
+        let past_bottom =
+            pixels > 0.0 && (row > bottom || (row == bottom && offset >= bottom_offset - 1.0));
+        if self.follow_forward_only && past_bottom && !(bottom == 0 && bottom_offset == 0.0) {
+            return;
+        }
+        if (bottom == 0 && bottom_offset == 0.0) || past_bottom {
             self.follow();
         } else {
             self.clear_reading_mode();

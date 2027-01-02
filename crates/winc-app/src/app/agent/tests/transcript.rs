@@ -3817,3 +3817,262 @@ fn continuing_conversation_from_reading_mode_scrolls_forward_without_snapping() 
         "should not jump instantly to the bottom ({after_pos:?} vs {bottom:?})"
     );
 }
+
+#[test]
+fn short_reading_mode_follow_up_stays_pinned_until_content_overflows() {
+    let (mut app, turn0) = test_panel(0);
+    app.config.ui_animations = Some(true);
+    let session = turn0.session.clone();
+    // Seed tall earlier history so real bottom sits well above turn1's leader.
+    app.agent.as_mut().unwrap().event(Event::Item(
+        turn0,
+        Item {
+            id: "old".into(),
+            kind: ItemKind::Message,
+            text: "\n\nEarlier history paragraph.".repeat(40),
+            output: String::new(),
+            status: "completed".into(),
+            files: Vec::new(),
+            file_stats: Vec::new(),
+            cwd: None,
+            exit_code: None,
+            duration_ms: None,
+        },
+        true,
+    ));
+    let turn1 = TurnKey {
+        session: session.clone(),
+        turn: "t1".into(),
+    };
+    app.agent.as_mut().unwrap().event(Event::Item(
+        turn1.clone(),
+        Item {
+            id: "u1".into(),
+            kind: ItemKind::User,
+            text: "First question".into(),
+            output: String::new(),
+            status: "completed".into(),
+            files: Vec::new(),
+            file_stats: Vec::new(),
+            cwd: None,
+            exit_code: None,
+            duration_ms: None,
+        },
+        true,
+    ));
+    app.agent.as_mut().unwrap().event(Event::Delta(
+        turn1.clone(),
+        "tool1".into(),
+        DeltaKind::Output,
+        "tool output".into(),
+    ));
+    paint(&mut app);
+    app.agent.as_mut().unwrap().event(Event::Delta(
+        turn1.clone(),
+        "final1".into(),
+        DeltaKind::Message,
+        "Short final answer.".into(),
+    ));
+    app.agent
+        .as_mut()
+        .unwrap()
+        .event(Event::TurnEnded(turn1, TurnStatus::Completed));
+    paint(&mut app);
+    {
+        let chat = app.agent.as_mut().unwrap().transcript().unwrap();
+        let leader = chat.reading_anchor.as_ref().unwrap().1 - chat.first;
+        chat.cards[leader].process_collapse = Some(super::super::animation::Clock::frozen(
+            PROCESS_COLLAPSE,
+            PROCESS_COLLAPSE,
+        ));
+    }
+    paint(&mut app);
+    let reading_pos = {
+        let chat = app.agent.as_mut().unwrap().transcript().unwrap();
+        assert!(chat.reading_anchor.is_some());
+        chat.follow_pos.unwrap()
+    };
+
+    // Simulate sending a follow-up while `running` is still None (before TurnStarted).
+    {
+        let panel = app.agent.as_mut().unwrap();
+        assert!(panel.current().unwrap().running.is_none());
+        let chat = panel.transcript().unwrap();
+        chat.continue_follow_on_send();
+        assert!(chat.follow_forward_only);
+        // Simulate a multi-line composer shrinking on submit (height changes, width stays same).
+        if let Some((w, h)) = chat.follow_layout {
+            chat.follow_layout = Some((w, (h - 24.0).max(1.0)));
+        }
+    }
+    paint(&mut app);
+    {
+        let chat = app.agent.as_mut().unwrap().transcript().unwrap();
+        assert_eq!(
+            chat.follow_pos,
+            Some(reading_pos),
+            "should stay pinned before TurnStarted instead of snapping back into history"
+        );
+        assert!(chat.follow_forward_only);
+    }
+
+    // Downward wheel scroll while trailing space is visible must not jump backwards.
+    {
+        let panel = app.agent.as_mut().unwrap();
+        let h = panel.viewport.h;
+        let chat = panel.transcript().unwrap();
+        chat.scroll(40.0, h);
+        assert!(chat.anchor.is_none());
+        assert!(chat.follow_forward_only);
+        assert_eq!(chat.follow_pos, Some(reading_pos));
+    }
+
+    // New turn arrives with a short user message + short reply and finishes while still short.
+    let turn2 = TurnKey {
+        session,
+        turn: "t2".into(),
+    };
+    app.agent
+        .as_mut()
+        .unwrap()
+        .event(Event::TurnStarted(None, turn2.clone()));
+    app.agent.as_mut().unwrap().event(Event::Item(
+        turn2.clone(),
+        Item {
+            id: "u2".into(),
+            kind: ItemKind::User,
+            text: "Short follow up".into(),
+            output: String::new(),
+            status: "completed".into(),
+            files: Vec::new(),
+            file_stats: Vec::new(),
+            cwd: None,
+            exit_code: None,
+            duration_ms: None,
+        },
+        true,
+    ));
+    app.agent.as_mut().unwrap().event(Event::Delta(
+        turn2.clone(),
+        "r2".into(),
+        DeltaKind::Message,
+        "Short reply.".into(),
+    ));
+    paint(&mut app);
+    assert_eq!(
+        app.agent.as_mut().unwrap().transcript().unwrap().follow_pos,
+        Some(reading_pos)
+    );
+    app.agent
+        .as_mut()
+        .unwrap()
+        .event(Event::TurnEnded(turn2.clone(), TurnStatus::Completed));
+    paint(&mut app);
+    {
+        let chat = app.agent.as_mut().unwrap().transcript().unwrap();
+        assert_eq!(
+            chat.follow_pos,
+            Some(reading_pos),
+            "ending a short follow-up turn should not rewind back to earlier history"
+        );
+        assert!(chat.follow_forward_only);
+    }
+
+    // Once new content overflows past the viewport, hold clears and smooth follow glides forward.
+    app.agent.as_mut().unwrap().event(Event::Delta(
+        turn2,
+        "r2".into(),
+        DeltaKind::Message,
+        "\n\nOverflow paragraph.".repeat(40),
+    ));
+    paint(&mut app);
+    {
+        let chat = app.agent.as_mut().unwrap().transcript().unwrap();
+        assert!(!chat.follow_forward_only);
+        assert!(chat.follow_animating);
+    }
+}
+
+#[test]
+fn short_reading_mode_follow_up_holds_without_animations_and_up_scroll_releases() {
+    let (mut app, turn0) = test_panel(0);
+    app.config.ui_animations = Some(false);
+    let session = turn0.session.clone();
+    app.agent.as_mut().unwrap().event(Event::Item(
+        turn0,
+        Item {
+            id: "old".into(),
+            kind: ItemKind::Message,
+            text: "\n\nEarlier history paragraph.".repeat(40),
+            output: String::new(),
+            status: "completed".into(),
+            files: Vec::new(),
+            file_stats: Vec::new(),
+            cwd: None,
+            exit_code: None,
+            duration_ms: None,
+        },
+        true,
+    ));
+    let turn1 = TurnKey {
+        session: session.clone(),
+        turn: "t1".into(),
+    };
+    app.agent.as_mut().unwrap().event(Event::Delta(
+        turn1.clone(),
+        "tool1".into(),
+        DeltaKind::Output,
+        "tool output".into(),
+    ));
+    app.agent.as_mut().unwrap().event(Event::Delta(
+        turn1.clone(),
+        "final1".into(),
+        DeltaKind::Message,
+        "Short final answer.".into(),
+    ));
+    app.agent
+        .as_mut()
+        .unwrap()
+        .event(Event::TurnEnded(turn1, TurnStatus::Completed));
+    paint(&mut app);
+    let reading_pos = {
+        let chat = app.agent.as_mut().unwrap().transcript().unwrap();
+        assert!(chat.reading_anchor.is_some());
+        chat.follow_pos.unwrap()
+    };
+
+    // Push a new short turn directly (covers Transcript::push exit path as well).
+    let turn2 = TurnKey {
+        session,
+        turn: "t2".into(),
+    };
+    app.agent.as_mut().unwrap().event(Event::Item(
+        turn2,
+        Item {
+            id: "u2".into(),
+            kind: ItemKind::User,
+            text: "Another short follow up".into(),
+            output: String::new(),
+            status: "completed".into(),
+            files: Vec::new(),
+            file_stats: Vec::new(),
+            cwd: None,
+            exit_code: None,
+            duration_ms: None,
+        },
+        true,
+    ));
+    paint(&mut app);
+    {
+        let panel = app.agent.as_mut().unwrap();
+        let h = panel.viewport.h;
+        let chat = panel.transcript().unwrap();
+        assert_eq!(chat.follow_pos, Some(reading_pos));
+        assert!(chat.follow_forward_only);
+
+        // Scrolling upward explicitly releases the hold and anchors at the scrolled position.
+        chat.scroll(-40.0, h);
+        assert!(chat.anchor.is_some());
+        assert!(!chat.follow_forward_only);
+    }
+}

@@ -70,6 +70,9 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
         let mut laid_min = chat.cards.len();
         let mut laid_max = 0usize;
         let same_layout = chat.follow_layout == Some((width, area.h));
+        let same_width = chat
+            .follow_layout
+            .is_some_and(|(w, _)| (w - width).abs() <= 0.5);
         let process_state = chat.active_turn_process_state();
         let mut reading_answer_fade: Option<(usize, f32)> = None;
         let active_turn_key = chat.cards.back().map(|card| card.turn.clone());
@@ -305,18 +308,21 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
                     crate::app::agent::ActiveTurnProcess::InProcess { .. }
                 );
             chat.follow_layout = Some((width, area.h));
-            let (first, offset) = if app.animations_on()
+            let prev_pos = chat.follow_pos.and_then(|(prev_ordinal, prev_offset)| {
+                let prev_first = prev_ordinal.checked_sub(chat.first)?;
+                (prev_first < chat.cards.len()).then_some((prev_first, prev_offset))
+            });
+            let allow_smooth = app.animations_on()
                 && !chat.process_animating
-                && same_layout
-                && (turn_running || chat.follow_smooth || chat.follow_animating)
-                && let Some((prev_ordinal, prev_offset)) = chat.follow_pos
-                && prev_ordinal >= chat.first
-                && prev_ordinal - chat.first < chat.cards.len()
+                && (same_layout || (chat.follow_forward_only && same_width))
+                && (turn_running || chat.follow_smooth || chat.follow_animating);
+            let hold_only = !allow_smooth && chat.follow_forward_only && same_width;
+            let (first, offset) = if allow_smooth && let Some((prev_first, prev_offset)) = prev_pos
             {
-                let prev_first = prev_ordinal - chat.first;
                 if target_first.saturating_sub(prev_first) > FOLLOW_MAX_CARDS_GAP {
                     chat.follow_animating = false;
                     chat.follow_smooth = false;
+                    chat.follow_forward_only = false;
                     chat.follow_stepping = false;
                     chat.follow_step_wait_since = None;
                     chat.follow_step_wait_lag = 0.0;
@@ -326,8 +332,11 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
                     let (target, held) = forward_only_follow(
                         (prev_first, prev_offset),
                         (target_first, target_offset),
-                        turn_running,
+                        turn_running || chat.follow_forward_only,
                     );
+                    if !held {
+                        chat.follow_forward_only = false;
+                    }
                     let (target_first, target_offset) = target;
                     if !held {
                         for index in prev_first..target_first {
@@ -417,9 +426,24 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
                         follow_advance(&chat.cards, (prev_first, prev_offset), step)
                     }
                 }
+            } else if hold_only && let Some((prev_first, prev_offset)) = prev_pos {
+                let (pos, held) = forward_only_follow(
+                    (prev_first, prev_offset.min(chat.cards[prev_first].display_height())),
+                    (target_first, target_offset),
+                    true,
+                );
+                chat.follow_animating = false;
+                chat.follow_smooth = held;
+                chat.follow_forward_only = held;
+                chat.follow_stepping = false;
+                chat.follow_step_wait_since = None;
+                chat.follow_step_wait_lag = 0.0;
+                chat.follow_last_tick = None;
+                pos
             } else {
                 chat.follow_animating = false;
                 chat.follow_smooth = false;
+                chat.follow_forward_only = false;
                 chat.follow_stepping = false;
                 chat.follow_step_wait_since = None;
                 chat.follow_step_wait_lag = 0.0;
@@ -694,7 +718,7 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
         let before = chat.height_prefix(first);
         let position = before + offset;
         let mut total = position + y - area.y + chat.height_suffix(next);
-        if chat.reading_anchor.is_some() {
+        if chat.reading_anchor.is_some() || chat.follow_forward_only {
             total = total.max(position + area.h);
         }
         if total > area.h {
