@@ -1,0 +1,14 @@
+crates/winc-ade-runtime/src/quota.rs
+  h_3731d806487ea6 177-179,236,389,1028-1051
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "fa295f4e748a77e2c10c57ea62ed3efd582d87e1",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
