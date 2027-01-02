@@ -1,0 +1,22 @@
+.github/workflows/ade-auto-release.yml
+  h_3731d806487ea6 1-64
+.github/workflows/ade-release.yml
+  h_3731d806487ea6 6-12,20-28,36,44-114,117,125-126,147,151,178,186-187,214,218,237,242-243,257,261,276-277,292-294,331
+.github/workflows/krabo-sync-site.yml
+  h_3731d806487ea6 1-45
+docs/architecture/krabo-workflow.md
+  h_3731d806487ea6 73-81
+scripts/bump-krabo-release.sh
+  h_3731d806487ea6 1-55
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "d1700a16449ada1562a8842c8be68b28908261fd",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
