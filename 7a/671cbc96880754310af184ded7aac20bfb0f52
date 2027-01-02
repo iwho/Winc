@@ -1,0 +1,90 @@
+Cargo.lock
+  h_3731d806487ea6 3814
+crates/winc-ade-app/Cargo.toml
+  h_3731d806487ea6 16
+crates/winc-ade-app/src/bootstrap.rs
+  h_3731d806487ea6 147
+crates/winc-ade-app/src/bot_data.rs
+  h_3731d806487ea6 223,234
+crates/winc-ade-app/src/draw/bot_overview.rs
+  h_3731d806487ea6 21,28-31,45-51,108,124,126,128,130,139,144-152,161,176,187,212,223,236-244,253,277-285,294,323,484-487,622-628,639,648-657,679,707,759-764,784,792,794,809,818,820,830,832,840,842,851,859,866,872,982,990-1004,1105,1111-1115
+crates/winc-ade-app/src/draw/bot_panel/items.rs
+  h_3731d806487ea6 28-30,52,61,84,99-102,111,113,214-217,321,323,352,374,403-408,436,485
+crates/winc-ade-app/src/draw/bot_panel/mod.rs
+  h_3731d806487ea6 255,300,328,370,381,396,434-438,459-461,464,469-473,476,480-481,508-511
+crates/winc-ade-app/src/draw/bot_panel/tabs.rs
+  h_3731d806487ea6 7-10,31,46,63,158,160,162,388,394,420,442-446,502,519-522,556,565,580,588-591,617-620,655-659
+crates/winc-ade-app/src/draw/cards.rs
+  h_3731d806487ea6 790,792
+crates/winc-ade-app/src/draw/mod.rs
+  h_3731d806487ea6 15,172-174,306,309
+crates/winc-ade-app/src/draw/modals.rs
+  h_3731d806487ea6 250,259,261,300-301,319,346,354-358,369,371,387-389,421,427,439,445,505,507,524,551,563,585,650,695,752,765,784-785,791-800,880,898-907,913-917,970,975,980,985,990,996,998,1039,1137,1212,1216-1220,1254,1305-1308,1333-1340
+crates/winc-ade-app/src/draw/nav/mod.rs
+  h_3731d806487ea6 144,211,464,491,742,747
+crates/winc-ade-app/src/draw/nav/projects.rs
+  h_3731d806487ea6 26-27,35,60,293-297,321,398-401,504,719,966-971,1180-1184,1186,1205-1209,1214-1223
+crates/winc-ade-app/src/draw/session.rs
+  h_3731d806487ea6 207,267-271,302,351,382,413,475-480,645-646,707-726,756
+crates/winc-ade-app/src/draw/tests.rs
+  h_3731d806487ea6 445,447
+crates/winc-ade-app/src/draw/types.rs
+  h_3731d806487ea6 40
+crates/winc-ade-app/src/draw/widgets.rs
+  h_3731d806487ea6 177,181,183,185,187
+crates/winc-ade-app/src/home_tree.rs
+  h_3731d806487ea6 28-31,49,55,154,169,177,187
+crates/winc-ade-app/src/lib.rs
+  h_3731d806487ea6 3,5-6,46
+crates/winc-ade-app/src/schedules.rs
+  h_3731d806487ea6 7-10,35-40
+crates/winc-ade-app/src/shell/bot_sync.rs
+  h_3731d806487ea6 15,17,19,46,52-64,66,131,140,152-158,161,164,171,173,180-182,185-190,194-200,219,228,237,268,282-302,357-360
+crates/winc-ade-app/src/shell/hit/bot_panel.rs
+  h_3731d806487ea6 118,132,136-138,147-149,155-156,166-170,172-175,181,185-187,197-199,201-204,330,338-340,397-400
+crates/winc-ade-app/src/shell/hit/mod.rs
+  h_3731d806487ea6 32
+crates/winc-ade-app/src/shell/hit/modals.rs
+  h_3731d806487ea6 68,78,143-147,149,297,305,307-309,315
+crates/winc-ade-app/src/shell/hit/nav.rs
+  h_3731d806487ea6 210,216
+crates/winc-ade-app/src/shell/hit/session.rs
+  h_3731d806487ea6 16,70
+crates/winc-ade-app/src/shell/host.rs
+  h_3731d806487ea6 248,511,779-794,796-805,807-809,811-812,814-820,822,824-828,830,832,834,836
+crates/winc-ade-app/src/shell/input.rs
+  h_3731d806487ea6 37
+crates/winc-ade-app/src/shell/mod.rs
+  h_3731d806487ea6 366,616
+crates/winc-ade-app/src/shell/runtime.rs
+  h_3731d806487ea6 56,191,195-199,211-212,277-281,501-503,507-511,528,544-548,570,574,582-583,586,599,604,606,617,623,630,635,646-647,653-655
+crates/winc-ade-app/src/worktrees.rs
+  h_3731d806487ea6 416-434,450-454
+crates/winc-ade-runtime/src/ipc.rs
+  h_3731d806487ea6 150,519,523-526,2654,2658-2661
+crates/winc-ade-runtime/src/lib.rs
+  h_3731d806487ea6 5-6,125
+crates/winc-ade-runtime/src/transport.rs
+  h_3731d806487ea6 1,3-4,29
+crates/winc-i18n/build.rs
+  h_3731d806487ea6 23
+crates/winc-i18n/locales/en-US/ade.ftl
+  h_3731d806487ea6 1-370
+crates/winc-i18n/locales/zh-CN/ade.ftl
+  h_3731d806487ea6 1-370
+crates/winc-proxy/src/bridge.rs
+  h_3731d806487ea6 109,113-116
+crates/winc-proxy/src/ssh.rs
+  h_3731d806487ea6 424,438-441
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "7a671cbc96880754310af184ded7aac20bfb0f52",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
