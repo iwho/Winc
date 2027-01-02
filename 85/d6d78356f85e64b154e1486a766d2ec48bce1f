@@ -1,0 +1,36 @@
+crates/winc-ade-app/src/bootstrap.rs
+  h_3731d806487ea6 1-230
+crates/winc-ade-app/src/bot_data.rs
+  h_3731d806487ea6 1-260
+crates/winc-ade-app/src/external_workspace.rs
+  h_3731d806487ea6 1-69
+crates/winc-ade-app/src/lib.rs
+  h_3731d806487ea6 17-37
+crates/winc-ade-app/src/tests/bot_data.rs
+  h_3731d806487ea6 1-696
+crates/winc-ade-app/src/tests/bot_sync.rs
+  h_3731d806487ea6 1-306
+crates/winc-ade-app/src/tests/delivery.rs
+  h_3731d806487ea6 1-518
+crates/winc-ade-app/src/tests/mod.rs
+  h_3731d806487ea6 1-226
+crates/winc-ade-app/src/tests/navigation.rs
+  h_3731d806487ea6 1-799
+crates/winc-ade-app/src/tests/shell_modes.rs
+  h_3731d806487ea6 1-1137
+crates/winc-ade-app/src/tests/tree_prefs.rs
+  h_3731d806487ea6 1-867
+crates/winc-ade-app/src/worktrees.rs
+  h_3731d806487ea6 1-475
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "85d6d78356f85e64b154e1486a766d2ec48bce1f",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
