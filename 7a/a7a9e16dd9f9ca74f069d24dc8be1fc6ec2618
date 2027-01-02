@@ -1,0 +1,14 @@
+crates/winc-ade-app/src/draw/nav/mod.rs
+  h_3731d806487ea6 370-376,380-388,390-398,402,415,417-418,423,429-437,442-447,451-459,466
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "7aa7a9e16dd9f9ca74f069d24dc8be1fc6ec2618",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
