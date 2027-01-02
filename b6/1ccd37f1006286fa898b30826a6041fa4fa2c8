@@ -1,0 +1,43 @@
+crates/winc-agent/README.md
+  s_7818b0ba985410::t_c5bdee758161f9 24-32
+crates/winc-i18n/locales/zh-Hant/agent.ftl
+  s_7818b0ba985410::t_883fa25de2f75e 58-71
+crates/winc-i18n/locales/en-US/agent.ftl
+  s_7818b0ba985410::t_883fa25de2f75e 64-77
+crates/winc-app/src/app/agent/panel.rs
+  s_7818b0ba985410::t_7bddb08efff570 2232-2240,2243-2248,2251-2261
+  s_7818b0ba985410::t_883fa25de2f75e 2230-2231,2241-2242,2249-2250,2262-2264,2289
+crates/winc-agent/src/codex.rs
+  s_7818b0ba985410::t_883fa25de2f75e 715-727
+crates/winc-i18n/locales/zh-CN/agent.ftl
+  s_7818b0ba985410::t_883fa25de2f75e 58-71
+crates/winc-app/src/app/input/context_menu/present.rs
+  s_7818b0ba985410::t_883fa25de2f75e 142-143,149-151
+  s_7818b0ba985410::t_7bddb08efff570 144-148
+crates/winc-agent/src/lib.rs
+  s_7818b0ba985410::t_7bddb08efff570 10
+crates/winc-app/src/app/agent/tests/provider.rs
+  s_7818b0ba985410::t_a8ebf3b750072d 3822-3828,3841,3846
+  s_7818b0ba985410::t_96c133e0ff9cf8 3847-3865
+  s_7818b0ba985410::t_7bddb08efff570 3829-3840,3842-3845
+crates/winc-app/src/app/agent.rs
+  s_7818b0ba985410::t_96c133e0ff9cf8 615-618,629-630
+  s_7818b0ba985410::t_883fa25de2f75e 597,624-628,631,638,640,642,646-647
+  s_7818b0ba985410::t_7bddb08efff570 598-614,619-623,632-637,639,641,643-645
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "b61ccd37f1006286fa898b30826a6041fa4fa2c8",
+  "prompts": {},
+  "sessions": {
+    "s_7818b0ba985410": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2d224-ae12-7ea3-8660-102be2c6a200",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
