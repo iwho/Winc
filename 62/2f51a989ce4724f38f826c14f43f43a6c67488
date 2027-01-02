@@ -1,0 +1,18 @@
+crates/winc-app/src/app/agent/tests/transcript.rs
+  h_3731d806487ea6 3820-4078
+crates/winc-app/src/app/agent/transcript.rs
+  h_3731d806487ea6 357,399,667,691,695,1225,1368-1373
+crates/winc-app/src/view/agent/transcript.rs
+  h_3731d806487ea6 73-75,311-315,317-320,325,335,337-339,429-442,446,721
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "622f51a989ce4724f38f826c14f43f43a6c67488",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
