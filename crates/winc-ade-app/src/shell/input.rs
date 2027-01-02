@@ -34,7 +34,7 @@ impl WincAdeShell {
         };
         let raw_name = draft.name.text().trim().to_owned();
         let name = if raw_name.is_empty() {
-            "小秘书".to_owned()
+            t!("ade-bot-default-name").to_owned()
         } else {
             raw_name
         };

@@ -115,7 +115,7 @@ impl WincAdeShell {
                             id,
                             expected_version,
                             verdict: Some(winc_ade_runtime::BotItemVerdict::Pass),
-                            note: format!("主人确认实施\n{}", i.note),
+                            note: format!("{}\n{}", t!("ade-delivery-confirm-note"), i.note),
                         },
                         ctx,
                     );
@@ -129,11 +129,13 @@ impl WincAdeShell {
             }
             HitTarget::DismissDelivery(id, v) => {
                 if self.delivery_rx.is_some() {
-                    ctx.actions.notices.push("正在执行其他交付任务，请稍候".into());
+                    ctx.actions.notices.push(t!("ade-delivery-busy").to_owned());
                     return;
                 }
                 let Some(path) = self.ledger_path.clone() else {
-                    ctx.actions.notices.push("未找到交付账本路径".into());
+                    ctx.actions
+                        .notices
+                        .push(t!("ade-delivery-ledger-missing").to_owned());
                     return;
                 };
                 let Some(i) = self
@@ -142,14 +144,16 @@ impl WincAdeShell {
                     .iter()
                     .find(|i| i.id == id && i.version == v && i.kind == BotItemKind::Merge)
                 else {
-                    ctx.actions.notices.push("提案已变更或不存在".into());
+                    ctx.actions
+                        .notices
+                        .push(t!("ade-delivery-proposal-missing").to_owned());
                     return;
                 };
                 let reason = Ticket::read(i)
                     .and_then(|t| t.check_ancestor_readonly())
                     .map_or_else(
-                        || "人工关闭 / 归档".into(),
-                        |branch| format!("已合入 {branch}，人工关闭"),
+                        || t!("ade-delivery-close-reason-manual").to_owned(),
+                        |branch| t!("ade-delivery-close-reason-merged", branch = branch),
                     );
                 let mut next = self.ledger.clone();
                 next.dismissed.insert(id.clone(), reason.clone());
@@ -159,19 +163,28 @@ impl WincAdeShell {
                     Ok(()) => {
                         self.auto_checked.remove(&id);
                         self.ledger = next;
-                        ctx.actions.notices.push(format!("已关闭提案 {id}：{reason}"));
+                        ctx.actions.notices.push(t!(
+                            "ade-delivery-closed-notice",
+                            id = id.as_str(),
+                            reason = reason.as_str(),
+                        ));
                     }
-                    Err(e) => ctx.actions.notices.push(format!("保存关闭状态失败：{e}")),
+                    Err(e) => ctx
+                        .actions
+                        .notices
+                        .push(t!("ade-delivery-close-failed", err = e.as_str())),
                 }
                 ctx.actions.request_redraw = true;
             }
             HitTarget::RestoreDelivery(id) => {
                 if self.delivery_rx.is_some() {
-                    ctx.actions.notices.push("正在执行其他交付任务，请稍候".into());
+                    ctx.actions.notices.push(t!("ade-delivery-busy").to_owned());
                     return;
                 }
                 let Some(path) = self.ledger_path.clone() else {
-                    ctx.actions.notices.push("未找到交付账本路径".into());
+                    ctx.actions
+                        .notices
+                        .push(t!("ade-delivery-ledger-missing").to_owned());
                     return;
                 };
                 let mut next = self.ledger.clone();
@@ -181,9 +194,14 @@ impl WincAdeShell {
                         Ok(()) => {
                             self.auto_checked.remove(&id);
                             self.ledger = next;
-                            ctx.actions.notices.push(format!("已恢复提案 {id} 为待决"));
+                            ctx.actions
+                                .notices
+                                .push(t!("ade-delivery-restored-notice", id = id.as_str()));
                         }
-                        Err(e) => ctx.actions.notices.push(format!("恢复提案失败：{e}")),
+                        Err(e) => ctx
+                            .actions
+                            .notices
+                            .push(t!("ade-delivery-restore-failed", err = e.as_str())),
                     }
                 }
                 ctx.actions.request_redraw = true;
@@ -309,7 +327,7 @@ impl WincAdeShell {
                     {
                         self.record_delivery_error(
                             &id,
-                            "无法展示未登记项目或 Bot Home".into(),
+                            t!("ade-delivery-unregistered-target").to_owned(),
                             ctx,
                         );
                         return;
@@ -317,9 +335,9 @@ impl WincAdeShell {
                     if !wt.exists() {
                         self.record_delivery_error(
                             &id,
-                            format!(
-                                "派工工作树不存在（可能已删除）：{}。若提交已合入，请点「关闭/归档」。",
-                                wt.display()
+                            t!(
+                                "ade-delivery-worktree-missing",
+                                path = wt.display().to_string(),
                             ),
                             ctx,
                         );
@@ -376,7 +394,10 @@ impl WincAdeShell {
                     self.focus = FocusTarget::None;
                     self.refresh_bot_home_files_cache();
                 }
-                Err(err) => ctx.actions.notices.push(format!("Bot 文件操作失败：{err}")),
+                Err(err) => ctx
+                    .actions
+                    .notices
+                    .push(t!("ade-bot-file-op-failed", err = err.to_string())),
             },
             HitTarget::HomeEditor(path) => {
                 if self.home_tree.editable(&path) {

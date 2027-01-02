@@ -147,7 +147,7 @@ fn write_discovery_atomic(path: &Path, rec: &DiscoveryRecord) -> io::Result<()> 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
     file.write_all(body.as_bytes())?;
     file.sync_all()?;
@@ -516,11 +516,14 @@ impl DaemonServer {
                     let runtime = Arc::clone(&self.runtime);
                     let clients = Arc::clone(&self.clients);
                     let stop = Arc::clone(&self.stop);
-                    let _ = thread::Builder::new()
+                    if let Err(err) = thread::Builder::new()
                         .name("winc-aded-client".into())
                         .spawn(move || {
                             handle_client(stream, token, runtime, clients, stop);
-                        });
+                        })
+                    {
+                        eprintln!("winc-aded: failed to spawn client thread: {err}");
+                    }
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(20));
@@ -2648,11 +2651,14 @@ impl EmbeddedIpcHandle {
                             let bridge = Arc::clone(&accept_bridge);
                             let clients = Arc::clone(&accept_clients);
                             let stop = Arc::clone(&accept_stop);
-                            let _ = thread::Builder::new()
+                            if let Err(err) = thread::Builder::new()
                                 .name("winc-ade-ipc-client".into())
                                 .spawn(move || {
                                     handle_embedded_client(stream, token, bridge, clients, stop);
-                                });
+                                })
+                            {
+                                eprintln!("winc-ade-ipc: failed to spawn client thread: {err}");
+                            }
                         }
                         Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(20));

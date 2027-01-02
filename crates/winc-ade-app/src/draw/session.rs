@@ -204,10 +204,7 @@ pub(super) fn draw_session_card(
         (comp_box.w - 2.0 * composer_pad).max(40.0),
         (footer.y - (comp_box.y + composer_pad_y) - 4.0).max(24.0),
     );
-    let placeholder = format!(
-        "向 {} 发送消息…（Enter 发送，Shift+Enter 换行）",
-        session.backend.name()
-    );
+    let placeholder = t!("ade-session-placeholder", client = session.backend.name());
     let caret_rect = draw_text_field_multiline(
         frame,
         p,
@@ -267,7 +264,11 @@ pub(super) fn draw_session_card(
 
     // 底部右：`变更` + `发送` / `停止`（与 Winc composer.rs 完全一致的底栏布局）
     let is_running = session.status == SessionStatus::Running;
-    let send_label = if is_running { "停止" } else { "发送" };
+    let send_label = if is_running {
+        t!("ade-session-stop")
+    } else {
+        t!("ade-session-send")
+    };
     let send_w = (frame.measure(Font::ui(fonts.ui_small), send_label) + 18.0).max(52.0);
     let send_rect = Rect::new(footer.right() - send_w, footer.y, send_w, footer.h);
     draw_winc_button(
@@ -298,7 +299,7 @@ pub(super) fn draw_session_card(
         },
     });
 
-    let changes_label = "变更";
+    let changes_label = t!("ade-session-changes");
     let changes_w = frame.measure(Font::ui(fonts.ui_small), changes_label) + 16.0;
     let changes_rect = Rect::new(send_rect.x - 4.0 - changes_w, footer.y, changes_w, footer.h);
     draw_winc_button(
@@ -347,7 +348,7 @@ pub(super) fn draw_session_card(
         && session.pending_approvals.is_empty()
         && session.pending_elicitations.is_empty()
     {
-        let hint = "已就绪，输入内容开始对话。";
+        let hint = t!("ade-session-ready-hint");
         let hw = frame.measure(Font::ui(fonts.ui), hint);
         frame.text(
             Font::ui(fonts.ui),
@@ -378,7 +379,7 @@ pub(super) fn draw_session_card(
             p,
             fonts,
             Rect::new(col_x, y, col_w, 66.0),
-            "需要审批",
+            t!("ade-session-needs-approval"),
             p.warning,
             summary,
             state.hover,
@@ -409,7 +410,7 @@ pub(super) fn draw_session_card(
             p,
             fonts,
             Rect::new(col_x, y, col_w, 66.0),
-            "等待补充信息",
+            t!("ade-session-needs-input"),
             p.accent,
             summary,
             state.hover,
@@ -471,8 +472,12 @@ pub(super) fn client_picker_popover_rect(
 }
 
 pub(super) const WELCOME_BRAND_TITLE: &str = crate::APP_TITLE;
-pub(super) const WELCOME_BRAND_TAGLINE: &str = "一个人，一支 AI 研发团队";
-pub(super) const WELCOME_HINT: &str = "点击左侧工作区自动打开默认会话，或点击顶部 + 选择客户端新建";
+pub(super) fn welcome_brand_tagline() -> &'static str {
+    t!("ade-welcome-tagline")
+}
+pub(super) fn welcome_hint() -> &'static str {
+    t!("ade-welcome-hint")
+}
 
 // 与 `xtask/assets/krabo/icon.svg` 完全一致的 01 圆角代码双钳胶囊眼矢量参数。
 pub(super) const KRABO_ICON_VIEWBOX: f32 = 1024.0;
@@ -637,8 +642,8 @@ pub(super) fn draw_welcome_state(
     let pad_x = 16.0_f32.min(body.w * 0.08);
     let max_text_w = (body.w - pad_x * 2.0).clamp(24.0, 460.0);
     let tagline_size = fonts.ui + if body.w >= 460.0 { 1.0 } else { 0.0 };
-    let tagline_lines = wrap_lines(frame, WELCOME_BRAND_TAGLINE, tagline_size, max_text_w);
-    let hint_lines = wrap_lines(frame, WELCOME_HINT, fonts.ui_small, max_text_w);
+    let tagline_lines = wrap_lines(frame, welcome_brand_tagline(), tagline_size, max_text_w);
+    let hint_lines = wrap_lines(frame, welcome_hint(), fonts.ui_small, max_text_w);
 
     let wl = compute_welcome_layout(body, fonts, tagline_lines.len(), hint_lines.len());
     draw_krabo_logo(frame, wl.logo, body);
@@ -699,8 +704,26 @@ pub(super) fn draw_welcome_state(
         );
     }
 
-    draw_pill_button(frame, p, fonts, wl.add_project, "+ 项目", false, hover, body);
-    draw_pill_button(frame, p, fonts, wl.new_session, "+ 会话", true, hover, body);
+    draw_pill_button(
+        frame,
+        p,
+        fonts,
+        wl.add_project,
+        t!("ade-welcome-add-project"),
+        false,
+        hover,
+        body,
+    );
+    draw_pill_button(
+        frame,
+        p,
+        fonts,
+        wl.new_session,
+        t!("ade-welcome-new-session"),
+        true,
+        hover,
+        body,
+    );
     push_hit(out, wl.add_project, body, HitTarget::AddProject);
     push_hit(out, wl.new_session, body, HitTarget::ToggleClientPicker);
 }
@@ -730,7 +753,7 @@ pub(super) fn draw_client_picker_popover(
     frame.text(
         Font::ui(fonts.ui_small).bold(),
         (pop.x + 12.0, pop.y + 18.0),
-        "选择客户端新建会话",
+        t!("ade-welcome-pick-client"),
         p.text_muted,
         clip,
     );

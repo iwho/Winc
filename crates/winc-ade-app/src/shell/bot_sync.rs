@@ -12,11 +12,11 @@ pub(crate) enum BotSyncPhase {
 pub(crate) fn format_sync_age(at: SystemTime, now: SystemTime) -> String {
     let secs = now.duration_since(at).map_or(0, |d| d.as_secs());
     if secs < 60 {
-        "刚刚".to_owned()
+        t!("ade-common-just-now").to_owned()
     } else if secs < 3600 {
-        format!("{} 分钟前", secs / 60)
+        t!("ade-common-minutes-ago", count = secs / 60)
     } else {
-        format!("{} 小时前", secs / 3600)
+        t!("ade-common-hours-ago", count = secs / 3600)
     }
 }
 
@@ -43,32 +43,27 @@ impl BotSyncModalDraft {
         }
         normalize_repo_url(self.url.text())
             .map(Some)
-            .ok_or_else(|| {
-                "仓库地址无效，请使用不含凭据、查询参数或片段的 https://、git@ 或 file:// 地址"
-                    .to_owned()
-            })
+            .ok_or_else(|| t!("ade-sync-err-invalid-url-detail").to_owned())
     }
 }
 
 pub(crate) fn format_bot_sync_error(err: &BotSyncError) -> String {
     match err {
-        BotSyncError::InvalidUrl(_) => "仓库地址无效，请检查 Git 仓库地址格式".to_owned(),
-        BotSyncError::DirectoryNotEmptyNotRepo => {
-            "本地目录非空且不是 Git 仓库，请选择空目录或手动初始化仓库".to_owned()
-        }
-        BotSyncError::RemoteMismatch { current, expected } => {
-            format!(
-                "仓库绑定不一致：当前 origin 为 {current}，配置为 {expected}。请检查目录或仓库地址"
-            )
-        }
-        BotSyncError::SensitiveContent { path, reason } => {
-            format!("检测到敏感内容，已停止推送：{path}（{reason}）。请移除敏感信息后重试")
-        }
-        BotSyncError::Conflict(detail) => {
-            format!("同步发生冲突，请在本地仓库手动解决后重试：{detail}")
-        }
+        BotSyncError::InvalidUrl(_) => t!("ade-sync-err-invalid-url").to_owned(),
+        BotSyncError::DirectoryNotEmptyNotRepo => t!("ade-sync-err-nonempty-dir").to_owned(),
+        BotSyncError::RemoteMismatch { current, expected } => t!(
+            "ade-sync-err-origin-mismatch",
+            current = current.as_str(),
+            expected = expected.as_str(),
+        ),
+        BotSyncError::SensitiveContent { path, reason } => t!(
+            "ade-sync-err-sensitive",
+            path = path.as_str(),
+            reason = reason.as_str(),
+        ),
+        BotSyncError::Conflict(detail) => t!("ade-sync-err-conflict", detail = detail.as_str()),
         BotSyncError::GitFailed { op, detail } => {
-            format!("Git 同步失败（{op}）：{detail}。请检查 Git、网络和系统凭据配置")
+            t!("ade-sync-err-git", op = *op, detail = detail.as_str())
         }
     }
 }
@@ -133,7 +128,7 @@ impl WincAdeShell {
             self.start_bot_sync();
         } else {
             self.scan_local_bots_root();
-            self.bot_sync_status = Some("本地共享目录模式".to_owned());
+            self.bot_sync_status = Some(t!("ade-sync-status-local").to_owned());
         }
     }
 
@@ -142,7 +137,7 @@ impl WincAdeShell {
         self.sync_bots_from_root(true);
         self.bot_sync_phase = BotSyncPhase::Succeeded;
         self.bot_sync_last_success = Some(SystemTime::now());
-        self.bot_sync_status = Some("已扫描本地共享目录".to_owned());
+        self.bot_sync_status = Some(t!("ade-sync-status-scanned").to_owned());
     }
 
     pub(crate) fn maintenance_label(&self, bot: Option<&BotRecord>) -> String {
@@ -154,50 +149,56 @@ impl WincAdeShell {
             })
             .max_by_key(|r| r.started_at)
             .map(|r| {
-                format!(
-                    "上次梳理 · {} {}",
-                    winc_ade_runtime::maintenance::local_time(r.started_at),
-                    if r.error_code.as_deref() == Some("memory_prepare") {
-                        r.summary.as_deref().unwrap_or("准备失败，可重试")
+                t!(
+                    "ade-maint-last-review",
+                    when = winc_ade_runtime::maintenance::local_time(r.started_at),
+                    summary = if r.error_code.as_deref() == Some("memory_prepare") {
+                        r.summary
+                            .as_deref()
+                            .unwrap_or(t!("ade-maint-review-failed-fallback"))
                     } else {
                         r.status.as_key()
-                    }
+                    },
                 )
             })
-            .unwrap_or_else(|| "暂无梳理记录".into())
+            .unwrap_or_else(|| t!("ade-maint-no-review").to_owned())
     }
     pub(crate) fn cleanup_label(&self, bot: Option<&BotRecord>) -> String {
         let Some(bot) = bot else { return String::new() };
         let paths = BotHomePaths::from_record(&self.active_bots_root(), bot);
         let result = winc_ade_runtime::maintenance::last_cleanup(&paths.home_dir);
         if result.is_empty() {
-            "暂无清理记录".into()
+            t!("ade-maint-no-clean").to_owned()
         } else {
-            format!("上次清理 · {result}")
+            t!("ade-maint-last-clean", result = result)
         }
     }
 
     pub(crate) fn bot_sync_view_text(&self) -> (String, String, String, &'static str) {
         let repo = self.bots_repo_url.is_some();
         let policy = match (repo, self.bots_auto_sync) {
-            (false, _) => "本地共享目录模式（不同步仓库）",
-            (true, true) => "自动同步已开启：启动及每 5 分钟拉取，本地修改后自动提交推送",
-            (true, false) => "自动同步已关闭：仅手动同步，不自动提交推送",
+            (false, _) => t!("ade-sync-policy-local"),
+            (true, true) => t!("ade-sync-policy-auto-on"),
+            (true, false) => t!("ade-sync-policy-auto-off"),
         };
         let phase = match (self.bot_sync_in_flight, self.bot_sync_phase, repo) {
-            (true, _, _) => "同步中...",
-            (false, BotSyncPhase::Succeeded, true) => "同步完成",
-            (false, BotSyncPhase::Succeeded, false) => "扫描完成",
-            (false, BotSyncPhase::Failed, _) => "同步失败",
-            (false, BotSyncPhase::Idle, true) => "尚未同步",
-            (false, BotSyncPhase::Idle, false) => "尚未扫描",
+            (true, _, _) => t!("ade-sync-phase-running"),
+            (false, BotSyncPhase::Succeeded, true) => t!("ade-sync-phase-synced"),
+            (false, BotSyncPhase::Succeeded, false) => t!("ade-sync-phase-scanned"),
+            (false, BotSyncPhase::Failed, _) => t!("ade-sync-phase-failed"),
+            (false, BotSyncPhase::Idle, true) => t!("ade-sync-phase-not-synced"),
+            (false, BotSyncPhase::Idle, false) => t!("ade-sync-phase-not-scanned"),
         };
         let last = match self.bot_sync_last_success {
             Some(at) => format_sync_age(at, SystemTime::now()),
-            None if repo => "尚未同步".to_owned(),
-            None => "尚未扫描".to_owned(),
+            None if repo => t!("ade-sync-phase-not-synced").to_owned(),
+            None => t!("ade-sync-phase-not-scanned").to_owned(),
         };
-        let label = if repo { "立即同步" } else { "立即扫描" };
+        let label = if repo {
+            t!("ade-sync-action-sync-now")
+        } else {
+            t!("ade-sync-action-scan-now")
+        };
         (policy.to_owned(), phase.to_owned(), last, label)
     }
 
@@ -215,7 +216,7 @@ impl WincAdeShell {
         self.bot_sync_in_flight = true;
         self.bot_sync_dirty = false;
         self.bot_sync_last_started = Some(Instant::now());
-        self.bot_sync_status = Some("同步中...".to_owned());
+        self.bot_sync_status = Some(t!("ade-sync-phase-running").to_owned());
         let spawned = std::thread::Builder::new()
             .name("bot-github-sync".into())
             .spawn(move || {
@@ -224,7 +225,7 @@ impl WincAdeShell {
                         .unwrap_or_else(|_| {
                             Err(BotSyncError::GitFailed {
                                 op: "sync",
-                                detail: "后台同步线程异常退出".into(),
+                                detail: t!("ade-sync-thread-crashed").to_owned(),
                             })
                         });
                 let _ = tx.send(BotSyncResult { root, url, result });
@@ -233,7 +234,7 @@ impl WincAdeShell {
         if let Err(error) = spawned {
             self.bot_sync_in_flight = false;
             self.bot_sync_phase = BotSyncPhase::Failed;
-            let message = format!("无法启动 Bot 后台同步：{error}");
+            let message = t!("ade-sync-spawn-failed", err = error.to_string());
             self.bot_sync_status = Some(message.clone());
             self.runtime_notices.push(message);
         }
@@ -264,7 +265,7 @@ impl WincAdeShell {
                 && self.bots_repo_url.as_deref() == Some(completed.url.as_str());
             if !current {
                 // Results for a previous repository/directory must not look like the new one succeeded.
-                let message = "已忽略旧配置的 Bot 同步结果".to_owned();
+                let message = t!("ade-sync-status-ignored-stale").to_owned();
                 self.bot_sync_status = Some(message.clone());
                 self.runtime_notices.push(message);
                 continue;
@@ -278,25 +279,27 @@ impl WincAdeShell {
             let message = match completed.result {
                 Ok(outcome) => {
                     self.sync_bots_from_root(false);
-                    format!(
-                        "Bot 同步完成：{}{}{}{}",
-                        if outcome.cloned {
-                            "已绑定仓库；"
-                        } else {
-                            ""
-                        },
-                        if outcome.pulled { "已拉取；" } else { "" },
-                        if outcome.committed {
-                            "已提交；"
-                        } else {
-                            ""
-                        },
-                        if outcome.pushed {
-                            "已推送"
-                        } else {
-                            "已刷新"
-                        }
-                    )
+                    let mut parts = Vec::new();
+                    if outcome.cloned {
+                        parts.push(t!("ade-sync-part-cloned"));
+                    }
+                    if outcome.pulled {
+                        parts.push(t!("ade-sync-part-pulled"));
+                    }
+                    if outcome.committed {
+                        parts.push(t!("ade-sync-part-committed"));
+                    }
+                    parts.push(if outcome.pushed {
+                        t!("ade-sync-part-pushed")
+                    } else {
+                        t!("ade-sync-part-refreshed")
+                    });
+                    let sep = if winc_i18n::locale() == winc_i18n::Locale::EnUs {
+                        "; "
+                    } else {
+                        "；"
+                    };
+                    t!("ade-sync-status-done", detail = parts.join(sep))
                 }
                 Err(error) => format_bot_sync_error(&error),
             };
@@ -351,10 +354,10 @@ impl WincAdeShell {
         self.refresh_bot_home_files_cache();
         self.bot_file_preview = None;
         if notify {
-            self.runtime_notices.push(format!(
-                "已扫描 Bot 共享目录 {}（{} 个 Bot）",
-                root.display(),
-                self.bot_records.len()
+            self.runtime_notices.push(t!(
+                "ade-sync-scanned-notice",
+                dir = root.display().to_string(),
+                count = self.bot_records.len(),
             ));
         }
         self.runtime_notices.extend(errors);

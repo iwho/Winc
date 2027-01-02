@@ -787,9 +787,9 @@ pub(super) fn draw_status_bar(
 
     if let Some(lock) = state.editor_lock {
         let label = if lock.locked {
-            "已锁定"
+            t!("ade-common-locked")
         } else {
-            "已解锁"
+            t!("ade-common-unlocked")
         };
         let lw = frame.measure(Font::ui(fonts.ui_small), label);
         let lock_w = lw + 26.0;

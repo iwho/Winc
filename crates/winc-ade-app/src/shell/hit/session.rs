@@ -13,7 +13,7 @@ impl WincAdeShell {
                     if self.is_bot_home(&s.worktree_path) {
                         ctx.actions
                             .notices
-                            .push("Bot Home 只能通过 Bot 会话打开".to_owned());
+                            .push(t!("ade-nav-open-bot-home-only-from-bot").to_owned());
                         return;
                     }
                     self.selected_project = Some(s.project_root.clone());
@@ -67,7 +67,7 @@ impl WincAdeShell {
                 if bot_id.is_none() && self.is_bot_home(&worktree) {
                     ctx.actions
                         .notices
-                        .push("Bot Home 的旧会话缺少 Bot 身份，请从 Bot 入口新建会话".to_owned());
+                        .push(t!("ade-nav-legacy-bot-session").to_owned());
                     return;
                 }
                 self.remember_session_tab(

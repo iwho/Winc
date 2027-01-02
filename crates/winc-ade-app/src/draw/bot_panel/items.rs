@@ -25,9 +25,9 @@ pub(in crate::draw) fn draw_bot_panel_section_header(
 
 pub(in crate::draw) fn verdict_label(verdict: BotItemVerdict) -> &'static str {
     match verdict {
-        BotItemVerdict::Pass => "通过",
-        BotItemVerdict::ChangesRequested => "需修改",
-        BotItemVerdict::Reject => "驳回",
+        BotItemVerdict::Pass => t!("ade-bot-verdict-pass"),
+        BotItemVerdict::ChangesRequested => t!("ade-bot-verdict-changes"),
+        BotItemVerdict::Reject => t!("ade-bot-verdict-reject"),
     }
 }
 
@@ -49,7 +49,7 @@ pub(in crate::draw) fn draw_bot_panel_items_tab(
         fonts,
         body,
         y,
-        "待处理",
+        t!("ade-bot-items-pending"),
         state.bot_panel.items.received.len(),
     );
     if state.bot_panel.items.received.is_empty() {
@@ -58,7 +58,7 @@ pub(in crate::draw) fn draw_bot_panel_items_tab(
         frame.text(
             Font::ui(fonts.ui_small),
             (empty.x + 10.0, fonts.ui_baseline(empty, fonts.ui_small)),
-            "当前没有待处理任务单",
+            t!("ade-bot-items-empty"),
             p.text_dim,
             body,
         );
@@ -81,7 +81,7 @@ pub(in crate::draw) fn draw_bot_panel_items_tab(
             fonts,
             body,
             y,
-            "已发出",
+            t!("ade-bot-items-sent"),
             state.bot_panel.items.outgoing.len(),
         );
         for item in &state.bot_panel.items.outgoing {
@@ -96,7 +96,10 @@ pub(in crate::draw) fn draw_bot_panel_items_tab(
     // 3. 已完成（done，默认折叠）
     if !state.bot_panel.items.done.is_empty() {
         let hdr_row = Rect::new(body.x, y, body.w, 22.0);
-        let done_label = format!("已完成 ({})", state.bot_panel.items.done.len());
+        let done_label = t!(
+            "ade-bot-items-done-count",
+            count = state.bot_panel.items.done.len(),
+        );
         frame.text(
             Font::ui(fonts.ui_small).bold(),
             (hdr_row.x + 2.0, fonts.ui_baseline(hdr_row, fonts.ui_small)),
@@ -105,9 +108,9 @@ pub(in crate::draw) fn draw_bot_panel_items_tab(
             body,
         );
         let toggle_label = if state.bot_panel.show_done {
-            "收起"
+            t!("ade-common-collapse")
         } else {
-            "展开"
+            t!("ade-common-expand")
         };
         let tw = frame.measure(Font::ui(fonts.ui_small), toggle_label) + 12.0;
         let toggle_rect = Rect::new(hdr_row.right() - tw, hdr_row.y + 1.0, tw, 18.0);
@@ -208,10 +211,10 @@ pub(in crate::draw) fn draw_bot_item_card(
 
     // 标题行：[审查]/[任务] + 标题（有 worktree 时可点击跳转）
     let kind_label = match item.kind {
-        BotItemKind::Review => "[审查]",
-        BotItemKind::Task => "[任务]",
-        BotItemKind::Merge => "[合入]",
-        BotItemKind::Plan => "[方案]",
+        BotItemKind::Review => t!("ade-bot-kind-review"),
+        BotItemKind::Task => t!("ade-bot-kind-task"),
+        BotItemKind::Merge => t!("ade-bot-kind-merge"),
+        BotItemKind::Plan => t!("ade-bot-kind-plan"),
     };
     let kind_w = frame.measure(font_small, kind_label) + 4.0;
     let kind_rect = Rect::new(card.x + pad, cy, kind_w, 16.0);
@@ -315,9 +318,9 @@ pub(in crate::draw) fn draw_bot_item_card(
         let btn_h = 20.0;
         let managed = matches!(item.kind, BotItemKind::Merge | BotItemKind::Plan);
         let done_label = if managed {
-            "打开交付总览"
+            t!("ade-bot-action-open-delivery")
         } else {
-            "完成"
+            t!("ade-bot-action-done")
         };
         let done_w = frame.measure(font_small, done_label) + 14.0;
         let done_btn = Rect::new(card.x + pad, cy, done_w, btn_h);
@@ -346,7 +349,7 @@ pub(in crate::draw) fn draw_bot_item_card(
         if managed {
             return next_y;
         }
-        let reassign_label = "转交";
+        let reassign_label = t!("ade-bot-action-reassign");
         let reassign_w = frame.measure(font_small, reassign_label) + 14.0;
         let reassign_btn = Rect::new(done_btn.right() + 6.0, cy, reassign_w, btn_h);
         draw_bot_panel_pill(
@@ -368,7 +371,7 @@ pub(in crate::draw) fn draw_bot_item_card(
         );
 
         if let Some(wt) = item.worktree.as_ref() {
-            let jump_label = "跳转工作树";
+            let jump_label = t!("ade-bot-action-jump-worktree");
             let jw = frame.measure(font_small, jump_label) + 12.0;
             if reassign_btn.right() + 6.0 + jw <= card.right() - pad {
                 let jump_btn = Rect::new(card.right() - pad - jw, cy, jw, btn_h);
@@ -397,9 +400,12 @@ pub(in crate::draw) fn draw_bot_item_card(
             let mut px = card.x + pad;
             if item.kind == BotItemKind::Review {
                 for (label, verdict) in [
-                    ("通过", BotItemVerdict::Pass),
-                    ("需修改", BotItemVerdict::ChangesRequested),
-                    ("驳回", BotItemVerdict::Reject),
+                    (t!("ade-bot-verdict-pass"), BotItemVerdict::Pass),
+                    (
+                        t!("ade-bot-verdict-changes"),
+                        BotItemVerdict::ChangesRequested,
+                    ),
+                    (t!("ade-bot-verdict-reject"), BotItemVerdict::Reject),
                 ] {
                     let pw = frame.measure(font_small, label) + 12.0;
                     let pr = Rect::new(px, cy, pw, btn_h);
@@ -427,7 +433,7 @@ pub(in crate::draw) fn draw_bot_item_card(
                     px = pr.right() + 4.0;
                 }
             } else {
-                let label = "确认完成";
+                let label = t!("ade-bot-action-confirm-done");
                 let pw = frame.measure(font_small, label) + 14.0;
                 let pr = Rect::new(px, cy, pw, btn_h);
                 draw_bot_panel_pill(frame, p, fonts, pr, body, label, true, false, state.hover);
@@ -476,7 +482,7 @@ pub(in crate::draw) fn draw_bot_item_card(
                         px,
                         fonts.ui_baseline(Rect::new(px, cy, inner_w, btn_h), fonts.ui_small),
                     ),
-                    "没有其他可转交的 Bot",
+                    t!("ade-bot-no-reassign-target"),
                     p.text_dim,
                     body,
                 );

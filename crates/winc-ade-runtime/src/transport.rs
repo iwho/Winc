@@ -1,7 +1,7 @@
-//! 进程内协调线程、多会话 `AgentProvider` 调度与未来 `winc-aded` 传输接缝。
+//! 进程内协调线程、多会话 `AgentProvider` 调度与 [`RuntimeTransport`] 传输抽象。
 //!
-//! [`RuntimeTransport`] 抽象了客户端与运行时后端之间的通信协议；阶段 I 使用
-//! [`InProcessTransport`] 在单一协调线程上运行，后续可无缝替换为本地 IPC 客户端。
+//! [`RuntimeTransport`] 抽象了客户端与运行时后端之间的通信协议：默认使用进程内
+//! [`InProcessTransport`]，也可通过 `winc-aded` 的 [`crate::ipc::IpcTransport`] 连接。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -26,7 +26,7 @@ use crate::types::{
 };
 use crate::worktree;
 
-/// 运行时客户端与后台引擎（进程内或未来 `winc-aded` 守护进程）之间的传输抽象。
+/// 运行时客户端与后台引擎（进程内或 `winc-aded` 守护进程）之间的传输抽象。
 pub trait RuntimeTransport {
     /// 向运行时投递一条命令。
     ///

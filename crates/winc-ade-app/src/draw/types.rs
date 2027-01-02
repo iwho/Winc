@@ -37,7 +37,7 @@ pub struct BotPanelState<'a> {
     pub file_preview: Option<&'a crate::BotFilePreview>,
 }
 
-/// 左侧 `Bots` 分区下的单个 Bot 项（阶段 II 先为本地占位与折叠结构，阶段 III 接入 Bot 运行时）。
+/// 左侧 `Bots` 分区下的单个 Bot 项（由 Bot 运行时与本地发现结果汇总）。
 #[derive(Debug, Clone)]
 pub struct BotEntry {
     /// Whether this Bot has a separate project workspace.

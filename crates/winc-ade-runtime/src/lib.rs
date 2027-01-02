@@ -2,8 +2,8 @@
 //!
 //! 本 crate 严格保持 UI 无关（不依赖 `winit`、`cpui-render`、`winc-app` 或 `winc-theme`），
 //! 对外通过命令/事件/快照契约与 [`RuntimeTransport`] 接缝解耦界面线程与后台调度。
-//! 阶段 I 在进程内单一协调线程中运行（[`InProcessTransport`]），并预留后续拆分为
-//! 独立守护进程（`winc-aded`）的接缝。
+//! 默认在进程内单一协调线程中运行（[`InProcessTransport`]），同时提供独立守护进程
+//! `winc-aded` 及其本地回环 IPC 传输实现（[`IpcTransport`]）。
 
 pub mod bot_home;
 pub mod bot_sync;
@@ -122,7 +122,7 @@ impl RuntimeClient {
         Self::with_transport(Box::new(transport))
     }
 
-    /// 绑定自定义 [`RuntimeTransport`] 实现（如未来 `winc-aded` IPC 客户端）。
+    /// 绑定自定义 [`RuntimeTransport`] 实现（如 `winc-aded` IPC 客户端）。
     #[must_use]
     pub fn with_transport(transport: Box<dyn RuntimeTransport>) -> Self {
         Self {

@@ -106,11 +106,14 @@ impl Bridge {
                         .read()
                         .map(|u| u.clone())
                         .unwrap_or_else(|e| e.into_inner().clone());
-                    let _ = thread::Builder::new()
+                    if let Err(err) = thread::Builder::new()
                         .name("winc-proxy-conn".into())
                         .spawn(move || {
                             let _ = handle_client(client, &upstream);
-                        });
+                        })
+                    {
+                        eprintln!("winc-proxy: failed to spawn connection thread: {err}");
+                    }
                 }
             })?;
         Ok(Self {

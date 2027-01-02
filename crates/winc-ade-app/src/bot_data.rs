@@ -220,7 +220,7 @@ pub fn read_bot_file_preview(path: &Path, max_bytes: usize) -> BotFilePreview {
             return BotFilePreview {
                 path: path.to_path_buf(),
                 title,
-                content: format!("无法读取文件：{err}"),
+                content: t!("ade-bot-file-read-error", err = err.to_string()),
                 truncated: false,
             };
         }
@@ -231,7 +231,7 @@ pub fn read_bot_file_preview(path: &Path, max_bytes: usize) -> BotFilePreview {
         return BotFilePreview {
             path: path.to_path_buf(),
             title,
-            content: format!("无法读取文件：{err}"),
+            content: t!("ade-bot-file-read-error", err = err.to_string()),
             truncated: false,
         };
     }

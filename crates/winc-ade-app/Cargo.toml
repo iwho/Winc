@@ -13,6 +13,7 @@ cpui-render.workspace = true
 winc-ade-runtime.workspace = true
 winc-app.workspace = true
 winc-config.workspace = true
+winc-i18n.workspace = true
 winc-theme.workspace = true
 winit.workspace = true
 

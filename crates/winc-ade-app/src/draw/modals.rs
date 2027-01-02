@@ -247,7 +247,7 @@ pub(super) fn draw_bot_sync_modal(
     frame.text(
         Font::ui(fonts.ui + 1.0).bold(),
         (x, y + 16.0),
-        "Bot 同步设置",
+        t!("ade-sync-modal-title"),
         p.text,
         card,
     );
@@ -256,9 +256,9 @@ pub(super) fn draw_bot_sync_modal(
         Font::ui(fonts.ui_small),
         (tab.x, y + 16.),
         if modal.buttons.is_empty() {
-            "自动维护 →"
+            t!("ade-sync-tab-maintenance")
         } else {
-            "← 同步设置"
+            t!("ade-sync-tab-settings")
         },
         p.text,
         card,
@@ -297,8 +297,8 @@ pub(super) fn draw_bot_sync_modal(
             );
         }
         for (offset, label, target) in [
-            (0., "关闭", HitTarget::BotSyncCancel),
-            (140., "保存并同步", HitTarget::BotSyncSave),
+            (0., t!("ade-common-close"), HitTarget::BotSyncCancel),
+            (140., t!("ade-sync-save-and-sync"), HitTarget::BotSyncSave),
         ] {
             let rect = Rect::new(x + offset, card.bottom() - 44., 120., 30.);
             draw_surface(frame, rect, p.editor_bg, p.border, 5., card);
@@ -316,7 +316,7 @@ pub(super) fn draw_bot_sync_modal(
     frame.text(
         Font::ui(fonts.ui_small),
         (x, y + 48.0),
-        "GitHub 仓库地址（留空则使用本地共享目录）",
+        t!("ade-sync-repo-label"),
         p.text_muted,
         card,
     );
@@ -343,7 +343,7 @@ pub(super) fn draw_bot_sync_modal(
     frame.text(
         Font::ui(fonts.ui_small),
         (x, y + 116.0),
-        "本地目录",
+        t!("ade-sync-local-dir"),
         p.text_muted,
         card,
     );
@@ -351,9 +351,11 @@ pub(super) fn draw_bot_sync_modal(
         .root
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| {
-            format!(
-                "默认：{}",
-                winc_ade_runtime::resolve_bots_root(None).display()
+            t!(
+                "ade-sync-default-dir",
+                dir = winc_ade_runtime::resolve_bots_root(None)
+                    .display()
+                    .to_string(),
             )
         });
     frame.text(
@@ -364,9 +366,9 @@ pub(super) fn draw_bot_sync_modal(
         Rect::new(x, y + 122.0, (w - 200.0).max(60.0), 27.0),
     );
     let auto = if modal.auto_sync {
-        "☑ 自动同步（启动/刷新时自动拉取并自动提交推送）"
+        t!("ade-sync-auto-checked")
     } else {
-        "☐ 自动同步（启动/刷新时自动拉取并自动提交推送）"
+        t!("ade-sync-auto-unchecked")
     };
     let toggle = Rect::new(x, y + 169.0, w - 36.0, 28.0);
     frame.text(
@@ -382,9 +384,9 @@ pub(super) fn draw_bot_sync_modal(
     });
     // Saved-configuration status block; the draft fields above only apply after saving.
     for (i, (label, value)) in [
-        ("当前策略：", modal.policy.as_str()),
-        ("同步状态：", modal.phase.as_str()),
-        ("上次成功：", modal.last_success.as_str()),
+        (t!("ade-sync-row-policy"), modal.policy.as_str()),
+        (t!("ade-sync-row-phase"), modal.phase.as_str()),
+        (t!("ade-sync-row-last"), modal.last_success.as_str()),
     ]
     .into_iter()
     .enumerate()
@@ -416,13 +418,13 @@ pub(super) fn draw_bot_sync_modal(
     for (rect, label, target, enabled) in [
         (
             Rect::new(card.right() - 170.0, y + 123.0, 90.0, 28.0),
-            "选择目录",
+            t!("ade-sync-choose-dir"),
             HitTarget::BotSyncPickFolder,
             !modal.in_flight,
         ),
         (
             Rect::new(card.right() - 72.0, y + 123.0, 54.0, 28.0),
-            "默认",
+            t!("ade-common-default"),
             HitTarget::BotSyncUseDefaultFolder,
             !modal.in_flight,
         ),
@@ -434,13 +436,13 @@ pub(super) fn draw_bot_sync_modal(
         ),
         (
             Rect::new(card.right() - 202.0, card.bottom() - 48.0, 70.0, 30.0),
-            "关闭",
+            t!("ade-common-close"),
             HitTarget::BotSyncCancel,
             true,
         ),
         (
             Rect::new(card.right() - 124.0, card.bottom() - 48.0, 106.0, 30.0),
-            "保存并同步",
+            t!("ade-sync-save-and-sync"),
             HitTarget::BotSyncSave,
             !modal.in_flight,
         ),
@@ -500,9 +502,9 @@ pub(super) fn draw_bot_modal(
         Font::ui(fonts.ui + 1.0).bold(),
         (hdr.x, fonts.ui_baseline(hdr, fonts.ui + 1.0)),
         if modal.editing {
-            "编辑 / 重命名 Bot"
+            t!("ade-bot-modal-title-edit")
         } else {
-            "新建 Bot"
+            t!("ade-bot-modal-title-new")
         },
         p.text,
         card,
@@ -519,7 +521,7 @@ pub(super) fn draw_bot_modal(
 
     // 头像实时预览 + 名称输入框
     let preview_name = if modal.name.text().trim().is_empty() {
-        "小秘书"
+        t!("ade-bot-default-name")
     } else {
         modal.name.text().trim()
     };
@@ -546,7 +548,7 @@ pub(super) fn draw_bot_modal(
     frame.text(
         Font::ui(fonts.ui_small),
         (name_x, y + 11.0),
-        "名称（如：小秘书）",
+        t!("ade-bot-modal-name-label"),
         p.text_muted,
         card,
     );
@@ -558,7 +560,7 @@ pub(super) fn draw_bot_modal(
         fonts,
         name_r,
         modal.name,
-        "输入 Bot 名称…",
+        t!("ade-bot-modal-name-placeholder"),
         name_focused,
         if name_focused {
             state.ime_preedit
@@ -580,7 +582,7 @@ pub(super) fn draw_bot_modal(
     frame.text(
         Font::ui(fonts.ui_small),
         (card.x + pad, y + 11.0),
-        "头像",
+        t!("ade-bot-modal-avatar"),
         p.text_muted,
         card,
     );
@@ -645,7 +647,7 @@ pub(super) fn draw_bot_modal(
     frame.text(
         Font::ui(fonts.ui_small),
         (card.x + pad, y + 11.0),
-        "背景色",
+        t!("ade-bot-modal-color"),
         p.text_muted,
         card,
     );
@@ -690,7 +692,7 @@ pub(super) fn draw_bot_modal(
     frame.text(
         Font::ui(fonts.ui_small),
         (card.x + pad, y + 11.0),
-        "默认客户端",
+        t!("ade-bot-modal-backend"),
         p.text_muted,
         card,
     );
@@ -747,7 +749,7 @@ pub(super) fn draw_bot_modal(
     frame.text(
         Font::ui(fonts.ui_small),
         (card.x + pad, y + 11.0),
-        "职责 / 系统提示词（可选）",
+        t!("ade-bot-modal-prompt-label"),
         p.text_muted,
         card,
     );
@@ -760,7 +762,7 @@ pub(super) fn draw_bot_modal(
         fonts,
         prompt_r,
         modal.prompt,
-        "例如：帮我整理待办、总结会话进度…（Enter 换行，Ctrl+Enter 保存）",
+        t!("ade-bot-modal-prompt-placeholder"),
         prompt_focused,
         if prompt_focused {
             state.ime_preedit
@@ -779,14 +781,23 @@ pub(super) fn draw_bot_modal(
     y += prompt_h + BOT_MODAL_PROMPT_GAP;
 
     let dir_label = modal.workspace_dir.map_or_else(
-        || "绑定代码库（默认使用 Bot Home）".to_owned(),
-        |path| format!("代码库：{}", path.display()),
+        || t!("ade-bot-modal-repo-default").to_owned(),
+        |path| t!("ade-bot-modal-repo-bound", path = path.display().to_string()),
     );
     let mut dir_r = Rect::new(card.x + pad, y, iw, 26.0);
     if modal.workspace_dir.is_some() {
         let clear = Rect::new(dir_r.right() - 60.0, y, 60.0, dir_r.h);
         dir_r.w -= 66.0;
-        draw_pill_button(frame, p, fonts, clear, "解绑", false, state.hover, card);
+        draw_pill_button(
+            frame,
+            p,
+            fonts,
+            clear,
+            t!("ade-bot-modal-unbind"),
+            false,
+            state.hover,
+            card,
+        );
         push_hit(out, clear, card, HitTarget::ClearBotFolder);
     }
     draw_surface(
@@ -866,7 +877,7 @@ pub(super) fn draw_bot_modal(
             box_r.right() + 8.0,
             fonts.ui_baseline(mem_r, fonts.ui_small),
         ),
-        "启用 Bot 独立记忆（MEMORY.md）",
+        t!("ade-bot-modal-memory"),
         if modal.memory_enabled {
             p.text
         } else {
@@ -884,13 +895,26 @@ pub(super) fn draw_bot_modal(
     let btn_w = 78.0;
     let ok_r = Rect::new(card.right() - pad - btn_w, y, btn_w, 28.0);
     let cancel_r = Rect::new(ok_r.x - 8.0 - btn_w, y, btn_w, 28.0);
-    draw_pill_button(frame, p, fonts, cancel_r, "取消", false, state.hover, card);
+    draw_pill_button(
+        frame,
+        p,
+        fonts,
+        cancel_r,
+        t!("ade-common-cancel"),
+        false,
+        state.hover,
+        card,
+    );
     draw_pill_button(
         frame,
         p,
         fonts,
         ok_r,
-        if modal.editing { "保存" } else { "创建" },
+        if modal.editing {
+            t!("ade-common-save")
+        } else {
+            t!("ade-common-create")
+        },
         true,
         state.hover,
         card,
@@ -943,35 +967,35 @@ pub(super) fn draw_bot_context_menu(
     let items: Vec<(String, HitTarget, bool)> = {
         let mut v = Vec::new();
         v.push((
-            "打开聊天".to_owned(),
+            t!("ade-bot-menu-open-chat").to_owned(),
             HitTarget::OpenBot(bot.id.clone()),
             false,
         ));
         v.push((
-            "打开 Bot 面板".to_owned(),
+            t!("ade-bot-menu-open-panel").to_owned(),
             HitTarget::OpenBotPanel(bot.id.clone()),
             false,
         ));
         v.push((
-            "新建会话".to_owned(),
+            t!("ade-bot-menu-new-session").to_owned(),
             HitTarget::AddBotSession(bot.id.clone()),
             false,
         ));
         v.push((
-            "重命名 / 编辑".to_owned(),
+            t!("ade-bot-menu-edit").to_owned(),
             HitTarget::EditBot(bot.id.clone()),
             false,
         ));
         v.push((
-            "打开 Bot 目录".to_owned(),
+            t!("ade-bot-menu-open-folder").to_owned(),
             HitTarget::OpenBotFolder(bot.id.clone()),
             false,
         ));
         v.push((
             if bot.collapsed {
-                "展开会话列表".to_owned()
+                t!("ade-bot-menu-expand-sessions").to_owned()
             } else {
-                "收起会话列表".to_owned()
+                t!("ade-bot-menu-collapse-sessions").to_owned()
             },
             HitTarget::ToggleBot(bot.id.clone()),
             false,
@@ -1012,7 +1036,7 @@ pub(super) fn draw_bot_context_menu(
     frame.text(
         Font::ui(fonts.ui_small),
         (del_r.x + 10.0, fonts.ui_baseline(del_r, fonts.ui_small)),
-        "删除 Bot",
+        t!("ade-bot-menu-delete"),
         p.error,
         del_r,
     );
@@ -1110,7 +1134,7 @@ pub(super) fn compact_quota_label(
     if snap.error.is_some() {
         ("!".to_owned(), None)
     } else {
-        ("已连接".to_owned(), None)
+        (t!("ade-quota-connected").to_owned(), None)
     }
 }
 
@@ -1185,11 +1209,15 @@ pub fn draw_quota_popover_overlay(
     frame.text(
         Font::ui(fonts.ui),
         (hdr.x, fonts.ui_baseline(hdr, fonts.ui)),
-        "已连接 CLI Agent 额度",
+        t!("ade-quota-modal-title"),
         p.text,
         hdr,
     );
-    let refresh_label = if refreshing { "刷新中…" } else { "刷新" };
+    let refresh_label = if refreshing {
+        t!("ade-common-refreshing")
+    } else {
+        t!("ade-common-refresh")
+    };
     let rw = frame.measure(Font::ui(fonts.ui_small), refresh_label) + 16.0;
     let refresh_r = Rect::new(hdr.right() - rw, hdr.y + 5.0, rw, 20.0);
     draw_pill_button(
@@ -1223,7 +1251,7 @@ pub fn draw_quota_popover_overlay(
         frame.text(
             Font::ui(fonts.ui_small),
             (r.x, fonts.ui_baseline(r, fonts.ui_small)),
-            "暂无已连接的 CLI Agent",
+            t!("ade-quota-empty"),
             p.text_dim,
             r,
         );
@@ -1274,7 +1302,10 @@ pub fn draw_quota_popover_overlay(
         cy += 22.0;
 
         if snap.buckets.is_empty() {
-            let msg = snap.error.as_deref().unwrap_or("当前后端暂未上报账号额度");
+            let msg = snap
+                .error
+                .as_deref()
+                .unwrap_or(t!("ade-quota-unavailable"));
             let r = Rect::new(card.x + pad + 4.0, cy, inner_w - 4.0, 18.0);
             frame.text(
                 Font::ui(fonts.ui_small),
@@ -1299,12 +1330,15 @@ pub fn draw_quota_popover_overlay(
                 format!("{} · {}", bucket.group, bucket.label)
             };
             let right_label = match bucket.resets_at {
-                Some(ts) => format!(
-                    "{:.0}% 剩余 · {}",
-                    bucket.remaining_pct,
-                    winc_ade_runtime::format_countdown(ts, now)
+                Some(ts) => t!(
+                    "ade-quota-remaining-with-reset",
+                    pct = format!("{:.0}", bucket.remaining_pct),
+                    reset = winc_ade_runtime::format_countdown(ts, now),
                 ),
-                None => format!("{:.0}% 剩余", bucket.remaining_pct),
+                None => t!(
+                    "ade-quota-remaining",
+                    pct = format!("{:.0}", bucket.remaining_pct),
+                ),
             };
             let rw = frame.measure(Font::ui(fonts.ui_small), &right_label);
             let fg = quota_tint(p, Some(bucket.remaining_pct));
