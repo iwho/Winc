@@ -1,0 +1,27 @@
+crates/winc-proxy/src/lib.rs
+  s_7818b0ba985410::t_7bddb08efff570 329,545-551
+  s_7818b0ba985410::t_883fa25de2f75e 543-544,552-553
+  s_7818b0ba985410::t_a8d8bb2aecb4b9 321-328,330,332,337,339,342,387-389
+crates/winc-proxy/src/bridge.rs
+  s_7818b0ba985410::t_2f38ce3be198d2 62-73,77,84,87,133,135,172,184-199
+crates/winc-proxy/src/ssh.rs
+  s_7818b0ba985410::t_16427c913c8933 65-66,74-92,97,132,139,164,564-583
+crates/winc-proxy/src/tests.rs
+  s_7818b0ba985410::t_100db39ca10ce4 329-386
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "79bf389188789e752b405cef4e7e4ccddd0783fb",
+  "prompts": {},
+  "sessions": {
+    "s_7818b0ba985410": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2d224-ae12-7ea3-8660-102be2c6a200",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
