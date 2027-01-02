@@ -1,0 +1,58 @@
+crates/winc-agent/src/codex.rs
+  h_3731d806487ea6 111,123,143-163,169,177,217,499,512-528,546-550,620,636-639
+crates/winc-agent/src/lib.rs
+  h_3731d806487ea6 14-36
+crates/winc-app/src/app/settings/fields.rs
+  h_3731d806487ea6 55,223-225,247-256
+crates/winc-app/src/app/settings/fold.rs
+  h_3731d806487ea6 69,88
+crates/winc-app/src/app/settings/formatters.rs
+  h_3731d806487ea6 700
+crates/winc-app/src/app/settings/headers.rs
+  h_3731d806487ea6 7,11,14-19,22,28-48,59-151,153-173,175-179
+crates/winc-app/src/app/settings/switches.rs
+  h_3731d806487ea6 104,355-358
+crates/winc-app/src/app/snapshot/settings.rs
+  h_3731d806487ea6 20,23,25-39
+crates/winc-app/src/view/settings.rs
+  h_3731d806487ea6 252,1046-1054
+crates/winc-config/src/config.rs
+  h_3731d806487ea6 445-446,629-631,1277-1305,1646-1723
+crates/winc-config/src/config/fields.rs
+  h_3731d806487ea6 688-788
+crates/winc-config/src/config/fields/ai.rs
+  h_3731d806487ea6 7
+crates/winc-config/src/lib.rs
+  h_3731d806487ea6 25-26
+crates/winc-editor/src/tools/ai.rs
+  h_3731d806487ea6 49,51-53
+crates/winc-i18n/locales/en-US/settings.ftl
+  h_3731d806487ea6 21,66-67,516-523
+crates/winc-i18n/locales/zh-CN/settings.ftl
+  h_3731d806487ea6 21,65-67,513-520
+crates/winc-layout/src/settings.rs
+  h_3731d806487ea6 523-524,567-570
+crates/winc-layout/src/settings/controls.rs
+  h_3731d806487ea6 25,88,92,104-111,273,352,417,596
+crates/winc-layout/src/settings/descriptions.rs
+  h_3731d806487ea6 36,252
+crates/winc-layout/src/settings/listed.rs
+  h_3731d806487ea6 82,84-85,88-89,171-172,199,202,214-215
+crates/winc-layout/src/settings/names.rs
+  h_3731d806487ea6 213,253-254,480-481,588
+crates/winc-layout/src/settings/pages.rs
+  h_3731d806487ea6 48-49,94,107,136,164,191-194,435-436,449,494-495,500-502
+crates/winc-layout/src/settings/pages/sections.rs
+  h_3731d806487ea6 44-50,457,476-529
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "96d5aad4bd0a19bab977ef1a4fbc79ee5b6dc799",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
