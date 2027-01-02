@@ -907,7 +907,6 @@ pub(super) fn draw_bot_modal(
 
 // Drawing helpers receive explicit geometry and interaction state.
 #[allow(clippy::too_many_arguments)]
-
 pub(super) fn draw_bot_context_menu(
     frame: &mut Frame<'_>,
     p: &Palette,

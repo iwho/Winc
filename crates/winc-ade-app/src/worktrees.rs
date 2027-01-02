@@ -2,6 +2,37 @@
 
 use super::*;
 
+pub(crate) const TEMP_WT_HIDE_SECS: u64 = 5 * 60;
+pub(crate) const TEMP_WT_DELETE_SECS: u64 = 24 * 60 * 60;
+pub(crate) const TEMP_WT_CHECK_INTERVAL_SECS: u64 = 15;
+pub(crate) const TEMP_WT_DELETE_RETRY_SECS: u64 = 10 * 60;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TempWorktreeAction {
+    Hide { repo: PathBuf, worktree: PathBuf },
+    Delete { repo: PathBuf, worktree: PathBuf },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TempWorktreeMeta {
+    pub(crate) repo: PathBuf,
+    pub(crate) from_bot: Option<String>,
+}
+
+pub(crate) type AgentScopeKey = (PathBuf, Option<String>);
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SessionTabScope {
+    Bot(String),
+    Worktree(PathBuf),
+}
+
+pub(crate) struct SessionTabId {
+    pub(crate) worktree: PathBuf,
+    pub(crate) backend_key: String,
+    pub(crate) session_id: String,
+}
+
 impl SessionTabId {
     pub(crate) fn matches(&self, worktree: &Path, backend_key: &str, session_id: &str) -> bool {
         self.worktree == worktree

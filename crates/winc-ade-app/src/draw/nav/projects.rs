@@ -74,17 +74,17 @@ pub(super) fn draw_projects_section(
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
                 let session_matches_proj = |s: &ShellAgentSession| {
-                    s.title.to_ascii_lowercase().contains(&query)
-                        || s.backend_key.to_ascii_lowercase().contains(&query)
+                    s.title.to_ascii_lowercase().contains(query)
+                        || s.backend_key.to_ascii_lowercase().contains(query)
                 };
                 let proj_match = query.is_empty()
-                    || proj.name.to_ascii_lowercase().contains(&query)
+                    || proj.name.to_ascii_lowercase().contains(query)
                     || wts.iter().any(|w| {
                         w.branch
                             .as_deref()
                             .unwrap_or("")
                             .to_ascii_lowercase()
-                            .contains(&query)
+                            .contains(query)
                     })
                     || state.agent_sessions.iter().any(|s| {
                         s.bot_id.is_none()
@@ -92,7 +92,7 @@ pub(super) fn draw_projects_section(
                             && session_matches_proj(s)
                     })
                     || state.snapshot.sessions.iter().any(|s| {
-                        s.project_root == proj.root && s.title.to_ascii_lowercase().contains(&query)
+                        s.project_root == proj.root && s.title.to_ascii_lowercase().contains(query)
                     });
                 if !proj_match {
                     continue;
@@ -551,8 +551,8 @@ pub(super) fn draw_projects_section(
 
                 for (wt_path, wt_title, is_main) in worktree_items {
                     let wt_name_match = query.is_empty()
-                        || proj.name.to_ascii_lowercase().contains(&query)
-                        || wt_title.to_ascii_lowercase().contains(&query);
+                        || proj.name.to_ascii_lowercase().contains(query)
+                        || wt_title.to_ascii_lowercase().contains(query);
                     let real_sessions: Vec<&ShellAgentSession> = if state.mount_real_agent {
                         state
                             .agent_sessions
@@ -561,8 +561,8 @@ pub(super) fn draw_projects_section(
                                 s.bot_id.is_none()
                                     && same_path(&s.worktree, &wt_path)
                                     && (wt_name_match
-                                        || s.title.to_ascii_lowercase().contains(&query)
-                                        || s.backend_key.to_ascii_lowercase().contains(&query))
+                                        || s.title.to_ascii_lowercase().contains(query)
+                                        || s.backend_key.to_ascii_lowercase().contains(query))
                             })
                             .collect()
                     } else {

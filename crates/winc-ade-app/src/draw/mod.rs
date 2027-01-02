@@ -38,8 +38,6 @@ use crate::layout::{
     MainView, PANE_HEADER_HEIGHT, RightPaneMode,
 };
 
-/// Bot 右边栏绘制所需的只读视图状态。
-
 mod bot_panel;
 mod cards;
 mod modals;
