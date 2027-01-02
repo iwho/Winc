@@ -1,0 +1,72 @@
+crates/winc-app/src/app/agent.rs
+  h_3731d806487ea6 2486-2493,3332,3517-3583,3816-3819,3858-4028
+crates/winc-app/src/app/agent/editor.rs
+  h_3731d806487ea6 143-146,401,428
+crates/winc-app/src/app/agent/keyboard.rs
+  h_3731d806487ea6 15-27,66-76,158-163
+crates/winc-app/src/app/agent/panel.rs
+  h_3731d806487ea6 768-777,796-805,1041-1058,1064,1171-1180,1998-2000,2019-2058
+crates/winc-app/src/app/agent/stream.rs
+  h_3731d806487ea6 883-885,1320-1379
+crates/winc-app/src/app/agent/stream/tests.rs
+  h_3731d806487ea6 322-354
+crates/winc-app/src/app/agent/tests/transcript.rs
+  h_3731d806487ea6 1223,2352,2374-2747
+crates/winc-app/src/app/agent/transcript.rs
+  h_3731d806487ea6 110-117,149-152
+crates/winc-app/src/app/input/context_menu.rs
+  h_3731d806487ea6 821-838
+crates/winc-app/src/app/input/context_menu/command_label.rs
+  h_3731d806487ea6 280-289
+crates/winc-app/src/app/input/context_menu/present.rs
+  h_3731d806487ea6 737-776
+crates/winc-app/src/app/input/context_menu/present/click.rs
+  h_3731d806487ea6 55-58
+crates/winc-app/src/app/input/context_menu/run.rs
+  h_3731d806487ea6 1025-1107
+crates/winc-app/src/app/input/context_menu/target.rs
+  h_3731d806487ea6 61-70
+crates/winc-app/src/app/preview/images.rs
+  h_3731d806487ea6 379
+crates/winc-app/src/app/preview/markdown.rs
+  h_3731d806487ea6 52
+crates/winc-app/src/app/preview/markdown/targets.rs
+  h_3731d806487ea6 27,62
+crates/winc-app/src/app/preview/markdown/viewer.rs
+  h_3731d806487ea6 46-47,95-112
+crates/winc-app/src/view/agent.rs
+  h_3731d806487ea6 112-245,587-594,626-628,937-938,955-961,1105-1106,1111-1112,1129,1144-1147,1166-1169,1185,1239-1240,1581-1595
+crates/winc-app/src/view/agent/markdown.rs
+  h_3731d806487ea6 10,13-14,19-21,50-55,67-75,86,93-96,98-116,118-135,141-149,160-171,176-183,187-190,198-200,206-208,224-226,230-231,233,249-259,276-278,284,291-310,351-353,382-406,419-423,477-490,498,516-533,553-561,587-680,692-695,700-715,721-806,957-1003
+crates/winc-app/src/view/agent/markdown/flow.rs
+  h_3731d806487ea6 1-5,88-95,105-109,111-112,119,165-193,195-196,198,200,211-230,280-281,292,294,299-301,303,306-337,339-353,359,364,366-398,403-412,438-447,451,453,456-483,485-546,551,556,581-582,585-586,590,712-716,897-898,914-928,945-952,1056,1065,1145-1153,1155-1160,1193,1206-1214,1226,1232-1233,1252,1284-1309,1312-1313,1318-1326,1395-1416,1446-1458,1540-1558,1596-1601,1628,1645-1648,1652-1758
+crates/winc-app/src/view/agent/plan.rs
+  h_3731d806487ea6 21-22,75-87,93-101,108-109,276-283,289,293-297
+crates/winc-app/src/view/agent/transcript.rs
+  h_3731d806487ea6 3-4,49-51,333-335,419-421,565-566,583-585,922-935,956-958
+crates/winc-app/src/view/preview/markdown/viewer.rs
+  h_3731d806487ea6 54-59
+crates/winc-i18n/locales/en-US/agent.ftl
+  h_3731d806487ea6 119-139
+crates/winc-i18n/locales/zh-CN/agent.ftl
+  h_3731d806487ea6 113-133
+crates/winc-i18n/locales/zh-Hant/agent.ftl
+  h_3731d806487ea6 113-133
+crates/winc-typeset/src/lib.rs
+  h_3731d806487ea6 54
+crates/winc-typeset/src/math.rs
+  h_3731d806487ea6 24-87
+crates/winc-typeset/src/memo.rs
+  h_3731d806487ea6 242
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "a1de57fe5cd16b98d58cd4d5587792db2b3c3af8",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
