@@ -1,0 +1,18 @@
+README.md
+  h_3731d806487ea6 18,26,42,55,57,59-63,65,73-74,91,99,264,268
+README.zh-CN.md
+  h_3731d806487ea6 18,26,42,55,57,59-63,65,73-74,91,99,264,268
+VERSION
+  h_3731d806487ea6 1
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "16a907d4b18d7ed8a6349df71f770c655035994e",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
