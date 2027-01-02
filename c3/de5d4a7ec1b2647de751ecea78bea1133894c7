@@ -1,0 +1,20 @@
+README.md
+  h_3731d806487ea6 215-218
+README.zh-CN.md
+  h_3731d806487ea6 215-218
+docs/architecture/krabo-workflow.md
+  h_3731d806487ea6 18-32
+release/README.md
+  h_3731d806487ea6 30-34
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "c3de5d4a7ec1b2647de751ecea78bea1133894c7",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
