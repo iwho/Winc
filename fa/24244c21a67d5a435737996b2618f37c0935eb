@@ -1,0 +1,16 @@
+.github/workflows/ade-release.yml
+  h_3731d806487ea6 212,219-220,228-229,231,236-238,308
+scripts/check-upstream-sync.sh
+  h_3731d806487ea6 99,105,115,121,123,169,174,179
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "fa24244c21a67d5a435737996b2618f37c0935eb",
+  "prompts": {},
+  "humans": {
+    "h_3731d806487ea6": {
+      "author": "jiangsongfang <jiangsongfang@jd.com>"
+    }
+  }
+}
