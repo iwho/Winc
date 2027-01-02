@@ -7,6 +7,7 @@ use super::*;
 pub(super) use items::*;
 pub(super) use tabs::*;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_bot_panel_pill(
     frame: &mut Frame<'_>,
     p: &Palette,

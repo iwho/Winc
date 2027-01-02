@@ -219,6 +219,46 @@ impl RuntimeClient {
     }
 }
 
+/// 判断 `git` 远端 URL 是否指向本地文件系统（无需代理）。
+pub(crate) fn is_local_git_remote(url: &str) -> bool {
+    let u = url.trim();
+    u.starts_with("file://")
+        || u.starts_with('/')
+        || u.starts_with("./")
+        || u.starts_with("../")
+        || (cfg!(windows)
+            && matches!(
+                u.as_bytes(),
+                [letter, b':', b'\\' | b'/', ..] if letter.is_ascii_alphabetic()
+            ))
+}
+
+/// 为会访问远端网络（且远端不是本地路径 / `file://`）的 `git` 命令应用 `Scope::Git` 代理策略。
+pub(crate) fn apply_git_proxy_if_remote(
+    command: &mut std::process::Command,
+    repo_dir: &std::path::Path,
+    remote_url_hint: Option<&str>,
+) -> Result<(), String> {
+    if let Some(url) = remote_url_hint {
+        if is_local_git_remote(url) {
+            return Ok(());
+        }
+        return winc_editor::proxy::apply_for_checked(command, winc_editor::proxy::Scope::Git);
+    }
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["remote", "get-url", "origin"])
+        .output();
+    if let Ok(o) = out
+        && o.status.success()
+        && is_local_git_remote(&String::from_utf8_lossy(&o.stdout))
+    {
+        return Ok(());
+    }
+    winc_editor::proxy::apply_for_checked(command, winc_editor::proxy::Scope::Git)
+}
+
 /// 判断 `git` 参数列表的首个子命令是否会访问远端网络（跳过前置 `-c <k=v>` 与选项参数）。
 pub(crate) fn is_online_git_args(args: &[&str]) -> bool {
     let mut iter = args.iter().copied();

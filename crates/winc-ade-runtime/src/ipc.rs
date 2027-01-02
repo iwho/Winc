@@ -3947,12 +3947,24 @@ mod tests {
             handle.stop();
             assert!(!path.exists());
             // Shutdown released the file lock, without unlinking the lock file.
-            let server = DaemonServer::bind(
-                RuntimeConfig::default(),
-                Some(path),
-                Arc::new(DefaultProviderFactory),
-            )
-            .unwrap();
+            // Briefly retry if a concurrent test thread forked while the lock FD was open.
+            let deadline = std::time::Instant::now() + Duration::from_millis(250);
+            let server = loop {
+                match DaemonServer::bind(
+                    RuntimeConfig::default(),
+                    Some(path.clone()),
+                    Arc::new(DefaultProviderFactory),
+                ) {
+                    Ok(server) => break server,
+                    Err(err)
+                        if err.kind() == io::ErrorKind::AlreadyExists
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) => panic!("re-bind after shutdown failed: {err}"),
+                }
+            };
             server.spawn().unwrap().stop();
             fs::remove_dir_all(dir).unwrap();
         }

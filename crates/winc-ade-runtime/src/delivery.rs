@@ -126,7 +126,7 @@ fn run(path: &Path, exe: &str, args: &[&str]) -> Result<String, String> {
             "--no-replace-objects",
         ]);
         if crate::is_online_git_args(args) {
-            winc_editor::proxy::apply_for_checked(&mut command, winc_editor::proxy::Scope::Git)?;
+            crate::apply_git_proxy_if_remote(&mut command, path, None)?;
         }
     }
     let o = command
@@ -188,6 +188,10 @@ impl Ticket {
     }
 
     /// 桌面显式许可后，在派工工作树实际验证；验证前后均检查版本。
+    ///
+    /// # Errors
+    ///
+    /// 工作树缺失、分支或仓库状态不匹配，或 `cargo check`/`test` 失败时返回错误原因。
     pub fn validate_source(&self, wt: &Path, independent: bool) -> Result<(), String> {
         let verify = || -> Result<(), String> {
             if !wt.exists() {
@@ -201,8 +205,7 @@ impl Ticket {
             let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
             if git(&common)? != self.git(&common)?
                 || git(&["rev-parse", "--show-toplevel"])?
-                    != wt
-                        .canonicalize()
+                    != winc_config::files::canonicalize(wt)
                         .map_err(|e| e.to_string())?
                         .to_string_lossy()
                 || git(&["symbolic-ref", "HEAD"])? != format!("refs/heads/{}", self.source)
@@ -255,6 +258,10 @@ impl Ticket {
         None
     }
     /// 核对外部合入和远端状态。
+    ///
+    /// # Errors
+    ///
+    /// 提案校验失败或 Git 状态读取失败时返回错误原因。
     pub fn reconcile(&self, p: &mut Progress) -> Result<(), String> {
         self.check()?;
         let sha = self.proof.sha.as_str();
@@ -274,6 +281,10 @@ impl Ticket {
         Ok(())
     }
     /// Restrict automatic delivery to small, explicitly low-risk changes.
+    ///
+    /// # Errors
+    ///
+    /// Fails when inspecting the diff or repository state returns a Git error.
     pub fn automatic(&self, settings: &Settings) -> Result<bool, String> {
         if !settings.0[0] || self.proof.risk != "low" {
             return Ok(false);
@@ -351,6 +362,10 @@ impl Ticket {
     }
 
     /// 已登记且绑定架构师的项目使用本地静态验收，禁止运行项目命令。
+    ///
+    /// # Errors
+    ///
+    /// 锁获取失败、基准提交变化、工作树未登记或校验/合入失败时返回错误原因。
     pub fn deliver_passive(
         &self,
         wt: &Path,
@@ -383,7 +398,9 @@ impl Ticket {
         }
         let registered = format!(
             "worktree {}",
-            wt.canonicalize().map_err(|e| e.to_string())?.display()
+            winc_config::files::canonicalize(wt)
+                .map_err(|e| e.to_string())?
+                .display()
         );
         if !self
             .git(&["worktree", "list", "--porcelain", "-z"])?
@@ -399,8 +416,7 @@ impl Ticket {
             if self.git(&["rev-parse", "HEAD"])? != target
                 || git(&common)? != dir
                 || git(&["rev-parse", "--show-toplevel"])?
-                    != wt
-                        .canonicalize()
+                    != winc_config::files::canonicalize(wt)
                         .map_err(|e| e.to_string())?
                         .to_string_lossy()
                 || git(&["symbolic-ref", "HEAD"])? != format!("refs/heads/{}", self.source)
@@ -493,9 +509,7 @@ impl Ticket {
         if self.source == self.target
             || self.git(&["symbolic-ref", "HEAD"])? != format!("refs/heads/{}", self.target)
             || self.git(&["rev-parse", "--show-toplevel"])?
-                != self
-                    .repo
-                    .canonicalize()
+                != winc_config::files::canonicalize(&self.repo)
                     .map_err(|e| e.to_string())?
                     .to_string_lossy()
             || !self
@@ -512,6 +526,10 @@ impl Ticket {
         Ok(())
     }
     /// 对已授权的提案执行快进合入并保存各个阶段。
+    ///
+    /// # Errors
+    ///
+    /// 校验、快进合入、复测、推送或状态持久化失败时返回错误原因。
     pub fn execute(
         &self,
         p: &mut Progress,
@@ -605,6 +623,10 @@ impl Ledger {
                 .is_some_and(|p| p.merged && p.error.is_empty())
     }
     /// 加载持久化快照。
+    ///
+    /// # Errors
+    ///
+    /// 读取或反序列化账本文件失败（文件不存在除外）时返回错误原因。
     pub fn load(path: &Path) -> Result<Self, String> {
         match fs::read(path) {
             Ok(v) => serde_json::from_slice(&v).map_err(|e| e.to_string()),
@@ -613,6 +635,10 @@ impl Ledger {
         }
     }
     /// 原子替换快照。
+    ///
+    /// # Errors
+    ///
+    /// 序列化、写入临时文件或原子重命名失败时返回错误原因。
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let tmp = path.with_extension("delivery.tmp");
         fs::write(&tmp, serde_json::to_vec(self).map_err(|e| e.to_string())?)

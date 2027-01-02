@@ -370,98 +370,6 @@ fn overview_row(
     *y = row.bottom() + 6.0;
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn overview_uses_scoped_timestamped_evidence_and_enabled_schedules() {
-        let schedules: Vec<_> = ["later", "earlier", "paused", "unknown"]
-            .into_iter()
-            .map(|id| ScheduleRecord {
-                id: id.into(),
-                title: id.into(),
-                prompt: String::new(),
-                expr: "@every 1h".into(),
-                enabled: id != "paused",
-                missed_policy: Default::default(),
-            })
-            .collect();
-        let mut runs = BTreeMap::new();
-        for (bot, id, next, last) in [
-            ("a", "later", Some(200), Some(50)),
-            ("a", "earlier", Some(100), Some(75)),
-            ("a", "paused", Some(90), None),
-            ("b", "unknown", Some(10), Some(500)),
-        ] {
-            runs.insert(
-                schedule_run_key(bot, id),
-                ScheduleRunState {
-                    next_run_at: next,
-                    last_run_at: last,
-                    last_status: Some("ok".into()),
-                },
-            );
-        }
-        let item = BotItemRecord {
-            id: "received".into(),
-            from_bot: "b".into(),
-            to_bot: "a".into(),
-            worktree: None,
-            branch: None,
-            kind: BotItemKind::Review,
-            status: BotItemStatus::Open,
-            title: "received task".into(),
-            verdict: None,
-            note: String::new(),
-            version: 1,
-            created_at: 0,
-            updated_at: 0,
-        };
-        let panel = BotPanelState {
-            schedules: &schedules,
-            schedule_runs: &runs,
-            active_bot_id: Some("a"),
-            active_bot_name: None,
-            tab: BotPanelTab::Overview,
-            scroll: 0.0,
-            focus: None,
-            show_done: false,
-            inline_action: None,
-            items: crate::BotItemGroups {
-                received: vec![&item],
-                ..Default::default()
-            },
-            sessions: Vec::new(),
-            dispatches: Vec::new(),
-            total_open_items: 1,
-            files: &[],
-            tree: &Default::default(),
-            file_preview: None,
-        };
-        let next = scheduled_next(&panel);
-        assert_eq!(
-            next.iter()
-                .map(|(s, at)| (s.id.as_str(), *at))
-                .collect::<Vec<_>>(),
-            vec![("earlier", 100), ("later", 200)]
-        );
-        let recent = activities(&panel);
-        assert_eq!(
-            recent.iter().map(|r| r.at).collect::<Vec<_>>(),
-            vec![75, 50]
-        );
-        assert!(
-            recent
-                .iter()
-                .all(|r| matches!(r.target, HitTarget::ShowBotSchedule(_)))
-        );
-        assert!(
-            panel.sessions.iter().all(|s| !s.waiting),
-            "received Open Items are not human approval requests"
-        );
-    }
-}
 
 pub(super) fn pending(i: &BotItemRecord) -> bool {
     i.status == BotItemStatus::Open && matches!(i.kind, BotItemKind::Plan | BotItemKind::Merge)
@@ -488,6 +396,7 @@ fn risk_badge(risk: &str, p: &Palette) -> (&'static str, Color) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_badge(
     frame: &mut Frame<'_>,
     fonts: ShellFonts,
@@ -1138,4 +1047,97 @@ pub(super) fn dashboard(
         out,
     );
     out.main_max_scroll = (end_y + state.main_scroll - body.bottom()).max(0.);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overview_uses_scoped_timestamped_evidence_and_enabled_schedules() {
+        let schedules: Vec<_> = ["later", "earlier", "paused", "unknown"]
+            .into_iter()
+            .map(|id| ScheduleRecord {
+                id: id.into(),
+                title: id.into(),
+                prompt: String::new(),
+                expr: "@every 1h".into(),
+                enabled: id != "paused",
+                missed_policy: Default::default(),
+            })
+            .collect();
+        let mut runs = BTreeMap::new();
+        for (bot, id, next, last) in [
+            ("a", "later", Some(200), Some(50)),
+            ("a", "earlier", Some(100), Some(75)),
+            ("a", "paused", Some(90), None),
+            ("b", "unknown", Some(10), Some(500)),
+        ] {
+            runs.insert(
+                schedule_run_key(bot, id),
+                ScheduleRunState {
+                    next_run_at: next,
+                    last_run_at: last,
+                    last_status: Some("ok".into()),
+                },
+            );
+        }
+        let item = BotItemRecord {
+            id: "received".into(),
+            from_bot: "b".into(),
+            to_bot: "a".into(),
+            worktree: None,
+            branch: None,
+            kind: BotItemKind::Review,
+            status: BotItemStatus::Open,
+            title: "received task".into(),
+            verdict: None,
+            note: String::new(),
+            version: 1,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let panel = BotPanelState {
+            schedules: &schedules,
+            schedule_runs: &runs,
+            active_bot_id: Some("a"),
+            active_bot_name: None,
+            tab: BotPanelTab::Overview,
+            scroll: 0.0,
+            focus: None,
+            show_done: false,
+            inline_action: None,
+            items: crate::BotItemGroups {
+                received: vec![&item],
+                ..Default::default()
+            },
+            sessions: Vec::new(),
+            dispatches: Vec::new(),
+            total_open_items: 1,
+            files: &[],
+            tree: &Default::default(),
+            file_preview: None,
+        };
+        let next = scheduled_next(&panel);
+        assert_eq!(
+            next.iter()
+                .map(|(s, at)| (s.id.as_str(), *at))
+                .collect::<Vec<_>>(),
+            vec![("earlier", 100), ("later", 200)]
+        );
+        let recent = activities(&panel);
+        assert_eq!(
+            recent.iter().map(|r| r.at).collect::<Vec<_>>(),
+            vec![75, 50]
+        );
+        assert!(
+            recent
+                .iter()
+                .all(|r| matches!(r.target, HitTarget::ShowBotSchedule(_)))
+        );
+        assert!(
+            panel.sessions.iter().all(|s| !s.waiting),
+            "received Open Items are not human approval requests"
+        );
+    }
 }

@@ -119,7 +119,7 @@ pub(crate) fn connect_pooled(
 ) -> io::Result<Box<dyn AgentProvider>> {
     let key = PoolKey {
         backend,
-        root: std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone()),
+        root: winc_config::files::canonicalize(&root).unwrap_or_else(|_| root.clone()),
         skip_permissions,
         executable: executable.clone(),
     };

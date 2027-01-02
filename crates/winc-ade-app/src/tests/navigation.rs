@@ -276,7 +276,7 @@ fn bound_bot_and_workspace_scopes_do_not_cross_activate_or_drop_tabs() {
     shell.follow_bot_session(&[bot_tab]);
     assert_eq!(shell.active_bot_id.as_deref(), Some("bot-repo"));
     let plain_tab = sample_session(&repo, None, "plain-1", true, true, 2);
-    shell.follow_bot_session(&[plain_tab.clone()]);
+    shell.follow_bot_session(std::slice::from_ref(&plain_tab));
     assert!(shell.active_bot_id.is_none());
 
     // Persisting the ordinary scope keeps the unseen Bot's saved tab intact.

@@ -180,8 +180,7 @@ impl WincAdeShell {
                                 .items
                                 .iter()
                                 .find(|i| i.id == *id && i.kind == BotItemKind::Merge)
-                        {
-                            if let Err(e) = self.runtime.send(RuntimeCommand::CreateBotItem(
+                            && let Err(e) = self.runtime.send(RuntimeCommand::CreateBotItem(
                                 winc_ade_runtime::BotItemRequest {
                                     from_bot: i.from_bot.clone(),
                                     to_bot: i.to_bot.clone(),
@@ -191,13 +190,13 @@ impl WincAdeShell {
                                     title: t!("ade-delivery-followup-title", id = id.as_str()),
                                     note: progress.error.clone(),
                                 },
-                            )) {
-                                self.runtime_notices.push(t!(
-                                    "ade-delivery-followup-failed",
-                                    id = id.as_str(),
-                                    err = e.to_string(),
-                                ));
-                            }
+                            ))
+                        {
+                            self.runtime_notices.push(t!(
+                                "ade-delivery-followup-failed",
+                                id = id.as_str(),
+                                err = e.to_string(),
+                            ));
                         }
                     }
                     self.ledger = l;

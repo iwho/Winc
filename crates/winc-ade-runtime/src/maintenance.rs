@@ -280,6 +280,68 @@ pub(crate) fn prepare(home: &Path, key: &str) -> io::Result<String> {
         proposal(home, key).display()
     ))
 }
+
+/// Record the latest local cleanup result.
+pub fn record_cleanup(home: &Path, removed: usize, total: usize) {
+    let dir = home.join(".runtime");
+    if safe_dir(home) && !dir.exists() {
+        let _ = fs::create_dir(&dir);
+    }
+    if safe_dir(&dir) {
+        let _ = crate::bot_home::atomic_write(
+            &dir.join("last-cleanup"),
+            &format!(
+                "{} 清理 {removed}/{total}",
+                chrono::Local::now().format("%F %R")
+            ),
+        );
+    }
+}
+/// Read the selected Bot's local maintenance result.
+pub fn last_cleanup(home: &Path) -> String {
+    let dir = home.join(".runtime");
+    let path = dir.join("last-cleanup");
+    if safe_dir(&dir)
+        && path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() < 256)
+    {
+        fs::read_to_string(path).unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+/// Display a run in the local time zone.
+pub fn local_time(t: u64) -> String {
+    chrono::DateTime::from_timestamp(t as i64, 0)
+        .map(|d| d.with_timezone(&chrono::Local).format("%F %R").to_string())
+        .unwrap_or_default()
+}
+
+/// Compare active workspace paths, including Windows paths from synchronized sessions.
+pub fn same_workspace(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let drive = |p: &Path| matches!(p.to_str().map(str::as_bytes),Some([letter,b':',b'/'|b'\\',..]) if letter.is_ascii_alphabetic());
+    if cfg!(windows) || (drive(a) && drive(b)) {
+        let normalize = |p: &Path| {
+            p.to_string_lossy()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase()
+        };
+        let na = normalize(a);
+        let nb = normalize(b);
+        !na.is_empty() && na == nb
+    } else {
+        let normalize = |p: &Path| p.to_string_lossy().trim_end_matches('/').to_owned();
+        let na = normalize(a);
+        let nb = normalize(b);
+        !na.is_empty() && na == nb
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,66 +450,5 @@ mod tests {
             "edited"
         );
         fs::remove_dir_all(root).unwrap();
-    }
-}
-
-/// Record the latest local cleanup result.
-pub fn record_cleanup(home: &Path, removed: usize, total: usize) {
-    let dir = home.join(".runtime");
-    if safe_dir(home) && !dir.exists() {
-        let _ = fs::create_dir(&dir);
-    }
-    if safe_dir(&dir) {
-        let _ = crate::bot_home::atomic_write(
-            &dir.join("last-cleanup"),
-            &format!(
-                "{} 清理 {removed}/{total}",
-                chrono::Local::now().format("%F %R")
-            ),
-        );
-    }
-}
-/// Read the selected Bot's local maintenance result.
-pub fn last_cleanup(home: &Path) -> String {
-    let dir = home.join(".runtime");
-    let path = dir.join("last-cleanup");
-    if safe_dir(&dir)
-        && path
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_file() && m.len() < 256)
-    {
-        fs::read_to_string(path).unwrap_or_default()
-    } else {
-        String::new()
-    }
-}
-/// Display a run in the local time zone.
-pub fn local_time(t: u64) -> String {
-    chrono::DateTime::from_timestamp(t as i64, 0)
-        .map(|d| d.with_timezone(&chrono::Local).format("%F %R").to_string())
-        .unwrap_or_default()
-}
-
-/// Compare active workspace paths, including Windows paths from synchronized sessions.
-pub fn same_workspace(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    let drive = |p: &Path| matches!(p.to_str().map(str::as_bytes),Some([letter,b':',b'/'|b'\\',..]) if letter.is_ascii_alphabetic());
-    if cfg!(windows) || (drive(a) && drive(b)) {
-        let normalize = |p: &Path| {
-            p.to_string_lossy()
-                .replace('/', "\\")
-                .trim_end_matches('\\')
-                .to_ascii_lowercase()
-        };
-        let na = normalize(a);
-        let nb = normalize(b);
-        !na.is_empty() && na == nb
-    } else {
-        let normalize = |p: &Path| p.to_string_lossy().trim_end_matches('/').to_owned();
-        let na = normalize(a);
-        let nb = normalize(b);
-        !na.is_empty() && na == nb
     }
 }
