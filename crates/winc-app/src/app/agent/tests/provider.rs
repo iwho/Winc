@@ -1203,7 +1203,7 @@ fn mixed_chinese_markdown_keeps_short_code_and_closing_punctuation_together() {
 }
 
 #[test]
-fn collapsing_process_keeps_the_final_reply_clear_and_bottom_aligned() {
+fn collapsing_process_transitions_the_final_reply_smoothly_to_top_reading_mode() {
     let (mut app, turn) = test_panel(0);
     app.config.ui_animations = Some(true);
     let panel = app.agent.as_mut().unwrap();
@@ -1220,6 +1220,9 @@ fn collapsing_process_keeps_the_final_reply_clear_and_bottom_aligned() {
         DeltaKind::Output,
         "Tool output".into(),
     ));
+    // First paint while only process cards exist so the user has seen the expanded process.
+    paint(&mut app);
+    let panel = app.agent.as_mut().unwrap();
     panel.event(Event::Delta(
         turn.clone(),
         "final".into(),
@@ -1232,19 +1235,17 @@ fn collapsing_process_keeps_the_final_reply_clear_and_bottom_aligned() {
     let chat = panel.transcript().unwrap();
     chat.layout_processes(true, true);
     assert!(chat.process_animating);
+    assert!(chat.reading_anchor.is_some());
     let process = chat.first;
     let reply = process + 2;
 
-    let mut reply_top: Option<f32> = None;
-    for time in [PROCESS_COLLAPSE / 4, PROCESS_COLLAPSE / 2] {
+    let mut reply_tops = Vec::new();
+    for time in [PROCESS_COLLAPSE / 4, PROCESS_COLLAPSE / 2, PROCESS_COLLAPSE] {
         let chat = app.agent.as_mut().unwrap().transcript().unwrap();
         chat.cards[0].process_collapse = Some(super::super::animation::Clock::frozen(
             time,
             PROCESS_COLLAPSE,
         ));
-        // A pending follow position from streaming must not compete with the collapse.
-        chat.follow_smooth = true;
-        chat.follow_pos = Some((process, 0.0));
         paint(&mut app);
 
         let panel = app.agent.as_mut().unwrap();
@@ -1255,7 +1256,6 @@ fn collapsing_process_keeps_the_final_reply_clear_and_bottom_aligned() {
             .map(|hit| hit.rect.y)
             .reduce(f32::min)
             .expect("final reply stays visible during collapse");
-        assert!(panel.text_hits.iter().any(|hit| hit.card == process));
         assert!(
             panel
                 .text_hits
@@ -1263,12 +1263,21 @@ fn collapsing_process_keeps_the_final_reply_clear_and_bottom_aligned() {
                 .filter(|hit| hit.card == process)
                 .all(|hit| hit.rect.bottom() + 1.0 <= top)
         );
-        if let Some(previous) = reply_top {
-            assert!((top - previous).abs() < 1.0);
-        }
-        reply_top = Some(top);
+        reply_tops.push(top);
         assert!(!panel.transcript().unwrap().follow_animating);
     }
+    assert!(
+        reply_tops[1] <= reply_tops[0] && reply_tops[2] <= reply_tops[1],
+        "final reply should glide smoothly upward toward top reading position: {reply_tops:?}"
+    );
+    let viewport_y = app.agent.as_ref().unwrap().viewport.y;
+    assert!(
+        reply_tops[2] >= viewport_y + PROCESS_ROW
+            && reply_tops[2] <= viewport_y + PROCESS_ROW + 8.0,
+        "final reply should settle directly below PROCESS_ROW: top={} viewport_y={viewport_y}",
+        reply_tops[2]
+    );
+    assert!(!app.agent.as_mut().unwrap().transcript().unwrap().reading_animating);
 }
 
 #[test]

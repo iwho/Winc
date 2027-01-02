@@ -3527,3 +3527,209 @@ fn core_theme_palette_baseline_is_preserved() {
     assert_eq!(day.sidebar_bg, cpui_render::Color::hex(0xFBFBFC));
     assert_eq!(day.accent, cpui_render::Color::hex(0x2B66D2));
 }
+
+#[test]
+fn execution_process_uses_stepped_scrolling_below_and_above_threshold() {
+    let (mut app, turn) = test_panel(0);
+    app.config.ui_animations = Some(true);
+    let panel = app.agent.as_mut().unwrap();
+    panel.event(Event::TurnStarted(None, turn.clone()));
+    panel.event(Event::Delta(
+        turn.clone(),
+        "tool".into(),
+        DeltaKind::Output,
+        "running".into(),
+    ));
+    panel.event(Event::Delta(
+        turn.clone(),
+        "progress".into(),
+        DeltaKind::Commentary,
+        "Progress line\n".repeat(40),
+    ));
+    paint(&mut app);
+    let initial = app
+        .agent
+        .as_mut()
+        .unwrap()
+        .transcript()
+        .unwrap()
+        .follow_pos
+        .unwrap();
+
+    // Small growth (< PROCESS_STEP_MIN) should hold the viewport still during execution.
+    app.agent.as_mut().unwrap().event(Event::Delta(
+        turn.clone(),
+        "progress".into(),
+        DeltaKind::Commentary,
+        "\nOne more line".into(),
+    ));
+    paint(&mut app);
+    {
+        let chat = app.agent.as_mut().unwrap().transcript().unwrap();
+        assert_eq!(chat.follow_pos.unwrap(), initial);
+        assert!(!chat.follow_stepping);
+        assert!(!chat.follow_animating);
+    }
+
+    // Large growth (>= step threshold) triggers stepped gliding toward bottom.
+    app.agent.as_mut().unwrap().event(Event::Delta(
+        turn,
+        "progress".into(),
+        DeltaKind::Commentary,
+        "\n\nBurst line".repeat(20),
+    ));
+    paint(&mut app);
+    let chat = app.agent.as_mut().unwrap().transcript().unwrap();
+    assert!(chat.follow_stepping);
+    assert!(chat.follow_animating);
+    let after = chat.follow_pos.unwrap();
+    assert!(after.0 > initial.0 || after.1 > initial.1);
+}
+
+#[test]
+fn final_answer_reading_mode_pins_top_and_allows_jumping_to_bottom() {
+    let (mut app, turn) = test_panel(0);
+    app.config.ui_animations = Some(true);
+    let panel = app.agent.as_mut().unwrap();
+    panel.event(Event::TurnStarted(None, turn.clone()));
+    panel.event(Event::Delta(
+        turn.clone(),
+        "progress".into(),
+        DeltaKind::Commentary,
+        "Checking repository files.\n\n".repeat(30),
+    ));
+    panel.event(Event::Delta(
+        turn.clone(),
+        "tool".into(),
+        DeltaKind::Output,
+        "tool output".into(),
+    ));
+    // Paint expanded process first so process_was_visible is true.
+    paint(&mut app);
+
+    // Final answer arrives while the turn is still running.
+    app.agent.as_mut().unwrap().event(Event::Delta(
+        turn.clone(),
+        "final".into(),
+        DeltaKind::Message,
+        "Opening line of final answer.".into(),
+    ));
+    paint(&mut app);
+    {
+        let chat = app.agent.as_mut().unwrap().transcript().unwrap();
+        assert!(chat.reading_anchor.is_some());
+        assert!(chat.process_animating);
+        assert!(chat.reading_animating);
+    }
+    assert!(app.agent_animating());
+
+    // Finish collapse animation: viewport settles at leader (PROCESS_ROW at top).
+    {
+        let chat = app.agent.as_mut().unwrap().transcript().unwrap();
+        chat.cards[0].process_collapse = Some(super::super::animation::Clock::frozen(
+            PROCESS_COLLAPSE,
+            PROCESS_COLLAPSE,
+        ));
+    }
+    paint(&mut app);
+    let leader_ordinal = app.agent.as_mut().unwrap().transcript().unwrap().first;
+    assert_eq!(
+        app.agent.as_mut().unwrap().transcript().unwrap().follow_pos,
+        Some((leader_ordinal, 0.0))
+    );
+
+    // Stream a long final answer: top stays pinned and Follow button appears.
+    app.agent.as_mut().unwrap().event(Event::Delta(
+        turn,
+        "final".into(),
+        DeltaKind::Message,
+        "\n\nMore answer content.".repeat(60),
+    ));
+    paint(&mut app);
+    let panel = app.agent.as_ref().unwrap();
+    let follow_hit = panel
+        .hits
+        .iter()
+        .find_map(|(rect, hit)| matches!(hit, Hit::Follow).then_some(*rect));
+    assert!(
+        follow_hit.is_some(),
+        "Follow button should appear when final answer overflows below reading viewport"
+    );
+    assert_eq!(
+        app.agent.as_mut().unwrap().transcript().unwrap().follow_pos,
+        Some((leader_ordinal, 0.0))
+    );
+
+    // Clicking Follow exits reading mode and stays at bottom without re-anchoring.
+    let rect = follow_hit.unwrap();
+    assert!(app.agent_click(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0));
+    paint(&mut app);
+    let chat = app.agent.as_mut().unwrap().transcript().unwrap();
+    assert!(chat.reading_anchor.is_none());
+    assert!(chat.anchor.is_none());
+}
+
+#[test]
+fn acp_intermediate_message_followed_by_tool_exits_reading_mode() {
+    let (mut app, turn) = test_panel(0);
+    app.config.ui_animations = Some(false);
+    let panel = app.agent.as_mut().unwrap();
+    panel.event(Event::TurnStarted(None, turn.clone()));
+    panel.event(Event::Delta(
+        turn.clone(),
+        "tool1".into(),
+        DeltaKind::Output,
+        "first tool".into(),
+    ));
+    paint(&mut app);
+
+    // Intermediate note arrives as Message -> enters reading mode.
+    app.agent.as_mut().unwrap().event(Event::Delta(
+        turn.clone(),
+        "note".into(),
+        DeltaKind::Message,
+        "Let me check one more file.".into(),
+    ));
+    paint(&mut app);
+    assert!(
+        app.agent
+            .as_mut()
+            .unwrap()
+            .transcript()
+            .unwrap()
+            .reading_anchor
+            .is_some()
+    );
+
+    // Another tool arrives -> note is demoted to Commentary and reading mode exits cleanly.
+    app.agent.as_mut().unwrap().event(Event::Delta(
+        turn.clone(),
+        "tool2".into(),
+        DeltaKind::Output,
+        "second tool".into(),
+    ));
+    paint(&mut app);
+    {
+        let chat = app.agent.as_mut().unwrap().transcript().unwrap();
+        assert!(chat.reading_anchor.is_none());
+        assert_eq!(chat.cards[1].item.kind, ItemKind::Commentary);
+    }
+
+    // Real final answer arrives -> re-enters reading mode cleanly.
+    app.agent.as_mut().unwrap().event(Event::Delta(
+        turn,
+        "final".into(),
+        DeltaKind::Message,
+        "All done.".into(),
+    ));
+    paint(&mut app);
+    assert!(
+        app.agent
+            .as_mut()
+            .unwrap()
+            .transcript()
+            .unwrap()
+            .reading_anchor
+            .is_some()
+    );
+}

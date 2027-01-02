@@ -331,6 +331,19 @@ impl BufferedDelta {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActiveTurnProcess {
+    None,
+    InProcess {
+        leader: usize,
+    },
+    FinalAnswer {
+        leader: usize,
+        answer_start: usize,
+        user_expanded: bool,
+    },
+}
+
 pub(crate) struct Transcript {
     pub(crate) cards: VecDeque<Card>,
     pub(crate) indices: HashMap<(TurnKey, String), usize>,
@@ -342,6 +355,14 @@ pub(crate) struct Transcript {
     pub(crate) follow_last_tick: Option<Instant>,
     pub(crate) follow_smooth: bool,
     pub(crate) follow_animating: bool,
+    pub(crate) follow_stepping: bool,
+    pub(crate) follow_step_wait_since: Option<Instant>,
+    pub(crate) follow_step_wait_lag: f32,
+    pub(crate) reading_anchor: Option<(TurnKey, usize)>,
+    pub(crate) reading_from_offset: Option<f32>,
+    pub(crate) reading_glide: Option<super::animation::Clock>,
+    pub(crate) reading_animating: bool,
+    pub(crate) reading_seen_turn: Option<TurnKey>,
     pub(crate) unread: bool,
     pub(crate) laid: std::ops::Range<usize>,
     pub(crate) heights: heights::HeightIndex,
@@ -375,6 +396,14 @@ impl Default for Transcript {
             follow_last_tick: None,
             follow_smooth: false,
             follow_animating: false,
+            follow_stepping: false,
+            follow_step_wait_since: None,
+            follow_step_wait_lag: 0.0,
+            reading_anchor: None,
+            reading_from_offset: None,
+            reading_glide: None,
+            reading_animating: false,
+            reading_seen_turn: None,
             unread: false,
             laid: 0..0,
             heights: heights::HeightIndex::default(),
@@ -450,10 +479,20 @@ impl Transcript {
                 }
                 end += 1;
             }
+            let has_final_answer = last_process.is_some_and(|last| {
+                (last + 1..end).any(|index| {
+                    let card = &self.cards[index];
+                    card.item.kind == ItemKind::Message && !card.item.text.trim().is_empty()
+                })
+            });
+            let should_collapse = leader.is_some_and(|index| {
+                let lead = &self.cards[index];
+                lead.turn_finished || has_final_answer
+            });
             let expanded = leader.is_some_and(|index| {
                 let lead = &self.cards[index];
                 lead.process_expanded
-                    .unwrap_or(expanded_by_default && !lead.turn_finished)
+                    .unwrap_or(expanded_by_default && !should_collapse)
             });
             let share = leader.map_or(1.0, |index| {
                 let lead = &mut self.cards[index];
@@ -461,7 +500,7 @@ impl Transcript {
                     lead.process_collapse = None;
                     return f32::from(expanded);
                 }
-                if lead.turn_finished
+                if should_collapse
                     && process_was_visible
                     && lead.process_expanded.is_none()
                     && lead
@@ -602,6 +641,8 @@ impl Transcript {
         self.groups_dirty = true;
         self.bytes = 0;
         self.anchor = None;
+        self.clear_reading_mode();
+        self.reading_seen_turn = None;
         self.reset_follow_state();
         self.unread = false;
         self.laid = 0..0;
@@ -622,6 +663,63 @@ impl Transcript {
         self.follow_last_tick = None;
         self.follow_smooth = false;
         self.follow_animating = false;
+        self.follow_stepping = false;
+        self.follow_step_wait_since = None;
+        self.follow_step_wait_lag = 0.0;
+    }
+
+    pub(crate) fn clear_reading_mode(&mut self) {
+        self.reading_anchor = None;
+        self.reading_from_offset = None;
+        self.reading_glide = None;
+        self.reading_animating = false;
+    }
+
+    pub(crate) fn start_reading_glide(&mut self) {
+        self.reading_glide = Some(super::animation::Clock::new(PROCESS_COLLAPSE));
+    }
+
+    pub(crate) fn active_turn_process_state(&self) -> ActiveTurnProcess {
+        let Some(last_card) = self.cards.back() else {
+            return ActiveTurnProcess::None;
+        };
+        let turn = &last_card.turn;
+        let len = self.cards.len();
+        let first = self
+            .cards
+            .iter()
+            .position(|card| card.turn == *turn)
+            .unwrap_or(0);
+        let last_process = (first..len).rev().find(|&index| {
+            let card = &self.cards[index];
+            card.is_process() && card.item.kind != ItemKind::Commentary
+        });
+        let Some(last_process) = last_process else {
+            return ActiveTurnProcess::None;
+        };
+        let leader = (first..len)
+            .find(|&index| self.cards[index].process_summary.is_some())
+            .or_else(|| {
+                (first..len).find(|&index| {
+                    let card = &self.cards[index];
+                    card.is_process() && !card.empty_commentary()
+                })
+            });
+        let Some(leader) = leader else {
+            return ActiveTurnProcess::None;
+        };
+        if let Some(answer_start) = (last_process + 1..len).find(|&index| {
+            let card = &self.cards[index];
+            card.item.kind == ItemKind::Message && !card.item.text.trim().is_empty()
+        }) {
+            ActiveTurnProcess::FinalAnswer {
+                leader,
+                answer_start,
+                user_expanded: self.cards[leader].process_expanded == Some(true),
+            }
+        } else {
+            ActiveTurnProcess::InProcess { leader }
+        }
     }
 
     pub(crate) fn arm_smooth_follow(&mut self) {
@@ -1083,6 +1181,13 @@ impl Transcript {
         if self.cards.len() == MAX_CARDS {
             self.pop_front();
         }
+        if self
+            .reading_anchor
+            .as_ref()
+            .is_some_and(|(turn, _)| *turn != card.turn)
+        {
+            self.clear_reading_mode();
+        }
         self.bytes += card.item.text.len() + card.item.output.len();
         self.heights.push_back(card.display_height());
         self.processes_dirty = true;
@@ -1159,6 +1264,8 @@ impl Transcript {
         let old_exit = card.item.exit_code;
         let old_files_len = card.item.files.len();
         let was_empty_commentary = card.empty_commentary();
+        let was_empty_message =
+            card.item.kind == ItemKind::Message && card.item.text.trim().is_empty();
         let old_turn_finished = card.turn_finished;
         if card.message_time.is_none()
             && matches!(kind, ItemKind::User | ItemKind::Message | ItemKind::FileChange)
@@ -1170,9 +1277,12 @@ impl Transcript {
         self.bytes -= card.item.text.len() + card.item.output.len();
         update(card);
         self.bytes += card.item.text.len() + card.item.output.len();
+        let is_empty_message =
+            card.item.kind == ItemKind::Message && card.item.text.trim().is_empty();
         if card.item.kind != old_kind
             || card.turn_finished != old_turn_finished
             || card.empty_commentary() != was_empty_commentary
+            || is_empty_message != was_empty_message
         {
             self.processes_dirty = true;
         }
@@ -1196,10 +1306,15 @@ impl Transcript {
         let Some(last) = self.cards.len().checked_sub(1) else {
             return;
         };
+        let reading_pos = self.reading_anchor.as_ref().and_then(|(_, ordinal)| {
+            let idx = ordinal.checked_sub(self.first)?;
+            (idx < self.cards.len()).then_some((*ordinal, 0.0))
+        });
         let (bottom, bottom_offset) = self.bottom(viewport);
         let (mut row, mut offset) = self
             .anchor
             .or(self.follow_pos)
+            .or(reading_pos)
             .map_or((bottom, bottom_offset), |(row, offset)| {
                 (row.saturating_sub(self.first).min(last), offset)
             });
@@ -1217,6 +1332,7 @@ impl Transcript {
         {
             self.follow();
         } else {
+            self.clear_reading_mode();
             self.reset_follow_state();
             self.flush_stream(None);
             self.anchor = Some((self.first + row, offset.max(0.0)));
@@ -1236,6 +1352,7 @@ impl Transcript {
 
     pub(crate) fn follow(&mut self) {
         self.anchor = None;
+        self.clear_reading_mode();
         self.unread = false;
         self.reset_follow_state();
         self.flush_stream(None);

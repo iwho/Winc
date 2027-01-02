@@ -107,7 +107,7 @@ pub(crate) const TOOL_BOX_EXPANDED_MAX_EXTRA: f32 = 280.0;
 /// 工具框在展开工具卡片时的总高度上限。
 pub(crate) const TOOL_BOX_EXPANDED_MAX_HEIGHT: f32 =
     TOOL_BOX_MAX_HEIGHT + TOOL_BOX_EXPANDED_MAX_EXTRA;
-const PROCESS_COLLAPSE: Duration = Duration::from_millis(300);
+pub(crate) const PROCESS_COLLAPSE: Duration = Duration::from_millis(300);
 
 mod panel;
 mod panes;
@@ -2380,9 +2380,9 @@ impl App {
         };
         let process_animating = panel.tab == Tab::Chat
             && panel.approval().is_none()
-            && panel
-                .current()
-                .is_some_and(|session| session.transcript.process_animating);
+            && panel.current().is_some_and(|session| {
+                session.transcript.process_animating || session.transcript.reading_animating
+            });
         let base_wake = quota_wake
             .into_iter()
             .chain(scrollbar_wake)
@@ -2470,6 +2470,7 @@ impl App {
                                 || session.transcript.fade_animating(now)
                                 || session.transcript.follow_animating
                                 || session.transcript.process_animating
+                                || session.transcript.reading_animating
                         })))
         };
         self.agent.as_deref().is_some_and(active)

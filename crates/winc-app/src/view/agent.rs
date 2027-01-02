@@ -55,6 +55,14 @@ const RUNNING_SPIN_SCALE: f32 = 0.5;
 const FOLLOW_RESPONSE_SECS: f32 = 0.075;
 const FOLLOW_MAX_SPEED: f32 = 720.0;
 const FOLLOW_MAX_CARDS_GAP: usize = 16;
+// Execution-process stepped (hysteresis) scrolling keeps lines still while reading.
+const PROCESS_STEP_FRACTION: f32 = 0.28;
+const PROCESS_STEP_MIN: f32 = 80.0;
+const PROCESS_STEP_MAX: f32 = 180.0;
+const PROCESS_FOLLOW_RESPONSE_SECS: f32 = 0.16;
+const PROCESS_FOLLOW_MAX_SPEED: f32 = 420.0;
+const PROCESS_STEP_IDLE_SECS: std::time::Duration = std::time::Duration::from_millis(450);
+const READING_ANSWER_FADE_DEPTH: f32 = 0.40;
 const STREAM_FADE_CHARS: usize = 28;
 
 /// 流式文字末端的透明度渐变；只保存总字符数和当前强度，不保存每个字符的时间或颜色。
@@ -444,6 +452,28 @@ fn follow_advance(
     let mut row = from.0;
     let mut offset = from.1 + step;
     let last = cards.len().saturating_sub(1);
+    while row < last && offset >= cards[row].display_height() {
+        offset -= cards[row].display_height();
+        row += 1;
+    }
+    (row, offset.max(0.0))
+}
+
+fn position_relative_to_card(
+    cards: &std::collections::VecDeque<Card>,
+    anchor_index: usize,
+    signed_offset: f32,
+) -> (usize, f32) {
+    if cards.is_empty() {
+        return (0, 0.0);
+    }
+    let last = cards.len() - 1;
+    let mut row = anchor_index.min(last);
+    let mut offset = signed_offset;
+    while offset < 0.0 && row > 0 {
+        row -= 1;
+        offset += cards[row].display_height();
+    }
     while row < last && offset >= cards[row].display_height() {
         offset -= cards[row].display_height();
         row += 1;

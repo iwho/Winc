@@ -69,8 +69,99 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
         chat.layout_execution_groups(workspace_root.as_deref());
         let mut laid_min = chat.cards.len();
         let mut laid_max = 0usize;
+        let same_layout = chat.follow_layout == Some((width, area.h));
+        let process_state = chat.active_turn_process_state();
+        let mut reading_answer_fade: Option<(usize, f32)> = None;
+        let active_turn_key = chat.cards.back().map(|card| card.turn.clone());
+        match (process_state, active_turn_key.as_ref()) {
+            (crate::app::agent::ActiveTurnProcess::InProcess { .. }, Some(turn))
+                if chat
+                    .reading_anchor
+                    .as_ref()
+                    .is_some_and(|(anchored_turn, _)| anchored_turn == turn) =>
+            {
+                chat.clear_reading_mode();
+                if chat.reading_seen_turn.as_ref() == Some(turn) {
+                    chat.reading_seen_turn = None;
+                }
+            }
+            (
+                crate::app::agent::ActiveTurnProcess::FinalAnswer {
+                    leader,
+                    user_expanded,
+                    ..
+                },
+                Some(turn),
+            ) if chat.anchor.is_none()
+                && !user_expanded
+                && chat.reading_seen_turn.as_ref() != Some(turn) =>
+            {
+                let from_offset = if app.animations_on()
+                    && same_layout
+                    && let Some((prev_ordinal, prev_offset)) = chat.follow_pos
+                    && prev_ordinal >= chat.first
+                    && prev_ordinal - chat.first < chat.cards.len()
+                {
+                    let prev_first = prev_ordinal - chat.first;
+                    let prev_offset = prev_offset.min(chat.cards[prev_first].display_height());
+                    let lo = leader.min(prev_first);
+                    let hi = leader.max(prev_first);
+                    for index in lo..=hi {
+                        let (height, laid) = {
+                            let card = &mut chat.cards[index];
+                            if !card.process_hidden
+                                && !card.in_tool_box
+                                && card.tool_box_head.is_none()
+                            {
+                                layout_card(frame, app, card, width);
+                                (card.display_height(), true)
+                            } else {
+                                (card.display_height(), false)
+                            }
+                        };
+                        if laid {
+                            laid_min = laid_min.min(index);
+                            laid_max = laid_max.max(index + 1);
+                        }
+                        chat.heights.set(index, height);
+                    }
+                    Some(follow_distance(
+                        &chat.cards,
+                        (leader, 0.0),
+                        (prev_first, prev_offset),
+                    ))
+                } else {
+                    None
+                };
+                chat.reading_seen_turn = Some(turn.clone());
+                chat.reading_anchor = Some((turn.clone(), chat.first + leader));
+                chat.reading_from_offset = from_offset.filter(|offset| offset.abs() > 0.5);
+                if chat.reading_from_offset.is_some()
+                    && chat.cards[leader].process_collapse.is_none()
+                {
+                    chat.start_reading_glide();
+                } else {
+                    chat.reading_glide = None;
+                }
+                chat.follow_animating = false;
+                chat.follow_smooth = false;
+                chat.follow_stepping = false;
+                chat.follow_step_wait_since = None;
+                chat.follow_step_wait_lag = 0.0;
+                chat.follow_last_tick = None;
+            }
+            _ => {}
+        }
+        let reading_leader = chat.reading_anchor.as_ref().and_then(|(_, ordinal)| {
+            let index = ordinal.checked_sub(chat.first)?;
+            (index < chat.cards.len()).then_some(index)
+        });
+        if chat.reading_anchor.is_some() && reading_leader.is_none() {
+            chat.clear_reading_mode();
+        }
         let (first, offset) = if let Some((ordinal, offset)) = chat.anchor {
             chat.reset_follow_state();
+            chat.reading_animating = false;
             chat.follow_layout = Some((width, area.h));
             let mut first = ordinal.saturating_sub(chat.first).min(chat.cards.len() - 1);
             while first > 0 && chat.cards[first].display_height() <= 0.0 {
@@ -97,7 +188,93 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
             };
             chat.anchor = Some((chat.first + first, offset));
             (first, offset)
+        } else if let Some(leader) = reading_leader {
+            chat.follow_layout = Some((width, area.h));
+            chat.follow_animating = false;
+            chat.follow_smooth = false;
+            chat.follow_stepping = false;
+            chat.follow_step_wait_since = None;
+            chat.follow_step_wait_lag = 0.0;
+            chat.follow_last_tick = None;
+            let transition_share = if app.animations_on() && same_layout {
+                chat.cards[leader]
+                    .process_collapse
+                    .or(chat.reading_glide)
+                    .map_or(0.0, |clock| clock.fade_out())
+            } else {
+                0.0
+            };
+            if transition_share > 0.0 {
+                if let crate::app::agent::ActiveTurnProcess::FinalAnswer { answer_start, .. } =
+                    process_state
+                {
+                    let opacity = (1.0 - READING_ANSWER_FADE_DEPTH * transition_share)
+                        .clamp(1.0 - READING_ANSWER_FADE_DEPTH, 1.0);
+                    reading_answer_fade = Some((answer_start, opacity));
+                }
+                let from_offset = chat.reading_from_offset.unwrap_or(0.0);
+                let cur_signed = from_offset * transition_share;
+                let mut walk = leader;
+                if cur_signed < 0.0 {
+                    let mut remaining = -cur_signed;
+                    while walk > 0 && remaining > 0.0 {
+                        walk -= 1;
+                        let (height, laid) = {
+                            let card = &mut chat.cards[walk];
+                            if !card.process_hidden
+                                && !card.in_tool_box
+                                && card.tool_box_head.is_none()
+                            {
+                                layout_card(frame, app, card, width);
+                                (card.display_height(), true)
+                            } else {
+                                (card.display_height(), false)
+                            }
+                        };
+                        if laid {
+                            laid_min = laid_min.min(walk);
+                            laid_max = laid_max.max(walk + 1);
+                        }
+                        chat.heights.set(walk, height);
+                        remaining -= height;
+                    }
+                } else {
+                    let mut remaining = cur_signed;
+                    while walk < chat.cards.len() && remaining > 0.0 {
+                        let (height, laid) = {
+                            let card = &mut chat.cards[walk];
+                            if !card.process_hidden
+                                && !card.in_tool_box
+                                && card.tool_box_head.is_none()
+                            {
+                                layout_card(frame, app, card, width);
+                                (card.display_height(), true)
+                            } else {
+                                (card.display_height(), false)
+                            }
+                        };
+                        if laid {
+                            laid_min = laid_min.min(walk);
+                            laid_max = laid_max.max(walk + 1);
+                        }
+                        chat.heights.set(walk, height);
+                        remaining -= height;
+                        walk += 1;
+                    }
+                }
+                chat.reading_animating = true;
+                let pos = position_relative_to_card(&chat.cards, leader, cur_signed);
+                chat.follow_pos = Some((chat.first + pos.0, pos.1));
+                pos
+            } else {
+                chat.reading_from_offset = None;
+                chat.reading_glide = None;
+                chat.reading_animating = false;
+                chat.follow_pos = Some((chat.first + leader, 0.0));
+                (leader, 0.0)
+            }
         } else {
+            chat.reading_animating = false;
             let mut remaining = area.h;
             let mut target_first = 0;
             for index in (0..chat.cards.len()).rev() {
@@ -122,7 +299,11 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
                 }
             }
             let target_offset = (-remaining).max(0.0);
-            let same_layout = chat.follow_layout == Some((width, area.h));
+            let in_process_phase = turn_running
+                && matches!(
+                    process_state,
+                    crate::app::agent::ActiveTurnProcess::InProcess { .. }
+                );
             chat.follow_layout = Some((width, area.h));
             let (first, offset) = if app.animations_on()
                 && !chat.process_animating
@@ -136,6 +317,9 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
                 if target_first.saturating_sub(prev_first) > FOLLOW_MAX_CARDS_GAP {
                     chat.follow_animating = false;
                     chat.follow_smooth = false;
+                    chat.follow_stepping = false;
+                    chat.follow_step_wait_since = None;
+                    chat.follow_step_wait_lag = 0.0;
                     chat.follow_last_tick = None;
                     (target_first, target_offset)
                 } else {
@@ -176,8 +360,47 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
                     if lag <= 0.5 {
                         chat.follow_animating = false;
                         chat.follow_smooth = held || turn_running;
+                        chat.follow_stepping = false;
+                        chat.follow_step_wait_since = None;
+                        chat.follow_step_wait_lag = 0.0;
                         chat.follow_last_tick = None;
                         (target_first, target_offset)
+                    } else if in_process_phase {
+                        let now = std::time::Instant::now();
+                        let step_threshold = (area.h * PROCESS_STEP_FRACTION)
+                            .clamp(PROCESS_STEP_MIN, PROCESS_STEP_MAX);
+                        if !chat.follow_stepping {
+                            let grew = (lag - chat.follow_step_wait_lag).abs() > 0.5;
+                            if grew || chat.follow_step_wait_since.is_none() {
+                                chat.follow_step_wait_lag = lag;
+                                chat.follow_step_wait_since = Some(now);
+                            }
+                            let idle_ready = chat.follow_step_wait_since.is_some_and(|since| {
+                                now.saturating_duration_since(since) >= PROCESS_STEP_IDLE_SECS
+                            });
+                            if lag >= step_threshold || idle_ready {
+                                chat.follow_stepping = true;
+                                chat.follow_step_wait_since = None;
+                                chat.follow_step_wait_lag = 0.0;
+                            }
+                        }
+                        if chat.follow_stepping {
+                            let dt = chat.follow_last_tick.map_or(1.0 / 60.0, |prev| {
+                                now.saturating_duration_since(prev)
+                                    .as_secs_f32()
+                                    .clamp(0.0, 0.05)
+                            });
+                            let fraction = -(-dt / PROCESS_FOLLOW_RESPONSE_SECS).exp_m1();
+                            let step = (lag * fraction).min(PROCESS_FOLLOW_MAX_SPEED * dt);
+                            chat.follow_animating = true;
+                            chat.follow_last_tick = Some(now);
+                            follow_advance(&chat.cards, (prev_first, prev_offset), step)
+                        } else {
+                            chat.follow_animating = false;
+                            chat.follow_smooth = true;
+                            chat.follow_last_tick = None;
+                            (prev_first, prev_offset)
+                        }
                     } else {
                         let now = std::time::Instant::now();
                         let dt = chat.follow_last_tick.map_or(1.0 / 60.0, |prev| {
@@ -197,6 +420,9 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
             } else {
                 chat.follow_animating = false;
                 chat.follow_smooth = false;
+                chat.follow_stepping = false;
+                chat.follow_step_wait_since = None;
+                chat.follow_step_wait_lag = 0.0;
                 chat.follow_last_tick = None;
                 (target_first, target_offset)
             };
@@ -428,6 +654,13 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
                         });
                     });
                 }
+            } else if let Some((answer_start, opacity)) = reading_answer_fade
+                && index >= answer_start
+                && opacity < 0.999
+            {
+                frame.with_opacity(opacity, |frame| {
+                    draw_card_content(frame, &mut ctx, card, ordinal, false);
+                });
             } else {
                 draw_card_content(frame, &mut ctx, card, ordinal, false);
                 if card.is_process() && y + card_body_h - gap > area.y {
@@ -460,7 +693,10 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
         }
         let before = chat.height_prefix(first);
         let position = before + offset;
-        let total = position + y - area.y + chat.height_suffix(next);
+        let mut total = position + y - area.y + chat.height_suffix(next);
+        if chat.reading_anchor.is_some() {
+            total = total.max(position + area.h);
+        }
         if total > area.h {
             let opacity = scrollbar_opacity;
             if opacity > 0.005 {
@@ -528,7 +764,7 @@ pub(super) fn draw_chat(app: &App, frame: &mut Frame<'_>, panel: &mut Panel, are
                 );
             }
         }
-        if !at_bottom && chat.anchor.is_some() {
+        if !at_bottom && (chat.anchor.is_some() || chat.reading_anchor.is_some()) {
             let label = if chat.unread {
                 t!("agent-unread")
             } else {
