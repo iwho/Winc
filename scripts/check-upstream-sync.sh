@@ -96,13 +96,13 @@ require_pattern() {
   local pattern="$2"
   local desc="$3"
   if [[ ! -f "$file" ]]; then
-    fail "$desc（文件不存在: $file）"
+    fail "${desc}（文件不存在: ${file}）"
     return
   fi
   if grep -Eq -- "$pattern" "$file"; then
     pass "$desc"
   else
-    fail "$desc（未在 $file 找到匹配: $pattern）"
+    fail "${desc}（未在 $file 找到匹配: ${pattern}）"
   fi
 }
 
@@ -112,15 +112,15 @@ require_count() {
   local min_count="$3"
   local desc="$4"
   if [[ ! -f "$file" ]]; then
-    fail "$desc（文件不存在: $file）"
+    fail "${desc}（文件不存在: ${file}）"
     return
   fi
   local got
   got="$(grep -Ec -- "$pattern" "$file" || true)"
   if [[ "$got" -ge "$min_count" ]]; then
-    pass "$desc（匹配 $got >= $min_count）"
+    pass "${desc}（匹配 $got >= ${min_count}）"
   else
-    fail "$desc（在 $file 仅匹配 $got < $min_count: $pattern）"
+    fail "${desc}（在 $file 仅匹配 $got < $min_count: ${pattern}）"
   fi
 }
 
@@ -166,17 +166,17 @@ if [[ -f "VERSION" ]]; then
     if [[ "$CURRENT_VERSION" == "$EXPECTED_VERSION" ]]; then
       pass "VERSION 保持期望值 $EXPECTED_VERSION"
     else
-      fail "VERSION 发生变化：当前 $CURRENT_VERSION，期望 $EXPECTED_VERSION"
+      fail "VERSION 发生变化：当前 ${CURRENT_VERSION}，期望 $EXPECTED_VERSION"
     fi
   elif [[ -n "$UPSTREAM_REF" ]] && git rev-parse --verify "$UPSTREAM_REF:VERSION" >/dev/null 2>&1; then
     UPSTREAM_VERSION="$(git show "$UPSTREAM_REF:VERSION" | tr -d '[:space:]')"
     if [[ "$CURRENT_VERSION" == "$UPSTREAM_VERSION" ]]; then
-      fail "VERSION 与上游 $UPSTREAM_REF 完全一致（$CURRENT_VERSION），疑似覆盖了 Krabo 版本号"
+      fail "VERSION 与上游 $UPSTREAM_REF 完全一致（${CURRENT_VERSION}），疑似覆盖了 Krabo 版本号"
     else
       pass "VERSION ($CURRENT_VERSION) 未被上游 ($UPSTREAM_VERSION) 覆盖"
     fi
   else
-    pass "VERSION 当前为 $CURRENT_VERSION（可用 --expected-version 严格比对）"
+    pass "VERSION 当前为 ${CURRENT_VERSION}（可用 --expected-version 严格比对）"
   fi
 fi
 

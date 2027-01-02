@@ -209,14 +209,15 @@ jobs:
           unset WINC_UPDATE_CHANNELS WINC_UPDATE_PUBLIC_KEY
           cargo build --release --locked --target "$MACOS_TARGET" -p winc-ade -p winc-pty
 
-      - name: Package tar.gz
+      - name: Package tar.gz and dmg
         env:
           LABEL: ${{ needs.prepare.outputs.label }}
         run: |
           set -euo pipefail
           stage="${RUNNER_TEMP}/stage-macos-arm64"
           archive="${RUNNER_TEMP}/Krabo-${LABEL}-macos-arm64.tar.gz"
-          rm -rf "$stage"
+          dmg="${RUNNER_TEMP}/Krabo-${LABEL}-macos-arm64.dmg"
+          rm -rf "$stage" "$dmg"
           mkdir -p "$stage"
           binary_dir="target/$MACOS_TARGET/release"
           for bin in krabo winc-pty; do
@@ -224,12 +225,17 @@ jobs:
           done
           cp "$binary_dir/krabo" "$binary_dir/winc-pty" LICENSE NOTICE "$stage/"
           COPYFILE_DISABLE=1 tar -C "$stage" -czf "$archive" .
+          cargo xtask app --target "$MACOS_TARGET" --no-build
+          cargo xtask dmg --app "$binary_dir/bundle-krabo-app/Krabo.app" --output "$dmg"
           echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+          echo "DMG=$dmg" >> "$GITHUB_ENV"
 
       - uses: actions/upload-artifact@v7
         with:
           name: ade-release-macos-arm64
-          path: ${{ env.ARCHIVE }}
+          path: |
+            ${{ env.ARCHIVE }}
+            ${{ env.DMG }}
           if-no-files-found: error
 
   linux-x64:
@@ -299,6 +305,7 @@ jobs:
             "Krabo-${VERSION_LABEL}-windows-x64-portable.zip"
             "Krabo-${VERSION_LABEL}-linux-x64.tar.gz"
             "Krabo-${VERSION_LABEL}-macos-arm64.tar.gz"
+            "Krabo-${VERSION_LABEL}-macos-arm64.dmg"
           )
           for archive in "${expected_archives[@]}"; do
             if [[ ! -f "$archive" ]]; then
