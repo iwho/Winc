@@ -3733,3 +3733,87 @@ fn acp_intermediate_message_followed_by_tool_exits_reading_mode() {
             .is_some()
     );
 }
+
+#[test]
+fn continuing_conversation_from_reading_mode_scrolls_forward_without_snapping() {
+    let (mut app, turn1) = test_panel(0);
+    app.config.ui_animations = Some(true);
+    app.agent.as_mut().unwrap().event(Event::Delta(
+        turn1.clone(),
+        "tool1".into(),
+        DeltaKind::Output,
+        "tool output".into(),
+    ));
+    paint(&mut app);
+    app.agent.as_mut().unwrap().event(Event::Delta(
+        turn1.clone(),
+        "final1".into(),
+        DeltaKind::Message,
+        "\n\nLong final answer paragraph.".repeat(40),
+    ));
+    paint(&mut app);
+    {
+        let chat = app.agent.as_mut().unwrap().transcript().unwrap();
+        chat.cards[0].process_collapse = Some(super::super::animation::Clock::frozen(
+            PROCESS_COLLAPSE,
+            PROCESS_COLLAPSE,
+        ));
+    }
+    paint(&mut app);
+    let reading_pos = {
+        let chat = app.agent.as_mut().unwrap().transcript().unwrap();
+        assert!(chat.reading_anchor.is_some());
+        chat.follow_pos.unwrap()
+    };
+
+    // Simulate sending a follow-up message (triggers continue_follow_on_send)
+    // and appending the new turn's user card.
+    {
+        let chat = app.agent.as_mut().unwrap().transcript().unwrap();
+        chat.continue_follow_on_send();
+        assert!(chat.reading_anchor.is_none());
+        assert!(chat.anchor.is_none());
+        assert_eq!(chat.follow_pos, Some(reading_pos));
+        assert!(chat.follow_smooth);
+    }
+    let turn2 = TurnKey {
+        session: turn1.session.clone(),
+        turn: "t2".into(),
+    };
+    app.agent.as_mut().unwrap().event(Event::Item(
+        turn2,
+        Item {
+            id: "u2".into(),
+            kind: ItemKind::User,
+            text: "Follow up question".into(),
+            output: String::new(),
+            status: "completed".into(),
+            files: Vec::new(),
+            file_stats: Vec::new(),
+            cwd: None,
+            exit_code: None,
+            duration_ms: None,
+        },
+        true,
+    ));
+    paint(&mut app);
+    let (after_pos, animating, bottom) = {
+        let panel = app.agent.as_mut().unwrap();
+        let h = panel.viewport.h;
+        let chat = panel.transcript().unwrap();
+        let (b_row, b_off) = chat.bottom(h);
+        (
+            chat.follow_pos.unwrap(),
+            chat.follow_animating,
+            (chat.first + b_row, b_off),
+        )
+    };
+    assert!(
+        animating,
+        "follow-up turn should smoothly glide downward instead of snapping to bottom"
+    );
+    assert!(
+        after_pos.0 < bottom.0 || (after_pos.0 == bottom.0 && after_pos.1 < bottom.1),
+        "should not jump instantly to the bottom ({after_pos:?} vs {bottom:?})"
+    );
+}

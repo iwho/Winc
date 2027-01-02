@@ -2775,7 +2775,7 @@ impl Panel {
             .expect("sending session");
         if !queued {
             session.flush_stream();
-            session.transcript.reset_follow_state();
+            session.transcript.continue_follow_on_send();
             if !submission.steer {
                 session.timing = None;
             }

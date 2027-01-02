@@ -668,6 +668,29 @@ impl Transcript {
         self.follow_step_wait_lag = 0.0;
     }
 
+    /// 用户在阅读模式或当前滚动位置继续发消息时，退出阅读模式但保留当前位置（`follow_pos`），
+    /// 让新追加的消息和流式输出从当前位置平滑向下滚动，而不是瞬间跳回旧底部重新开始。
+    pub(crate) fn continue_follow_on_send(&mut self) {
+        let preserve = self
+            .follow_pos
+            .or_else(|| self.reading_anchor.as_ref().map(|&(_, ordinal)| (ordinal, 0.0)))
+            .or(self.anchor);
+        self.clear_reading_mode();
+        self.follow_last_tick = None;
+        self.follow_animating = false;
+        self.follow_stepping = false;
+        self.follow_step_wait_since = None;
+        self.follow_step_wait_lag = 0.0;
+        if let Some(pos) = preserve {
+            self.anchor = None;
+            self.follow_pos = Some(pos);
+            self.follow_smooth = true;
+        } else {
+            self.follow_pos = None;
+            self.follow_smooth = false;
+        }
+    }
+
     pub(crate) fn clear_reading_mode(&mut self) {
         self.reading_anchor = None;
         self.reading_from_offset = None;
@@ -1186,6 +1209,15 @@ impl Transcript {
             .as_ref()
             .is_some_and(|(turn, _)| *turn != card.turn)
         {
+            if self.anchor.is_none()
+                && self.follow_pos.is_none()
+                && let Some(&(_, ordinal)) = self.reading_anchor.as_ref()
+            {
+                self.follow_pos = Some((ordinal, 0.0));
+            }
+            if self.anchor.is_none() && self.follow_pos.is_some() {
+                self.follow_smooth = true;
+            }
             self.clear_reading_mode();
         }
         self.bytes += card.item.text.len() + card.item.output.len();
