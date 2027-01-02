@@ -33,6 +33,28 @@ with `Contents/MacOS/krabo` as its entry point (from Cargo package `winc-ade`) a
 `target/release/bundle-krabo-dmg/Krabo-<version>-<arch>.dmg`. For local installation, copy the app
 to `/Applications/Krabo.app` (separate from `/Applications/winc.app`) using `ditto`.
 
+### Krabo automated release & website sync (`iwho/krabo`)
+
+Krabo uses separate workflows from upstream `DEEIX-AI/Winc` so fork releases never touch upstream
+signing keys or update feeds:
+
+1. Bump `VERSION` and README links with `bash scripts/bump-krabo-release.sh <x.y.z>`, commit, and
+   push to `main`.
+2. `.github/workflows/ade-auto-release.yml` detects the `VERSION` change on `main` (skipping if
+   `ade-v<version>` is already tagged) and dispatches `.github/workflows/ade-release.yml` to build
+   all three platform archives and create a **draft** GitHub Release (`ade-v<version>`).
+3. Review the draft release and click **Publish** (GitHub creates the `ade-v<version>` tag
+   atomically at the built commit).
+4. `.github/workflows/krabo-sync-site.yml` listens for published/edited `ade-v*` releases and sends
+   a `repository_dispatch` (`krabo-release`) event to `iwho/krabo-site`, where
+   `.github/workflows/sync-release.yml` runs `scripts/update-release.sh` to update download links
+   and push to `main` for Cloudflare Pages deployment.
+
+One-time setup: add repository secret `KRABO_SITE_DISPATCH_TOKEN` in `iwho/krabo` with
+`Contents: Read and write` and `Metadata: Read-only` on `iwho/krabo-site`. If unset, the sync
+workflow logs a notice and skips cleanly without failing the release. See
+[`docs/architecture/krabo-workflow.md`](../docs/architecture/krabo-workflow.md) for details.
+
 ## Version and source
 
 The release version is the single line of the `VERSION` file at the repository root. To prepare a

@@ -74,11 +74,17 @@ Bot 派工和上游同步流程。
   - `.github/workflows/ade-release.yml`：支持由 `ade-auto-release.yml` 自动派发、`ade-v*` 标签推送或手动 `workflow_dispatch`（默认仅构建校验，不建 Release）；`agent-release.yml` 仍保持 `agent-v*` 标签或手动触发。
   - `.github/workflows/krabo-sync-site.yml`：在 `iwho/krabo` 正式发布/编辑 `ade-v*` Release（非草稿）时，通过 `secrets.KRABO_SITE_DISPATCH_TOKEN` 向 `iwho/krabo-site` 发送 `repository_dispatch`（`event_type: krabo-release`），自动更新官网 `index.html` / `app.js` / `README.md` 下载链接并推送至 `main`（触发 Cloudflare Pages 自动部署）。未配置 secret 时仅输出 notice 并安全跳过。
 
-### 一键发版与官网同步
+### 一键发版与官网自动同步
 
-- 本地升版脚本：`bash scripts/bump-krabo-release.sh <x.y.z>`（同步更新 `VERSION`、`README.md`、`README.zh-CN.md`），提交并推送 `main` 即可自动构建三平台草稿 Release。
-- 官网一次性配置：在 `iwho/krabo` 仓库 Secrets 中添加 `KRABO_SITE_DISPATCH_TOKEN`（细粒度 PAT，授予 `iwho/krabo-site` 的 `Contents: Read and write` 与 `Metadata: Read-only`）。
-- 官网手动兜底：在 `iwho/krabo-site` 执行 `bash scripts/update-release.sh ade-v<x.y.z>` 或手动触发 `.github/workflows/sync-release.yml`。
+每次发版会**自动同步更新官网 `krabo.dev` 下载入口**，完整链路如下：
+
+1. **本地升版**：执行 `bash scripts/bump-krabo-release.sh <x.y.z>`（同步更新 `VERSION`、`README.md`、`README.zh-CN.md`），提交并推送 `main`。
+2. **自动构建草稿**：`ade-auto-release.yml` 检测到 `VERSION` 变更且 `ade-v<x.y.z>` 未打标，自动派发 `ade-release.yml` 构建三平台归档并创建草稿 Release。
+3. **发布正式版**：人工审阅草稿后点击 **Publish**，GitHub 在目标提交上原子创建 `ade-v<x.y.z>` 标签。
+4. **自动同步官网**：`krabo-sync-site.yml` 监听到正式发布的 `ade-v*` Release，向 `iwho/krabo-site` 发送 `repository_dispatch`（`event_type: krabo-release`）；官网仓库 `.github/workflows/sync-release.yml` 运行 `scripts/update-release.sh` 更新 `index.html`、`app.js`、`README.md` 下载链接并推送 `main`，触发 Cloudflare Pages 自动重新部署。
+
+- **一次性前置配置**：在 `iwho/krabo` 仓库 Secrets 中添加 `KRABO_SITE_DISPATCH_TOKEN`（细粒度 PAT，授予 `iwho/krabo-site` 的 `Contents: Read and write` 与 `Metadata: Read-only`）。未配置时 `krabo-sync-site.yml` 仅输出 notice 并安全跳过，不阻断发版。
+- **官网手动兜底**：在 `iwho/krabo-site` 执行 `bash scripts/update-release.sh ade-v<x.y.z>`，或在 GitHub Actions 手动触发 `.github/workflows/sync-release.yml`。
 
 ## Bot 与同步代码硬编码核查
 
