@@ -1,0 +1,45 @@
+name: Krabo · Sync krabo.dev
+
+# Notifies iwho/krabo-site whenever a Krabo GitHub Release (ade-v*) is published or edited
+# so the official download page (https://krabo.dev) updates automatically.
+#
+# One-time setup:
+# Add repository secret `KRABO_SITE_DISPATCH_TOKEN` in `iwho/krabo` with permission to send
+# repository_dispatch events (`contents: write` / `metadata: read`) to `iwho/krabo-site`.
+
+on:
+  release:
+    types: [published, edited]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to sync (for example ade-v0.6.3)"
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  dispatch:
+    name: Notify krabo-site
+    if: >-
+      github.repository == 'iwho/krabo'
+      && (
+        github.event_name == 'workflow_dispatch'
+        || (!github.event.release.draft && startsWith(github.event.release.tag_name, 'ade-v'))
+      )
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Dispatch sync workflow in krabo-site
+        env:
+          GH_TOKEN: ${{ secrets.KRABO_SITE_DISPATCH_TOKEN }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: |
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            echo "::notice::KRABO_SITE_DISPATCH_TOKEN is not set; skipping automatic krabo-site dispatch."
+            exit 0
+          fi
+          gh api --method POST repos/iwho/krabo-site/dispatches \
+            -f event_type=krabo-release \
+            -f "client_payload[tag]=$TAG"
+          echo "Dispatched krabo-release for ${TAG} to iwho/krabo-site." >> "$GITHUB_STEP_SUMMARY"

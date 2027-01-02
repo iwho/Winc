@@ -3,6 +3,13 @@ name: Krabo Release
 # Fork release builds intentionally omit WINC_UPDATE_CHANNELS, WINC_UPDATE_PUBLIC_KEY,
 # and Sparkle/WincUpdateFeeds bundling so official DEEIX-AI/Winc auto-updates never
 # overwrite the Krabo build.
+#
+# Triggers:
+# 1. Push of an `ade-v*` tag -> builds all three platforms and creates a draft release.
+# 2. Dispatched by `ade-auto-release.yml` when `VERSION` is bumped on `main`
+#    (with `publish=true` and `target_sha=<commit>`) -> creates a draft release whose
+#    publishing creates `ade-v<VERSION>` atomically.
+# 3. Manual `workflow_dispatch` -> build-only artifact verification by default (`publish=false`).
 on:
   push:
     tags:
@@ -10,7 +17,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Label used in archive filenames when dispatched manually"
+        description: "Label used in archive filenames (e.g. ade-v0.6.3)"
+        type: string
+        default: ""
+      publish:
+        description: "Create a draft GitHub Release after all archives build"
+        type: boolean
+        default: false
+      target_sha:
+        description: "Commit SHA to target when creating the draft release"
         type: string
         default: ""
 
@@ -18,7 +33,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ade-release-${{ github.ref_name }}
+  group: ade-release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 env:
@@ -26,8 +41,80 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  prepare:
+    name: Prepare release metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      label: ${{ steps.meta.outputs.label }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+      target_sha: ${{ steps.meta.outputs.target_sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.target_sha || github.sha }}
+
+      - name: Resolve version and release gate
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_TARGET_SHA: ${{ inputs.target_sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          version="$(tr -d '\r\n' < VERSION | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          if [[ -z "$version" ]]; then
+            echo "VERSION file is empty" >&2
+            exit 1
+          fi
+
+          target_sha="${INPUT_TARGET_SHA:-$SHA}"
+
+          if [[ "$REF_TYPE" == "tag" && "$REF_NAME" == ade-v* ]]; then
+            tag="$REF_NAME"
+            label="${REF_NAME#ade-}"
+            if [[ "$label" != "v${version}" ]]; then
+              echo "Tag $REF_NAME does not match VERSION $version" >&2
+              exit 1
+            fi
+            should_publish=true
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" && "$INPUT_PUBLISH" == "true" ]]; then
+            if [[ "$REPO" != "iwho/krabo" ]]; then
+              echo "Refusing to publish release on non-primary repository $REPO" >&2
+              exit 1
+            fi
+            raw_tag="${INPUT_TAG:-ade-v${version}}"
+            if [[ "$raw_tag" != ade-v* ]]; then
+              raw_tag="ade-${raw_tag}"
+            fi
+            tag="$raw_tag"
+            label="${tag#ade-}"
+            if [[ "$label" != "v${version}" ]]; then
+              echo "Dispatched tag $tag does not match VERSION $version" >&2
+              exit 1
+            fi
+            should_publish=true
+          else
+            raw_label="${INPUT_TAG:-${SHA:0:8}}"
+            label="${raw_label#ade-}"
+            tag=""
+            should_publish=false
+          fi
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "label=$label" >> "$GITHUB_OUTPUT"
+          echo "should_publish=$should_publish" >> "$GITHUB_OUTPUT"
+          echo "target_sha=$target_sha" >> "$GITHUB_OUTPUT"
+          echo "Prepared build: label=$label tag=${tag:-<none>} publish=$should_publish target=$target_sha" >> "$GITHUB_STEP_SUMMARY"
+
   windows-x64:
     name: Windows x64
+    needs: [prepare]
     runs-on: windows-2022
     timeout-minutes: 45
     steps:
@@ -35,6 +122,8 @@ jobs:
         run: git config --global core.autocrlf false
 
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.target_sha }}
 
       - name: Install Rust
         run: rustup toolchain install
@@ -55,22 +144,11 @@ jobs:
       - name: Package portable zip
         shell: pwsh
         env:
-          INPUT_TAG: ${{ inputs.tag }}
-          REF_NAME: ${{ github.ref_name }}
-          REF_TYPE: ${{ github.ref_type }}
-          SHORT_SHA: ${{ github.sha }}
+          LABEL: ${{ needs.prepare.outputs.label }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $label = if ($env:INPUT_TAG) { $env:INPUT_TAG } elseif ($env:REF_NAME -like 'ade-v*') { $env:REF_NAME } else { $env:SHORT_SHA.Substring(0, 8) }
-          $label = $label -replace '^ade-', ''
-          if ($env:REF_TYPE -eq 'tag' -and $env:REF_NAME -like 'ade-v*') {
-            $version = (Get-Content -Raw VERSION).Trim()
-            if ($label -ne "v$version") {
-              throw "Tag $env:REF_NAME does not match VERSION $version"
-            }
-          }
           $stage = Join-Path $env:RUNNER_TEMP "stage-windows-x64"
-          $archive = Join-Path $env:RUNNER_TEMP "Krabo-$label-windows-x64-portable.zip"
+          $archive = Join-Path $env:RUNNER_TEMP "Krabo-$($env:LABEL)-windows-x64-portable.zip"
           if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
           New-Item -ItemType Directory -Force -Path $stage, (Join-Path $stage "data") | Out-Null
           Copy-Item release/windows/portable-data-readme.txt -Destination (Join-Path $stage "data/README.txt")
@@ -97,6 +175,7 @@ jobs:
 
   macos-arm64:
     name: macOS arm64
+    needs: [prepare]
     # Cross-compile on the Intel runner pool to avoid the hosted arm64 queue.
     runs-on: macos-15-intel
     timeout-minutes: 45
@@ -104,6 +183,8 @@ jobs:
       MACOS_TARGET: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.target_sha }}
 
       - name: Install Rust arm64 target
         run: |
@@ -130,30 +211,11 @@ jobs:
 
       - name: Package tar.gz
         env:
-          INPUT_TAG: ${{ inputs.tag }}
-          REF_NAME: ${{ github.ref_name }}
-          REF_TYPE: ${{ github.ref_type }}
-          SHORT_SHA: ${{ github.sha }}
+          LABEL: ${{ needs.prepare.outputs.label }}
         run: |
           set -euo pipefail
-          label="${INPUT_TAG:-}"
-          if [[ -z "$label" ]]; then
-            if [[ "$REF_NAME" == ade-v* ]]; then
-              label="$REF_NAME"
-            else
-              label="${SHORT_SHA:0:8}"
-            fi
-          fi
-          label="${label#ade-}"
-          if [[ "$REF_TYPE" == "tag" && "$REF_NAME" == ade-v* ]]; then
-            version="$(tr -d '\r\n' < VERSION | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-            if [[ "$label" != "v${version}" ]]; then
-              echo "Tag $REF_NAME does not match VERSION $version" >&2
-              exit 1
-            fi
-          fi
           stage="${RUNNER_TEMP}/stage-macos-arm64"
-          archive="${RUNNER_TEMP}/Krabo-${label}-macos-arm64.tar.gz"
+          archive="${RUNNER_TEMP}/Krabo-${LABEL}-macos-arm64.tar.gz"
           rm -rf "$stage"
           mkdir -p "$stage"
           binary_dir="target/$MACOS_TARGET/release"
@@ -172,10 +234,13 @@ jobs:
 
   linux-x64:
     name: Linux x64
+    needs: [prepare]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.target_sha }}
 
       - name: Install Rust
         run: rustup toolchain install
@@ -189,30 +254,11 @@ jobs:
 
       - name: Package tar.gz
         env:
-          INPUT_TAG: ${{ inputs.tag }}
-          REF_NAME: ${{ github.ref_name }}
-          REF_TYPE: ${{ github.ref_type }}
-          SHORT_SHA: ${{ github.sha }}
+          LABEL: ${{ needs.prepare.outputs.label }}
         run: |
           set -euo pipefail
-          label="${INPUT_TAG:-}"
-          if [[ -z "$label" ]]; then
-            if [[ "$REF_NAME" == ade-v* ]]; then
-              label="$REF_NAME"
-            else
-              label="${SHORT_SHA:0:8}"
-            fi
-          fi
-          label="${label#ade-}"
-          if [[ "$REF_TYPE" == "tag" && "$REF_NAME" == ade-v* ]]; then
-            version="$(tr -d '\r\n' < VERSION | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-            if [[ "$label" != "v${version}" ]]; then
-              echo "Tag $REF_NAME does not match VERSION $version" >&2
-              exit 1
-            fi
-          fi
           stage="${RUNNER_TEMP}/stage-linux-x64"
-          archive="${RUNNER_TEMP}/Krabo-${label}-linux-x64.tar.gz"
+          archive="${RUNNER_TEMP}/Krabo-${LABEL}-linux-x64.tar.gz"
           rm -rf "$stage"
           mkdir -p "$stage"
           cp target/release/krabo target/release/winc-pty LICENSE NOTICE "$stage/"
@@ -227,8 +273,8 @@ jobs:
 
   publish:
     name: Create draft release
-    needs: [windows-x64, macos-arm64, linux-x64]
-    if: github.repository == 'iwho/krabo' && github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'ade-v')
+    needs: [prepare, windows-x64, macos-arm64, linux-x64]
+    if: github.repository == 'iwho/krabo' && needs.prepare.outputs.should_publish == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -243,11 +289,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION_LABEL: ${{ needs.prepare.outputs.label }}
+          TARGET_SHA: ${{ needs.prepare.outputs.target_sha }}
         run: |
           set -euo pipefail
           cd release-assets
-          VERSION_LABEL="${TAG#ade-}"
           expected_archives=(
             "Krabo-${VERSION_LABEL}-windows-x64-portable.zip"
             "Krabo-${VERSION_LABEL}-linux-x64.tar.gz"
@@ -281,4 +328,4 @@ jobs:
             echo "Release $TAG already exists; refusing to overwrite." >&2
             exit 1
           fi
-          gh release create "$TAG" --repo "$GH_REPO" --draft --title "Krabo $VERSION_LABEL" --notes "$notes" "${expected_archives[@]}" SHA256SUMS
+          gh release create "$TAG" --repo "$GH_REPO" --target "$TARGET_SHA" --draft --title "Krabo $VERSION_LABEL" --notes "$notes" "${expected_archives[@]}" SHA256SUMS

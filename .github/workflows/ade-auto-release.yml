@@ -1,0 +1,64 @@
+name: Krabo Auto Release
+
+# When `VERSION` is raised and pushed to `main` in `iwho/krabo`, automatically dispatch
+# `ade-release.yml` to build all three platforms and create a draft GitHub Release
+# (`ade-v<VERSION>`). Ordinary commits that do not touch `VERSION` do not trigger builds.
+#
+# No Git tag is pushed upfront: publishing the draft release creates `ade-v<VERSION>`
+# atomically at the built commit and triggers `krabo-sync-site.yml`.
+
+on:
+  push:
+    branches: [main]
+    paths: ["VERSION"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: ade-auto-release
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    name: Trigger Krabo release build
+    if: github.repository == 'iwho/krabo' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Check whether VERSION is already tagged
+        id: version
+        run: |
+          set -euo pipefail
+          version="$(tr -d '\r\n' < VERSION | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          if [[ -z "$version" ]]; then
+            echo "VERSION file is empty" >&2
+            exit 1
+          fi
+          tag="ade-v${version}"
+          if git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1; then
+            echo "${tag} is already tagged; skipping auto-release." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "dispatch=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "dispatch=true" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Dispatch ade-release.yml
+        if: steps.version.outputs.dispatch == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          gh workflow run ade-release.yml \
+            --ref refs/heads/main \
+            -f "tag=${RELEASE_TAG}" \
+            -f publish=true \
+            -f "target_sha=${GITHUB_SHA}"
+          echo "Dispatched ade-release.yml for ${RELEASE_TAG} (${GITHUB_SHA:0:12})." >> "$GITHUB_STEP_SUMMARY"

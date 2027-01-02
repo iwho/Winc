@@ -70,7 +70,15 @@ Bot 派工和上游同步流程。
   - `.github/workflows/release.yml` 与 `.github/workflows/release-arch-repo.yml`：保留 `github.repository == 'DEEIX-AI/Winc'` 守卫。
   - `.github/workflows/pull-requests.yml`、`.github/workflows/labels.yml`、`.github/workflows/issue-triage.yml`：保留 `github.repository == 'DEEIX-AI/Winc'` 守卫（`pull-requests.yml` 与 `.github/scripts/drafts.js` 仍只处理 `dev` 分支草稿）。
   - `.github/workflows/agent-ci.yml`：仍仅监听 `[winc-agent, agent]`（含 `github.head_ref != 'dev'` 边界检查条件）。
-  - `.github/workflows/ade-release.yml` 与 `.github/workflows/agent-release.yml`：仍仅由 `ade-v*` / `agent-v*` 标签或手动 `workflow_dispatch` 触发，不绑定 `main` push 自动发布。
+  - `.github/workflows/ade-auto-release.yml`：仅在 `iwho/krabo` 的 `main` 分支修改 `VERSION` 时触发；若 `ade-v<VERSION>` 标签尚不存在，自动派发 `ade-release.yml` 构建三平台归档并创建草稿 Release（发布草稿时由 GitHub 原子创建标签）。常规提交不修改 `VERSION` 不会触发发版。
+  - `.github/workflows/ade-release.yml`：支持由 `ade-auto-release.yml` 自动派发、`ade-v*` 标签推送或手动 `workflow_dispatch`（默认仅构建校验，不建 Release）；`agent-release.yml` 仍保持 `agent-v*` 标签或手动触发。
+  - `.github/workflows/krabo-sync-site.yml`：在 `iwho/krabo` 正式发布/编辑 `ade-v*` Release（非草稿）时，通过 `secrets.KRABO_SITE_DISPATCH_TOKEN` 向 `iwho/krabo-site` 发送 `repository_dispatch`（`event_type: krabo-release`），自动更新官网 `index.html` / `app.js` / `README.md` 下载链接并推送至 `main`（触发 Cloudflare Pages 自动部署）。未配置 secret 时仅输出 notice 并安全跳过。
+
+### 一键发版与官网同步
+
+- 本地升版脚本：`bash scripts/bump-krabo-release.sh <x.y.z>`（同步更新 `VERSION`、`README.md`、`README.zh-CN.md`），提交并推送 `main` 即可自动构建三平台草稿 Release。
+- 官网一次性配置：在 `iwho/krabo` 仓库 Secrets 中添加 `KRABO_SITE_DISPATCH_TOKEN`（细粒度 PAT，授予 `iwho/krabo-site` 的 `Contents: Read and write` 与 `Metadata: Read-only`）。
+- 官网手动兜底：在 `iwho/krabo-site` 执行 `bash scripts/update-release.sh ade-v<x.y.z>` 或手动触发 `.github/workflows/sync-release.yml`。
 
 ## Bot 与同步代码硬编码核查
 
